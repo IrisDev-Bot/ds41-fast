@@ -818,6 +818,27 @@ int main() {
         ++g_tests_run;
     }
 
+    // A rank with the files of an older protocol revision is refused with two, three and four Sparks, whichever rank it is.
+    {
+        const auto digest = [](uint64_t rev) {
+            return ds41::startup_runtime_config_digest_u64(
+                true, true, true, 96, 1.0, true, true, true, 4096, true, 0, true, true, 7, 1, rev, true, 640, 65536ULL);
+        };
+        for (uint32_t world = 2u; world <= 4u; ++world) {
+            for (uint32_t old_rank = 0u; old_rank <= world; ++old_rank) { // == world: none is old
+                auto c = make_cluster(true);
+                for (uint32_t r = 0u; r < world; ++r) {
+                    c[r].world_size = world;
+                    c[r].binary_digest_u64 = digest(ds41::kStartupProtocolRev - (r == old_rank ? 1ULL : 0ULL));
+                }
+                std::string err;
+                CHECK(ds41::verify_cluster_agreement(c.data(), static_cast<int>(world), &err) == (old_rank == world));
+                CHECK(old_rank == world || err.find("binary_digest_u64") != std::string::npos);
+                ++g_tests_run;
+            }
+        }
+    }
+
     std::printf("PASS: test_startup_agree_host (%d test cases, sizeof(StartupAgreement)=%zu)\n",
                 g_tests_run, sizeof(ds41::StartupAgreement));
     return 0;
