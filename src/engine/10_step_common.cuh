@@ -2915,8 +2915,9 @@ inline bool kv_vmm_shrink_tick_locked(ds41_engine_t* engine, bool force_now = fa
     }
 
     // Periodically poll workers' MemAvailable pressure (every 2s when idle, 10s when active)
-    // so a worker experiencing memory pressure triggers emergency shrink. The active probe stays off
-    // TCP: over Wi-Fi a lost packet would stall the decode step.
+    // so a worker experiencing memory pressure triggers emergency shrink. The probe stays off TCP: over Wi-Fi
+    // its answer takes 0.05 to 1.7 s, and a decode step or a new prompt would wait that long. No rank keeps
+    // pages of a growth here (ensure_free_pages), so there is nothing to give back.
     const int64_t probe_interval_ms = idle ? 2000 : 10000;
     if (engine->cluster.is_active() && !local_pressure &&
         pool.vmm_state().mapped_slabs() > 1 && probe_has_reclaimable &&
@@ -2926,7 +2927,7 @@ inline bool kv_vmm_shrink_tick_locked(ds41_engine_t* engine, bool force_now = fa
         auto& empty_slabs = engine->kv_vmm_scratch_slabs;
         empty_slabs.clear();
         WireKvVmmCmd pcmd{};
-        pcmd.op = idle ? kKvVmmOpProbe : kKvVmmOpProbeRing;
+        pcmd.op = kKvVmmOpProbeRing;
         pcmd.n_slabs = 0u;
         pcmd.tx_id = engine->alloc_kv_vmm_tx_id();
         pcmd.flags = 0u;
