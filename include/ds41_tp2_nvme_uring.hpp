@@ -49,6 +49,7 @@
 #include <string>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 namespace ds41::tp2 {
@@ -2131,7 +2132,7 @@ public:
             uint32_t w2_rem       = w2_real;
             uint32_t pad_rem      = combined_pad;
             uint32_t late_pads    = 0u;
-            uint32_t uneven       = 0u; // commands left over the last multiple of eight, at the last look
+            uint32_t uneven       = 0u; // commands over a multiple of eight at the last look
             uint32_t large_rem    = 0u; // reads of more than one command that have not landed
             bool     landed       = false;
             uint64_t verified_bytes = 0ULL;
@@ -2164,8 +2165,9 @@ public:
                 return true;
             };
 
-            // A group of eight has just landed. If the commands that are left do not end with a full group, pads fill the
-            // last one. One off is often a command that landed while the thread was looking: that counts the second time.
+            // Commands have just landed. If the same number is left over a multiple of eight as at the last look, a full group
+            // has landed and the last one will not be full: pads fill it. On a drive that reports every command by itself
+            // the number changes with each of them, and no pads go out.
             const auto refill_groups = [&]() {
                 const uint32_t left = reads_inflight + pad_rem;
                 if (!shaped || large_rem > 0u || sent < combined_sqes || left > kReadTailCommands || left < kReadTailLeast ||
@@ -2173,9 +2175,7 @@ public:
                     return true;
                 }
                 const uint32_t over = left % kIrqModulus;
-                const bool     sure = over == uneven || (over > 1u && over + 1u < kIrqModulus);
-                uneven = over;
-                if (over == 0u || !sure) return true;
+                if (over == 0u || over != std::exchange(uneven, over)) return true;
                 wave_scratch_.assign(kIrqModulus - over, irq_pad(pad_buf_ptr_, pad_buf_index_));
                 if (!backend_->submit_sqes(wave_scratch_.data(), kIrqModulus - over, fault)) {
                     arb_guard.release_all();

@@ -27,6 +27,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include <unistd.h>
@@ -927,6 +928,8 @@ public:
     Order    order    = Order::Fifo;
     Fault    fault    = Fault::None;
     uint32_t fault_at = 0u; // number of the read, in the order of submission
+    Fault    pad_fault = Fault::None;
+    bool     lose_read = false, lose_pad = false; // read `fault_at`, or every pad, never lands
     uint64_t hold_off = UINT64_MAX; // the read of this file offset lands after all others
 
     uint32_t reads = 0u, pads = 0u, submits = 0u, landed = 0u, cancels = 0u;
@@ -967,7 +970,15 @@ public:
             out_fault = NvmeFaultCode::Timeout;
             return false;
         }
-        while (out.size() < want) land(out);
+        while (out.size() < want) {
+            const auto lost = [&](const Entry& e) { return e.sqe.is_pad ? lose_pad : lose_read && e.number == fault_at; };
+            if (std::all_of(queue_.begin(), queue_.end(), lost)) { // only what never comes is left
+                out_fault = NvmeFaultCode::Timeout;
+                return false;
+            }
+            while (lost(queue_.front())) std::rotate(queue_.begin(), queue_.begin() + 1, queue_.end());
+            land(out);
+        }
         return true;
     }
     bool poll_cqes(uint32_t max_count, std::vector<UringCqe>& out, NvmeFaultCode& out_fault) override {
@@ -987,7 +998,11 @@ private:
         const Entry e = queue_[at];
         queue_.erase(queue_.begin() + static_cast<std::ptrdiff_t>(at));
         UringCqe cqe{e.sqe.user_data, static_cast<int32_t>(e.sqe.len)};
-        if (!e.sqe.is_pad) {
+        if (e.sqe.is_pad) {
+            if (pad_fault == Fault::Eio) cqe.res = -EIO;
+            if (pad_fault == Fault::Cancelled) cqe.res = -ECANCELED;
+            if (pad_fault == Fault::Short) cqe.res = 512;
+        } else {
             inflight_bytes -= e.sqe.len;
             ++landed;
             const bool bad = fault != Fault::None && e.number == fault_at;
@@ -1011,6 +1026,7 @@ private:
 class GroupingDrive final : public INvmeUringBackend {
 public:
     uint32_t pause_at = UINT32_MAX;
+    uint32_t group    = kIrqModulus; // 1: a drive that reports every command by itself
     double   last_read_done = 0., last_read_seen = 0.;
     uint32_t pads = 0u, commands = 0u;
     std::vector<uint32_t> batches; // requests per submission
@@ -1044,7 +1060,7 @@ public:
             if (queue_.empty()) { fault = NvmeFaultCode::Timeout; return false; }
             uint32_t n = 0u;
             double first = 0., seen = 0.;
-            for (; n < std::min<size_t>(queue_.size(), kIrqModulus); ++n) {
+            for (; n < std::min<size_t>(queue_.size(), group); ++n) {
                 double next = std::max(now_, ready_) + (queue_[n].pad ? 1. : 10.);
                 if (commands == pause_at) next += 170.;
                 if (n > 0u && next > first + 100.) break;
@@ -1053,7 +1069,7 @@ public:
                 if (n == 0u) first = next;
                 if (!queue_[n].pad) last_read_done = next;
             }
-            seen = n == kIrqModulus ? ready_ : first + 100.;
+            seen = n == group ? ready_ : first + 100.;
             for (uint32_t i = 0u; i < n; ++i) {
                 if (!queue_.front().pad) last_read_seen = seen;
                 if (queue_.front().last) out.push_back(queue_.front().cqe);
@@ -1246,6 +1262,16 @@ void test_suite_5_read_window() {
             }
             URING_CHECK(refilled[0] == 0u && late[0] > 0u);
             URING_CHECK(refilled[1] > 0u && late[1] == 0u);
+            Tp2NvmeEngineConfig cfg{};
+            cfg.align_bytes = kAlignedReadBytes;
+            Run r;
+            start(r, n, slot, true, cfg);
+            r.eng.shutdown();
+            auto drive = std::make_unique<GroupingDrive>();
+            drive->group = 1u;
+            URING_CHECK(r.eng.init(cfg, std::move(drive), bufs, 1u, pad.data(), -1, -1, &r.arb));
+            URING_CHECK(r.read() && r.eng.stats().late_pad_reads == 0u);
+            r.check_all_read();
         }
     }
 
@@ -1286,6 +1312,51 @@ void test_suite_5_read_window() {
                 URING_CHECK(r.w13_calls == (order == Order::Fifo ? (at >= 8u ? 1 : 0) : r.w13_calls));
                 URING_CHECK(r.arb.total_inflight_bytes() == 0ULL && !r.arb.is_expert_demand_active());
                 URING_CHECK(!r.read()); // and it stays closed
+            }
+        }
+    }
+
+    // The same for aligned reads: a bad or lost read among the first MiB, the rest or the small ones at the end, and a bad
+    // or lost pad, end as they do without the switch. The bytes of a pad are not used, so a bad one changes nothing.
+    for (const uint64_t slot : {kW1Slot, kW2Slot}) {
+        for (const uint32_t n : {1u, 3u, 8u}) {
+            const auto run = [&](uint32_t align, Fault fault, bool lose_read, uint32_t at, Fault pad_fault, bool lose_pad) {
+                Tp2NvmeEngineConfig cfg{};
+                cfg.align_bytes = align;
+                Run r;
+                start(r, n, slot, true, cfg);
+                r.drive->fault     = fault;
+                r.drive->fault_at  = at;
+                r.drive->pad_fault = pad_fault;
+                r.drive->lose_read = lose_read;
+                r.drive->lose_pad  = lose_pad;
+                const bool ok = r.read();
+                URING_CHECK(ok == !r.eng.is_faulted() && r.arb.total_inflight_bytes() == 0ULL && !r.arb.is_expert_demand_active());
+                if (ok) r.check_all_read();
+                else URING_CHECK(!r.read() && r.drive->cancels >= 1u);
+                return std::make_tuple(ok, r.eng.last_fault_code(), r.drive->reads, r.drive->pads);
+            };
+            const auto same = [](const auto& a, const auto& b) { return std::get<0>(a) == std::get<0>(b) && std::get<1>(a) == std::get<1>(b); };
+            const uint32_t today = std::get<2>(run(0u, Fault::None, false, 0u, Fault::None, false));
+            const auto     good  = run(kAlignedReadBytes, Fault::None, false, 0u, Fault::None, false);
+            const uint32_t reads = std::get<2>(good);
+            URING_CHECK(std::get<0>(good) && today == 2u * n && reads > today);
+            for (uint32_t at = 0u; at < reads; at += at < 4u || at + 4u > reads ? 1u : 3u) {
+                for (const Fault fault : {Fault::Eio, Fault::Cancelled, Fault::Short, Fault::Foreign}) {
+                    const auto got = run(kAlignedReadBytes, fault, false, at, Fault::None, false);
+                    URING_CHECK(!std::get<0>(got) && same(got, run(0u, fault, false, at % today, Fault::None, false)));
+                }
+                const auto got = run(kAlignedReadBytes, Fault::None, true, at, Fault::None, false);
+                URING_CHECK(!std::get<0>(got) && std::get<1>(got) == NvmeFaultCode::Timeout);
+                URING_CHECK(same(got, run(0u, Fault::None, true, at % today, Fault::None, false)));
+            }
+            for (const Fault fault : {Fault::Eio, Fault::Cancelled, Fault::Short}) {
+                URING_CHECK(std::get<0>(run(0u, Fault::None, false, 0u, fault, false)));
+                URING_CHECK(std::get<0>(run(kAlignedReadBytes, Fault::None, false, 0u, fault, false)));
+            }
+            for (const uint32_t align : {0u, kAlignedReadBytes}) { // eight experts of one node need no pad today
+                const auto lost = run(align, Fault::None, false, 0u, Fault::None, true);
+                URING_CHECK(std::get<1>(lost) == (std::get<3>(lost) > 0u ? NvmeFaultCode::Timeout : NvmeFaultCode::None));
             }
         }
     }
