@@ -2654,6 +2654,7 @@ impl EngineDriver {
             m.completed_ok + m.completed_cancelled + m.completed_error
         };
         let has_images = !images.is_empty();
+        let need = prompt_ids.len() as u64 + params.max_tokens.max(0) as u64;
         let mut wait = GenerationWait::with_deadline(deadline, disconnected);
         let mut waited: Option<Instant> = None;
         let mut alone = false;
@@ -2662,6 +2663,9 @@ impl EngineDriver {
             let (rx, reserve, reply) =
                 self.submit_once_wait(params, prompt_ids, images, opts, grammar.clone(), Some((deadline, disconnected)))?;
             let refused = matches!(reply.rc, ffi::DS41_ERR_ADMISSION | ffi::DS41_ERR_OOM_FLOOR);
+            if refused && need > u64::from(self.kv_pool_tokens) {
+                return Err(GenerationError::NeverFits { need, pool: self.kv_pool_tokens });
+            }
             let idle = self.metrics().active_slots == 0;
             if !refused || !has_images || (idle && alone) {
                 if let (Some(t0), false) = (waited, refused) {
@@ -2795,7 +2799,8 @@ impl EngineDriver {
                 | GenerationError::NumericalFault(_)
                 | GenerationError::GrammarFault
                 | GenerationError::ImageFault
-                | GenerationError::ImageMemory => RequestOutcome::Error,
+                | GenerationError::ImageMemory
+                    | GenerationError::NeverFits { .. } => RequestOutcome::Error,
             };
             self.frontend_metrics
                 .record_completed(outcome, submitted_at.elapsed());
@@ -3401,6 +3406,9 @@ fn driver_loop(
                         &mut faulted_rc, &mut idle_tick, &mut zero_drain_streak,
                     ));
                 }
+            }
+            if matches!(rc, ffi::DS41_ERR_ADMISSION | ffi::DS41_ERR_OOM_FLOOR) {
+                cached_metrics.refresh(&engine); // `submit_when_room` waits only while something else runs
             }
             let send_err = job
                 .reply_rc
@@ -4040,7 +4048,8 @@ impl EngineBackend for EngineDriver {
                     | GenerationError::NumericalFault(_)
                     | GenerationError::GrammarFault
                     | GenerationError::ImageFault
-                    | GenerationError::ImageMemory => RequestOutcome::Error,
+                    | GenerationError::ImageMemory
+                    | GenerationError::NeverFits { .. } => RequestOutcome::Error,
                 };
                 self.frontend_metrics
                     .record_completed(outcome, submitted_at.elapsed());
@@ -4161,7 +4170,8 @@ impl EngineBackend for EngineDriver {
                     | GenerationError::NumericalFault(_)
                     | GenerationError::GrammarFault
                     | GenerationError::ImageFault
-                    | GenerationError::ImageMemory => RequestOutcome::Error,
+                    | GenerationError::ImageMemory
+                    | GenerationError::NeverFits { .. } => RequestOutcome::Error,
                 };
                 self.frontend_metrics
                     .record_completed(outcome, submitted_at.elapsed());
@@ -4488,6 +4498,8 @@ enum GenerationError {
     ImageFault,
     /// There was no free memory for the images when their turn came.
     ImageMemory,
+    /// Prompt and answer need more context than the server has for all conversations together.
+    NeverFits { need: u64, pool: u32 },
 }
 
 /// `finish_reason` of a request the engine quarantined (include/ds41_numeric_guard.hpp).
@@ -4509,15 +4521,24 @@ impl GenerationError {
             Self::GrammarFault => "grammar_fault",
             Self::ImageFault => "image_error",
             Self::ImageMemory => "overloaded",
+            Self::NeverFits { .. } => "context_length_exceeded",
         }
     }
 
     /// HTTP status and Anthropic error type.
     fn status(&self) -> (&'static str, &'static str) {
         match self {
-            Self::ImageFault => ("400 Bad Request", "invalid_request_error"),
+            Self::ImageFault | Self::NeverFits { .. } => ("400 Bad Request", "invalid_request_error"),
             Self::ImageMemory => ("503 Service Unavailable", "overloaded_error"),
             _ => ("500 Internal Server Error", "api_error"),
+        }
+    }
+
+    /// HTTP status of a request that ended before the engine took it.
+    fn submit_status(&self) -> &'static str {
+        match self {
+            Self::NeverFits { .. } => self.status().0,
+            _ => "504 Gateway Timeout",
         }
     }
 
@@ -4538,6 +4559,9 @@ impl GenerationError {
             Self::ImageMemory => {
                 "not enough free memory for the images of this request right now, try again in a minute".to_string()
             }
+            Self::NeverFits { need, pool } => format!(
+                "prompt and max_tokens need {need} tokens of context, this server has {pool} for all conversations together"
+            ),
             Self::EngineError(rc) => format!("engine step failed (rc={rc})"),
             Self::TimedOut => "generation timed out before completion".to_string(),
             Self::Cancelled => "generation cancelled".to_string(),
@@ -5524,7 +5548,7 @@ fn submit_chat_cancellable<'a, B: EngineBackend>(
                     json_escape(&other.message()),
                     other.code()
                 );
-                Some(http_json_error("504 Gateway Timeout", &msg))
+                Some(http_json_error(other.submit_status(), &msg))
             }
         })
 }
@@ -5759,8 +5783,9 @@ fn submit_failure_anthropic(error: GenerationError) -> Option<String> {
         GenerationError::Disconnected | GenerationError::Cancelled | GenerationError::EngineError(ffi::DS41_ERR_CANCELLED) => None,
         GenerationError::EngineError(rc) => Some(submit_error_anthropic(rc)),
         other => {
-            let msg = format!(r#"{{"type":"error","error":{{"type":"api_error","message":"{}"}}}}"#, json_escape(&other.message()));
-            Some(http_json_error("500 Internal Server Error", &msg))
+            let (status, kind) = other.status();
+            let msg = format!(r#"{{"type":"error","error":{{"type":"{kind}","message":"{}"}}}}"#, json_escape(&other.message()));
+            Some(http_json_error(status, &msg))
         }
     }
 }
@@ -6092,6 +6117,8 @@ thread_local! {
     static TEST_KEEPALIVE_MS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
+const SSE_HEADER: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n";
+
 /// OpenAI-compatible streams: an SSE comment line, ignored by SSE parsers.
 const OPENAI_SSE_KEEPALIVE: &str = ": keepalive\n\n";
 /// Anthropic streams: the documented `ping` event.
@@ -6113,6 +6140,59 @@ fn write_sse_frame(tcp: &mut impl Write, frame: &str) -> std::io::Result<()> {
         }
     }
     tcp.flush()
+}
+
+/// The start of a stream whose request may wait for its turn: after the first keepalive interval the client gets the
+/// header and from then on a comment line now and then, so it does not give up.
+struct EarlyStream<'a, W: Write> {
+    tcp: std::cell::RefCell<&'a mut W>,
+    every: Option<Duration>,
+    next: std::cell::Cell<Instant>,
+    open: std::cell::Cell<bool>,
+    disconnected: &'a dyn Fn() -> bool,
+}
+
+impl<'a, W: Write> EarlyStream<'a, W> {
+    fn new(tcp: &'a mut W, may_wait: bool, disconnected: &'a dyn Fn() -> bool) -> Self {
+        let every = sse_keepalive_interval().filter(|_| may_wait);
+        Self {
+            tcp: std::cell::RefCell::new(tcp),
+            every,
+            next: std::cell::Cell::new(Instant::now() + every.unwrap_or_default()),
+            open: std::cell::Cell::new(false),
+            disconnected,
+        }
+    }
+
+    /// Called while the request waits. True if the client is gone.
+    fn poll(&self) -> bool {
+        if (self.disconnected)() {
+            return true;
+        }
+        let Some(every) = self.every else { return false };
+        if Instant::now() < self.next.get() {
+            return false;
+        }
+        self.next.set(Instant::now() + every);
+        let header = if self.open.replace(true) { "" } else { SSE_HEADER };
+        write_sse_frame(&mut **self.tcp.borrow_mut(), &format!("{header}{OPENAI_SSE_KEEPALIVE}")).is_err()
+    }
+
+    /// What is still to be sent of the header.
+    fn header(self) -> &'static str {
+        if self.open.get() { "" } else { SSE_HEADER }
+    }
+
+    /// The request was refused: `response` is a whole HTTP response, or its body becomes the last event of the open stream.
+    fn refuse(self, response: &str) {
+        let tcp = self.tcp.into_inner();
+        if self.open.get() {
+            let body = response.split_once("\r\n\r\n").map_or(response, |(_, body)| body);
+            let _ = write_sse_frame(tcp, &format!("event: error\ndata: {body}\n\n"));
+        } else {
+            let _ = tcp.write_all(response.as_bytes());
+        }
+    }
 }
 
 fn write_sse_error(tcp: &mut impl Write, error: GenerationError) {
@@ -6265,6 +6345,7 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
     let prompt_len = prompt_ids.len();
     let submitted = trace_start.map(|_| Instant::now());
     let mut first_step = None;
+    let early = EarlyStream::new(tcp, !images.is_empty(), disconnected);
     let mut stream = match submit_chat_cancellable(
         backend,
         &root,
@@ -6274,19 +6355,16 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
         opts,
         grammar,
         generation_timeout(true),
-        disconnected,
+        &|| early.poll(),
     ) {
         Ok(s) => s,
-        Err(Some(resp)) => {
-            let _ = tcp.write_all(resp.as_bytes());
-            return;
-        }
+        Err(Some(resp)) => return early.refuse(&resp),
         Err(None) => return,
     };
     drop(root);
     stream.set_streaming();
 
-    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n";
+    let hdr = early.header();
     if write_sse_frame(tcp, hdr).is_err() {
         stream.cancel();
         return;
@@ -6642,6 +6720,7 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
         flags: resolved_model.glp_flag,
         ..Default::default()
     };
+    let early = EarlyStream::new(tcp, !images.is_empty(), disconnected);
     let submit_res = backend
         .submit_request_full_cancellable(
             &params,
@@ -6650,13 +6729,13 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
             submit_opts,
             None,
             generation_timeout(true),
-            disconnected,
+            &|| early.poll(),
         );
     let mut stream = match submit_res {
         Ok(s) => s,
         Err(error) => {
             if let Some(resp) = submit_failure_anthropic(error) {
-                let _ = tcp.write_all(resp.as_bytes());
+                early.refuse(&resp);
             }
             return;
         }
@@ -6666,9 +6745,9 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
     let msg_id = format!("msg_ds41_{req_id}");
     let model_esc = json_escape(&resolved_model.anthropic_model_id);
     let input_usage = anthropic_input_usage_fields(prompt_len, cached_prompt_tokens(stream.prefix(), prompt_len));
+    let hdr = early.header();
     let hdr = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n\
-         event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"{msg_id}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"{model_esc}\",\"content\":[],\"usage\":{{{input_usage},\"output_tokens\":0}}}}}}\n\n"
+        "{hdr}event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"{msg_id}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"{model_esc}\",\"content\":[],\"usage\":{{{input_usage},\"output_tokens\":0}}}}}}\n\n"
     );
     if write_sse_frame(tcp, &hdr).is_err() {
         stream.cancel();
@@ -7699,7 +7778,7 @@ fn serve_parsed_openai_completions_live<B: EngineBackend>(
                 json_escape(&error.message()),
                 error.code()
             );
-            let _ = tcp.write_all(http_json_error("504 Gateway Timeout", &msg).as_bytes());
+            let _ = tcp.write_all(http_json_error(error.submit_status(), &msg).as_bytes());
             return;
         }
     };
@@ -7766,8 +7845,7 @@ fn serve_parsed_openai_completions_live<B: EngineBackend>(
     }
 
     stream.set_streaming();
-    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n";
-    if write_sse_frame(tcp, hdr).is_err() {
+    if write_sse_frame(tcp, SSE_HEADER).is_err() {
         stream.cancel();
         return;
     }
@@ -12069,6 +12147,93 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             engine.step(&mut std::array::from_fn::<_, 8, _>(|_| ffi::Ds41StepToken::default())).unwrap();
             assert_eq!(waiting.join().unwrap().unwrap(), 3);
         });
+        driver.shutdown();
+    }
+
+    /// (path, body) of the same request with one image on every endpoint.
+    fn image_calls(tag: &str, stream: bool) -> [(&'static str, String); 3] {
+        let url = tagged_png_url(tag);
+        let data = url.split_once("base64,").unwrap().1;
+        let user = |parts: String| format!(r#"[{{"role":"user","content":[{parts}]}}]"#);
+        let head = format!(r#""model":"m","temperature":0,"stream":{stream}"#);
+        [
+            ("/v1/chat/completions", format!(r#"{{{head},"max_tokens":4,"messages":{}}}"#,
+                user(format!(r#"{{"type":"image_url","image_url":{{"url":"{url}"}}}}"#)))),
+            ("/v1/messages", format!(r#"{{{head},"max_tokens":4,"messages":{}}}"#,
+                user(format!(r#"{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{data}"}}}}"#)))),
+            ("/v1/responses", format!(r#"{{{head},"max_output_tokens":4,"input":{}}}"#,
+                user(format!(r#"{{"type":"input_image","image_url":"{url}"}}"#)))),
+        ]
+    }
+
+    fn call(driver: &EngineDriver, path: &str, body: &str, disconnected: &dyn Fn() -> bool) -> String {
+        let req = format!("POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        let mut out = Vec::new();
+        serve_owned_http_request(driver, default_fallback_tokenizer(), false, req, &mut out, disconnected);
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn a_stream_that_waits_for_its_turn_stays_alive() {
+        let (engine, driver) = vision_driver(1);
+        let take_slot = || assert_eq!(engine.submit(&short_req(900, 1), &[7, 8, 9]), ffi::DS41_OK);
+        let free_slot = || {
+            assert_eq!(engine.cancel(900), ffi::DS41_OK);
+            engine.step(&mut std::array::from_fn::<_, 8, _>(|_| ffi::Ds41StepToken::default())).unwrap();
+        };
+        for (path, body) in image_calls("alive", true) {
+            take_slot();
+            let raw = std::thread::scope(|s| {
+                let waiting = s.spawn(|| with_keepalive_ms(Some(300), || call(&driver, path, &body, &|| false)));
+                std::thread::sleep(Duration::from_millis(1500));
+                assert!(!waiting.is_finished());
+                free_slot();
+                waiting.join().unwrap()
+            });
+            assert!(raw.starts_with(&format!("{SSE_HEADER}{OPENAI_SSE_KEEPALIVE}{OPENAI_SSE_KEEPALIVE}")), "{path}: {raw}");
+            assert_eq!(raw.matches("HTTP/1.1").count(), 1, "{path}: {raw}");
+            assert!(raw.contains("[DONE]") || raw.contains("message_stop") || raw.contains("response.incomplete"), "{path}: {raw}");
+            // With room there is nothing in front of the first event, and without a stream there is no early answer.
+            let raw = with_keepalive_ms(Some(60_000), || call(&driver, path, &body, &|| false));
+            assert!(raw.starts_with(SSE_HEADER) && !raw.contains(OPENAI_SSE_KEEPALIVE), "{path}: {raw}");
+        }
+        for (path, body) in image_calls("alive", false) {
+            take_slot();
+            TEST_TIMEOUT_OVERRIDE.with(|c| c.set(Some(Duration::from_millis(900))));
+            let raw = with_keepalive_ms(Some(100), || call(&driver, path, &body, &|| false));
+            assert!(raw.starts_with("HTTP/1.1 50") && raw.contains("timed out") && !raw.contains("keepalive"), "{path}: {raw}");
+            free_slot();
+        }
+        // The time limit ends an open stream with an error event.
+        for (path, body) in image_calls("alive", true) {
+            take_slot();
+            let raw = with_keepalive_ms(Some(100), || call(&driver, path, &body, &|| false));
+            assert!(raw.starts_with(SSE_HEADER) && raw.matches("HTTP/1.1").count() == 1, "{path}: {raw}");
+            let (_, event) = raw.split_once("event: error\ndata: ").unwrap_or_else(|| panic!("{path}: {raw}"));
+            let error = parse_json(event.trim_end()).unwrap();
+            assert!(error.get("error").and_then(|e| e.get("message")).is_some(), "{path}: {raw}");
+            free_slot();
+        }
+        TEST_TIMEOUT_OVERRIDE.with(|c| c.set(None));
+        driver.shutdown();
+    }
+
+    /// More context than the server has for all conversations: no wait and no "try again".
+    #[test]
+    fn a_request_that_never_fits_is_a_client_error() {
+        let cfg = ffi::EngineLoadConfig { max_slots: 1, enable_vision: true, kv_pool_tokens: 8, ..Default::default() };
+        let engine = Arc::new(ffi::LoadedEngine::load_with_cfg(default_lib_path(), &cfg).unwrap());
+        vision_cache::global().activate(b"test-weights");
+        let driver = EngineDriver::with_coalesce_us(Arc::clone(&engine), 0);
+        assert_eq!(engine.submit(&short_req(900, 1), &[7, 8, 9]), ffi::DS41_OK);
+        for stream in [false, true] {
+            for (path, body) in image_calls("never", stream) {
+                let raw = call(&driver, path, &body, &|| false);
+                assert!(raw.starts_with("HTTP/1.1 400"), "{path}: {raw}");
+                assert!(raw.contains("tokens of context, this server has 8 for all conversations"), "{path}: {raw}");
+                assert!(raw.contains("invalid_request_error") || path == "/v1/chat/completions", "{path}: {raw}");
+            }
+        }
         driver.shutdown();
     }
 

@@ -25,7 +25,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MODEL: &str = "deepseek-v4.1-flash-1214";
 const ROUTE: &str = "/v1/responses";
-const SSE_HEADER: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n";
 
 static STORE: OnceLock<ResponseStore> = OnceLock::new();
 
@@ -1293,6 +1292,7 @@ fn create<B: EngineBackend>(
     let mut envelope = Envelope::new(&request, &params)?;
     let mut out = Output::new(&request)?;
     let mut usage = Usage { input: prompt.len(), ..Usage::default() };
+    let early = crate::EarlyStream::new(writer, request.stream && !images.is_empty(), disconnected);
     let mut stream = match backend.submit_request_full_cancellable(
         &params,
         prompt,
@@ -1300,30 +1300,31 @@ fn create<B: EngineBackend>(
         submit_opts,
         grammar,
         crate::generation_timeout(request.stream),
-        disconnected,
+        &|| early.poll(),
     ) {
         Ok(s) => s,
         Err(GenerationError::Disconnected) => return Ok(()),
-        Err(GenerationError::EngineError(rc)) => {
-            eprintln!("ds41-serve submit failed: rc={rc} req={} prompt_len={} (responses)", params.request_id, usage.input);
-            return Err(submit_error(rc));
-        }
-        Err(other) => {
-            return Err(error(
-                "504 Gateway Timeout",
-                "server_error",
-                None,
-                Some(other.code()),
-                &other.message(),
-            ));
+        Err(e) => {
+            early.refuse(&match e {
+                GenerationError::EngineError(rc) => {
+                    eprintln!("ds41-serve submit failed: rc={rc} req={} prompt_len={} (responses)", params.request_id, usage.input);
+                    submit_error(rc)
+                }
+                GenerationError::NeverFits { .. } => {
+                    error(e.submit_status(), "invalid_request_error", None, Some(e.code()), &e.message())
+                }
+                e => error(e.submit_status(), "server_error", None, Some(e.code()), &e.message()),
+            });
+            return Ok(());
         }
     };
+    let header = early.header();
     usage.cached = crate::cached_prompt_tokens(stream.prefix(), usage.input);
 
     if request.stream {
         stream.set_streaming();
         let initial = envelope.render(Status::InProgress, &[], None);
-        out.frames.push_str(SSE_HEADER);
+        out.frames.push_str(header);
         out.event("response.created", format_args!("\"response\":{initial}"));
         out.event("response.in_progress", format_args!("\"response\":{initial}"));
         if crate::write_sse_frame(writer, &out.frames).is_err() {
