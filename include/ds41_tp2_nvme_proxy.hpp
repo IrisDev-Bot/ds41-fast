@@ -123,6 +123,7 @@ enum DoorbellFlags : uint32_t {
     DOORBELL_FLAG_LRU_ONLY         = kTp2DoorbellFlagLruOnly,
     DOORBELL_FLAG_ROLE_MAJOR_SPLIT = kTp2DoorbellFlagRoleMajorSplit,
     DOORBELL_FLAG_EARLY_PROMOTE    = kTp2DoorbellFlagEarlyPromote,
+    DOORBELL_FLAG_RECORDS_TAKEN    = kTp2DoorbellFlagRecordsTaken,
 };
 
 using PromotionRecord  = Tp2PromotionRecord;
@@ -1467,8 +1468,10 @@ private:
         }
 
         // Before overwriting `doorbell_->out_promotions[]`, ensure the GPU has finished
-        // reading the previous cold request's promotion records!
-        if (mode_a && last_promo_seq_ != 0ULL && !wait_promo_done_locked(last_promo_seq_)) {
+        // reading the previous cold request's promotion records! With DS41_TP2_PROMO_IN_WAIT it has, but it still needs the
+        // buffers: the waits below cover each one that is used again.
+        const bool records_free = (req_slot.flags & DOORBELL_FLAG_RECORDS_TAKEN) != 0u;
+        if (mode_a && last_promo_seq_ != 0ULL && !records_free && !wait_promo_done_locked(last_promo_seq_)) {
             reject(NvmeFaultCode::Aborted);
             return;
         }

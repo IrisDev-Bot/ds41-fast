@@ -7,7 +7,7 @@
 //
 //   bench_split_moe_decode_gpu [--width 1152|2304] [--reps N] [--rows 2,3,4,5] [--experts 10,13,16,19] [--cold N]
 //                              [--pool SLOTS] [--shared N] [--only TEXT] [--miss LAYERS] [--drive W13_US,W2_US] [--eager 1] [--side 1|2] [--pieces 5,13]
-//                              [--mix STEPS]
+//                              [--mix STEPS] [--attention MB]
 //
 // "stream N" is DS41_TP2_DECODE_STREAM=N. --pool 1 leaves the weights in the L2 and so shows the arithmetic alone.
 // "pieces N" runs the same rows in passes of at most N rows: a row must not depend on how many others run beside it.
@@ -20,7 +20,11 @@
 // stream beside the top-6 CSR, the split and the experts, as in the engine. --side 1: all of it beside the split. In both
 // cases it is part of the output. "doorbell first" (--side 2): the router alone in front of the split, the whole shared
 // expert behind it (DS41_OFFLOAD_DOORBELL_FIRST), also together with the two streams, with promotions that run on into
-// the next layer, and with the direct send ("X7", again with one more copy). Above 32 rows these arms take the common grid, as the engine does.
+// the next layer, with the direct send ("X7", again with one more copy), and with the last half of the promotions held
+// back for the next layer that misses experts ("X8", DS41_TP2_PROMO_IN_WAIT). Above 32 rows these arms take the common grid, as the engine does.
+//
+// --attention MB: behind the sum of each layer the main stream reads that much from RAM, as the attention does. Without it
+// the promotions of a layer have only the router of the next one beside them.
 //
 // --mix N: then N steps, each with another row count and any of the X arms, on the scratch memory and counters that the
 // step before has left. In the engine too the row counts share them: a step of 39 rows and the grid can stand between
@@ -207,7 +211,7 @@ template <int kI>
 static int run(int argc, char** argv) {
     constexpr tp2::CompactSlotLayout kSlot = tp2::compact_slot_layout(kI);
     constexpr size_t kRaw = kSlot.raw.slot_bytes;
-    int reps = 15, cold = 0, shared = 0, miss = kLayers, w13_us = -1, w2_us = 0, eager = 0, beside = 0, mix = 0, pool = kI == 1152 ? 520 : 300;
+    int reps = 15, cold = 0, shared = 0, miss = kLayers, w13_us = -1, w2_us = 0, eager = 0, beside = 0, mix = 0, attention = 0, pool = kI == 1152 ? 520 : 300;
     std::vector<int> rows_list = {2, 3, 4, 5}, u_list = {10, 13, 16, 19}, pieces = {5, 13};
     std::string only;
     auto ints = [](const char* s) { std::vector<int> v; for (const char* p = s; *p;) { v.push_back(std::atoi(p)); while (*p && *p != ',') ++p; if (*p) ++p; } return v; };
@@ -223,6 +227,7 @@ static int run(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--miss")) miss = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--side")) beside = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--mix")) mix = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--attention")) attention = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--eager")) eager = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--drive")) { const auto v = ints(argv[++i]); w13_us = v.at(0); w2_us = v.at(1); }
     }
@@ -286,7 +291,7 @@ static int run(int argc, char** argv) {
     std::vector<int>  victim_kind(kVictims, -1);
     std::thread proxy([&] {
         using clk = std::chrono::steady_clock;
-        uint64_t seen = 0, last = 0;
+        uint64_t seen = 0, last = 0, before_last = 0;
         int      stage = 0, victim = 0;
         while (drive && !stop.load()) {
             if (seen >= __atomic_load_n(&db->req_seq, __ATOMIC_ACQUIRE)) continue;
@@ -294,7 +299,8 @@ static int run(int argc, char** argv) {
             ++seen;
             const tp2::Tp2DoorbellSlot q = db->slots[seen & tp2::kTp2DoorbellRingMask];
             if (q.num_nvme_misses != 0) {
-                while (__atomic_load_n(&db->promo_done_seq, __ATOMIC_ACQUIRE) < last && !stop.load()) {}
+                const bool taken = (q.flags & tp2::kTp2DoorbellFlagRecordsTaken) != 0; // then the last one may still need its places
+                while (__atomic_load_n(&db->promo_done_seq, __ATOMIC_ACQUIRE) < (taken ? before_last : last) && !stop.load()) {}
                 std::vector<std::pair<int, int>> in; // staging slot, kind
                 int spare = kStage - static_cast<int>(q.num_nvme_misses); // a place serves one expert of a layer
                 for (int e = 0; e < kE; ++e) {
@@ -315,6 +321,7 @@ static int run(int argc, char** argv) {
                     __atomic_store_n(h_tables + (kLayers + q.layer) * kE + e, src, __ATOMIC_RELEASE);
                 }
                 db->out_num_promotions = static_cast<uint32_t>(std::min(in.size(), static_cast<size_t>(kVictims)));
+                before_last = last;
                 last = db->out_promo_seq = seen;
                 if (early) db->early_promo_seq = seen;
                 const auto land = [&](int us, size_t from, size_t to) {
@@ -406,6 +413,19 @@ static int run(int argc, char** argv) {
         auto &d_wait = buf.same<uint32_t>("wait", 1), &d_ctrs = buf.same<uint32_t>("ctrs", 16),
              &d_promo = buf.same<uint32_t>("promo", sp::kTp2PromoCtrWords), &d_sink = buf.same<uint32_t>("sink", 1);
         auto& d_orders = buf.same<sp::PromoOrders>("orders", 1);
+        auto& d_slot_ids = buf.same<int32_t>("slot_ids", kLayers * kE);
+        constexpr int kAttnParts = 16; // the experts of the pool that a layer reads for --attention
+        auto& d_attn = buf.same<const uint8_t*>("attn", kLayers * kAttnParts);
+        auto &d_attn_ids = buf.same<int32_t>("attn_ids", kAttnParts), &d_attn_n = buf.same<int32_t>("attn_n", 1);
+        auto& d_attn_ctr = buf.same<uint32_t>("attn_ctr", kLayers);
+        {
+            std::vector<const uint8_t*> at(d_attn.n);
+            for (size_t i = 0; i < at.size(); ++i) at[i] = tp2::make_slot_ref(pool_base + (pool - 1 - static_cast<int>(i) % pool) * kSlot.stride_bytes, true);
+            std::vector<int32_t> ids(kAttnParts);
+            for (int i = 0; i < kAttnParts; ++i) ids[i] = i;
+            d_attn.up(at); d_attn_ids.up(ids); d_attn_n.up({kAttnParts});
+            d_attn_ctr.up(std::vector<uint32_t>(kLayers, 0u));
+        }
         auto &d_seq = buf.same<uint64_t>("seq", 1), &d_step = buf.same<uint64_t>("step", 1);
         d_seq.up({db->req_seq}); // the proxy goes on counting from the row count before
         {
@@ -478,12 +498,13 @@ static int run(int argc, char** argv) {
 
         struct Arm { std::string name; std::function<void(int, cudaStream_t)> layer; bool compare; };
         std::vector<Arm> arms;
+        int in_wait = 0; // DS41_TP2_PROMO_IN_WAIT, while an arm is captured
         auto csr_of = [&](int l, cudaStream_t st) {
             CK(sp::launch_tp2_split_hot_cold_csr(
                 cur->active.p + l * kE, cur->offs.p + l * (kE + 1), cur->rows.p + l * cur->np, cur->slot.p + l * cur->np, cur->nact.p + l,
                 h_tables + l * kE, h_tables + (kLayers + l) * kE, d_hot_ei.p, d_cold_ei.p, d_cold_eids.p,
                 d_nhot.p, d_ncold.p, d_nmiss.p, d_wait.p, nullptr, d_ctrs.p, db, d_seq.p, cur->m, static_cast<uint32_t>(l),
-                tp2::kTp2PhaseDecodeSplit, 0u, 1ull, true, st, h_fault, sp::decode_doorbell_flags(true, true, early ? 1 : 2, nullptr), 200000000u,
+                tp2::kTp2PhaseDecodeSplit, 0u, 1ull, true, st, h_fault, sp::decode_doorbell_flags(true, true, early ? 1 : 2, nullptr, in_wait != 0), 200000000u,
                 d_hot_act.p, d_step.p, nullptr, 0.0f, d_strip_ctrs.p));
         };
         auto combine = [&](int l, cudaStream_t st) {
@@ -514,12 +535,22 @@ static int run(int argc, char** argv) {
                 d_x.p + cur->m0 * kH, d_xs.p + cur->m0 * kKbH, cur->rows.p + l * cur->np, cur->rw.p + l * cur->np, cur->slot.p + l * cur->np, cur->offs.p + l * (kE + 1), cur->active.p + l * kE,
                 d_cold_ei.p, d_ncold.p, h_tables + (kLayers + l) * kE, d_act.p, d_sc.p, d_part.p, d_ctrs.p, db, d_seq.p, d_wait.p,
                 h_fault, cur->m, kH, kI, sms, st, 200000000u, nullptr, d_cold_eids.p, d_cold_act.p,
-                sp::Tp2EarlyPromote{d_promo.p, static_cast<uint32_t>(l), kBlob, early ? 16 : 0, d_orders.p}, stream));
+                sp::Tp2EarlyPromote{d_promo.p, static_cast<uint32_t>(l), kBlob, early ? 16 : 0, d_orders.p, in_wait == 2 && l < kLayers - 1}, stream));
         };
         auto promote = [&](int l, cudaStream_t st) {
             CK(sp::launch_tp2_promote_staging_to_resident(
                 db, d_seq.p, d_wait.p, h_fault, h_tables + l * kE, h_tables + (kLayers + l) * kE, d_promo.p, static_cast<uint32_t>(l), st, kBlob, 16,
-                nullptr, nullptr, d_cold_eids.p, d_ncold.p, d_act.p, cur->np * kI, d_sc.p, cur->np * (kI / 32), early, d_orders.p));
+                nullptr, nullptr, d_cold_eids.p, d_ncold.p, d_act.p, cur->np * kI, d_sc.p, cur->np * (kI / 32), early, d_orders.p, in_wait != 0));
+        };
+        auto promote_held = [&](bool pass_ends, cudaStream_t st) {
+            CK(sp::launch_tp2_promote_held(db, pass_ends ? nullptr : d_wait.p, h_fault, h_tables, d_slot_ids.p, d_promo.p, kBlob, 16, d_orders.p, st));
+        };
+        auto read_attention = [&](int l, cudaStream_t s) {
+            if (attention <= 0) return;
+            const size_t bytes = static_cast<size_t>(attention) * 1000000u / kAttnParts / 32768u * 32768u;
+            read_floor_kernel<<<sms * 4, 128, 0, s>>>(d_attn.p + l * kAttnParts, d_attn_ids.p, d_attn_n.p, 0u, bytes, d_attn_ctr.p + l, d_sink.p);
+            if (l == kLayers - 1) CK(cudaMemsetAsync(d_attn_ctr.p, 0, kLayers * sizeof(uint32_t), s));
+            CK(cudaPeekAtLastError());
         };
         auto rd = [&](int l, cudaStream_t st, size_t off, size_t bytes) {
             read_floor_kernel<<<sms * 4, 128, 0, st>>>(d_hot_act.p, cur->active.p + l * kE, cur->nact.p + l, off, bytes, d_ctrs.p, d_sink.p);
@@ -572,8 +603,9 @@ static int run(int argc, char** argv) {
         arms.push_back({"X2 two, cold first", [&](int l, cudaStream_t s) { begin(l, s); fork(s, side, 2); phase_b(l, side, true); phase_a(l, s, true); fork(side, s, 3); end(l, s); }, true});
         if (route) {
             // `two`: the cold experts on `side`. `late`: the promotions too, up to the split of the next layer (DS41_TP2_PROMO_STREAM).
-            const auto doorbell_first = [&](bool two, bool late, bool tx = false) {
-                return [&, two, late, tx](int l, cudaStream_t s) {
+            const auto doorbell_first = [&](bool two, bool late, bool tx = false, int hold = 0) {
+                return [&, two, late, tx, hold](int l, cudaStream_t s) {
+                    in_wait = hold;
                     const bool first = M <= ds41::tp3_rank2::kRouterMaxRows; // with more rows the engine keeps the grid of both
                     if (first) router_alone(l, s);
                     else       router_and_shared(l, s, aux);
@@ -581,13 +613,17 @@ static int run(int argc, char** argv) {
                     csr_of(l, s);
                     if (first) { fork(s, aux, 4); shared_expert(l, aux); CK(cudaEventRecord(ev[5], aux)); }
                     if (two) fork(s, side, 2);
+                    if (hold && l > 0) promote_held(false, side);
                     phase_a(l, s, true);
                     phase_b(l, two ? side : s, true);
                     if (two) fork(side, s, 3);
                     CK(cudaStreamWaitEvent(s, ev[5], 0));
-                    if (!late) { tail(l, s); return; }
+                    if (!late) { tail(l, s); read_attention(l, s); return; }
                     fork(s, side, 0); promote(l, side);
+                    if (hold && l == kLayers - 1) promote_held(true, side);
+                    in_wait = 0;
                     if (tx) combine_tx(l, s); else combine(l, s);
+                    read_attention(l, s);
                     if (l == kLayers - 1) fork(side, s, 6);
                 };
             };
@@ -595,6 +631,8 @@ static int run(int argc, char** argv) {
             arms.push_back({"X5 and two streams", doorbell_first(true, false), true});
             arms.push_back({"X6 and late promo", doorbell_first(true, true), true});
             arms.push_back({"X7 and direct send", doorbell_first(true, true, true), true});
+            arms.push_back({"X8 and held promo", doorbell_first(true, true, false, 1), true});
+            arms.push_back({"X8 held, 2", doorbell_first(true, true, false, 2), true});
         }
         if (!cold) arms.push_back({"X3 no cold launches", [&](int l, cudaStream_t s) { begin(l, s); phase_a(l, s, true); end(l, s); }, true});
         cudaEvent_t late;
