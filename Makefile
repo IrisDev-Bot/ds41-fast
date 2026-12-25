@@ -337,6 +337,9 @@ test-host: $(BUILD)/test_c1_tree_cost_v2_host
 $(BUILD)/test_prompt_lookup_host: tests/test_prompt_lookup_host.cpp include/ds41_prompt_lookup.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_prompt_lookup_host.cpp -o $@
 test-host: $(BUILD)/test_prompt_lookup_host
+$(BUILD)/test_edit_copy_host: tests/test_edit_copy_host.cpp include/ds41_edit_copy.hpp include/ds41_kv_layout.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) tests/test_edit_copy_host.cpp -o $@
+test-host: $(BUILD)/test_edit_copy_host
 
 $(BUILD)/test_spec_trace_host: tests/test_spec_trace_host.cpp include/ds41_spec_trace.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_spec_trace_host.cpp -o $@
@@ -1206,6 +1209,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_dspark_adapt_blk_host $(BUILD)/test_
 	./$(BUILD)/test_c1_dinkelbach_host
 	./$(BUILD)/test_c1_tree_cost_v2_host
 	./$(BUILD)/test_prompt_lookup_host
+	./$(BUILD)/test_edit_copy_host
 	./$(BUILD)/test_spec_trace_host
 	./$(BUILD)/test_c1_adaptive_depth_host
 	./$(BUILD)/test_stochastic_sam_host
@@ -1546,6 +1550,8 @@ $(ASAN_BUILD)/test_dspark_adapt_blk_host: tests/test_dspark_adapt_blk_host.cpp t
 
 $(ASAN_BUILD)/test_prompt_lookup_host: tests/test_prompt_lookup_host.cpp include/ds41_prompt_lookup.hpp | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_prompt_lookup_host.cpp -o $@
+$(ASAN_BUILD)/test_edit_copy_host: tests/test_edit_copy_host.cpp include/ds41_edit_copy.hpp include/ds41_kv_layout.hpp | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) tests/test_edit_copy_host.cpp -o $@
 
 $(ASAN_BUILD)/test_c1_adaptive_depth_host: tests/test_c1_adaptive_depth_host.cpp include/ds41_c1_adaptive_depth.hpp include/ds41_c1_opt_tree.hpp include/ds41_c1_decode.hpp include/ds41_tp3_cost_scale.hpp include/ds41_prompt_lookup.hpp include/ds41_c1_tree_cost_v2.hpp include/ds41_block_verify.hpp include/ds41_startup_agree.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_c1_adaptive_depth_host.cpp -o $@
@@ -1768,6 +1774,7 @@ ASAN_BINS := \
 	$(ASAN_BUILD)/test_p17b_mhc_host \
 	$(ASAN_BUILD)/test_c1_tree_cost_v2_host \
 	$(ASAN_BUILD)/test_prompt_lookup_host \
+	$(ASAN_BUILD)/test_edit_copy_host \
 	$(ASAN_BUILD)/test_dspark_adapt_blk_host \
 	$(ASAN_BUILD)/test_c1_adaptive_depth_host \
 	$(ASAN_BUILD)/test_w4_wpr_dualconf_host \

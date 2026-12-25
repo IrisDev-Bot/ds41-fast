@@ -1,0 +1,165 @@
+// Host tests of include/ds41_edit_copy.hpp: what the edit cursor learns, when it says nothing, and that no input breaks it.
+#include "../include/ds41_edit_copy.hpp"
+
+#include <cstdio>
+#include <random>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+using ds41::edit_copy::Draft;
+using ds41::edit_copy::EditCopy;
+
+static int g_fail = 0;
+#define CHECK(c, ...) do { if (!(c)) { ++g_fail; std::printf("FAIL %s:%d %s: ", __FILE__, __LINE__, #c); std::printf(__VA_ARGS__); std::printf("\n"); } } while (0)
+
+// Splits as the real tokenizer does at the places the cursor relies on: a word with the space in front of it, up to
+// three digits, a run of other characters.
+struct Toy {
+    std::unordered_map<std::string, int32_t> id;
+    std::vector<std::string> tok{""}; // 0 is a special token
+    int32_t get(const std::string& s) { auto [it, isnew] = id.emplace(s, static_cast<int32_t>(tok.size())); if (isnew) tok.push_back(s); return it->second; }
+    std::vector<int32_t> encode(const std::string& s) {
+        std::vector<int32_t> out;
+        const auto alpha = [](char c) { return ds41::edit_copy::is_alpha(static_cast<uint8_t>(c)); };
+        const auto digit = [](char c) { return ds41::edit_copy::is_digit(static_cast<uint8_t>(c)); };
+        for (size_t i = 0; i < s.size();) {
+            size_t e = i;
+            if (alpha(s[i]) || (s[i] == ' ' && i + 1 < s.size() && alpha(s[i + 1]))) { ++e; while (e < s.size() && alpha(s[e])) ++e; }
+            else if (digit(s[i])) while (e < s.size() && digit(s[e]) && e - i < 3) ++e;
+            else { ++e; while (e < s.size() && !alpha(s[e]) && !digit(s[e]) && s[e] != ' ' && s[e - 1] != '\n') ++e; }
+            out.push_back(get(s.substr(i, e - i)));
+            i = e;
+        }
+        return out;
+    }
+};
+static std::string_view toy_text(void* c, int32_t id) { return static_cast<Toy*>(c)->tok[static_cast<size_t>(id)]; }
+static int toy_encode(void* c, const uint8_t* s, int n, int32_t* out, int cap) {
+    const auto v = static_cast<Toy*>(c)->encode(std::string(reinterpret_cast<const char*>(s), static_cast<size_t>(n)));
+    if (static_cast<int>(v.size()) > cap) return -1;
+    std::copy(v.begin(), v.end(), out);
+    return static_cast<int>(v.size());
+}
+
+struct Walk { int tokens = 0, steps = 0, wrong = 0; double covered() const { return tokens ? 1.0 - double(steps) / tokens : 0; } };
+// Writes `answer` step by step with drafts of the cursor, counted from byte `from`.
+static Walk walk(Toy& toy, const std::string& prompt, const std::string& answer, size_t from, int cap = 15) {
+    EditCopy e({&toy, toy_text, toy_encode});
+    for (const int32_t t : toy.encode(prompt)) e.append(t);
+    e.begin_answer();
+    e.append(0);
+    const auto ids = toy.encode(answer);
+    Walk w; size_t at = 0;
+    for (size_t i = 0; i < ids.size();) {
+        const Draft d = e.propose(cap), again = e.propose(cap);
+        CHECK(d.n == again.n && std::equal(d.token, d.token + d.n, again.token), "a draft must not change the state");
+        size_t a = 0;
+        while (a < static_cast<size_t>(d.n) && i + a < ids.size() && d.token[a] == ids[i + a]) ++a;
+        const size_t take = std::min(a + 1, ids.size() - i);
+        if (at >= from) { w.tokens += static_cast<int>(take); ++w.steps; w.wrong += d.n - static_cast<int>(a); }
+        for (size_t j = 0; j < take; ++j, ++i) { at += toy.tok[static_cast<size_t>(ids[i])].size(); e.append(ids[i]); }
+    }
+    return w;
+}
+
+static const char* kNames[] = {"Aldona", "Bernard", "Celina", "Dorian", "Edyta", "Feliks", "Grazyna", "Hubert", "Irena", "Jakub"};
+static const char* kTowns[] = {"Gdynia", "Opole", "Krosno", "Zamosc", "Leszno", "Elblag", "Tarnow", "Kielce", "Radom", "Sopot"};
+
+// CSV in, JSON with other names of the keys and another order out. `behind`: other tables with the same values in front.
+static void test_records(int behind) {
+    std::string p, a = "[\n";
+    for (int i = 0; i < behind; ++i) p += std::string(kTowns[i * 7 % 10]) + ";" + std::to_string(i * 13 % 997) + ";" + kNames[i * 3 % 10] + "\n";
+    p += "id,name,town,sum\n";
+    for (int i = 0; i < 10; ++i) {
+        p += std::to_string(4100 + i * 37) + "," + kNames[i] + "," + kTowns[i] + "," + std::to_string(17 * i + 230) + "\n";
+        a += "  {\n    \"town\": \"" + std::string(kTowns[i]) + "\",\n    \"customer\": \"" + kNames[i] + "\",\n    \"number\": " + std::to_string(4100 + i * 37) +
+             ",\n    \"total\": " + std::to_string(17 * i + 230) + "\n  }" + (i < 9 ? ",\n" : "\n]\n");
+    }
+    Toy toy; size_t third = 0;
+    for (int i = 0; i < 3; ++i) third = a.find("  {\n", third + 1);
+    const Walk w = walk(toy, p, a, third);
+    CHECK(w.covered() > 0.85, "records behind %d lines: covered %.2f, %d tokens in %d steps", behind, w.covered(), w.tokens, w.steps);
+    CHECK(w.wrong * 20 < w.tokens, "records: %d wrong of %d", w.wrong, w.tokens);
+}
+static void test_numbered_lines() {
+    std::string p, a;
+    for (int i = 0; i < 9; ++i) { const std::string l = std::string(kNames[i]) + " went to " + kTowns[9 - i] + " and came back with " + kNames[(i + 3) % 10] + ".\n"; p += l; a += std::to_string(i + 1) + ". " + l; }
+    Toy toy;
+    const Walk w = walk(toy, p, a, a.find("3. "));
+    CHECK(w.covered() > 0.85, "numbered lines: covered %.2f", w.covered());
+}
+static void test_renamed_word() {
+    std::string p = "def load(path):\n", a;
+    for (int i = 0; i < 9; ++i) p += "    " + std::string(kNames[i]) + " = parse(path, " + kTowns[i] + ")\n";
+    a = p; for (size_t i; (i = a.find("path")) != std::string::npos;) a.replace(i, 4, "source_file");
+    Toy toy;
+    const Walk w = walk(toy, p, a, a.find(kNames[2]));
+    CHECK(w.covered() > 0.85, "renamed word: covered %.2f", w.covered());
+}
+static void test_special_tokens() { // the tags of a call are special tokens: they are drafted like the text around them
+    Toy toy;
+    std::vector<int32_t> call;
+    const auto text = [&](const char* s) { for (const int32_t t : toy.encode(s)) call.push_back(t); };
+    text("<"); call.push_back(0); text("invoke name=\"move\">\n<"); call.push_back(0); text("parameter name=\"from\">Gdynia</"); call.push_back(0); text("parameter>\n");
+    EditCopy e({&toy, toy_text, toy_encode});
+    for (const int32_t t : toy.encode("Earlier call:\n")) e.append(t);
+    for (const int32_t t : call) e.append(t);
+    e.begin_answer();
+    for (const int32_t t : toy.encode("Now the same again.\n")) e.append(t);
+    for (int i = 0; i < 4; ++i) e.append(call[static_cast<size_t>(i)]);
+    const int left = static_cast<int>(call.size()) - 4, tag = static_cast<int>(std::find(call.begin() + 4, call.end(), 0) - call.begin()) - 4;
+    const Draft d = e.propose(left - 1);
+    CHECK(tag < left - 2 && d.n == left - 1 && std::equal(d.token, d.token + d.n, call.begin() + 4), "%d of %d tokens", d.n, left);
+    const Draft t = e.propose(left - tag - 2, call.data() + 4, tag + 1); // behind tokens of the drafter, the last one a tag
+    CHECK(t.n == left - tag - 2 && std::equal(t.token, t.token + t.n, call.begin() + 5 + tag), "%d of %d tokens", t.n, left - tag - 2);
+}
+static void test_disagreement() {
+    Toy toy;
+    EditCopy e({&toy, toy_text, toy_encode});
+    for (const int32_t t : toy.encode("The gate of the garden is open today.\nThe gate of the garden is shut today.\n")) e.append(t);
+    e.begin_answer();
+    for (const int32_t t : toy.encode("So the answer. The gate of the garden is")) e.append(t);
+    CHECK(e.propose(8).n == 0, "two places that go on differently must give nothing");
+    CHECK(e.propose(0).n == 0, "no room, no draft");
+}
+static void test_random(uint32_t seed) { // pieces of earlier text with random changes, special tokens and any byte
+    std::mt19937 g(seed);
+    const auto r = [&](int n) { return static_cast<int>(g() % static_cast<uint32_t>(n)); };
+    static const char kBytes[] = "ab c,\n\"0129:{}[]|= -._x\t\xC5\x82\xFF\x01<>'";
+    Toy toy;
+    std::string all;
+    const auto noise = [&](int n) { std::string s; while (n-- > 0) s += kBytes[r(static_cast<int>(sizeof(kBytes)) - 1)]; return s; };
+    EditCopy e({&toy, toy_text, toy_encode}), twin({&toy, toy_text, toy_encode});
+    all = noise(400);
+    for (const int32_t t : toy.encode(all)) { e.append(t); twin.append(t); }
+    e.begin_answer(); twin.begin_answer();
+    for (int k = 0; k < 60; ++k) {
+        std::string s;
+        if (r(5)) { const int at = r(static_cast<int>(all.size())); s = all.substr(static_cast<size_t>(at), static_cast<size_t>(1 + r(120))); if (r(2)) s.replace(static_cast<size_t>(r(static_cast<int>(s.size()))), static_cast<size_t>(r(4)), noise(r(5))); }
+        else s = noise(1 + r(20));
+        all += s;
+        for (const int32_t t : toy.encode(s)) {
+            const Draft d = e.propose(1 + r(Draft::kMax));
+            CHECK(d.n >= 0 && d.n <= Draft::kMax, "length");
+            for (int i = 0; i < d.n; ++i) CHECK(d.token[i] >= 0 && d.token[i] < static_cast<int32_t>(toy.tok.size()) && d.p[i] >= 0.f && d.p[i] <= 1.f, "token or chance");
+            if (d.n > 1) (void)e.propose(8, d.token, 1 + r(d.n - 1));
+            e.append(t); twin.append(t);
+        }
+        if (r(20) == 0) { e.append(0); twin.append(0); all += ' '; }
+        const Draft x = e.propose(15), y = twin.propose(15);
+        CHECK(x.n == y.n && std::equal(x.token, x.token + x.n, y.token), "the draft depends on the committed tokens alone");
+    }
+}
+
+int main() {
+    test_records(0);
+    test_records(3000);
+    test_numbered_lines();
+    test_renamed_word();
+    test_special_tokens();
+    test_disagreement();
+    for (uint32_t s = 1; s <= 200; ++s) test_random(s);
+    std::printf(g_fail ? "%d checks failed\n" : "edit copy: all checks passed\n", g_fail);
+    return g_fail ? 1 : 0;
+}

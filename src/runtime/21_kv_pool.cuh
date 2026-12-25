@@ -817,7 +817,7 @@ bool Ds41KvPool::reset_slot(int slot_id, cudaStream_t stream) {
 }
 
 bool Ds41KvPool::snapshot_slot_for_spec(int slot_id, int max_draft_k, cudaStream_t stream) {
-    if (slot_id < 0 || slot_id >= max_slots_ || max_draft_k < 0 || max_draft_k > kMaxSpecK) return false;
+    if (slot_id < 0 || slot_id >= max_slots_ || max_draft_k < 0 || max_draft_k > kv_layout::kMaxCopyK) return false;
     const int base_pos = slot_seq_len_[slot_id];
     const int snap_cnt = std::min(kMaxSpecSnapRing, max_draft_k + 1);
 

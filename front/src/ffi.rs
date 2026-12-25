@@ -1,6 +1,8 @@
 //! Zero-dependency POSIX `dlopen` FFI bridge to `libds41_fast.{so,dylib}` (`ds41_fast.h` ABI v2).
 
+use crate::tokenizer1214::BpeTokenizer1214;
 use std::ffi::{c_char, c_int, c_void, CString};
+use std::sync::{Arc, OnceLock};
 
 pub const DS41_ABI_VERSION: u32 = 3;
 
@@ -398,6 +400,46 @@ type FnDestroyGrammar = unsafe extern "C" fn(*mut c_void);
 type FnSetRequestGrammar =
     unsafe extern "C" fn(*mut c_void, u64, *const Ds41GrammarHooks) -> i32;
 
+/// `ds41_tokenizer_t` (optional symbol `ds41_engine_set_tokenizer`).
+#[repr(C)]
+struct Ds41Tokenizer {
+    ctx: *const c_void,
+    token_text: unsafe extern "C" fn(*const c_void, i32, *mut *const u8) -> usize,
+    encode: unsafe extern "C" fn(*const c_void, *const u8, usize, *mut i32, usize) -> i32,
+}
+const _: () = assert!(std::mem::size_of::<Ds41Tokenizer>() == 24);
+type FnSetTokenizer = unsafe extern "C" fn(*mut c_void, *const Ds41Tokenizer) -> i32;
+
+/// What the callbacks of `Ds41Tokenizer` read.
+struct TokenizerCtx {
+    tokenizer: Arc<BpeTokenizer1214>,
+    texts: Vec<Box<[u8]>>,
+}
+
+unsafe extern "C" fn tokenizer_token_text(ctx: *const c_void, token: i32, out: *mut *const u8) -> usize {
+    let ctx = &*ctx.cast::<TokenizerCtx>();
+    let text = usize::try_from(token).ok().and_then(|i| ctx.texts.get(i)).map_or(&[][..], |t| &t[..]);
+    *out = text.as_ptr();
+    text.len()
+}
+
+/// The text may end inside a character, which is then left out.
+unsafe extern "C" fn tokenizer_encode(ctx: *const c_void, text: *const u8, len: usize, out: *mut i32, cap: usize) -> i32 {
+    let ctx = &*ctx.cast::<TokenizerCtx>();
+    let bytes = std::slice::from_raw_parts(text, len);
+    let text = match std::str::from_utf8(bytes) {
+        Ok(t) => t,
+        Err(e) if e.error_len().is_none() => std::str::from_utf8_unchecked(&bytes[..e.valid_up_to()]),
+        Err(_) => return -1,
+    };
+    let ids = ctx.tokenizer.encode_literal_bpe_serial(text);
+    if ids.len() > cap {
+        return -1;
+    }
+    std::ptr::copy_nonoverlapping(ids.as_ptr(), out, ids.len());
+    ids.len() as i32
+}
+
 /// `ds41_grammar_hooks_t` (optional symbol `ds41_engine_set_request_grammar`).
 /// Raw C descriptor; do not copy/clone because `user_ctx` has single-owner lifetime semantics.
 #[repr(C)]
@@ -582,6 +624,9 @@ pub struct LoadedEngine {
     fn_idle_tick: Option<FnIdleTick>,
     fn_set_stream_slack: Option<FnSetStreamSlack>,
     fn_set_request_grammar: Option<FnSetRequestGrammar>,
+    fn_set_tokenizer: Option<FnSetTokenizer>,
+    // The engine keeps a pointer to it.
+    tokenizer: OnceLock<Box<TokenizerCtx>>,
     // Keep CString buffers alive across the entire lifetime of `eng` since C/CUDA engines copy Ds41InitCfg by value.
     _pack_path: Option<CString>,
     _peers: Option<CString>,
@@ -714,6 +759,8 @@ impl LoadedEngine {
                 sym("ds41_engine_set_stream_slack").ok().map(|p| std::mem::transmute::<*mut c_void, FnSetStreamSlack>(p));
             let fn_set_request_grammar: Option<FnSetRequestGrammar> =
                 sym("ds41_engine_set_request_grammar").ok().map(|p| std::mem::transmute::<*mut c_void, FnSetRequestGrammar>(p));
+            let fn_set_tokenizer: Option<FnSetTokenizer> =
+                sym("ds41_engine_set_tokenizer").ok().map(|p| std::mem::transmute::<*mut c_void, FnSetTokenizer>(p));
 
             let cfg = Ds41InitCfg {
                 abi_version: DS41_ABI_VERSION,
@@ -804,6 +851,8 @@ impl LoadedEngine {
                 fn_idle_tick,
                 fn_set_stream_slack,
                 fn_set_request_grammar,
+                fn_set_tokenizer,
+                tokenizer: OnceLock::new(),
                 _pack_path: c_pack,
                 _peers: c_peers,
                 _verbs: c_verbs,
@@ -1200,6 +1249,21 @@ impl LoadedEngine {
         }
     }
 
+    /// Hands the tokenizer to an engine that drafts from text (DS41_EDIT_COPY). True if the library takes it.
+    pub fn set_tokenizer(&self, tokenizer: Arc<BpeTokenizer1214>) -> bool {
+        let Some(set) = self.fn_set_tokenizer else { return false };
+        let ctx = self.tokenizer.get_or_init(|| {
+            let texts = tokenizer.token_texts();
+            Box::new(TokenizerCtx { tokenizer, texts })
+        });
+        let hooks = Ds41Tokenizer {
+            ctx: std::ptr::from_ref::<TokenizerCtx>(ctx).cast(),
+            token_text: tokenizer_token_text,
+            encode: tokenizer_encode,
+        };
+        unsafe { set(self.eng, &hooks) == DS41_OK }
+    }
+
     pub fn supports_grammar_mask(&self) -> bool {
         self.fn_set_request_grammar.is_some()
             && (self.info().capabilities & DS41_CAP_GRAMMAR_MASK) != 0
@@ -1239,5 +1303,30 @@ impl Drop for LoadedEngine {
             (self.fn_destroy)(self.eng);
             dlclose(self.lib);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_leaves_out_half_a_character() {
+        let tokenizer = Arc::new(BpeTokenizer1214::builtin_fallback());
+        let ctx = TokenizerCtx { texts: tokenizer.token_texts(), tokenizer };
+        let ptr = std::ptr::from_ref(&ctx).cast::<c_void>();
+        let encode = |text: &[u8], cap: usize| {
+            let mut out = vec![0i32; 64];
+            let n = unsafe { tokenizer_encode(ptr, text.as_ptr(), text.len(), out.as_mut_ptr(), cap) };
+            (n, out)
+        };
+        let whole = encode(b"ab", 64);
+        assert!(whole.0 > 0);
+        assert_eq!(encode(b"ab\xC5", 64), whole);
+        assert_eq!(encode(b"a\xFFb", 64).0, -1);
+        assert_eq!(encode(b"ab", 0).0, -1);
+        let mut text = std::ptr::null();
+        assert_eq!(unsafe { tokenizer_token_text(ptr, -1, &mut text) }, 0);
+        assert_eq!(unsafe { tokenizer_token_text(ptr, i32::MAX, &mut text) }, 0);
     }
 }

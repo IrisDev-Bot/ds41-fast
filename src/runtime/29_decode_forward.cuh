@@ -1349,7 +1349,8 @@ bool Ds41Tp4Runtime::forward_tokens(
     }
     const bool is_prefill_chunk =
         (M > 1) && (last_only_head || !do_head || (prompt_total_len > 0u) ||
-                    (contiguous_single_slot && (positions[0] == 0 || M > kMaxSpecK + 1)));
+                    (contiguous_single_slot && !(M <= kv_layout::kMaxCopyK + 1 && kv_pool_.spec_armed(slot_ids[0], positions[0])) &&
+                     (positions[0] == 0 || M > kMaxSpecK + 1)));
     const bool auto_seed_dspark_win =
         has_dspark() && effective_dspark_win_kv() && (is_prefill_chunk || all_slots_unique);
 

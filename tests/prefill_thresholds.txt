@@ -170,6 +170,7 @@
 1 29_decode_forward.cuh: M <= ds41::moe_tetris::kMaxTetrisM
 3 29_decode_forward.cuh: M <= ds41::pb_cert::kMaxSupportedM
 7 29_decode_forward.cuh: M <= kDecodeGraphMaxM
+1 29_decode_forward.cuh: M <= kv_layout::kMaxCopyK
 4 29_decode_forward.cuh: M > 1024
 1 29_decode_forward.cuh: M > 128
 1 29_decode_forward.cuh: M > kDecodeGraphMaxM
@@ -229,7 +230,7 @@
 1 ds41_engram_dedup.hpp: proj_m > 1024
 1 ds41_engram_dedup.hpp: proj_m > kMaxEngramDedupChunk
 1 ds41_kv_layout.hpp: kKvPageTokens = 64
-1 ds41_kv_layout.hpp: kMaxSpecEvenSlots = 8
+1 ds41_kv_layout.hpp: kMaxCopyK = 15
 1 ds41_kv_layout.hpp: kMaxSpecK = 8
 1 ds41_kv_layout.hpp: rows >= 129
 2 ds41_l2pf_windows.hpp: M <= kAgWqbMaxM

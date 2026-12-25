@@ -375,7 +375,7 @@ struct TreeCostV2Config {
     double primary_ms(int k, const double* plant_t_ms = nullptr) const noexcept {
         const int m = std::clamp(1 + k, 1, kMaxM);
         const double* tbl = plant_t_ms ? plant_t_ms : step_ms;
-        return tbl[m];
+        return tbl[m] + std::max(0, 1 + k - m) * (tbl[kMaxM] - tbl[kMaxM - 1]); // behind the table on a straight line
     }
 
     int64_t step_us(int k, int forks, int cont = 0, int64_t kv_delta_us = 0,
