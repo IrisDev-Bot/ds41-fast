@@ -814,6 +814,8 @@ void test_promotion_stream_joins() {
     for (const char* off : {static_cast<const char*>(nullptr), "", "0", "-1"}) CHECK(sp::promo_in_wait_level(true, true, off) == 0);
     CHECK(sp::promo_in_wait_level(true, true, "1") == 1 && sp::promo_in_wait_level(true, true, "2") == 2 && sp::promo_in_wait_level(true, true, "3") == 2);
     CHECK(sp::promo_in_wait_level(false, true, "1") == 0 && sp::promo_in_wait_level(true, false, "1") == 0);
+    CHECK(sp::promo_store(nullptr) == sp::SlotStore::kNormal && sp::promo_store("0") == sp::SlotStore::kNormal);
+    CHECK(sp::promo_store("1") == sp::SlotStore::kWriteThrough && sp::promo_store("2") == sp::SlotStore::kEvictFirst);
     // Three and four ranks never get there: only an active offload runs the function that reads the switches.
     CHECK(!ds41::tp::NvmeOffloadSpec::for_world(3).active && !ds41::tp::NvmeOffloadSpec::for_world(4).active);
 
