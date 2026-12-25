@@ -173,8 +173,10 @@ struct Rig {
         return o.held;
     }
     // The layer is done, its buffers are not released, and no split sees its experts yet.
-    bool held_back() { return holds() && db->promo_done_seq == 0u && db->fault == 0u && std::count(tables, tables + (kLayer + 1) * 384, nullptr) == (kLayer + 1) * 384 &&
-                              std::count(cold, cold + 384, nullptr) == 384; }
+    bool held_back(int n = kExperts) {
+        return holds() && db->promo_done_seq == 0u && db->fault == 0u && std::count(tables, tables + (kLayer + 1) * 384, nullptr) == (kLayer + 1) * 384 &&
+               std::count(cold, cold + 384, nullptr) == 384 - (kExperts - n) && std::all_of(cold + eid(0), cold + eid(n), [](const uint8_t* p) { return p == nullptr; });
+    }
     bool ids_right(int n = kExperts) {
         for (int i = 0; i < n; ++i) if (ids[eid(i)] != to(i)) return false;
         return std::count(id_tables, id_tables + (kLayer + 1) * 384, -1) == int((kLayer + 1) * 384) - n;
@@ -395,7 +397,7 @@ int main() {
                         r.arm(++seq, seq % 3u != 0u, n); r.land(false); r.land(true); r.w2_done(seq);
                         CHECK_CUDA(cudaGraphLaunch(x[0], r.s));
                         CHECK_CUDA(cudaStreamSynchronize(r.s));
-                        CHECK(r.held_back());
+                        CHECK(r.held_back(n));
                         CHECK_CUDA(cudaGraphLaunch(x[1], r.s));
                         CHECK_CUDA(cudaStreamSynchronize(r.s));
                         CHECK(r.published(seq, n) && r.ids_right(n) && r.counters_clear());
