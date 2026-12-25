@@ -4240,7 +4240,13 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 const auto prices = static_cost.renewal_cost_us(dec_slots[0].base_pos, fork_cont_row_ms_eff);
                 const auto* ratio_cost = engine->c1_tree_ratio_plan ? &prices : nullptr;
                 const int32_t m_max = std::min<int32_t>(8, engine->max_prefill_chunk);
-                const int32_t k_min_eff = std::min<int32_t>(dec_slots[0].k_slot, engine->c1_tree_min_k);
+                // DS41_SAMPLED_STREAM_PLAN: one sampled stream plans from the better estimate below at the prices of one
+                // stream. These weigh every row, so neither a least depth nor the cuts by confidence apply. The probe of
+                // the depth governor still checks its draft.
+                const bool sampled_plan = routing_step && step_tree_cost_v2.enabled && step_tree_cost_v2.stream_prices &&
+                                          r0_mut.params.temperature > 0.0f;
+                const int32_t k_min_eff = std::min<int32_t>(dec_slots[0].k_slot,
+                    !sampled_plan ? engine->c1_tree_min_k : is_tp2_probe(dec_slots[0]) ? 1 : 0);
                 // Pass 25B: Feed frozen per-request OCO calibrated survival probabilities into renewal tree!
                 double oco_p1[ds41::runtime::kMaxSpecK]{};
                 double oco_p2[ds41::runtime::kMaxSpecK]{};
@@ -4263,7 +4269,10 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         ? (draft_confs.data() + conf_off)
                         : nullptr;
                 int32_t k_dual_conf_limit = k_neural_c1;
-                if (engine->c1_dual_conf_cfg.temp_eligible(r0_mut.params.temperature) && k_neural_c1 >= 2) {
+                if (sampled_plan) {
+                    ds41::profiled_budget::blend_tree_probs(k_neural_c1, r0_mut.params.temperature, c1_confs,
+                                                            oco_p1, oco_p2, use_third ? oco_p3 : nullptr);
+                } else if (engine->c1_dual_conf_cfg.temp_eligible(r0_mut.params.temperature) && k_neural_c1 >= 2) {
                     bool dcc_invalid = false;
                     k_dual_conf_limit = ds41::routing::dual_conf_prefix_limit(
                         k_neural_c1, c1_confs, oco_p1, engine->c1_dual_conf_cfg,
@@ -4290,7 +4299,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 // feature it was trained on when calibrating the first continuation (c == 0).
                 double c2t_pre_p1[ds41::runtime::kMaxSpecK]{};
                 bool c2t_applied_step = false;
-                if (engine->c1_c2t_calib_cfg.temp_eligible(r0_mut.params.temperature) && k_neural_c1 >= 1) {
+                if (!sampled_plan && engine->c1_c2t_calib_cfg.temp_eligible(r0_mut.params.temperature) && k_neural_c1 >= 1) {
                     const int k_save = std::min<int>(k_neural_c1, ds41::runtime::kMaxSpecK);
                     for (int j = 0; j < k_save; ++j) c2t_pre_p1[j] = oco_p1[j];
                     c2t_applied_step = ds41::routing::c2t_calibrate_chain(
@@ -4370,8 +4379,13 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         if (step_tree_cost_v2.plant_id && !binv_exact) {
                             routing.plant_t_ms = engine->c1_tree_plant_id.t_ms;
                         }
-                        routing.hurdle = r0_mut.spec_state.tree_v2_state.effective_hurdle(
-                            step_tree_cost_v2, routing.hurdle);
+                        // A sampled request starts with the prices of one stream. Next to other requests it plans without them.
+                        auto& renewal = r0_mut.spec_state.tree_v2_state;
+                        if (step_tree_cost_v2.sampled_stream && !step_tree_cost_v2.stream_prices && renewal.steps == 0u &&
+                            r0_mut.params.temperature > 0.0f) {
+                            renewal.reset(step_tree_cost_v2);
+                        }
+                        routing.hurdle = renewal.effective_hurdle(step_tree_cost_v2, routing.hurdle);
                     }
                     if (history) routing.chain[0] = history->find(r0_mut.last_token);
                     for (int j = 0; j < routing.available; ++j) {
