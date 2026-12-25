@@ -194,6 +194,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_C1_C2T_CALIB` | `0` | opt-in | 30-parameter C2T logistic calibrator for `T > 0` C1 renewal tree probabilities |
 | `DS41_C1_C2T_MAX_TEMP` | `0.70` | value | Optional upper temperature gate for `DS41_C1_C2T_CALIB` (`0` or `> 10` = unrestricted). One node: default `1.0` while `DS41_TP2_COST_SCALE` is on |
 | `DS41_C1_OPT_TREE` | `1` | on | Joint draft depth and sibling plan for single-stream `T = 0` decode |
+| `DS41_GREEDY_LONG_DRAFTS` | `0` | opt-in | One and two nodes, one stream at `T = 0`: after a step whose drafts nearly all held, drafts up to eight tokens instead of five and checks the further ones when they are worth their rows, unless a copy from the text starts with the same token. Three and four nodes ignore it. Same output |
 | `DS41_PREFILL_SWA_BOUNDARY_AG` | `1` | on | Boundary-only 128-row SWA KV AllGather in encoder CQSP-64 ping-pong prefill |
 | `DS41_PP_M1_P24B` | `0` | opt-in | Direct-MR tiled W2 on Mode-1 ping-pong prefill (`M <= 4608`) |
 | `DS41_C1_MOE_PDL_REDASYNC` | `1` | on | Mid-K2 PDL + `red.async` C1 decode MoE W1/W3 to W2 overlap on `s_w2_` |

@@ -332,6 +332,7 @@ std::vector<Row> table() {
             return std::fabs(ds41::routing::DualConfCutoffConfig::from_env().max_temp - 0.70) < 1e-9 ? std::string("0.70") : std::string("other"); }},
         {"DS41_C1_C2T_CALIB", "0", kOptIn, [] { return b(ds41::routing::C2TCalibratorConfig::from_env().enabled); }},
         {"DS41_C1_OPT_TREE", "1", kOn, [] { return b(ds41::c1::OptTreeConfig::from_env().enabled); }},
+        {"DS41_GREEDY_LONG_DRAFTS", "0", kOptIn, [] { return b(ds41::c1::OptTreeConfig::from_env(2).long_drafts); }},
         {"DS41_C1_C2T_MAX_TEMP", "0.70", kValue, [] {
             return std::fabs(ds41::routing::C2TCalibratorConfig::from_env().max_temp - 0.70) < 1e-9 ? std::string("0.70") : std::string("other"); }},
         {"DS41_PREFILL_SWA_BOUNDARY_AG", "1", kOn, [] {

@@ -217,7 +217,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             static_cast<int>(cfg->world_size), ds41::routing::DualConfCutoffConfig::kDefaultMaxTemp);
         eng->c1_dual_conf_cfg = ds41::routing::DualConfCutoffConfig::from_env(conf_max_temp);
         eng->c1_c2t_calib_cfg = ds41::routing::C2TCalibratorConfig::from_env(conf_max_temp);
-        eng->c1_opt_tree_cfg = ds41::c1::OptTreeConfig::from_env();
+        eng->c1_opt_tree_cfg = ds41::c1::OptTreeConfig::from_env(static_cast<int>(cfg->world_size));
         eng->tree_policy = ds41::p36c::TreePolicy::from_env(eng->tp3_cost);
         eng->static_spec_cost  = ds41::StaticSpecCostTable::from_env(eng->tp3_cost);
         eng->c1_bayes_tree_ctrl.configure_priors(
@@ -2072,8 +2072,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     eng->w4_prune_stats ? 1 : 0);
             }
             if (eng->c1_opt_tree_cfg.enabled) {
-                std::fprintf(stderr, "[ds41_engine] rank=%u/%u c1_opt_tree=1 (T=0 joint depth + sibling plan)\n",
-                    cfg->rank, cfg->world_size);
+                std::fprintf(stderr, "[ds41_engine] rank=%u/%u c1_opt_tree=1 (T=0 joint depth + sibling plan) greedy_long_drafts=%d\n",
+                    cfg->rank, cfg->world_size, eng->c1_opt_tree_cfg.long_drafts ? 1 : 0);
             }
             if (eng->tp4_runtime.gumbel_1ag_ready() || eng->tp4_runtime.dspark_k7_protect_mask_enabled()) {
                 std::fprintf(stderr, "[ds41_engine] rank=%u/%u dspark_draft gumbel_1ag=%d k7_protect_mask=%d\n",

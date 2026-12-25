@@ -2579,6 +2579,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 r.next_pos++;
                 r.last_token = tok;
                 r.last_accepted_drafts = 0;
+                r.last_prefix_hits = 0;
                 r.generated++;
                 r.emit_rate.observe(1);
                 if (!engine->use_tp4_runtime) {
@@ -3392,6 +3393,15 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     neural_anchor_pos.push_back(r.next_pos - 1);
                     neural_sps.push_back(sp_req);
                     if (sds.k_slot > max_k_neural) max_k_neural = sds.k_slot;
+                    // DS41_GREEDY_LONG_DRAFTS: draft past a whole block, only when the last step was nearly all right.
+                    // The plan still covers `k_slot` drafts; extend_full_draft() decides about the rest.
+                    if (engine->c1_opt_tree_cfg.long_drafts && tp2_gov_step && c1_adapt_depth_step &&
+                        elig_ids.size() == 1u && r.params.temperature <= 0.0f && trace_root == 0 &&
+                        sds.k_slot >= ds41::kDsparkBlockSize &&
+                        r.last_prefix_hits >= ds41::kDsparkBlockSize - 1) {
+                        max_k_neural = std::max(max_k_neural, std::min({engine->c1_adapt_cfg.adapt_max_k,
+                            ds41::runtime::kMaxSpecK, max_k_pos, max_k_gen, verify_limit - 1}));
+                    }
                 } else {
                     sds.k_slot = 0; // copy-only mode missed -> single target token
                 }
@@ -3501,6 +3511,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             double tree_v2_pred_emit = 1.0;
             double tree_v2_planned_ms = 0.0;
             int64_t tree_v2_kv_delta_us = 0;
+            ds41::c1::LongDraft long_draft{}; // DS41_GREEDY_LONG_DRAFTS: rows to add behind a full plan
 
             // Match the requested C1 fork budget so MAX_FORKS=1 does not evict a second parked prefix.
             const int32_t scratch_limit = c1_bayes_tree_active && use_gumbel_top8_step
@@ -4747,6 +4758,14 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     }
                     if (is_tp2_probe(dec_slots[0])) k_star = std::max(k_star, 1);
                     dec_slots[0].k_slot = std::min(k_orig, k_star);
+                    if (max_k_neural > k_orig && k_star == k_orig && planned_num_forks == 0) {
+                        double reach = 1.0; // 0 when the tree planner did not run
+                        for (int j = 0; j < k_orig; ++j) reach *= opt_tree.q[j];
+                        long_draft = ds41::c1::extend_full_draft(
+                            k_orig, max_k_neural, verify_limit - 1 - k_orig, draft_confs.data() + base_off, reach,
+                            engine->reqs.at(dec_slots[0].req_id).spec_state.tree_v2_state.current_hurdle_tps(step_tree_cost_v2),
+                            step_tree_cost_v2, (step_tree_cost_v2.plant_id && !binv_exact) ? engine->c1_tree_plant_id.t_ms : nullptr);
+                    }
                     if (k_star < k_orig) {
                         b2_k_limit = std::min(b2_k_limit, k_star);
                     }
@@ -5326,6 +5345,12 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                             }
                         }
                     }
+                    // A copy that starts with another token than the drafter's next one is wrong more often than that one.
+                    if (long_draft.add > 0 && !chain_toks.empty() &&
+                        chain_toks[0] != draft_toks[static_cast<size_t>(sds.neural_idx) * static_cast<size_t>(max_k_neural) +
+                                                    static_cast<size_t>(sds.k_neural)]) {
+                        continue;
+                    }
                     const int req_min_len = used_corpus_tail ? 1 : engine->copy_draft_min_len;
                     if (static_cast<int>(chain_toks.size()) >= req_min_len) {
                         if (static_cast<int>(chain_toks.size()) > room) {
@@ -5346,6 +5371,12 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 }
             }
 
+            if (long_draft.add > 0 && dec_slots[0].sam_chain_tokens.empty() &&
+                dec_slots[0].k_neural == tree_v2_planned_k && dec_slots[0].k_slot == tree_v2_planned_k) {
+                dec_slots[0].k_slot = dec_slots[0].k_neural = tree_v2_planned_k += long_draft.add;
+                tree_v2_pred_emit  += long_draft.emit;
+                tree_v2_planned_ms += long_draft.ms;
+            }
             if (trace_root > 0) {
                 dec_slots[0].k_slot = dec_slots[0].k_neural = 0;
                 dec_slots[0].sam_chain_tokens.clear();
@@ -6419,6 +6450,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 // The draft of the cut row counts only if the request got as far as its token.
                 if (emitted <= accepted_primary) cut_hit = 0;
                 const int32_t hits = accepted_primary + cut_hit;
+                r.last_prefix_hits = hits;
                 // Audit #3 P1-06 + Pass 28A: Commit exact number of consumed fork KV rows
                 // `win_fork_kv_len = emitted - (accepted_primary + 1)` (0 if EOS/max_tokens hit on or before alt_0!).
                 int32_t win_fork_kv_len = 0;

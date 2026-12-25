@@ -787,6 +787,9 @@ void test_sampled_stream_plan() {
     CHECK(e12.find("if (!sampled_plan && engine->c1_c2t_calib_cfg.temp_eligible(") != std::string::npos);
     // Next to other requests it plans at their prices from the first step on.
     CHECK(e12.find("if (step_tree_cost_v2.sampled_stream && !step_tree_cost_v2.stream_prices && renewal.steps == 0u &&") != std::string::npos);
+    // DS41_GREEDY_LONG_DRAFTS asks for four drafts of the last step that held in a row, so a sibling does not count.
+    CHECK(e12.find("r.last_prefix_hits >= ds41::kDsparkBlockSize - 1) {") != std::string::npos);
+    CHECK(e12.find("r.last_prefix_hits = hits;") != std::string::npos);
 }
 
 void test_k0_probe() {
