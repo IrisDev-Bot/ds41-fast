@@ -399,7 +399,10 @@ void test_suite_1_role_major_pipelining() {
         const auto     ask   = [&](uint16_t eid) {
             return proxy.submit_and_wait_layer_pipelined(0u, &eid, 1u, 1u, flags, nullptr, /*execute_mode_a_promotions=*/false);
         };
+        W2_CHECK(proxy.opened_layer().seq == 0u);
         W2_CHECK(ask(10u));
+        const auto opened = proxy.opened_layer(); // the hint of DS41_TP2_ENGRAM_IN_WAIT
+        W2_CHECK(opened.seq == 1u && opened.layer == 0u && opened.missing == 1u);
         const uint8_t* const held = db.out_promotions[0].src_staging_ptr;
         const bool second = ask(11u); // nobody has released the first
         W2_CHECK(second == records_taken && proxy.is_faulted() == !records_taken);

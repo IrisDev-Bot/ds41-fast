@@ -4368,6 +4368,8 @@ private:
     bool start_seam_prefetch(std::string* err_out);
     bool early_l14_active(int M, bool split_graph) const noexcept;
     bool run_engram_l14_early(int M, std::string* err_out);
+    bool run_engram_l1_early(int M, std::string* err_out);
+    template <class F> void wait_for_opened_layer(uint32_t after_seq, F starts) const noexcept;
     bool run_seed_stage_body(int M, std::string* err_out);
     bool stage_dspark_seed(const int32_t* positions, int M, std::string* err_out);
     bool commit_staged_seed(const int32_t* slots, const int32_t* rows, const int32_t* positions, int count,
@@ -5996,6 +5998,7 @@ private:
     bool           tp2_promo_open_      = false;   // stream_ has not waited for the last work on s_promo_ yet
     int            tp2_promo_in_wait_   = 0;       // DS41_TP2_PROMO_IN_WAIT
     bool           tp2_promo_held_      = false;   // ... and a layer may have left some for a later one
+    int            tp2_engram_in_wait_  = 0;       // DS41_TP2_ENGRAM_IN_WAIT
     bool           tp2_combine_tx_      = false;   // DS41_TP2_COMBINE_TX
 
     // DS41_TP2_PREFILL_TMA: the tensor maps of every expert slot and the tables of the two banks

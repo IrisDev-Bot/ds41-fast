@@ -474,6 +474,28 @@ bool Ds41Tp4Runtime::run_engram_l14_early(int M, std::string* err_out) {
            check_cuda(cudaStreamWaitEvent(stream_, ev_early_join_, 0), "early L14 join wait", err_out);
 }
 
+// The same for layer 1 on one rank, beside layer 0. `d_engram_rows_` was filled on `s_early_` too.
+bool Ds41Tp4Runtime::run_engram_l1_early(int M, std::string* err_out) {
+    launch_linear_fp8(d_engram_rows_, d_early_act_fp8_, d_early_act_sc_, weights_->layer(ds41::kEngramLayers[0]).engram.wkv,
+                      d_engram_kv_, true, M, kEngramKvOutDim, kEngramFlatDim, 0, 0, s_early_, force_prefill_class_active_);
+    return check_cuda(cudaGetLastError(), "run_engram_l1_early", err_out) &&
+           check_cuda(cudaEventRecord(ev_early_out_, s_early_), "early L1 join", err_out) &&
+           check_cuda(cudaStreamWaitEvent(stream_, ev_early_out_, 0), "early L1 join wait", err_out);
+}
+
+// Holds back the forward, which has nothing else to queue, until the proxy has opened a layer behind request `after_seq` that
+// `starts` accepts. The proxy never waits for this thread, and what is queued later only starts later, so neither a
+// stale value nor the limit of 200 ms can do more than cost time.
+template <class F>
+void Ds41Tp4Runtime::wait_for_opened_layer(uint32_t after_seq, F starts) const noexcept {
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+    while (!tp2_proxy_.is_faulted() && std::chrono::steady_clock::now() < until) {
+        const auto o = tp2_proxy_.opened_layer();
+        if (static_cast<int32_t>(o.seq - after_seq) > 0 && starts(o.layer, o.missing)) return;
+        for (int i = 0; i < 32; ++i) ds41::tp2::cpu_relax();
+    }
+}
+
 // Window KV of every verify row into `d_seed_stage_`. Reads `d_batch_taps_` and the positions the
 // forward just uploaded (`d_positions_`), both unchanged until the next forward is queued.
 bool Ds41Tp4Runtime::run_seed_stage_body(int M, std::string* err_out) {
