@@ -997,6 +997,17 @@ struct DriveCommandMap {
 // Asks the kernel about the file and its drive. Needs no root. What it cannot find out keeps the default.
 DriveCommandMap read_drive_command_map(int fd);
 
+// A read of the first page of the file; its bytes are not used.
+inline UringReadSqe irq_pad(void* pad_buf, uint16_t pad_buf_index) noexcept {
+    UringReadSqe pad{};
+    pad.dst       = pad_buf;
+    pad.len       = kPageBytes;
+    pad.buf_index = pad_buf_index;
+    pad.user_data = kPadTag;
+    pad.is_pad    = true;
+    return pad;
+}
+
 // The drive raises an interrupt after every 8th finished command, or when a timer runs out about 0.1 ms later. So a
 // batch whose commands are no multiple of 8 gets up to 7 reads of the first page of the file, and its last bytes do not
 // wait for the timer. `ahead_commands` are in flight already. Appends to `sqes` and returns the number of pad reads, 0
@@ -1010,14 +1021,29 @@ inline uint32_t append_irq_pads(
     for (const UringReadSqe& s : sqes) commands += drive.commands(s.file_offset, s.len);
     const uint32_t pads = static_cast<uint32_t>((kIrqModulus - commands % kIrqModulus) % kIrqModulus);
     if (sqes.size() + pads > ring_entries) return 0u;
-    UringReadSqe pad{};
-    pad.dst       = pad_buf;
-    pad.len       = kPageBytes;
-    pad.buf_index = pad_buf_index;
-    pad.user_data = kPadTag;
-    pad.is_pad    = true;
+    const UringReadSqe pad = irq_pad(pad_buf, pad_buf_index);
     sqes.insert(sqes.end(), pads, pad);
     return pads;
+}
+
+// DS41_OFFLOAD_ALIGNED_READS=1, opt-in: experts start at any 4 KiB of the file, and the kernel cuts a read into commands
+// of 128 KiB from its start, so every command touches two blocks of the drive. With `1` the first request of a read is
+// short and ends on a whole block of 128 KiB; all commands after it are whole blocks. The bytes read stay the same.
+// A demand read of decode then does two more things. Its first piece of 1 MiB goes out before the rest is even handed to
+// the kernel. And its last commands are requests of their own, so the engine sees how many are left: when the drive's
+// timer ran out in the middle, its groups of eight no longer end with the last command, and more pad reads fill them up.
+inline constexpr uint32_t kAlignedReadBytes = kMdtsBytes;
+inline constexpr uint32_t kReadStartBytes   = 1024u * 1024u;
+inline constexpr uint32_t kReadTailCommands = 48u; // six groups; pads sent for the last one alone would come too late
+inline constexpr uint32_t kReadTailLeast    = 10u;
+
+inline uint32_t resolve_aligned_reads(const char* env) noexcept {
+    return env != nullptr && env[0] == '1' && env[1] == '\0' ? kAlignedReadBytes : 0u;
+}
+
+// Bytes from `file_offset` to the next whole block; 0 on a block, or without aligned reads (`align` 0).
+inline uint32_t bytes_to_block(uint64_t file_offset, uint32_t align) noexcept {
+    return align == 0u ? 0u : static_cast<uint32_t>((align - file_offset % align) % align);
 }
 
 // Splits ExpertReadOp[0..count-1] into MDTS-aligned SQEs tagged with generation `gen`.
@@ -1034,7 +1060,8 @@ inline bool plan_expert_read_sqes(
     uint32_t ring_entries,
     std::vector<UringReadSqe>& out_sqes,
     uint32_t* out_real_sqes = nullptr,
-    uint32_t* out_pad_sqes = nullptr
+    uint32_t* out_pad_sqes = nullptr,
+    uint32_t align_bytes = 0u // of aligned reads: resolve_aligned_reads()
 ) {
     out_sqes.clear();
     if (out_real_sqes) *out_real_sqes = 0u;
@@ -1069,7 +1096,8 @@ inline bool plan_expert_read_sqes(
         uint32_t pos = 0u;
         uint32_t rem = op.byte_len;
         while (rem > 0u) {
-            const uint32_t clen = std::min<uint32_t>(rem, stripe_bytes);
+            const uint32_t head = bytes_to_block(op.file_offset + pos, align_bytes);
+            const uint32_t clen = std::min<uint32_t>(rem, head > 0u ? std::min(head, stripe_bytes) : stripe_bytes);
             UringReadSqe sqe{};
             sqe.file_offset = op.file_offset + pos;
             sqe.dst         = dst_bytes + pos;
@@ -1089,6 +1117,52 @@ inline bool plan_expert_read_sqes(
     if (out_real_sqes) *out_real_sqes = real_cnt;
     if (out_pad_sqes)  *out_pad_sqes  = pad_cnt;
     return true;
+}
+
+// Cuts the end of the last reads into single commands, until there are `commands` of them.
+inline void split_read_tail(std::vector<UringReadSqe>& sqes, uint32_t commands) {
+    std::vector<UringReadSqe> tail; // last command first
+    while (!sqes.empty() && tail.size() < commands) {
+        UringReadSqe& s = sqes.back();
+        const uint32_t cut = (s.len - 1u) / kMdtsBytes * kMdtsBytes; // the kernel cuts it there too
+        const uint32_t gen = user_data_gen(s.user_data);
+        UringReadSqe last  = s;
+        last.file_offset += cut;
+        last.dst          = static_cast<uint8_t*>(s.dst) + cut;
+        last.len          = s.len - cut;
+        last.user_data    = encode_user_data(gen, last.len);
+        tail.push_back(last);
+        if (cut == 0u) {
+            sqes.pop_back();
+        } else {
+            s.len       = cut;
+            s.user_data = encode_user_data(gen, cut);
+        }
+    }
+    sqes.insert(sqes.end(), tail.rbegin(), tail.rend());
+}
+
+// Makes the first piece of kReadStartBytes a request of its own. Returns how many requests to send at once: up to it.
+inline uint32_t split_read_start(std::vector<UringReadSqe>& sqes) {
+    uint32_t bytes = 0u;
+    for (size_t i = 0u; i < sqes.size(); ++i) {
+        if (sqes[i].len <= kReadStartBytes) {
+            bytes += sqes[i].len;
+            if (bytes >= kReadStartBytes) return static_cast<uint32_t>(i) + 1u;
+            continue;
+        }
+        const uint32_t gen = user_data_gen(sqes[i].user_data);
+        UringReadSqe rest  = sqes[i];
+        rest.file_offset += kReadStartBytes;
+        rest.dst          = static_cast<uint8_t*>(rest.dst) + kReadStartBytes;
+        rest.len         -= kReadStartBytes;
+        rest.user_data    = encode_user_data(gen, rest.len);
+        sqes[i].len       = kReadStartBytes;
+        sqes[i].user_data = encode_user_data(gen, kReadStartBytes);
+        sqes.insert(sqes.begin() + static_cast<std::ptrdiff_t>(i) + 1, rest);
+        return static_cast<uint32_t>(i) + 1u;
+    }
+    return 0u;
 }
 
 // Largest merged read: ten experts of 9 MiB (W=2) or five of 18 MiB (W=1). This bounds one SQE, not what is in
@@ -1543,6 +1617,7 @@ struct Tp2NvmeEngineConfig {
     uint32_t           read_ahead_chunks          = kReadAheadMaxChunks; // up to kReadAheadLane
     bool               read_ahead_budget          = true;
     bool               read_window                = resolve_read_window(std::getenv("DS41_OFFLOAD_READ_WINDOW"));
+    uint32_t           align_bytes                = resolve_aligned_reads(std::getenv("DS41_OFFLOAD_ALIGNED_READS"));
 };
 
 struct Tp2NvmeEngineStats {
@@ -1556,6 +1631,7 @@ struct Tp2NvmeEngineStats {
     uint64_t experts_read              = 0ULL;
     uint64_t sqes_submitted            = 0ULL;
     uint64_t pad_sqes_submitted        = 0ULL;
+    uint64_t late_pad_reads            = 0ULL; // demand reads that got more pads near their end (aligned reads)
     uint64_t bytes_read                = 0ULL;
     uint64_t keepalive_ticks           = 0ULL;
     uint64_t arbiter_would_block       = 0ULL;
@@ -1867,21 +1943,24 @@ public:
         uint64_t w2_bytes  = 0ULL;
         for (const auto& op : sorted_ops_scratch_) {
             auto* base_ptr = static_cast<uint8_t*>(op.dst);
-            const uint32_t ready_w13 = std::min<uint32_t>(op.ready_bytes, w13_block_bytes);
+            // An aligned read of W13 goes on to the end of the block it shares with W2.
+            const uint32_t w13_read  = std::min<uint32_t>(
+                total_role_bytes, w13_block_bytes + bytes_to_block(op.file_offset + w13_block_bytes, cfg_.align_bytes));
+            const uint32_t ready_w13 = std::min<uint32_t>(op.ready_bytes, w13_read);
             const uint32_t ready_w2  = op.ready_bytes - ready_w13;
             ExpertReadOp w13{};
             w13.file_offset = op.file_offset + ready_w13;
             w13.dst         = base_ptr + ready_w13;
-            w13.byte_len    = w13_block_bytes - ready_w13;
+            w13.byte_len    = w13_read - ready_w13;
             w13_bytes += w13.byte_len;
             w13.buf_index   = op.buf_index;
             w13.slot_tag    = op.slot_tag;
             w13_ops_scratch_.push_back(w13);
 
             ExpertReadOp w2{};
-            w2.file_offset = op.file_offset + static_cast<uint64_t>(w13_block_bytes) + ready_w2;
-            w2.dst         = base_ptr + w13_block_bytes + ready_w2;
-            w2.byte_len    = w2_block_bytes - ready_w2;
+            w2.file_offset = op.file_offset + static_cast<uint64_t>(w13_read) + ready_w2;
+            w2.dst         = base_ptr + w13_read + ready_w2;
+            w2.byte_len    = static_cast<uint32_t>(total_role_bytes) - w13_read - ready_w2;
             w2_bytes += w2.byte_len;
             w2.buf_index   = op.buf_index;
             w2.slot_tag    = op.slot_tag;
@@ -1903,14 +1982,26 @@ public:
         uint32_t w2_real  = 0u, w2_pad  = 0u;
         if (!plan_expert_read_sqes(w13_ops_scratch_.data(), count, gen_w13, cfg_.stripe_policy,
                                    cfg_.mdts_bytes, /*pads_for=*/nullptr, nullptr, 0u, qd,
-                                   sqe_scratch_, &w13_real, &w13_pad) ||
+                                   sqe_scratch_, &w13_real, &w13_pad, cfg_.align_bytes) ||
             !plan_expert_read_sqes(w2_ops_scratch_.data(), count, gen_w2, cfg_.stripe_policy,
                                    cfg_.mdts_bytes, /*pads_for=*/nullptr, nullptr, 0u, qd,
-                                   w2_sqe_scratch_, &w2_real, &w2_pad)) {
+                                   w2_sqe_scratch_, &w2_real, &w2_pad, cfg_.align_bytes)) {
             latch_fault_locked(NvmeFaultCode::BadAlign);
             return false;
         }
 
+        // The shape of aligned reads, see DS41_OFFLOAD_ALIGNED_READS.
+        uint32_t start_sqes = 0u;
+        const bool shaped = cfg_.align_bytes > 0u && cfg_.pad_mod8_enabled && w13_real + w2_real + kReadTailCommands + 1u <= qd;
+        if (shaped) {
+            split_read_tail(w2_sqe_scratch_, kReadTailCommands);
+            if (w2_sqe_scratch_.size() < kReadTailCommands) {
+                split_read_tail(sqe_scratch_, kReadTailCommands - static_cast<uint32_t>(w2_sqe_scratch_.size()));
+            }
+            start_sqes = split_read_start(sqe_scratch_.empty() ? w2_sqe_scratch_ : sqe_scratch_);
+            w13_real   = static_cast<uint32_t>(sqe_scratch_.size());
+            w2_real    = static_cast<uint32_t>(w2_sqe_scratch_.size());
+        }
         const uint32_t combined_real = w13_real + w2_real;
 
         // Also with nothing left to read: chunks that are still landing then finish the read.
@@ -2021,7 +2112,9 @@ public:
                 }
                 const uint32_t reads = end - sent;
                 if (end == combined_real) end = combined_sqes;
-                if (!backend_->submit_sqes(wave_scratch_.data() + sent, end - sent, fault)) {
+                const uint32_t first = sent == 0u && start_sqes < end ? start_sqes : 0u;
+                if ((first > 0u && !backend_->submit_sqes(wave_scratch_.data(), first, fault)) ||
+                    !backend_->submit_sqes(wave_scratch_.data() + sent + first, end - sent - first, fault)) {
                     arb_guard.release_all();
                     latch_fault_locked(fault != NvmeFaultCode::None ? fault : NvmeFaultCode::IoError);
                     return false;
@@ -2037,7 +2130,12 @@ public:
             uint32_t w13_rem      = w13_real;
             uint32_t w2_rem       = w2_real;
             uint32_t pad_rem      = combined_pad;
+            uint32_t late_pads    = 0u;
+            uint32_t uneven       = 0u; // commands left over the last multiple of eight, at the last look
+            uint32_t large_rem    = 0u; // reads of more than one command that have not landed
+            bool     landed       = false;
             uint64_t verified_bytes = 0ULL;
+            for (uint32_t i = 0u; shaped && i < combined_real; ++i) large_rem += wave_scratch_[i].len > kMdtsBytes ? 1u : 0u;
 
             // Every W13 byte is at its place: release its budget, emit ARM64 `dmb osh` and wake the GPU while the W2
             // SQEs are already in flight.
@@ -2066,6 +2164,30 @@ public:
                 return true;
             };
 
+            // A group of eight has just landed. If the commands that are left do not end with a full group, pads fill the
+            // last one. One off is often a command that landed while the thread was looking: that counts the second time.
+            const auto refill_groups = [&]() {
+                const uint32_t left = reads_inflight + pad_rem;
+                if (!shaped || large_rem > 0u || sent < combined_sqes || left > kReadTailCommands || left < kReadTailLeast ||
+                    read_ahead_inflight_locked() > 0u) {
+                    return true;
+                }
+                const uint32_t over = left % kIrqModulus;
+                const bool     sure = over == uneven || (over > 1u && over + 1u < kIrqModulus);
+                uneven = over;
+                if (over == 0u || !sure) return true;
+                wave_scratch_.assign(kIrqModulus - over, irq_pad(pad_buf_ptr_, pad_buf_index_));
+                if (!backend_->submit_sqes(wave_scratch_.data(), kIrqModulus - over, fault)) {
+                    arb_guard.release_all();
+                    latch_fault_locked(fault != NvmeFaultCode::None ? fault : NvmeFaultCode::IoError);
+                    return false;
+                }
+                pad_rem   += kIrqModulus - over;
+                late_pads += kIrqModulus - over;
+                uneven     = 0u;
+                return true;
+            };
+
             while (w13_rem > 0u || ahead_rem > 0u || w2_rem > 0u || ahead_w2_rem > 0u || pad_rem > 0u) {
                 if (ring_faulted_.load(std::memory_order_acquire) || !backend_ || !backend_->is_open()) {
                     arb_guard.release_all();
@@ -2085,6 +2207,8 @@ public:
                     return false;
                 }
                 if (cqe_scratch_.empty()) {
+                    if (landed && !refill_groups()) return false;
+                    landed = false;
                     // Also before a wait that finds something at once: single bytes that keep coming must not put off
                     // the end of the whole read again and again.
                     if (steady_now_ns() >= deadline_ns) {
@@ -2147,6 +2271,8 @@ public:
                         return false;
                     }
 
+                    landed = true;
+                    if (shaped && exp_len > kMdtsBytes) --large_rem;
                     uint32_t& rem = g == gen_w13 ? w13_rem : w2_rem;
                     if (rem == 0u || reads_inflight == 0u) {
                         arb_guard.release_all();
@@ -2167,8 +2293,9 @@ public:
             last_io_ns_.store(steady_now_ns(), std::memory_order_release);
             host_to_gpu_dma_fence();
 
-            stats_.sqes_submitted              += combined_sqes;
-            stats_.pad_sqes_submitted          += combined_pad;
+            stats_.sqes_submitted              += combined_sqes + late_pads;
+            stats_.pad_sqes_submitted          += combined_pad + late_pads;
+            stats_.late_pad_reads              += late_pads > 0u ? 1u : 0u;
             stats_.bytes_read                  += verified_bytes;
             ++stats_.w2_phases_done;
             ++stats_.role_major_batches;
@@ -2278,7 +2405,7 @@ public:
         // Split all ops into MDTS-aligned SQEs first without pad, then wave-submit <= qd with per-wave mod-8 pad.
         if (!plan_expert_read_sqes(ops, count, gen, cfg_.stripe_policy, cfg_.mdts_bytes,
                                    /*pads_for=*/nullptr, nullptr, 0u, qd,
-                                   sqe_scratch_, &real_sqes, &pad_sqes)) {
+                                   sqe_scratch_, &real_sqes, &pad_sqes, cfg_.align_bytes)) {
             latch_fault_locked(NvmeFaultCode::BadAlign);
             return false;
         }
@@ -2407,14 +2534,14 @@ public:
         StripePolicy pol = cfg_.stripe_policy;
         if (!plan_expert_read_sqes(eff_ops, eff_count, gen, pol, cfg_.mdts_bytes,
                                    cfg_.pad_mod8_enabled ? &cfg_.drive : nullptr, pad_buf_ptr_, pad_buf_index_, qd,
-                                   sqe_scratch_, &real_sqes, &pad_sqes)) {
+                                   sqe_scratch_, &real_sqes, &pad_sqes, cfg_.align_bytes)) {
             latch_fault_locked(NvmeFaultCode::BadAlign);
             return false;
         }
         if (sqe_scratch_.size() > qd && pol == StripePolicy::Mdts128K) {
             if (!plan_expert_read_sqes(eff_ops, eff_count, gen, StripePolicy::Adaptive, cfg_.mdts_bytes,
                                        cfg_.pad_mod8_enabled ? &cfg_.drive : nullptr, pad_buf_ptr_, pad_buf_index_, qd,
-                                       sqe_scratch_, &real_sqes, &pad_sqes)) {
+                                       sqe_scratch_, &real_sqes, &pad_sqes, cfg_.align_bytes)) {
                 latch_fault_locked(NvmeFaultCode::BadAlign);
                 return false;
             }
@@ -2517,6 +2644,12 @@ public:
         return ok;
     }
 
+    // How long the next chunk of a read ahead at `file_offset` should be: aligned reads let it end on a whole block.
+    uint32_t read_ahead_chunk_len(uint64_t file_offset) const noexcept {
+        const uint32_t head = bytes_to_block(file_offset, cfg_.align_bytes);
+        return head == 0u ? cfg_.read_ahead_chunk_bytes : cfg_.read_ahead_chunk_bytes - cfg_.align_bytes + head;
+    }
+
     // Starts one read-ahead chunk of up to kReadAheadChunkBytes. Never waits: false means "not now" (all chunks in
     // flight, an async batch on the ring, or the arbiter has work that comes first) or a faulted ring.
     bool try_read_ahead(const ExpertReadOp& op) {
@@ -2604,7 +2737,7 @@ private:
         uint32_t pad_sqes  = 0u;
         if (!plan_expert_read_sqes(ops, count, gen, cfg_.stripe_policy, cfg_.mdts_bytes,
                                    /*pads_for=*/nullptr, nullptr, 0u, qd,
-                                   sqe_scratch_, &real_sqes, &pad_sqes)) {
+                                   sqe_scratch_, &real_sqes, &pad_sqes, cfg_.align_bytes)) {
             latch_fault_locked(NvmeFaultCode::BadAlign);
             return false;
         }

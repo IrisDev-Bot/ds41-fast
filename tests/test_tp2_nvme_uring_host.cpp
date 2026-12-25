@@ -1006,6 +1006,77 @@ private:
     std::vector<Entry> queue_;
 };
 
+// A drive with a clock that works like the real one: one command after the other, 10 us each, and it reports them in groups:
+// after every eighth, or 100 us after the first of a group. Once in a read it makes a pause, before command `pause_at`.
+class GroupingDrive final : public INvmeUringBackend {
+public:
+    uint32_t pause_at = UINT32_MAX;
+    double   last_read_done = 0., last_read_seen = 0.;
+    uint32_t pads = 0u, commands = 0u;
+    std::vector<uint32_t> batches; // requests per submission
+
+    bool init(const UringBackendConfig& cfg, const std::vector<RegisteredBufDesc>&, int) override {
+        entries_ = cfg.ring_entries;
+        return open_ = true;
+    }
+    void close_ring() noexcept override { open_ = false; }
+    bool is_open() const noexcept override { return open_; }
+    bool has_registered_files() const noexcept override { return true; }
+    uint32_t ring_entries() const noexcept override { return entries_; }
+    bool submit_sqes(const UringReadSqe* sqes, uint32_t count, NvmeFaultCode& fault) override {
+        fault = NvmeFaultCode::None;
+        batches.push_back(count);
+        for (uint32_t i = 0u; i < count; ++i) {
+            const UringReadSqe& s = sqes[i];
+            if (!s.is_pad) fill_pattern(s.file_offset, s.dst, s.len);
+            pads += s.is_pad ? 1u : 0u;
+            for (uint32_t left = nvme_commands(s.len, kMdtsBytes); left > 0u; --left) {
+                const Command c{{s.user_data, static_cast<int32_t>(s.len)}, left == 1u, s.is_pad};
+                queue_.insert(s.is_pad ? queue_.begin() : queue_.end(), c); // a small read overtakes the large ones
+            }
+        }
+        return true;
+    }
+    bool wait_cqes(uint32_t, bool, std::vector<UringCqe>& out, NvmeFaultCode& fault) override {
+        out.clear();
+        fault = NvmeFaultCode::None;
+        while (out.empty()) {
+            if (queue_.empty()) { fault = NvmeFaultCode::Timeout; return false; }
+            uint32_t n = 0u;
+            double first = 0., seen = 0.;
+            for (; n < std::min<size_t>(queue_.size(), kIrqModulus); ++n) {
+                double next = std::max(now_, ready_) + (queue_[n].pad ? 1. : 10.);
+                if (commands == pause_at) next += 170.;
+                if (n > 0u && next > first + 100.) break;
+                ++commands;
+                ready_ = next;
+                if (n == 0u) first = next;
+                if (!queue_[n].pad) last_read_done = next;
+            }
+            seen = n == kIrqModulus ? ready_ : first + 100.;
+            for (uint32_t i = 0u; i < n; ++i) {
+                if (!queue_.front().pad) last_read_seen = seen;
+                if (queue_.front().last) out.push_back(queue_.front().cqe);
+                queue_.erase(queue_.begin());
+            }
+            now_ = ready_; // the drive works on while the group waits for the timer
+        }
+        return true;
+    }
+    bool poll_cqes(uint32_t, std::vector<UringCqe>& out, NvmeFaultCode& fault) override {
+        out.clear();
+        fault = NvmeFaultCode::None;
+        return true;
+    }
+
+private:
+    struct Command { UringCqe cqe; bool last; bool pad; };
+    std::vector<Command> queue_;
+    double   now_ = 0., ready_ = 0.;
+    bool     open_ = false;
+    uint32_t entries_ = 0u;
+};
+
 void test_suite_5_read_window() {
     std::printf("[Suite 5] DS41_OFFLOAD_READ_WINDOW: large demand reads in a sliding window...\n");
     using Order = SlowDrive::Order;
@@ -1088,6 +1159,93 @@ void test_suite_5_read_window() {
                     URING_CHECK(r.drive->submits > 1u && r.drive->low_bytes + 2u * r.form.w13_block_bytes > kBlkMqMaxInflightBytes);
                 }
             }
+        }
+    }
+
+    // Aligned reads (DS41_OFFLOAD_ALIGNED_READS): same bytes, W13 not reported too early, and every command of 128 KiB
+    // but the first and the last of a read is one whole block. Also with a part already read ahead, in the window, and
+    // in the single-phase reads of a prefill bank.
+    ::setenv("DS41_OFFLOAD_ALIGNED_READS", "1", 1);
+    URING_CHECK(Tp2NvmeEngineConfig{}.align_bytes == kAlignedReadBytes);
+    ::setenv("DS41_OFFLOAD_ALIGNED_READS", "10", 1);
+    URING_CHECK(Tp2NvmeEngineConfig{}.align_bytes == 0u);
+    ::unsetenv("DS41_OFFLOAD_ALIGNED_READS");
+    for (const uint64_t slot : {kW1Slot, kW2Slot}) {
+        for (const uint32_t n : {1u, 2u, 3u, kMax}) {
+            for (const uint32_t ready : {0u, 512u * 1024u, 3u * kPageBytes, static_cast<uint32_t>(slot) - kPageBytes}) {
+                for (const bool phases : {true, false}) {
+                    if (!phases && ready > 0u) continue;
+                    Tp2NvmeEngineConfig cfg{};
+                    cfg.align_bytes = kAlignedReadBytes;
+                    std::vector<std::pair<uint64_t, uint32_t>> sent;
+                    Run r;
+                    start(r, n, slot, true, cfg);
+                    r.eng.shutdown();
+                    URING_CHECK(r.eng.init(cfg, std::make_unique<SimUringBackend>([&](uint64_t off, void* dst, uint32_t len) {
+                        fill_pattern(off, dst, len);
+                        if (off >= kTmaAlignBytes) sent.push_back({off, len});
+                        return true;
+                    }), bufs, 1u, pad.data(), -1, -1, &r.arb));
+                    if (ready > 0u) {
+                        fill_pattern(r.ops[0].file_offset, r.ops[0].dst, ready);
+                        r.ops[0].ready_bytes = ready;
+                    }
+                    if (phases) {
+                        URING_CHECK(r.read());
+                        r.check_all_read();
+                    } else {
+                        URING_CHECK(r.eng.read_experts_sync(r.ops.data(), n, IoPriority::DemandMiss));
+                        for (const ExpertReadOp& op : r.ops) URING_CHECK(verify_pattern(op.file_offset, op.dst, op.byte_len));
+                    }
+                    uint64_t bytes = 0u;
+                    if (phases) URING_CHECK(r.eng.stats().bytes_read == n * slot - ready && !r.eng.is_faulted());
+                    for (const auto& [off, len] : sent) {
+                        bytes += len;
+                        const bool first = std::any_of(r.ops.begin(), r.ops.end(), [&, off = off](const ExpertReadOp& op) {
+                            return off == op.file_offset + op.ready_bytes;
+                        });
+                        const bool last = std::any_of(r.ops.begin(), r.ops.end(), [&, end = off + len](const ExpertReadOp& op) {
+                            return end == op.file_offset + op.byte_len;
+                        });
+                        URING_CHECK(first || off % kAlignedReadBytes == 0u);
+                        URING_CHECK(last || (off + len) % kAlignedReadBytes == 0u);
+                        URING_CHECK(off % kAlignedReadBytes == 0u || len <= kAlignedReadBytes - off % kAlignedReadBytes);
+                    }
+                    URING_CHECK(bytes == n * slot - ready && sent.size() <= 3u * n + kReadTailCommands + 1u);
+                    r.eng.shutdown();
+                }
+            }
+        }
+    }
+
+    // A pause in the drive cuts a group of eight short. Today the last commands then wait for the drive's timer. With
+    // aligned reads the engine sees it and sends more pads, unless the pause comes in the last groups.
+    for (const uint64_t slot : {kW1Slot, kW2Slot}) {
+        for (const uint32_t n : {1u, 2u, 3u}) {
+            uint32_t late[2] = {}, refilled[2] = {};
+            for (const uint32_t align : {0u, kAlignedReadBytes}) {
+                const uint32_t total = n * nvme_commands(slot, kMdtsBytes);
+                for (uint32_t pause = 1u; pause + 40u < total; ++pause) {
+                    Tp2NvmeEngineConfig cfg{};
+                    cfg.align_bytes = align;
+                    Run r;
+                    start(r, n, slot, true, cfg);
+                    r.eng.shutdown();
+                    auto drive = std::make_unique<GroupingDrive>();
+                    GroupingDrive* const d = drive.get();
+                    d->pause_at = pause;
+                    URING_CHECK(r.eng.init(cfg, std::move(drive), bufs, 1u, pad.data(), -1, -1, &r.arb));
+                    URING_CHECK(r.read());
+                    r.check_all_read();
+                    late[align > 0u] += d->last_read_seen - d->last_read_done > 30. ? 1u : 0u;
+                    refilled[align > 0u] += static_cast<uint32_t>(r.eng.stats().late_pad_reads);
+                    URING_CHECK(r.eng.stats().pad_sqes_submitted == d->pads && r.eng.stats().bytes_read == n * slot);
+                    URING_CHECK(align > 0u ? d->batches.size() >= 2u && d->batches[0] <= 2u : d->batches.size() == 1u);
+                    r.eng.shutdown();
+                }
+            }
+            URING_CHECK(refilled[0] == 0u && late[0] > 0u);
+            URING_CHECK(refilled[1] > 0u && late[1] == 0u);
         }
     }
 
