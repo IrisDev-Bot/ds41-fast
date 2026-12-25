@@ -44,9 +44,9 @@ int main() {
     CHECK(!ew::seed_on(18, 40, true, false, false, 32) && !ew::seed_on(18, 40, true, true, false, 64) && !ew::seed_on(16, 40, true, false, false, 64));
     CHECK(!ew::engram_l14_on(31, 17, true, true, true)); // the layer 14 hoist keeps its 16 rows
     // DS41_TP2_ENGRAM_IN_WAIT: one rank with experts on the SSD, and only with the layer 14 hoist.
-    for (const char* v : {static_cast<const char*>(nullptr), "", "0", "3", "-1", "11", "on"}) CHECK(ew::engram_in_wait_level(true, 15, v) == 0);
-    CHECK(ew::engram_in_wait_level(true, 15, "1") == 1 && ew::engram_in_wait_level(true, 1, "2") == 2);
-    CHECK(ew::engram_in_wait_level(false, 15, "2") == 0 && ew::engram_in_wait_level(true, 14, "2") == 0);
+    for (const char* v : {static_cast<const char*>(nullptr), "", "0", "3", "-1", "11", "on"}) CHECK(ew::engram_in_wait_level(1, 15, v) == 0);
+    CHECK(ew::engram_in_wait_level(1, 15, "1") == 1 && ew::engram_in_wait_level(1, 1, "2") == 2);
+    CHECK(ew::engram_in_wait_level(2, 15, "2") == 0 && ew::engram_in_wait_level(4, 15, "1") == 0 && ew::engram_in_wait_level(1, 14, "2") == 0);
     // Never beside layer 1's, and at the latest with two layers to go.
     for (uint32_t miss = 0; miss < 5; ++miss) for (uint32_t l = 0; l < 40; ++l)
         CHECK(ew::l14_starts_in(l, miss) == (l >= 12 || (l >= 2 && miss >= 2) || (l >= 8 && miss == 1)));

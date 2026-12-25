@@ -100,8 +100,8 @@ inline constexpr bool engram_l14_on(unsigned m, int M, bool split_graph, bool sh
 //   1  layer 14's in the first of layers 2 to 12 that will wait long enough for the drive
 //   2  also layer 1's in the wait of layer 0
 // The start is all that changes, so the bits do not.
-inline constexpr int engram_in_wait_level(bool one_rank_offload, unsigned m, const char* v) noexcept {
-    return one_rank_offload && (m & kEngramL14) != 0u && v != nullptr && (v[0] == '1' || v[0] == '2') && v[1] == '\0' ? v[0] - '0' : 0;
+inline constexpr int engram_in_wait_level(int world_size, unsigned m, const char* v) noexcept {
+    return world_size == 1 && (m & kEngramL14) != 0u && v != nullptr && (v[0] == '1' || v[0] == '2') && v[1] == '\0' ? v[0] - '0' : 0;
 }
 // Two missing experts take the drive 3 ms, of which the experts in RAM leave more than the projection needs. One leaves
 // less than half of that, so it is only taken when few layers are left.
