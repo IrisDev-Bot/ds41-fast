@@ -975,17 +975,39 @@ inline constexpr uint32_t nvme_commands(uint32_t bytes, uint32_t mdts_bytes) noe
     return std::max<uint32_t>(1u, static_cast<uint32_t>((uint64_t{bytes} + mdts_bytes - 1u) / mdts_bytes));
 }
 
+// How the kernel cuts reads of the expert file. A command holds at most `command_bytes`: 128 KiB while the IOMMU
+// translates, more with iommu.passthrough=1. A read that crosses one of the `borders` (ascending), where the file goes on
+// at another place of the drive, is cut there first. With ext4 that is after 128 MiB at the latest.
+struct DriveCommandMap {
+    uint32_t              command_bytes = kMdtsBytes;
+    std::vector<uint64_t> borders;
+
+    uint32_t commands(uint64_t file_offset, uint32_t bytes) const noexcept {
+        uint32_t       n   = 0u;
+        uint64_t       at  = file_offset;
+        const uint64_t end = file_offset + bytes;
+        for (auto b = std::upper_bound(borders.begin(), borders.end(), at); b != borders.end() && *b < end; ++b) {
+            n += nvme_commands(static_cast<uint32_t>(*b - at), command_bytes);
+            at = *b;
+        }
+        return n + nvme_commands(static_cast<uint32_t>(end - at), command_bytes);
+    }
+};
+
+// Asks the kernel about the file and its drive. Needs no root. What it cannot find out keeps the default.
+DriveCommandMap read_drive_command_map(int fd);
+
 // The drive raises an interrupt after every 8th finished command, or when a timer runs out about 0.1 ms later. So a
 // batch whose commands are no multiple of 8 gets up to 7 reads of the first page of the file, and its last bytes do not
 // wait for the timer. `ahead_commands` are in flight already. Appends to `sqes` and returns the number of pad reads, 0
 // if they do not fit in the ring.
 inline uint32_t append_irq_pads(
-    std::vector<UringReadSqe>& sqes, uint32_t mdts_bytes, uint32_t ring_entries, void* pad_buf, uint16_t pad_buf_index,
-    uint32_t ahead_commands = 0u
+    std::vector<UringReadSqe>& sqes, const DriveCommandMap& drive, uint32_t ring_entries, void* pad_buf,
+    uint16_t pad_buf_index, uint32_t ahead_commands = 0u
 ) {
     if (pad_buf == nullptr || sqes.empty()) return 0u;
     uint64_t commands = ahead_commands;
-    for (const UringReadSqe& s : sqes) commands += nvme_commands(s.len, mdts_bytes);
+    for (const UringReadSqe& s : sqes) commands += drive.commands(s.file_offset, s.len);
     const uint32_t pads = static_cast<uint32_t>((kIrqModulus - commands % kIrqModulus) % kIrqModulus);
     if (sqes.size() + pads > ring_entries) return 0u;
     UringReadSqe pad{};
@@ -1006,7 +1028,7 @@ inline bool plan_expert_read_sqes(
     uint32_t gen,
     StripePolicy stripe_policy,
     uint32_t mdts_bytes,
-    bool pad_mod8_enabled,
+    const DriveCommandMap* pads_for, // nullptr: no pad reads
     void* pad_buf,
     uint16_t pad_buf_index,
     uint32_t ring_entries,
@@ -1063,7 +1085,7 @@ inline bool plan_expert_read_sqes(
 
     const uint32_t real_cnt = static_cast<uint32_t>(out_sqes.size());
     const uint32_t pad_cnt =
-        pad_mod8_enabled ? append_irq_pads(out_sqes, mdts_bytes, ring_entries, pad_buf, pad_buf_index) : 0u;
+        pads_for != nullptr ? append_irq_pads(out_sqes, *pads_for, ring_entries, pad_buf, pad_buf_index) : 0u;
     if (out_real_sqes) *out_real_sqes = real_cnt;
     if (out_pad_sqes)  *out_pad_sqes  = pad_cnt;
     return true;
@@ -1510,6 +1532,7 @@ struct Tp2NvmeEngineConfig {
     StripePolicy       stripe_policy              = resolve_stripe_policy_env(StripePolicy::LargeRole);
     uint32_t           mdts_bytes                 = kMdtsBytes;
     bool               pad_mod8_enabled           = true;
+    DriveCommandMap    drive{};                                              // for the number of pads: read_drive_command_map()
     uint32_t           apst_keepalive_ms          = kApstKeepaliveMs;       // Clamped to [5, 10] ms
     bool               enable_apst_keepalive      = false;                  // Enable on real SSD fd
     bool               apst_active_inference_only = false;                  // When true: sleeps cleanly on condvar while idle (MiaAI-Lab 0057)
@@ -1554,6 +1577,7 @@ struct ReadAheadChunk {
     bool           needed_w2   = false; // ... for W2 only: the W13 signal does not wait for them
     uint32_t       gen         = 0u;
     uint32_t       bytes       = 0u;
+    uint32_t       commands    = 0u; // on the drive
     uint32_t       slot_tag    = 0u;
     const uint8_t* dst         = nullptr;
     uint64_t       deadline_ns = 0ULL; // set at submission: polling does not extend it
@@ -1605,7 +1629,7 @@ public:
             return false;
         }
         if (cfg.mdts_bytes < kPageBytes || (cfg.mdts_bytes % kPageBytes) != 0u ||
-            cfg.mdts_bytes > kMaxSqeBytes) {
+            cfg.mdts_bytes > kMaxSqeBytes || cfg.drive.command_bytes == 0u) {
             latch_fault_locked(NvmeFaultCode::BadAlign);
             return false;
         }
@@ -1878,10 +1902,10 @@ public:
         uint32_t w13_real = 0u, w13_pad = 0u;
         uint32_t w2_real  = 0u, w2_pad  = 0u;
         if (!plan_expert_read_sqes(w13_ops_scratch_.data(), count, gen_w13, cfg_.stripe_policy,
-                                   cfg_.mdts_bytes, /*pad_mod8_enabled=*/false, nullptr, 0u, qd,
+                                   cfg_.mdts_bytes, /*pads_for=*/nullptr, nullptr, 0u, qd,
                                    sqe_scratch_, &w13_real, &w13_pad) ||
             !plan_expert_read_sqes(w2_ops_scratch_.data(), count, gen_w2, cfg_.stripe_policy,
-                                   cfg_.mdts_bytes, /*pad_mod8_enabled=*/false, nullptr, 0u, qd,
+                                   cfg_.mdts_bytes, /*pads_for=*/nullptr, nullptr, 0u, qd,
                                    w2_sqe_scratch_, &w2_real, &w2_pad)) {
             latch_fault_locked(NvmeFaultCode::BadAlign);
             return false;
@@ -2253,7 +2277,7 @@ public:
         uint32_t pad_sqes  = 0u;
         // Split all ops into MDTS-aligned SQEs first without pad, then wave-submit <= qd with per-wave mod-8 pad.
         if (!plan_expert_read_sqes(ops, count, gen, cfg_.stripe_policy, cfg_.mdts_bytes,
-                                   /*pad_mod8_enabled=*/false, nullptr, 0u, qd,
+                                   /*pads_for=*/nullptr, nullptr, 0u, qd,
                                    sqe_scratch_, &real_sqes, &pad_sqes)) {
             latch_fault_locked(NvmeFaultCode::BadAlign);
             return false;
@@ -2382,14 +2406,14 @@ public:
         // so the entire async batch fits in one ring submission while remaining exact 128 KiB MDTS aligned!
         StripePolicy pol = cfg_.stripe_policy;
         if (!plan_expert_read_sqes(eff_ops, eff_count, gen, pol, cfg_.mdts_bytes,
-                                   cfg_.pad_mod8_enabled, pad_buf_ptr_, pad_buf_index_, qd,
+                                   cfg_.pad_mod8_enabled ? &cfg_.drive : nullptr, pad_buf_ptr_, pad_buf_index_, qd,
                                    sqe_scratch_, &real_sqes, &pad_sqes)) {
             latch_fault_locked(NvmeFaultCode::BadAlign);
             return false;
         }
         if (sqe_scratch_.size() > qd && pol == StripePolicy::Mdts128K) {
             if (!plan_expert_read_sqes(eff_ops, eff_count, gen, StripePolicy::Adaptive, cfg_.mdts_bytes,
-                                       cfg_.pad_mod8_enabled, pad_buf_ptr_, pad_buf_index_, qd,
+                                       cfg_.pad_mod8_enabled ? &cfg_.drive : nullptr, pad_buf_ptr_, pad_buf_index_, qd,
                                        sqe_scratch_, &real_sqes, &pad_sqes)) {
                 latch_fault_locked(NvmeFaultCode::BadAlign);
                 return false;
@@ -2579,7 +2603,7 @@ private:
         uint32_t real_sqes = 0u;
         uint32_t pad_sqes  = 0u;
         if (!plan_expert_read_sqes(ops, count, gen, cfg_.stripe_policy, cfg_.mdts_bytes,
-                                   /*pad_mod8_enabled=*/false, nullptr, 0u, qd,
+                                   /*pads_for=*/nullptr, nullptr, 0u, qd,
                                    sqe_scratch_, &real_sqes, &pad_sqes)) {
             latch_fault_locked(NvmeFaultCode::BadAlign);
             return false;
@@ -2885,6 +2909,7 @@ private:
         chunk->needed   = false;
         chunk->gen      = gen;
         chunk->bytes    = op.byte_len;
+        chunk->commands = cfg_.drive.commands(op.file_offset, op.byte_len);
         chunk->slot_tag = op.slot_tag;
         chunk->dst      = static_cast<const uint8_t*>(op.dst);
         chunk->deadline_ns = steady_now_ns() + enter_timeout_ns();
@@ -2907,10 +2932,10 @@ private:
         uint32_t ahead_commands = 0u, ahead_sqes = 0u;
         for (const ReadAheadChunk& c : read_ahead_) {
             if (c.state != ReadAheadChunk::State::InFlight) continue;
-            ahead_commands += nvme_commands(c.bytes, cfg_.mdts_bytes);
+            ahead_commands += c.commands;
             ++ahead_sqes;
         }
-        return append_irq_pads(sqes, cfg_.mdts_bytes, backend_->ring_entries() - ahead_sqes, pad_buf_ptr_, pad_buf_index_,
+        return append_irq_pads(sqes, cfg_.drive, backend_->ring_entries() - ahead_sqes, pad_buf_ptr_, pad_buf_index_,
                                ahead_commands);
     }
 

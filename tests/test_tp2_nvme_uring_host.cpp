@@ -29,6 +29,8 @@
 #include <thread>
 #include <vector>
 
+#include <unistd.h>
+
 namespace {
 
 using namespace ds41::tp2;
@@ -354,11 +356,12 @@ void test_suite_1_large_role_and_env_override() {
 
     std::vector<UringReadSqe> sqes;
     uint32_t real_cnt = 0u, pad_cnt = 0u;
+    const DriveCommandMap drive{};
 
     // 1x6 MiB W13
     ExpertReadOp w13_op{kTmaAlignBytes, slab.data(), static_cast<uint32_t>(kExpbTp2W13BlockBytes), 0u, 0u};
     URING_CHECK(plan_expert_read_sqes(&w13_op, 1u, 11u, StripePolicy::LargeRole, kMdtsBytes,
-                                      /*pad_mod8_enabled=*/true, pad.data(), 1u, kRingEntries,
+                                      &drive, pad.data(), 1u, kRingEntries,
                                       sqes, &real_cnt, &pad_cnt));
     URING_CHECK(real_cnt == 1u && pad_cnt == 0u && sqes.size() == 1u);
     URING_CHECK(sqes[0].len == kExpbTp2W13BlockBytes);
@@ -369,7 +372,7 @@ void test_suite_1_large_role_and_env_override() {
     ExpertReadOp w2_op{kTmaAlignBytes + kExpbTp2W13BlockBytes, slab.bytes_ptr() + kExpbTp2W13BlockBytes,
                        static_cast<uint32_t>(kExpbTp2W2BlockBytes), 0u, 0u};
     URING_CHECK(plan_expert_read_sqes(&w2_op, 1u, 12u, StripePolicy::LargeRole, kMdtsBytes,
-                                      /*pad_mod8_enabled=*/true, pad.data(), 1u, kRingEntries,
+                                      &drive, pad.data(), 1u, kRingEntries,
                                       sqes, &real_cnt, &pad_cnt));
     URING_CHECK(real_cnt == 1u && pad_cnt == 0u && sqes.size() == 1u);
     URING_CHECK(sqes[0].len == kExpbTp2W2BlockBytes);
@@ -383,7 +386,7 @@ void test_suite_1_large_role_and_env_override() {
         pf_ops[i].buf_index   = 0u;
     }
     URING_CHECK(plan_expert_read_sqes(pf_ops, 3u, 13u, StripePolicy::LargeRole, kMdtsBytes,
-                                      /*pad_mod8_enabled=*/true, pad.data(), 1u, kRingEntries,
+                                      &drive, pad.data(), 1u, kRingEntries,
                                       sqes, &real_cnt, &pad_cnt));
     URING_CHECK(real_cnt == 3u && pad_cnt == 0u && sqes.size() == 3u);
     for (uint32_t i = 0u; i < 3u; ++i) {
@@ -397,27 +400,96 @@ void test_suite_1_large_role_and_env_override() {
     for (uint32_t n = 1u; n <= 3u; ++n) {
         for (uint32_t i = 0u; i < n; ++i) pf_ops[i].byte_len = static_cast<uint32_t>(compact.w13_block_bytes);
         URING_CHECK(plan_expert_read_sqes(pf_ops, n, 13u, StripePolicy::LargeRole, kMdtsBytes,
-                                          true, pad.data(), 1u, kRingEntries, sqes, &real_cnt, &pad_cnt));
+                                          &drive, pad.data(), 1u, kRingEntries, sqes, &real_cnt, &pad_cnt));
         URING_CHECK(real_cnt == n && pad_cnt == n && sqes.size() == 2u * n && (47u * n + pad_cnt) % 8u == 0u);
         for (uint32_t i = 0u; i < 2u * n; ++i) {
             URING_CHECK(sqes[i].is_pad == (i >= n));
             if (i >= n) URING_CHECK(sqes[i].len == kPageBytes && sqes[i].dst == pad.data() && sqes[i].user_data == kPadTag);
         }
         sqes.resize(n);
-        URING_CHECK(append_irq_pads(sqes, kMdtsBytes, kRingEntries, pad.data(), 1u, /*ahead_commands=*/n) == 0u);
-        URING_CHECK(append_irq_pads(sqes, kMdtsBytes, kRingEntries, pad.data(), 1u, n + 1u) == 7u && sqes.size() == n + 7u);
+        URING_CHECK(append_irq_pads(sqes, drive, kRingEntries, pad.data(), 1u, /*ahead_commands=*/n) == 0u);
+        URING_CHECK(append_irq_pads(sqes, drive, kRingEntries, pad.data(), 1u, n + 1u) == 7u && sqes.size() == n + 7u);
         sqes.resize(n);
-        URING_CHECK(append_irq_pads(sqes, kMdtsBytes, 2u * n - 1u, pad.data(), 1u) == 0u && sqes.size() == n); // full ring
-        URING_CHECK(append_irq_pads(sqes, kMdtsBytes, kRingEntries, nullptr, 1u) == 0u);
+        URING_CHECK(append_irq_pads(sqes, drive, 2u * n - 1u, pad.data(), 1u) == 0u && sqes.size() == n); // full ring
+        URING_CHECK(append_irq_pads(sqes, drive, kRingEntries, nullptr, 1u) == 0u);
     }
     for (auto& op : pf_ops) op.byte_len = static_cast<uint32_t>(kExpertSlotBytes);
 
+    // Without borders and at 128 KiB per command the count is the plain division, at any place of the file.
+    for (uint64_t off = 0ULL; off < 40ULL * kPageBytes; off += 3ULL * kPageBytes) {
+        for (uint32_t len = kPageBytes; len < 70u * kPageBytes; len += kPageBytes) {
+            URING_CHECK(drive.commands(off, len) == nvme_commands(len, kMdtsBytes));
+        }
+    }
+    // A border inside a read ends a command there; one at its start or end does not. Larger commands: fewer of them.
+    {
+        constexpr uint64_t kBorder = 128ULL << 20;
+        DriveCommandMap cut{};
+        cut.borders = {kBorder, 2ULL * kBorder, 2ULL * kBorder + kPageBytes};
+        URING_CHECK(cut.commands(kBorder - 2ULL * kMdtsBytes, 4u * kMdtsBytes) == 4u);
+        URING_CHECK(cut.commands(kBorder - kPageBytes, 4u * kMdtsBytes) == 5u);
+        URING_CHECK(cut.commands(kBorder, 4u * kMdtsBytes) == 4u);
+        URING_CHECK(cut.commands(kBorder - 4ULL * kMdtsBytes, 4u * kMdtsBytes) == 4u);
+        URING_CHECK(cut.commands(2ULL * kBorder - kPageBytes, 3u * kPageBytes) == 3u);
+        URING_CHECK(cut.commands(kBorder + kPageBytes, 4u * kMdtsBytes) == 4u);
+        DriveCommandMap large{};
+        large.command_bytes = 1024u * 1024u;
+        URING_CHECK(large.commands(kBorder - kPageBytes, 9u * 1024u * 1024u) == 9u);
+        large.borders = {kBorder};
+        URING_CHECK(large.commands(kBorder - kPageBytes, 9u * 1024u * 1024u) == 10u);
+    }
+    // The engine counts that way too: for a demand read of compact experts, and with a read-ahead chunk in flight.
+    for (const bool ahead : {false, true}) {
+        const auto pads = [&](const DriveCommandMap& map, uint64_t offset) {
+            const uint32_t w13 = static_cast<uint32_t>(compact.w13_block_bytes), w2 = static_cast<uint32_t>(compact.w2_block_bytes);
+            auto sim = std::make_unique<SimUringBackend>([](uint64_t, void*, uint32_t) { return true; });
+            NvmeArbiter arb;
+            const std::vector<RegisteredBufDesc> bufs = {{slab.data(), slab.alloc_bytes()}, {pad.data(), pad.alloc_bytes()}};
+            Tp2NvmeEngineConfig cfg{};
+            cfg.drive = map;
+            Tp2NvmeUringEngine eng;
+            URING_CHECK(eng.init(cfg, std::move(sim), bufs, 1u, pad.data(), -1, -1, &arb));
+            const ExpertReadOp chunk{offset, slab.bytes_ptr() + 16u * 1024u * 1024u, kReadAheadChunkBytes, 0u, 0u};
+            if (ahead) URING_CHECK(eng.try_read_ahead(chunk));
+            const ExpertReadOp op{offset, slab.data(), w13 + w2, 0u, 0u};
+            URING_CHECK(eng.read_experts_role_major_sync(&op, 1u, {}, w13, w2));
+            return static_cast<uint32_t>(eng.stats().pad_sqes_submitted);
+        };
+        const uint32_t chunk_cmds = ahead ? 4u : 0u; // 47 + 23 of the expert, 4 of the chunk
+        DriveCommandMap cut{};
+        cut.borders = {(1ULL << 30) + 25ULL * kPageBytes};
+        URING_CHECK(pads(drive, 1ULL << 30) == (8u - (70u + chunk_cmds) % 8u) % 8u);
+        URING_CHECK(pads(cut, 1ULL << 31) == (8u - (70u + chunk_cmds) % 8u) % 8u);
+        const uint32_t w13_cut = cut.commands(1ULL << 30, static_cast<uint32_t>(compact.w13_block_bytes));
+        const uint32_t cut_cmds = w13_cut + 23u + (ahead ? 5u : 0u);
+        URING_CHECK(pads(cut, 1ULL << 30) == (8u - cut_cmds % 8u) % 8u);
+        DriveCommandMap large{};
+        large.command_bytes = 512u * 1024u;
+        URING_CHECK(pads(large, 1ULL << 30) == (8u - (12u + 6u + (ahead ? 1u : 0u)) % 8u) % 8u);
+    }
+    // What the kernel says about a file here: borders in order and inside it, or none.
+    {
+        char name[] = "/tmp/ds41_command_map_XXXXXX";
+        const int fd = ::mkstemp(name);
+        URING_CHECK(fd >= 0);
+        const std::vector<char> data(1u << 20, 'x');
+        URING_CHECK(::write(fd, data.data(), data.size()) == static_cast<ssize_t>(data.size()));
+        const DriveCommandMap found = read_drive_command_map(fd);
+        URING_CHECK(found.command_bytes >= kPageBytes && found.command_bytes % 1024u == 0u);
+        URING_CHECK(std::is_sorted(found.borders.begin(), found.borders.end()));
+        for (const uint64_t b : found.borders) URING_CHECK(b > 0ULL && b < data.size());
+        const DriveCommandMap none = read_drive_command_map(-1);
+        URING_CHECK(none.command_bytes == kMdtsBytes && none.borders.empty());
+        ::close(fd);
+        ::unlink(name);
+    }
+
     // Backwards compatibility: Mdts128K (3 x 72 = 216 SQEs) & Adaptive (3 x 8 = 24 SQEs)
     URING_CHECK(plan_expert_read_sqes(pf_ops, 3u, 14u, StripePolicy::Mdts128K, kMdtsBytes,
-                                      true, pad.data(), 1u, kRingEntries, sqes, &real_cnt, &pad_cnt));
+                                      &drive, pad.data(), 1u, kRingEntries, sqes, &real_cnt, &pad_cnt));
     URING_CHECK(real_cnt == 216u && pad_cnt == 0u);
     URING_CHECK(plan_expert_read_sqes(pf_ops, 3u, 15u, StripePolicy::Adaptive, kMdtsBytes,
-                                      true, pad.data(), 1u, kRingEntries, sqes, &real_cnt, &pad_cnt));
+                                      &drive, pad.data(), 1u, kRingEntries, sqes, &real_cnt, &pad_cnt));
     URING_CHECK(real_cnt == 24u && pad_cnt == 0u);
 
     std::printf("  PASS Suite 1\n");
