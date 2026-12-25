@@ -207,7 +207,7 @@ The defaults are good values for two Sparks, and the launcher sets the same ones
 | `DS41_PREFIX_SPLIT` | `0` | `1` computes the shared beginning of new conversations only once |
 | `DS41_VISION` | `1` | `0` turns images off and saves 211&nbsp;MiB |
 | `DS41_TP2_VISION_OFFLOAD` | `1` | Loads the vision weights when an image arrives and drops them after `DS41_VISION_IDLE_UNLOAD_SEC` (`60`) seconds without one |
-| `DS41_OFFLOAD_EMBED` | `0` | `1` leaves the word embeddings on the SSD, which frees 1.08&nbsp;GiB for experts |
+| `DS41_OFFLOAD_EMBED` | `1` | Leaves the word embeddings on the SSD, which frees 1.08&nbsp;GiB for experts |
 | `DS41_SHARD_ATTN_DECODER` | `1` | Loads only this Spark's half of the attention matrices of layers 20 to 39 and of the draft layers, which frees 1.26&nbsp;GiB for experts. No effect with `DS41_DEC_CQSP64=1` |
 | `DS41_MIN_FREE_MIB` | `3072` | The engine is stopped below this much free memory |
 | `DS41_ENGRAM_CACHE_MIB` | `384` | RAM cache for the Engram tables; `auto` uses 384&nbsp;MiB at most |
