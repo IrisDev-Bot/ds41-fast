@@ -4,8 +4,8 @@
 // include/ds41_kv_vmm.hpp — Elastic CUDA VMM KV Pool (`DS41_KV_VMM`)
 //
 // Pure C++17 (zero CUDA dependency) slab-granule manager, lowest-page-ID-first
-// free-page bitmap, two-vote cross-rank grow/shrink transaction protocols, and
-// elastic cold-slab shrink policy for `Ds41KvPool`.
+// free-page bitmap, cross-rank grow/shrink transactions, and elastic cold-slab
+// shrink policy for `Ds41KvPool`.
 //
 // Design invariants:
 //   1. Contiguous virtual address space for the full `max_kv_tokens` capacity is
@@ -25,12 +25,12 @@
 //      with in-flight CUDA writes.
 //   6. All transaction scratch buffers are preallocated in `init()` so grow,
 //      shrink, validation, and rollback perform zero heap allocations.
-//   7. Both grow and shrink use two-vote distributed transactions:
-//      - Grow: Vote 1 (map + zero + sync + post-map floor check), Vote 2 on
-//        rejection (all ranks confirm clean rollback).
-//      - Shrink: Vote 1 (all ranks validate slab liveness before any mutation),
-//        physical stream sync + unmap, Vote 2 (all ranks acknowledge completion
-//        before rank 0 can issue any subsequent RDMA/TCP command).
+//   7. Grow and shrink are distributed transactions (run_ring_grow, run_ring_shrink)
+//      in which all ranks vote:
+//      - Grow, 2 votes: mapped (map + zero + sync + post-map floor check), memory
+//        pressure. If a rank refuses, 3: the undo is confirmed in between.
+//      - Shrink, 4 votes: no fault, all slabs empty, unmapped, memory pressure.
+//        If a rank refuses, 3: no rank unmaps.
 // ============================================================================
 
 #include "ds41_config.h"
@@ -978,12 +978,34 @@ private:
 
 // Rank 0 changes the pool on all ranks with one command for each growth, shrink, probe and eviction. Its tx_id only grows.
 // Behind the command the ranks vote on the ring, not over TCP: DS41_PEERS may be a Wi-Fi network, where one lost packet
-// holds the engine, and with it every request, for 200 ms or more. `vote(yes, &all_yes)` is a vote of all ranks and returns
-// false if the transport failed. All ranks see the same votes, so they all end with the same outcome.
+// holds the engine, and with it every request, for 200 ms or more. `ring.vote(yes, &all_yes)` is a vote of all ranks and
+// returns false if the transport failed. `ring.set_wait_ms(ms)` says how long it waits for a late rank, 0 = as usual.
+//
+// If a rank dies during a vote, some of the others may already have all votes and others not. This cannot do harm:
+//   - A rank gets a result only when it holds the vote of every rank. Each rank votes after it has done its part, and the last
+//     vote (vote_pressure) decides nothing about the change. So if one rank reports kCommitted, every rank has made the
+//     change, and if one reports kRejected, none has or all have undone it.
+//   - A rank without the result reports kFatal, latches the fault and never votes or computes again. Every later vote and
+//     every token need all ranks, so rank 0 fails there at the latest and cannot send a token in between.
+// One more round of answers would not help: its last message can get lost just the same.
 enum class TxOutcome : uint8_t {
     kCommitted = 0, // every rank did it
     kRejected  = 1, // a rank refused, and no rank has changed anything or every rank has undone it
     kFatal     = 2, // the transport, the GPU or an undo failed on some rank
+};
+
+// The votes of one transaction. A rank may map memory, cancel a write to the SSD or give back pages for seconds before it
+// votes, so the others wait for it longer than in a step.
+template<class Ring>
+class PatientVotes {
+public:
+    explicit PatientVotes(Ring& ring) noexcept : ring_(ring) { ring_.set_wait_ms(kDefaultTxTimeoutMs); }
+    ~PatientVotes() { ring_.set_wait_ms(0); }
+    PatientVotes(const PatientVotes&) = delete;
+    PatientVotes& operator=(const PatientVotes&) = delete;
+    bool operator()(bool yes, bool* all_yes) noexcept { return ring_.vote(yes, all_yes); }
+private:
+    Ring& ring_;
 };
 
 // The last vote of each transaction: whether a rank is short of memory. It also confirms the votes before it.
@@ -996,19 +1018,20 @@ inline bool vote_pressure(bool local_pressure, VoteFn&& vote, bool* any_pressure
 }
 
 // The periodic probe, the end of a growth that was given up, and the end of an eviction.
-template<class VoteFn>
-inline bool run_ring_probe(bool local_ok, bool local_pressure, VoteFn&& vote, bool* any_pressure_out = nullptr) noexcept {
+template<class Ring>
+inline bool run_ring_probe(bool local_ok, bool local_pressure, Ring&& ring, bool* any_pressure_out = nullptr) noexcept {
     if (any_pressure_out) *any_pressure_out = false;
+    PatientVotes vote(ring);
     bool all_ok = false;
     return vote(local_ok, &all_ok) && all_ok && vote_pressure(local_pressure, vote, any_pressure_out);
 }
 
-// Growth. local_map() -> MapResult, rollback() -> bool. A rank may map for kGrowMapMs and one page longer, so the votes
-// must wait for longer than that (kDefaultTxTimeoutMs).
-template<class LocalMapFn, class RollbackFn, class VoteFn>
-inline TxOutcome run_ring_grow(bool local_pressure, LocalMapFn&& local_map, RollbackFn&& rollback, VoteFn&& vote,
+// Growth. local_map() -> MapResult, rollback() -> bool. A rank may map for kGrowMapMs and one page longer.
+template<class LocalMapFn, class RollbackFn, class Ring>
+inline TxOutcome run_ring_grow(bool local_pressure, LocalMapFn&& local_map, RollbackFn&& rollback, Ring&& ring,
                                bool* any_pressure_out = nullptr) noexcept {
     if (any_pressure_out) *any_pressure_out = false;
+    PatientVotes vote(ring);
     const MapResult mr = local_map();
     const bool mapped = mr == MapResult::kOk;
     bool all_mapped = false;
@@ -1029,10 +1052,11 @@ enum class ShrinkValResult : uint8_t {
 };
 
 // Shrink. validate() -> ShrinkValResult, unmap() -> bool. No rank unmaps before all ranks have found the slabs empty.
-template<class ValidateFn, class UnmapFn, class VoteFn>
-inline TxOutcome run_ring_shrink(bool local_pressure, ValidateFn&& validate, UnmapFn&& unmap, VoteFn&& vote,
+template<class ValidateFn, class UnmapFn, class Ring>
+inline TxOutcome run_ring_shrink(bool local_pressure, ValidateFn&& validate, UnmapFn&& unmap, Ring&& ring,
                                  bool* any_pressure_out = nullptr) noexcept {
     if (any_pressure_out) *any_pressure_out = false;
+    PatientVotes vote(ring);
     const ShrinkValResult vr = validate();
     bool all = false;
     if (!vote(vr != ShrinkValResult::kFatal, &all) || !all) return TxOutcome::kFatal;

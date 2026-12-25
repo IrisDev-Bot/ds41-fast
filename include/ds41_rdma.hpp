@@ -345,7 +345,7 @@ public:
     bool wait_exchange_full_duplex();
     // How long an exchange waits for the peer.
     static constexpr int kDefaultWaitMs = 5000;
-    void set_wait_ms(int ms) noexcept { wait_ms_ = ms; }
+    void set_wait_ms(int ms) noexcept { wait_ms_.store(ms, std::memory_order_relaxed); }
 
     void set_profile_skew(bool enabled) noexcept { profile_skew_ = enabled; }
     bool profile_skew_enabled() const noexcept { return profile_skew_; }
@@ -460,7 +460,7 @@ private:
     size_t in_flight_nbytes_ = 0;
     uint32_t in_flight_gen_ = 0;
     uint32_t in_flight_seq_ = 0;
-    int wait_ms_ = kDefaultWaitMs;
+    std::atomic<int> wait_ms_{kDefaultWaitMs}; // the ring's proxy thread may wait on this link too
     bool profile_skew_ = false;
     std::chrono::steady_clock::time_point post_tp_{};
     HopSkewSample last_skew_{};

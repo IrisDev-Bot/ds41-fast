@@ -2378,9 +2378,16 @@ inline bool share_child_from_parked_lockstep_locked(
     return true;
 }
 
+// The votes behind a pool command, for the transactions in ds41_kv_vmm.hpp. They do not wait for a draft that is already queued.
+struct KvVmmRing {
+    ds41_engine_t* engine;
+    bool vote(bool yes, bool* all_yes) noexcept { return engine->tp4_runtime.vote_all_ranks(yes, all_yes, /*work_queued=*/true); }
+    void set_wait_ms(int64_t ms) noexcept { engine->cluster.set_host_wait_ms(ms); }
+};
+
 // Every rank, behind its own part of an eviction with a tx_id: the GPU has finished the reset, then all ranks vote on the ring
-// whether it worked and whether a worker is short of memory. DS41_PEERS may be a Wi-Fi network: with 64 slots in use an
-// admission evicts up to four parked prompts, and each one waited there for a round trip, 0.05 to 0.4 s, or for a lost packet.
+// whether it worked and whether a worker is short of memory. DS41_PEERS may be a Wi-Fi network: with 64 slots in use each
+// new prompt evicts a parked one, and waited there for a round trip, 0.05 to 0.4 s, or for a lost packet.
 inline bool kv_vmm_evict_vote_locked(ds41_engine_t* engine, bool local_ok) noexcept {
     if (kv_vmm_is_faulted(engine)) local_ok = false;
     if (nvme_kv_gpu_sync_lost(engine->nvme_kv)) {
@@ -2395,11 +2402,8 @@ inline bool kv_vmm_evict_vote_locked(ds41_engine_t* engine, bool local_ok) noexc
     const bool is_coord = engine->cfg.rank == 0;
     const bool pressed = !is_coord &&
         kv_vmm_local_pressure_flag(engine, ds41::resolve_min_free_ram_mib(engine->cfg.min_free_ram_mib)) != 0u;
-    const auto vote = [&](bool vote_yes, bool* all_yes) noexcept {
-        return engine->tp4_runtime.vote_all_ranks(vote_yes, all_yes, /*work_queued=*/true);
-    };
     bool worker_press = false;
-    if (!ds41::kv_vmm::run_ring_probe(local_ok, pressed, vote, &worker_press)) {
+    if (!ds41::kv_vmm::run_ring_probe(local_ok, pressed, KvVmmRing{engine}, &worker_press)) {
         latch_kv_vmm_fatal_locked(engine, "evict vote or local reset failed");
         return false;
     }
@@ -2410,7 +2414,8 @@ inline bool kv_vmm_evict_vote_locked(ds41_engine_t* engine, bool local_ok) noexc
     return true;
 }
 
-// `more_follow`: the caller evicts another slot right behind this one. The ranks vote once, behind the last.
+// `more_follow`: the caller evicts another slot right behind this one, and the ranks vote once, behind the last. For callers that
+// know it beforehand (free slots for forks). An admission looks after each eviction whether the prompt fits now, and votes each time.
 inline bool evict_parked_slot_lockstep_locked(ds41_engine_t* engine, int32_t slot_id, bool more_follow = false) {
     if (slot_id < 0 || static_cast<size_t>(slot_id) >= engine->slot_in_use.size()) return true;
     const bool vmm_ack = !more_follow && engine->kv_vmm_enabled && engine->cluster.is_active() && engine->cfg.rank == 0;
@@ -2590,12 +2595,10 @@ inline bool kv_vmm_apply_sync_locked(
     // approve growth or suppress pressure below its own configured RAM floor!
     const uint64_t local_floor_mib = ds41::resolve_min_free_ram_mib(engine->cfg.min_free_ram_mib);
     const uint64_t eff_floor_mib = std::max(cmd.floor_mib, local_floor_mib);
-    // Rank 0 asks about the workers only. The votes do not wait for a draft that is already queued.
+    // Rank 0 asks about the workers only.
     const bool pressed = !is_coord && kv_vmm_local_pressure_flag(engine, eff_floor_mib) != 0u;
     bool worker_press = false;
-    const auto vote = [&](bool vote_yes, bool* all_yes) noexcept {
-        return engine->tp4_runtime.vote_all_ranks(vote_yes, all_yes, /*work_queued=*/true);
-    };
+    KvVmmRing ring{engine};
     const auto confirmed = [&] {
         if (!is_coord) return;
         engine->cluster.note_collective_sync();
@@ -2625,7 +2628,7 @@ inline bool kv_vmm_apply_sync_locked(
             std::fprintf(stderr, "[ds41_kv_vmm] rank=%u tx=%u gave back %zu pages kept for a growth that was given up (MemAvailable=%zu MiB)\n",
                          engine->cfg.rank, cmd.tx_id, kept, avail_mib);
         }
-        if (!ds41::kv_vmm::run_ring_probe(ready, pressed, vote, &worker_press)) {
+        if (!ds41::kv_vmm::run_ring_probe(ready, pressed, ring, &worker_press)) {
             latch_kv_vmm_fatal_locked(engine, "pressure probe failed");
             return false;
         }
@@ -2634,8 +2637,6 @@ inline bool kv_vmm_apply_sync_locked(
         return true;
     }
 
-    // One rank may map or unmap for seconds while the others wait for its vote.
-    const ClusterMesh::PatientHostWait patient(engine->cluster, ds41::kv_vmm::kDefaultTxTimeoutMs);
     if (cmd.op == kKvVmmOpGrow) {
         const auto grow_t0 = std::chrono::steady_clock::now();
         auto do_map = [&]() noexcept -> MapResult {
@@ -2647,7 +2648,7 @@ inline bool kv_vmm_apply_sync_locked(
                 return MapResult::kFatal;
             }
         };
-        const TxOutcome outcome = ds41::kv_vmm::run_ring_grow(pressed, do_map, do_unmap, vote, &worker_press);
+        const TxOutcome outcome = ds41::kv_vmm::run_ring_grow(pressed, do_map, do_unmap, ring, &worker_press);
         if (outcome == TxOutcome::kFatal) {
             latch_kv_vmm_fatal_locked(engine, "grow transaction failed");
             return false;
@@ -2685,7 +2686,7 @@ inline bool kv_vmm_apply_sync_locked(
                 ? ShrinkValResult::kValid
                 : ShrinkValResult::kRejectClean;
         };
-        const TxOutcome outcome = ds41::kv_vmm::run_ring_shrink(pressed, do_val, do_unmap, vote, &worker_press);
+        const TxOutcome outcome = ds41::kv_vmm::run_ring_shrink(pressed, do_val, do_unmap, ring, &worker_press);
         if (outcome == TxOutcome::kFatal) {
             latch_kv_vmm_fatal_locked(engine, "shrink transaction failed");
             return false;

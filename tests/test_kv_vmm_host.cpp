@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <new>
 #include <poll.h>
 #include <sys/socket.h>
@@ -830,82 +831,120 @@ struct FourRankCluster {
     }
 };
 
-// One vote of four ranks after the other, as on the ring. A rank that waits longer than `patience` gets a transport error.
+// The votes of two to four ranks, message by message as on the links (hypercube_allgather_host_small, ring3_host_allgather),
+// so a fault can reach one rank and not another.
 struct RingVote {
-    std::chrono::milliseconds patience{5000};
+    static constexpr int64_t kUsualWaitMs = 5000; // DualRailRoceLink::kDefaultWaitMs
+    struct Seen { unsigned cast = 0u, yes = 0u; }; // a bit for each rank
+    // What one rank passes to run_ring_*.
+    struct Rank {
+        RingVote& ring;
+        int r;
+        bool vote(bool yes, bool* all_yes) { return ring.cast(r, yes, all_yes); }
+        void set_wait_ms(int64_t ms) { ring.wait_ms[r] = ms > 0 ? ms : kUsualWaitMs; }
+    };
+
+    const int world;
+    const int64_t speedup;             // divides all times
+    int fail_rank = -1, fail_step = 0; // this rank fails before its n-th send or receive
     std::mutex m;
     std::condition_variable cv;
-    int in = 0;
-    uint64_t round = 0;
-    bool acc = true;
-    bool result = true;
-    bool broken = false;
-    int votes[4]{};
-    bool cast(int rank, bool yes, bool* all_yes) {
-        std::unique_lock<std::mutex> lk(m);
-        if (broken) return false;
-        ++votes[rank];
-        acc = acc && yes;
-        const uint64_t mine = round;
-        if (++in == 4) {
-            result = acc;
-            acc = true;
-            in = 0;
-            ++round;
-            cv.notify_all();
-        } else if (!cv.wait_for(lk, patience, [&] { return round != mine || broken; }) || round == mine) {
-            broken = true; // the ranks disagree on the number of votes, or one is gone
-            cv.notify_all();
-            return false;
-        }
-        *all_yes = result;
+    std::deque<Seen> box[4][4]; // [from][to]
+    bool gone[4]{};             // never answers again
+    int steps[4]{}, votes[4]{};
+    int64_t wait_ms[4]{kUsualWaitMs, kUsualWaitMs, kUsualWaitMs, kUsualWaitMs};
+
+    explicit RingVote(int w = 4, int64_t times = 1) : world(w), speedup(times) {}
+    std::chrono::milliseconds scaled(int64_t ms) const { return std::chrono::milliseconds(ms / speedup); }
+    bool send(int r, int to, Seen s) {
+        const std::lock_guard<std::mutex> lk(m);
+        if (++steps[r] == fail_step && r == fail_rank) return false;
+        box[r][to].push_back(s);
+        cv.notify_all();
         return true;
     }
+    bool recv(int r, int from, Seen& s) {
+        std::unique_lock<std::mutex> lk(m);
+        if (++steps[r] == fail_step && r == fail_rank) return false;
+        auto& b = box[from][r];
+        (void)cv.wait_for(lk, scaled(wait_ms[r]), [&] { return !b.empty() || gone[from]; });
+        if (b.empty()) return false;
+        s.cast |= b.front().cast;
+        s.yes |= b.front().yes;
+        b.pop_front();
+        return true;
+    }
+    bool cast(int r, bool yes, bool* all_yes) {
+        ++votes[r];
+        Seen s{1u << r, yes ? 1u << r : 0u};
+        bool ok = true;
+        if (world == 3) {
+            const int next = (r + 1) % 3, prev = (r + 2) % 3;
+            const Seen mine = s;
+            ok = send(r, next, mine) && send(r, prev, mine) && recv(r, next, s) && recv(r, prev, s);
+        } else {
+            for (int hop = 1; ok && hop < world; hop *= 2) ok = send(r, r ^ hop, s) && recv(r, r ^ hop, s);
+        }
+        if (!ok) leave(r);
+        *all_yes = ok && s.yes == (1u << world) - 1u;
+        return ok && s.cast == (1u << world) - 1u;
+    }
+    void leave(int r) {
+        const std::lock_guard<std::mutex> lk(m);
+        gone[r] = true;
+        cv.notify_all();
+    }
     template<class Fn>
-    static void on_all(Fn&& rank_fn) {
+    void on_all(Fn&& rank_fn) {
         std::thread t[4];
-        for (int r = 0; r < 4; ++r) t[r] = std::thread([&, r]() { rank_fn(r); });
-        for (auto& x : t) x.join();
+        for (int r = 0; r < world; ++r) t[r] = std::thread([&, r]() { rank_fn(r); });
+        for (int r = 0; r < world; ++r) t[r].join();
     }
 };
 
-// Four pools that grow and shrink together through the votes.
-struct FourPools {
+// The pools of all ranks, which grow and shrink together through the votes.
+struct RankPools {
+    const int world;
     ElasticKvVmm vmm[4];
     FakeVmmBackend be[4];
     TxOutcome out[4]{};
     bool press[4]{};
 
-    FourPools() {
+    explicit RankPools(int w = 4) : world(w) {
         const size_t pbytes[2] = {18432u, 4352u};
-        for (int r = 0; r < 4; ++r) {
+        for (int r = 0; r < world; ++r) {
             REQ_CHECK(vmm[r].init(8192, 2048, 2u * 1024u * 1024u, 2, pbytes));
             be[r].init_from(vmm[r]);
         }
     }
-    void grow(RingVote& v, const std::vector<int32_t>& slabs, int pressed_rank = -1) {
-        RingVote::on_all([&](int r) {
+    void grow(RingVote& v, const std::vector<int32_t>& slabs, int pressed_rank = -1, int slow_rank = -1, int64_t slow_ms = 0) {
+        v.on_all([&](int r) {
             out[r] = run_ring_grow(
                 r == pressed_rank,
-                [&]() noexcept { return vmm[r].map_slabs(slabs, be[r]); },
-                [&]() noexcept { return vmm[r].unmap_slabs(slabs, be[r]); },
-                [&](bool yes, bool* all) { return v.cast(r, yes, all); }, &press[r]);
+                [&]() noexcept {
+                    if (r == slow_rank) std::this_thread::sleep_for(v.scaled(slow_ms));
+                    return vmm[r].map_slabs(slabs, be[r]);
+                },
+                [&]() noexcept { return vmm[r].unmap_slabs(slabs, be[r]); }, RingVote::Rank{v, r}, &press[r]);
         });
     }
-    void shrink(RingVote& v, const std::vector<int32_t>& slabs, int fatal_rank = -1) {
-        RingVote::on_all([&](int r) {
+    void shrink(RingVote& v, const std::vector<int32_t>& slabs, int fatal_rank = -1, int slow_rank = -1, int64_t slow_ms = 0) {
+        v.on_all([&](int r) {
             out[r] = run_ring_shrink(
                 false,
                 [&]() noexcept {
                     if (r == fatal_rank) return ShrinkValResult::kFatal;
                     return vmm[r].validate_shrink_slabs(slabs) ? ShrinkValResult::kValid : ShrinkValResult::kRejectClean;
                 },
-                [&]() noexcept { return vmm[r].unmap_slabs(slabs, be[r]); },
-                [&](bool yes, bool* all) { return v.cast(r, yes, all); }, &press[r]);
+                [&]() noexcept {
+                    if (r == slow_rank) std::this_thread::sleep_for(v.scaled(slow_ms));
+                    return vmm[r].unmap_slabs(slabs, be[r]);
+                },
+                RingVote::Rank{v, r}, &press[r]);
         });
     }
     void expect(TxOutcome want, int mapped) const {
-        for (int r = 0; r < 4; ++r) {
+        for (int r = 0; r < world; ++r) {
             REQ_CHECK(out[r] == want);
             REQ_CHECK(vmm[r].mapped_slabs() == mapped);
             REQ_CHECK(vmm[r].physical_mapped_bytes() == be[r].count_mapped() * (2u << 20));
@@ -916,7 +955,7 @@ struct FourPools {
 static void test_ring_grow_and_shrink() {
     const auto expect_votes = [](const RingVote& v, int n) { for (const int got : v.votes) REQ_CHECK(got == n); };
     {
-        FourPools p;
+        RankPools p;
         { RingVote v; p.grow(v, {0, 1}, /*pressed_rank=*/2); p.expect(TxOutcome::kCommitted, 2); expect_votes(v, 2); }
         for (const bool pr : p.press) REQ_CHECK(pr); // every rank learns that rank 2 is short of memory
         const int32_t live = p.vmm[1].alloc_page();
@@ -932,7 +971,7 @@ static void test_ring_grow_and_shrink() {
         REQ_CHECK(p.vmm[3].quarantined());
     }
     { // Rank 2 has no memory: all ranks undo the growth.
-        FourPools p;
+        RankPools p;
         p.be[2].fail_map_clean_after = 2;
         RingVote v;
         p.grow(v, {0, 1});
@@ -940,7 +979,7 @@ static void test_ring_grow_and_shrink() {
         expect_votes(v, 3);
     }
     { // Rank 2 has no memory and rank 3 cannot undo its part.
-        FourPools p;
+        RankPools p;
         p.be[2].fail_map_clean_after = 2;
         p.be[3].fail_unmap_after = 0;
         RingVote v;
@@ -949,40 +988,107 @@ static void test_ring_grow_and_shrink() {
         expect_votes(v, 2);
         REQ_CHECK(p.vmm[3].quarantined());
     }
-    // The transport fails in vote 1 or 2 of a growth, or in vote 1 to 4 of a shrink: never a success, and no pages of a
-    // growth that was not agreed on stay mapped.
-    for (int bad = 1; bad <= 2; ++bad) {
-        int n = 0, undone = 0;
-        bool press = true;
-        const auto o = run_ring_grow(
-            true, []() noexcept { return MapResult::kOk; }, [&]() noexcept { ++undone; return true; },
-            [&](bool, bool* all) { *all = true; return ++n != bad; }, &press);
-        REQ_CHECK(o == TxOutcome::kFatal && n == bad && !press);
-        REQ_CHECK(undone == (bad == 1 ? 1 : 0));
+}
+
+// One rank fails before any one of its messages, so that some ranks may have a result and others not. With two, three and four
+// ranks, in a growth, a shrink and both when a rank refuses: a rank that reports success or refusal is right about all ranks,
+// and no later vote succeeds.
+static void test_ring_fault_between_two_messages() {
+    int split = 0; // cases in which rank 0 had a result and another live rank had none
+    for (int world = 2; world <= 4; ++world) {
+        for (const bool shrink : {false, true}) {
+            for (const bool refused : {false, true}) {
+                for (int bad = 0; bad < world; ++bad) {
+                    for (int step = 1;; ++step) {
+                        RankPools p(world);
+                        const std::vector<int32_t> slabs = {0};
+                        const int refuser = (bad + 1) % world;
+                        if (shrink) {
+                            for (int r = 0; r < world; ++r) REQ_CHECK(p.vmm[r].map_slabs(slabs, p.be[r]) == MapResult::kOk);
+                            if (refused) REQ_CHECK(p.vmm[refuser].alloc_page() == 0);
+                        } else if (refused) {
+                            p.be[refuser].fail_map_clean_after = 0;
+                        }
+                        RingVote v(world);
+                        v.fail_rank = bad;
+                        v.fail_step = step;
+                        if (shrink) p.shrink(v, slabs); else p.grow(v, slabs);
+                        if (v.steps[bad] < step) break; // the rank was through before: no fault
+                        REQ_CHECK(p.out[bad] == TxOutcome::kFatal);
+                        for (int r = 0; r < world; ++r) {
+                            if (p.out[r] == TxOutcome::kFatal) continue;
+                            REQ_CHECK(p.out[r] == (refused ? TxOutcome::kRejected : TxOutcome::kCommitted));
+                            const int mapped = (shrink == refused) ? 1 : 0;
+                            for (int q = 0; q < world; ++q) REQ_CHECK(p.vmm[q].mapped_slabs() == mapped);
+                            if (r != 0) continue;
+                            for (int q = 1; q < world; ++q) split += (q != bad && p.out[q] == TxOutcome::kFatal) ? 1 : 0;
+                        }
+                        // The ranks with a result go on, the others have latched their fault: the next command fails everywhere.
+                        bool next[4]{};
+                        for (int r = 0; r < world; ++r) if (p.out[r] == TxOutcome::kFatal) v.leave(r);
+                        v.on_all([&](int r) {
+                            if (p.out[r] != TxOutcome::kFatal) next[r] = run_ring_probe(true, false, RingVote::Rank{v, r});
+                        });
+                        for (const bool n : next) REQ_CHECK(!n);
+                    }
+                }
+            }
+        }
     }
-    for (int bad = 1; bad <= 4; ++bad) {
-        int n = 0, unmapped = 0;
-        const auto o = run_ring_shrink(
-            false, []() noexcept { return ShrinkValResult::kValid; }, [&]() noexcept { ++unmapped; return true; },
-            [&](bool, bool* all) { *all = true; return ++n != bad; });
-        REQ_CHECK(o == TxOutcome::kFatal && n == bad);
-        REQ_CHECK(unmapped == (bad >= 3 ? 1 : 0));
+    REQ_CHECK(split > 0);
+    // The last vote of four ranks: rank 3 has talked to rank 2 and fails before it talks to rank 1.
+    RankPools p;
+    RingVote v;
+    v.fail_rank = 3;
+    v.fail_step = 4 + 3; // two votes with two sends and two receives each
+    p.grow(v, {0});
+    REQ_CHECK(p.out[0] == TxOutcome::kCommitted && p.out[2] == TxOutcome::kCommitted);
+    REQ_CHECK(p.out[1] == TxOutcome::kFatal && p.out[3] == TxOutcome::kFatal);
+    for (const auto& pool : p.vmm) REQ_CHECK(pool.mapped_slabs() == 1);
+}
+
+// Votes in a transaction wait longer than others: a rank may cancel a write to the SSD, give back pages or map for seconds.
+static void test_ring_waits_for_a_slow_rank() {
+    constexpr int64_t kSlowMs = 10000; // more than RingVote::kUsualWaitMs, less than kDefaultTxTimeoutMs
+    const auto ready_again = [](const RingVote& v) { for (const int64_t ms : v.wait_ms) REQ_CHECK(ms == RingVote::kUsualWaitMs); };
+    const auto slow = [](const RingVote& v) { std::this_thread::sleep_for(v.scaled(kSlowMs)); };
+    { // The usual wait is not enough.
+        RingVote v(4, 20);
+        bool ok[4]{};
+        v.on_all([&](int r) { bool all = false; if (r == 1) slow(v); ok[r] = v.cast(r, true, &all); });
+        REQ_CHECK(!ok[0]);
     }
-    { // Rank 3 is gone: the others give up after their patience and undo the growth.
-        FourPools p;
-        RingVote v;
-        v.patience = std::chrono::milliseconds(80);
+    { // Eviction and probe.
+        RingVote v(4, 20);
+        bool ok[4]{};
+        v.on_all([&](int r) { if (r == 1) slow(v); ok[r] = run_ring_probe(true, false, RingVote::Rank{v, r}); });
+        for (const bool o : ok) REQ_CHECK(o);
+        ready_again(v);
+    }
+    RankPools p;
+    { RingVote v(4, 20); p.grow(v, {0}, -1, /*slow_rank=*/1, kSlowMs); p.expect(TxOutcome::kCommitted, 1); ready_again(v); }
+    { RingVote v(4, 20); p.shrink(v, {0}, -1, /*slow_rank=*/1, kSlowMs); p.expect(TxOutcome::kCommitted, 0); ready_again(v); }
+    // Rank 3 stays silent before its first vote, or before the last one: no rank hangs, and rank 0 does not report success.
+    for (const int silent_after : {0, 1}) {
+        RankPools q;
+        RingVote v(4, 20);
         const std::vector<int32_t> slabs = {0};
         const auto t0 = std::chrono::steady_clock::now();
-        RingVote::on_all([&](int r) {
-            if (r == 3) return;
-            p.out[r] = run_ring_grow(
-                false, [&]() noexcept { return p.vmm[r].map_slabs(slabs, p.be[r]); },
-                [&]() noexcept { return p.vmm[r].unmap_slabs(slabs, p.be[r]); },
-                [&](bool yes, bool* all) { return v.cast(r, yes, all); });
+        v.on_all([&](int r) {
+            if (r == 3) {
+                bool all = false;
+                if (silent_after == 1) (void)(q.vmm[r].map_slabs(slabs, q.be[r]) == MapResult::kOk && v.cast(r, true, &all));
+                return;
+            }
+            q.out[r] = run_ring_grow(
+                false, [&]() noexcept { return q.vmm[r].map_slabs(slabs, q.be[r]); },
+                [&]() noexcept { return q.vmm[r].unmap_slabs(slabs, q.be[r]); }, RingVote::Rank{v, r});
         });
-        REQ_CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(2000));
-        for (int r = 0; r < 3; ++r) REQ_CHECK(p.out[r] == TxOutcome::kFatal && p.vmm[r].mapped_slabs() == 0);
+        REQ_CHECK(std::chrono::steady_clock::now() - t0 < 4 * v.scaled(kDefaultTxTimeoutMs));
+        for (int r = 0; r < 3; ++r) {
+            REQ_CHECK(q.out[r] == TxOutcome::kFatal);
+            REQ_CHECK(q.vmm[r].mapped_slabs() == silent_after); // a growth that no rank has agreed to is undone
+        }
     }
 }
 
@@ -1529,7 +1635,6 @@ static void test_control_channel_and_nvme_faults() {
     }
 }
 
-// The probe while a request runs: four ranks, two votes each.
 static void test_make_room_idle() {
     using ds41::kv_vmm::MakeRoom;
     // `free` MiB of RAM, `empty` MiB in empty slabs, parked prompts of the given sizes.
@@ -1561,15 +1666,14 @@ static void test_make_room_idle() {
     { Box b{4597u, 0u, {45u, 45u}}; REQ_CHECK(run(b, 4682u, 0u, true, -2, /*fatal_shrink=*/true) == MakeRoom::kFatal); }
 }
 
+// The probe while a request runs: four ranks, two votes each.
 static void test_ring_probe_votes() {
     for (int faulted = -1; faulted < 4; ++faulted) {
         for (int pressed = 0; pressed < 16; ++pressed) {
             RingVote v;
             bool ok[4]{}, press[4]{};
-            RingVote::on_all([&](int r) {
-                ok[r] = run_ring_probe(
-                    r != faulted, ((pressed >> r) & 1) != 0,
-                    [&](bool yes, bool* all) { return v.cast(r, yes, all); }, &press[r]);
+            v.on_all([&](int r) {
+                ok[r] = run_ring_probe(r != faulted, ((pressed >> r) & 1) != 0, RingVote::Rank{v, r}, &press[r]);
             });
             for (int r = 0; r < 4; ++r) {
                 REQ_CHECK(ok[r] == (faulted < 0));
@@ -1579,11 +1683,13 @@ static void test_ring_probe_votes() {
         }
     }
     // A transport that fails in either vote fails the probe.
-    for (int bad = 1; bad <= 2; ++bad) {
-        int n = 0;
-        bool press = true;
-        REQ_CHECK(!run_ring_probe(true, true, [&](bool, bool* all) { *all = true; return ++n != bad; }, &press));
-        REQ_CHECK(n == bad && !press);
+    for (int step = 1; step <= 8; ++step) {
+        RingVote v;
+        v.fail_rank = 0;
+        v.fail_step = step;
+        bool ok[4]{}, press[4]{true, true, true, true};
+        v.on_all([&](int r) { ok[r] = run_ring_probe(true, true, RingVote::Rank{v, r}, &press[r]); });
+        REQ_CHECK(!ok[0] && !press[0]);
     }
 }
 
@@ -1740,6 +1846,8 @@ int main() {
     test_vmm_env_defaults_and_rollback();
     test_meminfo_engram_floor_and_startup_digest();
     test_ring_grow_and_shrink();
+    test_ring_fault_between_two_messages();
+    test_ring_waits_for_a_slow_rank();
     test_control_channel_and_nvme_faults();
     test_make_room_idle();
     test_ring_probe_votes();
