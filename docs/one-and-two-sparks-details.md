@@ -134,6 +134,10 @@ Two Sparks · `DS41_ATTN_L2PF_MB=12`, `DS41_ATTN_L2PF_CTAS=4`, `DS41_ATTN_L2PF_L
 
 While a decode step computes attention, memory is mostly idle. In that time the GPU now loads the first 12&nbsp;MiB of the weights it needs next into its L2 cache instead of 2&nbsp;MiB. With one chat at 2,200&nbsp;MHz and temperature 0, ten prose prompts went from 43.6 to 44.3&nbsp;tok/s (+1.7%) and four code prompts from 61.6 to 62.4&nbsp;tok/s (+1.3%). One answer behind a prompt of 60K tokens was 1.8% faster, one behind 119K tokens 2.6%. That is one start with the new setting between two with the old one, which gave the same prose speed within 0.1%. With 8 chats it changes nothing measurable, because most of their steps have more than 12 rows, and there this prefetch is off. Same output bits. One, three and four Sparks keep 2&nbsp;MiB.
 
+One Spark · `DS41_ATTN_L2PF_LATE_JOIN=1` · on
+
+The next part of the attention no longer waits for these 2&nbsp;MiB. With one chat at 2,200&nbsp;MHz and temperature 0, a decode step of ten prose prompts took 94.5 instead of 95.4&nbsp;ms, and one of six code prompts 154.4 instead of 155.0&nbsp;ms (two starts each). Same output bits.
+
 ### More chats at once
 
 Two Sparks · `DS41_TP2_PREFILL_BANK_SLOTS=48` · on
