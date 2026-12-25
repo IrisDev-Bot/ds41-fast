@@ -2,6 +2,7 @@
 #include "../include/ds41_edit_copy.hpp"
 
 #include <cstdio>
+#include <memory>
 #include <random>
 #include <string>
 #include <unordered_map>
@@ -123,6 +124,100 @@ static void test_disagreement() {
     CHECK(e.propose(8).n == 0, "two places that go on differently must give nothing");
     CHECK(e.propose(0).n == 0, "no room, no draft");
 }
+// The answer copies the last lines in front of it to their end and past it.
+static void test_end_of_prompt() {
+    const std::string p = "The keys are in the drawer.\nThe lamp belongs to the neighbour of my aunt.\nPlease water the roses on Friday";
+    const std::string a = "The lamp belongs to the neighbour of my aunt.\nPlease water the roses on Friday";
+    Toy toy;
+    const auto prompt = toy.encode(p), answer = toy.encode(a);
+    EditCopy e({&toy, toy_text, toy_encode});
+    CHECK(e.propose(8).n == 0, "no text");
+    for (const int32_t t : prompt) e.append(t);
+    CHECK(e.propose(8).n == 0, "no answer yet");
+    e.begin_answer();
+    CHECK(e.propose(8).n == 0, "nothing answered yet");
+    int longest = 0;
+    for (size_t i = 0; i < answer.size(); ++i) {
+        for (int cap = 1; cap <= Draft::kMax; ++cap) {
+            const Draft d = e.propose(cap);
+            CHECK(d.n <= cap, "%d tokens, room for %d", d.n, cap);
+            for (int j = 0; j < d.n && i + static_cast<size_t>(j) < answer.size(); ++j) CHECK(d.token[j] == answer[i + static_cast<size_t>(j)], "token %d at %zu", j, i);
+            longest = std::max(longest, d.n);
+        }
+        for (size_t n = 1; i + n <= answer.size(); ++n) { // behind drafted tokens that reach the end
+            const Draft d = e.propose(Draft::kMax, answer.data() + i, static_cast<int>(n));
+            for (int j = 0; j < d.n && i + n + static_cast<size_t>(j) < answer.size(); ++j) CHECK(d.token[j] == answer[i + n + static_cast<size_t>(j)], "token %d behind %zu", j, n);
+        }
+        e.append(answer[i]);
+    }
+    CHECK(longest > 4, "only %d tokens", longest);
+    (void)e.propose(Draft::kMax);
+    for (const size_t n : {size_t{0}, size_t{1}}) { // a prompt of no or one token
+        EditCopy s({&toy, toy_text, toy_encode});
+        for (size_t i = 0; i < n; ++i) s.append(prompt[i]);
+        s.begin_answer();
+        for (const int32_t t : answer) { (void)s.propose(Draft::kMax); s.append(t); }
+    }
+}
+// Requests come and go in a few slots, some continue a prompt or a whole earlier turn that another request still holds,
+// and some are dropped in the middle. Each one has words of its own: a draft may only hold words that its request has
+// seen, and is the one a request alone on the machine would get.
+static void test_slots_and_forks(uint32_t seed) {
+    std::mt19937 g(seed);
+    const auto r = [&](int n) { return static_cast<int>(g() % static_cast<uint32_t>(n)); };
+    Toy toy;
+    struct Request { std::unique_ptr<EditCopy> copy; std::vector<int32_t> seen; size_t prompt = 0; int words = 0; std::vector<Draft> drafts; };
+    std::vector<Request> slot(3), gone;
+    int born = 0, drafted = 0, forks = 0;
+    const auto word = [&](int who, int i) { std::string s = "w"; for (int x = who * 8 + i; x > 0; x /= 26) s += static_cast<char>('a' + x % 26); return s; };
+    const auto line = [&](int who) { return "- " + word(who, r(8)) + " meets " + word(who, r(8)) + " at " + word(who, r(8)) + " for " + std::to_string(10 + r(90)) + " days.\n"; };
+    const auto start = [&](std::vector<int32_t> prompt) {
+        Request q;
+        q.copy = std::make_unique<EditCopy>(ds41::edit_copy::Tokenizer{&toy, toy_text, toy_encode});
+        for (const int32_t t : prompt) q.copy->append(t);
+        q.copy->begin_answer();
+        q.prompt = prompt.size(); q.seen = std::move(prompt); q.words = ++born;
+        return q;
+    };
+    for (int step = 0; step < 90; ++step) {
+        Request& q = slot[static_cast<size_t>(r(3))];
+        const Request& other = slot[static_cast<size_t>(r(3))];
+        if (!q.copy || r(8) == 0) { // the slot is given to a new request, whatever the old one was doing
+            std::vector<int32_t> prompt;
+            if (other.copy && r(2)) { prompt.assign(other.seen.begin(), other.seen.begin() + static_cast<std::ptrdiff_t>(r(2) ? other.seen.size() : other.prompt / 2)); ++forks; }
+            std::string own;
+            for (int i = 0; i < 5; ++i) own += line(born + 1);
+            for (const int32_t t : toy.encode(own)) prompt.push_back(t);
+            if (q.copy) { q.copy.reset(); gone.push_back(std::move(q)); }
+            q = start(std::move(prompt));
+        }
+        std::vector<int32_t> more;
+        if (r(4)) { const size_t at = static_cast<size_t>(r(static_cast<int>(q.seen.size()))); more.assign(q.seen.begin() + static_cast<std::ptrdiff_t>(at), q.seen.begin() + static_cast<std::ptrdiff_t>(std::min(at + 30, q.seen.size()))); }
+        else more = toy.encode(line(q.words));
+        for (const int32_t t : more) {
+            const Draft d = q.copy->propose(15);
+            for (int i = 0; i < d.n; ++i) {
+                const std::string& s = toy.tok[static_cast<size_t>(d.token[i])];
+                if (s.find('w') == std::string::npos) continue;
+                ++drafted;
+                CHECK(std::find(q.seen.begin(), q.seen.end(), d.token[i]) != q.seen.end(), "word '%s' of another request", s.c_str());
+            }
+            q.copy->append(t); q.seen.push_back(t); q.drafts.push_back(d);
+        }
+    }
+    for (auto& q : slot) if (q.copy) { q.copy.reset(); gone.push_back(std::move(q)); }
+    for (const Request& q : gone) { // each request again, with nobody beside it
+        EditCopy alone({&toy, toy_text, toy_encode});
+        for (size_t i = 0; i < q.prompt; ++i) alone.append(q.seen[i]);
+        alone.begin_answer();
+        for (size_t i = q.prompt; i < q.seen.size(); ++i) {
+            const Draft x = alone.propose(15); const Draft& y = q.drafts[i - q.prompt];
+            CHECK(x.n == y.n && std::equal(x.token, x.token + x.n, y.token) && std::equal(x.p, x.p + x.n, y.p), "request %d, token %zu: not the draft of the request alone", q.words, i - q.prompt);
+            alone.append(q.seen[i]);
+        }
+    }
+    CHECK(drafted > 0 && forks > 0, "%d words drafted, %d forks", drafted, forks);
+}
 static void test_random(uint32_t seed) { // pieces of earlier text with random changes, special tokens and any byte
     std::mt19937 g(seed);
     const auto r = [&](int n) { return static_cast<int>(g() % static_cast<uint32_t>(n)); };
@@ -159,6 +254,8 @@ int main() {
     test_renamed_word();
     test_special_tokens();
     test_disagreement();
+    test_end_of_prompt();
+    for (uint32_t s = 1; s <= 40; ++s) test_slots_and_forks(s);
     for (uint32_t s = 1; s <= 200; ++s) test_random(s);
     std::printf(g_fail ? "%d checks failed\n" : "edit copy: all checks passed\n", g_fail);
     return g_fail ? 1 : 0;

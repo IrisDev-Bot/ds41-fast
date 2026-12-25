@@ -765,8 +765,10 @@ private:
         const auto put_all = [&](const std::string& s, size_t from, int8_t w) { for (size_t i = from; i < s.size(); ++i, w = kSure) if (!put(static_cast<uint8_t>(s[i]), w)) return false; return true; };
         std::string val;
         const uint32_t begin = v.size();
+        const uint32_t stop = c.h <= answer_ ? answer_ : UINT32_MAX; // the end of the prompt does not go on with the answer
         while (ov.text.size() < limit && c.on) {
             const uint32_t p = v.size();
+            if (c.h >= stop) { ov.closed = p == c.fo; return; }
             int8_t w = kSure;
             if (c.edit >= 0) { // in the middle of an edit
                 if (!put_all(c.edit_to, p - c.wo, why(kEdit, edits_[static_cast<size_t>(c.edit)].ok))) return;
@@ -806,7 +808,7 @@ private:
             if (x == kClash) return;
             if (x >= 0) {
                 w = why(kEdit, edits_[static_cast<size_t>(x)].ok);
-                if (val.empty()) { if (c.h + skip >= p || !put(v.at(c.h + skip), w)) return; continue; }
+                if (val.empty()) { if (c.h + skip >= std::min(p, stop) || !put(v.at(c.h + skip), w)) return; continue; }
                 if (!put_all(val, 0, w)) return;
                 if (c.edit >= 0 || c.open) return;
                 continue;
@@ -815,7 +817,7 @@ private:
             if (c.twins && twins_differ(c, v)) return;
             if (!subst_.empty() && is_word(b) && !is_digit(b) && !is_word(v.at(c.h - 1)) && v.event_at(c.ft) < 0) { // a word that is always replaced
                 uint32_t e = c.h;
-                while (e < p && e - c.h < 49 && is_word(v.at(e))) ++e;
+                while (e < std::min(p, stop) && e - c.h < 49 && is_word(v.at(e))) ++e;
                 const auto it = subst_.find(v.str(c.h, e));
                 if (it != subst_.end()) {
                     if (!put_all(it->second.to, 0, why(kWord, it->second.ok))) return;
