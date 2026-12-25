@@ -978,7 +978,7 @@ inline constexpr uint32_t nvme_commands(uint32_t bytes, uint32_t mdts_bytes) noe
 
 // How the kernel cuts reads of the expert file. A command holds at most `command_bytes`: 128 KiB while the IOMMU
 // translates, more with iommu.passthrough=1. A read that crosses one of the `borders` (ascending), where the file goes on
-// at another place of the drive, is cut there first. With ext4 that is after 128 MiB at the latest.
+// at another place of the drive, is cut there first.
 struct DriveCommandMap {
     uint32_t              command_bytes = kMdtsBytes;
     std::vector<uint64_t> borders;
@@ -1993,7 +1993,8 @@ public:
 
         // The shape of aligned reads, see DS41_OFFLOAD_ALIGNED_READS.
         uint32_t start_sqes = 0u;
-        const bool shaped = cfg_.align_bytes > 0u && cfg_.pad_mod8_enabled && w13_real + w2_real + kReadTailCommands + 1u <= qd;
+        const bool shaped = cfg_.align_bytes > 0u && cfg_.pad_mod8_enabled && pad_buf_ptr_ != nullptr &&
+                            w13_real + w2_real + kReadTailCommands + 1u <= qd;
         if (shaped) {
             split_read_tail(w2_sqe_scratch_, kReadTailCommands);
             if (w2_sqe_scratch_.size() < kReadTailCommands) {
