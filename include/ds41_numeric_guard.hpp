@@ -31,7 +31,11 @@ enum class Fault : uint8_t {
     kNonFinite   = 1u, // NaN/Inf in the hidden state, logits or KV state of the request
     kUncertified = 2u, // the verifier could not establish the exact target distribution
     kGrammar     = 3u, // constrained grammar callback error or dead-end (KV state unaffected)
+    kImage       = 4u, // an image of ds41_engine_submit_image_source could not be read or encoded
+    kImageMemory = 5u, // too little free memory for the images of the next prefill chunk
 };
+// May the KV state be wrong? With the other causes it is the request that failed, not a number.
+inline constexpr bool is_numerical(Fault f) noexcept { return f == Fault::kNonFinite || f == Fault::kUncertified; }
 
 DS41_NG_HD bool finite_f32(float x) noexcept {
 #if defined(__CUDA_ARCH__)

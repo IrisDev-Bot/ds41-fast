@@ -229,6 +229,16 @@ pub struct Ds41ImageRef {
 }
 const _: () = assert!(std::mem::size_of::<Ds41ImageRef>() == 88);
 
+/// `ds41_image_source_t` (optional symbol `ds41_engine_submit_image_source`). The engine calls `release` exactly once.
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Ds41ImageSource {
+    pub ctx: *mut c_void,
+    pub open: unsafe extern "C" fn(*mut c_void, usize, usize, *mut Ds41ImageRef) -> i32,
+    pub close: unsafe extern "C" fn(*mut c_void, usize, usize, *const Ds41ImageRef, i32),
+    pub release: unsafe extern "C" fn(*mut c_void),
+}
+
 pub const DS41_VISION_JOB_DONE: u32 = 3;
 pub const DS41_VISION_JOB_FAILED: u32 = 4;
 
@@ -370,6 +380,17 @@ type FnSubmitImagesEx = unsafe extern "C" fn(
     usize,
     *const Ds41SubmitOpts,
     *mut u32,
+) -> i32;
+type FnSubmitImageSource = unsafe extern "C" fn(
+    *mut c_void,
+    *const Ds41ReqParams,
+    *const i32,
+    usize,
+    *mut Ds41ImageRef,
+    usize,
+    *const Ds41SubmitOpts,
+    *mut u32,
+    *const Ds41ImageSource,
 ) -> i32;
 type FnVisionBegin = unsafe extern "C" fn(*mut c_void, *const Ds41VisionJobReq, *mut u64) -> i32;
 type FnVisionPoll = unsafe extern "C" fn(*mut c_void, u64, *mut u16, usize, *mut Ds41VisionJobStatus) -> i32;
@@ -576,6 +597,7 @@ pub struct LoadedEngine {
     fn_prefix_stats: Option<FnPrefixStats>,
     fn_submit_images: Option<FnSubmitImages>,
     fn_submit_images_ex: Option<FnSubmitImagesEx>,
+    fn_submit_image_source: Option<FnSubmitImageSource>,
     fn_vision_begin: Option<FnVisionBegin>,
     fn_vision_poll: Option<FnVisionPoll>,
     fn_vision_cancel: Option<FnCancel>,
@@ -701,6 +723,8 @@ impl LoadedEngine {
                 sym("ds41_engine_submit_images").ok().map(|p| std::mem::transmute::<*mut c_void, FnSubmitImages>(p));
             let fn_submit_images_ex: Option<FnSubmitImagesEx> =
                 sym("ds41_engine_submit_images_ex").ok().map(|p| std::mem::transmute::<*mut c_void, FnSubmitImagesEx>(p));
+            let fn_submit_image_source: Option<FnSubmitImageSource> =
+                sym("ds41_engine_submit_image_source").ok().map(|p| std::mem::transmute::<*mut c_void, FnSubmitImageSource>(p));
             let fn_vision_begin: Option<FnVisionBegin> =
                 sym("ds41_engine_vision_begin").ok().map(|p| std::mem::transmute::<*mut c_void, FnVisionBegin>(p));
             let fn_vision_poll: Option<FnVisionPoll> =
@@ -798,6 +822,7 @@ impl LoadedEngine {
                 fn_prefix_stats,
                 fn_submit_images,
                 fn_submit_images_ex,
+                fn_submit_image_source,
                 fn_vision_begin,
                 fn_vision_poll,
                 fn_vision_cancel,
@@ -1034,6 +1059,41 @@ impl LoadedEngine {
         } else {
             Err(DS41_ERR_NOT_FOUND)
         }
+    }
+
+    pub fn supports_image_source(&self) -> bool {
+        self.fn_submit_image_source.is_some()
+    }
+
+    /// `ds41_engine_submit_image_source`; writes each `result` and returns cached token count. The engine takes over
+    /// `source.ctx`, also if the submit fails.
+    pub fn submit_image_source(
+        &self,
+        params: &Ds41ReqParams,
+        prompt: &[i32],
+        images: &mut [Ds41ImageRef],
+        opts: &Ds41SubmitOpts,
+        source: &Ds41ImageSource,
+    ) -> Result<u32, i32> {
+        let Some(f) = self.fn_submit_image_source else {
+            unsafe { (source.release)(source.ctx) };
+            return Err(DS41_ERR_NOT_FOUND);
+        };
+        let mut cached: u32 = 0;
+        let rc = unsafe {
+            f(
+                self.eng,
+                params,
+                prompt.as_ptr(),
+                prompt.len(),
+                images.as_mut_ptr(),
+                images.len(),
+                opts,
+                &mut cached,
+                source,
+            )
+        };
+        if rc == DS41_OK { Ok(cached) } else { Err(rc) }
     }
 
     /// The engine encodes images in slices between steps instead of inside a submit.

@@ -672,6 +672,7 @@ fn build_conversation(
     }
     let mut unordered: Vec<Option<vision::PreparedImage>> = c.images.drain(..).map(Some).collect();
     c.images = image_order(&c.messages).into_iter().filter_map(|i| unordered[i].take()).collect();
+    crate::large_request_parsed();
     Ok(c)
 }
 
@@ -1339,7 +1340,7 @@ fn create<B: EngineBackend>(
         Ok(status) => status,
         Err(GenerationError::Disconnected) => return Ok(()),
         Err(e) if !request.stream => {
-            return Err(error("500 Internal Server Error", "server_error", None, Some(e.code()), &e.message()));
+            return Err(error(e.status().0, "server_error", None, Some(e.code()), &e.message()));
         }
         Err(e @ GenerationError::GrammarFault) => Status::Failed(e.code(), e.message()),
         Err(e) => Status::Failed("server_error", e.message()),
