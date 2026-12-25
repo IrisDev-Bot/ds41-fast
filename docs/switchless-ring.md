@@ -50,7 +50,7 @@ Without `SPARKNET_DIR` you get the stock switched library, with no Sparknet code
 
 ### Wired 200G control plane (`DS41_PEERS`)
 
-While the server runs, prompts and answers use the cables. Only pictures, log probabilities of a prompt, and with `DS41_JSON_SCHEMA=1` every step of an answer with a schema still go over the management network. On Wi-Fi one message can take 0.3&nbsp;s, and more than a second when a packet is lost. Up to v0.19.0 new prompts waited for it too: when all 64 slots held conversations, when the KV pool grew, and after a pause of two seconds or more. To keep Wi-Fi out completely, point `DS41_PEERS` at IP-routed addresses on your 200G ConnectX-7 ring (with static routes across the ring so rank 0 reaches rank 2 over the cables), and leave `DS41_HOSTS` on your SSH management addresses:
+While the server runs, prompts and answers use the cables. Only pictures, log probabilities of a prompt, and with `DS41_JSON_SCHEMA=1` every step of an answer with a schema still go over the management network. On Wi-Fi one message can take 0.3&nbsp;s, and more than a second when a packet is lost. Up to v0.19.0 new prompts waited for it too: when all 64 slots held conversations, when the KV pool grew, and after a pause of two seconds or more. To keep Wi-Fi out completely, point `DS41_PEERS` at IP-routed addresses on your 200G ConnectX-7 ring (with static routes across the ring so rank 0 reaches rank 2 over the cables), and leave `DS41_HOSTS` on your SSH management addresses. On [three Sparks](tp3.md#control-traffic-over-the-cables) the Tailscale addresses do this without routes:
 
 ```bash
 # Example using RFC 5737 documentation addresses routed over the 200G ConnectX-7 mesh:
