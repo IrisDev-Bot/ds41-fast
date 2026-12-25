@@ -202,11 +202,7 @@ std::vector<Row> table() {
             return (!ds41::tp3_rank2::qtail_from_env(4).on() && p.narrow == 6 && p.wide == 4) ? std::string("auto") : std::string("other"); }},
         {"DS41_DSPARK_PREP_FAST", "1", kOn, [] { return b((ds41::early_work::mask() & ds41::early_work::kSeedWide) != 0u); }},
         {"DS41_ATTN_WINDOW_L2PF", "1", kOn, [] { return b(ds41::p20bd::env_attn_window_l2pf()); }},
-        {"DS41_ATTN_L2PF_LATE_JOIN", "1", kOn, [] {
-             // On at two nodes only.
-             using ds41::p20bd::env_attn_l2pf_late_join;
-             return b(env_attn_l2pf_late_join(true) && !env_attn_l2pf_late_join(false));
-         }},
+        {"DS41_ATTN_L2PF_LATE_JOIN", "1", kOn, [] { return b(ds41::p20bd::env_attn_l2pf_late_join()); }},
         {"DS41_ROUTER_SORT4", "1", kOn, [] { return b(ds41::decode_fused::router_sort4_enabled()); }},
         {"DS41_TP3_ROUTER_ONE_WAVE", "3", kOn, [] { return n(ds41::decode_fused::router_one_wave_mask()); }},
         {"DS41_DECODE_M32_FAST", "14", kOn, [] { return n(ds41::m32_fast::mask() & ds41::m32_fast::kAll); }},
