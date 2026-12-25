@@ -2410,9 +2410,10 @@ inline bool kv_vmm_evict_vote_locked(ds41_engine_t* engine, bool local_ok) noexc
     return true;
 }
 
-inline bool evict_parked_slot_lockstep_locked(ds41_engine_t* engine, int32_t slot_id) {
+// `more_follow`: the caller evicts another slot right behind this one. The ranks vote once, behind the last.
+inline bool evict_parked_slot_lockstep_locked(ds41_engine_t* engine, int32_t slot_id, bool more_follow = false) {
     if (slot_id < 0 || static_cast<size_t>(slot_id) >= engine->slot_in_use.size()) return true;
-    const bool vmm_ack = engine->kv_vmm_enabled && engine->cluster.is_active() && engine->cfg.rank == 0;
+    const bool vmm_ack = !more_follow && engine->kv_vmm_enabled && engine->cluster.is_active() && engine->cfg.rank == 0;
     uint32_t tx_id = 0u;
     std::chrono::steady_clock::time_point deadline{};
     if (vmm_ack) {

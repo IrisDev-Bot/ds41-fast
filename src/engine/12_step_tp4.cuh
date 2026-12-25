@@ -3565,7 +3565,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         }
                     }
                     if (victim_active) break;
-                    if (!evict_parked_slot_lockstep_locked(engine, victim)) {
+                    const bool more_follow = num_free_fork_slots + 1 < scratch_limit && engine->parked_mgr.parked_count() > 1u;
+                    if (!evict_parked_slot_lockstep_locked(engine, victim, more_follow)) {
                         if (engine->kv_vmm_enabled || kv_vmm_is_faulted(engine)) {
                             latch_kv_vmm_fatal_locked(engine, "fork slot eviction failed");
                         }
