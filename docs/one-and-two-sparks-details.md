@@ -307,7 +307,7 @@ A prompt that would end in a short chunk is cut into even ones, for example 24K 
 
 One Spark · `DS41_TP1_LAYER_MAJOR=1` · on
 
-Up to four chunks of one prompt go through the first 20 layers together and read the missing experts of each layer once, so a 64K prompt reads those of these layers once instead of four times. Same output as chunk by chunk. Prompts of one chunk (16,384 tokens) run as before. Measured on one Spark:
+Up to six chunks of one prompt go through the first 20 layers together and read the missing experts of each layer once, so a 64K prompt reads those of these layers once instead of four times. A longer prompt gets as few reads as possible, each for about the same number of chunks: 128K is read as 4 + 4 chunks, 160K as 5 + 5. Same output as chunk by chunk. Prompts of one chunk (16,384 tokens) run as before. Measured on one Spark:
 
 | Prompt | Chunk by chunk | Shared reads |
 | :--- | ---: | ---: |

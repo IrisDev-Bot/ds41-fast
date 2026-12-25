@@ -981,17 +981,17 @@ using Runtime = ds41::runtime::Ds41Tp4Runtime;
 // ---------------------------------------------------------------------------------------------------------------------
 
 void test_switches_and_groups() {
-    CHECK(lm::max_subchunks(1, nullptr, nullptr) == 4 && lm::max_subchunks(1, "", "") == 4 && lm::max_subchunks(1, "1", nullptr) == 4);
+    CHECK(lm::max_subchunks(1, nullptr, nullptr) == 6 && lm::max_subchunks(1, "", "") == 6 && lm::max_subchunks(1, "1", nullptr) == 6);
     CHECK(lm::max_subchunks(1, "0", nullptr) == 0 && lm::max_subchunks(1, "0", "8") == 0);
     CHECK(lm::max_subchunks(1, nullptr, "8") == 8 && lm::max_subchunks(1, nullptr, "2") == 2 && lm::max_subchunks(1, nullptr, "3") == 3);
     CHECK(lm::max_subchunks(1, nullptr, "1") == 2 && lm::max_subchunks(1, nullptr, "99") == 8);
-    CHECK(lm::max_subchunks(1, nullptr, "x") == 4 && lm::max_subchunks(1, nullptr, "4x") == 4);
+    CHECK(lm::max_subchunks(1, nullptr, "x") == 6 && lm::max_subchunks(1, nullptr, "4x") == 6);
     // Two ranks have their own switch, which is off by default. More ranks never do it.
     CHECK(lm::max_subchunks(2, nullptr, nullptr) == 0 && lm::max_subchunks(2, "", "8") == 0 && lm::max_subchunks(2, "0", "8") == 0);
-    CHECK(lm::max_subchunks(2, "1", nullptr) == 4 && lm::max_subchunks(2, "1", "8") == 8);
+    CHECK(lm::max_subchunks(2, "1", nullptr) == 6 && lm::max_subchunks(2, "1", "8") == 8);
     for (int w : {-1, 0, 3, 4, 8}) CHECK(lm::max_subchunks(w, "1", "8") == 0);
     setenv("DS41_TP2_LAYER_MAJOR", "1", 1);
-    CHECK(lm::max_subchunks_from_env(2) == 4 && lm::max_subchunks_from_env(1) == 4 && lm::max_subchunks_from_env(4) == 0);
+    CHECK(lm::max_subchunks_from_env(2) == 6 && lm::max_subchunks_from_env(1) == 6 && lm::max_subchunks_from_env(4) == 0);
     unsetenv("DS41_TP2_LAYER_MAJOR");
     CHECK(lm::max_subchunks_from_env(2) == 0);
     setenv("DS41_TP1_LAYER_MAJOR", "0", 1);
@@ -1049,8 +1049,63 @@ void test_switches_and_groups() {
         }
     }
     CHECK(lm::plan_group(4 * 8192 + 100, 8192, 4, true).count == 5 && lm::plan_group(8 * 8192 + 100, 8192, 8, true).count == 8);
-    CHECK(lm::plan_group(5 * 8192 + 100, 8192, 4, true).count == 4 && !lm::plan_group(5 * 8192, 8192, 4, true).two_tails());
+    CHECK(lm::plan_group(5 * 8192 + 100, 8192, 4, true).count == 3 && !lm::plan_group(5 * 8192, 8192, 4, true).two_tails());
     CHECK(lm::plan_group(5000, 2048, 4).count == 0); // chunks shorter than the tail
+}
+
+// Every prompt from one chunk of 16K to 1M rows: which chunks go together, and that this costs no more than four at a time.
+void test_every_length() {
+    constexpr int kRows = 16384, kLongest = 1048576;
+    // Seconds that a sweep of so many rows takes in L0..L19, one GB10, natural text (25 December 2026).
+    const auto sweep_s = [](int rows) {
+        constexpr std::pair<int, double> t[] = {{0, 5.2}, {2001, 5.55}, {7638, 6.51}, {13713, 7.27}, {19461, 7.93}, {31840, 9.49},
+                                                {64900, 14.08}, {73174, 15.35}, {79249, 16.56}, {84997, 17.5}, {97214, 19.95},
+                                                {98304, 20.27}, {6 * kRows + lm::kDecoderTailRows, 20.8}};
+        size_t i = 1;
+        while (t[i].first < rows) ++i;
+        return t[i - 1].second + (t[i].second - t[i - 1].second) * (rows - t[i - 1].first) / (t[i].first - t[i - 1].first);
+    };
+    // Four chunks, then the rest: the rule up to v0.19.0.
+    const auto four = [](int left) {
+        const int full = std::min(left / kRows, 4), rest = left - full * kRows;
+        return left <= kRows ? left : (full < 4 && rest > lm::kDecoderTailRows) || (rest >= 2 && rest <= lm::kDecoderTailRows) ? left : full * kRows;
+    };
+    std::vector<float> old_s(kLongest + 1), new_s(kLongest + 1), least_s(kLongest + 1);
+    for (int most : {2, 3, 4, 5, 6, 8}) {
+        for (bool tail : {false, true}) {
+            bool ok = true;
+            float over = 0.0f;
+            for (int left = 1; left <= kLongest; ++left) {
+                const lm::Group g = lm::plan_group(left, kRows, most, tail);
+                const int full = left / kRows, rest = left % kRows, chunks = full + (rest > lm::kDecoderTailRows);
+                const int sweeps = (chunks + most - 1) / most, rows = g.count > 0 ? g.rows() : std::min(left, kRows);
+                // All in one sweep if they fit, else full chunks alone. A short rest only goes where all others go.
+                ok &= rows <= left && (rows == left || rows % kRows == 0) && (g.count == 0 ? chunks < 2 : g.count >= 2);
+                ok &= g.count <= most + (g.two_tails() ? 1 : 0) && g.count <= lm::kMaxSubchunks && (tail || !g.two_tails());
+                if (sweeps > 1) {
+                    // The rest needs one sweep less and never larger ones, and the sizes differ by one chunk at most.
+                    const int after = chunks - g.count;
+                    ok &= g.count == (chunks + sweeps - 1) / sweeps && (after + most - 1) / most == sweeps - 1;
+                    ok &= after >= (sweeps - 1) * (g.count - 1) && after <= (sweeps - 1) * g.count;
+                }
+                if (most != 6 || !tail) continue;
+                const auto at = static_cast<size_t>(left);
+                old_s[at]   = static_cast<float>(sweep_s(four(left))) + old_s[at - static_cast<size_t>(four(left))];
+                new_s[at]   = static_cast<float>(sweep_s(rows)) + new_s[at - static_cast<size_t>(rows)];
+                least_s[at] = left <= 6 * kRows + lm::kDecoderTailRows && (left <= kRows || rest != 1) ? static_cast<float>(sweep_s(left)) : 1e9f;
+                for (int n = 1; n <= 6 && n * kRows < left; ++n) {
+                    least_s[at] = std::min(least_s[at], static_cast<float>(sweep_s(n * kRows)) + least_s[at - static_cast<size_t>(n * kRows)]);
+                }
+                ok &= new_s[at] <= old_s[at] + 0.01f;
+                over = std::max(over, new_s[at] - least_s[at]);
+            }
+            CHECK(ok);
+            CHECK(over < 0.5f);
+        }
+    }
+    const auto n = [](int left) { return lm::plan_group(left, kRows, lm::kDefaultSubchunks, true).count; };
+    CHECK(n(65536) == 4 && n(65536 + 2541) == 5 && n(76000) == 5 && n(98304) == 6 && n(98304 + 2541) == 7);
+    CHECK(n(98304 + 2542) == 4 && n(131072) == 4 && n(140000) == 5 && n(163840) == 5 && n(196608) == 6 && n(262144) == 6);
 }
 
 std::array<uint32_t, ds41::kNumLayers> lendable_of_default_pool() {
@@ -1156,7 +1211,7 @@ void test_loan_plan() {
         CHECK(tag != 0u && tag == lm::agreement_tag(g, 0, a) && tag != lm::agreement_tag(g, 0, b));
         CHECK(tag != lm::agreement_tag(g, 16384, a) && tag != lm::agreement_tag(lm::Group{4, 16384, 16383}, 0, a));
     }
-    CHECK(lm::plan_group(65536, 16384, 4).rows() == 65536 && lm::plan_group(65536, 16384, 3).count == 3);
+    CHECK(lm::plan_group(65536, 16384, 4).rows() == 65536 && lm::plan_group(65536, 16384, 3).count == 2);
     // Less room gives fewer chunks, and none below two.
     tight = lendable;
     CHECK(lm::plan_largest_loan(4, 8192, Runtime::kSlot, tight).frames == 4);
@@ -1607,6 +1662,7 @@ void test_failures() {
 
 int main() {
     test_switches_and_groups();
+    test_every_length();
     test_loan_plan();
     test_lending();
     test_lending_with_proxy();
