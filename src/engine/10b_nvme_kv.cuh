@@ -612,7 +612,7 @@ inline bool nvme_kv_expire_locked(ds41_engine_t* engine) {
             abort_cluster_fatal_locked(engine);
             return false;
         }
-        if (!kv_vmm_apply_sync_locked(engine, probe, empty_slabs, nullptr, dl)) {
+        if (!kv_vmm_apply_sync_locked(engine, probe, empty_slabs)) {
             return false;
         }
     }

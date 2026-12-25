@@ -488,7 +488,7 @@ inline TcpBufferedByteReader make_framed_tcp_reader(
 
 // Distinct named CMD_EVICT_PARKED flags + single shared wire validator used by both the
 // control-plane parser (`06_cluster_mesh.cuh`) and worker dispatcher (`11_worker_step.cuh`).
-inline constexpr uint32_t kEvictFlagVmmAck       = 1u << 0; // forced-TCP VMM eviction requiring nonzero monotonic tx_id + ACK
+inline constexpr uint32_t kEvictFlagVmmAck       = 1u << 0; // VMM eviction with a nonzero monotonic tx_id, confirmed by two ring votes
 inline constexpr uint32_t kEvictFlagVerifiedVote = 1u << 1; // verified eviction followed by cross-rank vote_all_ranks
 inline constexpr uint32_t kEvictFlagValidMask    = kEvictFlagVmmAck | kEvictFlagVerifiedVote;
 static_assert((kEvictFlagVmmAck & kEvictFlagVerifiedVote) == 0u, "CMD_EVICT_PARKED flags must be disjoint");

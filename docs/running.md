@@ -213,7 +213,7 @@ Copy the template once and set `DS41_HOSTS`, `DS41_PEERS` and `DS41_VERBS`. What
 | :--- | :--- | :--- | :--- |
 | [Four, switched](tp4.md#network-settings) | RoCE addresses | Two devices | |
 | [Four in a ring](switchless-ring.md#configure-and-launch) | Management-LAN addresses | Leave as it is | `DS41_SPARKNET_MAP` in `DS41_ENV` |
-| [Three in a ring](tp3.md#settings) | Management-LAN addresses | Four devices | |
+| [Three in a ring](tp3.md#settings) | [Tailscale](tp3.md#control-traffic-over-the-cables) or management-LAN addresses | Four devices | |
 | [Three, switched](tp3.md#behind-a-switch) | RoCE addresses | Two devices | `DS41_TP3_SWITCHED=1` |
 | [Two, one cable](tp2.md#configure-and-start) | Cable or management-LAN addresses | Two devices, four with a second cable | |
 | [One](tp1.md#configure-and-start) | None | None | |

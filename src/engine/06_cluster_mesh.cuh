@@ -1021,8 +1021,25 @@ public:
         }
         return true;
     }
-    std::chrono::steady_clock::time_point last_worker_cmd_deadline() const noexcept {
-        return worker_cmd_deadline_;
+    // While this lives, votes and other small host exchanges of this rank wait up to `ms` for a late rank, not 5 or 10 s:
+    // for a transaction in which a rank may be busy for seconds.
+    class PatientHostWait {
+    public:
+        PatientHostWait(ClusterMesh& mesh, int64_t ms) noexcept : mesh_(mesh) { mesh_.set_host_wait_ms(ms); }
+        ~PatientHostWait() { mesh_.set_host_wait_ms(0); }
+        PatientHostWait(const PatientHostWait&) = delete;
+        PatientHostWait& operator=(const PatientHostWait&) = delete;
+    private:
+        ClusterMesh& mesh_;
+    };
+    void set_host_wait_ms(int64_t ms) noexcept { // 0 = the default of each transport
+        for (auto& link : peer_links_) {
+            if (link) link->set_wait_ms(ms > 0 ? static_cast<int>(ms) : ds41::comm::DualRailRoceLink::kDefaultWaitMs);
+        }
+#if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
+        using Sparknet = ds41::sparknet_bridge::SparknetTransport;
+        sparknet_.set_host_allgather_timeout_us(ms > 0 ? static_cast<uint64_t>(ms) * 1000ull : Sparknet::kDefaultTimeoutUs);
+#endif
     }
     bool ring_direct_active() const noexcept {
         return ring_direct_enabled_ && ring_alloc_.is_allocated() && ring_proxy_.is_running();
@@ -3087,9 +3104,7 @@ public:
         std::memcpy(tx_cmd_buf_.data(), &hdr, sizeof(hdr));
         std::memcpy(tx_cmd_buf_.data() + sizeof(hdr), &cmd, sizeof(cmd));
         if (extra > 0u) std::memcpy(tx_cmd_buf_.data() + sizeof(hdr) + sizeof(cmd), slabs.data(), extra);
-        // Every op but the ring probe is answered over TCP.
-        return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(),
-                                     /*force_tcp=*/cmd.op != kKvVmmOpProbeRing, &deadline);
+        return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(), /*force_tcp=*/false, &deadline);
     }
     const WireKvVmmCmd& last_worker_kv_vmm() const noexcept { return worker_kv_vmm_cmd_; }
     const std::vector<int32_t>& last_worker_kv_vmm_slabs() const noexcept { return worker_kv_vmm_slabs_; }
@@ -3108,6 +3123,7 @@ public:
         };
         return broadcast_ctrl_packet(&hdr, sizeof(hdr));
     }
+    // With a tx_id the ranks vote on the ring behind it (kv_vmm_evict_vote_locked).
     bool broadcast_evict_parked(
         int32_t slot_id,
         uint32_t vmm_ack_tx_id = 0u,
@@ -3118,7 +3134,7 @@ public:
         const bool want_ack = (vmm_ack_tx_id != 0u);
         StepCmdHeader hdr{kCtrlMagic, CMD_EVICT_PARKED, static_cast<uint32_t>(slot_id),
                           want_ack ? kEvictFlagVmmAck : 0u, vmm_ack_tx_id};
-        return broadcast_ctrl_packet(&hdr, sizeof(hdr), /*force_tcp=*/want_ack, deadline);
+        return broadcast_ctrl_packet(&hdr, sizeof(hdr), /*force_tcp=*/false, deadline);
     }
     uint32_t last_worker_evict_vmm_tx_id() const noexcept { return worker_evict_vmm_tx_id_; }
 
