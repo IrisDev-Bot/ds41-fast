@@ -981,17 +981,17 @@ using Runtime = ds41::runtime::Ds41Tp4Runtime;
 // ---------------------------------------------------------------------------------------------------------------------
 
 void test_switches_and_groups() {
-    CHECK(lm::max_subchunks(1, nullptr, nullptr) == 6 && lm::max_subchunks(1, "", "") == 6 && lm::max_subchunks(1, "1", nullptr) == 6);
+    CHECK(lm::max_subchunks(1, nullptr, nullptr) == 4 && lm::max_subchunks(1, "", "") == 4 && lm::max_subchunks(1, "1", nullptr) == 4);
     CHECK(lm::max_subchunks(1, "0", nullptr) == 0 && lm::max_subchunks(1, "0", "8") == 0);
     CHECK(lm::max_subchunks(1, nullptr, "8") == 8 && lm::max_subchunks(1, nullptr, "2") == 2 && lm::max_subchunks(1, nullptr, "3") == 3);
     CHECK(lm::max_subchunks(1, nullptr, "1") == 2 && lm::max_subchunks(1, nullptr, "99") == 8);
-    CHECK(lm::max_subchunks(1, nullptr, "x") == 6 && lm::max_subchunks(1, nullptr, "4x") == 6);
+    CHECK(lm::max_subchunks(1, nullptr, "x") == 4 && lm::max_subchunks(1, nullptr, "4x") == 4);
     // Two ranks have their own switch, which is off by default. More ranks never do it.
     CHECK(lm::max_subchunks(2, nullptr, nullptr) == 0 && lm::max_subchunks(2, "", "8") == 0 && lm::max_subchunks(2, "0", "8") == 0);
     CHECK(lm::max_subchunks(2, "1", nullptr) == 4 && lm::max_subchunks(2, "1", "x") == 4 && lm::max_subchunks(2, "1", "8") == 8);
     for (int w : {-1, 0, 3, 4, 8}) CHECK(lm::max_subchunks(w, "1", "8") == 0);
     setenv("DS41_TP2_LAYER_MAJOR", "1", 1);
-    CHECK(lm::max_subchunks_from_env(2) == 4 && lm::max_subchunks_from_env(1) == 6 && lm::max_subchunks_from_env(4) == 0);
+    CHECK(lm::max_subchunks_from_env(2) == 4 && lm::max_subchunks_from_env(1) == 4 && lm::max_subchunks_from_env(4) == 0);
     unsetenv("DS41_TP2_LAYER_MAJOR");
     CHECK(lm::max_subchunks_from_env(2) == 0);
     setenv("DS41_TP1_LAYER_MAJOR", "0", 1);
@@ -1106,7 +1106,7 @@ void test_every_length() {
                     // One sweep less for the others, and the sizes differ by one chunk at most.
                     if (sweeps > 1) ok &= (after + most - 1) / most == sweeps - 1 && after >= (sweeps - 1) * (first - 1) && after <= (sweeps - 1) * first;
                 }
-                if ((most != 4 && most != lm::kDefaultSubchunks) || !tail) continue; // also for DS41_TP1_LAYER_MAJOR_MAX_SUBCHUNKS=4
+                if ((most != lm::kDefaultSubchunks && most != 6) || !tail) continue;
                 const auto at = static_cast<size_t>(left);
                 old_s[at] = pass_s(four(left), left) + old_s[at - static_cast<size_t>(four(left))];
                 new_s[at] = pass_s(rows, left) + new_s[at - static_cast<size_t>(rows)];
@@ -1116,12 +1116,16 @@ void test_every_length() {
         }
     }
     CHECK(lost < 0.01 && saved > 4.0); // the two with a rest and seven full chunks were measured: 32.0 s as 4 + 3, 32.6 s as 5 + 2
-    const auto n = [](int left) { return lm::plan_group(left, kRows, lm::kDefaultSubchunks, true).count; };
+    // The default: 3 + 2, 3 + 3, 4 + 3, 4 + 4 and 3 + 3 + 3 chunks. After the first ones a new request gets its turn.
+    const auto four_most = [](int left) { return lm::plan_group(left, kRows, lm::kDefaultSubchunks, true).count; };
+    CHECK(four_most(65536) == 4 && four_most(73165) == 3 && four_most(97447) == 3 && four_most(114688) == 4 && four_most(131072) == 4 &&
+          four_most(147456) == 3);
+    CHECK(four_most(65536 + kTail) == 5 && four_most(81920 + 1093) == 3 && four_most(131072 + 100) == 4); // 4 + (4 + rest)
+    const auto n = [](int left) { return lm::plan_group(left, kRows, 6, true).count; };
     CHECK(n(65536) == 4 && n(65536 + kTail) == 5 && n(76000) == 5 && n(98304) == 6 && n(98304 + kTail + 1) == 4);
     // 3 + (2 + rest), 4 + (2 + rest), 4 + (3 + rest), 5 + (3 + rest), 6 + (3 + rest). A single row runs alone behind all others.
     CHECK(n(81920 + 1093) == 3 && n(98304 + 429) == 4 && n(114688 + 1491) == 4 && n(131072 + kTail) == 5 && n(147456 + 100) == 6);
     CHECK(n(163840 + 100) == 6 && n(65536 + 100) == 5); // 6 + (4 + rest)
-    CHECK(lm::plan_group(131072 + 100, kRows, 4, true).count == 4); // 4 + (4 + rest)
     CHECK(n(65536 + 1) == 4 && n(98304 + 1) == 6 && n(114688 + 1) == 4 && n(kRows + 1) == 0 && n(kRows + 2) == 2);
     CHECK(n(131072) == 4 && n(140000) == 5 && n(163840) == 5 && n(196608) == 6 && n(262144) == 6);
 }

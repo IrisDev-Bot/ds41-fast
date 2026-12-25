@@ -1095,7 +1095,7 @@ int main(int argc, char** argv) {
     }
     const Slots slots;
     const int short_rows[2] = {std::min(g_max_m, 700), 129};
-    constexpr int kMostChunks = ds41::tp1_lm::kDefaultSubchunks; // of one sweep
+    constexpr int kMostChunks = 6; // of one sweep. DS41_TP1_LAYER_MAJOR_MAX_SUBCHUNKS allows more, but nothing recommends it
     Rig rig(slots, g_max_m, kMostChunks * g_max_m);
     int checks = 0;
     unsigned seed = 1100;
@@ -1125,10 +1125,9 @@ int main(int argc, char** argv) {
               t(sample_weights(m0, std::vector<double>(kE, 1.0), ++seed), ++seed);
         checks += several_chunks(rig, {&p, &q, &r, &t});
     }
-    // Full chunks: the largest sweep of one node, that of two nodes, and the most that take a short rest along, with a long rest
-    // and with the shortest one.
+    // Full chunks: six, the default of four, and the most that take a short rest along, with a long rest and with the shortest one.
     {
-        static_assert(kMostChunks == 6 && ds41::tp1_lm::kDefaultTwoRanks == 4 && ds41::tp1_lm::kTailChunks == 4);
+        static_assert(ds41::tp1_lm::kDefaultSubchunks == 4 && ds41::tp1_lm::kTailChunks == 4);
         CHECK_TRUE(kMostChunks * g_max_m >= ds41::tp1_lm::kTailChunks * g_max_m + short_rows[0], "tickets for the short rest");
         Chunk c(sample_weights(g_max_m, std::vector<double>(kE, 1.0), ++seed), ++seed), d(zipf(g_max_m, 0.9, ++seed), ++seed),
               e(hot_six(g_max_m, 90), ++seed), f(zipf(g_max_m, 1.3, ++seed), ++seed);

@@ -31,8 +31,7 @@ namespace ds41::tp1_lm {
 
 inline constexpr int kEncoderLayers     = 20;
 inline constexpr int kMaxSubchunks      = 8;
-inline constexpr int kDefaultSubchunks  = 6;  // one rank
-inline constexpr int kDefaultTwoRanks   = 4;  // two ranks: six have not been measured
+inline constexpr int kDefaultSubchunks  = 4;  // six are faster from 73K tokens on, but a new request waits for all of them
 inline constexpr int kTailChunks        = 4;  // most full chunks next to a short rest, see plan_group()
 inline constexpr int kFirstLender       = 35; // L35..L39 lend, the last layer first
 inline constexpr int kLowestLender      = 28; // down to L28 if they have too little room
@@ -46,15 +45,14 @@ inline constexpr int kDecoderTailRows   = prefix_resume::kCedExactTrapRows;
 inline constexpr int kMaxRanks = 2;
 
 // DS41_TP1_LAYER_MAJOR (one rank, default 1) or DS41_TP2_LAYER_MAJOR (two ranks, default 0), and for both
-// DS41_TP1_LAYER_MAJOR_MAX_SUBCHUNKS (2..8, default 6 and 4). 0 = off, which is the only answer for more ranks.
+// DS41_TP1_LAYER_MAJOR_MAX_SUBCHUNKS (2..8, default 4). 0 = off, which is the only answer for more ranks.
 inline int max_subchunks(int world_size, const char* enable, const char* max_subs) noexcept {
     if (world_size < 1 || world_size > kMaxRanks) return 0;
     if (enable && enable[0] != '\0' ? std::atoi(enable) == 0 : world_size != 1) return 0;
-    const int usual = world_size == 1 ? kDefaultSubchunks : kDefaultTwoRanks;
-    if (!max_subs || max_subs[0] == '\0') return usual;
+    if (!max_subs || max_subs[0] == '\0') return kDefaultSubchunks;
     char* end = nullptr;
     const long v = std::strtol(max_subs, &end, 10);
-    if (end == max_subs || *end != '\0') return usual;
+    if (end == max_subs || *end != '\0') return kDefaultSubchunks;
     return static_cast<int>(std::clamp<long>(v, 2, kMaxSubchunks));
 }
 
