@@ -32,6 +32,7 @@ namespace ds41::tp1_lm {
 inline constexpr int kEncoderLayers     = 20;
 inline constexpr int kMaxSubchunks      = 8;
 inline constexpr int kDefaultSubchunks  = 6;
+inline constexpr int kTailChunks        = 4;  // most full chunks next to a short rest, see plan_group()
 inline constexpr int kFirstLender       = 35; // L35..L39 lend, the last layer first
 inline constexpr int kLowestLender      = 28; // down to L28 if they have too little room
 // A chunk with this many rows or fewer at the end of the prompt leaves decoder rows to the chunk before it. Then that
@@ -117,23 +118,25 @@ struct Group {
 // As few sweeps as `max_subs` allows, each with about the same number of chunks. Every sweep reads nearly all cold experts,
 // also one with a single chunk, so 4 + 1 chunks take a read longer than 5 and 6 + 2 longer than 4 + 4.
 //
-// `tail`: a short rest goes along with up to `max_subs` full chunks (Group::two_tails). A single row does not, because
-// forward_tokens() treats it like a decode step.
+// `tail`: a short rest goes along with up to kTailChunks full chunks (Group::two_tails), in a longer prompt with the last two:
+// that pass takes longer per chunk. A single row does not, because forward_tokens() treats it like a decode step.
 inline Group plan_group(int remaining, int chunk_rows, int max_subs, bool tail = false) noexcept {
-    static_assert(kDecoderTailRows >= 1024 * kMaxRanks);
+    static_assert(kDecoderTailRows >= 1024 * kMaxRanks && kTailChunks < kMaxSubchunks);
     if (max_subs < 2 || chunk_rows <= kDecoderTailRows || remaining <= chunk_rows) return {};
-    const int full   = remaining / chunk_rows, rest = remaining % chunk_rows;
-    const int chunks = full + (rest > kDecoderTailRows ? 1 : 0);
-    const int most   = std::min(max_subs, kMaxSubchunks);
-    const int sweeps = (chunks + most - 1) / most;
-    Group g{(chunks + sweeps - 1) / sweeps, chunk_rows, chunk_rows};
-    if (sweeps == 1 && chunks > full) {
-        g.last_rows = rest;
-    } else if (sweeps == 1 && tail && full < kMaxSubchunks && rest >= 2) {
-        ++g.count;
-        g.last_rows = rest;
+    const int full = remaining / chunk_rows, rest = remaining % chunk_rows;
+    const int most = std::min(max_subs, kMaxSubchunks);
+    const bool shorter = rest <= kDecoderTailRows;
+    const auto even = [&](int chunks) { // chunks of the first sweep
+        const int sweeps = (chunks + most - 1) / most;
+        return (chunks + sweeps - 1) / sweeps;
+    };
+    if (tail && shorter && rest >= 2) {
+        if (full <= std::min(most, kTailChunks)) return {full + 1, chunk_rows, rest};
+        return {std::max(2, even(full - 2)), chunk_rows, chunk_rows};
     }
-    return g.count >= 2 ? g : Group{};
+    const int count = even(full + (shorter ? 0 : 1));
+    if (count < 2) return {};
+    return {count, chunk_rows, count > full ? rest : chunk_rows};
 }
 
 // Only the last `fit` chunks of a Group::two_tails() have room together: the full chunks before them go first, as one
