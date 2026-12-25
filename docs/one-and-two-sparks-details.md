@@ -311,7 +311,7 @@ A prompt that would end in a short chunk is cut into even ones, for example 24K 
 
 One Spark · `DS41_TP1_LAYER_MAJOR=1` · on
 
-Up to six chunks of one prompt go through the first 20 layers together and read the missing experts of each layer once, so a 64K prompt reads those of these layers once instead of four times. A longer prompt gets as few reads as possible, each for about the same number of chunks: 128K is read as 4 + 4 chunks, 160K as 5 + 5. Same output as chunk by chunk. Prompts of one chunk (16,384 tokens) run as before. Measured on one Spark:
+Up to four chunks of one prompt go through the first 20 layers together and read the missing experts of each layer once, so a 64K prompt reads those of these layers once instead of four times. A longer prompt gets as few reads as possible, each for about the same number of chunks: 128K is read as 4 + 4 chunks, 80K as 3 + 2. Same output as chunk by chunk. Prompts of one chunk (16,384 tokens) run as before. Measured on one Spark:
 
 | Prompt | Chunk by chunk | Shared reads |
 | :--- | ---: | ---: |
@@ -320,7 +320,7 @@ Up to six chunks of one prompt go through the first 20 layers together and read 
 | Repeated benchmark prompt, 128K | 3,692&nbsp;tok/s | 3,864&nbsp;tok/s |
 | Ordinary text, 31,470 tokens | 1,259&nbsp;tok/s | 1,561&nbsp;tok/s |
 
-A short last chunk of up to 2,541 tokens goes along as well and shares the reads of all 40 layers (`DS41_TP1_LAYER_MAJOR_TAIL=1`, on with one Spark). Time to the first token with ordinary text, one run each: 13.0 to 13.4&nbsp;s instead of 18.1 to 20.5&nbsp;s at 17,000 to 18,900 tokens, and 15.9 to 17.2&nbsp;s instead of 21.1 to 22.7&nbsp;s at 33,384 to 34,000 tokens.
+A short last chunk of 2 to 2,541 tokens goes along with up to four full chunks and shares the reads of all 40 layers (`DS41_TP1_LAYER_MAJOR_TAIL=1`, on with one Spark). In a longer prompt it goes along with the last two to four: seven full chunks and a short one are read as 4 chunks, then 3 and the short one. A last chunk of a single token runs alone. Time to the first token with ordinary text, one run each: 13.0 to 13.4&nbsp;s instead of 18.1 to 20.5&nbsp;s at 17,000 to 18,900 tokens, and 15.9 to 17.2&nbsp;s instead of 21.1 to 22.7&nbsp;s at 33,384 to 34,000 tokens.
 
 ### One pass of the matrix kernels for several chunks
 
