@@ -3752,6 +3752,31 @@ inline cudaError_t launch_wo_a_fp8_p12(
     return cudaPeekAtLastError();
 }
 
+// wo_b of at most 32 rows, one row tile.
+template <int M_WARPS, int M_SMEM, DenseLoad LOAD>
+inline cudaError_t launch_wo_b_small(
+    bool use_pdl, const uint8_t* mid_fp8, const uint8_t* mid_sc, const uint8_t* W_fp8, const uint8_t* W_sc,
+    float* out_f32, int M, int H, int K, int w_col_off, int w_cols_stride, cudaStream_t stream,
+    ds41::wormhole::WormholeEpilogueSink wh_sink
+) {
+    if constexpr (M_WARPS == 1) if (use_pdl) {
+        return detail::launch_pdl_kernel<true>(
+            dim3(H / 16, 1, 1), dim3(64), 0, stream,
+            rt_linear_mxfp8_tc_decode_p12_kernel<false, 1, 2, 16, 2, 0, 512, true, M_SMEM, LOAD>,
+            mid_fp8, mid_sc, W_fp8, W_sc, static_cast<void*>(out_f32), M, H, K,
+            0, w_col_off, w_cols_stride, K, 0, H, 0, 0,
+            static_cast<const int32_t*>(nullptr), static_cast<const float*>(nullptr),
+            static_cast<uint8_t*>(nullptr), static_cast<uint8_t*>(nullptr),
+            static_cast<uint32_t*>(nullptr), static_cast<uint32_t*>(nullptr),
+            wh_sink);
+    }
+    rt_linear_mxfp8_tc_decode_p12_kernel<false, M_WARPS, 2, 16, 2, 0, 512, false, M_SMEM, LOAD><<<
+        dim3(H / 16, 1, 1), M_WARPS * 64, 0, stream>>>(
+        mid_fp8, mid_sc, W_fp8, W_sc, out_f32, M, H, K, 0, w_col_off, w_cols_stride, K, 0, H, 0, 0,
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, wh_sink);
+    return cudaPeekAtLastError();
+}
+
 inline cudaError_t launch_wo_b_p12(
     const uint8_t* mid_fp8, const uint8_t* mid_sc,
     const uint8_t* W_fp8, const uint8_t* W_sc,
@@ -3761,42 +3786,17 @@ inline cudaError_t launch_wo_b_p12(
     unsigned evict_first = decode_evict_first::mask()
 ) {
     const bool use_pdl = decode_pdl_enabled(M, pdl_override);
-    if (M <= 8 && decode_tide_enabled()) {
-        if (use_pdl) {
-            return detail::launch_pdl_kernel<true>(
-                dim3(H / 16, 1, 1), dim3(64), 0, stream,
-                rt_linear_mxfp8_tc_decode_p12_kernel<false, 1, 2, 16, 2, 0, 512, true, 8>,
-                mid_fp8, mid_sc, W_fp8, W_sc, static_cast<void*>(out_f32), M, H, K,
-                0, w_col_off, w_cols_stride, K, 0, H, 0, 0,
-                static_cast<const int32_t*>(nullptr), static_cast<const float*>(nullptr),
-                static_cast<uint8_t*>(nullptr), static_cast<uint8_t*>(nullptr),
-                static_cast<uint32_t*>(nullptr), static_cast<uint32_t*>(nullptr),
-                wh_sink);
-        } else {
-            rt_linear_mxfp8_tc_decode_p12_kernel<false, 1, 2, 16, 2, 0, 512, false, 8><<<dim3(H / 16, 1, 1), 64, 0, stream>>>(
-                mid_fp8, mid_sc, W_fp8, W_sc, out_f32, M, H, K, 0, w_col_off, w_cols_stride, K, 0, H, 0, 0,
-                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, wh_sink);
-        }
-    } else if (M <= kPdlMaxM) {
-        if (use_pdl) {
-            return detail::launch_pdl_kernel<true>(
-                dim3(H / 16, 1, 1), dim3(64), 0, stream,
-                rt_linear_mxfp8_tc_decode_p12_kernel<false, 1, 2, 16, 2, 0, 512, true, 16>,
-                mid_fp8, mid_sc, W_fp8, W_sc, static_cast<void*>(out_f32), M, H, K,
-                0, w_col_off, w_cols_stride, K, 0, H, 0, 0,
-                static_cast<const int32_t*>(nullptr), static_cast<const float*>(nullptr),
-                static_cast<uint8_t*>(nullptr), static_cast<uint8_t*>(nullptr),
-                static_cast<uint32_t*>(nullptr), static_cast<uint32_t*>(nullptr),
-                wh_sink);
-        } else {
-            rt_linear_mxfp8_tc_decode_p12_kernel<false, 1, 2, 16, 2, 0, 512, false, 16><<<dim3(H / 16, 1, 1), 64, 0, stream>>>(
-                mid_fp8, mid_sc, W_fp8, W_sc, out_f32, M, H, K, 0, w_col_off, w_cols_stride, K, 0, H, 0, 0,
-                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, wh_sink);
-        }
-    } else if (M <= 32) {
-        rt_linear_mxfp8_tc_decode_p12_kernel<false, 2, 2, 16, 2, 0, 512, false><<<dim3(H / 16, 1, 1), 128, 0, stream>>>(
-            mid_fp8, mid_sc, W_fp8, W_sc, out_f32, M, H, K, 0, w_col_off, w_cols_stride, K, 0, H, 0, 0,
-            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, wh_sink);
+    const bool once = decode_evict_first::applies_wo_b(evict_first, M);
+    if (M <= 32) {
+        const auto run = [&](auto load) {
+            constexpr DenseLoad LOAD = decltype(load)::value;
+            const auto launch = M <= 8 && decode_tide_enabled() ? launch_wo_b_small<1, 8, LOAD>
+                              : M <= kPdlMaxM                   ? launch_wo_b_small<1, 16, LOAD>
+                                                                : launch_wo_b_small<2, 32, LOAD>;
+            return launch(use_pdl, mid_fp8, mid_sc, W_fp8, W_sc, out_f32, M, H, K, w_col_off, w_cols_stride, stream, wh_sink);
+        };
+        return once ? run(std::integral_constant<DenseLoad, DenseLoad::P12Once>{})
+                    : run(std::integral_constant<DenseLoad, DenseLoad::P12>{});
     } else if (M > 128 && wh_sink.wave_sync != nullptr) {
         // Three row tiles: with columns first, wave 0 would complete only after two full passes
         // over the 10 MiB weight. Rows first releases the waves in order. Same bits.
@@ -3804,7 +3804,7 @@ inline cudaError_t launch_wo_b_p12(
             dim3((M + 63) / 64, H / 16, 1), 256, 0, stream>>>(
             mid_fp8, mid_sc, W_fp8, W_sc, out_f32, M, H, K, 0, w_col_off, w_cols_stride, K, 0, H, 0, 0,
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, wh_sink);
-    } else if (decode_evict_first::applies(evict_first, decode_evict_first::kAttention, M)) {
+    } else if (once) {
         rt_linear_mxfp8_tc_decode_p12_kernel<false, 4, 2, 8, 2, 0, 512, false, 64, DenseLoad::P12Once><<<dim3(H / 16, 1, 1), 256, 0, stream>>>(
             mid_fp8, mid_sc, W_fp8, W_sc, out_f32, M, H, K, 0, w_col_off, w_cols_stride, K, 0, H, 0, 0,
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, wh_sink);

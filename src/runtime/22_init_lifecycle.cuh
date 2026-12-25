@@ -1701,10 +1701,11 @@ bool Ds41Tp4Runtime::init(
     {
         const auto& ef = ds41::decode_evict_first::snapshot();
         if (ef.mask != 0u || !ef.known) {
-            std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_DECODE_EVICT_FIRST=%u: wo_b=%d router+W2=%d at %d-%d rows%s\n",
+            std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_DECODE_EVICT_FIRST=%u: wo_b=%d router+W2=%d at %d-%d rows, wo_b=%d below%s\n",
                          weights_->rank(), ef.mask, (ef.mask & ds41::decode_evict_first::kAttention) ? 1 : 0,
                          (ef.mask & ds41::decode_evict_first::kMoe) ? 1 : 0, ds41::decode_evict_first::kMinRows,
-                         ds41::decode_evict_first::kMaxRows, ef.known ? "" : " WARNING: value not recognised, off");
+                         ds41::decode_evict_first::kMaxRows, (ef.mask & ds41::decode_evict_first::kSmallWoB) ? 1 : 0,
+                         ef.known ? "" : " WARNING: value not recognised, off");
         }
     }
     // DS41_ROUTER_SHARED_M32_PDL (default 0): silent while it is off, changes no output bit.
