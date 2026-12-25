@@ -352,6 +352,17 @@ int main() {
             c[3].binary_digest_u64 = d_rev14;
             assert_fails_with(c, "rank 3", "binary_digest_u64");
         }
+        // v0.19.0 (22) takes back 8 drafts, this build 15.
+        const uint64_t d_rev22 = ds41::startup_runtime_config_digest_u64(
+            true, true, true, 96, 1.0, true, true, true, 4096,
+            true, 0, true, true, 7, 1, /*proto_rev=*/22ULL, true, 640, 65536ULL);
+        CHECK(d_ref != d_rev22);
+        {
+            auto c = make_cluster(true);
+            for (auto& r : c) r.binary_digest_u64 = d_ref;
+            c[1].binary_digest_u64 = d_rev22;
+            assert_fails_with(c, "rank 1", "binary_digest_u64");
+        }
 
         // Pass 15 Grand Wire collective/spec flags fail closed on any rank mismatch
         const uint64_t d_pdl_off = ds41::startup_runtime_config_digest_u64(

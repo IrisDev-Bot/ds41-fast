@@ -477,7 +477,7 @@ bool Ds41KvPool::init(int max_slots, int kv_pool_tokens, int num_layers, int max
             d_idx_k_pool_    = reinterpret_cast<__nv_bfloat16*>(vmm_cuda_->va[3]);
         }
 #endif
-        // Fixed (non-paged) buffers stay regular cudaMalloc (~365 MiB total at 64 slots)
+        // Fixed (non-paged) buffers stay regular cudaMalloc (~383 MiB total at 64 slots)
         if (!alloc_z(&d_win_ring_, layout.win) ||
             !alloc_z(&d_page_tables_, layout.tables) ||
             !alloc_z(&d_carry_ckv_, layout.carry) ||

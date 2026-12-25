@@ -160,17 +160,20 @@ static void test_end_of_prompt() {
     }
 }
 // Requests come and go in a few slots, some continue a prompt or a whole earlier turn that another request still holds,
-// and some are dropped in the middle. Each one has words of its own: a draft may only hold words that its request has
-// seen, and is the one a request alone on the machine would get.
+// and some are dropped in the middle. Each one has words and special tokens of its own: a draft may only hold those that
+// its request has seen, and is the one a request alone on the machine would get.
 static void test_slots_and_forks(uint32_t seed) {
     std::mt19937 g(seed);
     const auto r = [&](int n) { return static_cast<int>(g() % static_cast<uint32_t>(n)); };
     Toy toy;
+    constexpr int kSpecials = 127; // tokens 1 to 126 have no text either
+    toy.tok.resize(kSpecials);
     struct Request { std::unique_ptr<EditCopy> copy; std::vector<int32_t> seen; size_t prompt = 0; int words = 0; std::vector<Draft> drafts; };
     std::vector<Request> slot(3), gone;
-    int born = 0, drafted = 0, forks = 0;
+    int born = 0, drafted = 0, tags = 0, forks = 0;
     const auto word = [&](int who, int i) { std::string s = "w"; for (int x = who * 8 + i; x > 0; x /= 26) s += static_cast<char>('a' + x % 26); return s; };
     const auto line = [&](int who) { return "- " + word(who, r(8)) + " meets " + word(who, r(8)) + " at " + word(who, r(8)) + " for " + std::to_string(10 + r(90)) + " days.\n"; };
+    const auto special = [&](int who) { return 1 + (who * 6 + r(6)) % (kSpecials - 1); };
     const auto start = [&](std::vector<int32_t> prompt) {
         Request q;
         q.copy = std::make_unique<EditCopy>(ds41::edit_copy::Tokenizer{&toy, toy_text, toy_encode});
@@ -187,20 +190,24 @@ static void test_slots_and_forks(uint32_t seed) {
             if (other.copy && r(2)) { prompt.assign(other.seen.begin(), other.seen.begin() + static_cast<std::ptrdiff_t>(r(2) ? other.seen.size() : other.prompt / 2)); ++forks; }
             std::string own;
             for (int i = 0; i < 5; ++i) own += line(born + 1);
-            for (const int32_t t : toy.encode(own)) prompt.push_back(t);
+            for (const int32_t t : toy.encode(own)) { prompt.push_back(t); if (r(6) == 0) prompt.push_back(special(born + 1)); }
             if (q.copy) { q.copy.reset(); gone.push_back(std::move(q)); }
             q = start(std::move(prompt));
         }
         std::vector<int32_t> more;
         if (r(4)) { const size_t at = static_cast<size_t>(r(static_cast<int>(q.seen.size()))); more.assign(q.seen.begin() + static_cast<std::ptrdiff_t>(at), q.seen.begin() + static_cast<std::ptrdiff_t>(std::min(at + 30, q.seen.size()))); }
         else more = toy.encode(line(q.words));
+        if (r(2)) for (int i = 1 + r(3); i > 0; --i) { // small changes, also right at a special token
+            const auto at = more.begin() + r(static_cast<int>(more.size()));
+            if (const int kind = r(3); kind == 0) *at = special(q.words); else if (kind == 1) more.insert(at, special(q.words)); else if (more.size() > 1) more.erase(at);
+        }
         for (const int32_t t : more) {
             const Draft d = q.copy->propose(15);
             for (int i = 0; i < d.n; ++i) {
                 const std::string& s = toy.tok[static_cast<size_t>(d.token[i])];
-                if (s.find('w') == std::string::npos) continue;
-                ++drafted;
-                CHECK(std::find(q.seen.begin(), q.seen.end(), d.token[i]) != q.seen.end(), "word '%s' of another request", s.c_str());
+                if (!s.empty() && s.find('w') == std::string::npos) continue;
+                ++(s.empty() ? tags : drafted);
+                CHECK(std::find(q.seen.begin(), q.seen.end(), d.token[i]) != q.seen.end(), "token %d '%s' of another request", d.token[i], s.c_str());
             }
             q.copy->append(t); q.seen.push_back(t); q.drafts.push_back(d);
         }
@@ -216,7 +223,25 @@ static void test_slots_and_forks(uint32_t seed) {
             alone.append(q.seen[i]);
         }
     }
-    CHECK(drafted > 0 && forks > 0, "%d words drafted, %d forks", drafted, forks);
+    CHECK(drafted > 0 && tags > 0 && forks > 0, "%d words and %d special tokens drafted, %d forks", drafted, tags, forks);
+}
+// Broken text that spells special token 257, which only the request beside this one has seen: it must not come out.
+static void test_special_token_of_another() {
+    Toy toy;
+    toy.tok.resize(300);
+    EditCopy other({&toy, toy_text, toy_encode}), e({&toy, toy_text, toy_encode});
+    other.append(257);
+    const std::string line = "The sign on the old gate says #\xFF\x80\x82\x81# and nothing else.\n";
+    for (const int32_t t : toy.encode(line)) e.append(t);
+    e.begin_answer();
+    int drafted = 0;
+    for (const int32_t t : toy.encode("The sign on the old gate says")) {
+        e.append(t);
+        const Draft d = e.propose(Draft::kMax);
+        drafted += d.n;
+        for (int i = 0; i < d.n; ++i) CHECK(d.token[i] != 257, "special token of another request");
+    }
+    CHECK(drafted > 0, "nothing drafted");
 }
 static void test_random(uint32_t seed) { // pieces of earlier text with random changes, special tokens and any byte
     std::mt19937 g(seed);
@@ -255,6 +280,7 @@ int main() {
     test_special_tokens();
     test_disagreement();
     test_end_of_prompt();
+    test_special_token_of_another();
     for (uint32_t s = 1; s <= 40; ++s) test_slots_and_forks(s);
     for (uint32_t s = 1; s <= 200; ++s) test_random(s);
     std::printf(g_fail ? "%d checks failed\n" : "edit copy: all checks passed\n", g_fail);
