@@ -31,7 +31,8 @@ namespace ds41::tp1_lm {
 
 inline constexpr int kEncoderLayers     = 20;
 inline constexpr int kMaxSubchunks      = 8;
-inline constexpr int kDefaultSubchunks  = 6;
+inline constexpr int kDefaultSubchunks  = 6;  // one rank
+inline constexpr int kDefaultTwoRanks   = 4;  // two ranks: six have not been measured
 inline constexpr int kTailChunks        = 4;  // most full chunks next to a short rest, see plan_group()
 inline constexpr int kFirstLender       = 35; // L35..L39 lend, the last layer first
 inline constexpr int kLowestLender      = 28; // down to L28 if they have too little room
@@ -45,14 +46,15 @@ inline constexpr int kDecoderTailRows   = prefix_resume::kCedExactTrapRows;
 inline constexpr int kMaxRanks = 2;
 
 // DS41_TP1_LAYER_MAJOR (one rank, default 1) or DS41_TP2_LAYER_MAJOR (two ranks, default 0), and for both
-// DS41_TP1_LAYER_MAJOR_MAX_SUBCHUNKS (2..8, default 6). 0 = off, which is the only answer for more ranks.
+// DS41_TP1_LAYER_MAJOR_MAX_SUBCHUNKS (2..8, default 6 and 4). 0 = off, which is the only answer for more ranks.
 inline int max_subchunks(int world_size, const char* enable, const char* max_subs) noexcept {
     if (world_size < 1 || world_size > kMaxRanks) return 0;
     if (enable && enable[0] != '\0' ? std::atoi(enable) == 0 : world_size != 1) return 0;
-    if (!max_subs || max_subs[0] == '\0') return kDefaultSubchunks;
+    const int usual = world_size == 1 ? kDefaultSubchunks : kDefaultTwoRanks;
+    if (!max_subs || max_subs[0] == '\0') return usual;
     char* end = nullptr;
     const long v = std::strtol(max_subs, &end, 10);
-    if (end == max_subs || *end != '\0') return kDefaultSubchunks;
+    if (end == max_subs || *end != '\0') return usual;
     return static_cast<int>(std::clamp<long>(v, 2, kMaxSubchunks));
 }
 
@@ -118,23 +120,25 @@ struct Group {
 // As few sweeps as `max_subs` allows, each with about the same number of chunks. Every sweep reads nearly all cold experts,
 // also one with a single chunk, so 4 + 1 chunks take a read longer than 5 and 6 + 2 longer than 4 + 4.
 //
-// `tail`: a short rest goes along with up to kTailChunks full chunks (Group::two_tails), in a longer prompt with the last two:
-// that pass takes longer per chunk. A single row does not, because forward_tokens() treats it like a decode step.
+// `tail`: a rest of 2 to kDecoderTailRows rows shares a pass of all 40 layers (Group::two_tails) with up to kTailChunks full
+// chunks. That pass takes longer per chunk, most of all with a fourth full one. In a prompt with more full chunks it gets the
+// last three; four if that saves a sweep, and two if the sweeps before it then still have four chunks at most. A single row
+// never goes along, because forward_tokens() treats it like a decode step.
 inline Group plan_group(int remaining, int chunk_rows, int max_subs, bool tail = false) noexcept {
     static_assert(kDecoderTailRows >= 1024 * kMaxRanks && kTailChunks < kMaxSubchunks);
     if (max_subs < 2 || chunk_rows <= kDecoderTailRows || remaining <= chunk_rows) return {};
     const int full = remaining / chunk_rows, rest = remaining % chunk_rows;
     const int most = std::min(max_subs, kMaxSubchunks);
-    const bool shorter = rest <= kDecoderTailRows;
-    const auto even = [&](int chunks) { // chunks of the first sweep
-        const int sweeps = (chunks + most - 1) / most;
-        return (chunks + sweeps - 1) / sweeps;
-    };
-    if (tail && shorter && rest >= 2) {
+    const auto sweeps = [most](int chunks) { return (chunks + most - 1) / most; };
+    const auto first = [&](int chunks) { return (chunks + sweeps(chunks) - 1) / sweeps(chunks); };
+    if (tail && rest >= 2 && rest <= kDecoderTailRows) {
         if (full <= std::min(most, kTailChunks)) return {full + 1, chunk_rows, rest};
-        return {std::max(2, even(full - 2)), chunk_rows, chunk_rows};
+        int before = full - std::min(most, 3);
+        if (most >= kTailChunks && before % most == 1) --before;
+        else if (before < std::min(most, 4) * sweeps(before)) ++before;
+        return {first(before), chunk_rows, chunk_rows};
     }
-    const int count = even(full + (shorter ? 0 : 1));
+    const int count = first(full + (rest > kDecoderTailRows ? 1 : 0));
     if (count < 2) return {};
     return {count, chunk_rows, count > full ? rest : chunk_rows};
 }

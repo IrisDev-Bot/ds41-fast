@@ -175,7 +175,7 @@ The next ones make the engine faster. None of them changes the output, and `0` t
 | `DS41_OFFLOAD_EMBED` | `1` | Leaves the word embeddings on the SSD, which frees 1.08&nbsp;GiB |
 | `DS41_GB10_DISPLAY_CARVEOUT` | `1` | Uses the display memory of a Spark without a desktop session |
 | `DS41_PREFILL_STREAM` | `1` | The SSD keeps reading while the GPU computes a prompt |
-| `DS41_TP1_LAYER_MAJOR` | `1` | Up to four chunks of a long prompt share their reads |
+| `DS41_TP1_LAYER_MAJOR` | `1` | Up to six chunks of a long prompt share their reads |
 | `DS41_PREFILL_COPY_COLD` | `1` | Copies much used experts to GPU memory while a long prompt is read |
 | `DS41_PREFILL_SHARED` | `4` | Up to this many waiting prompts share their reads and get their first tokens together |
 | `DS41_TP2_PREFILL_SEED` | `1` | The most used experts of a prompt stay in RAM for its answer |
