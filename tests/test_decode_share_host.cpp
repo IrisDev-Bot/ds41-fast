@@ -468,7 +468,7 @@ private:
         const bool next_to_answer = meter_.on() && answers(true) > 0;
         if (!r.whole) {
             const auto ids = sp::pick_prompts(queue, r.id, 4, kChunk, short_rows, fair_, order, [&](uint64_t id) { return !get(id).whole; });
-            const int own = std::min((left + chunk - 1) / chunk, chunk == kChunk ? 4 : 1);
+            const int own = std::min((left + chunk - 1) / chunk, chunk == kChunk ? lm::kDefaultSubchunks : 1);
             if (static_cast<int>(ids.size()) > std::max(1, own)) {
                 pass_ = {};
                 for (const uint64_t id : ids) {
@@ -482,7 +482,7 @@ private:
             }
         }
         const lm::Group g = chunk == kChunk && !r.whole && !ds41::prefill_must_yield_after_chunk(queue, r.id, 512, order, chunk)
-                                ? lm::plan_group(left, chunk, 4, /*tail=*/true) : lm::Group{};
+                                ? lm::plan_group(left, chunk, lm::kDefaultSubchunks, /*tail=*/true) : lm::Group{};
         if (g.count > 0) {
             const int done = r.done;
             pass_ = {};
