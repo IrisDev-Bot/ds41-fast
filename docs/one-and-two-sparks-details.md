@@ -205,6 +205,7 @@ One and two Sparks
 - The work buffers of prefill are only as large as one or two Sparks need (`DS41_SCRATCH_FIT=1`, on), and the memory that this frees holds more experts. On one Spark the buffers are 1,008&nbsp;MiB smaller with 16K chunks, and about 70 more experts stay in memory, also while a prompt is read. Same output bits.
 - Vision weights are loaded when an image arrives and dropped after 60&nbsp;s (`DS41_TP2_VISION_OFFLOAD=1`, `DS41_VISION_IDLE_UNLOAD_SEC`).
 - `embed.weight` stays on the SSD with 16,384 rows in RAM, which frees 1,102.5&nbsp;MiB (`DS41_OFFLOAD_EMBED`, on with one Spark, opt-in with two).
+- With two Sparks, each loads only its own half of the attention matrices of the decoder layers, which frees 1,288&nbsp;MiB per Spark (`DS41_SHARD_ATTN_DECODER=1`, on).
 
 ### Experts in the prefill workspace
 
