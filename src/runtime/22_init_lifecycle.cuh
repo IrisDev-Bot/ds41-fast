@@ -3228,9 +3228,9 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
                  ds41::tp2::eviction_policy_name(eviction));
     if (tp2_proxy_.lookahead_enabled()) {
         std::fprintf(stderr,
-                     "[ds41_tp2] rank=%d next-layer read-ahead on: up to %u experts per layer, %llu MiB, w2=%d reach=%d tail=%d, guessed %s\n",
+                     "[ds41_tp2] rank=%d next-layer read-ahead on: up to %u experts per layer, %llu MiB, w2=%d reach=%d first=%d tail=%d, guessed %s\n",
                      weights_->rank(), read_ahead.max_guesses, static_cast<unsigned long long>(ahead_bytes >> 20),
-                     tp2_router_pred_.whole ? 1 : 0, tp2_router_pred_.two_layers ? 2 : 1,
+                     tp2_router_pred_.whole ? 1 : 0, tp2_router_pred_.two_layers ? 2 : 1, tp2_router_pred_.first ? 1 : 0,
                      pcfg.lookahead_tail ? 1 : 0,
                      read_ahead.from_history ? "from past requests (DS41_TP2_LOOKAHEAD_MAX=0 turns it off)"
                                              : "by the router of the next layer (DS41_OFFLOAD_ROUTER_PRED=0 turns it off)");

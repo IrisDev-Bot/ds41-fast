@@ -544,6 +544,16 @@ void test_config() {
         CHECK(rp::resolve_config(1, "1", nullptr, nullptr, bad, bad[0] == '1' ? "0" : bad).whole == (bad[0] == '\0'));
     }
 
+    // DS41_OFFLOAD_ROUTER_PRED_FIRST: off unless it is exactly "1", never without the guess itself, and it moves nothing else.
+    CHECK(!w1.first && !rp::config_from_env(1).first);
+    for (const char* bad : {"0", "2", "11", "", " ", "x"}) CHECK(!rp::resolve_config(1, "1", nullptr, nullptr, nullptr, nullptr, bad).first);
+    for (const int w : {1, 2}) {
+        const rp::Config a = rp::resolve_config(w, "1", nullptr, nullptr), f = rp::resolve_config(w, "1", nullptr, nullptr, nullptr, nullptr, "1");
+        CHECK(f.first && f.layers == a.layers && f.max_candidates == a.max_candidates && f.whole == a.whole && f.two_layers == a.two_layers);
+        CHECK(!rp::resolve_config(w, "0", nullptr, nullptr, nullptr, nullptr, "1").first);
+    }
+    for (const int w : {3, 4}) CHECK(!rp::resolve_config(w, "1", nullptr, nullptr, nullptr, nullptr, "1").first);
+
     // DS41_OFFLOAD_DOORBELL_FIRST
     for (const int w : {1, 2}) {
         CHECK(rp::doorbell_first_from(w, nullptr) == (w == 1) && rp::doorbell_first_from(w, "") == (w == 1) && rp::doorbell_first_from(w, "1"));

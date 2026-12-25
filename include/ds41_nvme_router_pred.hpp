@@ -20,6 +20,9 @@
 //                                  layer after it, made with the router of that one. Default: 1
 //   DS41_OFFLOAD_ROUTER_PRED_W2    1 = once W13 of all guesses for the next layer is read, read their W2 too.
 //                                  Default: 1 at W=1, 0 at W=2
+//   DS41_OFFLOAD_ROUTER_PRED_FIRST 1 = the guess runs in front of the resident experts. On the side stream it starts beside
+//                                  them, finds the GPU full and reaches the drive only when they are done, about 0.8 ms
+//                                  after the request in a layer that misses nothing. Default: 0
 //   DS41_OFFLOAD_DOORBELL_FIRST    see doorbell_first_from() below
 //
 // Reads go in the order W13 of the next layer, its W2, W13 of the layer after. The drive has room for them: in half of
@@ -55,6 +58,7 @@ struct Config {
     uint64_t layers         = 0ULL; // bit L: layer L predicts layer L+1
     bool     two_layers     = false; // ... and L+2, if layer L+1 predicts as well
     bool     whole          = false; // read W2 ahead too
+    bool     first          = false; // guess before the resident experts run, not beside them
 
     constexpr bool predicts(int layer, int rows) const noexcept {
         return enabled && rows >= 1 && rows <= kMaxRows && layer >= 0 && layer <= kLastLayer &&
@@ -100,7 +104,8 @@ inline bool parse_layer_list(const char* text, uint64_t& out) noexcept {
 inline constexpr uint64_t kDefaultSkip = (1ULL << 0) | (1ULL << 1) | (1ULL << 15) | (1ULL << 16);
 
 inline Config resolve_config(int world_size, const char* on, const char* k, const char* skip,
-                             const char* reach = nullptr, const char* w2 = nullptr) noexcept {
+                             const char* reach = nullptr, const char* w2 = nullptr,
+                             const char* first = nullptr) noexcept {
     Config c{};
     if (!ds41::tp::uses_nvme_offload(world_size)) return c;
     c.enabled = (on != nullptr && on[0] != '\0') ? std::atoi(on) != 0 : world_size == 1;
@@ -113,6 +118,7 @@ inline Config resolve_config(int world_size, const char* on, const char* k, cons
     c.layers     = ((1ULL << (kLastLayer + 1)) - 1ULL) & ~skipped;
     c.two_layers = reach != nullptr && reach[0] == '2' && reach[1] == '\0';
     c.whole      = (w2 != nullptr && w2[0] != '\0') ? w2[0] == '1' && w2[1] == '\0' : world_size == 1;
+    c.first      = c.enabled && first != nullptr && first[0] == '1' && first[1] == '\0';
     return c;
 }
 
@@ -131,7 +137,8 @@ inline bool doorbell_first_from(int world_size, const char* v) noexcept {
 inline Config config_from_env(int world_size) noexcept {
     return resolve_config(world_size, std::getenv("DS41_OFFLOAD_ROUTER_PRED"),
                           std::getenv("DS41_OFFLOAD_ROUTER_PRED_K"), std::getenv("DS41_OFFLOAD_ROUTER_PRED_SKIP"),
-                          std::getenv("DS41_OFFLOAD_ROUTER_PRED_REACH"), std::getenv("DS41_OFFLOAD_ROUTER_PRED_W2"));
+                          std::getenv("DS41_OFFLOAD_ROUTER_PRED_REACH"), std::getenv("DS41_OFFLOAD_ROUTER_PRED_W2"),
+                          std::getenv("DS41_OFFLOAD_ROUTER_PRED_FIRST"));
 }
 
 // The order of the canonical router: higher biased score first, then the lower expert id.
