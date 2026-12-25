@@ -762,7 +762,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         auto it = engine->reqs.find(id);
         if (it == engine->reqs.end()) continue;
         auto& r = it->second;
-        if (prefill_waiting(r)) {
+        if (prefill_waiting(r) && !waits_for_image_memory(r)) {
             pf_q.push_back(prefill_queue_item(id, r));
             ++r.prefill_wait_turns;
         }
@@ -1235,7 +1235,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             if (r.image_source) {
                 const ds41_status_t ist = load_chunk_images_locked(engine, sl.request_id, r, r.prefill_done, r.prefill_done + chunk);
                 if (ist != DS41_OK) return ist;
-                if (r.faulted()) continue; // the next step ends it
+                if (r.faulted() || waits_for_image_memory(r)) continue; // the next step ends it, or it is tried again later
             }
 
             // Opt-in TP4 Paired 32K W1/W3 (DS41_PREFILL_PAIRED_32K_W1W3=1, default OFF):

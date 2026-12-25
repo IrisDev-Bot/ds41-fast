@@ -205,6 +205,8 @@ struct ActiveReq {
     std::unique_ptr<ds41::image_window::Source> image_source;
     size_t                vis_first_row = 0u;
     ImageNeed             image_need;
+    // Too little memory for the images of the next chunk: since when, and when they are tried again.
+    std::chrono::steady_clock::time_point images_wait_since{}, images_retry_at{};
     // Frees the image rows that prefill has passed.
     void drop_passed_images() noexcept {
         if (has_vision && !vis_positions.empty() && static_cast<uint32_t>(prefill_done) > vis_positions.back()) {

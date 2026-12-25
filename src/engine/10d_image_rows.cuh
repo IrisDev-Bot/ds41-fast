@@ -429,8 +429,13 @@ ds41_status_t load_image_rows_locked(
     return DS41_OK;
 }
 
+inline bool waits_for_image_memory(const ActiveReq& r) noexcept {
+    return r.images_retry_at != std::chrono::steady_clock::time_point{} && std::chrono::steady_clock::now() < r.images_retry_at;
+}
+
 // ds41_engine_submit_image_source(): loads the rows of the images in the chunk [lo, hi) that runs next. If that fails for
-// this request alone, the request is marked as faulted and the others go on.
+// this request alone, the request is marked as faulted and the others go on. If only memory is short beside other requests,
+// it waits for them first (waits_for_image_memory), at most a minute.
 inline ds41_status_t load_chunk_images_locked(ds41_engine_t* engine, uint64_t id, ActiveReq& r, int32_t lo, int32_t hi) {
     namespace iw = ds41::image_window;
     constexpr size_t kRowBytes = static_cast<size_t>(ds41::kHiddenSize) * sizeof(uint16_t);
@@ -481,7 +486,20 @@ inline ds41_status_t load_chunk_images_locked(ds41_engine_t* engine, uint64_t id
     }
     engine->vision_refused_need_mib = 0u; // for a submit that can make room
     if (st != DS41_OK && stopped()) return DS41_ERR_INTERNAL;
-    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    const auto now = std::chrono::steady_clock::now();
+    const double ms = std::chrono::duration<double, std::milli>(now - t0).count();
+    const bool waited = r.images_wait_since != std::chrono::steady_clock::time_point{};
+    if (st == DS41_ERR_OOM_FLOOR && engine->reqs.size() > 1u && (!waited || now - r.images_wait_since < std::chrono::minutes(1))) {
+        r.vis_embeds.reset();
+        if (!waited) {
+            r.images_wait_since = now;
+            std::fprintf(stderr, "[ds41_engine] req=%llu waits for memory for its images at %d..%d\n",
+                         static_cast<unsigned long long>(id), lo, hi);
+        }
+        r.images_retry_at = now + std::chrono::milliseconds(250);
+        return DS41_OK;
+    }
+    r.images_wait_since = r.images_retry_at = {};
     if (st != DS41_OK) {
         r.vis_embeds.reset();
         r.fault = st == DS41_ERR_OOM_FLOOR ? ds41::numeric_guard::Fault::kImageMemory : ds41::numeric_guard::Fault::kImage;
