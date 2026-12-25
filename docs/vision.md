@@ -179,10 +179,10 @@ An agent that adds, replaces or removes a screenshot keeps the cached text befor
 
 | Limit | Value | Enforced by |
 | :--- | ---: | :--- |
-| Images per request | `16` | Frontend + engine |
+| Images per request | `32` | Frontend + engine |
 | Input image size | `32 MP`, max side `16,384` | Frontend (`192 MiB` decoder budget) |
 | Tokens per image span | `1,024` | Grid planner + engine |
-| Image tokens per request | `4,096` | Frontend + engine |
+| Image tokens per request | `16,384` | Frontend + engine |
 | ViT grid side | `3,072` (max `16,384` patches) | Frontend + engine |
 | Concurrent image decodes | `2` | Frontend, held through decode and resize |
 | Outstanding vision buffers | `256 MiB` total | Frontend + engine |
