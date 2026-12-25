@@ -1288,7 +1288,7 @@ inline ShrinkVoteOutcome run_worker_shrink_transaction(
     return ShrinkVoteOutcome::kCommitted;
 }
 
-// Coordinator/Worker 1-round confirmed barrier (used for worker pressure probe and VMM eviction ACK).
+// Coordinator/Worker 1-round confirmed barrier over TCP (the pressure probe of an idle server, the RAM floor at the start).
 template<class SendWorkerFn, class RecvWorkerFn>
 inline bool run_coord_ack_barrier(
     uint32_t tx_id,
@@ -1339,9 +1339,9 @@ inline bool run_worker_ack_barrier(
     return true;
 }
 
-// The pressure probe while a request runs. DS41_PEERS may be a Wi-Fi network, where one lost TCP packet holds the
-// decode step for 200 ms or more, so the ranks vote on the ring instead. `vote(ok, &all_ok)` is a vote of all ranks
-// and returns false if the transport failed. Every rank sees the same first vote, so all of them stop or go on.
+// The pressure probe while a request runs, and the end of an eviction. DS41_PEERS may be a Wi-Fi network, where one lost
+// TCP packet holds the engine for 200 ms or more, so the ranks vote on the ring instead. `vote(ok, &all_ok)` is a vote of
+// all ranks and returns false if the transport failed. Every rank sees the same first vote, so all of them stop or go on.
 template<class VoteFn>
 inline bool run_ring_probe(bool local_ok, bool local_pressure, VoteFn&& vote, bool* any_pressure_out = nullptr) noexcept {
     if (any_pressure_out) *any_pressure_out = false;

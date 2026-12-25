@@ -2378,6 +2378,38 @@ inline bool share_child_from_parked_lockstep_locked(
     return true;
 }
 
+// Every rank, behind its own part of an eviction with a tx_id: the GPU has finished the reset, then all ranks vote on the ring
+// whether it worked and whether a worker is short of memory. DS41_PEERS may be a Wi-Fi network: with 64 slots in use an
+// admission evicts up to four parked prompts, and each one waited there for a round trip, 0.05 to 0.4 s, or for a lost packet.
+inline bool kv_vmm_evict_vote_locked(ds41_engine_t* engine, bool local_ok) noexcept {
+    if (kv_vmm_is_faulted(engine)) local_ok = false;
+    if (nvme_kv_gpu_sync_lost(engine->nvme_kv)) {
+        if (engine->use_tp4_runtime && engine->tp4_runtime.is_initialized()) engine->tp4_runtime.mark_teardown_quarantined();
+        local_ok = false;
+    }
+    if (local_ok && engine->use_tp4_runtime && engine->tp4_runtime.is_initialized() &&
+        cudaStreamSynchronize(engine->tp4_runtime.stream()) != cudaSuccess) {
+        engine->tp4_runtime.mark_teardown_quarantined();
+        local_ok = false;
+    }
+    const bool is_coord = engine->cfg.rank == 0;
+    const bool pressed = !is_coord &&
+        kv_vmm_local_pressure_flag(engine, ds41::resolve_min_free_ram_mib(engine->cfg.min_free_ram_mib)) != 0u;
+    const auto vote = [&](bool vote_yes, bool* all_yes) noexcept {
+        return engine->tp4_runtime.vote_all_ranks(vote_yes, all_yes, /*work_queued=*/true);
+    };
+    bool worker_press = false;
+    if (!ds41::kv_vmm::run_ring_probe(local_ok, pressed, vote, &worker_press)) {
+        latch_kv_vmm_fatal_locked(engine, "evict vote or local reset failed");
+        return false;
+    }
+    if (is_coord) {
+        engine->cluster.note_collective_sync();
+        if (worker_press) engine->kv_vmm_worker_pressure = true;
+    }
+    return true;
+}
+
 inline bool evict_parked_slot_lockstep_locked(ds41_engine_t* engine, int32_t slot_id) {
     if (slot_id < 0 || static_cast<size_t>(slot_id) >= engine->slot_in_use.size()) return true;
     const bool vmm_ack = engine->kv_vmm_enabled && engine->cluster.is_active() && engine->cfg.rank == 0;
@@ -2439,38 +2471,10 @@ inline bool evict_parked_slot_lockstep_locked(ds41_engine_t* engine, int32_t slo
     bool local_ok = false;
     try {
         local_ok = run_local_evict();
-        // Establish GPU completion of the slot reset BEFORE voting success in the ack barrier!
-        if (local_ok && engine->use_tp4_runtime && engine->tp4_runtime.is_initialized()) {
-            if (cudaStreamSynchronize(engine->tp4_runtime.stream()) != cudaSuccess) {
-                engine->tp4_runtime.mark_teardown_quarantined();
-                local_ok = false;
-            }
-        }
     } catch (...) {
         local_ok = false;
     }
-    const uint64_t floor_mib = ds41::resolve_min_free_ram_mib(engine->cfg.min_free_ram_mib);
-    const uint8_t local_press = kv_vmm_local_pressure_flag(engine, floor_mib);
-    bool worker_press = false;
-    const bool ack_ok = ds41::kv_vmm::run_coord_ack_barrier(
-        tx_id,
-        engine->cluster.num_workers(),
-        local_ok,
-        local_press,
-        [&](int w, const ds41::kv_vmm::WireVmmMsg& m) noexcept {
-            return engine->cluster.vmm_send_worker(w, m, deadline);
-        },
-        [&](int w, ds41::kv_vmm::WireVmmMsg& m) noexcept {
-            return engine->cluster.vmm_recv_worker(w, m, deadline);
-        },
-        &worker_press);
-    if (!ack_ok) {
-        latch_kv_vmm_fatal_locked(engine, "evict completion ack or local reset failed");
-        return false;
-    }
-    engine->cluster.note_collective_sync();
-    if (worker_press) engine->kv_vmm_worker_pressure = true;
-    return true;
+    return kv_vmm_evict_vote_locked(engine, local_ok);
 }
 
 // Reset `slot_id` in lockstep across all ranks, using the worker-acknowledged VMM eviction
@@ -2481,45 +2485,6 @@ inline bool reset_slot_vmm_ack_or_lockstep_locked(ds41_engine_t* engine, int32_t
         return evict_parked_slot_lockstep_locked(engine, slot_id);
     }
     return reset_slot_lockstep_locked(engine, slot_id);
-}
-
-inline bool kv_vmm_worker_evict_ack_locked(
-    ds41_engine_t* engine,
-    uint32_t tx_id,
-    bool local_ok,
-    std::chrono::steady_clock::time_point deadline
-) noexcept {
-    if (!engine || tx_id == 0u || !engine->cluster.is_active()) return local_ok;
-    if (engine->kv_vmm_enabled && nvme_kv_gpu_sync_lost(engine->nvme_kv)) {
-        if (engine->use_tp4_runtime && engine->tp4_runtime.is_initialized()) {
-            engine->tp4_runtime.mark_teardown_quarantined();
-        }
-        local_ok = false;
-    }
-    // Establish GPU completion of the worker's slot reset BEFORE acknowledging success!
-    if (local_ok && engine->use_tp4_runtime && engine->tp4_runtime.is_initialized()) {
-        if (cudaStreamSynchronize(engine->tp4_runtime.stream()) != cudaSuccess) {
-            engine->tp4_runtime.mark_teardown_quarantined();
-            local_ok = false;
-        }
-    }
-    const uint64_t floor_mib = ds41::resolve_min_free_ram_mib(engine->cfg.min_free_ram_mib);
-    const uint8_t local_press = kv_vmm_local_pressure_flag(engine, floor_mib);
-    const bool ok = ds41::kv_vmm::run_worker_ack_barrier(
-        tx_id,
-        local_ok && !kv_vmm_is_faulted(engine),
-        local_press,
-        [&](const ds41::kv_vmm::WireVmmMsg& m) noexcept {
-            return engine->cluster.vmm_send_coord(m, deadline);
-        },
-        [&](ds41::kv_vmm::WireVmmMsg& m) noexcept {
-            return engine->cluster.vmm_recv_coord(m, deadline);
-        });
-    if (!ok) {
-        latch_kv_vmm_fatal_locked(engine, "worker evict ack failed");
-        return false;
-    }
-    return true;
 }
 
 // Verified all-rank parked-slot eviction (broadcasts CMD_EVICT_PARKED with kEvictFlagVerifiedVote,

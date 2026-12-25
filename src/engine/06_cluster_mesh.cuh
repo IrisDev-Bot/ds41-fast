@@ -3108,6 +3108,7 @@ public:
         };
         return broadcast_ctrl_packet(&hdr, sizeof(hdr));
     }
+    // With a tx_id the ranks vote on the ring behind it (kv_vmm_evict_vote_locked).
     bool broadcast_evict_parked(
         int32_t slot_id,
         uint32_t vmm_ack_tx_id = 0u,
@@ -3118,7 +3119,7 @@ public:
         const bool want_ack = (vmm_ack_tx_id != 0u);
         StepCmdHeader hdr{kCtrlMagic, CMD_EVICT_PARKED, static_cast<uint32_t>(slot_id),
                           want_ack ? kEvictFlagVmmAck : 0u, vmm_ack_tx_id};
-        return broadcast_ctrl_packet(&hdr, sizeof(hdr), /*force_tcp=*/want_ack, deadline);
+        return broadcast_ctrl_packet(&hdr, sizeof(hdr), /*force_tcp=*/false, deadline);
     }
     uint32_t last_worker_evict_vmm_tx_id() const noexcept { return worker_evict_vmm_tx_id_; }
 

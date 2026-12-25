@@ -579,9 +579,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                     local_ok = false;
                 }
             }
-            return kv_vmm_worker_evict_ack_locked(
-                engine, evict_tx_id, local_ok, engine->cluster.last_worker_cmd_deadline())
-                ? DS41_OK : DS41_ERR_INTERNAL;
+            return kv_vmm_evict_vote_locked(engine, local_ok) ? DS41_OK : DS41_ERR_INTERNAL;
         }
         case WorkerPollStatus::CmdNvmeKv: {
             const WireNvmeKvCmd cmd = engine->cluster.last_worker_nvme_kv();

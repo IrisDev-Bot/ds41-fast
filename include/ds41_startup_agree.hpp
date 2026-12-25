@@ -108,7 +108,8 @@ inline constexpr uint32_t kStartupFlagsValidMask =
 // rounds there from 16 rows. An older rank would wait for a different transfer.
 // 22: while a request runs, the KV memory pressure probe uses the RDMA control channel and two ring votes. An older rank
 // would wait on TCP.
-inline constexpr uint64_t kStartupProtocolRev = 22ULL;
+// 23: so do the evictions of parked prompts.
+inline constexpr uint64_t kStartupProtocolRev = 23ULL;
 
 // DS41_DSPARK_MOE_M3_PDL & frozen DSpark control startup agreement tag (folded into
 // StartupAgreement proto_fields via FNV-1a). Unconditionally folds the requested flag and
