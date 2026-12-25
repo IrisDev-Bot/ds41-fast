@@ -455,6 +455,7 @@ std::vector<Row> table() {
         {"DS41_TP2_PREFILL_BANK_SLOTS", "48", kValue, {}, "include/ds41_tp4_runtime.hpp", // two nodes; one node: 8
          "inline constexpr uint32_t kTwoNodePrefillBankSlots      = 48u;"},
         {"DS41_TP2_DECODE_STREAM", "1", kOn, {}, "include/ds41_tp2_split_moe.cuh", "inline constexpr bool kTp2DecodeStreamDefault = true;"},
+        {"DS41_TP2_STREAM_L2PF", "0", kOptIn, {}, "include/ds41_tp2_split_moe.cuh", "inline constexpr bool kTp2StreamL2pfDefault = false;"},
         {"DS41_TP2_PREFILL_LAYER_MAJOR", "0", kOptIn, {}, "include/ds41_tp2_prefill_wave_lm.cuh",
          "std::getenv(\"DS41_TP2_PREFILL_LAYER_MAJOR\"), false)"},
         {"DS41_TP2_C1_PLANNER_DEPTH", "1", kOn, [] {
