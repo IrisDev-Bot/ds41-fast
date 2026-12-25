@@ -102,14 +102,14 @@ static bool test_pass20b_env_and_spans() {
             const bool two = ds41::tp::tp_feature_policy(nodes).long_core_l2pf;
             const size_t cap = env_attn_l2pf_cap_bytes(two);
             if (two != (nodes == 2) || cap != (two ? 12ULL : 2ULL) * 1024ULL * 1024ULL || env_attn_l2pf_ctas(two) != (two ? 4 : 1) ||
-                env_attn_l2pf_late_join(two) != two || clamp_attn_l2pf_cap_bytes(cap, env_attn_l2pf_ctas(two), 128u) != cap) {
+                !env_attn_l2pf_late_join() || clamp_attn_l2pf_cap_bytes(cap, env_attn_l2pf_ctas(two), 128u) != cap) {
                 std::fprintf(stderr, "FAIL: unexpected default budget with %d nodes\n", nodes);
                 return false;
             }
         }
         for (const char* v : {"0", "1", "", "2"}) {
             ScopedEnv e("DS41_ATTN_L2PF_LATE_JOIN", v);
-            if (env_attn_l2pf_late_join(true) != (v[0] != '0') || env_attn_l2pf_late_join(false) != (v[0] == '1')) return false;
+            if (env_attn_l2pf_late_join() != (v[0] != '0')) return false;
         }
     }
 
