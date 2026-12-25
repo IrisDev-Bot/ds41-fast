@@ -601,9 +601,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
         case WorkerPollStatus::CmdKvVmmSync: {
             const WireKvVmmCmd cmd = engine->cluster.last_worker_kv_vmm();
             const auto& slabs = engine->cluster.last_worker_kv_vmm_slabs();
-            return kv_vmm_apply_sync_locked(
-                engine, cmd, slabs, nullptr, engine->cluster.last_worker_cmd_deadline())
-                ? DS41_OK : DS41_ERR_INTERNAL;
+            return kv_vmm_apply_sync_locked(engine, cmd, slabs) ? DS41_OK : DS41_ERR_INTERNAL;
         }
         case WorkerPollStatus::CmdCheckpointSlot: {
             if (!engine->use_tp4_runtime || !engine->tp4_runtime.is_initialized()) {

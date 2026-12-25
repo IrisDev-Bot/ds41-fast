@@ -2562,62 +2562,61 @@ inline void reserve_active_kv_budget_locked(
     }
 }
 
-// Execute a broadcasted CMD_KV_VMM_SYNC on every rank using the fail-stop Rank-0 coordinated
-// TCP protocol with monotonic tx_id, single absolute deadline, and worker pressure reporting.
+// Every rank, behind a CMD_KV_VMM_SYNC: its part of the growth, shrink or probe, and the votes about it on the ring.
 // Returns false ONLY on a fatal error (which permanently latches engine, pool, and mesh).
 inline bool kv_vmm_apply_sync_locked(
     ds41_engine_t* engine,
     const WireKvVmmCmd& cmd,
     const std::vector<int32_t>& slabs,
-    bool* committed_out = nullptr,
-    std::chrono::steady_clock::time_point deadline =
-        std::chrono::steady_clock::now() + std::chrono::milliseconds(ds41::kv_vmm::kDefaultTxTimeoutMs)
+    bool* committed_out = nullptr
 ) {
+    using ds41::kv_vmm::MapResult;
+    using ds41::kv_vmm::ShrinkValResult;
+    using ds41::kv_vmm::TxOutcome;
     if (committed_out) *committed_out = false;
     if (!engine) return false;
 
     const bool is_coord = (engine->cfg.rank == 0) || !engine->cluster.is_active();
+    // A rank with a fault still votes, with a no, so that the others stop now and not after the longest wait.
     const bool already_faulted = kv_vmm_is_faulted(engine) ||
                                  !engine->use_tp4_runtime || !engine->tp4_runtime.is_initialized() ||
                                  !engine->tp4_runtime.kv_pool().vmm_enabled() ||
                                  cmd.n_slabs != slabs.size();
-
-    // Coordinator refuses immediately if already faulted; workers that already received a valid
-    // transaction participate with a negative vote when the control socket is still open so peers
-    // abort cleanly instead of timing out, then poison and fail. The ring probe has already reached the
-    // workers here, and they are in the vote: rank 0 joins it with a no.
-    if (is_coord && already_faulted && cmd.op != kKvVmmOpProbeRing) {
-        latch_kv_vmm_fatal_locked(engine, "coord sync called on faulted engine");
-        return false;
-    }
-
     auto* pool = (engine->use_tp4_runtime && engine->tp4_runtime.is_initialized())
         ? &engine->tp4_runtime.kv_pool() : nullptr;
-    const cudaStream_t st = (engine->use_tp4_runtime && engine->tp4_runtime.is_initialized())
-        ? engine->tp4_runtime.stream() : nullptr;
+    const cudaStream_t st = pool ? engine->tp4_runtime.stream() : nullptr;
     // Enforce the stricter of coordinator and rank-local MemAvailable floor so no worker can
     // approve growth or suppress pressure below its own configured RAM floor!
     const uint64_t local_floor_mib = ds41::resolve_min_free_ram_mib(engine->cfg.min_free_ram_mib);
     const uint64_t eff_floor_mib = std::max(cmd.floor_mib, local_floor_mib);
-    const uint8_t local_press = kv_vmm_local_pressure_flag(engine, eff_floor_mib);
-    const int n_workers = engine->cluster.num_workers();
+    // Rank 0 asks about the workers only. The votes do not wait for a draft that is already queued.
+    const bool pressed = !is_coord && kv_vmm_local_pressure_flag(engine, eff_floor_mib) != 0u;
+    bool worker_press = false;
+    const auto vote = [&](bool vote_yes, bool* all_yes) noexcept {
+        return engine->tp4_runtime.vote_all_ranks(vote_yes, all_yes, /*work_queued=*/true);
+    };
+    const auto confirmed = [&] {
+        if (!is_coord) return;
+        engine->cluster.note_collective_sync();
+        engine->kv_vmm_worker_pressure = worker_press;
+    };
+    const auto do_unmap = [&]() noexcept -> bool {
+        if (!pool) return false;
+        if (nvme_kv_gpu_sync_lost(engine->nvme_kv)) {
+            engine->tp4_runtime.mark_teardown_quarantined();
+            return false;
+        }
+        if (!engine->tp4_runtime.sync_all_streams_for_vmm_unmap()) return false;
+        try {
+            return pool->vmm_unmap_slabs(slabs, st);
+        } catch (...) {
+            return false;
+        }
+    };
 
-    auto send_w = [&](int w, const ds41::kv_vmm::WireVmmMsg& m) noexcept {
-        return engine->cluster.vmm_send_worker(w, m, deadline);
-    };
-    auto recv_w = [&](int w, ds41::kv_vmm::WireVmmMsg& m) noexcept {
-        return engine->cluster.vmm_recv_worker(w, m, deadline);
-    };
-    auto send_c = [&](const ds41::kv_vmm::WireVmmMsg& m) noexcept {
-        return engine->cluster.vmm_send_coord(m, deadline);
-    };
-    auto recv_c = [&](ds41::kv_vmm::WireVmmMsg& m) noexcept {
-        return engine->cluster.vmm_recv_coord(m, deadline);
-    };
-
-    if (cmd.op == kKvVmmOpProbe || cmd.op == kKvVmmOpProbeRing) {
+    if (cmd.op == kKvVmmOpProbe) {
         // No growth is under way here, so pages that were kept for its next try are in the way.
-        const size_t kept = !already_faulted && cmd.op == kKvVmmOpProbe ? pool->vmm_held_pages() : 0u;
+        const size_t kept = already_faulted ? 0u : pool->vmm_held_pages();
         const bool ready = !already_faulted && (kept == 0u || pool->vmm_drop_held_pages());
         if (kept != 0u) {
             size_t avail_mib = 0u;
@@ -2625,68 +2624,38 @@ inline bool kv_vmm_apply_sync_locked(
             std::fprintf(stderr, "[ds41_kv_vmm] rank=%u tx=%u gave back %zu pages kept for a growth that was given up (MemAvailable=%zu MiB)\n",
                          engine->cfg.rank, cmd.tx_id, kept, avail_mib);
         }
-        bool worker_press = false;
-        // Ring votes do not wait for a draft that is already queued. Rank 0 asks about the workers only.
-        const auto vote = [&](bool vote_yes, bool* all_yes) noexcept {
-            return engine->tp4_runtime.vote_all_ranks(vote_yes, all_yes, /*work_queued=*/true);
-        };
-        const bool ok = cmd.op == kKvVmmOpProbeRing
-            ? ds41::kv_vmm::run_ring_probe(ready, !is_coord && local_press != 0u, vote, &worker_press)
-            : is_coord
-            ? ds41::kv_vmm::run_coord_ack_barrier(
-                  cmd.tx_id, n_workers, ready, local_press, send_w, recv_w, &worker_press)
-            : ds41::kv_vmm::run_worker_ack_barrier(
-                  cmd.tx_id, ready, local_press, send_c, recv_c);
-        if (!ok || !ready) {
+        if (!ds41::kv_vmm::run_ring_probe(ready, pressed, vote, &worker_press)) {
             latch_kv_vmm_fatal_locked(engine, "pressure probe failed");
             return false;
         }
-        if (is_coord) {
-            engine->cluster.note_collective_sync();
-            engine->kv_vmm_worker_pressure = worker_press;
-        }
+        confirmed();
         if (committed_out) *committed_out = true;
         return true;
     }
 
+    // One rank may map or unmap for seconds while the others wait for its vote.
+    const ClusterMesh::PatientHostWait patient(engine->cluster, ds41::kv_vmm::kDefaultTxTimeoutMs);
     if (cmd.op == kKvVmmOpGrow) {
         const auto grow_t0 = std::chrono::steady_clock::now();
-        auto do_map = [&]() noexcept -> ds41::kv_vmm::MapResult {
-            if (!pool) return ds41::kv_vmm::MapResult::kFatal;
+        auto do_map = [&]() noexcept -> MapResult {
+            if (already_faulted) return MapResult::kFatal;
             try {
                 return pool->vmm_map_slabs(slabs, eff_floor_mib, st,
                                            grow_t0 + std::chrono::milliseconds(ds41::kv_vmm::kGrowMapMs));
             } catch (...) {
-                return ds41::kv_vmm::MapResult::kFatal;
+                return MapResult::kFatal;
             }
         };
-        auto do_rb = [&]() noexcept -> bool {
-            if (!pool) return false;
-            if (!engine->tp4_runtime.sync_all_streams_for_vmm_unmap()) return false;
-            try {
-                return pool->vmm_unmap_slabs(slabs, st);
-            } catch (...) {
-                return false;
-            }
-        };
-        bool worker_press = false;
-        const auto outcome = is_coord
-            ? ds41::kv_vmm::run_coord_grow_transaction(
-                  cmd.tx_id, n_workers, local_press, do_map, do_rb, send_w, recv_w, &worker_press)
-            : ds41::kv_vmm::run_worker_grow_transaction(
-                  cmd.tx_id, already_faulted, local_press, do_map, do_rb, send_c, recv_c);
-        if (outcome == ds41::kv_vmm::GrowVoteOutcome::kFatal || already_faulted) {
+        const TxOutcome outcome = ds41::kv_vmm::run_ring_grow(pressed, do_map, do_unmap, vote, &worker_press);
+        if (outcome == TxOutcome::kFatal) {
             latch_kv_vmm_fatal_locked(engine, "grow transaction failed");
             return false;
         }
-        if (is_coord) {
-            engine->cluster.note_collective_sync();
-            engine->kv_vmm_worker_pressure = worker_press;
-        }
+        confirmed();
         const double grow_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - grow_t0).count();
         size_t post_avail = 0u;
         (void)read_proc_memavailable_mib(post_avail);
-        if (outcome == ds41::kv_vmm::GrowVoteOutcome::kCommitted) {
+        if (outcome == TxOutcome::kCommitted) {
             if (committed_out) *committed_out = true;
             std::fprintf(stderr,
                 "[ds41_kv_vmm] rank=%u tx=%u grow +%zu slabs -> mapped=%d/%d slabs (%.1f/%.1f MiB, MemAvailable=%zu MiB, %.0f ms)\n",
@@ -2706,9 +2675,8 @@ inline bool kv_vmm_apply_sync_locked(
 
     if (cmd.op == kKvVmmOpShrink) {
         const size_t before_bytes = pool ? pool->vmm_state().physical_mapped_bytes() : 0u;
-        auto do_val = [&]() noexcept -> ds41::kv_vmm::ShrinkValResult {
-            using ds41::kv_vmm::ShrinkValResult;
-            if (!pool || kv_vmm_is_faulted(engine)) {
+        auto do_val = [&]() noexcept -> ShrinkValResult {
+            if (already_faulted || kv_vmm_is_faulted(engine)) {
                 if (pool && nvme_kv_gpu_sync_lost(engine->nvme_kv)) pool->set_vmm_gpu_sync_lost();
                 return ShrinkValResult::kFatal;
             }
@@ -2716,34 +2684,13 @@ inline bool kv_vmm_apply_sync_locked(
                 ? ShrinkValResult::kValid
                 : ShrinkValResult::kRejectClean;
         };
-        auto do_unmap = [&]() noexcept -> bool {
-            if (!pool) return false;
-            if (nvme_kv_gpu_sync_lost(engine->nvme_kv)) {
-                engine->tp4_runtime.mark_teardown_quarantined();
-                return false;
-            }
-            if (!engine->tp4_runtime.sync_all_streams_for_vmm_unmap()) return false;
-            try {
-                return pool->vmm_unmap_slabs(slabs, st);
-            } catch (...) {
-                return false;
-            }
-        };
-        bool worker_press = false;
-        const auto outcome = is_coord
-            ? ds41::kv_vmm::run_coord_shrink_transaction(
-                  cmd.tx_id, n_workers, local_press, do_val, do_unmap, send_w, recv_w, &worker_press)
-            : ds41::kv_vmm::run_worker_shrink_transaction(
-                  cmd.tx_id, already_faulted, local_press, do_val, do_unmap, send_c, recv_c);
-        if (outcome == ds41::kv_vmm::ShrinkVoteOutcome::kFatal || already_faulted) {
+        const TxOutcome outcome = ds41::kv_vmm::run_ring_shrink(pressed, do_val, do_unmap, vote, &worker_press);
+        if (outcome == TxOutcome::kFatal) {
             latch_kv_vmm_fatal_locked(engine, "shrink transaction failed");
             return false;
         }
-        if (is_coord) {
-            engine->cluster.note_collective_sync();
-            engine->kv_vmm_worker_pressure = worker_press;
-        }
-        if (outcome == ds41::kv_vmm::ShrinkVoteOutcome::kCommitted) {
+        confirmed();
+        if (outcome == TxOutcome::kCommitted) {
             const size_t after_bytes = pool->vmm_state().physical_mapped_bytes();
             const double freed_mib = static_cast<double>(before_bytes > after_bytes ? (before_bytes - after_bytes) : 0u) / 1048576.0;
             size_t post_avail = 0u;
@@ -2816,7 +2763,7 @@ inline bool ensure_kv_vmm_pages_lockstep_locked(
                 latch_kv_vmm_fatal_locked(engine, op == kKvVmmOpGrow ? "grow broadcast failed" : "release broadcast failed");
                 return false;
             }
-            return kv_vmm_apply_sync_locked(engine, cmd, slabs, committed, deadline);
+            return kv_vmm_apply_sync_locked(engine, cmd, slabs, committed);
         }
         ds41::kv_vmm::GrowTry grow(int pages, int headroom) {
             using ds41::kv_vmm::GrowTry;
@@ -2915,9 +2862,7 @@ inline bool kv_vmm_shrink_tick_locked(ds41_engine_t* engine, bool force_now = fa
     }
 
     // Periodically poll workers' MemAvailable pressure (every 2s when idle, 10s when active)
-    // so a worker experiencing memory pressure triggers emergency shrink. The probe stays off TCP: over Wi-Fi
-    // its answer takes 0.05 to 1.7 s, and a decode step or a new prompt would wait that long. No rank keeps
-    // pages of a growth here (ensure_free_pages), so there is nothing to give back.
+    // so a worker experiencing memory pressure triggers emergency shrink.
     const int64_t probe_interval_ms = idle ? 2000 : 10000;
     if (engine->cluster.is_active() && !local_pressure &&
         pool.vmm_state().mapped_slabs() > 1 && probe_has_reclaimable &&
@@ -2927,7 +2872,7 @@ inline bool kv_vmm_shrink_tick_locked(ds41_engine_t* engine, bool force_now = fa
         auto& empty_slabs = engine->kv_vmm_scratch_slabs;
         empty_slabs.clear();
         WireKvVmmCmd pcmd{};
-        pcmd.op = kKvVmmOpProbeRing;
+        pcmd.op = kKvVmmOpProbe;
         pcmd.n_slabs = 0u;
         pcmd.tx_id = engine->alloc_kv_vmm_tx_id();
         pcmd.flags = 0u;
@@ -2938,7 +2883,7 @@ inline bool kv_vmm_shrink_tick_locked(ds41_engine_t* engine, bool force_now = fa
             latch_kv_vmm_fatal_locked(engine, "pressure probe broadcast failed");
             return false;
         }
-        if (!kv_vmm_apply_sync_locked(engine, pcmd, empty_slabs, nullptr, p_deadline)) {
+        if (!kv_vmm_apply_sync_locked(engine, pcmd, empty_slabs)) {
             return false;
         }
     }
@@ -2967,7 +2912,7 @@ inline bool kv_vmm_shrink_tick_locked(ds41_engine_t* engine, bool force_now = fa
             return false;
         }
     }
-    return kv_vmm_apply_sync_locked(engine, cmd, slabs, nullptr, deadline);
+    return kv_vmm_apply_sync_locked(engine, cmd, slabs);
 }
 
 // Rank 0, after an image was refused for lack of RAM: on an idle server parked prompts must not keep out the vision
