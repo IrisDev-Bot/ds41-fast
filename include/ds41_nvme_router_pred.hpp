@@ -20,9 +20,10 @@
 //                                  layer after it, made with the router of that one. Default: 1
 //   DS41_OFFLOAD_ROUTER_PRED_W2    1 = once W13 of all guesses for the next layer is read, read their W2 too.
 //                                  Default: 1 at W=1, 0 at W=2
-//   DS41_OFFLOAD_ROUTER_PRED_FIRST 1 = the guess runs in front of the resident experts. On the side stream it starts beside
-//                                  them, finds the GPU full and reaches the drive only when they are done, about 0.8 ms
-//                                  after the request in a layer that misses nothing. Default: 0
+//   DS41_OFFLOAD_ROUTER_PRED_FIRST 0 = the guess is two kernels on the side stream. The scores are there 31 us after the
+//                                  request, but the pick then finds the GPU full of resident experts and waits until they
+//                                  are done, about 0.8 ms. 1 = both kernels in front of the resident experts. 2 = the
+//                                  last block of the score kernel picks, so nothing waits. Default: 0
 //   DS41_OFFLOAD_DOORBELL_FIRST    see doorbell_first_from() below
 //
 // Reads go in the order W13 of the next layer, its W2, W13 of the layer after. The drive has room for them: in half of
@@ -46,11 +47,15 @@
 namespace ds41::router_pred {
 
 inline constexpr int      kMaxRows       = 16; // decode passes; wider ones have no idle drive to use
+// Scores [kMaxRows, 384], and behind them the counter of the router CTAs in a cache line of its own.
+inline constexpr size_t   kRawBytes      = static_cast<size_t>(kMaxRows) * kNumRoutedExperts * sizeof(float) + 64u;
 inline constexpr uint32_t kMaxCandidates = 6u;
 inline constexpr int      kLastLayer     = kNumLayers - 2; // the last layer with a next one
 
 // One node holds about half as many experts in RAM as each of two nodes, so more of a guess is cold there.
 constexpr uint32_t default_candidates(int world_size) noexcept { return world_size == 1 ? 5u : 3u; }
+
+enum class Start : uint8_t { Beside = 0, Front = 1, Fused = 2 }; // DS41_OFFLOAD_ROUTER_PRED_FIRST
 
 struct Config {
     bool     enabled        = false;
@@ -58,7 +63,7 @@ struct Config {
     uint64_t layers         = 0ULL; // bit L: layer L predicts layer L+1
     bool     two_layers     = false; // ... and L+2, if layer L+1 predicts as well
     bool     whole          = false; // read W2 ahead too
-    bool     first          = false; // guess before the resident experts run, not beside them
+    Start    start          = Start::Beside;
 
     constexpr bool predicts(int layer, int rows) const noexcept {
         return enabled && rows >= 1 && rows <= kMaxRows && layer >= 0 && layer <= kLastLayer &&
@@ -118,7 +123,9 @@ inline Config resolve_config(int world_size, const char* on, const char* k, cons
     c.layers     = ((1ULL << (kLastLayer + 1)) - 1ULL) & ~skipped;
     c.two_layers = reach != nullptr && reach[0] == '2' && reach[1] == '\0';
     c.whole      = (w2 != nullptr && w2[0] != '\0') ? w2[0] == '1' && w2[1] == '\0' : world_size == 1;
-    c.first      = c.enabled && first != nullptr && first[0] == '1' && first[1] == '\0';
+    if (c.enabled && first != nullptr && (first[0] == '1' || first[0] == '2') && first[1] == '\0') {
+        c.start = static_cast<Start>(first[0] - '0');
+    }
     return c;
 }
 

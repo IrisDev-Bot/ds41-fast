@@ -228,8 +228,8 @@ bool Ds41Tp4Runtime::launch_offload_router_pred(
                ds41::decode_fused::compute_binv_cosched_grid(M, w.shared_w1.rows, kHiddenSize).valid;
     };
     if (!usable(weights_->layer(next))) return true;
-    // In front of the resident experts (DS41_OFFLOAD_ROUTER_PRED_FIRST) the order of `stream_` joins it: `launched` stays false.
-    const cudaStream_t on = tp2_router_pred_.first ? stream_ : s_aux_;
+    // In front of the resident experts the order of `stream_` joins the guess: `launched` stays false.
+    const cudaStream_t on = tp2_router_pred_.start == ds41::router_pred::Start::Front ? stream_ : s_aux_;
     if (on == s_aux_) {
         if (!check_cuda(cudaEventRecord(tp2_promo_ev_[0], stream_), "router pred fork record", err_out) ||
             !check_cuda(cudaStreamWaitEvent(s_aux_, tp2_promo_ev_[0], 0), "router pred fork wait", err_out)) {
@@ -245,7 +245,7 @@ bool Ds41Tp4Runtime::launch_offload_router_pred(
                               w.ffn_gate_bias.data, w.ffn_gate_bias.dtype,
                               &tp2_slot_table_dev_->hot_slot_ptrs[target][0], d_tp2_req_seq_, tp2_doorbell_dev_,
                               d_tp2_pred_raw_, target, M, w.shared_w1.rows, tp2_router_pred_.max_candidates, on,
-                              d_cold_shield_, second),
+                              d_cold_shield_, second, tp2_router_pred_.start == ds41::router_pred::Start::Fused),
                           "next-layer router pred", err_out);
     };
     if (!guess(next, false)) return false;

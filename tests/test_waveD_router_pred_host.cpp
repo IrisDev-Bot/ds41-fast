@@ -544,15 +544,19 @@ void test_config() {
         CHECK(rp::resolve_config(1, "1", nullptr, nullptr, bad, bad[0] == '1' ? "0" : bad).whole == (bad[0] == '\0'));
     }
 
-    // DS41_OFFLOAD_ROUTER_PRED_FIRST: off unless it is exactly "1", never without the guess itself, and it moves nothing else.
-    CHECK(!w1.first && !rp::config_from_env(1).first);
-    for (const char* bad : {"0", "2", "11", "", " ", "x"}) CHECK(!rp::resolve_config(1, "1", nullptr, nullptr, nullptr, nullptr, bad).first);
+    // DS41_OFFLOAD_ROUTER_PRED_FIRST: 0 unless it is exactly "1" or "2", never without the guess, and it moves nothing else.
+    const auto start = [](int w, const char* on, const char* v) { return rp::resolve_config(w, on, nullptr, nullptr, nullptr, nullptr, v); };
+    CHECK(w1.start == rp::Start::Beside && rp::config_from_env(1).start == rp::Start::Beside);
+    for (const char* bad : {"0", "3", "11", "21", "", " ", "x"}) CHECK(start(1, "1", bad).start == rp::Start::Beside);
     for (const int w : {1, 2}) {
-        const rp::Config a = rp::resolve_config(w, "1", nullptr, nullptr), f = rp::resolve_config(w, "1", nullptr, nullptr, nullptr, nullptr, "1");
-        CHECK(f.first && f.layers == a.layers && f.max_candidates == a.max_candidates && f.whole == a.whole && f.two_layers == a.two_layers);
-        CHECK(!rp::resolve_config(w, "0", nullptr, nullptr, nullptr, nullptr, "1").first);
+        const rp::Config a = rp::resolve_config(w, "1", nullptr, nullptr);
+        for (const auto& [v, want] : {std::pair{"1", rp::Start::Front}, std::pair{"2", rp::Start::Fused}}) {
+            const rp::Config f = start(w, "1", v);
+            CHECK(f.start == want && f.layers == a.layers && f.max_candidates == a.max_candidates && f.whole == a.whole && f.two_layers == a.two_layers);
+            CHECK(start(w, "0", v).start == rp::Start::Beside);
+        }
     }
-    for (const int w : {3, 4}) CHECK(!rp::resolve_config(w, "1", nullptr, nullptr, nullptr, nullptr, "1").first);
+    for (const int w : {3, 4}) CHECK(start(w, "1", "1").start == rp::Start::Beside && start(w, "1", "2").start == rp::Start::Beside);
 
     // DS41_OFFLOAD_DOORBELL_FIRST
     for (const int w : {1, 2}) {
