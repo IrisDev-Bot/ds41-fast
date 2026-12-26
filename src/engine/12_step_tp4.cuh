@@ -797,7 +797,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         // Rank 0 only: the workers wait for the next command, as between any two steps.
         if (!run_vision_quantum_locked(engine)) return DS41_ERR_INTERNAL;
     } else {
-        ds41::note_prefill_hold(hold_prefill, slice.held, pf_order);
+        ds41::note_prefill_hold(hold_prefill, slice.active(), slice.held, pf_order);
     }
     std::vector<ds41::PrefillQueueItem> pf_q;
     for (uint64_t id : req_ids) {
