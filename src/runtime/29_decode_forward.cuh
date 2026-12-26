@@ -1337,7 +1337,6 @@ bool Ds41Tp4Runtime::forward_tokens(
     last_draft_sparse_valid_ = false;
     last_draft_sparse_K_     = 0;
     last_dspark_cont_ctx_.valid = false;
-    note_draft_vocab(slot_ids, token_ids, positions, M);
     // Classify batch for official 128-token DSpark SWA KV cache auto-seeding:
     //   - `is_prefill_chunk`: prefill chunk (never speculative verify where rejected rows must not write!)
     //   - `all_slots_unique`: single-row decode or multi-slot non-spec decode (every row is committed!)

@@ -1676,10 +1676,6 @@ void Ds41Tp4Runtime::init_draft_vocab() {
                  static_cast<double>(dv::Tables::bytes(draft_vocab_.rows, D_mk)) / (1 << 20));
 }
 
-void Ds41Tp4Runtime::note_draft_vocab(const int32_t* slot_ids, const int32_t* token_ids, const int32_t* positions, int count) noexcept {
-    draft_vocab_follow_.note(slot_ids, token_ids, positions, count, [&](int slot) { return kv_pool_.slot_reset_epoch(slot); });
-}
-
 // True if no request of the batch has fed a token of another script lately. A draft that is queued behind the target pass
 // has only the anchor of that pass.
 bool Ds41Tp4Runtime::draft_vocab_small(const int32_t* slot_ids, const int32_t* anchor_positions,

@@ -91,6 +91,18 @@ void test_follow() {
     CHECK(f.small_ok(0, 7, 7));
     f.reset(2);
     CHECK(f.small_ok(1, 1000, 7));
+    // A text from the prefix cache.
+    std::vector<int32_t> text(1000, latin);
+    text[900] = text[100] = other;
+    f.follow(1, text.data(), text.size(), 9);
+    CHECK(!f.small_ok(1, 1000, 9) && !f.small_ok(1, 899 + dv::kWindow, 9) && f.small_ok(1, 900 + dv::kWindow, 9) && f.small_ok(1, 1000, 8));
+    f.follow(1, text.data(), 100 + static_cast<size_t>(dv::kWindow), 9); // the last token of the window counts
+    CHECK(!f.small_ok(1, 99 + dv::kWindow, 9));
+    f.follow(1, text.data(), 101 + static_cast<size_t>(dv::kWindow), 9); // shorter text: the token behind its end is forgotten
+    CHECK(f.small_ok(1, 100 + dv::kWindow, 9));
+    f.follow(1, nullptr, 0, 9);
+    f.follow(2, text.data(), text.size(), 9); // a slot out of range is ignored
+    CHECK(f.small_ok(1, 0, 9) && f.small_ok(0, 1000, 9));
 }
 
 } // namespace

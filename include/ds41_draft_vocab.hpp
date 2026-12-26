@@ -102,6 +102,16 @@ public:
         }
     }
 
+    // The text of a slot now is these tokens, for example from the prefix cache: nobody fed them in this slot.
+    void follow(int32_t slot, const int32_t* tokens, size_t count, uint64_t epoch) noexcept {
+        if (slot < 0 || static_cast<size_t>(slot) >= last_.size()) return;
+        Last& l = last_[static_cast<size_t>(slot)];
+        l = Last{};
+        for (size_t back = 1; back <= count && back <= static_cast<size_t>(kWindow); ++back) {
+            if (!kept(tokens[count - back])) { l = {epoch, static_cast<int32_t>(count - back), true}; return; }
+        }
+    }
+
     // `position`: of the last known token. Rejected drafts were fed too, so the remembered position can lie ahead of it.
     // Far away on either side it belongs to another part of the text.
     bool small_ok(int32_t slot, int32_t position, uint64_t epoch) const noexcept {

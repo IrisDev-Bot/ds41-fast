@@ -2653,8 +2653,13 @@ public:
     bool cert_int8_wide_fused() const noexcept { return cert_int8_wide_fused_; }
     bool dspark_m3_allow_m16() const noexcept { return dspark_m3_allow_m16_; }
     int  dspark_c16_blk() const noexcept { return dspark_c16_blk_; }
-    // DS41_DRAFT_VOCAB: tokens that became part of the text of a slot.
-    void note_draft_vocab(const int32_t* slot_ids, const int32_t* token_ids, const int32_t* positions, int count) noexcept;
+    // DS41_DRAFT_VOCAB: the rows of the next target pass, and the whole text of a slot after it changed without one.
+    void follow_draft_vocab(int32_t slot, const std::vector<int32_t>& tokens) noexcept {
+        if (draft_vocab_.rows > 0 && slot >= 0) draft_vocab_follow_.follow(slot, tokens.data(), tokens.size(), kv_pool_.slot_reset_epoch(slot));
+    }
+    void note_draft_vocab(const int32_t* slot_ids, const int32_t* token_ids, const int32_t* positions, int count) noexcept {
+        if (draft_vocab_.rows > 0) draft_vocab_follow_.note(slot_ids, token_ids, positions, count, [&](int slot) { return kv_pool_.slot_reset_epoch(slot); });
+    }
     int  last_draft_vocab_rows() const noexcept { return last_draft_vocab_rows_; } // rows of this rank the last draft chose from
     int  last_dspark_body_blk() const noexcept { return last_dspark_body_blk_; }
     bool reset_hfd_slot(int32_t slot_id);
