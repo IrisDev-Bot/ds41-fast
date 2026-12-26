@@ -13,7 +13,7 @@
 use crate::dsml_parser::{MarkedText, PostThinkStopFilter, StreamEvent, StreamingDsmlSseState, ToolCall, ToolParam};
 use crate::encoding1214::{encode_normalized, image_order, normalize_messages, ChatMessage, ContentBlock, THINK_END};
 use crate::json_schema::{self, CompiledSchema};
-use crate::response_store::{waiting_bytes, History, ResponseStore, StoreLimits};
+use crate::response_store::{above_free_part, heap_bytes, waiting_bytes, History, ResponseStore, StoreLimits};
 use crate::tokenizer1214::BpeTokenizer1214;
 use crate::{ffi, http_json_error, json_escape, parse_json, vision, EngineBackend, GenerationError, JsonVal};
 use std::collections::HashSet;
@@ -696,7 +696,7 @@ struct Envelope {
 impl Envelope {
     fn new(r: &Request, params: &ffi::Ds41ReqParams) -> Result<Self, String> {
         let opt = |v: &Option<String>| v.as_deref().map_or("null".to_string(), js);
-        let fixed = format!(
+        let mut fixed = format!(
             "\"background\":false,\"instructions\":{},\"max_output_tokens\":{},\"max_tool_calls\":null,\"metadata\":{},\
              \"model\":{},\"parallel_tool_calls\":{},\"previous_response_id\":{},\
              \"reasoning\":{{\"effort\":{},\"summary\":null}},\"service_tier\":\"default\",\"temperature\":{},\
@@ -715,6 +715,7 @@ impl Envelope {
             r.tools.to_json_string(),
             params.top_p,
         );
+        fixed.shrink_to_fit(); // the last small pieces double the buffer
         Ok(Self {
             id: format!("resp_{}", random_hex()?),
             created_at: unix_now(),
@@ -724,6 +725,12 @@ impl Envelope {
             ignored: r.ignored.clone(),
             advisory: r.advisory.clone(),
         })
+    }
+
+    /// What stays in memory until the answer is complete, with the names of the custom tools.
+    fn kept_bytes(&self, custom_tools: &HashSet<String>) -> usize {
+        let names = self.ignored.iter().chain(&self.advisory).chain(custom_tools);
+        self.fixed.capacity() + names.map(|n| std::mem::size_of::<String>() + n.capacity()).sum::<usize>()
     }
 
     fn render(&self, status: Status, output: &[JsonVal], usage: Option<&Usage>) -> String {
@@ -1083,6 +1090,8 @@ struct Prepared {
     images: Vec<vision::PreparedImage>,
     /// For `request.input`, which waits for the store, and for `history`.
     kept: vision::VisionHostReservation,
+    /// For the tools and instructions of `request`, until the envelope has them.
+    kept_fields: vision::VisionHostReservation,
 }
 
 fn prepare(
@@ -1102,6 +1111,10 @@ fn prepare(
     // so none is taken while the waiting requests already hold more than the limit.
     let kept = vision::reserve_kept(new.max(usize::from(request.previous.is_some())))
         .map_err(|e| error("503 Service Unavailable", "server_error", Some("input"), None, &e))?;
+    // The tools are there twice, as they came and in chat form. A new image may wait for its decoder below.
+    let own = heap_bytes(&request.tools) + request.instructions.as_ref().map_or(0, String::capacity);
+    let kept_fields = vision::reserve_kept(above_free_part(own) + above_free_part(heap_bytes(&request.chat)))
+        .map_err(|e| error("503 Service Unavailable", "server_error", None, None, &e))?;
     let history = match &request.previous {
         None => History::default(),
         Some(id) => store.history(id).ok_or_else(|| {
@@ -1140,7 +1153,7 @@ fn prepare(
         return Err(error("400 Bad Request", "invalid_request_error", Some("input"), Some("context_length_exceeded"), &message));
     }
     params.max_tokens = params.max_tokens.min(remaining.min(i32::MAX as usize) as i32);
-    Ok(Prepared { request, params, history, prompt, images: c.images, kept })
+    Ok(Prepared { request, params, history, prompt, images: c.images, kept, kept_fields })
 }
 
 fn submit_error(rc: i32) -> String {
@@ -1275,7 +1288,7 @@ fn create<B: EngineBackend>(
     disconnected: &dyn Fn() -> bool,
 ) -> Result<(), String> {
     let p = prepare(root, store, tokenizer, backend.vision_enabled(), backend.max_model_len(), disconnected)?;
-    let Prepared { mut request, params, mut history, prompt, images, kept } = p;
+    let Prepared { mut request, params, mut history, prompt, images, kept, kept_fields } = p;
     let resolved_model = backend
         .model_catalog()
         .resolve(request.requested_model.as_deref())
@@ -1290,7 +1303,7 @@ fn create<B: EngineBackend>(
             if !backend.grammar_enabled() {
                 return Err(unsupported(
                     "text.format",
-                    "Loaded engine library does not support constrained grammar masks (DS41_CAP_GRAMMAR_MASK)",
+                    json_schema::NO_GRAMMAR_MASKS,
                 ));
             }
             let defer_until = if params.thinking_mode != 0 {
@@ -1308,18 +1321,25 @@ fn create<B: EngineBackend>(
     let mut envelope = Envelope::new(&request, &params)?;
     let mut out = Output::new(&request)?;
     let mut usage = Usage { input: prompt.len(), ..Usage::default() };
+    let has_tools = crate::request_has_tools_enabled(&request.chat);
+    // The request may wait for minutes. The envelope has the tools and instructions as the answer shows them, so their
+    // other copies go now; only the store needs the input and the history.
+    let mut items = std::mem::take(&mut request.input);
+    drop(request);
     if !envelope.store {
-        // Only the store needs them, and the request may wait for minutes.
-        request.input = Vec::new();
+        items = Vec::new();
         history = History::default();
     }
+    // Held until the end: the last event has the envelope, too.
+    let _kept_envelope = kept_fields.resize_kept(above_free_part(envelope.kept_bytes(&out.custom_tools)))
+        .map_err(|e| error("503 Service Unavailable", "server_error", None, None, &e))?;
     let mut stream = match backend.submit_request_full_cancellable(
         &params,
         prompt,
         images,
         submit_opts,
         grammar,
-        crate::generation_timeout(request.stream),
+        crate::generation_timeout(out.streaming),
         disconnected,
     ) {
         Ok(s) => s,
@@ -1340,18 +1360,20 @@ fn create<B: EngineBackend>(
     };
     usage.cached = crate::cached_prompt_tokens(stream.prefix(), usage.input);
 
-    if request.stream {
+    if out.streaming {
         stream.set_streaming();
-        let initial = envelope.render(Status::InProgress, &[], None);
         out.frames.push_str(SSE_HEADER);
-        out.event("response.created", format_args!("\"response\":{initial}"));
-        out.event("response.in_progress", format_args!("\"response\":{initial}"));
-        if crate::write_sse_frame(writer, &out.frames).is_err() {
-            return Ok(()); // dropping the stream cancels the request
+        for name in ["response.created", "response.in_progress"] {
+            // One at a time: each has the tools and instructions again, and the client may read slowly.
+            out.event(name, format_args!("\"response\":{}", envelope.render(Status::InProgress, &[], None)));
+            // Counted, not refused: the answer runs already, so clients that stop reading here can pass the limit for a while.
+            let _room = vision::count_kept(above_free_part(out.frames.len()));
+            if crate::write_sse_frame(writer, &out.frames).is_err() {
+                return Ok(()); // dropping the stream cancels the request
+            }
+            out.frames = String::new();
         }
-        out.frames.clear();
     }
-    let has_tools = crate::request_has_tools_enabled(&request.chat);
     let mut send = |frames: Option<&str>| crate::write_sse_frame(writer, frames.unwrap_or(crate::OPENAI_SSE_KEEPALIVE));
     let result = generate(&mut stream, tokenizer, &params, has_tools, &mut out, &mut usage, disconnected, &mut send);
     // Stop the engine before storing: an early stop leaves the request running.
@@ -1359,14 +1381,13 @@ fn create<B: EngineBackend>(
     let status = match result {
         Ok(status) => status,
         Err(GenerationError::Disconnected) => return Ok(()),
-        Err(e) if !request.stream => {
+        Err(e) if !out.streaming => {
             return Err(error("500 Internal Server Error", "server_error", None, Some(e.code()), &e.message()));
         }
         Err(e @ GenerationError::GrammarFault) => Status::Failed(e.code(), e.message()),
         Err(e) => Status::Failed("server_error", e.message()),
     };
 
-    let mut items = request.input;
     let full = if envelope.store && matches!(status, Status::Completed | Status::Incomplete) {
         items.extend(out.items.iter().cloned());
         Some(history.append(items))
@@ -1386,12 +1407,13 @@ fn create<B: EngineBackend>(
         }
     }
     drop((kept, history)); // the store has the input now, or nobody: a client that reads slowly holds no room
-    let reply = if request.stream {
+    let reply = if out.streaming {
         out.event(&format!("response.{}", status.name()), format_args!("\"response\":{body}"));
         out.frames
     } else {
         http_json_error("200 OK", &body)
     };
+    drop((body, envelope)); // the client may read slowly
     let _ = crate::write_sse_frame(writer, &reply);
     Ok(())
 }
@@ -1431,7 +1453,12 @@ pub fn serve<B: EngineBackend>(
         ("GET", [_]) if has_query => {
             Some(unsupported("query", "Query parameters (stream, include, starting_after) are not supported; the stored object is returned"))
         }
-        ("GET", [id]) => Some(store.get(id).map_or_else(|| not_found(id), |body| http_json_error("200 OK", &body))),
+        ("GET", [id]) => store.get(id).map_or_else(|| Some(not_found(id)), |body| {
+            // The head alone, then the body from the store: no copy for a client that reads slowly.
+            let head = http_json_error("200 OK", "").replace("Content-Length: 0", &format!("Content-Length: {}", body.len()));
+            let _ = crate::write_sse_frame(writer, &head).and_then(|()| crate::write_sse_frame(writer, &body));
+            None
+        }),
         ("DELETE", [id]) => Some(if store.delete(id) {
             http_json_error("200 OK", &format!("{{\"id\":{},\"object\":\"response\",\"deleted\":true}}", js(id)))
         } else {

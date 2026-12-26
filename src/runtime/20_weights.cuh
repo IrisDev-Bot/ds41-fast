@@ -354,7 +354,7 @@ bool Ds41ModelWeights::build_cert_int8_head_from_bf16(std::string* err_out,
 bool Ds41ModelWeights::build_lmhead_g16_from_bf16(std::string* err_out) {
     namespace g16 = ds41::lmhead_g16;
     if (!fits_lmhead_g16()) {
-        if (err_out) *err_out = "DS41_LMHEAD_G16=1 needs the BF16 head.weight shard of a cluster of two, three, or four ranks";
+        if (err_out) *err_out = "DS41_LMHEAD_G16=1 needs the BF16 head.weight shard of a cluster of one to four ranks";
         return false;
     }
     const size_t V = static_cast<size_t>(head_w_.rows), plane = V * g16::kRowBytes, bounds = V * sizeof(float);
@@ -1373,6 +1373,10 @@ bool Ds41ModelWeights::bind_from_pack(
         }
         if (!nvme_offload_active_) { // several layers in work at a time would share the buffer
             std::fprintf(stderr, "[ds41_dense] rank=%d all experts are in memory, so DS41_DENSE_ONE_COPY has no effect\n", rank_);
+            if (!ds41::page_kinds::give_back_rest()) { // the pages that wait for the packed matrices
+                if (err_out) *err_out = "DS41_PAGE_KINDS: memory could not be given back";
+                return false;
+            }
             owned_gpu_allocs_.reserve(owned_gpu_allocs_.size() + kNumLayers * one::kKinds);
             for (int L = 0; L < kNumLayers; ++L) {
                 for (int k = 0; k < one::kKinds; ++k) {

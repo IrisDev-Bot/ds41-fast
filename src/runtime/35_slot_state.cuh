@@ -461,6 +461,7 @@ bool Ds41Tp4Runtime::restore_slot_state(
         if (err_out) *err_out = "Invalid runtime/slot_id/snapshot in restore_slot_state";
         return false;
     }
+    tp2_run_key_.slot_changes_owner(slot_id); // the next request takes over no corrected guesses of the last one
     auto_seed_overlapped_pending_ = false;
     if (async_ckpt_faulted_ || async_ckpt_fsm_.active) {
         if (!finish_pending_async_checkpoint(err_out)) return false;
@@ -724,10 +725,11 @@ bool Ds41Tp4Runtime::micro_cont_runtime_ready() const noexcept {
         return !e || e[0] == '\0' || std::atoi(e) != 0;
     };
     const bool sp = prefix_resume_dispatch_thresholds().sp_min_m != std::numeric_limits<int32_t>::max();
-    const bool tail = ds41::prefix_resume::micro_cont_tail_ok(tp_policy_.cyclic4_tail, ced_cyclic4_on());
+    const int  world = weights_ ? static_cast<int>(weights_->world_size()) : 0;
+    const bool tail = ds41::prefix_resume::micro_cont_tail_ok(world, ced_cyclic4_on(), ds41::prefix_resume::micro_cont_one_in_env());
     const bool ced_exact = on("DS41_CED_PREFILL") && on("DS41_CED_EXACT_TRIM") && cfg_.start_layer == 0 &&
                            cfg_.end_layer == kNumLayers;
-    const bool ranks = weights_ && ds41::prefix_resume::micro_cont_ranks_ok(weights_->world_size(), sp, tail);
+    const bool ranks = weights_ && ds41::prefix_resume::micro_cont_ranks_ok(world, sp, tail);
     return ranks && ds41::prefix_resume::micro_cont_supported(
         /*park=*/true, effective_batch_invariant_exact() > 0, ced_exact);
 }

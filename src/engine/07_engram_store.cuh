@@ -472,7 +472,7 @@ public:
     }
 
     // Live MemAvailable already excludes the allocated KV pool. Only reserve
-    // pending KV here, and report the resident allocation separately.
+    // pending KV here (with static KV the Engram buffers of the pre-touch), and report the resident allocation separately.
     bool init_hot_cache(
         size_t kv_budget_mib = 0u,
         size_t safety_floor_mib = ds41::engram_pw::kPostRuntimeSafetyFloorMiB,
@@ -658,6 +658,20 @@ public:
         return bytes;
     }
 
+    // What pretouch_for_max_batch() takes from the free RAM, so that a start that cannot end well stops before the experts load.
+    size_t startup_bytes(int max_prefill_chunk) const noexcept {
+        if (!any_active_ || max_prefill_chunk <= 0 || !ds41::engram::startup_pretouch_enabled_from_env()) return 0u;
+        size_t bytes = 0u, stage = 0u;
+        for (int li = 0; li < 2; ++li) {
+            if (!layers_[li].active || !layers_[li].reader) continue;
+            const auto in = startup_bufs_input(li, max_prefill_chunk);
+            bytes += ds41::engram_p32k_dbuf::startup_bytes(in);
+            stage = std::max(stage, startup_stage_bytes(ds41::engram_p32k_dbuf::startup_bufs(in).raw, max_prefill_chunk));
+        }
+        if (fused_startup_buf()) bytes += kStartupFusedRows * ds41::runtime::kEngramFlatDim * sizeof(__nv_bfloat16);
+        return bytes + stage + startup_sync_rows(max_prefill_chunk) * ds41::runtime::kEngramFlatDim * sizeof(__nv_bfloat16);
+    }
+
     // Pass 14B: Pre-allocate and page-touch pinned host Engram buffers, scratch vectors,
     // and worker thread pools once at startup so the first large prefill prompt pays
     // zero Linux/CUDA first-touch page faults or cudaHostAlloc stalls!
@@ -699,10 +713,7 @@ public:
                     }
                     touched_bytes += raw_bytes;
                 }
-                // One rank decodes one block of rows at a time.
-                (void)ensure_device_raw_stage(own_raw_rows(max_prefill_chunk)
-                    ? std::min<size_t>(raw_bytes, ds41::scratch_arena::kEngramChunkCap * kRawTokenBytes)
-                    : raw_bytes);
+                (void)ensure_device_raw_stage(startup_stage_bytes(raw_bytes, max_prefill_chunk));
             }
             touch_pinned(pf_buf_[li], bufs.bf16 / sizeof(__nv_bfloat16), pool_for(li));
 
@@ -719,8 +730,9 @@ public:
                 vec.clear();
             };
             auto& sc = pf_scratch_[li];
-            const size_t total_req = static_cast<size_t>(max_prefill_chunk) * ds41::runtime::kEngramRowsPerLayer;
-            const size_t est_k = total_req / static_cast<size_t>(std::max(1, world_size_)) + 256u;
+            const auto   n         = ds41::engram_p32k_dbuf::startup_rows(max_prefill_chunk, world_size_);
+            const size_t total_req = n.all;
+            const size_t est_k     = n.own;
             touch_vec(sc.row_ids, total_req);
             touch_vec(sc.owned_out_idx, est_k);
             touch_vec(sc.owned_gids, est_k);
@@ -728,7 +740,7 @@ public:
             touch_vec(sc.miss_indices, est_k);
             if (cache_enabled_) sc.cache_lookups.reserve(est_k);
             if (sparse_elig) {
-                const size_t est_share = est_k / static_cast<size_t>(world_size_) + 128u;
+                const size_t est_share = n.share;
                 const size_t est_per_peer = est_share * ds41::engram::kSparseA2aEntryBytes;
                 for (int q = 0; q < world_size_; ++q) {
                     if (q != rank_) touch_vec(sc.sparse_tx[static_cast<size_t>(q)], est_per_peer);
@@ -759,7 +771,7 @@ public:
                 touch_vec(sc1.raw_rows, bufs.c1_raw_rows);
                 touch_vec(sc1.miss_indices, est_k);
                 if (cache_enabled_) sc1.cache_lookups.reserve(est_k);
-                const size_t est_share = est_k / static_cast<size_t>(world_size_) + 128u;
+                const size_t est_share = n.share;
                 const size_t est_per_peer = est_share * ds41::engram::kSparseA2aEntryBytes;
                 for (int q = 0; q < world_size_; ++q) {
                     if (q != rank_) touch_vec(sc1.sparse_tx[static_cast<size_t>(q)], est_per_peer);
@@ -769,11 +781,10 @@ public:
         }
 
         // Decode fused buffer (2 x 96 rows) + synchronous fallback buffer (<= 256 rows)
-        if (layers_[0].active && layers_[1].active && layers_[0].is_packed4k && layers_[1].is_packed4k) {
-            touch_pinned(pf_fused_buf_, 2u * 96u * ds41::runtime::kEngramFlatDim, engram_pool_l1_);
+        if (fused_startup_buf()) {
+            touch_pinned(pf_fused_buf_, kStartupFusedRows * ds41::runtime::kEngramFlatDim, engram_pool_l1_);
         }
-        const size_t sync_rows = static_cast<size_t>(std::min(max_prefill_chunk, 256));
-        touch_pinned(h_bf16_rows_, sync_rows * ds41::runtime::kEngramFlatDim, engram_pool_l1_);
+        touch_pinned(h_bf16_rows_, startup_sync_rows(max_prefill_chunk) * ds41::runtime::kEngramFlatDim, engram_pool_l1_);
         return touched_bytes;
     }
 
@@ -1798,6 +1809,7 @@ public:
                 1, pipe.plan.draft_k, mb, {&slot, pipe.sequence, mb}, &pipe.plan);
         };
         prov.startup_spare_bytes = [this](int max_prefill_chunk) { return startup_spare_bytes(max_prefill_chunk); };
+        prov.startup_bytes       = [this](int max_prefill_chunk) { return startup_bytes(max_prefill_chunk); };
         if (tp1_ahead_ == 2 && own_raw_rows(sp_min_m_)) {
             prov.start_prefetch_series = [this](const ds41::runtime::EngramSeriesChunk* chunks, int n) {
                 return start_series(chunks, n);
@@ -2263,6 +2275,16 @@ private:
         if (gid < ls.start_row || gid >= ls.end_row) return false;
         out_local_row = gid - ls.start_row;
         return true;
+    }
+
+    // Sizes that the pre-touch at startup and startup_bytes() share. One rank decodes one block of rows at a time.
+    static constexpr size_t kStartupFusedRows = 2u * 96u;
+    static size_t startup_sync_rows(int max_prefill_chunk) noexcept { return static_cast<size_t>(std::min(max_prefill_chunk, 256)); }
+    size_t startup_stage_bytes(size_t raw_bytes, int max_prefill_chunk) const noexcept {
+        return own_raw_rows(max_prefill_chunk) ? std::min<size_t>(raw_bytes, ds41::scratch_arena::kEngramChunkCap * kRawTokenBytes) : raw_bytes;
+    }
+    bool fused_startup_buf() const noexcept {
+        return layers_[0].active && layers_[1].active && layers_[0].is_packed4k && layers_[1].is_packed4k;
     }
 
     bool ensure_device_raw_stage(size_t bytes) noexcept {

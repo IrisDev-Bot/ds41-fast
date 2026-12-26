@@ -7,9 +7,9 @@
 //
 //   bench_split_moe_decode_gpu [--width 1152|2304] [--reps N] [--rows 2,3,4,5] [--experts 10,13,16,19] [--cold N]
 //                              [--pool SLOTS] [--shared N] [--only TEXT] [--miss LAYERS] [--drive W13_US,W2_US] [--eager 1] [--side 1|2] [--pieces 5,13]
-//                              [--mix STEPS] [--attention MB]
+//                              [--mix STEPS] [--attention MB] [--skip TEXT] [--seed N]
 //
-// "stream N" is DS41_TP2_DECODE_STREAM=N. --pool 1 leaves the weights in the L2 and so shows the arithmetic alone.
+// "stream N" is DS41_TP2_DECODE_STREAM=N, "+ L2PF" the arm of the same name with DS41_TP2_STREAM_L2PF=1. --pool 1 leaves the weights in the L2 and so shows the arithmetic alone.
 // "pieces N" runs the same rows in passes of at most N rows: a row must not depend on how many others run beside it.
 // --cold N: N experts of a layer are not resident, in --miss of the 40 layers (default all). With --drive they are not
 // staged either: a host thread plays the proxy. It puts W1 and W3 into the staging slots, and W2 later, at the given times
@@ -30,7 +30,8 @@
 // step before has left. In the engine too the row counts share them: a step of 39 rows and the grid can stand between
 // two steps of the other order.
 //
-// Every variant must give the output bytes of the first one, in every repetition. Exit code: 0 = same bytes, 1 = different, 2 = CUDA error.
+// Every variant must give the output bytes of the first one, in every repetition. Exit code: 0 = same bytes, 1 = different, 2 = CUDA error,
+// 3 = a kernel reported a fault, for example a wait that ran out: it names the arm and ends.
 
 #include "ds41_config.h"
 #include "ds41_decode_fused.cuh"
@@ -213,7 +214,8 @@ static int run(int argc, char** argv) {
     constexpr size_t kRaw = kSlot.raw.slot_bytes;
     int reps = 15, cold = 0, shared = 0, miss = kLayers, w13_us = -1, w2_us = 0, eager = 0, beside = 0, mix = 0, attention = 0, pool = kI == 1152 ? 520 : 300;
     std::vector<int> rows_list = {2, 3, 4, 5}, u_list = {10, 13, 16, 19}, pieces = {5, 13};
-    std::string only;
+    std::string only, skip;
+    unsigned seed = 12345u; // of the order of the arms
     auto ints = [](const char* s) { std::vector<int> v; for (const char* p = s; *p;) { v.push_back(std::atoi(p)); while (*p && *p != ',') ++p; if (*p) ++p; } return v; };
     for (int i = 1; i + 1 < argc; ++i) {
         if (!std::strcmp(argv[i], "--reps")) reps = std::atoi(argv[++i]);
@@ -229,6 +231,8 @@ static int run(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--mix")) mix = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--attention")) attention = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--eager")) eager = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--skip")) skip = argv[++i];
+        else if (!std::strcmp(argv[i], "--seed")) seed = static_cast<unsigned>(std::atoi(argv[++i]));
         else if (!std::strcmp(argv[i], "--drive")) { const auto v = ints(argv[++i]); w13_us = v.at(0); w2_us = v.at(1); }
     }
     cudaDeviceProp prop{};
@@ -339,6 +343,7 @@ static int run(int argc, char** argv) {
     });
 
     int bad = 0;
+    long compared = 0;
     const auto check_promoted = [&] { // the promoted slots hold the expert that the proxy named last
         CK(cudaDeviceSynchronize());
         for (int v = 0; v < kVictims && drive; ++v) {
@@ -498,6 +503,9 @@ static int run(int argc, char** argv) {
 
         struct Arm { std::string name; std::function<void(int, cudaStream_t)> layer; bool compare; };
         std::vector<Arm> arms;
+        const auto wanted = [&](const Arm& a) {
+            return (only.empty() || a.name.find(only) != std::string::npos) && (skip.empty() || a.name.find(skip) == std::string::npos);
+        };
         int in_wait = 0; // DS41_TP2_PROMO_IN_WAIT, while an arm is captured
         auto csr_of = [&](int l, cudaStream_t st) {
             CK(sp::launch_tp2_split_hot_cold_csr(
@@ -525,10 +533,11 @@ static int run(int argc, char** argv) {
                 sp::make_offload_blob_offsets(kI, kH));
             CK(cudaPeekAtLastError());
         };
+        bool l2pf = false; // DS41_TP2_STREAM_L2PF of the launches that follow
         auto phase_a = [&](int l, cudaStream_t st, bool stream) {
             CK(sp::launch_tp2_decode_phase_a_hot_slots(
                 d_x.p + cur->m0 * kH, d_xs.p + cur->m0 * kKbH, cur->rows.p + l * cur->np, cur->rw.p + l * cur->np, cur->slot.p + l * cur->np, cur->offs.p + l * (kE + 1), cur->active.p + l * kE,
-                d_hot_ei.p, d_nhot.p, d_hot_act.p, d_act.p, d_sc.p, d_part.p, d_ctrs.p, cur->m, kH, kI, sms, st, true, false, h_fault, stream, d_strip_ctrs.p));
+                d_hot_ei.p, d_nhot.p, d_hot_act.p, d_act.p, d_sc.p, d_part.p, d_ctrs.p, cur->m, kH, kI, sms, st, true, false, h_fault, stream, d_strip_ctrs.p, l2pf));
         };
         auto phase_b = [&](int l, cudaStream_t st, bool stream) {
             CK(sp::launch_tp2_decode_phase_b_cold_pipelined(
@@ -646,7 +655,15 @@ static int run(int argc, char** argv) {
             combine_tx(l, s);
             if (l + 1 == kLayers) join();
         }, true});
-        if (drive) arms.erase(arms.begin() + 2, std::find_if(arms.begin(), arms.end(), [](const Arm& a) { return a.name[0] == 'X'; })); // not made for a drive
+        for (const char* n : {"stage stream 1", "csr+W13+W2 stream 1", "X6 and late promo", "X4 all three"}) {
+            const auto it = std::find_if(arms.begin(), arms.end(), [&](const Arm& a) { return a.name == n; });
+            if (it == arms.end() || !ds41::split_strips::supports(kI, M, kH)) continue; // else the kernels without the prefetch run
+            const Arm of = *it;
+            arms.push_back({of.name + " + L2PF", [&l2pf, of](int l, cudaStream_t s) { l2pf = true; of.layer(l, s); l2pf = false; }, of.compare});
+        }
+        if (drive) { // these are not made for a drive. "csr" ones never promote, and the proxy would wait for that for good
+            arms.erase(std::remove_if(arms.begin(), arms.end(), [](const Arm& a) { return a.name.rfind("csr", 0) == 0 || a.name.rfind("pieces", 0) == 0; }), arms.end());
+        }
         std::vector<cudaGraphExec_t> exec(arms.size());
         for (size_t a = 0; a < arms.size(); ++a) {
             CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
@@ -658,10 +675,14 @@ static int run(int argc, char** argv) {
         }
         std::vector<std::vector<double>> t(arms.size());
         std::vector<float> ref;
+        std::vector<size_t> order(arms.size());
+        for (size_t a = 0; a < order.size(); ++a) order[a] = a;
+        std::mt19937 dice(seed);
         for (int r = 0; r < reps + 2; ++r) {
-            for (size_t k = 0; k < arms.size(); ++k) {
-                const size_t a = r == 0 ? k : (k + static_cast<size_t>(r)) % arms.size(); // no arm always follows the same one
-                if (!only.empty() && arms[a].name.find(only) == std::string::npos && (a != 0 || r > 0)) continue;
+            // An arm depends on the one before it, so that must change. The first one of all is the reference.
+            if (r > 0 || seed != 0) std::shuffle(order.begin() + (r == 0), order.end(), dice);
+            for (const size_t a : order) {
+                if (!wanted(arms[a]) && (a != 0 || r > 0)) continue; // the reference always runs once
                 if (arms[a].compare) CK(cudaMemset(d_out.p, 0xFF, d_out.n * sizeof(float)));
                 CK(cudaMemset(d_part.p, 0xFF, d_part.n * sizeof(float))); // nobody may use the partials of the arm before
                 CK(cudaMemset(d_act.p, 0x7F, d_act.n));
@@ -674,6 +695,14 @@ static int run(int argc, char** argv) {
                 else       CK(cudaGraphLaunch(exec[a], st));
                 CK(cudaStreamSynchronize(st));
                 const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+                if (*h_fault != 0 || db->fault != 0) { // it stays set, and every later pass would be zeros
+                    std::printf("FAULT %u, doorbell %u: first seen behind %s at M=%d, repetition %d, after %.0f us; request %llu, done %llu, promoted %llu of %llu\n",
+                                *h_fault, static_cast<unsigned>(db->fault), arms[a].name.c_str(), M, r, us, static_cast<unsigned long long>(db->req_seq),
+                                static_cast<unsigned long long>(db->done_seq), static_cast<unsigned long long>(db->promo_done_seq),
+                                static_cast<unsigned long long>(db->out_promo_seq));
+                    std::fflush(stdout);
+                    std::_Exit(3);
+                }
                 if (r >= 2) t[a].push_back(us);
                 if (arms[a].compare) {
                     const std::vector<float> out = d_out.down(n_out);
@@ -682,7 +711,7 @@ static int run(int argc, char** argv) {
                         size_t live = 0;
                         for (float v : ref) live += v == v && v != 0.0f;
                         if (live < ref.size() * 9 / 10) { std::printf("REFERENCE IS EMPTY: %zu of %zu\n", live, ref.size()); bad = 1; }
-                    } else if (std::memcmp(ref.data(), out.data(), out.size() * sizeof(float)) != 0) {
+                    } else if (compared += a != 0; std::memcmp(ref.data(), out.data(), out.size() * sizeof(float)) != 0) {
                         std::printf("BYTES DIFFER: %s at M=%d, repetition %d\n", arms[a].name.c_str(), M, r);
                         bad = 1;
                     }
@@ -695,27 +724,30 @@ static int run(int argc, char** argv) {
                     static_cast<double>(experts) / kLayers, cold, cold ? miss : 0, served.load(), eager ? "eager" : route ? "graph, router and shared expert" : beside ? "graph, shared expert" : "graph", mb, mb / 235e3 * 1e6);
         size_t x0 = 0;
         while (x0 < arms.size() && arms[x0].name[0] != 'X') ++x0;
-        const std::vector<double> by_rep = x0 < arms.size() ? t[x0] : std::vector<double>();
+        const auto by_rep = t;
         for (size_t a = 0; a < arms.size(); ++a) {
             if (t[a].empty()) continue;
-            if (x0 < arms.size() && a != x0 && arms[a].name[0] == 'X' && t[a].size() == t[x0].size()) { // same repetition
+            const size_t plus = arms[a].name.find(" + L2PF");
+            const size_t base = plus == std::string::npos ? x0 : static_cast<size_t>(std::find_if(arms.begin(), arms.end(),
+                [&](const Arm& b) { return b.name == arms[a].name.substr(0, plus); }) - arms.begin());
+            if (base < arms.size() && a != base && (plus != std::string::npos || arms[a].name[0] == 'X') && t[a].size() == t[base].size()) { // same repetition
                 std::vector<double> d;
-                for (size_t i = 0; i < t[a].size(); ++i) d.push_back(t[a][i] - by_rep[i]);
+                for (size_t i = 0; i < t[a].size(); ++i) d.push_back(by_rep[a][i] - by_rep[base][i]);
                 std::sort(d.begin(), d.end());
                 const size_t q = d.size() / 10; // without the outer tenths
                 double sum = 0, sq = 0;
                 for (size_t i = q; i < d.size() - q; ++i) { sum += d[i]; sq += d[i] * d[i]; }
                 const double n = static_cast<double>(d.size() - 2 * q), mean = sum / n;
-                std::printf("  %-20s against X0 %+7.0f us, standard error %.0f\n", arms[a].name.c_str(), mean,
+                std::printf("  %-26s against %s %+7.0f us, standard error %.0f\n", arms[a].name.c_str(), plus == std::string::npos ? "X0" : "it without", mean,
                             std::sqrt(std::max(0.0, sq / n - mean * mean) / n));
             }
             std::sort(t[a].begin(), t[a].end());
-            std::printf("  %-20s min %8.0f  median %8.0f us\n", arms[a].name.c_str(), t[a][0], t[a][t[a].size() / 2]);
+            std::printf("  %-26s min %8.0f  median %8.0f us\n", arms[a].name.c_str(), t[a][0], t[a][t[a].size() / 2]);
         }
         std::fflush(stdout);
         const auto keep_ref = std::make_shared<const std::vector<float>>(ref);
         for (size_t a = 0; a < exec.size(); ++a) {
-            if (mix > 0 && arms[a].name[0] == 'X') steps.push_back({M, arms[a].name, exec[a], keep_ref, tables0});
+            if (mix > 0 && arms[a].name[0] == 'X' && wanted(arms[a])) steps.push_back({M, arms[a].name, exec[a], keep_ref, tables0});
             else CK(cudaGraphExecDestroy(exec[a]));
         }
         for (cudaStream_t x : {st, aux, side}) CK(cudaStreamDestroy(x));
@@ -751,6 +783,7 @@ static int run(int argc, char** argv) {
         CK(cudaStreamDestroy(st));
     }
     if (ctrl->fault != 0) { std::printf("RING FAULT\n"); bad = 1; }
+    if (compared == 0) { std::printf("NOTHING COMPARED\n"); bad = 1; }
     CK(cudaFreeHost(ctrl)); CK(cudaFreeHost(tx_buf));
     stop = true;
     proxy.join();

@@ -2,6 +2,7 @@
 // GPU side of ds41_dense_one_copy.hpp: packed FP8 weights back to the raw bytes, and the comparison at the start.
 
 #include "ds41_dense_one_copy.hpp"
+#include "ds41_page_kinds.hpp"
 #include "ds41_z2b_mxfp8.hpp"
 #include "ds41_z2b_mxfp8_cuda.cuh"
 #include "ds41_z2b_runtime_bridge.cuh"
@@ -113,26 +114,29 @@ public:
         access_.location    = prop_.location;
         access_.flags       = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
         if (cuMemGetAllocationGranularity(&page_, &prop_, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED) != CUDA_SUCCESS || page_ == 0u) return false;
-        pages_.reserve(blobs);
         size_ = (most + blobs * kAlign + page_ - 1u) / page_ * page_;
+        pages_.reserve(size_ / page_);
         if (cuMemAddressReserve(&base_, size_, page_, 0u, 0u) == CUDA_SUCCESS) return true;
         base_ = 0u;
         return false;
     }
     // The place for the next piece, which belongs to `layer`. A second call without keep() gives the same place again.
     void* next(int layer, size_t bytes) noexcept {
+        end_ = used_;
+        give_back_rest(); // no page stays behind a smaller piece, and only a piece that gets its place can be kept
         const size_t end = used_ + bytes;
-        if (base_ == 0u || bytes == 0u || end > size_) return nullptr;
-        if (end > mapped_) {
-            const size_t more = (end - mapped_ + page_ - 1u) / page_ * page_;
+        if (base_ == 0u || bytes == 0u || end > size_ || lost_) return nullptr;
+        while (end > mapped_) {
+            size_t more = (end - mapped_ + page_ - 1u) / page_ * page_;
             CUmemGenericAllocationHandle h = 0u;
             if (pages_.size() == pages_.capacity() || !take_pages(layer, more, h)) return nullptr;
-            if (cuMemMap(base_ + mapped_, more, 0u, h, 0u) != CUDA_SUCCESS || cuMemSetAccess(base_ + mapped_, more, &access_, 1u) != CUDA_SUCCESS) {
-                (void)cuMemUnmap(base_ + mapped_, more);
-                (void)cuMemRelease(h);
+            pages_.push_back({h, more, from_stock_, layer});
+            const bool on = cuMemMap(base_ + mapped_, more, 0u, h, 0u) == CUDA_SUCCESS;
+            if (!on || cuMemSetAccess(base_ + mapped_, more, &access_, 1u) != CUDA_SUCCESS) {
+                if ((!on || cuMemUnmap(base_ + mapped_, more) == CUDA_SUCCESS) && cuMemRelease(h) == CUDA_SUCCESS) pages_.pop_back();
+                else lost_ = true; // still in pages_
                 return nullptr;
             }
-            pages_.push_back({h, more});
             mapped_ += more;
         }
         end_ = end;
@@ -144,23 +148,65 @@ public:
         const CUdeviceptr at = reinterpret_cast<CUdeviceptr>(p);
         if (at >= base_ && at < base_ + used_) used_ = end_ = at - base_;
     }
+    // Gives back the pages behind the last piece that was kept.
+    void   give_back_rest() noexcept {
+        if (base_ == 0u || lost_ || pages_.empty() || mapped_ - pages_.back().bytes < used_) return;
+        lost_ = cudaDeviceSynchronize() != cudaSuccess; // cudaFree waits for the kernels, cuMemUnmap does not
+        while (!lost_ && !pages_.empty() && mapped_ - pages_.back().bytes >= used_) {
+            const Pages p = pages_.back();
+            lost_ = cuMemUnmap(base_ + mapped_ - p.bytes, p.bytes) != CUDA_SUCCESS || cuMemRelease(p.handle) != CUDA_SUCCESS;
+            if (lost_) break;
+            pages_.pop_back();
+            mapped_ -= p.bytes;
+        }
+    }
+    // Where the pages of each four layers are, for log_speed(). DS41_PAGE_KINDS changes the kind of the pages between two layers.
+    std::vector<page_kinds::Span> four_layers() const {
+        std::vector<page_kinds::Span> out;
+        size_t                        at = base_;
+        for (const Pages& p : pages_) {
+            if (out.empty() || out.back().layer != p.layer / 4) out.push_back({at, 0u, p.layer / 4});
+            out.back().bytes += p.bytes;
+            at += p.bytes;
+        }
+        return out;
+    }
     size_t bytes() const noexcept { return mapped_; } // memory, whole pages
     size_t used() const noexcept { return used_; }
+    size_t sorted() const noexcept { // DS41_PAGE_KINDS: of used() in pages of the kind of the layer
+        size_t at = 0u, n = 0u;
+        for (const Pages& p : pages_) {
+            if (p.from_stock && at < used_) n += std::min(p.bytes, used_ - at);
+            at += p.bytes;
+        }
+        return n;
+    }
+    bool   lost() const noexcept { return lost_; } // memory could not be given back: do not start
 
 private:
     static constexpr size_t kAlign = 4096u;
-    struct Pages { CUmemGenericAllocationHandle handle; size_t bytes; };
+    struct Pages { CUmemGenericAllocationHandle handle; size_t bytes; bool from_stock; int layer; };
 
-    // Whole pages for `bytes` bytes that a blob of `layer` is the first to reach. The handle goes back with cuMemRelease().
-    bool take_pages(int /*layer*/, size_t bytes, CUmemGenericAllocationHandle& h) const noexcept {
+    // Whole pages for `bytes` bytes that a blob of `layer` is the first to reach. With DS41_PAGE_KINDS it is one page of the
+    // kind of this layer, and `bytes` tells so. The handle goes back with cuMemRelease().
+    bool take_pages(int layer, size_t& bytes, CUmemGenericAllocationHandle& h) noexcept {
+        from_stock_ = page_ == page_kinds::kPageBytes && page_kinds::take(layer, h);
+        if (from_stock_) {
+            bytes = page_;
+            return true;
+        }
         return cuMemCreate(&h, bytes, &prop_, 0u) == CUDA_SUCCESS;
     }
     void close() noexcept {
         if (base_ == 0u) return;
-        (void)cudaDeviceSynchronize(); // cudaFree waits for the kernels, cuMemUnmap does not
-        size_t at = 0u;
-        for (const Pages& p : pages_) { (void)cuMemUnmap(base_ + at, p.bytes); (void)cuMemRelease(p.handle); at += p.bytes; }
-        (void)cuMemAddressFree(base_, size_);
+        // cudaFree waits for the kernels, cuMemUnmap does not. If the GPU no longer answers, the memory stays until the process ends.
+        bool   back = !lost_ && cudaDeviceSynchronize() == cudaSuccess;
+        size_t at   = 0u;
+        for (size_t i = 0; back && i < pages_.size(); ++i) { // what cannot be given back is left alone, Linux takes it at the end of the process
+            back = cuMemUnmap(base_ + at, pages_[i].bytes) == CUDA_SUCCESS && cuMemRelease(pages_[i].handle) == CUDA_SUCCESS;
+            at += pages_[i].bytes;
+        }
+        if (!back || cuMemAddressFree(base_, size_) != CUDA_SUCCESS) page_kinds::not_given_back();
         base_ = 0u;
     }
     CUmemAllocationProp prop_{};
@@ -168,6 +214,8 @@ private:
     CUdeviceptr         base_ = 0u;
     size_t              page_ = 0u, size_ = 0u, mapped_ = 0u, used_ = 0u, end_ = 0u;
     std::vector<Pages>  pages_;
+    bool                from_stock_ = false; // the last page came from there
+    bool                lost_ = false;
 };
 
 // The packed matrices and the buffer in which kernels find the raw bytes of one layer.

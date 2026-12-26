@@ -29,6 +29,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 
 namespace ds41::c1 {
 
@@ -62,6 +63,7 @@ struct TreeCostV2Config {
     bool   has_explicit_cont_ms    = false; // True when DS41_C1_TREE_V2_CONT_MS parsed
     bool   stream_prices           = false; // DS41_STREAM_PRICES: the measured offload prices of one stream
     bool   sampled_stream          = false; // DS41_SAMPLED_STREAM_PLAN: one sampled stream plans with them too
+    bool   sampled_sibling         = false; // DS41_SAMPLED_SIBLING: that plan also estimates the second candidate better
     int    offload_world           = 0;     // 1 or 2 when the NVMe offload prices of that rank count are in use, else 0
     double step_ms[kMaxM + 1] = {
         0.0, 21.00, 23.42, 25.89, 27.78, 29.85, 31.77, 33.59, 34.87, 38.50
@@ -284,11 +286,18 @@ struct TreeCostV2Config {
         cfg.offload_world   = (ds41::tp::uses_nvme_offload(world) && scale.on()) ? world : 0;
         cfg.stream_prices   = cfg.offload_world != 0 && parse_bool("DS41_STREAM_PRICES", true);
         cfg.sampled_stream  = cfg.stream_prices && parse_bool("DS41_SAMPLED_STREAM_PLAN", true);
+        cfg.sampled_sibling = cfg.sampled_stream && parse_bool("DS41_SAMPLED_SIBLING", true);
         cfg.k8_unlocked     = tp3_cost::k8_unlock_from_env(world);
         TreeCostV2Config estimated{};
         estimated.k8_unlocked = cfg.k8_unlocked;
         estimated.scale_defaults(scale);
         cfg.scale_defaults(cfg.stream_prices ? tp3_cost::scale_at(cfg.offload_prices(), cfg.offload_prices().init_p_cold) : scale);
+        if (world == 3) {
+            const auto& t = tp3_cost::kThreeRankStream;
+            std::copy(std::begin(t.step_ms), std::end(t.step_ms), cfg.step_ms);
+            cfg.sibling_ms = t.sibling_ms;
+            cfg.cont_ms    = t.cont_ms;
+        }
         cfg.enabled         = default_on(std::getenv("DS41_C1_TREE_COST_V2"));
         cfg.closed_loop     = parse_bool("DS41_C1_TREE_V2_CLOSED_LOOP", true);
         cfg.bias_correct    = parse_bool("DS41_C1_TREE_V2_BIAS_CORRECT", true);
@@ -351,6 +360,12 @@ struct TreeCostV2Config {
         }
         out.canonicalize();
         return out;
+    }
+
+    // Does this step correct the second candidate? On two nodes only below temperature 0.95. Up to about 0.9 the plan expects
+    // too much of it for every kind of text, at 1 for prose only: there the correction took good branches from code and tools.
+    bool corrects_sibling(float temperature) const noexcept {
+        return sampled_sibling && (offload_world == 1 || temperature < 0.95f);
     }
 
     // The prices of one step. The ones measured with one stream hold only while one request is live: with several, the
@@ -423,6 +438,7 @@ struct TreeCostV2Config {
             mix_u64(0x53545245414D5052ULL); // "STREAMPR": also decides about the dead-row limit
             mix_q4(c.former_init_tps);      // sampled requests start with it
             if (c.sampled_stream) mix_u64(0x53414D504C454450ULL); // "SAMPLEDP"
+            if (c.sampled_sibling) mix_u64(0x5349424C494E4746ULL); // "SIBLINGF"
         }
         return h;
     }

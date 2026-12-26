@@ -581,13 +581,14 @@ struct PrefillSweepOrder {
     const int16_t* wave_of_eid = nullptr; // the wave that computes the expert
 };
 
-// DS41_TP2_NEW_CHAT (0, one node only): which experts leave RAM for those that the prompt of a new conversation brings.
+// DS41_TP2_NEW_CHAT (default 1, one node only): which experts leave RAM for those that the prompt of a new conversation brings.
 // The scores still hold what the last answer used, and that belongs to another text. With 1 the rule forgets these recent
 // uses, once per layer, and scores the residents by how often they were used next to the missing experts that the prompt
 // uses most. A prompt that continues a cached one, or that runs beside another request, keeps the rule of 0. Residency
 // decides where the bytes of an expert are read from, never what they are.
 inline bool parse_tp2_new_chat_env(const char* raw, int world_size) noexcept {
-    return world_size == 1 && raw && raw[0] == '1' && raw[1] == '\0';
+    if (world_size != 1) return false;
+    return !raw || !raw[0] || (raw[0] == '1' && raw[1] == '\0');
 }
 
 class NewChatRule {

@@ -433,6 +433,9 @@ void start(const Four& a, const Four& b) {
         }
         const size_t blobs = t.zb.stats().z2b_bytes_total; // a half that is not needed leaves no hole
         check(t.u.blobs.bytes() == 0u || (t.u.blobs.used() >= blobs && t.u.blobs.used() < blobs + 16u * 4096u), "the packed matrices do not lie one behind the other", k);
+        t.u.blobs.give_back_rest();
+        check(t.u.blobs.bytes() != 0u, "the packed matrices have no range of their own", k);
+        check(!t.u.blobs.lost() && t.u.blobs.bytes() - t.u.blobs.used() < (size_t{2} << 20), "the memory of the half that went back stays", k);
         check(t.raw == raw && t.packed == packed && t.ids.size() == 8u - packed && t.zb.stats().raw_bytes_total == small, "the counts are wrong", k);
         ++split;
         std::printf("start: two nodes, limit %.5f: %u matrices packed, %u raw\n", z.max_size_ratio, packed, 8u - packed);
@@ -442,6 +445,47 @@ void start(const Four& a, const Four& b) {
     Start t(a, b, 1, 0, -1, z);
     check(t.ok && t.packed == 0u && t.ids.size() == 8u, "nothing packs, and the start is not right", int(t.packed));
     for (int i = 0; i < 8 && t.ok; ++i) check(t.kind_of_memory(i / 4, i % 4) == 0, "nothing packs, and a matrix is not raw", i);
+}
+
+// The address range of the packed matrices alone, with pages of the driver: what is not kept goes back, what is kept stays.
+void range() {
+    constexpr size_t MB = size_t{1} << 20;
+    const auto check = [](bool good, const char* what, size_t n) {
+        if (!good) { ++bad; std::printf("[FAIL] range: %s, %zu\n", what, n); }
+    };
+    one::BlobRange r;
+    check(r.open(64 * MB, 8), "no addresses", 0);
+    r.give_back_rest();
+    check(r.bytes() == 0u, "nothing was asked for, and memory is there", r.bytes());
+    // Not kept, then smaller: the pages of the large one go back.
+    void* const first = r.next(0, 12 * MB);
+    check(first != nullptr && r.bytes() == 12 * MB, "12 MiB", r.bytes());
+    check(r.next(0, 3 * MB) == first && r.bytes() == 4 * MB, "3 MiB in place of 12", r.bytes());
+    if (!first) return;
+    r.keep();
+    GPU(cudaMemset(first, 0x5a, 3 * MB));
+    // Kept and taken back, then smaller.
+    void* const second = r.next(1, 12 * MB);
+    check(second == static_cast<uint8_t*>(first) + 3 * MB && r.bytes() == 16 * MB, "the second piece", r.bytes());
+    r.keep();
+    r.back_to(second);
+    check(r.used() == 3 * MB, "taken back", r.used());
+    check(r.next(1, MB / 2) == second && r.bytes() == 4 * MB, "0.5 MiB in place of 12", r.bytes());
+    // A piece that got its place and was not kept, then one that gets none: keep() must not keep the first of them.
+    check(r.next(1, 5 * MB) == second, "5 MiB", r.bytes());
+    check(r.next(1, 80 * MB) == nullptr, "80 MiB fit into 64", r.bytes());
+    r.keep();
+    r.give_back_rest();
+    check(r.used() == 3 * MB && r.bytes() == 4 * MB && !r.lost(), "a piece without a place was kept", r.used());
+    std::vector<uint8_t> back(3 * MB);
+    GPU(cudaMemcpy(back.data(), first, back.size(), cudaMemcpyDeviceToHost));
+    size_t other = 0u;
+    for (const uint8_t b : back) other += b != 0x5au;
+    check(other == 0u, "bytes of the kept piece changed", other);
+    r.back_to(first);
+    r.give_back_rest();
+    check(r.used() == 0u && r.bytes() == 0u && !r.lost(), "all taken back, and memory stays", r.bytes());
+    check(r.next(2, MB) == first, "the range works on", r.bytes());
 }
 
 int run(int argc, char** argv) {
@@ -455,6 +499,7 @@ int run(int argc, char** argv) {
     FILE* f = file && copies >= 2 ? std::fopen(file, "rb") : nullptr;
     if (!f) { std::fprintf(stderr, "--weights <dense8.bin> [--copies 2..8]\n"); return 3; }
     GPU(cudaStreamCreateWithFlags(&s, cudaStreamDefault)); // as the runtime has it: waits for the copies of cudaMemcpy
+    range();
     Four whole{{64 * kHeadDim, Q}, {8 * OR, GK}, {H, 8 * OR}, {H, kMoeInterSize}};
     Four half{{32 * kHeadDim, Q}, {4 * OR, GK}, {H, 4 * OR}, {H, kMoeInterSize / 2}};
     const auto cut = [](Four& h, const Four& w, int n) { // the half of node n

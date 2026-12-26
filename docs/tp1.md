@@ -68,7 +68,7 @@ curl -fsS http://127.0.0.1:8199/v1/chat/completions \
 
 The example file works without changes if the build is in `~/ds41-run` and the pack in `~/models/ds41-pack-tp1`. To start a Spark from another computer, put its SSH name into `DS41_HOSTS`.
 
-A start takes 98&nbsp;s. The first start takes longer, because it also compares the Engram tables with their checksums. The log is `~/.cache/ds41-fast-cluster/rank0.log`, and a good start ends with `READY engine='ds41-fast-sm121a-v0.6-tp1'`. To stop, run `scripts/cluster_stop.sh --config cluster.conf`.
+A start takes about 55&nbsp;s. The first start takes longer, because it also compares the Engram tables with their checksums. The log is `~/.cache/ds41-fast-cluster/rank0.log`, and a good start ends with `READY engine='ds41-fast-sm121a-v0.6-tp1'`. To stop, run `scripts/cluster_stop.sh --config cluster.conf`.
 
 The server listens on `127.0.0.1:8199` only and has no authentication. To use it from another computer, forward the port: `ssh -N -L 8199:127.0.0.1:8199 your-spark`.
 
@@ -124,7 +124,7 @@ Low reasoning effort, suite `19827fe1b246`. The SparkIndex was calculated with t
 - **Long follow-up messages start slowly.** Behind a message of more than 1,024 new tokens, or in a conversation with images, about 5,000 tokens may be computed again.
 - **Several prompts of 11K to 16K tokens at once** are slow if each continues from a cached beginning, because they run one after the other.
 - **Memory is tight.** Below 3,072&nbsp;MiB of free memory the engine is stopped, so that the machine does not hang (`WATCHDOG_KILL` in the log). A long prompt or an image that does not fit gets HTTP 503; send it again when others are done.
-- **Not available:** `DS41_VISION_TP` and `--shard-vision` (four Sparks), `DS41_L20_CKPT` (three or four), and `DS41_C1_GPU_PIPELINE` together with `DS41_OFFLOAD_EMBED=1`.
+- **Not available:** `DS41_VISION_TP` and `--shard-vision` (four Sparks), and `DS41_C1_GPU_PIPELINE` together with `DS41_OFFLOAD_EMBED=1`. `DS41_L20_CKPT=1` can be switched on, but it has not been tested on one Spark.
 
 More: [known limits of v0.19.0](one-and-two-sparks-details.md#known-limits).
 
@@ -149,6 +149,7 @@ The defaults are good values for one Spark. `DS41_PORT`, `DS41_MAX_SLOTS`, `DS41
 | `DS41_TP2_AVG_CAP` | `auto` | Memory for experts: `auto` fills what is free, a number is the average per layer in places of 18&nbsp;MiB |
 | `DS41_DECODE_SHARE` | `33` | Percent of the time for running answers while prompts are being read, `0` to `90` |
 | `DS41_PREFIX_SPLIT` | `0` | `1` computes the shared beginning of new conversations only once |
+| `DS41_TP2_NEW_CHAT` | `1` | The prompt of a new chat frees the RAM of what only the last chat needed, so its first answer waits less for the SSD; `0` = off |
 | `DS41_TP2_IDLE_LOAD` | `1` | In a pause the server reads up to 16 experts per layer that the next prompt will probably need; `2` to `64` sets the number |
 | `DS41_VISION` | `1` | `0` turns images off and saves 211&nbsp;MiB |
 | `DS41_TP2_VISION_OFFLOAD` | `1` | Loads the vision weights when an image arrives and drops them after `DS41_VISION_IDLE_UNLOAD_SEC` (`60`) seconds without one |
@@ -167,7 +168,7 @@ The next ones make the engine faster. None of them changes the output, and `0` t
 | `DS41_TP2_PROMO_STREAM` | `1` | Missing experts are copied to RAM while the model already runs on |
 | `DS41_TP2_COLD_BESIDE` | `1` | Experts from the SSD are computed beside the ones in RAM |
 | `DS41_TP2_DECODE_STREAM` | `1` | Faster kernels for the experts of a decode step |
-| `DS41_STREAM_PRICES` | `1` | One request at temperature 0: draft length from measured step times |
+| `DS41_STREAM_PRICES` | `1` | One request: draft length from measured step times |
 | `DS41_TP2_DYNAMIC_K` | `1` | Shorter drafts when many experts are missing |
 | `DS41_TP2_DEAD_ROWS_TAU` | adaptive | Drops drafts that are unlikely to be used; a number from `0` to `0.99` fixes the limit |
 | `DS41_TP1_DSPARK_EXPERT_CACHE` | `50` | Percent of the draft model's experts that stay in RAM; `0` keeps all |

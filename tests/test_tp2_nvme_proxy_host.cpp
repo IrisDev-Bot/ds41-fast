@@ -984,11 +984,11 @@ void test_suite_7_prefill_seed() {
         PROXY_CHECK(!h.begin_chunk(3, 500, 3, 699, 200u));
     }
 
-    // DS41_TP2_NEW_CHAT: one node, off by default, and only for a prompt from position 0 with no other request.
+    // DS41_TP2_NEW_CHAT: one node, on by default, and only for a prompt from position 0 with no other request.
     {
-        PROXY_CHECK(ds41::tp2::parse_tp2_new_chat_env("1", 1) && !ds41::tp2::parse_tp2_new_chat_env(nullptr, 1) && !ds41::tp2::parse_tp2_new_chat_env("", 1));
+        PROXY_CHECK(ds41::tp2::parse_tp2_new_chat_env("1", 1) && ds41::tp2::parse_tp2_new_chat_env(nullptr, 1) && ds41::tp2::parse_tp2_new_chat_env("", 1));
         PROXY_CHECK(!ds41::tp2::parse_tp2_new_chat_env("0", 1) && !ds41::tp2::parse_tp2_new_chat_env("11", 1) && !ds41::tp2::parse_tp2_new_chat_env("on", 1));
-        for (const int world : {2, 3, 4}) PROXY_CHECK(!ds41::tp2::parse_tp2_new_chat_env("1", world));
+        for (const int world : {2, 3, 4}) PROXY_CHECK(!ds41::tp2::parse_tp2_new_chat_env("1", world) && !ds41::tp2::parse_tp2_new_chat_env(nullptr, world));
         ds41::tp2::NewChatRule r;
         r.begin_chunk(true, 0, true, 1u);
         PROXY_CHECK(!r.on() && !r.active() && !r.take_first(0u)); // off

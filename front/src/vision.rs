@@ -276,6 +276,19 @@ pub fn reserve_kept(need: usize) -> Result<VisionHostReservation, String> {
     }
 }
 
+impl VisionHostReservation {
+    /// Changes the size of a `reserve_kept`. Less always works, and nobody else gets the room in between.
+    pub fn resize_kept(mut self, bytes: usize) -> Result<Self, String> {
+        if bytes > self.bytes {
+            std::mem::forget(reserve_kept(bytes - self.bytes)?); // part of this one now
+        } else {
+            self.counter.fetch_sub(self.bytes - bytes, Ordering::AcqRel);
+        }
+        self.bytes = bytes;
+        Ok(self)
+    }
+}
+
 /// Counts bytes that a waiting request holds already, also above the limit. New ones are refused until there is room again.
 pub fn count_kept(bytes: usize) -> VisionHostReservation {
     KEPT_FILE_BYTES.fetch_add(bytes, Ordering::AcqRel);
@@ -391,10 +404,12 @@ impl PreparedImage {
     }
 
     /// Decode and preprocess a deferred image now, honouring an optional deadline and disconnect check.
+    /// `make_room` gives some pixel memory back and returns false if there is none.
     fn materialize_until(
         &mut self,
         deadline: Option<std::time::Instant>,
         disconnected: &dyn Fn() -> bool,
+        make_room: &mut dyn FnMut() -> bool,
     ) -> Result<(), SubmitResolveError> {
         if !self.patches_f32.is_empty() {
             return Ok(());
@@ -407,7 +422,7 @@ impl PreparedImage {
                 return Err(SubmitResolveError::TimedOut);
             }
         }
-        let p = prepare_image_from_bytes_until(&self.raw.bytes, deadline, disconnected)?;
+        let p = prepare_image_from_bytes_until(&self.raw.bytes, deadline, disconnected, make_room)?;
         if p.grid() != self.grid() {
             eprintln!("ds41-serve: deferred image decode failed: image grid changed between decodes");
             return Err(SubmitResolveError::Engine(ffi::DS41_ERR_INVALID_ARG));
@@ -423,10 +438,14 @@ impl PreparedImage {
     /// Gives the pixels back that the engine was to compare with the features. The next `materialize_until` decodes them again.
     fn release_comparison(&mut self) {
         if self.features.is_some() && !self.patches_f32.is_empty() {
-            self.patches_f32 = Vec::new();
-            self._host_reservation = VisionHostGuard { counter: &OUTSTANDING_HOST_PATCH_BYTES, bytes: 0 };
+            self.release_pixels();
             self.result = ffi::DS41_IMAGE_NEEDED;
         }
+    }
+
+    fn release_pixels(&mut self) {
+        self.patches_f32 = Vec::new();
+        self._host_reservation = VisionHostGuard { counter: &OUTSTANDING_HOST_PATCH_BYTES, bytes: 0 };
     }
 
     pub fn ffi_ref(&mut self, verify: bool) -> ffi::Ds41ImageRef {
@@ -681,17 +700,23 @@ pub fn submit_resolving_with<T>(
         if rc != ffi::DS41_ERR_IMAGE_DATA {
             return Err(SubmitResolveError::Engine(rc));
         }
-        // The pixels that the next submit carries: with encoder jobs only those of cached images to compare.
-        let carried = images.iter().filter(|i| {
+        // The pixels that the next submit needs: with encoder jobs only those of cached images to compare. Never those of
+        // images in the reused prefix.
+        let carried = images.iter().filter(|i| i.result != ffi::DS41_IMAGE_SKIPPED).filter(|i| {
             (encode.is_none() || i.features.is_some()) && (!i.patches_f32.is_empty() || i.result == ffi::DS41_IMAGE_NEEDED)
         });
         pixels_can_fit(carried).map_err(SubmitResolveError::Engine)?;
+        // An image gave its pixels to another one (`make_room` below), and now the engine does not use the prefix after all.
+        // Nothing can bring them back, so no decode or encoder job starts any more. The client can try again.
+        if images.iter().any(|i| i.result == ffi::DS41_IMAGE_NEEDED && i.patches_f32.is_empty() && i.raw.bytes.is_empty()) {
+            return Err(SubmitResolveError::Engine(ffi::DS41_ERR_OOM_FLOOR));
+        }
         // Another ask means that the reusable prefix shrank in between (the donor was evicted). Then an encoder job may need
         // the room of the images that were decoded for the last attempt, to compare them.
         if encode.is_some() && images.iter().any(|i| i.result == ffi::DS41_IMAGE_NEEDED && i.features.is_none()) {
             images.iter_mut().for_each(PreparedImage::release_comparison);
         }
-        let mut needed: Vec<_> = images.iter_mut().filter(|i| i.result == ffi::DS41_IMAGE_NEEDED).collect();
+        let (mut needed, mut rest): (Vec<_>, Vec<_>) = images.iter_mut().partition(|i| i.result == ffi::DS41_IMAGE_NEEDED);
         // An encoder job gives the memory of its image back, so images that hold some go before those that need it,
         // and those to compare, which keep it, go last.
         needed.sort_by_key(|i| (i.features.is_some(), i.patches_f32.is_empty()));
@@ -706,7 +731,14 @@ pub fn submit_resolving_with<T>(
             }
             if img.patches_f32.is_empty() {
                 cache.counters.late_decodes.fetch_add(1, Ordering::Relaxed);
-                img.materialize_until(deadline, disconnected)?;
+                // While there is no room, images that the reused prefix holds give theirs, one at a time and the first ones
+                // first. The engine can still reuse less, and a shorter prefix holds those too. This request then holds memory where
+                // it used to fail, so another one that needs memory meanwhile can be told to try again.
+                let mut make_room = || {
+                    let next = rest.iter_mut().find(|i| i.result == ffi::DS41_IMAGE_SKIPPED && !i.patches_f32.is_empty());
+                    next.map(|i| i.release_pixels()).is_some()
+                };
+                img.materialize_until(deadline, disconnected, &mut make_room)?;
             }
             if img.features.is_some() {
                 continue; // the engine encodes it again and compares
@@ -812,12 +844,14 @@ pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
     if input.len() > MAX_BASE64_BYTES {
         return Err(format!("image base64 payload exceeds limit ({MAX_BASE64_BYTES} bytes)"));
     }
-    let mut clean: Vec<u8> = Vec::with_capacity(input.len());
-    for &b in input.as_bytes() {
-        if !b.is_ascii_whitespace() {
-            clean.push(b);
-        }
-    }
+    let mut filtered;
+    let clean = if input.bytes().any(|b| b.is_ascii_whitespace()) {
+        filtered = Vec::with_capacity(input.len());
+        filtered.extend(input.bytes().filter(|b| !b.is_ascii_whitespace()));
+        &filtered[..]
+    } else {
+        input.as_bytes()
+    };
     if clean.is_empty() {
         return Err("empty base64 image data".to_string());
     }
@@ -829,16 +863,20 @@ pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
         return Err(format!("decoded image exceeds limit ({MAX_RAW_IMAGE_BYTES} bytes)"));
     }
 
+    // 255: not in the alphabet
+    const VALUES: [u8; 256] = {
+        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut t = [255; 256];
+        let mut i = 0;
+        while i < 64 {
+            t[alphabet[i] as usize] = i as u8;
+            i += 1;
+        }
+        t
+    };
     #[inline]
     fn val(b: u8) -> Option<u8> {
-        match b {
-            b'A'..=b'Z' => Some(b - b'A'),
-            b'a'..=b'z' => Some(b - b'a' + 26),
-            b'0'..=b'9' => Some(b - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
+        Some(VALUES[b as usize]).filter(|&v| v != 255)
     }
 
     let mut out = Vec::with_capacity(est_out);
@@ -1206,6 +1244,7 @@ fn prepare_image_from_bytes_until(
     raw: &[u8],
     deadline: Option<std::time::Instant>,
     disconnected: &dyn Fn() -> bool,
+    make_room: &mut dyn FnMut() -> bool,
 ) -> Result<PreparedImage, SubmitResolveError> {
     check_resolve_budget(deadline, disconnected)?;
     let decode_permit = DecodePermit::acquire_until(deadline, disconnected).map_err(|e| match e {
@@ -1228,7 +1267,12 @@ fn prepare_image_from_bytes_until(
         .and_then(|p| p.checked_mul(VISION_PATCH_DIM))
         .and_then(|e| e.checked_mul(std::mem::size_of::<f32>()))
         .ok_or_else(|| map_err("patch buffer size overflow".to_string()))?;
-    let host_reservation = VisionHostReservation::try_reserve(patch_bytes).map_err(map_err)?;
+    let host_reservation = loop {
+        match VisionHostReservation::try_reserve(patch_bytes) {
+            Err(_) if make_room() => {}
+            r => break r.map_err(map_err)?,
+        }
+    };
     let padded = resize_and_pad_rgb(&rgb, w, h, plan.best_width, plan.best_height);
     drop(rgb);
     drop(decode_permit);
@@ -1301,6 +1345,47 @@ mod tests {
         let limit = |held: usize, available: u64| kept_file_limit(held * MIB, Some(available << 20), 3584 << 20) / MIB;
         assert_eq!([limit(300, 9000), limit(300, 3684), limit(300, 3584), limit(300, 3583), limit(300, 0)], [1024, 400, 300, 299, 256]);
         assert_eq!(kept_file_limit(300 * MIB, None, 0), 256 * MIB, "MemAvailable unknown");
+    }
+
+    #[test]
+    fn base64_values_errors_and_line_breaks() {
+        const ALPHABET: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        const CHAR: &str = "invalid base64 character";
+        const PAD: &str = "invalid base64 padding";
+        // Every character in every place, against a value that is looked up in the alphabet.
+        for c in (0..=300).filter_map(char::from_u32) {
+            for at in 0..4 {
+                let mut q = ['Q'; 4];
+                q[at] = c;
+                let s: String = q.iter().collect();
+                let got = decode_base64(&s);
+                let v: Option<u32> = q.iter().try_fold(0, |v, &c| ALPHABET.find(c).map(|i| v << 6 | i as u32));
+                match v {
+                    Some(v) => assert_eq!(got.unwrap(), v.to_be_bytes()[1..]),
+                    None if c == '=' && at == 3 => assert_eq!(got.unwrap(), [0x41, 0x04]),
+                    None if c == '=' && at == 2 => assert_eq!(got.unwrap_err(), PAD),
+                    None if c.len_utf8() == 1 && !c.is_ascii_whitespace() => assert_eq!(got.unwrap_err(), CHAR),
+                    None => assert_eq!(got.unwrap_err(), "invalid base64 length (must be multiple of 4)"),
+                }
+            }
+        }
+        // The first fault counts.
+        for (s, e) in [("QQ=Q", PAD), ("QQ==QQQQ", PAD), ("QQQ=QQQQ", PAD), ("!Q=Q", CHAR), ("QQQQ!Q==", CHAR), ("QQ=!", PAD), ("QQ==QQ!Q", PAD),
+                       ("", "empty base64 image data"), (" \n\t", "empty base64 image data")] {
+            assert_eq!(decode_base64(s).unwrap_err(), e, "{s:?}");
+        }
+        // Line breaks and blanks anywhere change nothing.
+        let raw: Vec<u8> = (0..1000u32).map(|i| (i * i / 7) as u8).collect();
+        for n in 995..1000 {
+            let mut s = String::new();
+            for part in raw[..n].chunks(3) {
+                let v = part.iter().fold(0u32, |v, &b| v << 8 | b as u32) << (8 * (3 - part.len()));
+                (0..4).for_each(|i| s.push(if i <= part.len() { ALPHABET.as_bytes()[(v >> (18 - 6 * i)) as usize & 63] as char } else { '=' }));
+            }
+            let wrapped: String = s.chars().enumerate().flat_map(|(i, c)| [Some(c), [Some('\n'), Some(' '), None, None, Some('\r')][i % 5]].into_iter().flatten()).collect();
+            assert_eq!(decode_base64(&s).unwrap(), raw[..n]);
+            assert_eq!(decode_base64(&wrapped).unwrap(), raw[..n]);
+        }
     }
 
     #[test]

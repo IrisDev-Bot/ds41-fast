@@ -757,6 +757,15 @@ bool Ds41Tp4Runtime::forward_tokens(
     if (nvme_offload_active_ && !gin.is_prefill) {
         ++tp2_step_id_;
         tp2_new_chat_.end();
+        if (tp2_router_pred_.by_misses && !is_prefill_for_win) { // the scoring of a long prompt is no decode pass
+            const bool router = tp2_guess_switch_.next(tp2_ewma_.missing, tp2_ewma_.named, tp2_ewma_.missing_known);
+            const bool split = tp2_decode_split_eligible(M); // else nobody guesses
+            tp2_step_decoded_ |= split;
+            const bool fits = split && M <= ds41::router_pred::kMaxRows; // its kernel takes no more rows
+            tp2_router_guesses_ = router && fits;
+            tp2_proxy_.use_history(!tp2_router_guesses_);
+            tp2_guess_switch_.count(tp2_router_guesses_);
+        }
     }
     // The second half of a 32K pair was counted with the pair.
     if (!tp2_lm_l20_handoff) tp2_begin_seed_chunk(slot_ids, positions, M);
@@ -1490,6 +1499,7 @@ bool Ds41Tp4Runtime::forward_tokens(
             gkey_base.all_same_slot      = slot_layout.one_slot;
             gkey_base.mixed_slots        = slot_layout.mixed_slots;
             gkey_base.glp_active         = glp_active() ? 1u : 0u;
+            gkey_base.router_guesses     = tp2_router_guesses_ ? 1u : 0u;
             gkey_base.generation         = decode_graphs_.generation();
 
             struct PreloadScopeGuard {

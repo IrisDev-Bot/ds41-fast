@@ -62,9 +62,11 @@ enum StartupSettings : uint32_t {
     STARTUP_SETTING_DEC_CQSP64_OFF     = 1u << 1, // DS41_DEC_CQSP64=0
     STARTUP_SETTING_DEC_CQSP64_TP2     = 1u << 2, // two ranks: DS41_DEC_CQSP64=1, there it is off by default
     STARTUP_SETTING_DENSE_RAW          = 1u << 3, // two ranks: DS41_DENSE_ONE_COPY=0
+    STARTUP_SETTING_MASKED_DRAWS       = 1u << 4, // DS41_JSON_SCHEMA=1 or DS41_REDRAW_TEST=1
 };
 inline constexpr uint32_t kStartupSettingsValidMask =
-    STARTUP_SETTING_ATTN_DECODER_WHOLE | STARTUP_SETTING_DEC_CQSP64_OFF | STARTUP_SETTING_DEC_CQSP64_TP2 | STARTUP_SETTING_DENSE_RAW;
+    STARTUP_SETTING_ATTN_DECODER_WHOLE | STARTUP_SETTING_DEC_CQSP64_OFF | STARTUP_SETTING_DEC_CQSP64_TP2 | STARTUP_SETTING_DENSE_RAW |
+    STARTUP_SETTING_MASKED_DRAWS;
 
 inline std::string format_startup_settings(uint32_t bits) {
     std::string out;
@@ -73,6 +75,7 @@ inline std::string format_startup_settings(uint32_t bits) {
         out += out.empty() ? "DS41_DEC_CQSP64" : ", DS41_DEC_CQSP64";
     }
     if (bits & STARTUP_SETTING_DENSE_RAW) out += out.empty() ? "DS41_DENSE_ONE_COPY" : ", DS41_DENSE_ONE_COPY";
+    if (bits & STARTUP_SETTING_MASKED_DRAWS) out += out.empty() ? "DS41_JSON_SCHEMA or DS41_REDRAW_TEST" : ", DS41_JSON_SCHEMA or DS41_REDRAW_TEST";
     return out.empty() ? "unknown" : out;
 }
 

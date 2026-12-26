@@ -12,7 +12,9 @@ extern "C" {
 // 3 (v0.8.0): finish reason 4, image references, early tokens, idle tick, stream slack. Raise it in
 // every release that changes a struct, a symbol or the meaning of a value, so that ds41-serve and a
 // library of different releases refuse each other instead of running with features missing.
-#define DS41_ABI_VERSION 3u
+// 4 (v0.20.0): up to 128 images and 26,214 image tokens per request, DS41_IMAGE_SKIPPED also if other images are missing,
+// ds41_engine_set_tokenizer, grammars without the request flag and the capability bit of v0.19.0.
+#define DS41_ABI_VERSION 4u
 
 // Capability bits negotiated at startup
 #define DS41_CAP_LOSSLESS_0ULP     (1ULL << 0)
@@ -24,7 +26,7 @@ extern "C" {
 #define DS41_CAP_ENGRAM_DRAFT_PF   (1ULL << 6)
 #define DS41_CAP_VISION_PACK_1214  (1ULL << 7)
 #define DS41_CAP_WEIGHTLESS_GLP    (1ULL << 8)
-#define DS41_CAP_GRAMMAR_MASK      (1ULL << 9)
+#define DS41_CAP_GRAMMAR_MASK      (1ULL << 9)  // ds41_engine_set_request_grammar takes hooks: DS41_JSON_SCHEMA=1 (or DS41_REDRAW_TEST=1) on every node at the start
 #define DS41_CAP_VISION_ASYNC      (1ULL << 10) // DS41_VISION_ASYNC=1 on rank 0: ds41_engine_vision_begin works
 #define DS41_CAP_PER_REQ_GLP       (1ULL << 11) // per-request GLP enable/disable via ds41_submit_opts_t::flags
 // 1ULL << 12 and the request flag 1u << 2: v0.19.0 only, "a grammar follows this submit". Do not use them again.
@@ -284,7 +286,8 @@ ds41_status_t ds41_engine_submit_vl(
 //   - patches_f32: preprocessed patches; the ViT runs. If features_out is set, it receives the
 //     [span_len, 5120] BF16 rows.
 //   - neither: allowed if the image lies entirely inside the reused prefix. Otherwise the submit
-//     fails with DS41_ERR_IMAGE_DATA and result = DS41_IMAGE_NEEDED for every missing image.
+//     fails with DS41_ERR_IMAGE_DATA and result = DS41_IMAGE_NEEDED for every missing image,
+//     DS41_IMAGE_SKIPPED for every image inside the reused prefix (the next submit can leave out its pixels).
 // `source_id` identifies the pixels exactly: SHA-256 over the source bytes and the preprocessing
 // identity. It is compared, with position, length and grid, before a cached prefix is reused.
 // All-zero = unknown: the image never matches a cached one.
@@ -520,7 +523,7 @@ typedef struct ds41_grammar_hooks_t {
 } ds41_grammar_hooks_t;
 
 // Optional symbol (resolve with dlsym): attach constrained-grammar callbacks to a freshly admitted
-// request before it begins decoding (or clear with hooks == NULL).
+// request before it begins decoding (or clear with hooks == NULL). Without DS41_CAP_GRAMMAR_MASK, hooks get DS41_ERR_INVALID_ARG.
 ds41_status_t ds41_engine_set_request_grammar(
     ds41_engine_t*              engine,
     uint64_t                    request_id,

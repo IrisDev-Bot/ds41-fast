@@ -30,11 +30,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <fstream>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <random>
+#include <string>
 #include <sys/mman.h>
 #include <thread>
 #include <utility>
@@ -486,6 +489,21 @@ public:
 };
 
 // ---------------------------------------------------------------------------
+void test_guess_switch() {
+    std::printf("[0] Who guesses, by the experts that are missing and those that past requests name\n");
+    rp::GuessSwitch s{};
+    CHECK(s.next(0.0f, 0.0f, false)); // a new server: the router
+    CHECK(s.next(rp::kRouterFrom, 0.0f, true) && s.next(rp::kRouterUntil + 0.1f, 0.0f, true)); // on until the lower bound
+    CHECK(!s.next(rp::kRouterUntil, 0.0f, true) && !s.next(rp::kRouterFrom, 0.0f, true));      // off until the upper one is passed
+    CHECK(s.next(rp::kRouterFrom + 0.1f, 0.0f, true));
+    CHECK(s.next(20.0f, 1.5f, true) && !s.next(20.0f, 1.7f, true)); // past requests name 7.5 %, then 8.5 % of 20
+    CHECK(!s.next(20.0f, 1.5f, true) && !s.next(20.0f, 0.9f, true) && s.next(20.0f, 0.7f, true)); // the router again below 4 %
+    CHECK(!s.next(25.0f, 2.0f, true) && !s.next(25.0f, 1.0f, true)); // exactly 8 % ends it, exactly 4 % does not begin it
+    CHECK(s.passes == 0u);
+    for (const bool now : {false, true, true, false}) s.count(now); // what the passes had, whatever was decided
+    CHECK(s.passes == 4u && s.by_router == 2u && s.changes == 2u);
+}
+
 void test_config() {
     std::printf("[1] Flags and layer list\n");
     const auto cfg = [](int world, const char* on, const char* k = nullptr, const char* skip = nullptr) {
@@ -500,9 +518,19 @@ void test_config() {
     }
     CHECK(!w1.predicts(-1, 1) && !w1.predicts(64, 1));
     CHECK(!cfg(1, "0").enabled && cfg(1, "").enabled && cfg(1, "1").enabled);
-    CHECK(!cfg(2, nullptr).enabled && !cfg(2, "").enabled && !cfg(2, "0").enabled && cfg(2, "1").enabled);
-    CHECK(!cfg(2, nullptr).predicts(5, 1));
-    CHECK(!cfg(3, "1").enabled && !cfg(4, "1").enabled); // all experts in RAM
+    CHECK(cfg(2, nullptr).enabled && cfg(2, "").enabled && !cfg(2, "0").enabled && !cfg(2, "x").enabled && cfg(2, "1").enabled);
+    CHECK(!cfg(2, "0").predicts(5, 1) && cfg(2, nullptr).predicts(5, 1));
+    CHECK(!cfg(3, "1").enabled && !cfg(4, "1").enabled && !cfg(3, nullptr).enabled && !cfg(4, nullptr).enabled); // all experts in RAM
+
+    // 2, the default on two nodes: the small gates and one kernel. One node knows only on and off.
+    for (const char* on : {static_cast<const char*>(nullptr), "", "2"}) {
+        const rp::Config sw = cfg(2, on);
+        CHECK(sw.enabled && sw.by_misses && sw.gate4 && sw.start == rp::Start::Fused && sw.max_candidates == 3u && !sw.whole);
+    }
+    CHECK(!cfg(1, nullptr).by_misses && !cfg(1, nullptr).gate4);
+    CHECK(!cfg(2, nullptr, nullptr, "0-38").by_misses && !cfg(2, nullptr, nullptr, "0-38").enabled); // no layer left: past requests alone
+    CHECK(!cfg(2, "1").by_misses && !cfg(2, "1").gate4 && !cfg(1, "2").by_misses && cfg(1, "2").enabled && !cfg(3, "2").enabled);
+    CHECK(!rp::resolve_config(2, "2", nullptr, nullptr, nullptr, nullptr, nullptr, "0").gate4);
 
     for (uint32_t k = 1u; k <= rp::kMaxCandidates; ++k) {
         for (const int w : {1, 2}) CHECK(cfg(w, "1", std::to_string(k).c_str()).max_candidates == k);
@@ -527,7 +555,7 @@ void test_config() {
     for (const char* v : {"DS41_OFFLOAD_ROUTER_PRED", "DS41_OFFLOAD_ROUTER_PRED_K", "DS41_OFFLOAD_ROUTER_PRED_SKIP"}) {
         ::unsetenv(v);
     }
-    CHECK(rp::config_from_env(1).enabled && !rp::config_from_env(2).enabled);
+    CHECK(rp::config_from_env(1).enabled && rp::config_from_env(2).by_misses);
 
     // Two layers ahead needs both layers, and there is no layer behind the last one. Only the exact values count.
     CHECK(!w1.two_layers && w1.whole && !w1.predicts_second(5, 1));
@@ -549,7 +577,7 @@ void test_config() {
     // and it moves nothing else.
     const auto start = [](int w, const char* on, const char* v) { return rp::resolve_config(w, on, nullptr, nullptr, nullptr, nullptr, v); };
     CHECK(w1.start == rp::Start::Fused && rp::config_from_env(1).start == rp::Start::Fused);
-    CHECK(rp::config_from_env(2).start == rp::Start::Beside && start(2, "1", nullptr).start == rp::Start::Beside);
+    CHECK(rp::config_from_env(2).start == rp::Start::Fused && start(2, "1", nullptr).start == rp::Start::Beside);
     for (const char* bad : {"3", "11", "21", "00", "-1", "", " ", "x"}) {
         CHECK(start(1, "1", bad).start == rp::Start::Fused && start(2, "1", bad).start == rp::Start::Beside);
     }
@@ -1461,11 +1489,24 @@ void test_correction() {
     const uint64_t f = of(126, 2);
     const int32_t two[2] = {127, 50};
     CHECK(keys.pass([](int m) { return m; }, two, 2, false) == 0u && of(127, 2) != f && of(128, 2) != 0u);
+
+    // The next request takes over a parked slot: its prompt has no decode pass, and its first one is where the last
+    // answer could have gone on. Only slot_changes_owner() tells the two apart.
+    const uint64_t g = of(2000, 6);
+    CHECK(of(2003, 5) == g);
+    keys.slot_changes_owner(slot);
+    CHECK(of(2006, 5) != g);
+    std::ifstream file("src/runtime/35_slot_state.cuh");
+    const std::string src((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    const size_t restore = src.find("bool Ds41Tp4Runtime::restore_slot_state(");
+    const size_t told    = src.find("\n    tp2_run_key_.slot_changes_owner(slot_id);", restore);
+    CHECK(restore != std::string::npos && told < src.find("snap.resident_in_place", restore)); // before the first return true
 }
 
 int main(int argc, char** argv) {
     const uint32_t steps = argc > 1 ? static_cast<uint32_t>(std::atoi(argv[1])) : 5000u;
     std::printf("test_waveD_router_pred_host\n");
+    test_guess_switch();
     test_config();
     test_router_math();
     test_hint_line();

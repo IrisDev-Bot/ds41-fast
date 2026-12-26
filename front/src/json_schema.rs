@@ -65,6 +65,9 @@ pub fn env_json_schema_enabled() -> bool {
     }
     std::env::var("DS41_JSON_SCHEMA").ok().as_deref() == Some("1")
 }
+/// Error text for a request with a schema when the engine does not announce `DS41_CAP_GRAMMAR_MASK`.
+pub const NO_GRAMMAR_MASKS: &str = "This engine cannot enforce JSON schemas (DS41_CAP_GRAMMAR_MASK is missing). \
+    If DS41_BATCH_INVARIANT_EXACT and DS41_TC_DECODE_GEMV are both 0, set one of them to 1 on every node and restart";
 /// Hard cap on total compiled literal-trie nodes (shrunk to fit post-compile -> < 2 MiB resident).
 pub const MAX_LITERAL_TRIE_NODES: usize = 16_384;
 pub const MAX_SCHEMA_NODES: usize = 1024;

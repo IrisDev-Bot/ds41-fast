@@ -130,7 +130,7 @@ static std::string write_synthetic_glp_v3_file(const std::string& tag, float alp
 
 static void test_abi_and_flag_resolution() {
     // 1. Backwards-compatible C ABI layout check
-    static_assert(DS41_ABI_VERSION == 3u, "ABI version must stay 3");
+    static_assert(DS41_ABI_VERSION == 4u, "a new ABI version needs a line in ds41_fast.h, and the same number in front/src/ffi.rs");
     static_assert(sizeof(ds41_submit_opts_t) == 16u, "ds41_submit_opts_t size must remain 16");
     static_assert(offsetof(ds41_submit_opts_t, cache_salt_hash) == 0u, "");
     static_assert(offsetof(ds41_submit_opts_t, ignore_eos) == 8u, "");
@@ -361,6 +361,15 @@ static void test_decode_graph_key_separation() {
 
     REQUIRE(!(stock_base == glp_base));
     DecodeGraphKeyHash hasher;
+    { // The guess of the next experts is part of a graph, in every segment.
+        DecodeGraphKey with{}, without{};
+        with.M = without.M = 3;
+        with.router_guesses = 1u;
+        REQUIRE(!(with == without) && hasher(with) != hasher(without));
+        for (const uint8_t seg : {uint8_t{0}, uint8_t{1}, uint8_t{2}, uint8_t{3}}) {
+            REQUIRE(!(make_decode_graph_segment_key(with, seg, 0u) == make_decode_graph_segment_key(without, seg, 0u)));
+        }
+    }
     REQUIRE(hasher(stock_base) != hasher(glp_base));
 
     // Segment normalization MUST preserve glp_active across Full, SegA, SegB, SegC

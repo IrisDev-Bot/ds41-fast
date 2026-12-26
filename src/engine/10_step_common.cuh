@@ -1728,9 +1728,13 @@ inline ds41::PrefillOrder prefill_order_of(const ds41_engine_t* engine) {
     return order;
 }
 
-// DS41_PREFILL_EVEN_ROWS for a prompt without images.
-inline int32_t text_even_rows(const ds41_engine_t* engine) {
-    return nvme_offload_active_locked(engine) ? engine->prefill_even_rows : 0;
+// The chunks of a prompt without images. Longer ones than usual only while no other request is here: a pass that is
+// shared or cut beside an answer keeps to the usual size. `arriving` = 1 for a forecast before a new request is in reqs.
+inline ds41::ChunkRule text_chunks(const ds41_engine_t* engine, size_t arriving = 0u) {
+    if (!nvme_offload_active_locked(engine)) return {};
+    ds41::ChunkRule rule = engine->prefill_chunks;
+    if (engine->reqs.size() + arriving > 1u) rule.long_rows = 0;
+    return rule;
 }
 
 // Do the rows [lo, hi) of this prompt run as a vision chunk? After a reused prefix (DS41_PREFIX_XMODAL) also if the cold
@@ -1754,21 +1758,25 @@ inline bool waits_for_prefill(const ActiveReq& q) noexcept {
     return !q.cancelled && !q.faulted() && !q.exact_prefix_hit_pending_sample && !q.inflight_hold.active() &&
            q.prefill_done < static_cast<int32_t>(q.prompt.size());
 }
-inline bool can_share_pass(const ds41_engine_t* engine, const ActiveReq& q) noexcept {
-    const int32_t end = std::min(static_cast<int32_t>(q.prompt.size()), q.prefill_done + engine->max_prefill_chunk);
+// `cap`: the most rows that a chunk has in this step (DS41_TP2_INTERLEAVE_CHUNK).
+inline bool can_share_pass(const ds41_engine_t* engine, const ActiveReq& q, size_t arriving = 0u, int32_t cap = INT32_MAX) noexcept {
+    const int32_t left = static_cast<int32_t>(q.prompt.size()) - q.prefill_done;
+    const int32_t end = q.prefill_done + std::min(left, engine->max_prefill_chunk);
+    const ds41::ChunkRule rule = q.has_vision ? ds41::ChunkRule{} : text_chunks(engine, arriving);
     return waits_for_prefill(q) && !q.micro_cont && q.resume_first_chunk == 0 &&
+           ds41::next_chunk_is_usual(left, engine->max_prefill_chunk, rule, cap) &&
            !is_vision_chunk(engine, q, q.prefill_done, end);
 }
 
 // Which prefill chunks a new request could share a pass over the experts with right now. A chunk behind a reused prefix
-// shares with nothing, so such requests do not count.
-inline ds41::reuse_cost::Passes prefill_passes_locked(const ds41_engine_t* engine) {
+// shares with nothing, so such requests do not count. `arriving` = 0 if the request that asks is in reqs already.
+inline ds41::reuse_cost::Passes prefill_passes_locked(const ds41_engine_t* engine, size_t arriving = 1u) {
     ds41::reuse_cost::Passes p{};
     if (!engine->use_tp4_runtime || engine->tp4_runtime.glp_loaded_active()) return p;
     p.chunk = engine->max_prefill_chunk;
     p.prompts = prompts_share_passes(engine) ? engine->tp4_runtime.shared_prefill_max_parts() : 0;
     p.short_rows = short_prompt_rows(engine);
-    p.even_rows = text_even_rows(engine);
+    p.chunks = text_chunks(engine, arriving);
     p.own_tail = engine->tp4_runtime.tp1_layer_major_tail();
     const bool groups = engine->slice.digest != 1 && !engine->profile_ops_enabled;
     p.own = groups ? engine->tp4_runtime.tp1_layer_major_subchunks(p.chunk) : 0;
@@ -1778,15 +1786,15 @@ inline ds41::reuse_cost::Passes prefill_passes_locked(const ds41_engine_t* engin
         const int32_t left = static_cast<int32_t>(q.prompt.size()) - q.prefill_done;
         if (left <= 0 && !beside_answers) p.own = 0; // then the chunks of one prompt go one by one
         if (waits_for_prefill(q) && engine->slice.suspended_part(id) == nullptr) {
-            p.note_waiting(static_cast<int>(q.prompt.size()), left, can_share_pass(engine, q));
+            p.note_waiting(static_cast<int>(q.prompt.size()), left, can_share_pass(engine, q, arriving));
         }
     }
     return p;
 }
 
 // The same for the rule of DS41_PREFIX_PASS_COST. Without it every reuse pays.
-inline ds41::reuse_cost::Passes expert_passes_locked(const ds41_engine_t* engine) {
-    return engine->prefix_pass_cost_enabled ? prefill_passes_locked(engine) : ds41::reuse_cost::Passes{};
+inline ds41::reuse_cost::Passes expert_passes_locked(const ds41_engine_t* engine, size_t arriving = 1u) {
+    return engine->prefix_pass_cost_enabled ? prefill_passes_locked(engine, arriving) : ds41::reuse_cost::Passes{};
 }
 
 // Is a prompt of P tokens faster if it starts at the cached token `start` than cold?
@@ -1903,7 +1911,7 @@ inline ds41::prefix_resume::InflightChoice plan_held_request_locked(const ds41_e
     // The leader may have left without the prefix that made the wait worth it.
     if (c.action != pr::InflightAction::kNone && !r.has_vision && r.images.empty() &&
         !reuse_pays(r.params.request_id, rq.prompt_len, "held prefix", c.plan.replay_start, c.plan.first_chunk,
-                    expert_passes_locked(engine))) {
+                    expert_passes_locked(engine, 0u))) {
         c = pr::InflightChoice{};
     }
     if (engine->prefix_split_enabled && c.action == pr::InflightAction::kHold &&
@@ -2002,8 +2010,8 @@ inline ds41::prefix_split::Line split_line_locked(const ds41_engine_t* engine, s
         if (q.split_key != 0ULL || (!holds && (!waits_for_prefill(q) || engine->slice.suspended_part(id) != nullptr))) continue;
         const int32_t P = static_cast<int32_t>(q.prompt.size());
         ds41::prefix_split::Line::Prompt p;
-        p.cold.item = {id, P - q.prefill_done, P, q.prefill_wait_turns, 0, q.admit_serial, q.has_vision ? 0 : text_even_rows(engine)};
-        p.cold.alone = !holds && !can_share_pass(engine, q);
+        p.cold.item = {id, P - q.prefill_done, P, q.prefill_wait_turns, 0, q.admit_serial, q.has_vision ? ds41::ChunkRule{} : text_chunks(engine, 1u)};
+        p.cold.alone = !holds && !can_share_pass(engine, q, 1u);
         if (holds) {
             const auto at = std::find(serials.begin(), serials.end(), leader);
             if (at != serials.end()) {

@@ -58,6 +58,7 @@
 #include <limits>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace ds41::runtime::tp2_stage_a {
@@ -445,6 +446,10 @@ inline uint32_t solve_common_auto_total_slots(
     return total;
 }
 
+// `later_bytes`: what the start is known to take after the experts. `advice_headroom_mib`: what the automatic plan leaves
+// (auto_headroom_mib()). A start that is refused is told a setting that leaves as much, because it takes more than the known
+// part. That reserve belongs to the usual engine floor, a higher floor comes on top.
+inline constexpr uint64_t kAutoHeadroomFloorMiB = 3584ULL;
 inline bool check_tp2_mem_budget(
     uint64_t avail_mib,
     uint64_t min_free_ram_mib,
@@ -454,7 +459,9 @@ inline bool check_tp2_mem_budget(
     uint32_t requested_avg_cap,
     uint32_t* out_recommended_avg_cap = nullptr,
     std::string* err_out = nullptr,
-    uint64_t carveout_backed_bytes = 0ULL
+    uint64_t carveout_backed_bytes = 0ULL,
+    uint64_t later_bytes = 0ULL,
+    uint64_t advice_headroom_mib = 0ULL
 ) {
     if (out_recommended_avg_cap) *out_recommended_avg_cap = requested_avg_cap;
     if (avail_mib == 0ULL) return true; // /proc/meminfo unavailable (e.g. non-Linux host tests)
@@ -463,18 +470,19 @@ inline bool check_tp2_mem_budget(
     const uint64_t linux_resident_bytes = (resident_bytes > carveout_backed_bytes)
         ? (resident_bytes - carveout_backed_bytes)
         : 0ULL;
-    const uint64_t need_bytes = linux_resident_bytes + aux_bytes;
+    const uint64_t need_bytes = linux_resident_bytes + aux_bytes + later_bytes;
     const uint64_t need_mib = (need_bytes + (1ULL << 20) - 1ULL) >> 20;
     if (avail_mib >= floor_mib + need_mib) {
         return true;
     }
     const uint64_t aux_mib = (aux_bytes + (1ULL << 20) - 1ULL) >> 20;
-    const uint64_t budget_res_mib = (avail_mib > floor_mib + aux_mib)
-        ? (avail_mib - floor_mib - aux_mib)
-        : 0ULL;
+    const uint64_t later_mib  = (later_bytes + (1ULL << 20) - 1ULL) >> 20;
+    const uint64_t higher_mib = floor_mib > kAutoHeadroomFloorMiB ? floor_mib - kAutoHeadroomFloorMiB : 0ULL;
+    const uint64_t keep_mib   = std::max(floor_mib + later_mib, advice_headroom_mib + higher_mib) + aux_mib;
     const uint64_t per_avg_cap_bytes =
         static_cast<uint64_t>(ds41::tp2::kNumLayers) * std::max<uint64_t>(slot_bytes, 1ULL);
-    const uint64_t total_budget_res_bytes = (budget_res_mib << 20) + carveout_backed_bytes;
+    // Display memory holds experts, but not what the start needs beside them.
+    const uint64_t total_budget_res_bytes = avail_mib > keep_mib ? ((avail_mib - keep_mib) << 20) + carveout_backed_bytes : 0ULL;
     uint32_t rec = static_cast<uint32_t>(total_budget_res_bytes / per_avg_cap_bytes);
     if (rec > ds41::tp2::kNumExperts) rec = ds41::tp2::kNumExperts;
     if (out_recommended_avg_cap) *out_recommended_avg_cap = rec;
@@ -484,8 +492,10 @@ inline bool check_tp2_mem_budget(
             total_budget_res_bytes / (static_cast<uint64_t>(ds41::tp2::kNumLayers) * raw_slot_bytes_of(slot_bytes)), ds41::tp2::kNumExperts);
         *err_out = "NVMe offload RAM budget exceeded: MemAvailable=" + std::to_string(avail_mib) +
                    " MiB < planned=" + std::to_string(need_mib) + " MiB + floor=" + std::to_string(floor_mib) +
-                   " MiB (requested " + std::to_string(requested_avg_cap) + " residents per layer" +
-                   "; set DS41_TP2_AVG_CAP=" + std::to_string(rec_setting) + " on ALL ranks)";
+                   " MiB (requested " + std::to_string(requested_avg_cap) + " residents per layer; " +
+                   (rec_setting == 0ULL ? "this rank has too little free RAM for the offload)"
+                                        : "this rank has room for DS41_TP2_AVG_CAP=" + std::to_string(rec_setting) +
+                                          ", set the smallest number that any rank names on ALL ranks)");
     }
     return false;
 }
@@ -582,17 +592,30 @@ inline bool validate_expb_for_tp2_runtime(
 }
 
 struct Tp2EwmaTracker {
-    float    ewma         = 0.0f;
+    // `missing` takes the steps with a decode pass, and one per layer at most. It does not look at the lookups: the drive
+    // thread may count the hits of the last layers later, but never a miss, because the GPU waits for that one. So both
+    // nodes take the same samples. `named` are those of them that the guess from past requests had named.
+    static constexpr uint64_t kMostMissing = ds41::tp2::kNumLayers;
+
+    float    ewma         = 0.0f; // share of the lookups that miss
+    float    missing      = 0.0f; // experts per step that miss
+    float    named        = 0.0f;
+    bool     missing_known = false; // has seen a step with a decode pass
     bool     initialized  = false;
     uint64_t prev_lookups = 0ULL;
     uint64_t prev_misses  = 0ULL;
+    uint64_t prev_named   = 0ULL;
     uint64_t last_step_id = 0ULL;
 
     void reset() noexcept {
         ewma         = 0.0f;
+        missing      = 0.0f;
+        named        = 0.0f;
+        missing_known = false;
         initialized  = false;
         prev_lookups = 0ULL;
         prev_misses  = 0ULL;
+        prev_named   = 0ULL;
         last_step_id = 0ULL;
     }
 
@@ -600,6 +623,8 @@ struct Tp2EwmaTracker {
         uint64_t step_id,
         uint64_t total_lookups,
         uint64_t total_misses,
+        bool decoded = false,
+        uint64_t total_named = 0ULL,
         float alpha = 0.2f
     ) noexcept {
         const uint64_t dl = (total_lookups >= prev_lookups) ? (total_lookups - prev_lookups) : 0ULL;
@@ -610,8 +635,17 @@ struct Tp2EwmaTracker {
             ewma = initialized ? ((1.0f - alpha) * ewma + alpha * step_rate) : step_rate;
             initialized = true;
         }
+        if (decoded) {
+            const uint64_t dn    = (total_named >= prev_named) ? (total_named - prev_named) : 0ULL;
+            const float    now   = static_cast<float>(std::min(dm, kMostMissing));
+            const float    known = dm > 0ULL ? now * (static_cast<float>(std::min(dn, dm)) / static_cast<float>(dm)) : 0.0f; // the limit keeps the share
+            missing       = missing_known ? (1.0f - alpha) * missing + alpha * now : now;
+            named         = missing_known ? (1.0f - alpha) * named + alpha * known : known;
+            missing_known = true;
+        }
         prev_lookups = total_lookups;
         prev_misses  = total_misses;
+        prev_named   = total_named;
         last_step_id = step_id;
     }
 
@@ -663,19 +697,20 @@ inline bool build_mode_a_registered_buffers(
 }
 
 // Next-layer read-ahead has one source of guesses at a time: the router of the next layer on the GPU
-// (`DS41_OFFLOAD_ROUTER_PRED`, on by default on one node), else the requests the proxy has served
-// (`DS41_TP2_LOOKAHEAD_MAX`, Mode A, on by default on two nodes). The reads and their memory are the same for both.
+// (`DS41_OFFLOAD_ROUTER_PRED=1`, the default on one node), else the requests the proxy has served
+// (`DS41_TP2_LOOKAHEAD_MAX`, Mode A). The reads and their memory are the same for both. With `by_misses`, the default on
+// two nodes, both are there and every decode pass has one of them (ds41::router_pred::GuessSwitch).
 struct ReadAheadPlan {
-    uint32_t max_guesses  = 0u; // Experts per layer, 0 = off
-    bool     from_history = false;
+    uint32_t max_guesses = 0u; // Experts per layer, 0 = off
+    uint32_t history_max = 0u; // ... of a guess from past requests, 0 = the router guesses
     constexpr uint32_t slots() const noexcept { return ds41::tp2::probation_slots_for(max_guesses); }
 };
 
 inline ReadAheadPlan plan_read_ahead(const ds41::router_pred::Config& router, const char* env_lookahead_max,
                                      bool is_mode_a, int world_size) noexcept {
-    if (router.enabled) return {router.max_candidates, false};
+    if (router.enabled && !router.by_misses) return {router.max_candidates, 0u};
     const uint32_t n = ds41::tp2::resolve_lookahead_max(env_lookahead_max, is_mode_a, world_size);
-    return {n, n > 0u};
+    return {router.by_misses && n > 0u ? std::max(n, router.max_candidates) : n, n}; // DS41_TP2_LOOKAHEAD_MAX=0 turns off both
 }
 
 // Read-ahead memory: registers the slab with the decode ring and hands its slots to the proxy.
@@ -1036,7 +1071,9 @@ using kv_layout::kKvPageTokens;
 using kv_layout::kMaxSpecK;
 using kv_layout::kMaxSpecSnapRing;
 using kv_layout::kMaxSpecEvenSlots;
-inline constexpr int   kMaxPrefillBatch        = 16384; // Pass 15E: 16K Layer-Major MoE Superbatch ready!
+inline constexpr int   kMaxPrefillChunk        = 16384; // Pass 15E: 16K Layer-Major MoE Superbatch ready! Most of DS41_PREFILL_CHUNK
+inline constexpr int   kMaxPrefillBatch        = ds41::kLongChunkRows; // most rows of a pass (DS41_PREFILL_LONG_ROWS)
+static_assert(kMaxPrefillBatch >= kMaxPrefillChunk);
 inline constexpr int   kMaxDecodeBatch         = 64;
 inline constexpr float kRopeThetaWin           = 10000.0f;
 inline constexpr float kRopeThetaCompress      = 160000.0f;
@@ -2438,6 +2475,8 @@ struct EngramRuntimeProvider {
     std::function<bool(const EngramSeriesChunk* chunks, int n)> start_prefetch_series;
     // Bytes that the store leaves out of its buffers at startup, for chunks of this many rows. The expert slots get them.
     std::function<size_t(int max_prefill_chunk)> startup_spare_bytes;
+    // Bytes that it takes after the experts have their memory. auto_headroom_mib() was measured with them.
+    std::function<size_t(int max_prefill_chunk)> startup_bytes;
     std::function<void()> finish_prefetch;
     std::function<bool(c1_pipe::State&, engram_dpf::DsparkStreamMailbox*)> start_c1_prefetch;
 
@@ -2811,7 +2850,7 @@ public:
     void nvme_offload_on_step_complete(uint64_t step_id) noexcept {
         if (!nvme_offload_active_) return;
         const auto st = tp2_proxy_.stats();
-        tp2_ewma_.update(step_id, st.total_lookups, st.total_cold_misses);
+        tp2_ewma_.update(step_id, st.total_lookups, st.total_cold_misses, std::exchange(tp2_step_decoded_, false), st.history_named);
         if (step_id >= tp2_step_id_) tp2_step_id_ = step_id + 1ULL;
     }
     ds41::tp2::NvmeArbiter* tp2_nvme_arbiter() noexcept {
@@ -4258,8 +4297,10 @@ private:
     l2pf_windows::Span engram_wkv_head_span(const LayerWeights& lw, int M) const;
     // The matrix that the router of this layer reads first on this rank. `rank2_routes`: ds41::tp3_rank2::router_pass().
     l2pf_windows::Span router_gate_span(const LayerWeights& lw, int M, bool rank2_routes) const;
-    // `behind`: an event on stream_ to start behind, or null for the end of stream_ now.
-    bool launch_gap_l2pf(unsigned bit, int layer_id, int M, std::string* err_out, cudaEvent_t behind = nullptr);
+    // `behind`: an event on stream_ to start behind, or null for the end of stream_ now. `unless`: a count in device memory,
+    // the kernel loads nothing if it is not 0 then.
+    bool launch_gap_l2pf(unsigned bit, int layer_id, int M, std::string* err_out, cudaEvent_t behind = nullptr,
+                         const int32_t* unless = nullptr);
     l2pf_windows::Span lm_head_first_span(int M, bool needs_all_logits) const;
     bool run_moe_sublayer(
         int layer_id,
@@ -5927,6 +5968,9 @@ private:
     ds41::tp2::Tp2HostNumaSlab tp2_pad_slab_{};
     ds41::router_pred::Config  tp2_router_pred_{};    // DS41_OFFLOAD_ROUTER_PRED*
     ds41::router_pred::RunKey  tp2_run_key_{};
+    ds41::router_pred::GuessSwitch tp2_guess_switch_{};  // only with `by_misses`
+    bool                       tp2_router_guesses_ = true; // in this decode pass
+    bool                       tp2_step_decoded_   = false; // this step had a pass whose experts the directory looks up
     bool                       offload_doorbell_first_ = false; // DS41_OFFLOAD_DOORBELL_FIRST
     bool                       offload_doorbell_first_ran_ = false; // a pass has taken it, and the log says so
     ds41::cold_shield::Config  cold_shield_cfg_{};    // DS41_TP2_COLD_SHIELD*, off without the offload
@@ -5961,7 +6005,7 @@ private:
     int32_t*       d_tp2_cold_eids_     = nullptr; // [384]
     int32_t*       d_tp2_num_hot_         = nullptr; // [1]
     int32_t*       d_tp2_num_cold_        = nullptr; // [1]
-    int32_t*       d_tp2_num_misses_      = nullptr; // [1]
+    int32_t*       d_tp2_num_misses_      = nullptr; // [kNumLayers] only the split writes it, DS41_GAP_L2PF reads it on s_aux_
     const uint8_t** d_tp2_hot_active_ptrs_  = nullptr; // [384] cudaMalloc device-resident active hot slot ptrs
     const uint8_t** d_tp2_cold_active_ptrs_ = nullptr; // [384] cudaMalloc device-resident active cold slot ptrs
     uint64_t*      d_tp2_step_id_dev_     = nullptr; // [1] cudaMalloc monotonic step_id (CUDA Graph safe!)

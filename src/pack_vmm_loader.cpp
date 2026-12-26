@@ -1,5 +1,6 @@
 #include "ds41_vmm_loader.hpp"
 #include "ds41_gb10_display_carveout.hpp"
+#include "ds41_sha256.hpp"
 #include "ds41_vision_nvme_offload.hpp"
 
 #include <algorithm>
@@ -31,105 +32,50 @@ bool is_main_layer_routed_expert(const TensorEntry& e) noexcept {
     return name.substr(0, 7) == "layers." && name.find(".ffn.experts.") != std::string_view::npos;
 }
 
-// Self-contained FIPS 180-4 SHA-256 helper (zero link dependency on external crypto/glp TUs)
-struct InlineSha256 {
-    uint32_t state[8] = {
-        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
-        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
-    };
-    uint64_t bitlen = 0;
-    uint8_t buf[64]{};
-    size_t buflen = 0;
+// The layer in which decode steps read a tensor. Of the embedding table they read a few rows, and the image encoder not at all.
+int read_in_layer(const TensorEntry& e, bool with_experts) {
+    namespace pk = ds41::page_kinds;
+    const std::string_view name(e.name, strnlen(e.name, sizeof(e.name)));
+    const bool layer = name.rfind("layers.", 0) == 0, expert = e.section == SEC_MOE_EXPERTS;
+    const int  block = expert ? pk::kBlock : 0;
+    if ((expert && !with_experts) || e.section == SEC_VISION_VIT || name == "embed.weight") return pk::kCold;
+    if (!layer) return block + pk::kDraft;
+    int    l = 0;
+    size_t i = 7;
+    for (; i < name.size() && name[i] >= '0' && name[i] <= '9' && l < pk::kLayers; ++i) l = l * 10 + (name[i] - '0');
+    return i > 7 && i < name.size() && name[i] == '.' && l < pk::kLayers ? block + l : pk::kCold;
+}
 
-    static inline uint32_t rotr(uint32_t x, uint32_t n) noexcept {
-        return (x >> n) | (x << (32u - n));
+#if defined(DS41_CUDA_MALLOC_SLAB)
+struct DeviceSlab {
+    void* p = nullptr;
+    void (*give_back)(void*) = nullptr; // null: cudaFree
+
+    DeviceSlab() = default;
+    DeviceSlab(const DeviceSlab&) = delete;
+    DeviceSlab& operator=(const DeviceSlab&) = delete;
+    ~DeviceSlab() {
+        if (p && give_back) give_back(p);
+        else if (p) (void)cudaFree(p);
     }
-
-    void transform(const uint8_t block[64]) noexcept {
-        static constexpr uint32_t K[64] = {
-            0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
-            0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
-            0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
-            0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
-            0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
-            0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
-            0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
-            0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
-        };
-        uint32_t w[64];
-        for (int i = 0; i < 16; ++i) {
-            w[i] = (static_cast<uint32_t>(block[4 * i]) << 24) |
-                   (static_cast<uint32_t>(block[4 * i + 1]) << 16) |
-                   (static_cast<uint32_t>(block[4 * i + 2]) << 8) |
-                   static_cast<uint32_t>(block[4 * i + 3]);
-        }
-        for (int i = 16; i < 64; ++i) {
-            const uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
-            const uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-        }
-        uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
-        uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
-        for (int i = 0; i < 64; ++i) {
-            const uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
-            const uint32_t ch = (e & f) ^ ((~e) & g);
-            const uint32_t t1 = h + S1 + ch + K[i] + w[i];
-            const uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
-            const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-            const uint32_t t2 = S0 + maj;
-            h = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-        }
-        state[0] += a; state[1] += b; state[2] += c; state[3] += d;
-        state[4] += e; state[5] += f; state[6] += g; state[7] += h;
-    }
-
-    void update(const uint8_t* data, size_t len) noexcept {
-        if (!data || len == 0) return;
-        size_t i = 0;
-        if (buflen > 0) {
-            while (i < len && buflen < 64) {
-                buf[buflen++] = data[i++];
-            }
-            if (buflen == 64) {
-                transform(buf);
-                bitlen += 512;
-                buflen = 0;
+    bool alloc(size_t bytes, const SlabMemory& from, const std::vector<ds41::page_kinds::Span>& spans, const ds41::page_kinds::LayerBytes& outside, int rank) {
+        if (from.alloc && from.release) {
+            const ds41::page_kinds::Slab slab = from.alloc(bytes, spans, outside, from.keep_free_mib, rank);
+            if (slab.lost || slab.full) return false;
+            if (slab.p) {
+                p         = slab.p;
+                give_back = from.release;
+                return true;
             }
         }
-        while (i + 64 <= len) {
-            transform(data + i);
-            bitlen += 512;
-            i += 64;
-        }
-        while (i < len) {
-            buf[buflen++] = data[i++];
-        }
+        return cudaMalloc(&p, bytes) == cudaSuccess && p != nullptr;
     }
-
-    void finish(uint8_t out[32]) noexcept {
-        bitlen += static_cast<uint64_t>(buflen) * 8ULL;
-        buf[buflen++] = 0x80u;
-        if (buflen > 56) {
-            while (buflen < 64) buf[buflen++] = 0;
-            transform(buf);
-            buflen = 0;
-        }
-        while (buflen < 56) buf[buflen++] = 0;
-        for (int i = 7; i >= 0; --i) {
-            buf[buflen++] = static_cast<uint8_t>((bitlen >> (i * 8)) & 0xFFu);
-        }
-        transform(buf);
-        for (int i = 0; i < 8; ++i) {
-            out[4 * i + 0] = static_cast<uint8_t>((state[i] >> 24) & 0xFFu);
-            out[4 * i + 1] = static_cast<uint8_t>((state[i] >> 16) & 0xFFu);
-            out[4 * i + 2] = static_cast<uint8_t>((state[i] >> 8) & 0xFFu);
-            out[4 * i + 3] = static_cast<uint8_t>(state[i] & 0xFFu);
-        }
-    }
+    void* release() noexcept { void* q = p; p = nullptr; return q; }
 };
+#endif
 
-inline void sha256_bytes_inline(const uint8_t* data, size_t len, uint8_t out[32]) noexcept {
-    InlineSha256 h;
+inline void sha256_bytes(const uint8_t* data, size_t len, uint8_t out[32]) noexcept {
+    ds41::sha256::Hasher h;
     h.update(data, len);
     h.finish(out);
 }
@@ -206,7 +152,7 @@ inline bool verify_scale_hybrid_sha256(
     if (rows == 0u || cols == 0u) {
         if (encoded_nbytes != 0u) return false;
         uint8_t digest[32];
-        sha256_bytes_inline(nullptr, 0u, digest);
+        sha256_bytes(nullptr, 0u, digest);
         return std::memcmp(digest, expected_sha256, 32) == 0;
     }
     if (!encoded) return false;
@@ -218,7 +164,7 @@ inline bool verify_scale_hybrid_sha256(
     if (encoded_nbytes < 1u + bit1_bytes) return false; // the shortest row, so a damaged width cannot ask for any memory it likes
 
     std::vector<uint8_t> row_buf(cols_sz);
-    InlineSha256 sha;
+    ds41::sha256::Hasher sha;
     size_t off = 0u;
     for (uint64_t r = 0u; r < rows; ++r) {
         if (off >= encoded_nbytes) return false;
@@ -321,22 +267,24 @@ bool release_carveout_for_loader(const PackVmmLoader* loader) noexcept {
 
 } // namespace
 
-PackVmmLoader::~PackVmmLoader() {
-    if (slab_) {
-        if (!release_carveout_for_loader(this)) {
+PackVmmLoader::~PackVmmLoader() { drop_slab(); }
+
+void PackVmmLoader::drop_slab() noexcept {
+    if (!slab_) return;
+    if (!release_carveout_for_loader(this)) {
+        if (slab_release_) {
+            slab_release_(slab_);
 #if defined(DS41_CUDA_MALLOC_SLAB)
-            if (slab_is_device_) {
-                (void)cudaFree(slab_);
-            } else {
-                std::free(slab_);
-            }
-#else
-            std::free(slab_);
+        } else if (slab_is_device_) {
+            (void)cudaFree(slab_);
 #endif
+        } else {
+            std::free(slab_);
         }
-        slab_ = nullptr;
-        slab_is_device_ = false;
     }
+    slab_           = nullptr;
+    slab_is_device_ = false;
+    slab_release_   = nullptr;
 }
 
 bool PackVmmLoader::load_file(const std::string& path, bool use_o_direct) {
@@ -465,6 +413,7 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
 
         uint8_t* committed_slab = nullptr;
         bool committed_is_device = false;
+        void (*committed_release)(void*) = nullptr;
         size_t committed_payload_bytes = tmp_payload;
         std::vector<size_t> tmp_slab_offsets;
         uint64_t tmp_skipped_bytes = 0u;
@@ -540,15 +489,14 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
             const char* force_host_env = std::getenv("DS41_FORCE_HOST_SLAB");
             const bool use_cuda_slab = !(force_host_env && std::strcmp(force_host_env, "1") == 0) && (tmp_payload > 0);
             if (use_cuda_slab) {
-                void* dev_ptr = nullptr;
-                if (cudaMalloc(&dev_ptr, tmp_payload) != cudaSuccess || !dev_ptr) {
-                    return false;
+                std::vector<ds41::page_kinds::Span> spans;
+                if (opts.slab_memory.alloc) for (const auto& e : tmp_entries) {
+                    spans.push_back({static_cast<size_t>(e.data_offset - tmp_hdr.data_offset), static_cast<size_t>(e.data_nbytes),
+                                     read_in_layer(e, opts.slab_memory.experts)});
                 }
-                struct ScopedCudaMem {
-                    void* p = nullptr;
-                    ~ScopedCudaMem() { if (p) (void)cudaFree(p); }
-                    void* release() noexcept { void* q = p; p = nullptr; return q; }
-                } dev_guard{dev_ptr};
+                DeviceSlab dev_guard;
+                if (!dev_guard.alloc(tmp_payload, opts.slab_memory, spans, {}, static_cast<int>(tmp_hdr.rank))) return false;
+                void* const dev_ptr = dev_guard.p;
 
                 const size_t kBounce = 64ULL * 1024 * 1024; // 64 MiB multiple of 64 KiB
                 ScopedAlignedMem bounce;
@@ -568,7 +516,7 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
                     size_t idx = 0;
                     uint64_t end_rel = 0;
                     bool is_hyb = false;
-                    InlineSha256 sha;
+                    ds41::sha256::Hasher sha;
                     std::vector<uint8_t> hyb_buf;
                 };
                 std::vector<PartialTensor> partials;
@@ -671,7 +619,7 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
                                         }
                                     } else {
                                         uint8_t digest[32];
-                                        sha256_bytes_inline(data_ptr, static_cast<size_t>(e.data_nbytes), digest);
+                                        sha256_bytes(data_ptr, static_cast<size_t>(e.data_nbytes), digest);
                                         if (std::memcmp(digest, e.sha256, 32) != 0) {
                                             failed.store(true, std::memory_order_relaxed);
                                             break;
@@ -700,7 +648,7 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
                         const auto& e = tmp_entries[order[ord_cursor++]];
                         if (e.data_nbytes != 0u) return false;
                         uint8_t digest[32];
-                        sha256_bytes_inline(nullptr, 0u, digest);
+                        sha256_bytes(nullptr, 0u, digest);
                         if (std::memcmp(digest, e.sha256, 32) != 0) return false;
                     }
                 }
@@ -708,6 +656,7 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
                 (void)::posix_fadvise(fd.fd, 0, 0, POSIX_FADV_DONTNEED);
 #endif
                 fd.reset();
+                committed_release = dev_guard.give_back;
                 committed_slab = static_cast<uint8_t*>(dev_guard.release());
                 committed_is_device = true;
             } else
@@ -757,7 +706,7 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
                                 }
                             } else {
                                 uint8_t digest[32];
-                                sha256_bytes_inline(data_ptr, static_cast<size_t>(e.data_nbytes), digest);
+                                sha256_bytes(data_ptr, static_cast<size_t>(e.data_nbytes), digest);
                                 if (std::memcmp(digest, e.sha256, 32) != 0) {
                                     failed.store(true, std::memory_order_relaxed);
                                     break;
@@ -809,16 +758,28 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
                 return blocks[idx].rows * blocks[idx].cols * dtype_elem_bytes(tmp_entries[idx].dtype);
             };
             size_t cur_slab_off = 0u;
+            std::vector<ds41::page_kinds::Span> spans;
+            ds41::page_kinds::LayerBytes        outside{};
+            const auto place_in_slab = [&](size_t idx, uint64_t bytes) {
+                tmp_slab_offsets[idx] = cur_slab_off;
+                if (opts.slab_memory.alloc) {
+                    spans.push_back({cur_slab_off, static_cast<size_t>(bytes), read_in_layer(tmp_entries[idx], opts.slab_memory.experts)});
+                }
+                cur_slab_off += static_cast<size_t>(bytes);
+            };
             for (size_t idx : order) {
                 const auto& e = tmp_entries[idx];
                 if (is_skipped(idx)) {
                     tmp_skipped_bytes += e.data_nbytes;
+                    if (const int l = read_in_layer(e, false); opts.slab_memory.alloc && external[idx] != 0u && l != ds41::page_kinds::kCold) {
+                        const TensorBlock b = opts.block_of ? opts.block_of(e, static_cast<int>(tmp_hdr.rank), static_cast<int>(tmp_hdr.world_size)) : TensorBlock{};
+                        outside[static_cast<size_t>(l)] += static_cast<size_t>(b.set() ? b.rows * b.cols * dtype_elem_bytes(e.dtype) : e.data_nbytes);
+                    }
                     continue;
                 }
                 if (!blocks.empty() && blocks[idx].set()) {
                     const uint64_t kept = padded_bytes(block_bytes(idx));
-                    tmp_slab_offsets[idx] = cur_slab_off;
-                    cur_slab_off += static_cast<size_t>(kept);
+                    place_in_slab(idx, kept);
                     tmp_cut_bytes += padded_bytes(e.data_nbytes) - kept;
                     continue;
                 }
@@ -831,20 +792,14 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
                 if (padded > static_cast<uint64_t>(std::numeric_limits<size_t>::max() - cur_slab_off)) {
                     return false;
                 }
-                tmp_slab_offsets[idx] = cur_slab_off;
-                cur_slab_off += static_cast<size_t>(padded);
+                place_in_slab(idx, padded);
             }
             committed_payload_bytes = cur_slab_off;
 
             bool use_cuda_slab = false;
             ScopedAlignedMem host_slab;
 #if defined(DS41_CUDA_MALLOC_SLAB)
-            void* dev_ptr = nullptr;
-            struct ScopedCudaMem {
-                void* p = nullptr;
-                ~ScopedCudaMem() { if (p) (void)cudaFree(p); }
-                void* release() noexcept { void* q = p; p = nullptr; return q; }
-            } dev_guard;
+            DeviceSlab dev_guard;
 #endif
 
             if (cur_slab_off > 0u) {
@@ -852,10 +807,7 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
                 const char* force_host_env = std::getenv("DS41_FORCE_HOST_SLAB");
                 use_cuda_slab = !(force_host_env && std::strcmp(force_host_env, "1") == 0);
                 if (use_cuda_slab) {
-                    if (cudaMalloc(&dev_ptr, cur_slab_off) != cudaSuccess || !dev_ptr) {
-                        return false;
-                    }
-                    dev_guard.p = dev_ptr;
+                    if (!dev_guard.alloc(cur_slab_off, opts.slab_memory, spans, outside, static_cast<int>(tmp_hdr.rank))) return false;
                 } else
 #endif
                 {
@@ -865,7 +817,7 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
 
             uint8_t* slab_dst_base =
 #if defined(DS41_CUDA_MALLOC_SLAB)
-                use_cuda_slab ? static_cast<uint8_t*>(dev_ptr) :
+                use_cuda_slab ? static_cast<uint8_t*>(dev_guard.p) :
 #endif
                 static_cast<uint8_t*>(host_slab.ptr);
 
@@ -905,7 +857,7 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
                 bool skipped = false;
                 bool verify = false;
                 bool is_hyb = false;
-                InlineSha256 sha;
+                ds41::sha256::Hasher sha;
                 std::vector<uint8_t> hyb_buf;
             };
             std::vector<PartialTensor> partials;
@@ -1062,7 +1014,7 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
                                 }
                             } else {
                                 uint8_t digest[32];
-                                sha256_bytes_inline(data_ptr, static_cast<size_t>(e.data_nbytes), digest);
+                                sha256_bytes(data_ptr, static_cast<size_t>(e.data_nbytes), digest);
                                 if (std::memcmp(digest, e.sha256, 32) != 0) {
                                     failed.store(true, std::memory_order_relaxed);
                                     break;
@@ -1092,7 +1044,7 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
                 if (e.data_nbytes != 0u) return false;
                 if (must_verify(idx)) {
                     uint8_t digest[32];
-                    sha256_bytes_inline(nullptr, 0u, digest);
+                    sha256_bytes(nullptr, 0u, digest);
                     if (std::memcmp(digest, e.sha256, 32) != 0) return false;
                     if (is_skipped(idx)) ++tmp_skipped_verified;
                 }
@@ -1112,6 +1064,7 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
 #endif
             fd.reset();
 #if defined(DS41_CUDA_MALLOC_SLAB)
+            committed_release = dev_guard.give_back;
             committed_slab = use_cuda_slab
                 ? static_cast<uint8_t*>(dev_guard.release())
                 : static_cast<uint8_t*>(host_slab.release());
@@ -1124,15 +1077,7 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
         }
 
         // Commit validated state atomically!
-        if (slab_) {
-            if (!release_carveout_for_loader(this)) {
-#if defined(DS41_CUDA_MALLOC_SLAB)
-                if (slab_is_device_) (void)cudaFree(slab_); else std::free(slab_);
-#else
-                std::free(slab_);
-#endif
-            }
-        }
+        drop_slab();
         hdr_ = tmp_hdr;
         entries_ = std::move(tmp_entries);
         blocks_ = std::move(blocks);
@@ -1140,6 +1085,7 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
         name_map_ = std::move(tmp_map);
         slab_ = committed_slab;
         slab_is_device_ = committed_is_device;
+        slab_release_ = committed_release;
         payload_bytes_ = committed_payload_bytes;
         skip_section_mask_ = effective_skip_mask;
         skipped_payload_bytes_ = tmp_skipped_bytes;
