@@ -464,6 +464,32 @@ void test_connect_has_a_limit() {
     std::printf("[PASS] a connection attempt ends at the deadline (%zu connected, the last one took %.2f s)\n", in.size(), sec);
 }
 
+// All attempts of a client together have one limit, and none follows when rank 0 has left.
+void test_link_attempts_end() {
+    int fd[2];
+    CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, fd) == 0);
+    const auto never = Clock::time_point::max();
+    const auto tries = [&](bool server, int rank0_fd, Clock::time_point until, int works_at, int ms = 0) {
+        int        n    = 0;
+        const bool done = connect_link(server, rank0_fd, until, [&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+            return ++n == works_at;
+        });
+        CHECK(done == (n == works_at));
+        return n;
+    };
+    CHECK(tries(false, fd[0], never, 3) == 3 && tries(false, -1, never, 3) == 3); // no connection to rank 0 is not a dead rank 0
+    CHECK(tries(true, fd[0], never, 3) == 1);
+    CHECK(tries(false, fd[0], Clock::now(), 1) == 1); // the first attempt always runs
+    const auto began = Clock::now();
+    CHECK(tries(false, fd[0], began + std::chrono::milliseconds(700), 21, 200) <= 3);
+    CHECK(Clock::now() - began < std::chrono::milliseconds(1500)); // without a limit 6 s
+    ::close(fd[1]);
+    CHECK(tries(false, fd[0], never, 21) == 1);
+    ::close(fd[0]);
+    std::printf("[PASS] a client stops trying at its limit, and when rank 0 has left\n");
+}
+
 void test_waiting_is_reported() {
     int fd[2];
     CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, fd) == 0);
@@ -522,6 +548,7 @@ int main() {
     test_barrier_waits_for_slow_links();
     test_agreement_with_a_rank_that_left();
     test_connect_has_a_limit();
+    test_link_attempts_end();
     test_waiting_is_reported();
     std::printf("test_startup_sockets_host: OK\n");
     return 0;

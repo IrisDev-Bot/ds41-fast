@@ -46,6 +46,8 @@ Measured at 2,200&nbsp;MHz, each change alone, so do not add them up. All are on
 
 - **Three Sparks:** running chats no longer pause for the management network when a conversation is evicted, the context memory grows or a picture arrives. With `DS41_PEERS` on Wi-Fi, 7 of 8 rounds of four staggered 15K prompts had a pause above 1.6&nbsp;s with v0.19.0, and none of 8 with v0.20.0. [More](docs/tp3.md).
 - **Three and four Sparks, a long prompt that never started:** while short prompts kept coming next to running answers, a prompt from about 17,000 tokens on (25,000 on three Sparks) could wait without end. Now at most three rounds of short prompts run between two turns of long ones. In v0.12.0 to v0.19.0, on three Sparks since v0.16.0.
+- **Three and four Sparks, not enough free memory:** the start says so before it loads anything. If only the larger prompt chunks do not fit, it uses smaller ones and logs a warning.
+- **An interrupted start** no longer blocks the next one while it reads new Engram files.
 - **A drive that hangs:** a read that never comes back while the server stops can no longer write into memory that was already freed. Very unlikely, and also in v0.19.0.
 - **One Spark, memory runs out while a draft is prepared:** the engine now always stops with a final error, as the server already did. Before, a program that calls the library itself could try the step again and get other tokens.
 - **Turning thinking off:** `"thinking": {"type": "disabled"}` and `chat_template_kwargs: {"thinking_mode": "chat"}` now work in chat completions. Before, they were ignored.

@@ -765,15 +765,18 @@ command -v sha256sum >/dev/null || fail "sha256sum not installed"
 command -v curl >/dev/null || fail "curl not installed"
 command -v setsid >/dev/null || fail "setsid (util-linux) not installed"
 command -v flock >/dev/null || fail "flock (util-linux) not installed"
+lock_idle_rank() {
+  acquire_rank_lock
+  for f in "$PID_FILE" "$WD_FILE"; do
+    pid_state "$f"
+    case "$PSTATE" in
+      running) fail "rank $RANK already running (pid $PF_PID gen=${PF_GEN:-legacy}); run cluster_stop.sh first" ;;
+      invalid) fail "malformed pid file $f; inspect and remove it first" ;;
+    esac
+  done
+}
 make_run_dir
-acquire_rank_lock
-for f in "$PID_FILE" "$WD_FILE"; do
-  pid_state "$f"
-  case "$PSTATE" in
-    running) fail "rank $RANK already running (pid $PF_PID gen=${PF_GEN:-legacy}); run cluster_stop.sh first" ;;
-    invalid) fail "malformed pid file $f; inspect and remove it first" ;;
-  esac
-done
+lock_idle_rank
 # Two swapped Engram tables have the same size, and headerless ones do not say which rank they belong to: the
 # engine would load them and compute wrong logits. The manifest of the export has their SHA-256.
 json_value() { printf "%s\n" "$1" | sed -n "s/.*\"$2\":\"\{0,1\}\([^,\"]*\).*/\1/p" | head -n 1; }
@@ -823,7 +826,10 @@ check_engram() {
   ENGRAM_DIGEST="$(json_value "$ENGRAM_OBJECTS" engram_digest_u64)"
   ENGRAM_DIGEST="${ENGRAM_DIGEST:--}"
 }
+# Reading new Engram files takes minutes. An interrupted start would block every start and stop on this node for so long.
+exec 9>&-
 check_engram
+lock_idle_rank
 COMPACT_STATUS="disabled"
 if [ "$PREBOOT_COMPACT" = "1" ]; then
   if [ -w /proc/sys/vm/compact_memory ]; then
@@ -868,6 +874,13 @@ elif [ "$BOOST_FACTOR" -gt 0 ]; then
 fi
 A="$(avail_mib)"
 [ -n "$A" ] && [ "$A" -ge "$MIN_FREE_MIB" ] || fail "MemAvailable ${A:-0} MiB < hard floor ${MIN_FREE_MIB} MiB"
+if [ "$WORLD_SIZE" -ge 3 ]; then # the whole pack goes into memory. Too little would only show when the watchdog ends the server while it loads.
+  PACK_BYTES="$(stat -L -c %s "$PACK_DIR/rank$RANK.ds41")" || fail "cannot stat $PACK_DIR/rank$RANK.ds41"
+  PACK_MIB=$((PACK_BYTES / 1048576))
+  if [ "$WORLD_SIZE" = 3 ]; then REST_MIB=6000; else REST_MIB=3000; fi # no start gets by with less (default: 10.5 and 6.3 GiB)
+  [ "$A" -ge $((PACK_MIB + REST_MIB + MIN_FREE_MIB)) ] \
+    || fail "MemAvailable $A MiB is too little: the pack takes $PACK_MIB MiB, the rest of the start $REST_MIB MiB, and $MIN_FREE_MIB MiB stay free (DS41_MIN_FREE_MIB)"
+fi
 SHA_BIN="$(sha256sum "$BIN" | awk "{print \$1}")" || fail "sha256sum failed on $BIN"
 SHA_LIB="$(sha256sum "$LIB" | awk "{print \$1}")" || fail "sha256sum failed on $LIB"
 SHA_MAN="$(sha256sum "$MANIFEST" | awk "{print \$1}")" || fail "sha256sum failed on $MANIFEST"
