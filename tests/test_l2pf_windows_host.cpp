@@ -220,7 +220,7 @@ void test_post_cursor() {
     }
 }
 
-// DS41_GAP_L2PF: on with two nodes, elsewhere only if asked for, small passes only.
+// DS41_GAP_L2PF: on with two nodes, with one only if asked for, never with more, small passes only.
 void test_gap() {
     for (int M = 0; M <= 64; ++M) {
         for (unsigned bit : {kGapExperts, kGapAttn}) {

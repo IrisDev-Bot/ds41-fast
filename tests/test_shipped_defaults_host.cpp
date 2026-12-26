@@ -309,7 +309,7 @@ std::vector<Row> table() {
         {"DS41_RING4_PAIRED_RS", "1", kOn, [] { return b(ds41::comm::ring4_paired_rs_requested(std::getenv(ds41::comm::kRing4PairedRsEnv))); }},
         {"DS41_VISION_ROCE_BCAST", "0", kOptIn, [] { return b(ds41::vision_roce::env_vision_roce_bcast()); }},
         {"DS41_RING4_VISION_ROCE", "1", kOn, [] { return b(ds41::vision_roce::env_ring4_vision_roce()); }},
-        {"DS41_TP3_VISION_ROCE", "0", kOptIn, [] { return b(ds41::vision_roce::env_tp3_vision_roce()); }},
+        {"DS41_TP3_VISION_ROCE", "1", kOn, [] { return b(ds41::vision_roce::env_tp3_vision_roce()); }},
         {"DS41_OFFLOAD_EMBED", "0", kOptIn, [] {
              return b(ds41::embed_offload::decide(4, std::getenv("DS41_OFFLOAD_EMBED"), false).offload);
          }},
@@ -335,7 +335,9 @@ std::vector<Row> table() {
             return std::fabs(ds41::routing::DualConfCutoffConfig::from_env().max_temp - 0.70) < 1e-9 ? std::string("0.70") : std::string("other"); }},
         {"DS41_C1_C2T_CALIB", "0", kOptIn, [] { return b(ds41::routing::C2TCalibratorConfig::from_env().enabled); }},
         {"DS41_C1_OPT_TREE", "1", kOn, [] { return b(ds41::c1::OptTreeConfig::from_env().enabled); }},
-        {"DS41_GREEDY_LONG_DRAFTS", "0", kOptIn, [] { return b(ds41::c1::OptTreeConfig::from_env(2).long_drafts); }},
+        {"DS41_GREEDY_LONG_DRAFTS", "1", kOn, [] {
+            const auto on = [](int world) { return ds41::c1::OptTreeConfig::from_env(world).long_drafts; };
+            return on(3) || on(4) ? std::string("on with three or four nodes") : b(on(1) && on(2)); }},
         {"DS41_C1_C2T_MAX_TEMP", "0.70", kValue, [] {
             return std::fabs(ds41::routing::C2TCalibratorConfig::from_env().max_temp - 0.70) < 1e-9 ? std::string("0.70") : std::string("other"); }},
         {"DS41_PREFILL_SWA_BOUNDARY_AG", "1", kOn, [] {
@@ -474,7 +476,8 @@ std::vector<Row> table() {
         {"DS41_TP2_STREAM_L2PF", "0", kOptIn, {}, "include/ds41_tp2_split_moe.cuh", "inline constexpr bool kTp2StreamL2pfDefault = false;"},
         {"DS41_TP2_PREFILL_LAYER_MAJOR", "0", kOptIn, {}, "include/ds41_tp2_prefill_wave_lm.cuh",
          "std::getenv(\"DS41_TP2_PREFILL_LAYER_MAJOR\"), false)"},
-        {"DS41_SAMPLED_STREAM_PLAN", "0", kOptIn, {}, "include/ds41_c1_tree_cost_v2.hpp", "parse_bool(\"DS41_SAMPLED_STREAM_PLAN\", false)"},
+        {"DS41_SAMPLED_STREAM_PLAN", "1", kOn, {}, "include/ds41_c1_tree_cost_v2.hpp",
+         "parse_bool(\"DS41_SAMPLED_STREAM_PLAN\", true)"},
         {"DS41_TP2_C1_PLANNER_DEPTH", "1", kOn, [] {
              // On at two nodes only.
              return b(ds41::tp2::c1_planner_depth_from_env(2) && !ds41::tp2::c1_planner_depth_from_env(1)); }},

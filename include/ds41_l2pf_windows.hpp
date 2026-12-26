@@ -270,7 +270,7 @@ inline W1Plan wqb_full_plan(int M, Span qa, Span kv, Span wqb, size_t unit) noex
 
 // ---- DS41_GAP_L2PF ----
 // Behind the experts and behind the attention, DRAM is almost idle until the next kernel reads weights: with one node in
-// the mHC steps, with more also in the combine and the AllReduce. The windows above fill only the waits themselves, about
+// the mHC steps, with two also in the combine and the AllReduce. The windows above fill only the waits themselves, about
 // 5 us each with two nodes. There the weights that the next kernels read can come into L2:
 //   1  behind the experts: wq_a and wkv of the next layer, then the start of its wq_b. Behind the last layer the start of
 //      the LM head.
@@ -286,7 +286,7 @@ inline constexpr int      kGapQaWkvCtas = 3;
 inline constexpr int      kGapWqbCtas   = 4;
 inline constexpr int      kGapGateCtas  = 2;
 
-// "0" to "3" as asked for, both parts with two nodes and none with other numbers if unset or empty, anything else 0.
+// "0" to "3" as asked for, both parts with two nodes and none with one if unset or empty, anything else 0.
 inline constexpr unsigned parse_gap(const char* v, bool two_nodes) noexcept {
     if (v == nullptr || v[0] == '\0') return two_nodes ? kGapExperts | kGapAttn : 0u;
     return v[0] >= '0' && v[0] <= '3' && v[1] == '\0' ? static_cast<unsigned>(v[0] - '0') : 0u;

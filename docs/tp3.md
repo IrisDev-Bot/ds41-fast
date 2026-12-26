@@ -61,7 +61,7 @@ These switches matter only with three Sparks, or work differently there:
 | `DS41_TP3_ROUTER_RANK2` | `2` | Rank 2 computes the MoE router for all three ranks in decode passes up to 32 rows (`1` limits to 16 rows, `0` disables), with one small exchange per layer. The output stays bit-identical |
 | `DS41_TP3_QTAIL_HEADS` | `auto` | Rank 2 computes the last 6 (up to 12 rows) or 4 (13–32 rows) Q heads of ranks 0 and 1 and sends them over the ring (`2`, `4`, `6` fix the count; `0` disables). The output stays bit-identical |
 | `DS41_TP3_MOE_2WAVE_AR` | `0` | `1` sends the MoE output of decode passes with 17 to 64 rows in two waves, the first one while W2 still computes the second. The output stays bit-identical. Not yet timed ([tuning.md](tuning.md)) |
-| `DS41_TP3_VISION_ROCE` | `0` | `1` sends image features from rank 0 to ranks 1 and 2 over RoCE instead of the management network. Same answers; running chats wait less for a new picture when that network is Wi-Fi ([measured](tuning.md#ds41_tp3_vision_roce)) |
+| `DS41_TP3_VISION_ROCE` | `1` | Image features go from rank 0 to ranks 1 and 2 over RoCE. `0` sends them over the management network: same answers, but running chats wait longer for a new picture when that network is Wi-Fi ([measured](tuning.md#ds41_tp3_vision_roce)) |
 | `DS41_DECODE_RSAG_MIN_BYTES_ATTN` | `327680` | From this size on the attention all-reduce takes two rounds instead of one hop. 20,480 bytes are one row, so the default is 16 rows. The MoE all-reduce has its own limit, `DS41_DECODE_RSAG_MIN_BYTES`, `524288` (26 rows) |
 | `DS41_RING_WAIT_L2PF_AFTER_R1` | `0` | `1` holds the weight prefetch of the two-round MoE all-reduce back until the first round is done |
 | `DS41_TP3_COST_SCALE` | `0` | `1` plans draft trees with estimated step times for three ranks instead of those measured on four |
@@ -90,7 +90,14 @@ With Tailscale on all three Sparks, use their `100.x.y.z` addresses in `DS41_PEE
 tailscale ping spark-02     # pong from spark-02 (100.x.y.z) via 10.12.2.2:41641 in 1ms
 ```
 
-This matters most when the management network is Wi-Fi. Up to v0.19.0, new prompts and running answers waited for it whenever all 64 slots held conversations or the KV pool grew. Four prompts of 15K tokens, one second apart, paused for up to 3.9&nbsp;s; with the Tailscale addresses the same version stayed at 1.5&nbsp;s. Newer versions send only pictures, log probabilities of a prompt and, with `DS41_JSON_SCHEMA=1`, the steps of a JSON schema this way. [`DS41_TP3_VISION_ROCE=1`](tuning.md#ds41_tp3_vision_roce) sends pictures over the cables too.
+This matters most when the management network is Wi-Fi. Up to v0.19.0, new prompts and running answers waited for it whenever all 64 slots held conversations or the KV pool grew; with the Tailscale addresses v0.19.0 does not have these pauses either. Since v0.20.0 these messages use the cables. Four prompts of 15K tokens, one second apart, `DS41_PEERS` on Wi-Fi, eight rounds after other long prompts:
+
+| Version | Rounds with a pause above 1.6&nbsp;s | Longest pause of a round, mean / highest | All four answers done |
+| :--- | ---: | ---: | ---: |
+| v0.19.0 | 7 of 8 | 2.0 / 2.6&nbsp;s | 18.4&nbsp;s |
+| v0.20.0 | 0 of 8 | 1.4 / 1.5&nbsp;s | 17.0&nbsp;s |
+
+What still goes over `DS41_PEERS`: a few KB for each picture, log probabilities of a prompt and, with `DS41_JSON_SCHEMA=1`, the steps of a JSON schema.
 
 ### Behind a switch
 

@@ -283,7 +283,7 @@ struct TreeCostV2Config {
         TreeCostV2Config cfg{};
         cfg.offload_world   = (ds41::tp::uses_nvme_offload(world) && scale.on()) ? world : 0;
         cfg.stream_prices   = cfg.offload_world != 0 && parse_bool("DS41_STREAM_PRICES", true);
-        cfg.sampled_stream  = cfg.stream_prices && parse_bool("DS41_SAMPLED_STREAM_PLAN", false);
+        cfg.sampled_stream  = cfg.stream_prices && parse_bool("DS41_SAMPLED_STREAM_PLAN", true);
         cfg.k8_unlocked     = tp3_cost::k8_unlock_from_env(world);
         TreeCostV2Config estimated{};
         estimated.k8_unlocked = cfg.k8_unlocked;
@@ -356,7 +356,7 @@ struct TreeCostV2Config {
     // The prices of one step. The ones measured with one stream hold only while one request is live: with several, the
     // scheduler can still hand out a batch of one, so `before_split` counts the runnable requests before it split them.
     // They are for greedy requests: the planner of sampled ones estimates each draft differently, and there they gained
-    // nothing by themselves. With DS41_SAMPLED_STREAM_PLAN=1 a sampled request gets them together with the better estimate
+    // nothing by themselves. With DS41_SAMPLED_STREAM_PLAN a sampled request gets them together with the better estimate
     // (profiled_budget::blend_tree_probs). `p_cold` < 0: no miss rate is measured, the assumed one stays.
     TreeCostV2Config for_step(double p_cold, int live, int before_split, bool greedy) const noexcept {
         TreeCostV2Config out = *this;
