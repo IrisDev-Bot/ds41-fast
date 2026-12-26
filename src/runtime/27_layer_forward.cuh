@@ -115,10 +115,12 @@ bool Ds41Tp4Runtime::forward_single_layer_device(
     const bool ok = forward_single_layer_impl(
         layer_id, h_slot_ids, h_token_ids, h_positions, M, d_h4, d_pre_mix,
         ds41::mhc_behind_ar::MhcLayerCarryState::none(), nullptr, &dummy_next, err_out);
+    // This call is a pass of its own: the next one may want the same layer, so it leaves no copies behind.
+    const bool promoted = tp2_promote_held(/*pass_ends=*/true, err_out);
     if (!rejoin_aux_stream_checked(err_out, "forward_single_layer_device aux join")) {
         return false;
     }
-    return ok;
+    return ok && promoted;
 }
 
 bool Ds41Tp4Runtime::mhc_w1(int mode, int rows) const noexcept {

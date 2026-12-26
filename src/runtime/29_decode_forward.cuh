@@ -1691,7 +1691,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                 const int  in_wait   = l14_early ? tp2_engram_in_wait_ : 0;
                 const uint32_t before = in_wait ? tp2_proxy_.opened_layer().seq : 0u;
                 // Both layers' rows then come on the side stream, behind all that is queued so far.
-                const bool l1_early = in_wait == 2;
+                const bool l1_early = in_wait == 2 && d_engram_kv_l1_ != nullptr;
                 const auto fork_early = [&] {
                     return check_cuda(cudaEventRecord(ev_early_fork_, stream_), "early Engram fork", err_out) &&
                            check_cuda(cudaStreamWaitEvent(s_early_, ev_early_fork_, 0), "early Engram wait", err_out);

@@ -850,6 +850,31 @@ void test_promotion_stream_joins() {
           held < moe.find("launch_tp2_wait_cold(", split));
     CHECK(moe.find("if (last_layer && !tp2_promote_held(/*pass_ends=*/true, err_out)) return false;", fork) !=
           std::string::npos);
+    // Whether something is held back only the GPU knows: a replayed graph does it without the host code, and the graph of the
+    // layers behind it may be new. So the copies are always launched, and no variable of the host decides.
+    const size_t held_fn = moe.find("bool Ds41Tp4Runtime::tp2_promote_held(");
+    const std::string held_body = moe.substr(held_fn, moe.find("\n}\n", held_fn) - held_fn);
+    CHECK(held_body.find("if (tp2_promo_in_wait_ == 0) return true;") != std::string::npos);
+    CHECK(held_body.find("return true;") == held_body.rfind("return true;") && held_body.find("return check_cuda(") != std::string::npos);
+    CHECK((moe + layer + fwd + init + read_file_text("include/ds41_tp4_runtime.hpp")).find("tp2_promo_held_") == std::string::npos);
+    // One layer called alone is a pass: it ends with the copies too, before stream_ waits for them.
+    const size_t single = layer.find("bool Ds41Tp4Runtime::forward_single_layer_device(");
+    const size_t single_held = layer.find("tp2_promote_held(/*pass_ends=*/true, err_out)", single);
+    CHECK(single_held > layer.find("forward_single_layer_impl(", single) &&
+          single_held < layer.find("\"forward_single_layer_device aux join\"", single));
+    // DS41_TP2_ENGRAM_IN_WAIT=2: the early projection of layer 1 runs beside layer 0 and may start at any time, so its output
+    // is not the one in the arena, and the gate reads the right one (tests/test_scratch_arena_host.cpp has the overlap).
+    const std::string early = read_file_text("src/runtime/37_early_work.cuh"), gates = read_file_text("src/runtime/24_engram_kv_write.cuh");
+    const size_t l1_fn = early.find("bool Ds41Tp4Runtime::run_engram_l1_early(");
+    const std::string l1_body = early.substr(l1_fn, early.find("\n}\n", l1_fn) - l1_fn);
+    CHECK(l1_fn != std::string::npos && l1_body.find("d_engram_kv_l1_, true, M") != std::string::npos && l1_body.find("d_engram_kv_,") == std::string::npos);
+    CHECK(gates.find("launch_gate(d_h4, !ahead ? d_engram_kv_ : bit == 1u ? d_engram_kv_l1_ : d_engram_kv_l14_, M,") != std::string::npos);
+    CHECK(fwd.find("const bool l1_early = in_wait == 2 && d_engram_kv_l1_ != nullptr;") != std::string::npos);
+    // A runtime that starts again with other nodes keeps neither switch.
+    const size_t offload = init.find("bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {");
+    for (const char* reset : {"tp2_promo_in_wait_           = 0;", "tp2_engram_in_wait_          = 0;"}) {
+        CHECK(init.find(reset, offload) < init.find("return ", offload));
+    }
     const size_t quiesce = moe.find("bool Ds41Tp4Runtime::tp2_quiesce_decode(");
     CHECK(moe.find("if (!tp2_promote_held(/*pass_ends=*/true, err_out)) return false;", quiesce) < moe.find("load_req_seq_acquire()", quiesce));
     CHECK(init.find("(tp2_promo_late_ || tp2_cold_beside_) &&") != std::string::npos);

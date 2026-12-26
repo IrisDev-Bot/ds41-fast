@@ -267,9 +267,10 @@ bool Ds41Tp4Runtime::launch_offload_router_pred(
     return guess(after, true);
 }
 
+// Always queued, and the flag on the GPU says whether there is something to do: a replayed graph can have held copies back
+// without this code having run, and the graph of the segment behind it may be captured only now.
 bool Ds41Tp4Runtime::tp2_promote_held(bool pass_ends, std::string* err_out) {
-    if (!tp2_promo_held_) return true;
-    if (pass_ends) tp2_promo_held_ = false;
+    if (tp2_promo_in_wait_ == 0) return true;
     tp2_promo_open_ = true;
     return check_cuda(ds41::tp2_split_moe::launch_tp2_promote_held(
                           tp2_doorbell_dev_, pass_ends ? nullptr : d_tp2_wait_req_, tp2_gpu_fault_dev_,
@@ -525,7 +526,6 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
                 (!late_join && !check_cuda(cudaEventRecord(tp2_promo_ev_[1], s_aux_), "tp2 promo done record", err_out))) {
                 return false;
             }
-            tp2_promo_held_ = hold;
             if (last_layer && !tp2_promote_held(/*pass_ends=*/true, err_out)) return false;
             // Behind the record above, or the join of the router prediction below would wait for it.
             if (!launch_gap_l2pf(l2pf_windows::kGapExperts, layer_id, M, err_out, gap_here ? ev_gap_l2pf_ : nullptr)) return false;

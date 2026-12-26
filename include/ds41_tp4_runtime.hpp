@@ -4581,6 +4581,7 @@ private:
     uint8_t*                d_early_act_fp8_ = nullptr; // [16, 6144]
     uint8_t*                d_early_act_sc_ = nullptr;  // [16, 192]
     __nv_bfloat16*          d_engram_kv_l14_ = nullptr; // [16, 25600]
+    __nv_bfloat16*          d_engram_kv_l1_ = nullptr;  // the same for layer 1, only with DS41_TP2_ENGRAM_IN_WAIT=2
     __nv_bfloat16*          d_seed_stage_ = nullptr;    // [3, 64, 512]
     __nv_bfloat16*          h_early_tx_ = nullptr;      // pinned [16, 6400]
     __nv_bfloat16*          h_early_rx_ = nullptr;      // pinned [4, 16, 6400]
@@ -6014,7 +6015,6 @@ private:
     bool           tp2_cold_beside_     = false;   // DS41_TP2_COLD_BESIDE: s_promo_ has the cold experts of a layer, up to its combine
     bool           tp2_promo_open_      = false;   // stream_ has not waited for the last work on s_promo_ yet
     int            tp2_promo_in_wait_   = 0;       // DS41_TP2_PROMO_IN_WAIT
-    bool           tp2_promo_held_      = false;   // ... and a layer may have left some for a later one
     int            tp2_engram_in_wait_  = 0;       // DS41_TP2_ENGRAM_IN_WAIT
     bool           tp2_combine_tx_      = false;   // DS41_TP2_COMBINE_TX
 
