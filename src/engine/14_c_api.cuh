@@ -394,7 +394,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             if (page_kinds.weights()) {
                 // The loader also fills the host memory of the draft experts while the sorted pages wait.
                 const uint64_t draft_mib = draft_cache ? (eng->draft_experts.pool_bytes() >> 20) + 1u : 0u;
-                load_opts.slab_memory = {&ds41::page_kinds::alloc, &ds41::page_kinds::release, ds41::resolve_min_free_ram_mib(cfg->min_free_ram_mib) + draft_mib, page_kinds.experts()};
+                load_opts.slab_memory = {&ds41::page_kinds::alloc, &ds41::page_kinds::release, ds41::resolve_min_free_ram_mib(cfg->min_free_ram_mib) + draft_mib,
+                                         page_kinds.experts() && cfg->world_size > 2}; // else they are slots
             }
             if (!eng->vmm_loader.load_file(cfg->pack_path, load_opts)) {
                 std::fprintf(stderr, "[ds41_engine] rank=%u failed to load pack '%s'\n",

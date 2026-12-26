@@ -29,10 +29,10 @@ __host__ __device__ static uint32_t word_at(size_t i) { return static_cast<uint3
 __global__ void fill_words(uint32_t* p, size_t n) {
     for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += static_cast<size_t>(gridDim.x) * blockDim.x) p[i] = word_at(i);
 }
-__global__ void count_wrong(const uint32_t* p, size_t n, uint32_t* wrong) {
-    uint32_t bad = 0u;
-    for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += static_cast<size_t>(gridDim.x) * blockDim.x) bad += p[i] != word_at(i);
-    if (bad != 0u) atomicAdd(wrong, bad);
+__global__ void any_wrong(const uint32_t* p, size_t n, uint32_t* wrong) {
+    bool bad = false; // a count could come out as a multiple of 2^32
+    for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += static_cast<size_t>(gridDim.x) * blockDim.x) bad |= p[i] != word_at(i);
+    if (bad) atomicExch(wrong, 1u);
 }
 // Reads the 128 pages at `page` once, their rows of 4 KiB mixed.
 constexpr int kSet = 128;
@@ -101,13 +101,13 @@ static void check_bytes(void* p, size_t bytes, uint32_t* d_wrong) {
     }
     uint32_t wrong = 1u;
     CK(cudaMemset(d_wrong, 0, 4));
-    count_wrong<<<192, 256>>>(static_cast<const uint32_t*>(p), probe / 4u, d_wrong);
+    any_wrong<<<192, 256>>>(static_cast<const uint32_t*>(p), probe / 4u, d_wrong);
     CK(cudaGetLastError());
     CK(cudaMemcpy(&wrong, d_wrong, 4, cudaMemcpyDeviceToHost));
     CHECK(wrong == 0u);
     fill_words<<<192, 256>>>(static_cast<uint32_t*>(p), bytes / 4u); // finds two places on one page of memory
     CK(cudaGetLastError());
-    count_wrong<<<192, 256>>>(static_cast<const uint32_t*>(p), bytes / 4u, d_wrong);
+    any_wrong<<<192, 256>>>(static_cast<const uint32_t*>(p), bytes / 4u, d_wrong);
     CK(cudaGetLastError());
     CK(cudaMemcpy(&wrong, d_wrong, 4, cudaMemcpyDeviceToHost));
     CHECK(wrong == 0u);
@@ -256,9 +256,9 @@ int main() {
         CK(cudaFree(plain));
     }
 
-    // Weights and experts of 40 layers in one slab, as with three and four nodes: a piece of 1,000 MiB for the experts of each.
+    // Weights and experts of 40 layers in one slab, as with three and four nodes: a piece of 864 MiB for the experts of each.
     {
-        constexpr size_t kHot = (size_t{24} << 20) + 4096u, kExperts = size_t{1000} << 20, kLayer = kHot + kExperts;
+        constexpr size_t kHot = (size_t{160} << 20) + 4096u, kExperts = size_t{864} << 20, kLayer = kHot + kExperts;
         const uint64_t   was  = free_mib();
         std::vector<pk::Span> spans;
         for (int l = 0; l < 40; ++l) {
@@ -269,14 +269,16 @@ int main() {
         go(q != nullptr, "slab with experts");
         check_bytes(q, 40u * kLayer, d_wrong);
         std::this_thread::sleep_for(std::chrono::seconds(10)); // the driver still cleans what went back
+        const auto page_of = [&](int l, size_t at) { return pages_of(q, (static_cast<size_t>(l) * kLayer + at) / pk::kPageBytes + 1u, 64u); };
         int mixed = 0;
-        for (int l = 0; l < 40; ++l) {
-            const double v = set_speed(pages_of(q, static_cast<size_t>(l) * kLayer / pk::kPageBytes + 1u, kLayer / pk::kPageBytes - 1u));
-            std::printf("%s%.1f", l == 0 ? "weights and experts of each layer, GB/s: " : l % 20 == 0 ? "\n  " : " ", v);
+        for (int l = 0; l < 40; ++l) { // half of the pages from the weights, half from the experts
+            const double v = set_speed(both(page_of(l, 0u), page_of(l, kHot + kExperts / 2u)));
+            std::printf("%s%.1f", l == 0 ? "weights with the experts of each layer, GB/s: " : l % 20 == 0 ? "\n  " : " ", v);
             mixed += v < 245.0;
         }
-        std::printf("\n%d layers have both kinds\n", mixed);
-        CHECK(one_kind || mixed <= 2); // the one at the border, and other free memory may get into the first piece
+        const double wrong = set_speed(both(page_of(0, 0u), page_of(39, kHot + kExperts / 2u)));
+        std::printf("\n%d layers have both kinds, weights of the first with the experts of the last layer: %.1f GB/s\n", mixed, wrong);
+        CHECK(one_kind || (mixed <= 2 && wrong < 245.0)); // the one at the border, and other free memory may get into the first piece
         pk::release(q);
         CHECK(free_mib() + 512u > was);
     }

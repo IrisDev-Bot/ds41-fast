@@ -199,17 +199,17 @@ void take_cold(Pages& slab, const std::vector<int>& layer, uint64_t keep_free_mi
 }
 
 // One piece for each stretch of experts of a layer. As many sorted pages of its kind go back right before, and the driver hands
-// out first what came back last. Returns how many pages had to be of another kind.
+// out first what came back last. Returns for how many no page of their kind was left.
 size_t take_blocks(Pages& slab, const std::vector<int>& layer, Pages& pool, Piles& piles, uint64_t keep_free_mib, std::vector<size_t>& at) {
     size_t other = 0u;
     for (size_t p = 0, end = 0; p < layer.size(); p = end) {
         end = p + 1u;
         if (layer[p] < kBlock) continue;
         while (end < layer.size() && layer[end] == layer[p]) ++end;
-        auto& mine = piles.page[piles.kind_for(layer[p] - kBlock)];
+        const auto& mine = piles.page[piles.kind_for(layer[p] - kBlock)];
+        other += end - p - std::min(end - p, mine.size());
         for (size_t i = p; i < end; ++i) {
             uint32_t page = 0u;
-            other += mine.empty();
             if (!piles.pick(layer[p] - kBlock, page)) break; // the rest comes from what was free anyway
             need(pool.give_back(page), "no way back");
         }
@@ -261,7 +261,7 @@ void build(Pages& slab, const std::vector<int>& layer, const LayerBytes& later, 
     uint64_t   after = 0u;
     const bool known = ds41::kv_vmm::read_proc_memavailable_mib_noalloc(after); // only for the log
     std::fprintf(stderr, "[ds41_memory] rank=%d weights: %zu MiB, %zu MiB of it sorted by the kind of the memory page, layers below %d have the first "
-                 "kind, %d have both | %zu MiB of experts, %zu MiB of them not of the kind of their layer | %d and %d pages were found, %d unclear, %zu wait for the packed weights | "
+                 "kind, %d have both | %zu MiB of experts, for %zu MiB of them no page of their kind was left | %d and %d pages were found, %d unclear, %zu wait for the packed weights | "
                  "about %lld MiB for %zu handles | %.2f s\n", rank,
                  layer.size() * kPageBytes >> 20, hot * kPageBytes >> 20, piles.border, static_cast<int>(std::count(seen.begin(), seen.end(), 3u)),
                  blocks * kPageBytes >> 20, other * kPageBytes >> 20,

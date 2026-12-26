@@ -512,11 +512,8 @@ bool Ds41KvPool::init(int max_slots, int kv_pool_tokens, int num_layers, int max
             return false;
         }
     } else {
-        // Without VMM nothing counts this memory. Sorted pages that wait for the packed weights must not be what is missing.
-        uint64_t avail_mib = 0ULL;
-        if (ds41::page_kinds::held_mib() != 0u &&
-            !(kv_vmm_read_proc_memavailable_mib(avail_mib) && avail_mib > vmm_min_free_ram_mib_ + (layout.bytes() >> 20)) &&
-            !ds41::page_kinds::give_back_rest()) {
+        // Without VMM nothing counts this memory, so no sorted pages wait for the packed weights beside it.
+        if (!ds41::page_kinds::give_back_rest()) {
             destroy();
             return false;
         }

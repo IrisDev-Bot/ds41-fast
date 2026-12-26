@@ -145,7 +145,7 @@ struct SlabMemory {
                                     uint64_t keep_free_mib, int rank) = nullptr;
     void (*release)(void* p) = nullptr;
     uint64_t keep_free_mib = 0u;
-    bool     experts       = false; // tell `alloc` where the experts are as well
+    bool     experts       = false; // tell `alloc` where the experts are, too
 };
 
 struct PackLoadOptions {
