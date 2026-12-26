@@ -285,11 +285,8 @@ static void test_toggle_and_images() {
     REQUIRE(pr::micro_cont_supported(true, true, true));
     REQUIRE(!pr::micro_cont_supported(false, true, true) && !pr::micro_cont_supported(true, false, true));
     REQUIRE(!pr::micro_cont_supported(true, true, false));
-    // Four ranks follow DS41_CED_CYCLIC4_SP, as before. Three crop the tail in blocks and wait for a request.
-    for (const bool requested : {false, true}) {
-        REQUIRE(pr::micro_cont_tail_ok(true, true, requested) && !pr::micro_cont_tail_ok(true, false, requested));
-        REQUIRE(pr::micro_cont_tail_ok(false, false, requested) == requested);
-    }
+    // Four ranks follow DS41_CED_CYCLIC4_SP. Two and three have no Cyclic-4 and need nothing here.
+    REQUIRE(pr::micro_cont_tail_ok(true, true) && !pr::micro_cont_tail_ok(true, false) && pr::micro_cont_tail_ok(false, false));
     // One rank needs neither sequence-parallel prefill nor a tail rule. Several need both.
     for (const bool sp : {false, true}) for (const bool tail : {false, true}) {
         REQUIRE(pr::micro_cont_ranks_ok(1, sp, tail));

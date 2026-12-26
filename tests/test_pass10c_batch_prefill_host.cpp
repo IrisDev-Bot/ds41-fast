@@ -73,6 +73,13 @@ void test_solo_slices_stay_single() {
     CHECK(four.size() == 2u && four[0].count == 4u && four[0].total_tokens == 2048 && !four[1].is_batched,
           "4 + solo under the batch-invariant cap");
     CHECK(group_prefill_slices(plan, 4096, true, 1024, 512, &last, true).size() == 3u, "2 + 2 + solo under 1,024 rows");
+    // Several short continuations next to two cold prompts: each runs alone, the cold ones share a pass.
+    for (auto& p : plan) p.chunk_tokens = 100;
+    const std::vector<uint8_t> several = {1, 1, 0, 0, 1};
+    const auto five = group_prefill_slices(plan, 4096, true, 2048, 512, &several, true);
+    CHECK(five.size() == 4u && five[0].count == 1u && !five[0].is_batched && five[1].count == 1u && !five[1].is_batched &&
+          five[2].start_idx == 2u && five[2].count == 2u && five[2].is_batched && five[3].count == 1u && !five[3].is_batched,
+          "short continuations never share a pass with each other or with a cold prompt");
 }
 
 void test_c16_short_burst_packs_into_one_batch() {

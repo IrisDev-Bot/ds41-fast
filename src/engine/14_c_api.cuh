@@ -1246,9 +1246,6 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                         std::fprintf(stderr,
                             "[ds41_engine] rank=%u WARNING: DS41_PREFIX_MICRO_CONT=1 is ignored: it needs DS41_PREFIX_PARK=1, "
                             "DS41_BATCH_INVARIANT_EXACT=1 and the default CED/SP prefill\n", cfg->rank);
-                    } else if (cfg->rank == 0 && !tp_policy.cyclic4_tail && tp_policy.sp_prefill) {
-                        std::fprintf(stderr, "[ds41_engine] rank=0 DS41_PREFIX_MICRO_CONT: off with three ranks unless set to 1; "
-                                             "short turns replay about 5K rows\n");
                     }
                 }
                 if (cfg->rank == 0 && eng->prefix_micro_cont_enabled) {
