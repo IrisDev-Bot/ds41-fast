@@ -469,6 +469,15 @@ public:
         if (is_open() && inflight_sqes_ > 0u) {
             cancel_all_inflight();
         }
+        if (inflight_sqes_ > 0u) {
+            // Reads that did not come back, not even cancelled: they hold their own references to the registered pages, so
+            // an unregister would not end them, and some kernels let it wait for them without a limit. The caller MUST
+            // quarantine the backing slabs; closing the ring gives the rest back.
+            buffers_quarantined_ = true;
+            registered_files_    = false;
+            registered_bufs_     = false;
+            registered_fd_       = -1;
+        }
         if (ring_fd_ >= 0 && registered_files_) {
             if (sys_io_uring_register(ring_fd_, IORING_UNREGISTER_FILES, nullptr, 0u) != 0 && errno == EBUSY) {
                 reap_bounded_drain(200000000ULL);

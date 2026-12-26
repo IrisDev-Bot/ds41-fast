@@ -1885,7 +1885,16 @@ void dspark_markov_asym_p17f_part_kernel(
 // When `K_RACE_HYB > 0` and `temp > 0`: merges `n_ctas` Hybrid `(K_CLEAN_HYB + K_RACE_HYB)`
 // partial records into exact global `(TopClean-K_CLEAN_HYB U TopRace-K_RACE_HYB)` + exact residual LSE!
 // When `K_RACE_HYB == 0` or `temp <= 0`: exact 0-ULP legacy clean `K_LOCAL` merge!
-template <int K_LOCAL, int K_CLEAN_HYB = K_LOCAL, int K_RACE_HYB = 0, bool Fast = kP37dRollout>
+// With a RowMap the partial records count the rows of a smaller draft vocabulary. The output has token ids.
+struct RowMap {
+    const int32_t* row_ids; // row of the shard, ascending
+    int            first_id; // of the shard
+};
+__device__ __forceinline__ int32_t token_of(int32_t id) { return id; }
+__device__ __forceinline__ int32_t token_of(int32_t row, const RowMap& map) {
+    return row < 0 ? row : map.first_id + map.row_ids[row];
+}
+template <int K_LOCAL, int K_CLEAN_HYB = K_LOCAL, int K_RACE_HYB = 0, bool Fast = kP37dRollout, class... Map>
 __global__ __launch_bounds__(256, 2)
 void dspark_asym_lse_final_pack_p17f_kernel(
     const ds41::gumbel_top8::RankTop12LseCand* __restrict__ part_top12, // [bc, n_ctas]
@@ -1894,12 +1903,14 @@ void dspark_asym_lse_final_pack_p17f_kernel(
     const uint64_t* __restrict__ seeds = nullptr,
     const uint64_t* __restrict__ seq_pos_base = nullptr,
     const float* __restrict__ temps = nullptr,
-    int j = 0
+    int j = 0,
+    Map... map
 ) {
     static_assert(K_LOCAL >= 1 && K_LOCAL <= ds41::gumbel_top8::kAsymMaxRankCands,
                   "K_LOCAL must be in [1, 12]");
     static_assert(K_RACE_HYB >= 0 && (K_RACE_HYB == 0 || (K_CLEAN_HYB >= 1 && (K_CLEAN_HYB + K_RACE_HYB) <= ds41::gumbel_top8::kAsymMaxRankCands)),
                   "Hybrid K_CLEAN_HYB + K_RACE_HYB must be in [1, 12]");
+    static_assert(sizeof...(Map) == 0 || K_RACE_HYB == 0, "the race is keyed by the token id");
     const int bi = static_cast<int>(blockIdx.x);
     if (bi >= bc) return;
     const int tid  = static_cast<int>(threadIdx.x); // 256 threads = 8 warps
@@ -2139,7 +2150,7 @@ void dspark_asym_lse_final_pack_p17f_kernel(
             for (int k = 0; k < ds41::gumbel_top8::kAsymMaxRankCands; ++k) {
                 if (k < k_out) {
                     o.v[k]  = sm_out_v[k];
-                    o.id[k] = sm_out_id[k];
+                    o.id[k] = token_of(sm_out_id[k], map...);
                 } else {
                     o.v[k]  = neg_inf;
                     o.id[k] = -1;
@@ -3391,8 +3402,20 @@ inline void launch_dspark_asym_lse_final_pack_p17f(
     const uint64_t* d_seq_pos_base = nullptr,
     const float* d_temps = nullptr,
     int j = 0,
-    int k_race_local = 0
+    int k_race_local = 0,
+    const RowMap* map = nullptr // up to three nodes, without the race
 ) {
+    if (map != nullptr) {
+        const auto launch = [&](auto k) {
+            constexpr int KL = decltype(k)::value;
+            dspark_asym_lse_final_pack_p17f_kernel<KL, KL, 0, kP37dRollout, RowMap><<<bc, 256, 0, stream>>>(
+                d_part_top12, d_out_top12, bc, n_ctas, pack_offset, nullptr, nullptr, nullptr, 0, *map);
+        };
+        if (k_local >= 12) launch(std::integral_constant<int, 12>{});
+        else if (k_local == 4) launch(std::integral_constant<int, 4>{});
+        else launch(std::integral_constant<int, 2>{});
+        return;
+    }
     const bool use_hyb = (k_race_local > 0 && d_seeds != nullptr && d_seq_pos_base != nullptr && d_temps != nullptr);
     if (use_hyb) {
         if (k_local >= 12) {

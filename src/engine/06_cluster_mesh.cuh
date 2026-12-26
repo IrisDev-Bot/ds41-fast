@@ -3649,8 +3649,8 @@ public:
     //     commit `d_rx_completion` after the final chunk ONLY if the ring remains healthy (P0-3).
     //   - On ring4 (DS41_RING4_VISION_ROCE=1) the proxies send the bytes around the ring in both directions,
     //     see GpuDirectRingProxy::run_direct_ring4_bcast. The kernels are the same.
-    //   - With three ranks (DS41_TP3_VISION_ROCE=1) both workers are one hop away. There a slot is used again only
-    //     after its last reader has released it, and rank 0 has to do that itself: it receives nothing.
+    //   - With two or three ranks (DS41_TP2_VISION_ROCE, DS41_TP3_VISION_ROCE) every worker is one hop away. There a slot
+    //     is used again only after its last reader has released it, and rank 0 has to do that itself: it receives nothing.
     bool ring_bcast_root0_bytes(
         const void* d_src_root0,
         void* d_dst_worker,

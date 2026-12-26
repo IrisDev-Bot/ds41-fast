@@ -394,7 +394,6 @@ static void test_wave_b2_decode_w13_m32_dispatch_and_0ulp_parity() {
             }
 
             for (int mr = 0; mr < m_valid; ++mr) {
-                float row_act[N_TILE]{};
                 float amax = 0.0f;
                 const float r = rw[static_cast<size_t>(m_off + mr)];
                 for (int c = 0; c < N_TILE; ++c) {
@@ -402,7 +401,6 @@ static void test_wave_b2_decode_w13_m32_dispatch_and_0ulp_parity() {
                     const float u = u_acc[static_cast<size_t>(mr) * N_TILE + c];
                     const float sig = 1.0f / (1.0f + std::exp(-g));
                     const float sw = (g * sig) * u * r;
-                    row_act[c] = sw;
                     amax = std::max(amax, std::fabs(sw));
                     out_act_bits[static_cast<size_t>(m_off + mr) * N_TILE + c] = f32_bits(sw);
                 }
