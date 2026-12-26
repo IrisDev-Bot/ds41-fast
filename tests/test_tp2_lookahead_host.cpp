@@ -212,7 +212,8 @@ void test_role_major_with_ready_bytes(bool compact_file) {
     }
 }
 
-// A running proxy over a simulated pool, as the runtime sets it up.
+// A running proxy over a simulated pool, as the runtime sets it up. Megabytes: two of them on the stack are too much for a build with
+// the address sanitizer.
 struct ProxyRank {
     SimPool                            pool;
     ReadCounter                        reads;
@@ -315,9 +316,11 @@ void test_proxy(bool compact, bool compact_file) {
     SimPool::Options opt{};
     opt.num_layers   = kLayers;
     opt.compact_file = compact_file;
-    ProxyRank on(compact, opt, nullptr); // The default
+    const auto on_heap = std::make_unique<ProxyRank>(compact, opt, nullptr); // The default
+    ProxyRank& on = *on_heap;
     const ds41::tp::ExpertBlobForm form = on.pool.file.form();
-    ProxyRank off(compact, opt, "0");
+    const auto off_heap = std::make_unique<ProxyRank>(compact, opt, "0");
+    ProxyRank& off = *off_heap;
     uint64_t cold = 0u;
     for (uint32_t step = 0u; step < kSteps; ++step) {
         for (uint32_t k = 0u; k < kLayers; ++k) {
@@ -354,7 +357,10 @@ void test_history_pauses() {
     constexpr uint32_t kLayers = 4u, kCycle = 6u, kSteps = 144u;
     SimPool::Options opt{};
     opt.num_layers = kLayers;
-    ProxyRank sw(/*compact=*/true, opt, nullptr), on(/*compact=*/true, opt, nullptr);
+    const auto sw_heap = std::make_unique<ProxyRank>(/*compact=*/true, opt, nullptr);
+    ProxyRank& sw = *sw_heap;
+    const auto on_heap = std::make_unique<ProxyRank>(/*compact=*/true, opt, nullptr);
+    ProxyRank& on = *on_heap;
     uint64_t in_pause = 0u, behind = 0u;
     for (uint32_t step = 0u; step < kSteps; ++step) {
         const bool pause = step >= 48u && step < 96u;
@@ -378,7 +384,8 @@ void test_history_pauses() {
     sw.proxy.use_history(false);
     sw.read_ahead(SimPool::kLayer, 160u); // a hint is still served
     sw.proxy.stop();
-    ProxyRank few(/*compact=*/true, opt, nullptr, nullptr, /*history_max=*/0u); // room for guesses, but none from history
+    const auto few_heap = std::make_unique<ProxyRank>(/*compact=*/true, opt, nullptr, nullptr, /*history_max=*/0u); // room for guesses, but none from history
+    ProxyRank& few = *few_heap;
     for (uint32_t step = 0u; step < 24u; ++step) {
         for (uint32_t k = 0u; k < kLayers; ++k) few.serve(SimPool::kLayer + k, {static_cast<uint16_t>(40u + 50u * k + step % kCycle)}), few.idle();
     }
@@ -394,7 +401,8 @@ void test_named_is_scored() {
     constexpr uint32_t kCycle = 6u, kSteps = 96u;
     SimPool::Options opt{};
     opt.num_layers = 4u;
-    ProxyRank r(/*compact=*/true, opt, nullptr);
+    const auto r_heap = std::make_unique<ProxyRank>(/*compact=*/true, opt, nullptr);
+    ProxyRank& r = *r_heap;
     uint64_t right = 0u, hot = 0u;
     for (uint32_t step = 0u; step < kSteps; ++step) {
         for (const uint32_t k : {0u, 1u, 1u, 2u, 3u, 3u}) {
@@ -418,7 +426,8 @@ void test_named_is_scored() {
 void test_zero_copy_and_hold(bool compact_file) {
     SimPool::Options opt{};
     opt.compact_file = compact_file;
-    ProxyRank r(/*compact=*/true, opt, nullptr);
+    const auto r_heap = std::make_unique<ProxyRank>(/*compact=*/true, opt, nullptr);
+    ProxyRank& r = *r_heap;
     const uint32_t L = SimPool::kLayer;
     const auto in_probation = [&](const uint8_t* p) {
         return p >= r.pool.probation.bytes_ptr() && p < r.pool.probation.bytes_ptr() + r.pool.probation.requested_bytes();
@@ -454,7 +463,10 @@ void test_overflow_ignores_hits() {
     SimPool::Options opt{};
     opt.staging_slots  = 2u;
     opt.overflow_slots = 2u;
-    ProxyRank on(/*compact=*/true, opt, nullptr), off(/*compact=*/true, opt, "0");
+    const auto on_heap = std::make_unique<ProxyRank>(/*compact=*/true, opt, nullptr);
+    ProxyRank& on = *on_heap;
+    const auto off_heap = std::make_unique<ProxyRank>(/*compact=*/true, opt, "0");
+    ProxyRank& off = *off_heap;
     const uint32_t L = SimPool::kLayer;
     for (uint32_t round = 0u; round < 4u; ++round) {
         std::vector<uint16_t> eids;
@@ -472,7 +484,8 @@ void test_overflow_ignores_hits() {
 
 // A request that comes while its own expert is still being read ahead uses those bytes and reads the rest.
 void test_request_meets_read_in_flight() {
-    ProxyRank r(/*compact=*/true, SimPool::Options{}, nullptr);
+    const auto r_heap = std::make_unique<ProxyRank>(/*compact=*/true, SimPool::Options{}, nullptr);
+    ProxyRank& r = *r_heap;
     const uint32_t L = SimPool::kLayer;
     std::atomic<bool> started{false}, go{false};
     r.pool.file.on_read = [&](uint64_t, uint32_t) {
@@ -495,7 +508,8 @@ void test_request_meets_read_in_flight() {
 
 // A request served from probation alone, without admission, still blocks the next one until the GPU is done.
 void test_unadmitted_hit_is_released_like_staging() {
-    ProxyRank r(/*compact=*/true, SimPool::Options{}, nullptr);
+    const auto r_heap = std::make_unique<ProxyRank>(/*compact=*/true, SimPool::Options{}, nullptr);
+    ProxyRank& r = *r_heap;
     const uint32_t L = SimPool::kLayer;
     r.read_ahead(L, 130u);
     const uint16_t hit = 130u, miss = 131u;
@@ -516,7 +530,8 @@ void test_unadmitted_hit_is_released_like_staging() {
 // its guess, and nothing writes to the word once the proxy has let go of it.
 void test_late_failure_spares_the_ring() {
     auto ring = std::make_unique<uint32_t>(0u);
-    ProxyRank r(/*compact=*/true, SimPool::Options{}, nullptr, ring.get());
+    const auto r_heap = std::make_unique<ProxyRank>(/*compact=*/true, SimPool::Options{}, nullptr, ring.get());
+    ProxyRank& r = *r_heap;
     std::atomic<bool> started{false}, go{false};
     r.pool.file.on_read = [&](uint64_t, uint32_t) {
         started = true;
@@ -544,7 +559,8 @@ void test_late_failure_spares_the_ring() {
 
 // After the runtime has freed the doorbell, a second destroy() and the destructor find nothing to touch.
 void test_detached_proxy_forgets_the_doorbell() {
-    ProxyRank r(/*compact=*/true, SimPool::Options{}, nullptr);
+    const auto r_heap = std::make_unique<ProxyRank>(/*compact=*/true, SimPool::Options{}, nullptr);
+    ProxyRank& r = *r_heap;
     r.serve(SimPool::kLayer, {60u, 61u});
     r.proxy.stop_and_detach();
     CHECK(!r.proxy.is_initialized() && !r.proxy.lookahead_enabled() && !r.proxy.start());
