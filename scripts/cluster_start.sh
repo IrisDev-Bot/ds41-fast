@@ -601,6 +601,9 @@ warn_legacy_config() {
       DS41_FORCE_PREFILL_FAST=0|DS41_DSPARK_PREP_FAST=0|DS41_PREFILL_W1W3_PIPE_SINGLE=0|DS41_DECODE_M192_FAST=0)
         disabled+=("$entry")
         ;;
+      DS41_ROCE_QP_TIMEOUT=10|SPARKNET_ROCE_QP_TIMEOUT=10)
+        echo "WARNING: DS41_ENV sets ${entry}, which older guides recommended. A short pause of the network between the nodes can then stop the engine; remove it (default 14)." >&2
+        ;;
     esac
   done
   if (( ${#disabled[@]} > 0 )); then

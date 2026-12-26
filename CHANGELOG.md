@@ -57,7 +57,7 @@ Each change was measured alone, so do not add them up. All are on by default. [T
 
 ### New (v0.20.0)
 
-- **More pictures:** up to 128 per request and 26,214 picture tokens, for example 40 of 1024×1024. Above a limit you get a clear error with the numbers. [Limits](docs/vision.md).
+- **More pictures:** up to 128 per request and 26,214 picture tokens, for example 40 of 1024×1024, about 20 new ones of that size at a time. Above a limit you get a clear error with the numbers. [Limits](docs/vision.md).
 - **JSON schemas cost less** (`DS41_JSON_SCHEMA=1`, off by default): 1 to 2% of the speed at temperature 0 instead of about 17% on two and 26% on three Sparks, and nothing measurable on one. [How it works](docs/tuning.md#ds41_json_schema).
 
 ### Fixed (v0.20.0)
