@@ -1471,6 +1471,15 @@ fn thinking_allowed(root: &JsonVal) -> bool {
         })
 }
 
+/// The other ways to turn thinking off in chat completions: `thinking: {"type": "disabled"}`, at the top level or
+/// in `chat_template_kwargs`, and `thinking_mode: "chat"` in the latter.
+fn thinking_disabled(root: &JsonVal) -> bool {
+    let is = |v: Option<&JsonVal>, text: &str| v.and_then(JsonVal::as_str) == Some(text);
+    let disabled = |fields: &JsonVal| is(fields.get("thinking").and_then(|t| t.get("type")), "disabled");
+    disabled(root)
+        || root.get("chat_template_kwargs").is_some_and(|k| disabled(k) || is(k.get("thinking_mode"), "chat"))
+}
+
 fn parse_seed(value: &str) -> Option<u64> {
     value.parse::<u64>().ok().or_else(|| value.parse::<i64>().ok().map(|n| n as u64))
 }
@@ -1588,7 +1597,7 @@ fn parse_chat_req_params(root: &JsonVal, req_id: u64) -> Result<ffi::Ds41ReqPara
         Some("max") => 100,
         _ => integer("reasoning_effort", 75, 0, 100)?,
     };
-    let reasoning_effort = if thinking_allowed(root) { reasoning_effort } else { 0 };
+    let reasoning_effort = if thinking_allowed(root) && !thinking_disabled(root) { reasoning_effort } else { 0 };
     Ok(ffi::Ds41ReqParams {
         request_id: req_id,
         seed,
@@ -1966,9 +1975,7 @@ fn engine_submit_with_grammar(
     opts: &ffi::Ds41SubmitOpts,
     grammar: Option<&Arc<json_schema::SchemaMask>>,
 ) -> (i32, Option<u32>, Option<i32>) {
-    // The engine compares a cached prefix with a cold prefill at submit, before it sees the grammar.
-    let opts = if grammar.is_some() { opts.with_grammar(engine.info().capabilities) } else { *opts };
-    let (rc, ex_cached) = engine_submit(engine, params, prompt_ids, images, &opts);
+    let (rc, ex_cached) = engine_submit(engine, params, prompt_ids, images, opts);
     if rc != ffi::DS41_OK {
         return (rc, None, None);
     }
@@ -11584,6 +11591,36 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             assert_eq!((p.reasoning_effort, p.thinking_mode), (exp_effort, exp_think), "val={val}");
         }
 
+        // Every way to turn thinking off, and fields that look like one but leave it on
+        for (fields, on) in [
+            (r#""enable_thinking":false"#, false),
+            (r#""thinking":false"#, false),
+            (r#""thinking":{"type":"disabled"}"#, false),
+            (r#""chat_template_kwargs":{"enable_thinking":false}"#, false),
+            (r#""chat_template_kwargs":{"thinking":false}"#, false),
+            (r#""chat_template_kwargs":{"thinking":{"type":"disabled"}}"#, false),
+            (r#""chat_template_kwargs":{"thinking_mode":"chat"}"#, false),
+            (r#""thinking":{"type":"disabled"},"reasoning_effort":"max""#, false),
+            (r#""thinking":{"type":"enabled"}"#, true),
+            (r#""thinking":{}"#, true),
+            (r#""thinking":null"#, true),
+            (r#""chat_template_kwargs":{"thinking_mode":"thinking"}"#, true),
+            (r#""chat_template_kwargs":null"#, true),
+        ] {
+            let p = parse_chat_req_params(&parse_json(&format!("{{{fields}}}")).unwrap(), 611).unwrap();
+            assert_eq!(p.thinking_mode != 0, on, "{fields}");
+            assert_eq!(p.reasoning_effort > 0, on, "{fields}");
+        }
+        // /v1/messages goes by its own `thinking` field; of the others only the booleans count there, as before
+        for (kwargs, expected) in [
+            (r#"{"thinking_mode":"chat"}"#, (true, 100)),
+            (r#"{"thinking":{"type":"disabled"}}"#, (true, 100)),
+            (r#"{"enable_thinking":false}"#, (false, 0)),
+        ] {
+            let body = format!(r#"{{"thinking":{{"type":"adaptive"}},"output_config":{{"effort":"max"}},"chat_template_kwargs":{kwargs}}}"#);
+            assert_eq!(anthropic_thinking_config(&parse_json(&body).unwrap()), expected, "{kwargs}");
+        }
+
         // 6. Literal <｜deepseek_image｜> in text no longer errors, and empty billing-header block dropped cleanly
         let img_msgs = vec![ChatMessage {
             role: "user".to_string(),
@@ -12198,16 +12235,19 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             verify.admit(verify.source_id(&raw), images_grid, if i < 76 { vision_cache::FeatureBuf::zeroed(184 * 5120) } else { None });
         }
         // `submit` as the engine does it, with the first images in the prefix: `prefixes` for one attempt after the other.
+        let submits = std::cell::Cell::new(0);
         let compare_shrinking = |ids: &[usize], prefixes: &[usize], encode: Option<&mut vision::EncodeFn>| {
             let images: Vec<_> = ids.iter().map(|&i| image(&verify, i)).collect();
             let cached: Vec<_> = images.iter().map(|i| i.features.is_some()).collect();
             let mut attempts = prefixes.iter().chain(std::iter::repeat(prefixes.last().unwrap()));
+            submits.set(0);
             vision::submit_resolving_with(&verify, vec![0], images, None, &|| false, encode, |p, mut imgs| {
                 let prefix = *attempts.next().unwrap();
+                submits.set(submits.get() + 1);
                 let mut rc = ffi::DS41_OK;
                 for (i, img) in imgs.iter_mut().enumerate() {
                     let r = img.ffi_ref(true);
-                    img.result = ffi::DS41_IMAGE_SKIPPED;
+                    img.result = if i < prefix { ffi::DS41_IMAGE_SKIPPED } else { 0 };
                     if i >= prefix && r.patches_f32.is_null() && r.features_bf16.is_null() {
                         img.result = ffi::DS41_IMAGE_NEEDED;
                         rc = ffi::DS41_ERR_IMAGE_DATA;
@@ -12237,7 +12277,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         let ids: Vec<_> = std::iter::once(300).chain(0..75).collect();
         let known = vision::parse_data_image_url(&tagged_png_url("many-300")).unwrap();
         verify.admit(verify.source_id(&known), images_grid, None);
-        assert_eq!(compare_shrinking(&ids, &[1, 0], Some(&mut encode)), Ok(()));
+        assert_eq!((compare_shrinking(&ids, &[1, 0], Some(&mut encode)), submits.get()), (Ok(()), 3));
     }
 
     /// Many requests that wait, each with the file of an image that the server has seen before or with an input that
@@ -12537,11 +12577,96 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         let rc = vision::submit_resolving(&cache, vec![0], images, |p, mut imgs| {
             let have = imgs.iter().filter(|i| !i.patches_f32.is_empty()).count();
             decoded.push(have);
-            imgs.iter_mut().for_each(|i| i.result = ffi::DS41_IMAGE_SKIPPED);
+            imgs.iter_mut().for_each(|i| i.result = if i.patches_f32.is_empty() { ffi::DS41_IMAGE_SKIPPED } else { 0 });
             if have < 5 { imgs[75 - have].result = ffi::DS41_IMAGE_NEEDED; }
             (if have < 5 { ffi::DS41_ERR_IMAGE_DATA } else { ffi::DS41_OK }, (), p, imgs)
         });
         assert_eq!((rc, decoded), (Ok(()), vec![0, 1, 2, 3, 4, 5]));
+    }
+
+    /// The reused prefix holds 75 images that the server no longer knows, so they were decoded. They give their memory to the
+    /// new one instead of a 400, with and without encoder jobs. If the engine then does not use the prefix, the client is asked to
+    /// try again. While there is room for all, they keep their pixels.
+    #[test]
+    fn decoded_images_in_the_prefix_make_room_for_new_ones() {
+        if std::env::var_os("OWN_TEST_PROCESS").is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::decoded_images_in_the_prefix_make_room_for_new_ones"])
+                .env("OWN_TEST_PROCESS", "1") // it needs the whole budget
+                .output().unwrap();
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let cache = vision_cache::FeatureCache::new(0, 0, false, Box::new(|| None));
+        cache.activate(b"w");
+        let tall = vision::decode_base64(&png_base64(1, 2, &[0, 255, 0, 0, 0, 0, 255, 0])).unwrap();
+        // `prefixes`: how many images the reused prefix holds in each attempt, as the engine sees it.
+        let run = |n: usize, encode: Option<&mut vision::EncodeFn>, prefixes: [usize; 3], name: &str| {
+            let images: Vec<_> = (0..n).map(|i| {
+                let raw = vision::parse_data_image_url(&tagged_png_url(&format!("{name}-{i}"))).unwrap();
+                vision::resolve_image(if name == "tall" && i == 2 { tall.clone() } else { raw }, &cache).unwrap()
+            }).collect();
+            assert_eq!(images.iter().filter(|i| i.patches_f32.is_empty()).count(), 1, "the last one waits as a file");
+            let mut attempts = prefixes.iter();
+            vision::submit_resolving_with(&cache, vec![0], images, None, &|| false, encode, |p, mut imgs| {
+                let prefix = *attempts.next().unwrap();
+                let mut rc = ffi::DS41_OK;
+                for (i, img) in imgs.iter_mut().enumerate() {
+                    let r = img.ffi_ref(false);
+                    img.result = if i < prefix { ffi::DS41_IMAGE_SKIPPED } else { 0 };
+                    if i >= prefix && r.patches_f32.is_null() && r.features_bf16.is_null() {
+                        img.result = ffi::DS41_IMAGE_NEEDED;
+                        rc = ffi::DS41_ERR_IMAGE_DATA;
+                    }
+                }
+                (rc, (), p, imgs)
+            })
+        };
+        let jobs = std::cell::Cell::new(0);
+        let mut encode = |input: vision::EncodeInput| {
+            drop(input);
+            jobs.set(jobs.get() + 1);
+            vision_cache::FeatureBuf::zeroed(184 * 5120).ok_or(vision::SubmitResolveError::Engine(ffi::DS41_ERR_OOM_FLOOR))
+        };
+        assert_eq!(run(76, None, [75, 75, 75], "a"), Ok(()));
+        assert_eq!((run(76, Some(&mut encode), [75, 75, 75], "b"), jobs.take()), (Ok(()), 1));
+        // The job of image 75 makes room for the last one, so the others are still there when the engine wants them all.
+        assert_eq!((run(76, Some(&mut encode), [74, 0, 0], "e"), jobs.take()), (Ok(()), 76));
+        // The prefix shrinks by one image after another one gave its pixels: that was the first one, so nothing is missing.
+        assert_eq!(run(76, None, [75, 74, 74], "f"), Ok(()));
+        assert_eq!((run(76, Some(&mut encode), [75, 74, 74], "g"), jobs.take()), (Ok(()), 2));
+        // Without the prefix they never fit, so it is the same 400 as for 76 new ones.
+        assert!(matches!(run(76, None, [75, 0, 0], "h"), Err(vision::SubmitResolveError::Engine(rc)) if vision::never_fit_text(rc).is_some()));
+        // Three images: the engine asks for the third, which waits as a file, and then for all. They are there while there is room.
+        let raw = vision::parse_data_image_url(&tagged_png_url("c-2")).unwrap();
+        cache.admit(cache.source_id(&raw), vision_cache::Grid { n_vit_h: 39, n_vit_w: 39, n_llm_h: 13, n_llm_w: 13, span_tokens: 184 }, None);
+        assert_eq!(run(3, None, [2, 0, 0], "c"), Ok(()));
+        // The same with other requests that leave room for two images only: the first one is given back for the third.
+        let raw = vision::parse_data_image_url(&tagged_png_url("d-2")).unwrap();
+        cache.admit(cache.source_id(&raw), vision_cache::Grid { n_vit_h: 39, n_vit_w: 39, n_llm_h: 13, n_llm_w: 13, span_tokens: 184 }, None);
+        let others = vision::VisionHostReservation::try_reserve(vision::MAX_OUTSTANDING_VISION_HOST_BYTES - 2 * 39 * 39 * 588 * 4).unwrap();
+        let gone = run(3, None, [2, 0, 0], "d");
+        // With encoder jobs only the one of the third image runs: the second one still has its pixels, but the first can not come back.
+        let raw = vision::parse_data_image_url(&tagged_png_url("j-2")).unwrap();
+        cache.admit(cache.source_id(&raw), vision_cache::Grid { n_vit_h: 39, n_vit_w: 39, n_llm_h: 13, n_llm_w: 13, span_tokens: 184 }, None);
+        assert_eq!((run(3, Some(&mut encode), [2, 0, 0], "j"), jobs.take()), (gone, 1));
+        let Err(vision::SubmitResolveError::Engine(rc)) = gone else { panic!("{gone:?}") };
+        let chat = submit_error_openai(rc, &parse_anthropic_req_params(&parse_json("{}").unwrap(), 503).unwrap(), 1);
+        assert!(chat.starts_with("HTTP/1.1 503 Service Unavailable") && chat.contains("try again in a minute"), "{chat}");
+        let messages = submit_error_anthropic(rc);
+        assert!(messages.starts_with("HTTP/1.1 529 Overloaded") && messages.contains("try again in a minute"), "{messages}");
+        drop(others);
+        // Only as many as needed: the third one is larger than each of the others, but with the free memory one of them is enough.
+        let p = vision::prepare_image_from_bytes(&tall).unwrap();
+        let g = vision_cache::Grid { n_vit_h: p.n_vit_h, n_vit_w: p.n_vit_w, n_llm_h: p.n_llm_h, n_llm_w: p.n_llm_w, span_tokens: p.span_tokens };
+        drop(p);
+        let (small, large) = (39 * 39 * 588 * 4, (g.n_vit_h * g.n_vit_w) as usize * 588 * 4);
+        assert!(large > small && large < 2 * small);
+        cache.admit(cache.source_id(&tall), g, None);
+        let others = vision::VisionHostReservation::try_reserve(vision::MAX_OUTSTANDING_VISION_HOST_BYTES - small - large).unwrap();
+        assert_eq!(run(3, None, [2, 1, 1], "tall"), Ok(()));
+        drop(others);
+        assert_eq!(vision::outstanding_vision_host_bytes(), 0);
     }
 
     #[test]
@@ -15977,30 +16102,6 @@ sys.stdout.buffer.write(out.tobytes())
         assert!(matches!(res, Err(GenerationError::Disconnected)), "disconnected submit must abort cleanly");
         assert!(drv.is_healthy());
         assert_eq!(drv.metrics_snapshot().active_slots, 0, "aborted queued submit must not leak a slot");
-    }
-
-    #[test]
-    fn a_submit_with_a_grammar_says_so_if_the_library_knows_the_flag() {
-        let glp = ffi::Ds41SubmitOpts { cache_salt_hash: 7, flags: ffi::DS41_REQ_FLAG_GLP_DISABLE, ..Default::default() };
-        for opts in [ffi::Ds41SubmitOpts::default(), glp] {
-            // An older library, with every other capability: the bit would make it refuse the request.
-            assert_eq!(opts.with_grammar(!ffi::DS41_CAP_REQ_FLAG_GRAMMAR), opts);
-            let new = opts.with_grammar(ffi::DS41_CAP_REQ_FLAG_GRAMMAR);
-            assert_eq!(new, ffi::Ds41SubmitOpts { flags: opts.flags | ffi::DS41_REQ_FLAG_GRAMMAR, ..opts });
-            assert_eq!(new.flags & !ffi::DS41_REQ_FLAG_KNOWN_MASK, 0);
-        }
-
-        let eng = ffi::LoadedEngine::load(default_lib_path(), 4).unwrap();
-        assert_ne!(eng.info().capabilities & ffi::DS41_CAP_REQ_FLAG_GRAMMAR, 0);
-        let params = |request_id| ffi::Ds41ReqParams {
-            request_id, seed: 1, temperature: 0.0, top_p: 1.0, top_k: 0, max_tokens: 4, reasoning_effort: 0, thinking_mode: 0,
-        };
-        let opts = ffi::Ds41SubmitOpts::default().with_grammar(eng.info().capabilities);
-        assert_eq!(engine_submit(&eng, &params(1), &[0, 10, 20], &mut [], &opts).0, ffi::DS41_OK);
-        // What a library does with a bit that it does not know.
-        let unknown = ffi::Ds41SubmitOpts { flags: 1 << 7, ..Default::default() };
-        assert_eq!(engine_submit(&eng, &params(2), &[0, 10, 20], &mut [], &unknown).0, ffi::DS41_ERR_INVALID_ARG);
-        assert_eq!(eng.cancel(1), ffi::DS41_OK);
     }
 
     #[test]

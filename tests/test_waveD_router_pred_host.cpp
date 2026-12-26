@@ -30,11 +30,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <fstream>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <random>
+#include <string>
 #include <sys/mman.h>
 #include <thread>
 #include <utility>
@@ -1461,6 +1464,18 @@ void test_correction() {
     const uint64_t f = of(126, 2);
     const int32_t two[2] = {127, 50};
     CHECK(keys.pass([](int m) { return m; }, two, 2, false) == 0u && of(127, 2) != f && of(128, 2) != 0u);
+
+    // The next request takes over a parked slot: its prompt has no decode pass, and its first one is where the last
+    // answer could have gone on. Only slot_changes_owner() tells the two apart.
+    const uint64_t g = of(2000, 6);
+    CHECK(of(2003, 5) == g);
+    keys.slot_changes_owner(slot);
+    CHECK(of(2006, 5) != g);
+    std::ifstream file("src/runtime/35_slot_state.cuh");
+    const std::string src((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    const size_t restore = src.find("bool Ds41Tp4Runtime::restore_slot_state(");
+    const size_t told    = src.find("\n    tp2_run_key_.slot_changes_owner(slot_id);", restore);
+    CHECK(restore != std::string::npos && told < src.find("snap.resident_in_place", restore)); // before the first return true
 }
 
 int main(int argc, char** argv) {

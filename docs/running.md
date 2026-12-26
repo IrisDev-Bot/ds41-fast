@@ -39,7 +39,7 @@ This guide builds the CUDA library and Rust frontend once, packs the model, and 
 
 **No repacking is needed.** Keep your existing packs and Engram tables. Only `ds41-serve` and `libds41_fast.so` change.
 
-**v0.20.0 has startup protocol revision 24.** Upgrade all ranks together: the launcher checks binary hashes across all nodes, and a cluster that mixes v0.20.0 with an older version refuses to start.
+**v0.20.0 has startup protocol revision 25.** Upgrade all ranks together: the launcher checks binary hashes across all nodes, and a cluster that mixes v0.20.0 with an older version refuses to start.
 
 **Always update both files together, on every node.** Nothing checks that the two match each other: an older `ds41-serve` starts with a newer library without any warning, but then lacks newer features such as the SSE keepalive and cached-token reporting. The launcher only compares each file across the nodes.
 
@@ -319,7 +319,7 @@ Prefix resume is the part of caching that handles a prompt which diverges from a
 A cached prefix is reused only where every recomputed row runs in the same kernel class as in a cold prefill:
 
 - **The identical prompt again** reuses the checkpoint at the end of that prompt. Nothing is recomputed.
-- **A text turn of 1 to 1,024 new tokens** continues from its checkpoint (`DS41_PREFIX_MICRO_CONT`, on by default since v0.13.0, with three nodes only if set to `1`), also when the cold run's final chunk has at most 1,024 rows. Its rows run in the kernel class of the cold chunk that covers them.
+- **A text turn of 1 to 1,024 new tokens** continues from its checkpoint (`DS41_PREFIX_MICRO_CONT`, on by default since v0.13.0, with three nodes since v0.20.0), also when the cold run's final chunk has at most 1,024 rows. Its rows run in the kernel class of the cold chunk that covers them.
 - **A longer continuation after a checkpoint** needs at least 1,025 rows in every chunk (`DS41_PREFIX_CLASS_MIN_M`, 4,096 before v0.12.0). The cold run's final chunk must be in the same class, and so must the chunks that wrote the cached rows below the hit.
 - **A text prompt that leaves the cached one in its last 2,176 tokens** can continue from a layer-20 checkpoint below that point (`DS41_L20_CKPT=1`, off by default). The rows below it run layers 20 to 39 again in the prefill kernel class, and the rows after it follow the two rules above.
 - **Anything else**, for example a short follow-up turn in a prompt with images, goes to prefix resume (at least about 5.1K rows recomputed) or to a cold prefill. Prefix resume needs `DS41_BATCH_INVARIANT_EXACT=1` (default); with `0`, short follow-up turns are prefilled cold.
@@ -402,7 +402,7 @@ Prompts are byte-identical, control tokens included, to the official DeepSeek-V4
 | `user` message with tool results and `<system-reminder>` text only | Treated as a tool-loop continuation rather than a new user turn, so active reasoning and KV prefix continuity are preserved even when tools are omitted; blank text or any non-reminder user text still starts a new user turn |
 | `tool_choice` `required` / `any` / a named tool | One instruction line after the tool schemas; a named tool also hides the other schemas. This guides the model and is not enforced: no token mask is built for tools, with any `tool_choice` and with any value of `DS41_JSON_SCHEMA`. So a reply can come without a call, or with arguments that do not fit the tool's schema, and the client has to check them. The engine decodes such a request like any other |
 | Conversation ends with an assistant message (or holds only a system message) | A new assistant turn is opened after it. To continue the message instead, set `"wo_eos": true` on it (OpenAI endpoint) |
-| OpenAI `response_format` at the top level | With `DS41_JSON_SCHEMA=0` (default): ignored on `/v1/chat/completions`, and a `text.format` other than `text` is rejected with HTTP `400` on `/v1/responses`. With `DS41_JSON_SCHEMA=1`: `json_schema` and `json_object` are enforced during decoding. Such a request takes its whole batch out of the captured CUDA graph, so it also slows down normal chats in the same step ([details](tuning.md#server-api)). The official format also takes `response_format` as a field of a system message, which is supported |
+| OpenAI `response_format` at the top level | With `DS41_JSON_SCHEMA=0` (default): ignored on `/v1/chat/completions`, and a `text.format` other than `text` is rejected with HTTP `400` on `/v1/responses`. With `DS41_JSON_SCHEMA=1`: `json_schema` and `json_object` are enforced during decoding, at nearly the speed of an answer without a schema ([details](tuning.md#server-api)). The official format also takes `response_format` as a field of a system message, which is supported |
 | Anthropic `input_schema` tools | Written as an OpenAI function: `name`, `description`, `parameters`. Other tool fields are dropped |
 | Anthropic text after a `tool_use` block | All text first, then the calls |
 | Anthropic `redacted_thinking`, `is_error` | Dropped |
@@ -419,6 +419,7 @@ Prompts are byte-identical, control tokens included, to the official DeepSeek-V4
 | `POST /v1/completions` | OpenAI text completion of a raw `prompt` (string or token IDs), streaming and not. `n` and `best_of` must be `1` |
 | `echo: true, logprobs: 1` | Prompt scoring on `/v1/completions`: returns the log probability of every prompt token. Non-streaming, `max_tokens` `0` or `1`. A scoring request waits until running generations finish, and new requests queue behind it until it has run |
 | `logprobs` on `/v1/chat/completions` | Not supported: the field is ignored, and the answer has no log probabilities |
+| Turn thinking off | On `/v1/chat/completions`, any of: `reasoning_effort: "none"`, `enable_thinking: false`, `thinking: false`, `thinking: {"type": "disabled"}`. `chat_template_kwargs` takes the last three too, and `thinking_mode: "chat"` |
 | `top_p`, `top_k` | Only `top_p: 1` and `top_k: 0` or `-1` when `temperature` is above 0. Anything else gets HTTP 400. Prompt scoring takes any valid value and ignores it |
 | `frequency_penalty`, `presence_penalty`, `repetition_penalty` on `/v1/chat/completions` | Not supported: the fields are ignored |
 | `POST /tokenize` | `{"prompt": "...", "add_special_tokens": false}` returns `tokens`, `count` and `max_model_len` |
@@ -428,7 +429,7 @@ Prompts are byte-identical, control tokens included, to the official DeepSeek-V4
 
 ## Numerical faults
 
-If NaN or Inf appears in a request's hidden state, logits or KV state, the engine stops that request instead of sampling from it. Other requests continue.
+If NaN or Inf appears in a request's hidden state, logits or KV state, or its last hidden state is all zeros, the engine stops that request instead of sampling from it. Other requests continue.
 
 - **OpenAI:** HTTP 500 with `error.code = "numerical_fault"`. In a stream: an `error` event and no `[DONE]`.
 - **Anthropic:** HTTP 500 or an `error` event of type `api_error` whose message starts with `numerical fault`.

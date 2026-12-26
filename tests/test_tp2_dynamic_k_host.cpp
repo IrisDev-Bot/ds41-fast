@@ -419,7 +419,7 @@ void test_offload_cost_scale_one_and_two_ranks() {
 
     // Three and four ranks hold every expert in RAM.
     for (const int w : {3, 4}) CHECK(!cost::offload_scale_from_env(w).on());
-    CHECK(Tree::from_env({}, 3).digest_u64() == 0x8e1b992492841cc7ULL);
+    CHECK(Tree::from_env({}, 3).digest_u64() == 0x6db4e0e01c3631aaULL); // its own step times since v0.20.0
     CHECK(Tree::from_env({}, 4).digest_u64() == 0xa7e8257f75ec951fULL);
 
     // One rank: priced by default, off with the same switch. A miss costs twice as much as at two ranks.
@@ -537,8 +537,8 @@ void test_stream_prices() {
         CHECK(cost::stream_scale(w).more_rows_per_miss == cost::offload_scale(w).more_rows_per_miss);
         CHECK(cost::stream_scale(w).ram.more_rows > cost::offload_scale(w).ram.more_rows);
     }
-    // Three and four ranks: the same prices (digests in test 3e) and the same plans, hashed before this change.
-    CHECK(plan_hash(Tree::from_env({}, 3)) == 0x84b311a5a5067ff1ULL);
+    // Four ranks: the same prices (digest in test 3e) and the same plans, hashed before this change. Three have their own.
+    CHECK(plan_hash(Tree::from_env({}, 3)) == 0xf0d20c5347b0df66ULL);
     CHECK(plan_hash(Tree::from_env({}, 4)) == 0xd537a00bf1afe210ULL);
 
     // With many misses the ninth row still has a price: nothing is cut off at the limit.

@@ -16,8 +16,11 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <map>
 #include <random>
+#include <sstream>
+#include <string>
 #include <vector>
 
 #define CHECK(c) do { if (!(c)) { std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); std::exit(1); } } while (0)
@@ -512,8 +515,102 @@ static void test_even_chunks() {
     CHECK(ds41::prefill_even_rows("9000", 4) == 0);
 }
 
+// Short prompts keep coming next to an answer that has little in reserve. Returns the steps in which the long prompt ran, with
+// the bookkeeping of the engine or with the one before note_prefill_hold().
+static std::vector<int> held_long_turns(int world, bool now, int32_t prompt, double decode_ms, double slack_ms) {
+    ps::Config cfg{};
+    cfg.enabled = cfg.adaptive = true;
+    cfg.grace_ms = ps::default_grace_ms(world);
+    ps::CostModel cost{};
+    cost.decode_ms = decode_ms;
+    PrefillFairness fair;
+    std::vector<int> ran;
+    uint32_t wait = 0;
+    int held = 0;
+    for (int step = 0; step < 400; ++step) {
+        PrefillOrder order = kSrtf;
+        order.one_group = world <= 2; // the experts are on the drive
+        std::vector<PrefillQueueItem> q{{1, prompt, prompt, wait}, {uint64_t(2 + step), 100, 100}};
+        PrefillFairness ahead = fair; // a look ahead, not a turn
+        const auto next = plan(q, order, &ahead);
+        bool hold = false;
+        if (!next[0].is_short) {
+            const int rows = next[0].chunk_tokens;
+            const ps::Chunk k{rows, true, rows == prompt, prompt - rows};
+            hold = !ps::in_grace(cfg, cost, 0, k, 0.0) && ps::hold_for_decode(cfg, cost, 0, k, slack_ms, held, true);
+        }
+        if (now) ds41::note_prefill_hold(hold, false, held, order);
+        else held = hold ? held + 1 : 0;
+        if (hold) q.clear();
+        else ++wait;
+        const auto p = plan(q, order, &fair);
+        CHECK(p.empty() == hold);
+        if (!p.empty() && !p[0].is_short) { ran.push_back(step); wait = 0; }
+    }
+    return ran;
+}
+
+// Short prompts keep coming, and each stops `stops` times between two layers. While it goes on, nobody else is in the queue. Only
+// packed short prompts are that long (DS41_PACKED_SHORT_PREFILL=1 set by hand on three and four nodes, at least 2,048 tokens,
+// or any with DS41_PREFILL_SLICE_FORCE). Returns the steps in which the long prompt started a chunk.
+static std::vector<int> cut_short_long_turns(int world, bool now, int stops) {
+    PrefillFairness fair;
+    std::vector<int> ran;
+    uint32_t wait = 0;
+    int held = 0, left = 0;
+    for (int step = 0; step < 400; ++step) {
+        PrefillOrder order = kSrtf;
+        order.one_group = world <= 2;
+        const bool suspended = left > 0;
+        std::vector<PrefillQueueItem> q;
+        if (!suspended) q = {{1, 100000, 100000, wait++}, {uint64_t(2 + step), 2048, 2048}};
+        if (now) ds41::note_prefill_hold(false, suspended, held, order);
+        const auto p = ds41::plan_interleaved_prefill(q, 16384, 2048, 64, &fair, order);
+        CHECK(p.empty() == suspended);
+        if (suspended) { --left; continue; }
+        if (p[0].is_short) left = stops;
+        else { ran.push_back(step); wait = 0; }
+    }
+    return ran;
+}
+
+static void test_held_long_prompt() {
+    for (const int world : {1, 2, 3, 4}) {
+        for (const int stops : {1, 3}) {
+            const auto now = cut_short_long_turns(world, true, stops), before = cut_short_long_turns(world, false, stops);
+            const int round = 3 * (1 + stops); // three short prompts, each with its stops, then the long one
+            CHECK(now.size() == size_t(400 / (round + 1)) && now[0] == round && now[1] == 2 * round + 1);
+            CHECK(world <= 2 ? before == now : before.empty()); // never, on three and four nodes
+        }
+    }
+    for (const int32_t prompt : {30000, 100000}) {
+        for (const double decode_ms : {25.0, 45.0, 60.0}) {
+            for (const double slack_ms : {60.0, 100.0}) {
+                for (const int world : {1, 2, 3, 4}) {
+                    const auto now = held_long_turns(world, true, prompt, decode_ms, slack_ms);
+                    CHECK(now.size() == 66 && now[0] == 5 && now[1] == 11); // three short ones, two steps for the answers, its chunk
+                    const auto before = held_long_turns(world, false, prompt, decode_ms, slack_ms);
+                    CHECK(world <= 2 ? before == now : before.empty()); // never, on three and four nodes
+                }
+            }
+        }
+    }
+    CHECK(held_long_turns(4, true, 30000, 25.0, 1000.0) == held_long_turns(4, false, 30000, 25.0, 1000.0)); // no hold, nothing changes
+
+    // The step itself needs CUDA to run: it calls the same function and gives the result to the planner.
+    std::ifstream f("src/engine/12_step_tp4.cuh");
+    std::stringstream s;
+    s << f.rdbuf();
+    const std::string src = s.str();
+    const size_t mark = src.find("ds41::note_prefill_hold(hold_prefill, slice.active(), slice.held, pf_order);");
+    const size_t call = src.find("auto pf_plan = ds41::plan_interleaved_prefill(", mark);
+    CHECK(mark != std::string::npos && call != std::string::npos && src.find("no_turn", mark) > call);
+    std::puts("  a long prompt that waits for the answers, or for short ones that stop on the way, keeps its turn");
+}
+
 int main() {
     test_env();
+    test_held_long_prompt();
     test_even_chunks();
     test_order();
     test_leader_priority();

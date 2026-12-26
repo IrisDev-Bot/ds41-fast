@@ -9,6 +9,7 @@
 #include <cstring>
 #include <limits>
 #include <new>
+#include <random>
 #include <stdexcept>
 #include <vector>
 
@@ -164,7 +165,7 @@ struct ToyGrammarCtx {
     }
 };
 
-void test_controller_raii_and_wire_packing() {
+void test_controller_raii() {
     std::atomic<int> destroyed{0};
     {
         ds41::grammar::GrammarController gc;
@@ -190,28 +191,248 @@ void test_controller_raii_and_wire_packing() {
         assert(destroyed.load() == 2);
     }
     assert(destroyed.load() == 2);
+}
 
-    // Compact active-row wire packing round-trip
-    const uint32_t words = ds41::grammar::vocab_words(ds41::kVocabSize);
-    ds41::grammar::StagedGrammarMasks src;
-    src.reset(6, words);
-    src.row_active[1] = 1u;
-    src.row_active[4] = 1u;
-    src.row_ptr(1)[0] = 0xDEADBEEFu;
-    src.row_ptr(1)[words - 1] = 0x12345678u;
-    src.row_ptr(4)[17] = 0xCAFEBABEu;
-    assert(src.active_row_count() == 2);
-    assert(src.packed_wire_bytes() == 6u + 2u * static_cast<size_t>(words) * sizeof(uint32_t));
+// A random token-level grammar: which tokens a state allows, and where each leads, comes from a hash. It can wait for the end of
+// the thinking, be complete after some token, allow only the end token, or have no way on.
+struct RandomGrammarCtx {
+    uint64_t seed  = 0;
+    uint32_t per_mille = 0; // allowed tokens
+    int32_t  state = 0;
+    bool     armed = true;
 
-    std::vector<uint8_t> wire(src.packed_wire_bytes());
-    src.pack_wire_payload(wire.data());
+    uint64_t h(int32_t st, int32_t tok) const {
+        uint64_t x = seed + static_cast<uint64_t>(st) * 0x9E3779B97F4A7C15ULL + static_cast<uint64_t>(tok) * 0xC2B2AE3D27D4EB4FULL;
+        x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+        return x ^ (x >> 31);
+    }
+    // -1: refused, -2: complete
+    int32_t next(int32_t st, int32_t tok) const {
+        const uint64_t kind = h(st, 1000) % 16u;
+        if (kind == 0u) return -1;                          // no way on
+        if (kind == 1u) return tok == kTokEos ? -2 : -1;    // only the end token
+        if (tok == kTokEos) return kind == 2u ? -2 : -1;
+        const uint64_t v = h(st, tok);
+        if (v % 1000u >= per_mille) return -1;
+        return (v >> 32) % 24u == 0u ? -2 : static_cast<int32_t>((v >> 40) % 40u);
+    }
+    bool fill(int32_t st, uint32_t* mask, uint32_t words) const {
+        std::memset(mask, 0, words * sizeof(uint32_t));
+        bool any = false;
+        for (int32_t t = 0; t < kTestVocab; ++t) {
+            if (next(st, t) == -1) continue;
+            mask[t >> 5] |= 1u << (t & 31);
+            any = true;
+        }
+        return any;
+    }
+    static int32_t c_build(void* ctx, const int32_t* drafts, size_t nd, uint32_t words, uint32_t* masks, uint8_t* active) {
+        const auto* self = static_cast<const RandomGrammarCtx*>(ctx);
+        std::memset(active, 0, nd + 1u);
+        std::memset(masks, 0, (nd + 1u) * words * sizeof(uint32_t));
+        int32_t st = self->state;
+        bool armed = self->armed;
+        for (size_t j = 0; j <= nd; ++j) {
+            if (j > 0u) {
+                const int32_t d = drafts[j - 1u];
+                if (armed) {
+                    st = self->next(st, d);
+                    if (st < 0) return 0;
+                } else {
+                    armed = d == kTokThinkEnd;
+                }
+            }
+            active[j] = 1u;
+            uint32_t* mask = masks + j * words;
+            if (armed) {
+                if (!self->fill(st, mask, words) && j == 0u) return -1; // as the front end: the first row must have a token
+            } else {
+                std::memset(mask, 0xFF, words * sizeof(uint32_t));
+                mask[kTokEos >> 5] &= ~(1u << (kTokEos & 31)); // while thinking: anything but the end
+            }
+        }
+        return 0;
+    }
+    static int32_t c_advance(void* ctx, const int32_t* toks, size_t n) {
+        auto* self = static_cast<RandomGrammarCtx*>(ctx);
+        for (size_t i = 0; i < n; ++i) {
+            if (!self->armed) { self->armed = toks[i] == kTokThinkEnd; continue; }
+            const int32_t st = self->next(self->state, toks[i]);
+            if (st == -1) return ds41::grammar::kAdvanceDeadEnd;
+            if (st == -2) return ds41::grammar::kAdvanceComplete;
+            self->state = st;
+        }
+        return ds41::grammar::kAdvanceContinue;
+    }
+    static void c_destroy(void* ctx) { delete static_cast<RandomGrammarCtx*>(ctx); }
+    static ds41_grammar_hooks_t hooks(const RandomGrammarCtx& c) {
+        return {new RandomGrammarCtx(c), &c_build, &c_advance, &c_destroy};
+    }
+};
 
-    ds41::grammar::StagedGrammarMasks dst;
-    assert(dst.unpack_wire_payload(6, words, wire.data(), wire.size()));
-    assert(dst.row_active == src.row_active);
-    assert(dst.masks == src.masks);
-    // Truncated payload must fail closed
-    assert(!dst.unpack_wire_payload(6, words, wire.data(), wire.size() - 1u));
+// Free winners checked behind the pass, and refused ones drawn again under their mask, give what a mask in the pass gives: the
+// same tokens, the same scores, the same end and the same state of the grammar. Several requests in one step, greedy and at
+// T > 0, logits with many equal values, one to four ranks, drafts that are right, wrong or refused, an end of the budget inside
+// a step, faulted rows, and requests without a grammar next to them.
+void test_redraw_equals_masks_in_the_pass() {
+    using Drawn = ds41::grammar::MaskedArgmaxResult;
+    struct Row : Drawn {
+        bool faulted() const { return Drawn::faulted; }
+    };
+    const uint32_t words = ds41::grammar::vocab_words(kTestVocab);
+    std::mt19937_64 rng(20261226u);
+    ds41::grammar::MaskedRedraw<Row> redraw;
+    int steps = 0, rows_total = 0, redrawn = 0, several = 0, full = 0, faults = 0, completes = 0, no_mask = 0;
+    for (int round = 0; round < 6000; ++round) {
+        struct Request {
+            ds41::grammar::GrammarController now, reference;
+            RandomGrammarCtx ctx;
+            std::vector<int32_t> prefix, drafts;
+            ds41::SampleParams sp{};
+            int32_t budget = 0;
+            int offset = 0;
+        };
+        const int world = 1 + static_cast<int>(rng() % 4u), count = 1 + static_cast<int>(rng() % 12u);
+        const uint64_t text = rng();
+        const float liking = static_cast<float>(rng() % 3u) * 1.5f; // how much the model prefers what the grammar allows
+        std::vector<Request> reqs(static_cast<size_t>(count));
+        std::vector<std::vector<float>> logits; // of every row of the pass
+        for (auto& q : reqs) {
+            q.ctx = {rng(), static_cast<uint32_t>(20u + rng() % 600u), static_cast<int32_t>(rng() % 40u), rng() % 5u != 0u};
+            if (rng() % 6u != 0u) {
+                auto a = RandomGrammarCtx::hooks(q.ctx), b = RandomGrammarCtx::hooks(q.ctx);
+                assert(q.now.install(&a) && q.reference.install(&b));
+            }
+            q.sp     = ds41::SampleParams{rng(), rng() % 2u ? 1.0f : 0.0f, 1.0f, 0};
+            q.budget = 1 + static_cast<int32_t>(rng() % 8u);
+            for (int i = 0, n = 1 + static_cast<int>(rng() % 5u); i < n; ++i) q.prefix.push_back(static_cast<int32_t>(rng() % kTestVocab));
+        }
+        const bool poison = rng() % 10u == 0u;
+        const auto model = [&](const Request& q, const std::vector<int32_t>& seq, std::vector<float>& out) {
+            uint64_t h = text;
+            for (int32_t t : seq) h = (h ^ static_cast<uint64_t>(t + 7)) * 0x9E3779B97F4A7C15ULL;
+            out.resize(static_cast<size_t>(kTestVocab));
+            for (int32_t t = 0; t < kTestVocab; ++t) {
+                uint64_t x = (h + static_cast<uint64_t>(t)) * 0xBF58476D1CE4E5B9ULL;
+                x ^= x >> 31;
+                out[static_cast<size_t>(t)] = static_cast<float>(x % 12u) * 0.25f + (q.ctx.next(q.ctx.state, t) != -1 ? liking : 0.0f);
+            }
+            if (poison && h % 5u == 0u) out[h % kTestVocab] = std::numeric_limits<float>::quiet_NaN();
+        };
+        // Drafts: mostly what the reference will draw, so that long paths with several redraws occur.
+        for (auto& q : reqs) {
+            const int k = static_cast<int>(rng() % 7u);
+            RandomGrammarCtx st = q.ctx;
+            std::vector<int32_t> seq = q.prefix;
+            for (int j = 0; j < k; ++j) {
+                std::vector<float> l;
+                model(q, seq, l);
+                std::vector<uint32_t> mask(words, 0u);
+                uint8_t active = 0u;
+                const bool masked = q.now.active() && RandomGrammarCtx::c_build(&st, nullptr, 0u, words, mask.data(), &active) == 0 && active;
+                int32_t d = ds41::grammar::sample_masked_token_exact(l.data(), kTestVocab, seq.size() - 1u, q.sp,
+                                                                    masked ? mask.data() : nullptr, words).token_id;
+                if (rng() % 8u == 0u) d = static_cast<int32_t>(rng() % kTestVocab);
+                q.drafts.push_back(d);
+                seq.push_back(d);
+                if (RandomGrammarCtx::c_advance(&st, &d, 1u) != ds41::grammar::kAdvanceContinue) st = q.ctx;
+            }
+        }
+        // The pass: every row without a mask.
+        std::vector<Row> rows;
+        for (auto& q : reqs) {
+            q.offset = static_cast<int>(rows.size());
+            std::vector<int32_t> seq = q.prefix;
+            for (size_t j = 0; j <= q.drafts.size(); ++j) {
+                if (j > 0u) seq.push_back(q.drafts[j - 1u]);
+                logits.emplace_back();
+                model(q, seq, logits.back());
+                rows.push_back({ds41::grammar::sample_masked_token_exact(logits.back().data(), kTestVocab, seq.size() - 1u, q.sp,
+                                                                        nullptr, words, world)});
+            }
+        }
+        std::vector<ds41::grammar::SampledPath<Row>> paths;
+        std::vector<int> path_of(reqs.size(), -1);
+        for (size_t i = 0; i < reqs.size(); ++i) {
+            auto& q = reqs[i];
+            if (!q.now.active()) continue;
+            ds41::grammar::SampledPath<Row> p{};
+            p.request  = i;
+            p.grammar  = &q.now;
+            p.rows     = rows.data() + q.offset;
+            p.drafts   = q.drafts.data();
+            p.num_rows = std::min(static_cast<int32_t>(q.drafts.size()) + 1, q.budget);
+            p.first    = {q.sp.seed, q.offset, static_cast<int32_t>(i), static_cast<int32_t>(q.prefix.size()) - 1, q.sp.temperature};
+            path_of[i] = static_cast<int>(paths.size());
+            paths.push_back(p);
+        }
+        int n = 0, draws = 0;
+        assert(redraw.run(paths, words, [&](const ds41::grammar::MaskedRow* r, int m, const uint32_t* masks, Row* out) {
+            assert(m >= 1 && m <= ds41::grammar::kMaxMaskedRows);
+            full += m == ds41::grammar::kMaxMaskedRows;
+            ++draws;
+            for (int i = 0; i < m; ++i) {
+                assert(r[i].batch_row >= reqs[static_cast<size_t>(r[i].slot)].offset);
+                out[i] = {ds41::grammar::sample_masked_token_exact(
+                    logits[static_cast<size_t>(r[i].batch_row)].data(), kTestVocab, static_cast<uint64_t>(r[i].position),
+                    ds41::SampleParams{r[i].seed, r[i].temperature, 1.0f, 0}, masks + static_cast<size_t>(i) * words, words, world)};
+            }
+            return true;
+        }, &n));
+        redrawn += n;
+        several += draws > 1;
+        // Commit as the engine does, and compare with the masks in the pass.
+        for (size_t i = 0; i < reqs.size(); ++i) {
+            auto& q = reqs[i];
+            const auto want = ds41::grammar::run_spec_verify_step_reference(
+                q.reference, q.prefix, q.drafts, kTestVocab, q.sp, q.budget, kTokEos, world,
+                [&](const std::vector<int32_t>& seq, std::vector<float>& out) { model(q, seq, out); });
+            std::vector<int32_t> got;
+            std::vector<double> scores;
+            uint8_t reason = 0u;
+            if (path_of[i] >= 0 && paths[static_cast<size_t>(path_of[i])].failed) {
+                reason = ds41::numeric_guard::kFinishReasonFault;
+                ++no_mask;
+            }
+            for (int j = 0; reason == 0u; ++j) {
+                const Row& row = rows[static_cast<size_t>(q.offset + j)];
+                const int32_t rc = row.faulted() ? ds41::grammar::kAdvanceDeadEnd : q.now.advance_committed(&row.token_id, 1u);
+                if (rc == ds41::grammar::kAdvanceDeadEnd) { reason = ds41::numeric_guard::kFinishReasonFault; ++faults; break; }
+                got.push_back(row.token_id);
+                scores.push_back(row.score);
+                ++rows_total;
+                if (row.token_id == kTokEos || rc == ds41::grammar::kAdvanceComplete) { reason = 1u; ++completes; }
+                else if (static_cast<int32_t>(got.size()) >= q.budget) reason = 2u;
+                else if (j >= static_cast<int>(q.drafts.size()) || row.token_id != q.drafts[static_cast<size_t>(j)]) break;
+            }
+            assert(got == want.emitted && reason == want.finish_reason);
+            assert(scores.empty() || std::memcmp(scores.data(), want.scores.data(), scores.size() * sizeof(double)) == 0);
+            // The next masks are the same, so the state of the grammar is.
+            if (q.now.active() && reason == 0u) {
+                std::vector<uint32_t> a(words), b(words);
+                uint8_t aa = 0u, bb = 0u;
+                assert(q.now.build_verify_masks(nullptr, 0u, words, a.data(), &aa) ==
+                       q.reference.build_verify_masks(nullptr, 0u, words, b.data(), &bb));
+                assert(a == b && aa == bb);
+            }
+        }
+        ++steps;
+    }
+    assert(redrawn > 1000 && several > 1000 && full > 10 && faults > 100 && completes > 100 && no_mask > 100);
+    // A draw that fails ends the pass.
+    ds41::grammar::GrammarController g;
+    auto h = ToyGrammarCtx::make_hooks(-1, nullptr);
+    assert(g.install(&h));
+    Row bad{};
+    bad.token_id = kTokBad;
+    std::vector<ds41::grammar::SampledPath<Row>> one(1u);
+    one[0].grammar = &g;
+    one[0].rows = &bad;
+    one[0].num_rows = 1;
+    assert(!redraw.run(one, words, [](const ds41::grammar::MaskedRow*, int, const uint32_t*, Row*) { return false; }));
+    std::printf("  redraw: %d steps, %d tokens, %d rows drawn again, %d steps with more than one draw, %d faults, %d completions\n",
+                steps, rows_total, redrawn, several, faults, completes);
 }
 
 void test_ced_forced_token_predicate_integration() {
@@ -633,7 +854,8 @@ void test_mock_engine_c_api_grammar_lifecycle() {
 } // namespace
 
 int main() {
-    test_controller_raii_and_wire_packing();
+    test_controller_raii();
+    test_redraw_equals_masks_in_the_pass();
     test_ced_forced_token_predicate_integration();
     test_tp4_sharded_masked_argmax_0ulp_parity_and_fault_guard();
     test_exact_equivalence_m1_vs_m6_tp4_with_rejection_and_think();

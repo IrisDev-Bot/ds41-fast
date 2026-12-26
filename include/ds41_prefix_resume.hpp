@@ -519,8 +519,8 @@ inline bool micro_cont_requested_in_env() noexcept {
     const char* e = std::getenv("DS41_PREFIX_MICRO_CONT");
     return e && *e && std::strcmp(e, "0") != 0;
 }
-// Strict opt-in ("1") used for three-rank continuation so malformed values like "false" never activate it.
-inline bool micro_cont_strict_opt_in_from_env() noexcept {
+// Exactly "1": also in a configuration that was never compared with a cold prefill (micro_cont_tail_ok).
+inline bool micro_cont_one_in_env() noexcept {
     const char* e = std::getenv("DS41_PREFIX_MICRO_CONT");
     return e && std::strcmp(e, "1") == 0;
 }
@@ -535,12 +535,12 @@ inline bool micro_cont_strict_opt_in_from_env() noexcept {
 inline constexpr bool micro_cont_supported(bool park, bool binv_exact, bool ced_exact) noexcept {
     return park && binv_exact && ced_exact;
 }
-// The decoder tail of the exact trim. Four ranks need Cyclic-4 (DS41_CED_CYCLIC4_SP=1, the default). Three
-// ranks have no Cyclic-4 and crop the tail in blocks. Short continuations use the same kernels there, but
-// no test on three nodes has compared their bits yet, so they run only when `requested`
-// (DS41_PREFIX_MICRO_CONT=1 or DS41_L20_CKPT=1 is set). Otherwise such a turn replays about 5K rows.
-inline constexpr bool micro_cont_tail_ok(bool has_cyclic4, bool cyclic4_on, bool requested) noexcept {
-    return has_cyclic4 ? cyclic4_on : requested;
+// The decoder tail of the exact trim. `cyclic_on`: it really runs on cyclic rows. Four ranks need that (Cyclic-4,
+// DS41_CED_CYCLIC4_SP=1, the default). Two ranks have a block tail only. Three have a cyclic tail of their own
+// (DS41_TP3_CYCLIC3_CED, on by default), and with it 168 of 168 states of 56 continuations equal a cold prefill
+// (DS41_PREFIX_DIGEST=1). Their block tail was not compared, so it needs `asked`: DS41_PREFIX_MICRO_CONT=1 set by hand.
+inline constexpr bool micro_cont_tail_ok(int world, bool cyclic_on, bool asked) noexcept {
+    return world <= 2 || cyclic_on || (world == 3 && asked);
 }
 
 // The ranks of the cluster. Without sequence-parallel prefill several ranks run other mHC kernels in a cold chunk than

@@ -4,13 +4,27 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <new>
 #include <random>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
+
+static long g_room = -1; // so many more allocations succeed; negative: all
+static bool g_ran_out = false;
+void* operator new(std::size_t n) {
+    if (g_room == 0) { g_ran_out = true; throw std::bad_alloc(); }
+    if (g_room > 0) --g_room;
+    if (void* p = std::malloc(n ? n : 1)) return p;
+    throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 
 using ds41::edit_copy::Draft;
 using ds41::edit_copy::EditCopy;
@@ -348,6 +362,58 @@ static void test_without_a_tokenizer() {
     CHECK(guard != std::string::npos && api.find("make_unique<ds41::edit_copy::EditCopy>") > guard, "the cursor is made without a tokenizer");
 }
 
+// With the B2 adapter a request has a budget of drafts (p36c::PrimaryBudget). Every draft of a step is charged to it, so a
+// copy behind the drafter's tokens has to stay inside it as well.
+static void test_draft_budget() {
+    std::ifstream f("src/engine/12_step_tp4.cuh");
+    const std::string step((std::istreambuf_iterator<char>(f)), {});
+    const size_t cap = step.find("\n                        if (budget_step) most = std::min(most, b2_k_limit);");
+    const size_t use = step.find("most - sds.k_neural, (max_model_len - 1)");
+    CHECK(cap != std::string::npos && use != std::string::npos && cap < use, "a copy behind the drafter ignores the draft budget");
+}
+
+// Memory may run out in any call of a step: the copies end, the request goes on without a draft of theirs, and no error
+// reaches the step, which would stop every node.
+static void test_out_of_memory() {
+    Toy toy;
+    std::string text;
+    for (int i = 0; i < 12; ++i) text += "{\"id\": " + std::to_string(100 + i) + ", \"name\": \"item\", \"state\": \"open\"}\n";
+    const auto prompt = toy.encode(text), answer = toy.encode(text.substr(0, 200));
+    auto tk = tokenizer(toy); // the tokenizer of the server has its own memory
+    tk.text = [](void* c, int32_t id) { const long room = std::exchange(g_room, -1); const auto v = toy_text(c, id); g_room = room; return v; };
+    tk.encode = [](void* c, const uint8_t* t, int n, int32_t* out, int cap) {
+        const long room = std::exchange(g_room, -1); const int k = toy_encode(c, t, n, out, cap); g_room = room; return k; };
+    enum Call { kCommit, kDraft, kNone };
+    int drafted = 0; // from the token of the failure on
+    const auto runs_out = [&](Call call, size_t at, long room) { // in `call` at token `at` of the answer, after `room` allocations
+        auto e = std::make_unique<EditCopy>(tk);
+        drafted = 0; g_ran_out = false;
+        for (size_t i = 0; i < answer.size(); ++i) {
+            g_room = call == kCommit && i == at ? room : -1;
+            ds41::edit_copy::commit(e, prompt, answer[i]);
+            g_room = call == kDraft && i == at ? room : -1;
+            const int n = ds41::edit_copy::draft(e, 8).n;
+            g_room = -1;
+            if (i >= at) drafted += n;
+        }
+        CHECK(g_ran_out == !e, "call %d at %zu, allocation %ld", call, at, room);
+        return g_ran_out;
+    };
+    for (const size_t at : {size_t{0}, answer.size() / 2}) {
+        CHECK(!runs_out(kNone, at, 0) && drafted > 0, "drafts with enough memory");
+        for (const Call c : {kCommit, kDraft}) {
+            long room = 0;
+            while (runs_out(c, at, room)) { CHECK(drafted == 0, "call %d, allocation %ld", c, room); ++room; }
+            CHECK(room > 0 || (at > 0 && c == kCommit), "call %d allocates nothing", c);
+        }
+    }
+    for (const char* file : {"src/engine/01_request_state.cuh", "src/engine/12_step_tp4.cuh"}) {
+        std::ifstream f(file);
+        const std::string code((std::istreambuf_iterator<char>(f)), {});
+        CHECK(code.find("edit_copy::") != std::string::npos && code.find("edit_copy->") == std::string::npos, "%s passes the guards", file);
+    }
+}
+
 static void test_default() {
     using ds41::edit_copy::Config;
     const auto at = [](const char* v, int world) {
@@ -357,7 +423,7 @@ static void test_default() {
         return k;
     };
     for (int w = 1; w <= 4; ++w) {
-        CHECK(at(nullptr, w) == (w == 2 ? 15 : 0) && at("", w) == at(nullptr, w), "default with %d nodes", w);
+        CHECK(at(nullptr, w) == (w == 2 || w == 3 ? 15 : 0) && at("", w) == at(nullptr, w), "default with %d nodes", w);
         CHECK(at("0", w) == 0 && at("off", w) == 0 && at("-3", w) == 0, "off with %d nodes", w);
         CHECK(at("1", w) == 15 && at("12", w) == 12 && at("99", w) == 15, "on with %d nodes", w);
     }
@@ -366,6 +432,8 @@ static void test_default() {
 int main() {
     test_default();
     test_without_a_tokenizer();
+    test_draft_budget();
+    test_out_of_memory();
     test_records(0);
     test_records(3000);
     test_numbered_lines();

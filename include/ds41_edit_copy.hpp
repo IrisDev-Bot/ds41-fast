@@ -25,6 +25,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -1000,6 +1001,25 @@ private:
     bool     observing_ = false;
 };
 
+// What a step calls. Copies are optional: if memory runs out, `e` is gone and the request goes on without them, because an
+// error in a step stops every node. Only rank 0 has an `e`, the others get its drafts.
+inline void commit(std::unique_ptr<EditCopy>& e, const std::vector<int32_t>& prompt, int32_t tok) noexcept {
+    if (!e) return;
+    try {
+        if (!e->has_prompt()) e->store_prompt(prompt.data(), prompt.size());
+        e->store(tok);
+    } catch (...) { e.reset(); }
+}
+// Works through the tokens since the last draft, at first the whole prompt, then EditCopy::propose().
+inline Draft draft(std::unique_ptr<EditCopy>& e, int cap, const int32_t* ahead = nullptr, int n_ahead = 0) noexcept {
+    if (!e) return {};
+    try {
+        e->catch_up();
+        return e->propose(cap, ahead, n_ahead);
+    } catch (...) { e.reset(); }
+    return {};
+}
+
 // How many tokens of the draft to verify: as many as yield the most above what the time costs at `rate` tokens per ms,
 // the speed of the request's steps with the drafter. 0: none. `chain` is the chance that the tokens in front of the
 // draft hold. The step yields `tokens` and takes `ms` without the draft, step_ms(k) with k tokens of it.
@@ -1025,12 +1045,12 @@ inline double drafter_ms(int world_size, int k) noexcept {
 }
 
 // DS41_EDIT_COPY: 0 = off, 1 = on, 2 to 15 = on with at most this many tokens. Read by rank 0, which drafts for all.
-// On by default with two nodes. One node checks at most 8 rows, where it gains too little; three and four are not measured.
+// On by default with two and three nodes. One node checks at most 8 rows, where it gains too little; four are not measured.
 struct Config {
     int max_k = 0;
     static Config from_env(int world_size) noexcept {
         const char* v = std::getenv("DS41_EDIT_COPY");
-        if (!v || !*v) return {world_size == 2 ? kv_layout::kMaxCopyK : 0};
+        if (!v || !*v) return {world_size == 2 || world_size == 3 ? kv_layout::kMaxCopyK : 0};
         char* end = nullptr;
         const long k = std::strtol(v, &end, 10);
         if (*end != '\0' || k <= 0) return {};

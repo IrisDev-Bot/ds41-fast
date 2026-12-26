@@ -287,6 +287,13 @@ static void policy_tests() {
         CHECK(10*sum <= 37*count && mixed.credit == 37*count - 10*sum);
     }
     CHECK(mixed.limit() >= 3 && mixed.limit() <= 7);
+    for (int k = 0; k <= 16; ++k) { // a step over the limit never makes the next one negative
+        p36c::PrimaryBudget over;
+        for (int i = 0; i < 4; ++i) {
+            over.commit(k);
+            CHECK(over.limit() >= 0 && over.limit() <= 7);
+        }
+    }
 
     // With no forks, an extra primary is profitable iff its survival
     // exceeds E * dt / T. These numbers distinguish the two denominators.

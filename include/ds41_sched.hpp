@@ -236,7 +236,8 @@ struct PrefillOrder {
     // One and two ranks with the experts on the drive: a step may run only the first group of its plan, because the prompt in
     // it is suspended between two layers or because of DS41_DECODE_SHARE, and some steps run none.
     bool     one_group      = false;
-    bool     no_turn        = false; // this step encodes images, so its queue is empty on purpose (DS41_VISION_ASYNC)
+    // This step runs no prompt, so its queue is empty on purpose: it only decodes (hold_for_decode) or encodes images.
+    bool     no_turn        = false;
 
     bool aged(const PrefillQueueItem& q) const noexcept { return srtf && q.wait_turns >= max_wait_turns; }
 
@@ -254,6 +255,15 @@ struct PrefillOrder {
         return o;
     }
 };
+
+// Once per step that encodes no images. `held` counts the decode-only steps in a row, which come before the turn of a long
+// prompt when the answers have little in reserve. `suspended`: a chunk that stopped between two layers goes on, so nobody else
+// starts. In both cases the queue is empty on purpose and the turns of the short prompts stay counted: otherwise three of
+// them go first again, the count starts again, and with short prompts always waiting the long one never runs.
+inline void note_prefill_hold(bool hold, bool suspended, int& held, PrefillOrder& order) noexcept {
+    held = hold ? held + 1 : 0;
+    if (hold || suspended) order.no_turn = true;
+}
 
 // Index of the prompt that runs next in `longs`, which is sorted by PrefillOrder's exact rules.
 // Aged prompts and prompts that others wait for keep their place in front.

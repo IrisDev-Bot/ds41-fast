@@ -1145,7 +1145,7 @@ cudaError_t launch_linear_fp8_prequant(
                              ((w_row_off & 31) == 0) && ((w_col_off & 31) == 0) &&
                              ((w.cols & 31) == 0) && ((a_row_stride & 31) == 0) &&
                              ((a_group_off & 31) == 0) && ((w_group_row_stride & 31) == 0) &&
-                             ((reinterpret_cast<uintptr_t>(w.weight) & 15u) == 0u);
+                             ((ds41::dense_one::bits(w.weight) & 15u) == 0u);
     const int eff_binv = g_tl_linear_cfg_override_active
         ? g_tl_binv_exact_override : env_batch_invariant_exact();
     const bool eff_tc_gemv = g_tl_linear_cfg_override_active

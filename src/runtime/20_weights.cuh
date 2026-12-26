@@ -57,6 +57,7 @@ void Ds41ModelWeights::release() {
     embed_w_ = DenseTensorView{};
     embed_cache_ = nullptr;
     draft_experts_ = nullptr;
+    dense_store_ = nullptr;
     final_norm_w_ = DenseTensorView{};
     head_w_ = DenseTensorView{};
     cert_int8_head_ = CertInt8HeadView{};
@@ -595,20 +596,32 @@ bool Ds41ModelWeights::decode_or_bind_fp8(
         if (required && err_out) *err_out = "Missing FP8 weight/scale: " + w_name + " / " + s_name;
         return !required;
     }
-    const uint8_t* wp = loader.tensor_data(ew);
+    // A matrix in the store gets its address when a pass unpacks it. The checks below look at the bytes in host memory.
+    const auto* const host = dense_store_ ? dense_store_->find(*ew) : nullptr;
+    const uint8_t* wp = host ? host->raw : loader.tensor_data(ew);
     const uint8_t* sp = loader.tensor_data(es);
+    const auto scales_fit = [&] { // what the packing reads
+        if (!host || out.fp8_block32_valid) return true;
+        if (err_out) *err_out = "DS41_DENSE_ONE_COPY: " + s_name + " does not have one scale for each 32 x 32 weights";
+        return false;
+    };
     if (!wp || !sp) {
         if (err_out) *err_out = "Null FP8 data pointer for: " + w_name;
         return false;
     }
-    out.weight        = wp;
-    out.rows          = static_cast<int>(ew->shape[0]);
-    out.cols          = static_cast<int>(ew->shape[1]);
+    out.weight        = host ? nullptr : wp;
+    out.packed_only   = false;
+    if (host) {
+        const auto id = ds41::dense_one::id_of(*ew);
+        dense_store_->connect(id.layer, id.kind, {&out.weight, &out.packed_only});
+    }
+    out.rows          = static_cast<int>(host ? host->block.rows : ew->shape[0]);
+    out.cols          = static_cast<int>(host ? host->block.cols : ew->shape[1]);
     out.fp8_block32_valid   = false;
     out.m3_fp8_layout_valid = false;
     out.weight_dtype  = ew->dtype;
-    out.weight_nbytes = ew->data_nbytes;
-    const auto* cut   = loader.block_of(ew); // the loader has kept one block of the weight and all of its scales
+    out.weight_nbytes = host ? host->bytes() : ew->data_nbytes;
+    const auto* cut   = host ? (host->cut ? &host->block : nullptr) : loader.block_of(ew); // the loader has kept one block of the weight and all of its scales
     out.cut_cols      = cut && (cut->col != 0u || cut->col + cut->cols != static_cast<uint64_t>(es->shape[1]) * 32u);
 
     if (es->dtype == ds41::pack::DTYPE_F8_E8M0 && !cut) {
@@ -617,12 +630,12 @@ bool Ds41ModelWeights::decode_or_bind_fp8(
         out.scale_cols   = (es->ndim >= 2) ? static_cast<int>(es->shape[1]) : 1;
         out.scale_nbytes = es->data_nbytes;
         out.fp8_block32_valid = ds41::dspark_moe_m3::shared_fp8_block32_structurally_valid(
-            wp, ew->dtype, ew->ndim, static_cast<int>(ew->shape[0]), static_cast<int>(ew->shape[1]), ew->data_nbytes,
+            wp, ew->dtype, ew->ndim, out.rows, out.cols, out.weight_nbytes,
             sp, es->dtype, es->ndim, static_cast<int>(es->shape[0]), static_cast<int>(es->shape[1]), es->data_nbytes);
         out.m3_fp8_layout_valid = ds41::dspark_moe_m3::shared_fp8_m3_layout_valid(
-            wp, ew->dtype, ew->ndim, static_cast<int>(ew->shape[0]), static_cast<int>(ew->shape[1]), ew->data_nbytes,
+            wp, ew->dtype, ew->ndim, out.rows, out.cols, out.weight_nbytes,
             sp, es->dtype, es->ndim, static_cast<int>(es->shape[0]), static_cast<int>(es->shape[1]), es->data_nbytes);
-        return true;
+        return scales_fit();
     }
     if (es->dtype == ds41::pack::DTYPE_SCALE_HYB || es->dtype == ds41::pack::DTYPE_F8_E8M0) {
         std::vector<uint8_t> host_hyb;
@@ -645,7 +658,7 @@ bool Ds41ModelWeights::decode_or_bind_fp8(
         }
         if (cut) {
             if (!ds41::pack::cut_block32_scales(*cut, es->shape[0], es->shape[1], decoded)) {
-                if (err_out) *err_out = "The scales do not cover the block of: " + w_name;
+                if (err_out) *err_out = "The scales do not fit: " + w_name;
                 return false;
             }
             s_rows = static_cast<int>(cut->rows / 32u);
@@ -664,12 +677,12 @@ bool Ds41ModelWeights::decode_or_bind_fp8(
         out.scale_cols   = s_cols;
         out.scale_nbytes = static_cast<uint64_t>(decoded.size());
         out.fp8_block32_valid = ds41::dspark_moe_m3::shared_fp8_block32_structurally_valid(
-            wp, ew->dtype, ew->ndim, static_cast<int>(ew->shape[0]), static_cast<int>(ew->shape[1]), ew->data_nbytes,
+            wp, ew->dtype, ew->ndim, out.rows, out.cols, out.weight_nbytes,
             d_sc, es->dtype, es->ndim, s_rows, s_cols, static_cast<uint64_t>(decoded.size()));
         out.m3_fp8_layout_valid = ds41::dspark_moe_m3::shared_fp8_m3_layout_valid(
-            wp, ew->dtype, ew->ndim, static_cast<int>(ew->shape[0]), static_cast<int>(ew->shape[1]), ew->data_nbytes,
+            wp, ew->dtype, ew->ndim, out.rows, out.cols, out.weight_nbytes,
             d_sc, es->dtype, es->ndim, s_rows, s_cols, static_cast<uint64_t>(decoded.size()));
-        return true;
+        return scales_fit();
     }
     if (err_out) *err_out = "Unsupported scale dtype for: " + s_name;
     return false;
@@ -1082,11 +1095,13 @@ bool Ds41ModelWeights::bind_from_pack(
     bool require_all_40,
     std::string* err_out,
     const std::string& experts_bin_path,
-    ds41::dspark_expert_cache::DsparkExpertStore* draft_experts
+    ds41::dspark_expert_cache::DsparkExpertStore* draft_experts,
+    ds41::dense_one::HostStore* dense_store
 ) {
     const std::string preset_expb = tp2_experts_bin_path_;
     release();
     draft_experts_ = draft_experts;
+    dense_store_   = dense_store;
     if (!ds41::tp::valid_rank(rank, world_size)) {
         if (err_out) *err_out = "Invalid TP rank/world_size configuration";
         return false;
@@ -1347,6 +1362,31 @@ bool Ds41ModelWeights::bind_from_pack(
         side_state_.vision_offload_active = true;
     }
 
+    if (dense_store_) {
+        namespace one = ds41::dense_one;
+        if (const one::Id id = dense_store_->unconnected(); id.valid()) {
+            if (err_out) {
+                *err_out = "DS41_DENSE_ONE_COPY: layer " + std::to_string(id.layer) + " has " + one::kind_name(id.kind) +
+                           ", but it is not complete in the pack";
+            }
+            return false;
+        }
+        if (!nvme_offload_active_) { // several layers in work at a time would share the buffer
+            std::fprintf(stderr, "[ds41_dense] rank=%d all experts are in memory, so DS41_DENSE_ONE_COPY has no effect\n", rank_);
+            if (!ds41::page_kinds::give_back_rest()) { // the pages that wait for the packed matrices
+                if (err_out) *err_out = "DS41_PAGE_KINDS: memory could not be given back";
+                return false;
+            }
+            owned_gpu_allocs_.reserve(owned_gpu_allocs_.size() + kNumLayers * one::kKinds);
+            for (int L = 0; L < kNumLayers; ++L) {
+                for (int k = 0; k < one::kKinds; ++k) {
+                    if (dense_store_->find(L, k) &&
+                        !check_cuda(one::place_raw(*dense_store_, L, k, owned_gpu_allocs_), "dense raw", err_out)) return false;
+                }
+            }
+            dense_store_ = nullptr;
+        }
+    }
     return num_bound_layers_ > 0;
 }
 

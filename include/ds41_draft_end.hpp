@@ -5,7 +5,7 @@
 // Row j of a verify pass reads draft j - 1 and gives the token at the place of draft j. So the row in front of a drafted
 // end token already says whether the answer ends there. The rows behind it count only if it does, and then nothing more is
 // emitted. They read the end token and what the drafter made up after it, whose experts are often on the SSD: one row less
-// was 412 -> 216 ms for the last pass of a short tool call on one Spark.
+// was 412 -> 216 ms for the last pass of a short tool call on one Spark. The engine does this only with experts on NVMe.
 //
 // The end token stays the last draft that the pass checks, so the acceptance statistics learn what they learnt before. With
 // greedy and shared-Gumbel verification the token of a row depends on its context, the seed and the position alone, so the
