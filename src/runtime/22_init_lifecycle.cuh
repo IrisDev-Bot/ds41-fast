@@ -309,7 +309,8 @@ bool Ds41Tp4Runtime::init(
     aux_stream_used_ = false;
     aux_stream_drain_failed_ = false;
     forward_is_prefill_ = false;
-    gap_l2pf_ = ds41::l2pf_windows::gap_mask(tp_policy_.gap_l2pf);
+    // Not with more nodes: the wait kernels there load the same weights already, and three nodes got 1.5 % slower.
+    gap_l2pf_ = tp_policy_.nvme_offload ? ds41::l2pf_windows::gap_mask(tp_policy_.gap_l2pf) : 0u;
     if (!check_cuda(cudaEventCreateWithFlags(&ev_moe_in_ready_, cudaEventDisableTiming), "ev_moe_in_ready", err_out) ||
         !check_cuda(cudaEventCreateWithFlags(&ev_shared_done_, cudaEventDisableTiming), "ev_shared_done", err_out) ||
         !check_cuda(cudaEventCreateWithFlags(&ev_l2pf_trigger_, cudaEventDisableTiming), "ev_l2pf_trigger", err_out) ||

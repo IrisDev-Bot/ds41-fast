@@ -498,8 +498,9 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
                 (!late_join && !check_cuda(cudaEventRecord(tp2_promo_ev_[1], s_aux_), "tp2 promo done record", err_out))) {
                 return false;
             }
-            // Behind the record above, or the join of the router prediction below would wait for it.
-            if (!launch_gap_l2pf(l2pf_windows::kGapExperts, layer_id, M, err_out, gap_here ? ev_gap_l2pf_ : nullptr)) return false;
+            // Behind the record above, or the join of the router prediction below would wait for it. Not in a layer with an
+            // expert from the drive: DRAM is busy with it and its promotion there.
+            if (!launch_gap_l2pf(l2pf_windows::kGapExperts, layer_id, M, err_out, gap_here ? ev_gap_l2pf_ : nullptr, d_tp2_num_cold_)) return false;
             if (!check_cuda(ds41::tp2_split_moe::launch_tp2_canonical_combine_f32(
                     run_shared ? d_shared_out_ : nullptr, d_tp2_partials_, d_moe_out,
                     M, H, stream_, /*discard_partials_l2=*/true, tp2_gpu_fault_dev_,
@@ -3504,7 +3505,6 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         if (sp_active) {
             return finish_sp_moe_rs();
         }
-        if (!force_prefill_kernels && !launch_gap_l2pf(l2pf_windows::kGapExperts, layer_id, M, err_out)) return false;
         arm_next_layer_wait_l2pf(lpt_dmr_1w_armed ? p38a::Direct :
             ((use_lpt_wormhole_2w || use_mesh3_2wave || use_wormhole_w2) ? p38a::Waves : 0u));
         if (use_lpt_wormhole_2w || use_mesh3_2wave) {
