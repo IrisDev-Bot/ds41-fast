@@ -55,6 +55,25 @@ enum StartupFlags : uint32_t {
     STARTUP_FLAG_EMBED_REPLICATED    = 1u << 30,
 };
 
+// Settings that are named when the ranks differ. A bit says that the rank left the default, so zero is a rank without
+// any of them, or an older one.
+enum StartupSettings : uint32_t {
+    STARTUP_SETTING_ATTN_DECODER_WHOLE = 1u << 0, // two ranks: DS41_SHARD_ATTN_DECODER=0
+    STARTUP_SETTING_DEC_CQSP64_OFF     = 1u << 1, // DS41_DEC_CQSP64=0
+    STARTUP_SETTING_DEC_CQSP64_TP2     = 1u << 2, // two ranks: DS41_DEC_CQSP64=1, there it is off by default
+};
+inline constexpr uint32_t kStartupSettingsValidMask =
+    STARTUP_SETTING_ATTN_DECODER_WHOLE | STARTUP_SETTING_DEC_CQSP64_OFF | STARTUP_SETTING_DEC_CQSP64_TP2;
+
+inline std::string format_startup_settings(uint32_t bits) {
+    std::string out;
+    if (bits & STARTUP_SETTING_ATTN_DECODER_WHOLE) out = "DS41_SHARD_ATTN_DECODER";
+    if (bits & (STARTUP_SETTING_DEC_CQSP64_OFF | STARTUP_SETTING_DEC_CQSP64_TP2)) {
+        out += out.empty() ? "DS41_DEC_CQSP64" : ", DS41_DEC_CQSP64";
+    }
+    return out.empty() ? "unknown" : out;
+}
+
 inline constexpr uint32_t kStartupFlagsValidMask =
     STARTUP_FLAG_REUSE_EXACT |
     STARTUP_FLAG_SKELETON_SAM |
@@ -158,7 +177,7 @@ struct StartupAgreement {
     uint16_t max_graph_m;        // offset  6 (2 B)
     uint32_t max_model_len;      // offset  8 (4 B)
     uint32_t kv_pool_tokens;     // offset 12 (4 B)
-    uint32_t reserved;           // offset 16 (4 B) - must be 0
+    uint32_t settings;           // offset 16 (4 B) - bitmask of StartupSettings
     uint32_t flags;              // offset 20 (4 B) - bitmask of StartupFlags
     uint64_t engram_meta_digest; // offset 24 (8 B) - exact hash metadata SHA-256 prefix
     uint64_t pack_digest_u64;    // offset 32 (8 B)
@@ -402,7 +421,7 @@ inline std::string fmt_u64_hex_mismatch(int rank, const char* field, uint64_t r0
 // Returns true iff:
 //   1) ranks != nullptr and 1 <= world_size <= kStartupAgreementMaxWorldSize,
 //   2) every rank satisfies local sanity invariants (non-zero ABI/slots/KV/graph,
-//      matching world_size, no unknown flag bits, zero reserved bytes, and
+//      matching world_size, no unknown flag or settings bits, and
 //      consistent glp_enabled <-> glp_digest_u64), and
 //   3) every rank 1..world_size-1 matches rank 0 bit-for-bit across every field.
 // On failure, populates *err_out (if non-null) with an exact human-readable report.
@@ -473,8 +492,10 @@ inline bool verify_cluster_agreement(const StartupAgreement* ranks, int world_si
             detail::append_err(report, buf);
             field_diff = true;
         }
-        if (rr.reserved != r0.reserved) {
-            detail::append_err(report, detail::fmt_u64_hex_mismatch(r, "reserved", r0.reserved, rr.reserved));
+        if (rr.settings != r0.settings) {
+            detail::append_err(report, "rank " + std::to_string(r) + " and rank 0 have different values of " +
+                                           format_startup_settings(r0.settings ^ rr.settings) +
+                                           ": set it to the same value on every node");
             field_diff = true;
         }
         if (rr.pack_digest_u64 != r0.pack_digest_u64) {
@@ -553,9 +574,9 @@ inline bool verify_cluster_agreement(const StartupAgreement* ranks, int world_si
                           r, rr.flags & ~kStartupFlagsValidMask);
             detail::append_err(report, buf);
         }
-        if (rr.reserved != 0u) {
-            std::snprintf(buf, sizeof(buf), "rank %d non-zero reserved=0x%016llx",
-                          r, static_cast<unsigned long long>(rr.reserved));
+        if ((rr.settings & ~kStartupSettingsValidMask) != 0u) {
+            std::snprintf(buf, sizeof(buf), "rank %d unknown settings bits=0x%08x", r,
+                          rr.settings & ~kStartupSettingsValidMask);
             detail::append_err(report, buf);
         }
         const bool glp_on = (rr.flags & STARTUP_FLAG_GLP_ENABLED) != 0u;

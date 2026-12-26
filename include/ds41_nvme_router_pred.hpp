@@ -24,6 +24,10 @@
 //                                  request, but the pick then finds the GPU full of resident experts and waits until they
 //                                  are done, about 0.8 ms. 1 = both kernels in front of the resident experts. 2 = the
 //                                  last block of the score kernel picks, so nothing waits. Default: 0
+//   DS41_OFFLOAD_ROUTER_PRED_GATE4 1 = guess with a 4-bit copy of the routers (ds41_guess_gate.hpp), about 39 MB for all of them,
+//                                  one kernel that picks itself. Default: 0
+//   DS41_OFFLOAD_ROUTER_PRED_LEARN 1 = one node: add to a guess how far the last guesses of this layer were off, see Correction.
+//                                  Default: 0
 //   DS41_OFFLOAD_DOORBELL_FIRST    see doorbell_first_from() below
 //
 // Reads go in the order W13 of the next layer, its W2, W13 of the layer after. The drive has room for them: in half of
@@ -31,9 +35,11 @@
 // ============================================================================
 
 #include "ds41_config.h"
+#include "ds41_guess_gate.hpp"
 #include "ds41_nvme_offload_spec.hpp"
 #include "ds41_tp2_cold_shield.hpp"
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -47,8 +53,10 @@
 namespace ds41::router_pred {
 
 inline constexpr int      kMaxRows       = 16; // decode passes; wider ones have no idle drive to use
-// Scores [kMaxRows, 384], and behind them the counter of the router CTAs in a cache line of its own.
-inline constexpr size_t   kRawBytes      = static_cast<size_t>(kMaxRows) * kNumRoutedExperts * sizeof(float) + 64u;
+// Scores [kMaxRows, 384]. If the last CTA picks, its counter follows in a cache line of its own.
+constexpr size_t raw_bytes(bool one_kernel) noexcept {
+    return static_cast<size_t>(kMaxRows) * kNumRoutedExperts * sizeof(float) + (one_kernel ? 64u : 0u);
+}
 inline constexpr uint32_t kMaxCandidates = 6u;
 inline constexpr int      kLastLayer     = kNumLayers - 2; // the last layer with a next one
 
@@ -64,6 +72,10 @@ struct Config {
     bool     two_layers     = false; // ... and L+2, if layer L+1 predicts as well
     bool     whole          = false; // read W2 ahead too
     Start    start          = Start::Beside;
+    bool     gate4          = false; // DS41_OFFLOAD_ROUTER_PRED_GATE4
+    bool     learn          = false; // DS41_OFFLOAD_ROUTER_PRED_LEARN
+
+    constexpr bool one_kernel() const noexcept { return gate4 || start == Start::Fused; }
 
     constexpr bool predicts(int layer, int rows) const noexcept {
         return enabled && rows >= 1 && rows <= kMaxRows && layer >= 0 && layer <= kLastLayer &&
@@ -72,6 +84,14 @@ struct Config {
     constexpr bool predicts_second(int layer, int rows) const noexcept {
         return two_layers && predicts(layer, rows) && predicts(layer + 1, rows);
     }
+    // The small gates lie in the order of the layers that are guessed.
+    constexpr size_t gate4_index(int target) const noexcept {
+        size_t n = 0u;
+        for (int l = 0; l + 1 < target; ++l) n += static_cast<size_t>((layers >> l) & 1ULL);
+        return n;
+    }
+    constexpr size_t gate4_layers() const noexcept { return gate4_index(kNumLayers); }
+    constexpr uint64_t extra_bytes() const noexcept; // GPU memory of the two opt-in parts
 };
 
 // "0-1,15-16" -> bits 0, 1, 15 and 16. Returns false and leaves `out` alone if the text is anything else.
@@ -110,7 +130,9 @@ inline constexpr uint64_t kDefaultSkip = (1ULL << 0) | (1ULL << 1) | (1ULL << 15
 
 inline Config resolve_config(int world_size, const char* on, const char* k, const char* skip,
                              const char* reach = nullptr, const char* w2 = nullptr,
-                             const char* first = nullptr) noexcept {
+                             const char* first = nullptr, const char* gate4 = nullptr,
+                             const char* learn = nullptr) noexcept {
+    const auto is_one = [](const char* v) noexcept { return v != nullptr && v[0] == '1' && v[1] == '\0'; };
     Config c{};
     if (!ds41::tp::uses_nvme_offload(world_size)) return c;
     c.enabled = (on != nullptr && on[0] != '\0') ? std::atoi(on) != 0 : world_size == 1;
@@ -126,6 +148,8 @@ inline Config resolve_config(int world_size, const char* on, const char* k, cons
     if (c.enabled && first != nullptr && (first[0] == '1' || first[0] == '2') && first[1] == '\0') {
         c.start = static_cast<Start>(first[0] - '0');
     }
+    c.gate4 = c.enabled && is_one(gate4);
+    c.learn = c.enabled && world_size == 1 && is_one(learn); // one node: all 384 real scores are in one buffer
     return c;
 }
 
@@ -145,8 +169,72 @@ inline Config config_from_env(int world_size) noexcept {
     return resolve_config(world_size, std::getenv("DS41_OFFLOAD_ROUTER_PRED"),
                           std::getenv("DS41_OFFLOAD_ROUTER_PRED_K"), std::getenv("DS41_OFFLOAD_ROUTER_PRED_SKIP"),
                           std::getenv("DS41_OFFLOAD_ROUTER_PRED_REACH"), std::getenv("DS41_OFFLOAD_ROUTER_PRED_W2"),
-                          std::getenv("DS41_OFFLOAD_ROUTER_PRED_FIRST"));
+                          std::getenv("DS41_OFFLOAD_ROUTER_PRED_FIRST"), std::getenv("DS41_OFFLOAD_ROUTER_PRED_GATE4"),
+                          std::getenv("DS41_OFFLOAD_ROUTER_PRED_LEARN"));
 }
+
+// ---------------------------------------------------------------------------
+// DS41_OFFLOAD_ROUTER_PRED_LEARN: what the last guesses of this request missed
+//
+// Layer L+1 computes its real scores one layer after the guess for it. The difference of the two logits, as a mean over
+// the rows of a pass, changes slowly from pass to pass: added to the next guess it names a third fewer wrong experts.
+// It belongs to one request. `RunKey` gives every run of passes of one request a number of its own, a pass of several
+// requests gets 0 and neither uses nor changes the error, and nothing of a request is left for the next one.
+// ---------------------------------------------------------------------------
+inline constexpr float kErrorKeep = 0.8f; // share of the old error that stays with every pass
+
+struct Correction { // one block of GPU memory, all zero at the start
+    float    error[kNumLayers][kNumRoutedExperts];   // running mean of real minus guessed logit
+    float    guessed[kNumLayers][kNumRoutedExperts]; // mean logit of the last guess for a layer, without the error
+    uint64_t error_key[kNumLayers];                  // request that `error` belongs to
+    uint64_t guessed_seq[kNumLayers];                // cold-expert request of the layer in front when `guessed` was written
+};
+
+// Scores are sqrt(softplus(logit)), as the router kernels leave them.
+DS41_ROUTER_PRED_HD inline float score_of(float z) noexcept { return sqrtf(z > 20.0f ? z : log1pf(expf(z))); }
+DS41_ROUTER_PRED_HD inline float logit_of(float score) noexcept {
+    const float sp = score * score;
+    return sp > 20.0f ? sp : logf(fmaxf(expm1f(sp), 1e-30f));
+}
+DS41_ROUTER_PRED_HD inline float next_error(float old_error, bool known, float real, float guessed) noexcept {
+    const float now = real - guessed;
+    if (!(fabsf(now) < 1e4f)) return known ? old_error : 0.0f;
+    return known ? kErrorKeep * old_error + (1.0f - kErrorKeep) * now : now;
+}
+
+constexpr uint64_t Config::extra_bytes() const noexcept {
+    return (gate4 ? static_cast<uint64_t>(gate4_layers() * ds41::guess_gate::kLayerBytes) : 0ULL) +
+           (learn ? static_cast<uint64_t>(sizeof(Correction)) : 0ULL);
+}
+
+class RunKey {
+public:
+    // Key of a decode pass, 0 = no correction. `row_slot(m)` = slot of the request that row m belongs to; for the row of a
+    // draft fork that is the slot it was forked from.
+    template <class RowSlot>
+    uint64_t pass(RowSlot&& row_slot, const int32_t* positions, int rows, bool prefill) noexcept {
+        bool one = !prefill && rows >= 1 && rows <= kMaxRows;
+        const int slot = one ? row_slot(0) : -1;
+        for (int m = 1; one && m < rows; ++m) one = row_slot(m) == slot;
+        if (!one) {
+            slot_ = -1;
+            return 0ULL;
+        }
+        // The next pass of a request starts behind one to all rows of its last one.
+        const int64_t at = positions[0];
+        if (slot != slot_ || at <= at_ || at > at_ + rows_) ++key_;
+        slot_ = slot;
+        at_   = at;
+        rows_ = rows;
+        return key_;
+    }
+    void slot_changes_owner(int slot) noexcept { if (slot == slot_) slot_ = -1; }
+
+private:
+    uint64_t key_  = 0ULL;
+    int64_t  at_   = 0;
+    int      slot_ = -1, rows_ = 0;
+};
 
 // The order of the canonical router: higher biased score first, then the lower expert id.
 DS41_ROUTER_PRED_HD constexpr bool ranks_before(float score_a, int32_t id_a, float score_b, int32_t id_b) noexcept {
@@ -176,6 +264,34 @@ DS41_ROUTER_PRED_HD constexpr uint32_t key_eid(uint32_t key) noexcept {
     return static_cast<uint32_t>(kNumRoutedExperts - 1) - (key & 511u);
 }
 static_assert(kNumRoutedExperts <= 512 && uint64_t(kMaxRows) * place_value(0) < (1ULL << 23));
+
+// Host twin of `correct_scores`: `raw` = guessed scores of `next` [rows, 384], `real` = scores of the layer in front as its
+// router made them. `offset` = a fixed vector for this layer or null.
+inline void correct_host(Correction& c, float* raw, const float* real, int rows, int next, uint64_t seq, uint64_t key,
+                         const float* offset = nullptr) {
+    const int  own    = next - 1;
+    const bool update = key != 0ULL && c.guessed_seq[own] + 1ULL == seq;
+    const bool known  = key != 0ULL && c.error_key[next] == key, known_own = c.error_key[own] == key;
+    for (int e = 0; e < kNumRoutedExperts; ++e) {
+        float z = 0.0f, r = 0.0f;
+        for (int m = 0; m < rows; ++m) {
+            z += logit_of(raw[size_t(m) * kNumRoutedExperts + size_t(e)]);
+            r += logit_of(real[size_t(m) * kNumRoutedExperts + size_t(e)]);
+        }
+        const float n = static_cast<float>(rows);
+        if (update) c.error[own][e] = next_error(c.error[own][e], known_own, r / n, c.guessed[own][e]);
+        const float fixed = offset != nullptr ? offset[e] : 0.0f;
+        c.guessed[next][e] = z / n + fixed;
+        const float add = fixed + (known ? c.error[next][e] : 0.0f);
+        if (add == 0.0f) continue;
+        for (int m = 0; m < rows; ++m) {
+            float& s = raw[size_t(m) * kNumRoutedExperts + size_t(e)];
+            s = score_of(logit_of(s) + add);
+        }
+    }
+    if (update) c.error_key[own] = key;
+    c.guessed_seq[next] = seq;
+}
 
 // ---------------------------------------------------------------------------
 // Host twin of `rt_nvme_predict_next_layer_cold_kernel`

@@ -303,6 +303,7 @@ WIRING = (
     (MOE, "const bool use_binv_cosched_sh_router = binv_cosched_sh_router_ok && !use_rank2_router && !doorbell_first;", 1),
     (MOE, "offload_doorbell_first_ && nvme_offload_active_ && binv_cosched_sh_router_ok && !use_rank2_router &&", 1),
     (ATTN, "rr::router_pass(tp3_router_rank2_rows_, M_q, sp_active, force_prefill_kernels, vis_chunk_active_)", 1),
+    (CQSP, "ds41::tp3_rank2::router_pass(tp3_router_rank2_rows_, M, false, false, vis_chunk_active_)", 1),
     ("src/engine/14_c_api.cuh", "eng->tp4_runtime.tp3_router_rank2_startup_tag(); rr_tag != 0ULL", 1),
     (DECODE, "const bool exchange = use_ring_argmax && static_cast<bool>(comm_.allgather_decode_bytes);", 1),
     (DECODE, "p.ranks      = weights_->world_size();", 1),

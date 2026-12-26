@@ -307,9 +307,9 @@ int main(int argc, char** argv) {
         const auto t_2   = [&](int c, int m, bool p) { return W == 1 ? tide4<896u, 4>(a2.p, sa2.p, p2.z[c].view, f2.p, m, p) : tide4<448u, 4>(a2.p, sa2.p, p2.z[c].view, f2.p, m, p); };
         const std::vector<Out> outq{{oq.p, size_t(nq) * 2}}, outa{{om.p, size_t(grp) * OR}, {som.p, size_t(grp) * OR / 32}}, outb{{fb.p, size_t(H) * 4}}, out2{{f2.p, size_t(H) * 4}};
         const auto mb = [](double r, double c) { return r * c * (1 + 1. / 1024) / 1e6; };
-        if (want("wob")) suite("wo_b" + on, {{"raw", raw_b}, {"packed, as shipped", z_b}, {"packed, bulk or shipped", b_best}, {"packed, tide 4 warps", b_tide}}, outb, mb(H, kb), copies, ms, reps);
-        if (want("sw2")) suite("shared W2" + on, {{"raw", raw_2}, {"packed, as shipped", z_2}, {"packed, linear", l_2}, {"packed, tide 4 warps", t_2}}, out2, mb(H, ks), copies, ms, reps);
-        if (want("wqb")) suite("wq_b with RoPE" + on, {{"raw", raw_q}, {"packed, as shipped", z_q}, {"packed, repaired", q_best}}, outq, mb(nq, Q), copies, ms, reps);
+        if (want("wob")) suite("wo_b" + on, {{"raw", raw_b}, {"packed, engine", z_b}, {"packed, bulk or engine", b_best}, {"packed, tide 4 warps", b_tide}}, outb, mb(H, kb), copies, ms, reps);
+        if (want("sw2")) suite("shared W2" + on, {{"raw", raw_2}, {"packed, engine", z_2}, {"packed, linear", l_2}, {"packed, tide 4 warps", t_2}}, out2, mb(H, ks), copies, ms, reps);
+        if (want("wqb")) suite("wq_b with RoPE" + on, {{"raw", raw_q}, {"packed, engine", z_q}, {"packed, repaired", q_best}}, outq, mb(nq, Q), copies, ms, reps);
         if (want("woa")) suite("wo_a with FP8 output" + on, {{"raw", raw_a}, {"packed", z_a}}, outa, mb(grp * OR, GK), copies, ms, reps);
         if (want("chain")) {
             const auto one = [](auto f, auto raw, int c, int m, bool p) { const cudaError_t e = f(c, m, p); return refused(e) ? raw(c, m, p) : e; };
@@ -319,8 +319,8 @@ int main(int argc, char** argv) {
                 if (const cudaError_t e = one(b, raw_b, c, m, p)) return e;
                 return one(t, raw_2, c, m, p); }; };
             std::vector<Out> all; for (auto* o : {&outq, &outa, &outb, &out2}) all.insert(all.end(), o->begin(), o->end());
-            suite("all four" + on, {{"raw", chain(raw_q, raw_a, raw_b, raw_2)}, {"wo_b as shipped", chain(raw_q, raw_a, z_b, raw_2)}, {"wo_b and wo_a", chain(raw_q, z_a, b_best, raw_2)},
-                {"all, shipped kernels", chain(z_q, z_a, z_b, z_2)}, {"all, repaired", chain(q_best, z_a, b_best, l_2)}},
+            suite("all four" + on, {{"raw", chain(raw_q, raw_a, raw_b, raw_2)}, {"wo_b, engine", chain(raw_q, raw_a, z_b, raw_2)}, {"wo_b and wo_a", chain(raw_q, z_a, b_best, raw_2)},
+                {"all, engine", chain(z_q, z_a, z_b, z_2)}, {"all, repaired", chain(q_best, z_a, b_best, l_2)}},
                 all, mb(nq, Q) + mb(grp * OR, GK) + mb(H, kb) + mb(H, ks), copies, ms, reps);
         }
     }

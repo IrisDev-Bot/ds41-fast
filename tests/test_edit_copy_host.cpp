@@ -1,8 +1,11 @@
 // Host tests of include/ds41_edit_copy.hpp: what the edit cursor learns, when it says nothing, and that no input breaks it.
 #include "../include/ds41_edit_copy.hpp"
+#include "../include/ds41_fast.h"
 
 #include <algorithm>
 #include <cstdio>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <random>
 #include <string>
@@ -336,7 +339,33 @@ static void test_random(uint32_t seed) { // pieces of earlier text with random c
     }
 }
 
+// A server from before ds41_engine_set_tokenizer() gives no tokenizer. Then a request has no cursor and nothing is drafted.
+static void test_without_a_tokenizer() {
+    CHECK(ds41_tokenizer_t{}.encode == nullptr, "an engine without a tokenizer must see none");
+    std::ifstream f("src/engine/14_c_api.cuh");
+    const std::string api((std::istreambuf_iterator<char>(f)), {});
+    const size_t guard = api.find("if (engine->edit_copy_cfg.max_k > 0 && engine->tokenizer.encode != nullptr) {");
+    CHECK(guard != std::string::npos && api.find("make_unique<ds41::edit_copy::EditCopy>") > guard, "the cursor is made without a tokenizer");
+}
+
+static void test_default() {
+    using ds41::edit_copy::Config;
+    const auto at = [](const char* v, int world) {
+        v ? setenv("DS41_EDIT_COPY", v, 1) : unsetenv("DS41_EDIT_COPY");
+        const int k = Config::from_env(world).max_k;
+        unsetenv("DS41_EDIT_COPY");
+        return k;
+    };
+    for (int w = 1; w <= 4; ++w) {
+        CHECK(at(nullptr, w) == (w == 2 ? 15 : 0) && at("", w) == at(nullptr, w), "default with %d nodes", w);
+        CHECK(at("0", w) == 0 && at("off", w) == 0 && at("-3", w) == 0, "off with %d nodes", w);
+        CHECK(at("1", w) == 15 && at("12", w) == 12 && at("99", w) == 15, "on with %d nodes", w);
+    }
+}
+
 int main() {
+    test_default();
+    test_without_a_tokenizer();
     test_records(0);
     test_records(3000);
     test_numbered_lines();

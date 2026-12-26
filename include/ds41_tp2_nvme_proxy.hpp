@@ -123,6 +123,7 @@ enum DoorbellFlags : uint32_t {
     DOORBELL_FLAG_LRU_ONLY         = kTp2DoorbellFlagLruOnly,
     DOORBELL_FLAG_ROLE_MAJOR_SPLIT = kTp2DoorbellFlagRoleMajorSplit,
     DOORBELL_FLAG_EARLY_PROMOTE    = kTp2DoorbellFlagEarlyPromote,
+    DOORBELL_FLAG_RECORDS_TAKEN    = kTp2DoorbellFlagRecordsTaken,
 };
 
 using PromotionRecord  = Tp2PromotionRecord;
@@ -547,6 +548,13 @@ public:
     }
 
     // Consolidated sticky fault check (reads ring_faulted_, engine_->is_faulted(), AND doorbell_->fault!).
+    // The newest decode request whose layer the proxy has looked up. For the forward this is a hint about time only.
+    struct OpenedLayer { uint32_t seq, layer, missing; };
+    OpenedLayer opened_layer() const noexcept {
+        const uint64_t v = opened_.load(std::memory_order_acquire);
+        return {static_cast<uint32_t>(v >> 32), static_cast<uint32_t>(v >> 16) & 0xffffu, static_cast<uint32_t>(v) & 0xffffu};
+    }
+
     bool is_faulted() const noexcept {
         if (ring_faulted_.load(std::memory_order_acquire)) return true;
         if (engine_ && engine_->is_faulted()) return true;
@@ -1428,6 +1436,7 @@ private:
             return;
         }
 
+        opened_.store((req_seq << 32) | (static_cast<uint64_t>(layer) << 16) | res.cold_eids.size(), std::memory_order_release);
         ++stats_.requests_handled;
         stats_.total_lookups     += (res.hot_eids.size() + res.cold_eids.size());
         stats_.total_cold_misses += res.cold_eids.size();
@@ -1467,8 +1476,10 @@ private:
         }
 
         // Before overwriting `doorbell_->out_promotions[]`, ensure the GPU has finished
-        // reading the previous cold request's promotion records!
-        if (mode_a && last_promo_seq_ != 0ULL && !wait_promo_done_locked(last_promo_seq_)) {
+        // reading the previous cold request's promotion records! With DS41_TP2_PROMO_IN_WAIT it has, but it still needs the
+        // buffers: the waits below cover each one that is used again.
+        const bool records_free = (req_slot.flags & DOORBELL_FLAG_RECORDS_TAKEN) != 0u;
+        if (mode_a && last_promo_seq_ != 0ULL && !records_free && !wait_promo_done_locked(last_promo_seq_)) {
             reject(NvmeFaultCode::Aborted);
             return;
         }
@@ -1891,6 +1902,7 @@ private:
     std::atomic<bool>   ring_faulted_{false};
     std::atomic<bool>   abort_requested_{false};
     std::atomic<uint64_t> last_seq_{0ULL};
+    std::atomic<uint64_t> opened_{0ULL}; // OpenedLayer
 
     uint32_t                    staging_cursor_ = 0u;
     std::vector<uint64_t>       staging_slot_seq_;

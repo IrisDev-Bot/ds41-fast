@@ -337,10 +337,6 @@ struct RuntimeBridge {
         ptx::prefer_max_shared(z2b_mxfp8_decode_seq16_kernel<false, 1, true,  false, 0, 2>);
         ptx::prefer_max_shared(z2b_mxfp8_decode_seq16_kernel<false, 1, true,  true,  1, 2>);
         ptx::prefer_max_shared(z2b_mxfp8_decode_seq16_kernel<false, 1, true,  false, 1, 2>);
-        ptx::prefer_max_shared(z2b_mxfp8_decode_seq16_kernel<false, 1, true,  true,  3, 2>); // 4,096 and 8,192 columns
-        ptx::prefer_max_shared(z2b_mxfp8_decode_seq16_kernel<false, 1, true,  false, 3, 2>);
-        ptx::prefer_max_shared(z2b_mxfp8_decode_seq16_kernel<false, 1, false, true,  3, 2>);
-        ptx::prefer_max_shared(z2b_mxfp8_decode_seq16_kernel<false, 1, false, false, 3, 2>);
         ptx::prefer_max_shared(z2b_mxfp8_decode_wide_allwarp_kernel<false, 4, 1, 0, 2, true>);
         ptx::prefer_max_shared(z2b_mxfp8_decode_wide_allwarp_kernel<false, 4, 1, 0, 2, false>);
         ptx::prefer_max_shared(z2b_mxfp8_decode_wide_allwarp_kernel<false, 4, 2, 0, 2, false>);

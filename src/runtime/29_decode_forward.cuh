@@ -449,6 +449,7 @@ void Ds41Tp4Runtime::poison_checked_buffers(bool latents_only) noexcept {
 
 void Ds41Tp4Runtime::clear_slot_state_fault(int slot_id) noexcept {
     if (slot_id < 0 || slot_id >= kMaxSlots) return;
+    tp2_run_key_.slot_changes_owner(slot_id);
     log_new_faults();
     __atomic_store_n(slot_cleared_seq_ + slot_id, fault_seq_, __ATOMIC_RELEASE);
     if (h_fault_sink_ != nullptr) {
@@ -857,6 +858,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                 rt->d_batch_win_prev_ = slab->batch_win_prev;
                 rt->d_csa2_groups_    = csa2_groups ? slab->csa2_groups : nullptr;
                 rt->d_cold_shield_    = may_cut ? &slab->cold_shield : nullptr;
+                rt->d_run_key_        = &slab->run_key;
             }
         }
         ~DecodeMetaSlabScopeGuard() noexcept { restore(); }
@@ -875,6 +877,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                 rt->d_batch_win_prev_ = s_batch_win_prev;
                 rt->d_csa2_groups_    = nullptr;
                 rt->d_cold_shield_    = nullptr;
+                rt->d_run_key_        = nullptr;
                 active = false;
             }
         }
@@ -1189,6 +1192,11 @@ bool Ds41Tp4Runtime::forward_tokens(
         }
         fill_tap_dst(h_slab->tap_slot_dst);
         h_slab->cold_shield = shield;
+        h_slab->run_key = tp2_router_pred_.learn
+            ? tp2_run_key_.pass([&](int m) {
+                  const int f = kv_pool_.find_fork_index_by_dst(slot_ids[m]);
+                  return f >= 0 ? kv_pool_.fork_src_slot(f) : static_cast<int>(slot_ids[m]);
+              }, positions, M, gin.is_prefill) : 0ULL;
         if (want_prestage_decode) {
             fill_comp_pairs(h_slab->comp_pair_even, h_slab->comp_save_even);
             if (do_head && !skip_target_sample_eff) {
@@ -1679,16 +1687,28 @@ bool Ds41Tp4Runtime::forward_tokens(
             if (use_engram_split) {
                 prestaged_engram_mask_ = 0x80u;
                 stop_early_prefetch(); // draft -> verify seam: layer 0 starts now
+                // DS41_TP2_ENGRAM_IN_WAIT: the projections start when a layer waits for the drive.
+                const bool l14_early = early_l14_active(M, use_engram_split);
+                const int  in_wait   = l14_early ? tp2_engram_in_wait_ : 0;
+                const uint32_t before = in_wait ? tp2_proxy_.opened_layer().seq : 0u;
+                // Both layers' rows then come on the side stream, behind all that is queued so far.
+                const bool l1_early = in_wait == 2;
+                const auto fork_early = [&] {
+                    return check_cuda(cudaEventRecord(ev_early_fork_, stream_), "early Engram fork", err_out) &&
+                           check_cuda(cudaStreamWaitEvent(s_early_, ev_early_fork_, 0), "early Engram wait", err_out);
+                };
+                if (l1_early && !fork_early()) return false;
                 if (!exec_decode_segment(kDecodeGraphSegmentA, /*cur_engram_bits=*/0u)) {
                     return false;
                 }
                 // Runs from the end of layer 0 until the layer 1 rows are here.
-                if (!start_l1_gap_prefetch(err_out)) return false;
+                if (!l1_early && !start_l1_gap_prefetch(err_out)) return false;
 
                 // Fetch L1 Engram on CPU while GPU runs Segment A (`embed + L0`)!
                 // Pass 6A P1-2: Only ABSENT leaves bit 0 clear; ERROR immediately aborts fail-closed!
                 const EngramFetchStatus est1 =
-                    engram_.fetch_rows(l1_lid, slot_ids, token_ids, positions, M, d_engram_rows_, stream_);
+                    engram_.fetch_rows(l1_lid, slot_ids, token_ids, positions, M, d_engram_rows_,
+                                       l1_early ? s_early_ : stream_);
                 if (!apply_engram_prestage_status(engram_bits, 0, est1)) {
                     if (err_out) {
                         *err_out = "Engram fetch failed during decode split-graph staging on layer " +
@@ -1699,10 +1719,11 @@ bool Ds41Tp4Runtime::forward_tokens(
                 stop_early_prefetch();
                 // The rows' H2D and dequantisation use one staging buffer for both layers, so the side
                 // stream may only start layer 14's after layer 1's, queued on `stream_` just now.
-                const bool l14_early = early_l14_active(M, use_engram_split);
-                if (l14_early && (!check_cuda(cudaEventRecord(ev_early_fork_, stream_), "early L14 fork", err_out) ||
-                                  !check_cuda(cudaStreamWaitEvent(s_early_, ev_early_fork_, 0), "early L14 wait", err_out))) {
-                    return false;
+                if (l14_early && !l1_early && !fork_early()) return false;
+                if (l1_early && (engram_bits & 1u)) {
+                    wait_for_opened_layer(before, [](uint32_t, uint32_t) { return true; });
+                    if (!run_engram_l1_early(M, err_out)) return false;
+                    engram_bits |= 0x20u;
                 }
                 prestaged_engram_mask_ = static_cast<uint8_t>(0x80u | engram_bits);
                 if (!exec_decode_segment(kDecodeGraphSegmentB, engram_bits)) {
@@ -1721,6 +1742,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                     return false;
                 }
                 if (l14_early && (engram_bits & 2u)) {
+                    if (in_wait) wait_for_opened_layer(before, ds41::early_work::l14_starts_in);
                     if (!run_engram_l14_early(M, err_out)) {
                         return false;
                     }

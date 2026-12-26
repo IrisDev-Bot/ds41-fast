@@ -190,6 +190,8 @@ public:
     uint64_t cut_payload_bytes() const { return cut_payload_bytes_; } // what the blocks save in slab_
     SectionSummary section_summary(SectionKind sec) const;
     const std::vector<TensorEntry>& entries() const { return entries_; }
+    // pack::replicated_weights_digest() of the table in the file: what this rank places of it does not count.
+    uint64_t replicated_weights_digest() const noexcept { return replicated_weights_digest_; }
 
     // Validates a companion canonical `DS41EXPB` v1 `rank{r}.experts.bin` file against this pack's
     // `checkpoint_sha256`, `rank`, and `world_size` (if loaded) plus strict alignment & bounds invariants.
@@ -228,6 +230,7 @@ private:
     uint64_t skipped_payload_bytes_ = 0u;
     uint64_t external_payload_bytes_ = 0u;
     uint64_t cut_payload_bytes_ = 0u;
+    uint64_t replicated_weights_digest_ = 0u;
     uint64_t skipped_verified_tensors_ = 0u;
     std::string loaded_path_;
 };

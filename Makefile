@@ -340,7 +340,7 @@ test-host: $(BUILD)/test_c1_tree_cost_v2_host
 $(BUILD)/test_prompt_lookup_host: tests/test_prompt_lookup_host.cpp include/ds41_prompt_lookup.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_prompt_lookup_host.cpp -o $@
 test-host: $(BUILD)/test_prompt_lookup_host
-$(BUILD)/test_edit_copy_host: tests/test_edit_copy_host.cpp include/ds41_edit_copy.hpp include/ds41_kv_layout.hpp | $(BUILD)
+$(BUILD)/test_edit_copy_host: tests/test_edit_copy_host.cpp src/engine/14_c_api.cuh include/ds41_edit_copy.hpp include/ds41_kv_layout.hpp include/ds41_fast.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_edit_copy_host.cpp -o $@
 test-host: $(BUILD)/test_edit_copy_host
 
@@ -985,7 +985,7 @@ TP2_HOST_BINS := \
 	$(BUILD)/test_tp2_dynamic_k_host
 
 # Next-layer expert predictor, for both offload worlds. In the W=1 suite, where the predictor is on by default.
-WAVED_ROUTER_PRED_HOST_DEPS := tests/test_waveD_router_pred_host.cpp include/ds41_nvme_router_pred.hpp include/ds41_nvme_offload_spec.hpp include/ds41_tp2_doorbell_abi.hpp include/ds41_tp2_expert_cache.hpp include/ds41_tp2_nvme_proxy.hpp include/ds41_tp2_compact_slot.hpp include/ds41_tp2_cross_layer_lookahead.hpp include/ds41_tp2_nvme_uring.hpp include/ds41_cpu_ref.hpp include/ds41_config.h
+WAVED_ROUTER_PRED_HOST_DEPS := tests/test_waveD_router_pred_host.cpp include/ds41_nvme_router_pred.hpp include/ds41_guess_gate.hpp include/ds41_nvme_offload_spec.hpp include/ds41_tp2_doorbell_abi.hpp include/ds41_tp2_expert_cache.hpp include/ds41_tp2_nvme_proxy.hpp include/ds41_tp2_compact_slot.hpp include/ds41_tp2_cross_layer_lookahead.hpp include/ds41_tp2_nvme_uring.hpp include/ds41_cpu_ref.hpp include/ds41_config.h
 TP1_HOST_BINS += $(BUILD)/test_waveD_router_pred_host $(BUILD)/test_tp1_layer_major_host $(BUILD)/test_shared_prefill_host $(BUILD)/test_decode_share_host
 TP2_HOST_BINS += $(BUILD)/test_ced_tail_rows_host
 
@@ -1566,7 +1566,7 @@ $(ASAN_BUILD)/test_dspark_adapt_blk_host: tests/test_dspark_adapt_blk_host.cpp t
 
 $(ASAN_BUILD)/test_prompt_lookup_host: tests/test_prompt_lookup_host.cpp include/ds41_prompt_lookup.hpp | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_prompt_lookup_host.cpp -o $@
-$(ASAN_BUILD)/test_edit_copy_host: tests/test_edit_copy_host.cpp include/ds41_edit_copy.hpp include/ds41_kv_layout.hpp | $(ASAN_BUILD)
+$(ASAN_BUILD)/test_edit_copy_host: tests/test_edit_copy_host.cpp src/engine/14_c_api.cuh include/ds41_edit_copy.hpp include/ds41_kv_layout.hpp include/ds41_fast.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_edit_copy_host.cpp -o $@
 
 $(ASAN_BUILD)/test_c1_adaptive_depth_host: tests/test_c1_adaptive_depth_host.cpp include/ds41_c1_adaptive_depth.hpp include/ds41_c1_opt_tree.hpp include/ds41_c1_decode.hpp include/ds41_tp3_cost_scale.hpp include/ds41_prompt_lookup.hpp include/ds41_c1_tree_cost_v2.hpp include/ds41_block_verify.hpp include/ds41_startup_agree.hpp include/ds41_config.h | $(ASAN_BUILD)
@@ -1946,7 +1946,7 @@ cuda-check-offload: tests/test_offload_cuda_smoke.cu | $(BUILD)
 
 # The next-layer expert guesses of the GPU against their host twin. No model needed.
 .PHONY: test-offload-router-pred-gpu
-$(BUILD)/test_offload_router_pred_gpu: tests/test_offload_router_pred_gpu.cu include/ds41_nvme_router_pred.cuh include/ds41_nvme_router_pred.hpp include/ds41_tp2_cold_shield.hpp include/ds41_tp2_doorbell_abi.hpp include/ds41_decode_fused.cuh | $(BUILD)
+$(BUILD)/test_offload_router_pred_gpu: tests/test_offload_router_pred_gpu.cu include/ds41_nvme_router_pred.cuh include/ds41_nvme_router_pred.hpp include/ds41_guess_gate.cuh include/ds41_guess_gate.hpp include/ds41_tp2_cold_shield.hpp include/ds41_tp2_doorbell_abi.hpp include/ds41_decode_fused.cuh | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) $< -o $@
 
 test-offload-router-pred-gpu: $(BUILD)/test_offload_router_pred_gpu

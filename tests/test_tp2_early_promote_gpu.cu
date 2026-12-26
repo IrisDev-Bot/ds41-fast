@@ -10,6 +10,9 @@
 // 5. The copies take their orders from the wait kernels in front of them. A graph replays the four with other orders each
 //    time: how many, which experts, from where and to which slots. Without a wait for this request nothing is copied, and
 //    the fault word tells.
+// 6. DS41_TP2_PROMO_IN_WAIT: a layer holds its second half back. Layers without misses leave it alone, the next one with
+//    misses writes the same bytes and publishes, also after the proxy has written the records of its own request. Alone
+//    and in a graph. A fault in between keeps it from publishing.
 // Then the times of the two halves, per expert, for several grids.
 //
 // Exit code: 0 = every byte equal, 1 = a difference or a CUDA error.
@@ -42,7 +45,8 @@ struct Rig {
     cudaStream_t     s{};
     uint8_t *        blobs{}, *stored{}, *staging{}, *resident{};
     Tp2DoorbellAbi*  db{};
-    const uint8_t ** hot{}, **cold{};
+    const uint8_t ** tables{}, **hot{}, **cold{}; // hot: the row of kLayer in `tables`, as `ids` in `id_tables`
+    int32_t *        id_tables{}, *ids{};
     uint64_t*        d_req{};
     uint32_t *       d_wait{}, *d_fault{}, *d_ctr{};
     sp::PromoOrders* d_orders{};
@@ -60,7 +64,12 @@ struct Rig {
         CHECK_CUDA(cudaHostAlloc(reinterpret_cast<void**>(&staging), kExperts * slot, cudaHostAllocDefault));
         CHECK_CUDA(cudaMalloc(&resident, kExperts * stride));
         CHECK_CUDA(cudaHostAlloc(reinterpret_cast<void**>(&db), sizeof(*db), cudaHostAllocDefault));
-        CHECK_CUDA(cudaHostAlloc(reinterpret_cast<void**>(&hot), 384 * 8, cudaHostAllocDefault));
+        CHECK_CUDA(cudaHostAlloc(reinterpret_cast<void**>(&tables), (kLayer + 1) * 384 * 8, cudaHostAllocDefault));
+        CHECK_CUDA(cudaHostAlloc(reinterpret_cast<void**>(&id_tables), (kLayer + 1) * 384 * 4, cudaHostAllocDefault));
+        std::fill(tables, tables + (kLayer + 1) * 384, nullptr);
+        std::fill(id_tables, id_tables + (kLayer + 1) * 384, -1);
+        hot = tables + kLayer * 384;
+        ids = id_tables + kLayer * 384;
         CHECK_CUDA(cudaHostAlloc(reinterpret_cast<void**>(&cold), 384 * 8, cudaHostAllocDefault));
         CHECK_CUDA(cudaMalloc(&d_req, 8));
         CHECK_CUDA(cudaMalloc(&d_wait, 4));
@@ -101,7 +110,7 @@ struct Rig {
     void arm(uint64_t seq, bool early_word, int n = kExperts) {
         db->reset();
         *d_fault = 0u;
-        for (int e = 0; e < 384; ++e) hot[e] = cold[e] = nullptr;
+        for (int e = 0; e < 384; ++e) { hot[e] = cold[e] = nullptr; ids[e] = -1; }
         int32_t eids[kExperts];
         for (int i = 0; i < kExperts; ++i) {
             eids[i] = eid(i);
@@ -125,8 +134,8 @@ struct Rig {
         for (int e = 0; e < kExperts; ++e) std::memcpy(staging + e * slot + off, stored + e * slot + off, n);
     }
     void w2_done(uint64_t seq) { db->out_promo_seq = db->done_seq = seq; }
-    void early(int grid, bool wait = true) {
-        if (wait) CHECK_CUDA(sp::launch_tp2_wait_cold_w13(db, d_req, d_wait, d_nc, d_fault, s, 1000u, nullptr, nullptr, nullptr, nullptr, d_orders));
+    void early(int grid, bool wait = true, bool skip_if_complete = false) {
+        if (wait) CHECK_CUDA(sp::launch_tp2_wait_cold_w13(db, d_req, d_wait, d_nc, d_fault, s, 1000u, nullptr, nullptr, nullptr, nullptr, d_orders, skip_if_complete));
         sp::rt_tp2_promote_w13_early_kernel<<<grid, 256, 0, s>>>(db, d_req, d_wait, d_orders, d_ctr, kLayer, slot);
         CHECK_CUDA(cudaGetLastError());
     }
@@ -148,10 +157,29 @@ struct Rig {
     void wait_w2() {
         CHECK_CUDA(sp::launch_tp2_wait_cold(db, d_req, d_wait, d_nc, d_fault, s, 1000u, nullptr, nullptr, nullptr, nullptr, d_orders));
     }
-    void promote(int grid, bool early_w13, uint32_t* fault = nullptr, bool wait = true) {
+    void promote(int grid, bool early_w13, uint32_t* fault = nullptr, bool wait = true, bool hold = false) {
         if (wait) wait_w2();
         CHECK_CUDA(sp::launch_tp2_promote_staging_to_resident(db, d_req, d_wait, fault ? fault : d_fault, hot, cold, d_ctr, kLayer, s, slot,
-                                                              grid, nullptr, nullptr, d_eids, d_nc, nullptr, 0, nullptr, 0, early_w13, d_orders));
+                                                              grid, nullptr, nullptr, d_eids, d_nc, nullptr, 0, nullptr, 0, early_w13, d_orders, hold));
+    }
+    // What a layer holds back. `only_if`: at the start of a layer that misses experts if *d_wait says so, else at the end of a pass.
+    void held(int grid, bool only_if) {
+        CHECK_CUDA(sp::launch_tp2_promote_held(db, only_if ? d_wait : nullptr, d_fault, tables, id_tables, d_ctr, slot, grid, d_orders, s));
+    }
+    void set_wait(uint32_t misses) { CHECK_CUDA(cudaMemcpy(d_wait, &misses, 4, cudaMemcpyHostToDevice)); }
+    bool holds() {
+        sp::PromoOrders o;
+        CHECK_CUDA(cudaMemcpy(&o, d_orders, sizeof(o), cudaMemcpyDeviceToHost));
+        return o.held;
+    }
+    // The layer is done, its buffers are not released, and no split sees its experts yet.
+    bool held_back(int n = kExperts) {
+        return holds() && db->promo_done_seq == 0u && db->fault == 0u && std::count(tables, tables + (kLayer + 1) * 384, nullptr) == (kLayer + 1) * 384 &&
+               std::count(cold, cold + 384, nullptr) == 384 - (kExperts - n) && std::all_of(cold + eid(0), cold + eid(n), [](const uint8_t* p) { return p == nullptr; });
+    }
+    bool ids_right(int n = kExperts) {
+        for (int i = 0; i < n; ++i) if (ids[eid(i)] != to(i)) return false;
+        return std::count(id_tables, id_tables + (kLayer + 1) * 384, -1) == int((kLayer + 1) * 384) - n;
     }
     std::vector<uint8_t> slots() {
         std::vector<uint8_t> v(kExperts * stride);
@@ -291,6 +319,92 @@ int main() {
                     CHECK(r.db->fault == kTp2FaultInvalid);
                     for (uint8_t b : r.slots()) CHECK(b == 0xEE);
                     CHECK(r.hot[40] == nullptr && r.db->promo_done_seq == 0u && r.counters_clear());
+                }
+                // DS41_TP2_PROMO_IN_WAIT.
+                for (const bool early : {true, false}) {
+                    for (const bool pass_ends : {false, true}) {
+                        r.arm(12, early); r.land(false);
+                        r.early(grid);
+                        CHECK_CUDA(cudaStreamSynchronize(r.s));
+                        r.land(true); r.w2_done(12);
+                        r.promote(grid, true, nullptr, true, /*hold=*/true);
+                        CHECK_CUDA(cudaStreamSynchronize(r.s));
+                        CHECK(r.held_back());
+                        if (early) r.check_w2_untouched(r.slots());
+                        else for (uint8_t b : r.slots()) CHECK(b == 0xEE);
+                        // Two layers without misses, the kernel at the end of the second one included.
+                        r.set_wait(0u);
+                        r.held(grid, true);
+                        r.promote(grid, true, nullptr, true, true);
+                        CHECK_CUDA(cudaStreamSynchronize(r.s));
+                        CHECK(r.held_back());
+                        // The next request: its records replace those in host memory.
+                        for (auto& pr : r.db->out_promotions) pr = Tp2PromotionRecord{kLayer + 1u, 3u, 0, 0, -1, r.src(0), r.ref(0)};
+                        r.db->out_num_promotions = 1u;
+                        if (!pass_ends) r.set_wait(1u);
+                        r.held(grid, !pass_ends);
+                        CHECK_CUDA(cudaStreamSynchronize(r.s));
+                        CHECK(r.published(12) && r.ids_right() && r.counters_clear() && !r.holds());
+                        r.check_slots(r.slots());
+                        // Only once.
+                        r.db->promo_done_seq = 0u;
+                        r.held(grid, false);
+                        CHECK_CUDA(cudaStreamSynchronize(r.s));
+                        CHECK(r.db->promo_done_seq == 0u && r.counters_clear());
+                    }
+                }
+                // DS41_TP2_PROMO_IN_WAIT=2: no early copy if W2 is there already, and then all of it later.
+                for (const bool complete : {false, true}) {
+                    r.arm(14, true); r.land(false);
+                    if (complete) { r.land(true); r.w2_done(14); }
+                    r.early(grid, true, true);
+                    CHECK_CUDA(cudaStreamSynchronize(r.s));
+                    const auto got = r.slots();
+                    CHECK(std::all_of(got.begin(), got.end(), [](uint8_t b) { return b == 0xEE; }) == complete);
+                    r.land(true); r.w2_done(14);
+                    r.promote(grid, true, nullptr, true, true);
+                    CHECK_CUDA(cudaStreamSynchronize(r.s));
+                    CHECK(r.held_back());
+                    r.held(grid, true);
+                    CHECK_CUDA(cudaStreamSynchronize(r.s));
+                    CHECK(r.published(14) && r.ids_right() && r.counters_clear());
+                    r.check_slots(r.slots());
+                }
+                for (const bool gpu_word : {false, true}) {
+                    r.arm(13, true); r.land(false); r.land(true); r.w2_done(13);
+                    r.early(grid);
+                    r.promote(grid, true, nullptr, true, true);
+                    CHECK_CUDA(cudaStreamSynchronize(r.s));
+                    CHECK(r.held_back());
+                    (gpu_word ? *r.d_fault : r.db->fault) = kTp2FaultIoError;
+                    r.held(grid, true);
+                    CHECK_CUDA(cudaStreamSynchronize(r.s));
+                    CHECK(r.hot[40] == nullptr && r.db->promo_done_seq == 0u && r.counters_clear() && !r.holds());
+                }
+                {
+                    cudaGraph_t     g[2];
+                    cudaGraphExec_t x[2];
+                    for (int k = 0; k < 2; ++k) {
+                        CHECK_CUDA(cudaStreamBeginCapture(r.s, cudaStreamCaptureModeGlobal));
+                        if (k == 0) { r.early(grid); r.promote(grid, true, nullptr, true, true); }
+                        else        r.held(grid, true);
+                        CHECK_CUDA(cudaStreamEndCapture(r.s, &g[k]));
+                        CHECK_CUDA(cudaGraphInstantiate(&x[k], g[k], 0));
+                    }
+                    uint64_t seq = 40;
+                    for (const int n : {2, kExperts, 1, 3}) {
+                        ++r.turn;
+                        r.arm(++seq, seq % 3u != 0u, n); r.land(false); r.land(true); r.w2_done(seq);
+                        CHECK_CUDA(cudaGraphLaunch(x[0], r.s));
+                        CHECK_CUDA(cudaStreamSynchronize(r.s));
+                        CHECK(r.held_back(n));
+                        CHECK_CUDA(cudaGraphLaunch(x[1], r.s));
+                        CHECK_CUDA(cudaStreamSynchronize(r.s));
+                        CHECK(r.published(seq, n) && r.ids_right(n) && r.counters_clear());
+                        r.check_slots(r.slots(), n);
+                    }
+                    r.turn = 0;
+                    for (int k = 0; k < 2; ++k) { CHECK_CUDA(cudaGraphExecDestroy(x[k])); CHECK_CUDA(cudaGraphDestroy(g[k])); }
                 }
                 // A graph replays both copies with their waits.
                 cudaGraph_t     graph;

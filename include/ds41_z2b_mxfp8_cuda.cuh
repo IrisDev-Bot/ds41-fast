@@ -2271,9 +2271,10 @@ inline bool shared_w2_takes(const Z2bView& W, uint32_t M) noexcept {
     return M > 16u || W.max_rowtile_words <= kSharedW2Words || shared_w2_one_warp(W, M);
 }
 inline bool wo_a_takes(const Z2bView& W, uint32_t M) noexcept { return M > 16u || W.max_rowtile_words <= kWoaWords; }
-// wo_b with 4,096 or 8,192 columns: the escape words of a tile at once, where the kernels below would use the ring.
-inline bool linear_reads_huge_tile(const Z2bView& W) noexcept {
-    return W.K >= 4096u && W.max_rowtile_words > kBulkRowTileLargeWords && W.max_rowtile_words <= kBulkRowTileHugeWords;
+// wo_b with 4,096 or 8,192 columns, up to 16 rows: the escape words of a tile at once, with the default split between shared
+// memory and L1. The kernels below that ask for the largest shared memory gain nothing over raw weights at this size.
+inline bool linear_reads_tile_at_once(const Z2bView& W) noexcept {
+    return W.K >= 4096u && W.max_rowtile_words <= kBulkRowTileHugeWords;
 }
 
 struct Z2bDecodeLaunchConfig {
@@ -2436,12 +2437,7 @@ inline cudaError_t dispatch_z2b_small_m(
     const bool can_rt_large = (W.max_rowtile_words <= kBulkRowTileLargeWords);
 
     if constexpr (!OUT_BF16 && FMT == 2) {
-        if (force_mode < 0 && linear_reads_huge_tile(W)) {
-            static const bool c3 = []() {
-                ptx::prefer_max_shared(z2b_mxfp8_decode_seq16_kernel<OUT_BF16, 1, M_LE_8, USE_PDL, 3, FMT>);
-                return true;
-            }();
-            (void)c3;
+        if (force_mode < 0 && linear_reads_tile_at_once(W)) {
             return ptx::launch_pdl_if(
                 USE_PDL && use_pdl_runtime, dim3(N_per_group >> 3u, 1u, groups), dim3(32u), 0u, stream,
                 z2b_mxfp8_decode_seq16_kernel<OUT_BF16, 1, M_LE_8, USE_PDL, 3, FMT>,

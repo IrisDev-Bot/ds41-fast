@@ -14,6 +14,7 @@
 
 #include "ds41_config.h"
 #include "ds41_pack.h"
+#include "ds41_startup_agree.hpp"
 #include "ds41_tp_layout.hpp"
 #include "ds41_vmm_loader.hpp"
 
@@ -45,6 +46,15 @@ inline constexpr Decision decide(int world_size, const char* env, bool dec_cqsp6
     if (!parse_bool_with_default(env, kDefaultOn)) return {};
     if (dec_cqsp64) return {false, asked ? "DS41_DEC_CQSP64=1 needs the whole attention matrices" : nullptr};
     return {true, nullptr};
+}
+
+// StartupAgreement::settings: the switches as they are set, not what DS41_DEC_CQSP64=1 makes of the other one.
+inline constexpr uint32_t startup_settings(int world_size, const char* env, bool dec_cqsp64_off, bool dec_cqsp64_requested) noexcept {
+    uint32_t s = dec_cqsp64_off ? STARTUP_SETTING_DEC_CQSP64_OFF : 0u;
+    if (world_size != 2) return s;
+    if (dec_cqsp64_requested) s |= STARTUP_SETTING_DEC_CQSP64_TP2;
+    if (!parse_bool_with_default(env, kDefaultOn)) s |= STARTUP_SETTING_ATTN_DECODER_WHOLE;
+    return s;
 }
 
 // PackLoadOptions::block_of. A tensor with another shape, for example of a pack that is sharded already, stays as it is.

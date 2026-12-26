@@ -687,6 +687,19 @@ ds41_status_t ds41_engine_cancel(ds41_engine_t* engine, uint64_t request_id) {
     return DS41_OK;
 }
 
+// Takes the tokenizer if the text of a token becomes that token again. The mock drafts nothing with it.
+ds41_status_t ds41_engine_set_tokenizer(ds41_engine_t* engine, const ds41_tokenizer_t* tokenizer) {
+    if (!engine || !tokenizer || !tokenizer->token_text || !tokenizer->encode) return DS41_ERR_INVALID_ARG;
+    for (int32_t id = 0; id < 512; ++id) {
+        const uint8_t* text = nullptr;
+        int32_t back = -1;
+        const size_t n = tokenizer->token_text(tokenizer->ctx, id, &text);
+        if (n == 1u && text[0] == 'a')
+            return tokenizer->encode(tokenizer->ctx, text, n, &back, 1u) == 1 && back == id ? DS41_OK : DS41_ERR_INVALID_ARG;
+    }
+    return DS41_ERR_INVALID_ARG;
+}
+
 ds41_status_t ds41_engine_set_request_grammar(
     ds41_engine_t* engine,
     uint64_t request_id,
