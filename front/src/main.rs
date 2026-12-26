@@ -12599,11 +12599,12 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         }
         let cache = vision_cache::FeatureCache::new(0, 0, false, Box::new(|| None));
         cache.activate(b"w");
+        let tall = vision::decode_base64(&png_base64(1, 2, &[0, 255, 0, 0, 0, 0, 255, 0])).unwrap();
         // `prefixes`: how many images the reused prefix holds in each attempt, as the engine sees it.
         let run = |n: usize, encode: Option<&mut vision::EncodeFn>, prefixes: [usize; 3], name: &str| {
             let images: Vec<_> = (0..n).map(|i| {
                 let raw = vision::parse_data_image_url(&tagged_png_url(&format!("{name}-{i}"))).unwrap();
-                vision::resolve_image(raw, &cache).unwrap()
+                vision::resolve_image(if name == "tall" && i == 2 { tall.clone() } else { raw }, &cache).unwrap()
             }).collect();
             assert_eq!(images.iter().filter(|i| i.patches_f32.is_empty()).count(), 1, "the last one waits as a file");
             let mut attempts = prefixes.iter();
@@ -12634,6 +12635,8 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         // The prefix shrinks by one image after another one gave its pixels: that was the first one, so nothing is missing.
         assert_eq!(run(76, None, [75, 74, 74], "f"), Ok(()));
         assert_eq!((run(76, Some(&mut encode), [75, 74, 74], "g"), jobs.take()), (Ok(()), 2));
+        // Without the prefix they never fit, so it is the same 400 as for 76 new ones.
+        assert!(matches!(run(76, None, [75, 0, 0], "h"), Err(vision::SubmitResolveError::Engine(rc)) if vision::never_fit_text(rc).is_some()));
         // Three images: the engine asks for the third, which waits as a file, and then for all. They are there while there is room.
         let raw = vision::parse_data_image_url(&tagged_png_url("c-2")).unwrap();
         cache.admit(cache.source_id(&raw), vision_cache::Grid { n_vit_h: 39, n_vit_w: 39, n_llm_h: 13, n_llm_w: 13, span_tokens: 184 }, None);
@@ -12643,6 +12646,16 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         cache.admit(cache.source_id(&raw), vision_cache::Grid { n_vit_h: 39, n_vit_w: 39, n_llm_h: 13, n_llm_w: 13, span_tokens: 184 }, None);
         let others = vision::VisionHostReservation::try_reserve(vision::MAX_OUTSTANDING_VISION_HOST_BYTES - 2 * 39 * 39 * 588 * 4).unwrap();
         assert_eq!(run(3, None, [2, 0, 0], "d"), Err(vision::SubmitResolveError::Engine(ffi::DS41_ERR_ADMISSION)));
+        drop(others);
+        // Only as many as needed: the third one is larger than each of the others, but with the free memory one of them is enough.
+        let p = vision::prepare_image_from_bytes(&tall).unwrap();
+        let g = vision_cache::Grid { n_vit_h: p.n_vit_h, n_vit_w: p.n_vit_w, n_llm_h: p.n_llm_h, n_llm_w: p.n_llm_w, span_tokens: p.span_tokens };
+        drop(p);
+        let (small, large) = (39 * 39 * 588 * 4, (g.n_vit_h * g.n_vit_w) as usize * 588 * 4);
+        assert!(large > small && large < 2 * small);
+        cache.admit(cache.source_id(&tall), g, None);
+        let others = vision::VisionHostReservation::try_reserve(vision::MAX_OUTSTANDING_VISION_HOST_BYTES - small - large).unwrap();
+        assert_eq!(run(3, None, [2, 1, 1], "tall"), Ok(()));
         drop(others);
         assert_eq!(vision::outstanding_vision_host_bytes(), 0);
     }

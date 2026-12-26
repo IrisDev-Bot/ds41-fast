@@ -391,10 +391,12 @@ impl PreparedImage {
     }
 
     /// Decode and preprocess a deferred image now, honouring an optional deadline and disconnect check.
+    /// `make_room` gives some pixel memory back and returns false if there is none.
     fn materialize_until(
         &mut self,
         deadline: Option<std::time::Instant>,
         disconnected: &dyn Fn() -> bool,
+        make_room: &mut dyn FnMut() -> bool,
     ) -> Result<(), SubmitResolveError> {
         if !self.patches_f32.is_empty() {
             return Ok(());
@@ -407,7 +409,7 @@ impl PreparedImage {
                 return Err(SubmitResolveError::TimedOut);
             }
         }
-        let p = prepare_image_from_bytes_until(&self.raw.bytes, deadline, disconnected)?;
+        let p = prepare_image_from_bytes_until(&self.raw.bytes, deadline, disconnected, make_room)?;
         if p.grid() != self.grid() {
             eprintln!("ds41-serve: deferred image decode failed: image grid changed between decodes");
             return Err(SubmitResolveError::Engine(ffi::DS41_ERR_INVALID_ARG));
@@ -715,24 +717,13 @@ pub fn submit_resolving_with<T>(
                     return Err(SubmitResolveError::Engine(ffi::DS41_ERR_ADMISSION));
                 }
                 cache.counters.late_decodes.fetch_add(1, Ordering::Relaxed);
-                let mut got = img.materialize_until(deadline, disconnected);
-                if got == Err(SubmitResolveError::Engine(ffi::DS41_ERR_OOM_FLOOR)) {
-                    // No room: images that the reused prefix holds give theirs, only as many as it takes and the first ones
-                    // first. The engine can still reuse less, and a shorter prefix holds those too.
-                    let need = img.n_vit_h as usize * img.n_vit_w as usize * VISION_PATCH_DIM * 4;
-                    let mut freed = 0;
-                    for i in rest.iter_mut().filter(|i| i.result == ffi::DS41_IMAGE_SKIPPED) {
-                        if freed >= need {
-                            break;
-                        }
-                        freed += i._host_reservation.bytes;
-                        i.release_pixels();
-                    }
-                    if freed > 0 {
-                        got = img.materialize_until(deadline, disconnected);
-                    }
-                }
-                got?;
+                // While there is no room, images that the reused prefix holds give theirs, one at a time and the first ones
+                // first. The engine can still reuse less, and a shorter prefix holds those too.
+                let mut make_room = || {
+                    let next = rest.iter_mut().find(|i| i.result == ffi::DS41_IMAGE_SKIPPED && !i.patches_f32.is_empty());
+                    next.map(|i| i.release_pixels()).is_some()
+                };
+                img.materialize_until(deadline, disconnected, &mut make_room)?;
             }
             if img.features.is_some() {
                 continue; // the engine encodes it again and compares
@@ -1232,6 +1223,7 @@ fn prepare_image_from_bytes_until(
     raw: &[u8],
     deadline: Option<std::time::Instant>,
     disconnected: &dyn Fn() -> bool,
+    make_room: &mut dyn FnMut() -> bool,
 ) -> Result<PreparedImage, SubmitResolveError> {
     check_resolve_budget(deadline, disconnected)?;
     let decode_permit = DecodePermit::acquire_until(deadline, disconnected).map_err(|e| match e {
@@ -1254,7 +1246,12 @@ fn prepare_image_from_bytes_until(
         .and_then(|p| p.checked_mul(VISION_PATCH_DIM))
         .and_then(|e| e.checked_mul(std::mem::size_of::<f32>()))
         .ok_or_else(|| map_err("patch buffer size overflow".to_string()))?;
-    let host_reservation = VisionHostReservation::try_reserve(patch_bytes).map_err(map_err)?;
+    let host_reservation = loop {
+        match VisionHostReservation::try_reserve(patch_bytes) {
+            Err(_) if make_room() => {}
+            r => break r.map_err(map_err)?,
+        }
+    };
     let padded = resize_and_pad_rgb(&rgb, w, h, plan.best_width, plan.best_height);
     drop(rgb);
     drop(decode_permit);
