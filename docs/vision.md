@@ -207,6 +207,8 @@ If one request needs more, the answer is a `400` with the numbers: send the imag
 
 While a request waits, the server also keeps the files of its images that it has seen before. `/v1/responses` keeps the new input as well if it is going to store the response, and the tools and instructions that its answer repeats; up to 256 KiB of each is not counted. A conversation that is deleted or evicted while a request continues it also counts, until that request ends. All requests together may keep 256 MiB, and up to 1 GiB if enough RAM is free. Above that the answer is the same `503` or `529`.
 
+These limits do not cover new images that still wait to be decoded (two at a time). Many clients that send large new images at the same moment can therefore take a lot of memory of the first Spark: about 35 to 55 MiB for each waiting request with an image of 15 MiB.
+
 With `DS41_VISION_ASYNC=1` the images are encoded one after another and give their memory back. So one request can bring more new images than the last column.
 
 An old image needs this memory again only if it is neither in the prefix cache nor in the feature cache. That is so after a restart of the server. On one Spark it can also happen later, because little RAM is left for the feature cache. Without `DS41_VISION_ASYNC=1`, a conversation with more images than the last column then gets the `400` until you remove some of them.
