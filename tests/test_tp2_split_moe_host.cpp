@@ -257,8 +257,11 @@ static void test_mode_b_ram_defaults_and_source_invariants() {
     static_assert(sa::large_banks_fit(2, true, true, sa::kLargeBanksMinAvailMiB));
     static_assert(!sa::large_banks_fit(2, true, true, sa::kLargeBanksMinAvailMiB - 1u) && !sa::large_banks_fit(2, true, true, 0u));
     static_assert(!sa::large_banks_fit(2, false, true, 1u << 17) && !sa::large_banks_fit(2, true, false, 1u << 17));
-    static_assert(!sa::large_banks_fit(1, true, true, 1u << 17) && !sa::large_banks_fit(3, true, true, 1u << 17) &&
-                  !sa::large_banks_fit(4, true, true, 1u << 17));
+    static_assert(!sa::large_banks_fit(3, true, true, 1u << 17) && !sa::large_banks_fit(4, true, true, 1u << 17));
+    // One node: 20, under the same conditions.
+    static_assert(sa::large_prefill_bank_slots(1) == 20u && sa::large_prefill_bank_slots(2) == 48u);
+    static_assert(sa::large_banks_fit(1, true, true, sa::kLargeBanksMinAvailMiB) && !sa::large_banks_fit(1, true, true, sa::kLargeBanksMinAvailMiB - 1u));
+    static_assert(!sa::large_banks_fit(1, false, true, 1u << 17) && !sa::large_banks_fit(1, true, false, 1u << 17));
     {
         // The smallest RAM that votes for the large banks still gives every layer more experts than one step can pick.
         const uint64_t slot = ds41::tp2::kExpertSlotBytes;
@@ -309,7 +312,7 @@ static void test_mode_b_ram_defaults_and_source_invariants() {
     CHECK(s22_src.find("freep(d_tp2_cold_active_ptrs_);") != std::string::npos);
     CHECK(s22_src.find("freep(d_tp2_step_id_dev_);") != std::string::npos);
     CHECK(s22_src.find("kDefaultModeBPartialsMaxM") != std::string::npos);
-    CHECK(s22_src.find("large_banks ? tp2_stage_a::kTwoNodePrefillBankSlots : tp2_stage_a::kDefaultModeBPrefillBankSlots") != std::string::npos);
+    CHECK(s22_src.find("large_banks ? tp2_stage_a::large_prefill_bank_slots(weights_->world_size()) : tp2_stage_a::kDefaultModeBPrefillBankSlots") != std::string::npos);
     CHECK(s26_src.find("d_tp2_hot_active_ptrs_") != std::string::npos);
     CHECK(s26_src.find("d_tp2_cold_active_ptrs_") != std::string::npos);
     CHECK(s26_src.find("d_tp2_step_id_dev_") != std::string::npos);

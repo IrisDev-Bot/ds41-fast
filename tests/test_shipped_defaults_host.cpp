@@ -324,9 +324,9 @@ std::vector<Row> table() {
             const auto on = [](int w) { return ds41::dense_one::decide(w, true, std::getenv("DS41_DENSE_ONE_COPY")).on; };
             return on(3) || on(4) || on(1) != on(2) ? "other" : b(on(1)); }},
         {"DS41_PAGE_KINDS", "1", kOn, [] {
-            // Two nodes. One node: 2 by default, three and four: off.
+            // One and two nodes. Three and four: off.
             const auto value = [](int w) { return ds41::page_kinds::switch_from_env(w).value; };
-            return value(1) != 2 || value(3) != -1 || value(4) != -1 ? "other" : n(value(2)); }},
+            return value(1) != value(2) || value(3) != -1 || value(4) != -1 ? "other" : n(value(2)); }},
         {"DS41_SHARD_ATTN_DECODER", "1", kOn, [] {
              return b(ds41::attn_shard_load::decide(2, std::getenv("DS41_SHARD_ATTN_DECODER"), false).on);
          }},
@@ -375,10 +375,10 @@ std::vector<Row> table() {
         {"DS41_C1_ADAPT_MAX_K", "8", kValue, [] { return n(ds41::c1::C1AdaptConfig::from_env().adapt_max_k); }},
         {"DS41_C1_PLD", "1", kOn, [] { return b(ds41::c1::C1AdaptConfig::from_env().pld_enabled); }},
         {"DS41_EDIT_COPY", "1", kOn, [] {
-             using ds41::edit_copy::Config; // on at two and three nodes
+             using ds41::edit_copy::Config; // off at four nodes
              constexpr int k = ds41::kv_layout::kMaxCopyK;
-             return b(Config::from_env(2).max_k == k && Config::from_env(3).max_k == k &&
-                      Config::from_env(1).max_k == 0 && Config::from_env(4).max_k == 0); }},
+             return b(Config::from_env(1).max_k == k && Config::from_env(2).max_k == k &&
+                      Config::from_env(3).max_k == k && Config::from_env(4).max_k == 0); }},
         {"DS41_C1_PLD_MAX_K", "8", kValue, [] {
              using ds41::c1::C1AdaptConfig; // at two nodes only; one, three and four keep the depth of the drafter
              return C1AdaptConfig::from_env(1).pld_max_k == 0 && C1AdaptConfig::from_env(3).pld_max_k == 0 &&
@@ -502,7 +502,7 @@ std::vector<Row> table() {
         {"DS41_TP2_IDLE_LOAD", "1", kOn, [] {
              return n(ds41::tp2_idle::parse_per_layer(std::getenv("DS41_TP2_IDLE_LOAD"), 1) == ds41::tp2_idle::kPerLayer ? 1 : 0); }},
         {"DS41_TP2_HOLD_MIB", "1024", kValue, {}, "include/ds41_tp4_runtime.hpp", "inline constexpr uint32_t kDefaultHoldMiB               = 1024u;"},
-        {"DS41_TP2_PREFILL_BANK_SLOTS", "48", kValue, {}, "include/ds41_tp4_runtime.hpp", // two nodes; one node: 8
+        {"DS41_TP2_PREFILL_BANK_SLOTS", "48", kValue, {}, "include/ds41_tp4_runtime.hpp", // two nodes; one node: 20
          "inline constexpr uint32_t kTwoNodePrefillBankSlots      = 48u;"},
         {"DS41_TP2_DECODE_STREAM", "1", kOn, {}, "include/ds41_tp2_split_moe.cuh", "inline constexpr bool kTp2DecodeStreamDefault = true;"},
         {"DS41_TP2_STREAM_L2PF", "1", kOn, {}, "include/ds41_tp2_split_moe.cuh", "inline constexpr bool kTp2StreamL2pfDefault = true;"},
@@ -516,9 +516,11 @@ std::vector<Row> table() {
          "parse_bool(\"DS41_SAMPLED_SIBLING\", true)"},
         {"DS41_TP2_C1_PLANNER_DEPTH", "1", kOn, [] {
              // On at two nodes only.
-             return b(ds41::tp2::c1_planner_depth_from_env(2) && !ds41::tp2::c1_planner_depth_from_env(1)); }},
-        {"DS41_OFFLOAD_ROW_PLAN", "0", kOptIn, [] {
-             // Three and four nodes have no experts on NVMe and ignore it.
+             using ds41::tp2::PlannerDepth;
+             return b(ds41::tp2::c1_planner_depth_from_env(2) == PlannerDepth::Always &&
+                      ds41::tp2::c1_planner_depth_from_env(1) == PlannerDepth::Never); }},
+        {"DS41_OFFLOAD_ROW_PLAN", "8", kValue, [] {
+             // One node. Two have room for more rows, three and four have no experts on NVMe.
              using ds41::offload_price::row_plan_from_env;
              return row_plan_from_env(2) == 0u && row_plan_from_env(3) == 0u && row_plan_from_env(4) == 0u
                  ? n(static_cast<int>(row_plan_from_env(1))) : std::string("other");

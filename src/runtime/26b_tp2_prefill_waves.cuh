@@ -901,7 +901,7 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
         }
         tp2_pf_stream_.begin_layer(layer, needed);
         tp2_stream_guess(layer + 1);
-        const ds41::tp2::StreamWaveRule rule = wl::stream_wave_rule(static_cast<int>(tp2_prefill_bank_slots_));
+        const ds41::tp2::StreamWaveRule rule = wl::stream_wave_rule(static_cast<int>(tp2_prefill_bank_slots_), weights_->world_size());
         int e_lo = 0, idx = 0;
         for (size_t at = 0u; at < needed.size(); ++idx) {
             tp2_trace('w', layer, idx, 0, 0, false);

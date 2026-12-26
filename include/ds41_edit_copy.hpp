@@ -1020,9 +1020,16 @@ inline Draft draft(std::unique_ptr<EditCopy>& e, int cap, const int32_t* ahead =
     return {};
 }
 
+// The first `n` tokens of the draft. False if there is no memory for them: the step goes on without the copy.
+inline bool take(const Draft& d, int n, std::vector<int32_t>& out) noexcept {
+    try { out.assign(d.token, d.token + n); return true; } catch (...) { return false; }
+}
+
 // How many tokens of the draft to verify: as many as yield the most above what the time costs at `rate` tokens per ms,
 // the speed of the request's steps with the drafter. 0: none. `chain` is the chance that the tokens in front of the
 // draft hold. The step yields `tokens` and takes `ms` without the draft, step_ms(k) with k tokens of it.
+// Never one token alone: these were right too rarely to pay for their row, in prose none of them.
+inline constexpr int kMinCopyK = 2;
 template <typename StepMs>
 int best_length(const Draft& d, double rate, double chain, double tokens, double ms, StepMs&& step_ms) {
     double best = 0.0;
@@ -1033,7 +1040,7 @@ int best_length(const Draft& d, double rate, double chain, double tokens, double
         const double gain = tokens - rate * (step_ms(k) - ms);
         if (gain > best) { best = gain; len = k; }
     }
-    return len;
+    return len >= kMinCopyK ? len : 0;
 }
 
 // A draft instead of the drafter's has to promise this many tokens more: what it promises is less certain.
@@ -1045,12 +1052,12 @@ inline double drafter_ms(int world_size, int k) noexcept {
 }
 
 // DS41_EDIT_COPY: 0 = off, 1 = on, 2 to 15 = on with at most this many tokens. Read by rank 0, which drafts for all.
-// On by default with two and three nodes. One node checks at most 8 rows, where it gains too little; four are not measured.
+// On by default with one, two and three nodes. One node has room for 11 tokens (kOneNodePrefillBankSlots); four are not measured.
 struct Config {
     int max_k = 0;
     static Config from_env(int world_size) noexcept {
         const char* v = std::getenv("DS41_EDIT_COPY");
-        if (!v || !*v) return {world_size == 2 || world_size == 3 ? kv_layout::kMaxCopyK : 0};
+        if (!v || !*v) return {world_size <= 3 ? kv_layout::kMaxCopyK : 0};
         char* end = nullptr;
         const long k = std::strtol(v, &end, 10);
         if (*end != '\0' || k <= 0) return {};

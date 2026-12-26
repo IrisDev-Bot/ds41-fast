@@ -796,7 +796,7 @@ void test_sampled_stream_plan() {
     CHECK(e12.find("r.last_prefix_hits >= ds41::kDsparkBlockSize - 1) {") != std::string::npos);
     CHECK(e12.find("r.last_prefix_hits = hits;") != std::string::npos);
     // A copy from the text (DS41_EDIT_COPY) goes before them only if it is at least as long.
-    CHECK(e12.find("if (n > 0 && n >= long_draft.add) {") != std::string::npos);
+    CHECK(e12.find("if (n > 0 && n >= long_draft.add && ds41::edit_copy::take(draft, n, sds.sam_chain_tokens)) {") != std::string::npos);
 }
 
 // DS41_SAMPLED_SIBLING: the plan of one sampled stream also corrects the chance of the second candidate.
@@ -952,6 +952,7 @@ struct ConcurrentRun {
     std::vector<ds41::CensoredAcceptanceTracker> requests;
     std::vector<uint32_t>                        room;                  // Context and token limit of each request
     std::vector<uint32_t>                        probed;                // Probes per request
+    uint32_t                                     split_rows      = 0u;  // Rows of the split path, priced as DS41_OFFLOAD_ROW_PLAN=8 does
     int                                          verify_limit    = 32;
     bool                                         drafter_works   = true;
     int                                          probe           = -1;  // Of the last step
@@ -977,6 +978,8 @@ struct ConcurrentRun {
     template <typename Accepts>
     void step(Accepts&& accepts) {
         const auto n = static_cast<uint32_t>(requests.size());
+        namespace price = ds41::offload_price;
+        if (split_rows > 0u) gov.update_split_row_limit(price::planned_row_limit(1, price::kNarrowMany, n, split_rows));
         const auto d = gov.choose_k(n, 5u);
         std::vector<KnapsackStreamInput> in(n);
         for (uint32_t i = 0u; i < n; ++i) {
@@ -987,7 +990,8 @@ struct ConcurrentRun {
         std::vector<int> k(plan.slot_k.begin(), plan.slot_k.end());
         CHECK(k.size() == n);
         const int limit = keep_inside_split_limit(
-            std::min(verify_limit, static_cast<int>(d.max_reqs_per_pass)), plan.total_verify_rows_m, gov.split_row_limit());
+            std::min(verify_limit, static_cast<int>(d.max_reqs_per_pass)), plan.total_verify_rows_m,
+            split_rows > 0u ? price::step_row_limit(n, gov.split_row_limit(), split_rows) : gov.split_row_limit());
         for (uint32_t i = 0u; i < n; ++i) in[i].max_k = std::min(in[i].max_k, room[i]);
         probe = gov.reserve_probe_row(in.data(), k.data(), n, limit);
         uint32_t rows = 0u, accepted = 0u, drafting = 0u, rejects = 0u;
@@ -1077,6 +1081,17 @@ void test_k0_probe_survives_knapsack() {
         CHECK((silent.probe >= 0) == (i % 16 == 0));
     }
 
+    // One node, room for twelve rows: the planners' own limit leaves nine to eleven requests no row, the split path does.
+    for (const uint32_t clients : {7u, 9u, 10u, 11u}) {
+        ConcurrentRun many(1, clients, 0.30);
+        many.split_rows = 12u;
+        many.reject_everything();
+        for (uint32_t i = 1u; i <= 64u; ++i) {
+            many.step(never);
+            CHECK((many.probe >= 0) == (i % 16u == 0u) && many.draft_rows == (i % 16u == 0u ? 1u : 0u));
+        }
+    }
+
     // Limits: requests at the end of their context or token limit, the row limit and the split decode limit.
     ConcurrentRun ends(2, 4u, 0.30);
     ends.reject_everything();
@@ -1133,15 +1148,26 @@ void test_k0_probe_survives_knapsack() {
 void test_lone_request_depth_cap() {
     for (const int world : {1, 2}) {
         setenv("DS41_TP2_C1_PLANNER_DEPTH", "1", 1);
-        CHECK(c1_planner_depth_from_env(world));
-        for (const char* off : {"0", "2", "on"}) {
+        CHECK(c1_planner_depth_from_env(world) == PlannerDepth::Always);
+        setenv("DS41_TP2_C1_PLANNER_DEPTH", "2", 1);
+        CHECK(c1_planner_depth_from_env(world) == PlannerDepth::AfterFullBlock);
+        for (const char* off : {"0", "3", "on"}) {
             setenv("DS41_TP2_C1_PLANNER_DEPTH", off, 1);
-            CHECK(!c1_planner_depth_from_env(world));
+            CHECK(c1_planner_depth_from_env(world) == PlannerDepth::Never);
         }
+        const PlannerDepth unset = world == 2 ? PlannerDepth::Always : PlannerDepth::Never;
         setenv("DS41_TP2_C1_PLANNER_DEPTH", "", 1);
-        CHECK(c1_planner_depth_from_env(world) == (world == 2));
+        CHECK(c1_planner_depth_from_env(world) == unset);
         unsetenv("DS41_TP2_C1_PLANNER_DEPTH");
-        CHECK(c1_planner_depth_from_env(world) == (world == 2));
+        CHECK(c1_planner_depth_from_env(world) == unset);
+    }
+    for (const auto mode : {PlannerDepth::Never, PlannerDepth::Always, PlannerDepth::AfterFullBlock}) {
+        DynamicKConfig cfg = DynamicKConfig::for_world(1);
+        cfg.c1_planner_depth = mode;
+        const DynamicKGovernor gov(cfg);
+        CHECK(gov.c1_planner_depth() == mode);
+        CHECK(gov.c1_planner_depth(ds41::kDsparkBlockSize - 1) == (mode == PlannerDepth::Always));
+        CHECK(gov.c1_planner_depth(ds41::kDsparkBlockSize) == (mode != PlannerDepth::Never));
     }
 
     struct World { int size; uint32_t avg_cap, min_cap, split_rows; int max_k; };
@@ -1207,10 +1233,10 @@ void test_row_plan() {
     namespace price = ds41::offload_price;
     const char* kEnv = "DS41_OFFLOAD_ROW_PLAN";
     unsetenv(kEnv);
-    CHECK(price::row_plan_from_env(1) == 0u && price::row_plan_from_env(2) == 0u);
+    CHECK(price::row_plan_from_env(1) == price::kNarrowMany && price::row_plan_from_env(2) == 0u);
     for (const char* bad : {"", "x", "-1", "16", "3x"}) {
         setenv(kEnv, bad, 1);
-        CHECK(price::row_plan_from_env(1) == 0u && price::row_plan_from_env(2) == 0u);
+        CHECK(price::row_plan_from_env(1) == price::kNarrowMany && price::row_plan_from_env(2) == 0u);
     }
     setenv(kEnv, "6", 1);
     CHECK(price::row_plan_from_env(1) == 6u && price::row_plan_from_env(2) == 6u);
@@ -1223,6 +1249,7 @@ void test_row_plan() {
         const bool narrow = (plan & 8u) != 0u && c > 6u && c <= split;
         CHECK(got == (narrow ? std::max(8u, c) : split));
         CHECK(got <= split && (c > split || got >= c));
+        CHECK(price::step_row_limit(c, got, split) == (c <= 8u ? got : split)); // up to eight requests: the planners' number
         for (int w : {2, 3, 4}) CHECK(price::planned_row_limit(w, plan, c, split) == split);
     }
 
@@ -1338,7 +1365,8 @@ void test_engine_wiring_contracts() {
     // The depth of a lone request: read at startup, only with confidence-pruned drafts, before the final clamp
     CHECK(e14.find("dk_cfg.c1_planner_depth = ds41::tp2::c1_planner_depth_from_env(static_cast<int>(cfg->world_size));") != std::string::npos);
     const size_t lone_at = e12.find("const int tp2_k_cap = ds41::tp2::lone_request_depth_cap(");
-    const size_t gate_at = e12.find("tp2_gov_step && engine->tp2_dynamic_k.c1_planner_depth() && c1_adapt_depth_step && lone_sampled &&\n"
+    const size_t gate_at = e12.find("tp2_gov_step && c1_adapt_depth_step && lone_sampled &&\n"
+                                   "                engine->tp2_dynamic_k.c1_planner_depth(engine->reqs.at(elig_ids[0]).last_prefix_hits) &&\n"
                                    "                engine->adaptive_k_enabled && engine->c1_bayes_dynamic_tree_enabled &&\n"
                                    "                engine->tp4_runtime.gumbel_top8_active());");
     const size_t clamp_at = e12.find("if (cap > tp2_k_cap) cap = tp2_k_cap;");
@@ -1351,7 +1379,9 @@ void test_engine_wiring_contracts() {
     // The split decode limit reaches both planners at startup and on every step, and the row limit of the step
     CHECK(e14.find("dk_cfg.split_row_limit = eng->tp4_runtime.tp2_split_decode_row_limit();") != std::string::npos);
     CHECK(e12.find("static_cast<uint32_t>(active_decode), engine->tp4_runtime.tp2_split_decode_row_limit());") != std::string::npos);
-    CHECK(e12.find("verify_limit = ds41::tp2::keep_inside_split_limit(") != std::string::npos);
+    CHECK(e12.find("verify_limit, tp2_planned_rows, ds41::offload_price::step_row_limit(\n"
+                   "                    static_cast<uint32_t>(active_decode), engine->tp2_dynamic_k.split_row_limit(),\n"
+                   "                    engine->tp4_runtime.tp2_split_decode_row_limit()));") != std::string::npos);
     // Deep drafts: only behind the knapsack's plan, never in a probe step, and only when the row budget prunes them
     CHECK(after_probe("knapsack_applied && tp2_probe_idx < 0 && max_spec_k_cap > 0 &&"));
     CHECK(after_probe("profiled_budget_step && conf_gate_on_step && engine->adaptive_k_enabled;"));

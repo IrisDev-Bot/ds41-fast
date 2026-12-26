@@ -70,6 +70,11 @@ inline constexpr uint32_t kDefaultModeBPrefillBankSlots = 8u;   // 2 x 8 x 9 MiB
 // 13 rows fit, with 48 all rows that the smallest layer allows (234 experts: 39), which 8 and 16 chats need. The 720 MiB
 // more come out of the memory for experts, so this holds only with DS41_TP2_AVG_CAP=auto, and see large_banks_fit().
 inline constexpr uint32_t kTwoNodePrefillBankSlots      = 48u;
+// One node: 12 rows instead of 8, for copies of up to 11 tokens (DS41_EDIT_COPY). Each row more takes six places of 18 MiB.
+inline constexpr uint32_t kOneNodePrefillBankSlots      = 20u;
+inline constexpr uint32_t large_prefill_bank_slots(int world_size) noexcept {
+    return world_size == 1 ? kOneNodePrefillBankSlots : kTwoNodePrefillBankSlots;
+}
 inline constexpr uint32_t kDefaultModeAStagingSlots     = 64u;  // 64 x 9 MiB = 576 MiB (covers M<=10 worst-case 60 misses: all C=1 + c1_opt_tree!)
 inline constexpr uint32_t kMinModeAStagingSlots         = 8u;   // Minimum Mode A staging ring (>= top-6 single-token miss)
 inline constexpr uint32_t kMaxModeAStagingSlots         = 96u;  // Maximum Mode A staging ring (864 MiB < 1 GiB)
@@ -89,8 +94,11 @@ inline constexpr uint64_t kDefaultAutoHeadroomMiB       = 8704ULL;
 inline constexpr uint64_t kTwoNodeAutoHeadroomMiB       = 9728ULL;
 // DS41_TP2_HOLD_MIB: free 2 MiB pages kept away from the experts at the start, for the buffers of the first requests.
 inline constexpr uint32_t kDefaultHoldMiB               = 1024u;
-inline constexpr uint64_t auto_headroom_mib(int world_size) noexcept {
-    return world_size == 2 ? kTwoNodeAutoHeadroomMiB : kDefaultAutoHeadroomMiB;
+// One node with sorted expert slots (DS41_PAGE_KINDS=1) leaves this much more. In 11 starts 59 +- 336 MiB less were free with
+// them than without while the server ran.
+inline constexpr uint64_t kSortedSlotsHeadroomMiB       = 128ULL;
+inline constexpr uint64_t auto_headroom_mib(int world_size, bool sorted_slots = false) noexcept {
+    return world_size == 2 ? kTwoNodeAutoHeadroomMiB : kDefaultAutoHeadroomMiB + (world_size == 1 && sorted_slots ? kSortedSlotsHeadroomMiB : 0ULL);
 }
 
 // Resolves `rank{r}.experts.bin` path from env override (`DS41_TP2_EXPERTS_BIN`) or
@@ -289,12 +297,12 @@ inline uint64_t plan_carveout_resident_bytes(
     return backed;
 }
 
-// Can this rank start with kTwoNodePrefillBankSlots? Both ranks have to say yes (tp2_ws::large_banks_agreed). A fixed
-// DS41_TP2_AVG_CAP was chosen for the smaller banks, and 720 MiB more could stop its start. With less than 48 GiB free
+// Can this rank start with large_prefill_bank_slots()? All ranks have to say yes (tp2_ws::large_banks_agreed). A fixed
+// DS41_TP2_AVG_CAP was chosen for the smaller banks, and up to 720 MiB more could stop its start. With less than 48 GiB free
 // (a Spark has about 100 here) a layer keeps so few experts that they set the row limit, not the banks.
 inline constexpr uint64_t kLargeBanksMinAvailMiB = 48ULL * 1024ULL;
 inline constexpr bool large_banks_fit(int world_size, bool mode_a, bool auto_cap, uint64_t avail_mib) noexcept {
-    return world_size == 2 && mode_a && auto_cap && avail_mib >= kLargeBanksMinAvailMiB;
+    return (world_size == 1 || world_size == 2) && mode_a && auto_cap && avail_mib >= kLargeBanksMinAvailMiB;
 }
 
 // A prefill bank is one registered slab, so it holds at most the slab split of its stride: 112 slots at 9 MiB, 56 at
@@ -755,6 +763,7 @@ inline constexpr uint32_t split_decode_row_limit(
 }
 static_assert(split_decode_row_limit(234u, 64u, true, 64u + 2u * kDefaultModeBPrefillBankSlots) == 13u);
 static_assert(split_decode_row_limit(234u, 64u, true, 64u + 2u * kTwoNodePrefillBankSlots) == 39u);
+static_assert(split_decode_row_limit(120u, 64u, true, 32u + 2u * kOneNodePrefillBankSlots) == 12u); // one node: ring of 32
 
 // Shared canonical preload helper for Mode A (staging -> H2D copy) and Mode B (direct VMM):
 // reads initial resident experts (`disk_slot < cap[L]`) in deterministic lockstep order via

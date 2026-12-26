@@ -383,7 +383,7 @@ static void test_out_of_memory() {
     tk.text = [](void* c, int32_t id) { const long room = std::exchange(g_room, -1); const auto v = toy_text(c, id); g_room = room; return v; };
     tk.encode = [](void* c, const uint8_t* t, int n, int32_t* out, int cap) {
         const long room = std::exchange(g_room, -1); const int k = toy_encode(c, t, n, out, cap); g_room = room; return k; };
-    enum Call { kCommit, kDraft, kNone };
+    enum Call { kCommit, kDraft, kSuffix, kNone }; // kSuffix: the draft goes on behind two tokens of the drafter
     int drafted = 0; // from the token of the failure on
     const auto runs_out = [&](Call call, size_t at, long room) { // in `call` at token `at` of the answer, after `room` allocations
         auto e = std::make_unique<EditCopy>(tk);
@@ -391,8 +391,9 @@ static void test_out_of_memory() {
         for (size_t i = 0; i < answer.size(); ++i) {
             g_room = call == kCommit && i == at ? room : -1;
             ds41::edit_copy::commit(e, prompt, answer[i]);
-            g_room = call == kDraft && i == at ? room : -1;
-            const int n = ds41::edit_copy::draft(e, 8).n;
+            const int ahead = call == kSuffix && i + 2 < answer.size() ? 2 : 0;
+            g_room = (call == kDraft || call == kSuffix) && i == at ? room : -1;
+            const int n = ds41::edit_copy::draft(e, 8, answer.data() + i + 1, ahead).n;
             g_room = -1;
             if (i >= at) drafted += n;
         }
@@ -401,12 +402,27 @@ static void test_out_of_memory() {
     };
     for (const size_t at : {size_t{0}, answer.size() / 2}) {
         CHECK(!runs_out(kNone, at, 0) && drafted > 0, "drafts with enough memory");
-        for (const Call c : {kCommit, kDraft}) {
+        for (const Call c : {kCommit, kDraft, kSuffix}) {
             long room = 0;
             while (runs_out(c, at, room)) { CHECK(drafted == 0, "call %d, allocation %ld", c, room); ++room; }
             CHECK(room > 0 || (at > 0 && c == kCommit), "call %d allocates nothing", c);
         }
     }
+    Draft d;
+    for (d.n = 0; d.n < 11; ++d.n) d.token[d.n] = 100 + d.n;
+    std::vector<int32_t> ids;
+    g_room = 0; g_ran_out = false;
+    const bool refused = !ds41::edit_copy::take(d, 11, ids) && ids.empty();
+    g_room = -1;
+    CHECK(refused && g_ran_out, "no memory for the tokens of a copy");
+    CHECK(ds41::edit_copy::take(d, 11, ids) && ids.size() == 11 && ids[0] == 100 && ids[10] == 110, "the tokens of a copy");
+    std::ifstream api("src/engine/14_c_api.cuh"), step("src/engine/12_step_tp4.cuh");
+    const std::string c_api((std::istreambuf_iterator<char>(api)), {}), s12((std::istreambuf_iterator<char>(step)), {});
+    CHECK(c_api.find("engine->tokenizer = *tokenizer;\n        const uint8_t* text = nullptr;") != std::string::npos &&
+          c_api.find("(void)tokenizer->token_text(tokenizer->ctx, 0, &text);") != std::string::npos, "the texts exist before the first answer");
+    CHECK(s12.find("ds41::edit_copy::take(draft, k, sds.copy_tokens)") != std::string::npos &&
+          s12.find("ds41::edit_copy::take(draft, n, sds.sam_chain_tokens)") != std::string::npos &&
+          s12.find("assign(draft.token") == std::string::npos, "the step takes the tokens of a copy with take()");
     for (const char* file : {"src/engine/01_request_state.cuh", "src/engine/12_step_tp4.cuh"}) {
         std::ifstream f(file);
         const std::string code((std::istreambuf_iterator<char>(f)), {});
@@ -423,14 +439,28 @@ static void test_default() {
         return k;
     };
     for (int w = 1; w <= 4; ++w) {
-        CHECK(at(nullptr, w) == (w == 2 || w == 3 ? 15 : 0) && at("", w) == at(nullptr, w), "default with %d nodes", w);
+        CHECK(at(nullptr, w) == (w <= 3 ? 15 : 0) && at("", w) == at(nullptr, w), "default with %d nodes", w);
         CHECK(at("0", w) == 0 && at("off", w) == 0 && at("-3", w) == 0, "off with %d nodes", w);
         CHECK(at("1", w) == 15 && at("12", w) == 12 && at("99", w) == 15, "on with %d nodes", w);
     }
 }
 
+static void test_length() { // each row costs 1 ms, the steps with the drafter make `rate` tokens per ms
+    using ds41::edit_copy::best_length;
+    const auto len = [](std::initializer_list<float> p, double rate) {
+        Draft d;
+        for (float x : p) d.p[d.n++] = x;
+        return best_length(d, rate, 1.0, 0.0, 0.0, [](int k) { return double(k); });
+    };
+    CHECK(len({0.9f, 0.9f, 0.9f}, 0.5) == 3, "every token pays");
+    CHECK(len({0.9f, 0.9f, 0.1f}, 0.5) == 2, "the third token does not pay");
+    CHECK(len({0.9f, 0.1f}, 0.5) == 0 && len({0.9f}, 0.5) == 0, "one token alone");
+    CHECK(len({0.3f, 0.3f}, 0.5) == 0, "no token pays");
+}
+
 int main() {
     test_default();
+    test_length();
     test_without_a_tokenizer();
     test_draft_budget();
     test_out_of_memory();

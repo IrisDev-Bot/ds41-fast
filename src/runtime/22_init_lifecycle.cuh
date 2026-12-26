@@ -2483,7 +2483,7 @@ bool Ds41Tp4Runtime::init_tp2_display_carveout(int cuda_device) noexcept {
 // Chooses the resident slot layout. A compact experts file has compact slots, always. With a raw file, compact slots
 // (`DS41_TP2_COMPACT_SLOTS`, default on) need Mode A and scales that fit for every expert. Two ranks must choose the
 // same one: the slot size sets the layer caps, and the two residency directories run in lockstep. The same vote gives the
-// number of loan slots of every rank (DS41_TP2_WS_LOAN) and says whether two nodes start with large prefill banks.
+// number of loan slots of every rank (DS41_TP2_WS_LOAN) and says whether one or two nodes start with large prefill banks.
 bool Ds41Tp4Runtime::resolve_tp2_compact_slots(bool is_mode_a, bool& out_compact, uint32_t& out_loan, bool& out_large_banks,
                                                std::string* err_out) {
     const auto  t0 = std::chrono::steady_clock::now();
@@ -2527,7 +2527,7 @@ bool Ds41Tp4Runtime::resolve_tp2_compact_slots(bool is_mode_a, bool& out_compact
     }
     out_compact = tp2_stage_a::compact_slots_agreed(local_ok != 0ULL, weights_->world_size(), all);
     out_loan    = ds41::tp2_ws::loan_slots_agreed(out_compact, own_vote, weights_->world_size(), all);
-    out_large_banks = ds41::tp2_ws::large_banks_agreed(weights_->world_size(), all);
+    out_large_banks = ds41::tp2_ws::large_banks_agreed(weights_->world_size(), own_vote, all);
     if (local_ok != 0ULL && !out_compact) {
         why = can_vote ? "the peer rank needs raw slots" : "no collective to agree with the peer rank";
     }
@@ -2662,7 +2662,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         tp2_pool_mode_, std::getenv("DS41_TP2_STAGING_SLOTS"), weights_->world_size());
     tp2_prefill_own_slots_ = tp2_stage_a::resolve_tp2_prefill_bank_slots(
         std::getenv("DS41_TP2_PREFILL_BANK_SLOTS"),
-        large_banks ? tp2_stage_a::kTwoNodePrefillBankSlots : tp2_stage_a::kDefaultModeBPrefillBankSlots,
+        large_banks ? tp2_stage_a::large_prefill_bank_slots(weights_->world_size()) : tp2_stage_a::kDefaultModeBPrefillBankSlots,
         tp2_expb_index_.hdr.blob_stride_bytes);
     // Only mode A has a staging ring worth sharing. Mode B reads misses into their resident slots.
     const auto pf_banks = ds41::tp2::plan_prefill_banks(
@@ -2722,6 +2722,8 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     // cudaMalloc takes whole pages for the slab of each layer. Always the full 80 MiB: small tables are not counted anywhere else.
     const uint64_t whole_pages = is_mode_a ? ds41::tp2::kNumLayers * uint64_t{ds41::page_kinds::kPageBytes} : 0ULL;
 
+    const bool sort_slots = is_mode_a && ds41::page_kinds::switch_from_env(weights_->world_size()).experts();
+
     const uint32_t default_avg_cap = tp2_stage_a::resolve_offload_default_avg_cap(weights_->world_size());
     const char* env_cap_profile = std::getenv("DS41_TP2_CAP_PROFILE");
     ds41::tp2_budget::CapProfile cap_profile{};
@@ -2734,7 +2736,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
 
     const char* env_avg_cap = std::getenv("DS41_TP2_AVG_CAP");
     uint32_t total_slots = 0u;
-    const uint64_t auto_headroom_mib = tp2_stage_a::auto_headroom_mib(weights_->world_size()) -
+    const uint64_t auto_headroom_mib = tp2_stage_a::auto_headroom_mib(weights_->world_size(), sort_slots) -
         (engram_.startup_spare_bytes ? uint64_t{engram_.startup_spare_bytes(cfg_.max_batch_tokens)} >> 20 : 0ULL);
     const uint64_t engram_later_bytes = engram_.startup_bytes ? uint64_t{engram_.startup_bytes(cfg_.max_batch_tokens)} : 0ULL;
     if (tp2_stage_a::is_tp2_avg_cap_auto(env_avg_cap)) {
@@ -2842,7 +2844,6 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
                      weights_->rank(), static_cast<unsigned long long>(ahead_bytes >> 20));
     }
 
-    const bool sort_slots = is_mode_a && ds41::page_kinds::switch_from_env(weights_->world_size()).experts();
     // The slabs below take nearly every free 2 MiB page of the node. The pages for what comes later are set aside first:
     // the staging slabs, the context memory that is not mapped yet and the buffers of the first requests.
     struct HeldPages {
@@ -2855,8 +2856,8 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         const auto     t0     = std::chrono::steady_clock::now();
         const uint64_t kv     = kv_pool_.vmm_state().reserved_va_bytes() - kv_pool_.vmm_state().physical_mapped_bytes();
         const uint64_t wanted = kv + aux_slots * slot_bytes + ahead_bytes + (first_use_mib << 20);
-        // Every page with a handle of its own needs a table. When the pages that hold_free() sorts have gone back, about 1 GiB is
-        // still missing for some seconds.
+        // Every page with a handle of its own needs a table. Slabs take about 1.3 % more memory than their
+        // size, 1.1 GiB on one Spark (measured on pages that hold_free() sorted).
         const uint64_t extra  = whole_pages + (sort_slots ? 1ULL << 30 : 0ULL) + wanted / ds41::page_kinds::kPageBytes * ds41::page_kinds::kHandleBytes;
         const size_t   held   = kv_pool_.vmm_hold_pages(static_cast<size_t>(tp2_stage_a::hold_bytes_above_floor(
             avail_mib, min_free_ram_mib_, total_resident_bytes + extra, planned_carveout_resident_bytes, wanted)));
