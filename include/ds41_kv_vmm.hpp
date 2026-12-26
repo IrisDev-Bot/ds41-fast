@@ -37,6 +37,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include "ds41_prefix_resume.hpp"
 #include <cstddef>
 #include <cstdint>

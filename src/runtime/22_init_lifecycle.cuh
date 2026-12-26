@@ -2834,6 +2834,8 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         // Mode A (`HybridCudaMallocHostNuma`): allocate one contiguous GPU resident slab per layer
         // (`caps[l] * resident_slot_bytes`), suballocating from GB10 Display Carve-Out FIRST when a layer
         // fits in remaining carve-out capacity, and falling back to standard `cudaMalloc` otherwise.
+        std::vector<ds41::page_kinds::Span> spans; // layers without a place in the carve-out
+        size_t range_bytes = 0u;
         for (uint32_t l = 0u; l < ds41::tp2::kNumLayers; ++l) {
             const uint64_t layer_bytes = static_cast<uint64_t>(caps[l]) * resident_slot_bytes;
             if (layer_bytes == 0ULL) continue;
@@ -2849,8 +2851,20 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
                 tp2_carveout_resident_bytes_  += layer_bytes;
                 continue;
             }
+            spans.push_back({range_bytes, static_cast<size_t>(layer_bytes), static_cast<int>(l)});
+            range_bytes += ds41::page_kinds::pages_for(static_cast<size_t>(layer_bytes)) * ds41::page_kinds::kPageBytes;
+        }
+        if (range_bytes != 0u && ds41::page_kinds::enabled(std::getenv("DS41_PAGE_KINDS"))) {
+            tp2_resident_range_ = ds41::page_kinds::alloc(range_bytes, spans, weights_->rank(), "expert slots");
+        }
+        for (const auto& span : spans) {
+            const auto l = static_cast<size_t>(span.layer);
+            if (tp2_resident_range_ != nullptr) {
+                tp2_resident_cuda_ptrs_[l] = static_cast<uint8_t*>(tp2_resident_range_) + span.at;
+                continue;
+            }
             void* dev_ptr = nullptr;
-            if (!check_cuda(cudaMalloc(&dev_ptr, static_cast<size_t>(layer_bytes)),
+            if (!check_cuda(cudaMalloc(&dev_ptr, span.bytes),
                             "Mode A resident cudaMalloc slab", err_out) ||
                 !dev_ptr) {
                 if (err_out && err_out->empty()) {
@@ -3344,7 +3358,7 @@ void Ds41Tp4Runtime::destroy_nvme_offload(bool preserve_gpu_bufs) noexcept {
     };
     for (uint32_t l = 0u; l < ds41::tp2::kNumLayers; ++l) {
         if (tp2_resident_cuda_ptrs_[l] != nullptr) {
-            if (!tp2_resident_from_carveout_[l] && !preserve_gpu_bufs) {
+            if (!tp2_resident_from_carveout_[l] && !preserve_gpu_bufs && tp2_resident_range_ == nullptr) {
                 (void)cudaFree(tp2_resident_cuda_ptrs_[l]);
             }
             tp2_resident_cuda_ptrs_[l]     = nullptr;
@@ -3354,6 +3368,8 @@ void Ds41Tp4Runtime::destroy_nvme_offload(bool preserve_gpu_bufs) noexcept {
             release_slab(tp2_resident_slabs_[l][k]);
         }
     }
+    if (tp2_resident_range_ != nullptr && !preserve_gpu_bufs) ds41::page_kinds::release(tp2_resident_range_);
+    tp2_resident_range_ = nullptr;
     tp2_carveout_resident_bytes_ = 0ULL;
     release_slab(tp2_staging_slab_);
     for (uint32_t b = 0u; b < ds41::tp2::kPrefillScratchBanks; ++b) {

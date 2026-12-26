@@ -1,5 +1,6 @@
 #pragma once
 #include "ds41_pack.h"
+#include "ds41_page_kinds.hpp"
 #include "ds41_tp2_experts_format.hpp"
 #include <algorithm>
 #include <array>
@@ -135,12 +136,19 @@ inline bool cut_block32_scales(const TensorBlock& b, uint64_t s_rows, uint64_t s
     return scales.size() == s.rows * s.cols;
 }
 
+// Device memory for `slab_` from another place than cudaMalloc. `spans`: what decode steps read, and in which layer.
+struct SlabMemory {
+    void* (*alloc)(size_t bytes, const std::vector<ds41::page_kinds::Span>& spans, int rank) = nullptr; // null: cudaMalloc then
+    void  (*release)(void* p) = nullptr;
+};
+
 struct PackLoadOptions {
     bool     use_o_direct          = true;
     uint32_t skip_section_mask     = 0u;   // bit (1u << SectionKind) to skip from slab_
     bool     verify_skipped_sha256 = true; // stream-verify SHA-256 of skipped sections at boot
     ExternalTensorSink* external_sink = nullptr; // single tensors to keep out of slab_
     TensorBlock (*block_of)(const TensorEntry& e, int rank, int world) noexcept = nullptr; // the part to keep in slab_
+    SlabMemory slab_memory{};
 };
 
 struct SectionSummary {
@@ -217,6 +225,8 @@ public:
     );
 
 private:
+    void drop_slab() noexcept;
+
     PackHeader hdr_{};
     std::vector<TensorEntry> entries_;
     std::vector<TensorBlock> blocks_;  // empty: every loaded tensor is whole; else one per entry
@@ -224,6 +234,7 @@ private:
     std::unordered_map<std::string, size_t> name_map_;
     uint8_t* slab_ = nullptr;
     bool slab_is_device_ = false;
+    void (*slab_release_)(void*) = nullptr; // null: cudaFree or free
     size_t payload_bytes_ = 0;
     double last_gb_s_ = 0.0;
     uint32_t skip_section_mask_ = 0u;

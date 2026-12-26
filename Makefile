@@ -45,7 +45,7 @@ $(BUILD)/libds41_mock.$(SHLIB_EXT): src/mock_engine.cpp $(BUILD)/host/src/ds41_g
 $(BUILD)/test_core: tests/test_core.cpp $(BUILD)/host/src/cpu_ref_layer.o include/ds41_config.h include/ds41_sampler.hpp include/ds41_kv_state.hpp include/ds41_spec.hpp include/ds41_sched.hpp include/ds41_cpu_ref.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_core.cpp $(BUILD)/host/src/cpu_ref_layer.o -o $@
 
-$(BUILD)/test_pack: tests/test_pack.cpp $(BUILD)/host/pack/pack_reader.o $(BUILD)/host/src/pack_vmm_loader.o $(BUILD)/host/src/cpu_ref_layer.o include/ds41_pack.h include/ds41_vmm_loader.hpp include/ds41_cpu_ref.hpp | $(BUILD)
+$(BUILD)/test_pack: tests/test_pack.cpp $(BUILD)/host/pack/pack_reader.o $(BUILD)/host/src/pack_vmm_loader.o $(BUILD)/host/src/cpu_ref_layer.o include/ds41_pack.h include/ds41_vmm_loader.hpp include/ds41_page_kinds.hpp include/ds41_cpu_ref.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_pack.cpp $(BUILD)/host/pack/pack_reader.o $(BUILD)/host/src/pack_vmm_loader.o $(BUILD)/host/src/cpu_ref_layer.o -o $@
 
 $(BUILD)/test_engram_uring_host: tests/test_engram_uring_host.cpp include/ds41_engram_uring.hpp include/ds41_engram_stall_log.hpp | $(BUILD)
@@ -722,6 +722,10 @@ $(BUILD)/test_l2pf_windows_host: tests/test_l2pf_windows_host.cpp include/ds41_l
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 test-host: $(BUILD)/test_l2pf_windows_host
+$(BUILD)/test_page_kinds_host: tests/test_page_kinds_host.cpp include/ds41_page_kinds.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+test-host: $(BUILD)/test_page_kinds_host
 $(BUILD)/test_m32_fast_host: tests/test_m32_fast_host.cpp include/ds41_decode_m32_fast.hpp include/ds41_c1_decode.hpp include/ds41_decode_fused.cuh include/ds41_decode_evict_first.hpp include/ds41_decode_moe_lpt.cuh include/ds41_moe_w2_geom.hpp include/ds41_sharded_reads.cuh include/ds41_config.h include/ds41_tp_layout.hpp src/runtime/25_attention.cuh | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
@@ -816,10 +820,10 @@ test-host: $(BUILD)/test_numeric_guard_host
 $(BUILD)/test_p42b_f4_ytree_host: tests/test_p42b_f4_ytree_host.cpp $(P41C_HEADERS) include/ds41_fork_wire.hpp include/ds41_c1_decode.hpp include/ds41_ctrl_fastpath.hpp include/ds41_decode_attn_swa.hpp include/ds41_c1_dinkelbach.hpp include/ds41_top16_bayes_weights.hpp include/ds41_ytree_cont.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
-$(BUILD)/test_v07_vision_host: tests/test_v07_vision_host.cpp $(BUILD)/host/vision/ds41_vision_loader.o $(BUILD)/host/src/pack_vmm_loader.o vision/ds41_vision.hpp vision/ds41_vision_cpu_ref.hpp include/ds41_vision_inject.hpp include/ds41_vision_tp.hpp include/ds41_vision_dp.hpp include/ds41_vision_vit_mma.hpp include/ds41_vision_job.hpp include/ds41_vmm_loader.hpp include/ds41_pack.h include/ds41_engram_prewarm.hpp include/ds41_engram_dedup.hpp include/ds41_engram_draft_prefetch.hpp include/ds41_startup_agree.hpp include/ds41_config.h | $(BUILD)
+$(BUILD)/test_v07_vision_host: tests/test_v07_vision_host.cpp $(BUILD)/host/vision/ds41_vision_loader.o $(BUILD)/host/src/pack_vmm_loader.o vision/ds41_vision.hpp vision/ds41_vision_cpu_ref.hpp include/ds41_vision_inject.hpp include/ds41_vision_tp.hpp include/ds41_vision_dp.hpp include/ds41_vision_vit_mma.hpp include/ds41_vision_job.hpp include/ds41_vmm_loader.hpp include/ds41_page_kinds.hpp include/ds41_pack.h include/ds41_engram_prewarm.hpp include/ds41_engram_dedup.hpp include/ds41_engram_draft_prefetch.hpp include/ds41_startup_agree.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_v07_vision_host.cpp $(BUILD)/host/vision/ds41_vision_loader.o $(BUILD)/host/src/pack_vmm_loader.o -lpthread -o $@
 
-$(BUILD)/test_vision_tp_host: tests/test_vision_tp_host.cpp src/engine/04_net_helpers.cuh $(BUILD)/host/vision/ds41_vision_loader.o $(BUILD)/host/src/pack_vmm_loader.o vision/ds41_vision.hpp vision/ds41_vision_cpu_ref.hpp include/ds41_vision_inject.hpp include/ds41_vision_tp.hpp include/ds41_vision_dp.hpp include/ds41_vision_vit_mma.hpp include/ds41_vision_job.hpp include/ds41_vision_roce_bcast.hpp include/ds41_gpu_direct_ring.hpp include/ds41_vmm_loader.hpp include/ds41_pack.h include/ds41_engram_prewarm.hpp include/ds41_startup_agree.hpp include/ds41_config.h | $(BUILD)
+$(BUILD)/test_vision_tp_host: tests/test_vision_tp_host.cpp src/engine/04_net_helpers.cuh $(BUILD)/host/vision/ds41_vision_loader.o $(BUILD)/host/src/pack_vmm_loader.o vision/ds41_vision.hpp vision/ds41_vision_cpu_ref.hpp include/ds41_vision_inject.hpp include/ds41_vision_tp.hpp include/ds41_vision_dp.hpp include/ds41_vision_vit_mma.hpp include/ds41_vision_job.hpp include/ds41_vision_roce_bcast.hpp include/ds41_gpu_direct_ring.hpp include/ds41_vmm_loader.hpp include/ds41_page_kinds.hpp include/ds41_pack.h include/ds41_engram_prewarm.hpp include/ds41_startup_agree.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_vision_tp_host.cpp $(BUILD)/host/vision/ds41_vision_loader.o $(BUILD)/host/src/pack_vmm_loader.o -lpthread -o $@
 
 $(BUILD)/test_vision_vit_mma_host: tests/test_vision_vit_mma_host.cpp include/ds41_fast.h include/ds41_vision_vit_mma.hpp include/ds41_vision_inject.hpp include/ds41_vision_tp.hpp include/ds41_vision_dp.hpp include/ds41_startup_agree.hpp include/ds41_config.h | $(BUILD)
@@ -992,7 +996,7 @@ $(BUILD)/test_tp2_layout_host: tests/test_tp2_layout_host.cpp include/ds41_inlin
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 # Writes packs of 250 MB to $TMPDIR and removes them.
-$(BUILD)/test_attn_shard_load_host: tests/test_attn_shard_load_host.cpp $(BUILD)/host/src/pack_vmm_loader.o include/ds41_attn_shard_load.hpp include/ds41_vmm_loader.hpp include/ds41_pack.h include/ds41_tp_layout.hpp include/ds41_tp_weight_check.hpp include/ds41_config.h | $(BUILD)
+$(BUILD)/test_attn_shard_load_host: tests/test_attn_shard_load_host.cpp $(BUILD)/host/src/pack_vmm_loader.o include/ds41_attn_shard_load.hpp include/ds41_vmm_loader.hpp include/ds41_page_kinds.hpp include/ds41_pack.h include/ds41_tp_layout.hpp include/ds41_tp_weight_check.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< $(BUILD)/host/src/pack_vmm_loader.o -o $@
 
 $(BUILD)/test_tp2_ring_host: tests/test_tp2_ring_host.cpp $(BUILD)/host/src/gpu_direct_ring.o include/ds41_gpu_direct_ring.hpp include/ds41_sharded_reads.cuh include/ds41_config.h | $(BUILD)
@@ -1004,7 +1008,7 @@ $(BUILD)/test_tp2_kernels_host: tests/test_tp2_kernels_host.cpp include/ds41_tp2
 $(BUILD)/test_tp2_nvme_cache_host: tests/test_tp2_nvme_cache_host.cpp $(BUILD)/host/src/tp2_expert_offload.o include/ds41_tp2_dynamic_k.hpp include/ds41_tp2_expert_cache.hpp include/ds41_tp2_nvme_proxy.hpp include/ds41_tp2_nvme_uring.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread $< $(BUILD)/host/src/tp2_expert_offload.o -o $@
 
-$(BUILD)/test_tp2_budget_and_plan_host: tests/test_tp2_budget_and_plan_host.cpp $(BUILD)/host/src/pack_vmm_loader.o include/ds41_tp2_kv_loan.hpp include/ds41_tp2_memory_budget.hpp include/ds41_tp2_prefill_plan.hpp include/ds41_vmm_loader.hpp include/ds41_config.h | $(BUILD)
+$(BUILD)/test_tp2_budget_and_plan_host: tests/test_tp2_budget_and_plan_host.cpp $(BUILD)/host/src/pack_vmm_loader.o include/ds41_tp2_kv_loan.hpp include/ds41_tp2_memory_budget.hpp include/ds41_tp2_prefill_plan.hpp include/ds41_vmm_loader.hpp include/ds41_page_kinds.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread $< $(BUILD)/host/src/pack_vmm_loader.o -o $@
 
 $(BUILD)/test_tp2_stage_a_runtime_host: tests/test_tp2_stage_a_runtime_host.cpp $(BUILD)/host/src/tp2_expert_offload.o include/ds41_tp4_runtime.hpp include/ds41_startup_agree.hpp include/ds41_tp2_experts_format.hpp include/ds41_tp2_doorbell_abi.hpp include/ds41_tp2_expert_cache.hpp include/ds41_tp2_memory_budget.hpp include/ds41_tp2_nvme_uring.hpp include/ds41_tp2_nvme_proxy.hpp include/ds41_config.h | $(BUILD)
@@ -1013,7 +1017,7 @@ $(BUILD)/test_tp2_stage_a_runtime_host: tests/test_tp2_stage_a_runtime_host.cpp 
 $(BUILD)/test_tp2_stage_a_engine_host: tests/test_tp2_stage_a_engine_host.cpp include/ds41_startup_agree.hpp include/ds41_tp2_dynamic_k.hpp include/ds41_tp2_experts_format.hpp include/ds41_tp2_memory_budget.hpp include/ds41_tp_layout.hpp include/ds41_tp_policy.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
-$(BUILD)/test_tp2_w1_memory_host: tests/test_tp2_w1_memory_host.cpp $(BUILD)/host/src/gb10_display_carveout.o $(BUILD)/host/src/vision_nvme_offload.o $(BUILD)/host/src/pack_vmm_loader.o include/ds41_gb10_display_carveout.hpp include/ds41_packed_bf16.hpp include/ds41_tp2_expert_cache.hpp include/ds41_tp2_memory_budget.hpp include/ds41_vision_nvme_offload.hpp include/ds41_vmm_loader.hpp include/ds41_config.h | $(BUILD)
+$(BUILD)/test_tp2_w1_memory_host: tests/test_tp2_w1_memory_host.cpp $(BUILD)/host/src/gb10_display_carveout.o $(BUILD)/host/src/vision_nvme_offload.o $(BUILD)/host/src/pack_vmm_loader.o include/ds41_gb10_display_carveout.hpp include/ds41_packed_bf16.hpp include/ds41_tp2_expert_cache.hpp include/ds41_tp2_memory_budget.hpp include/ds41_vision_nvme_offload.hpp include/ds41_vmm_loader.hpp include/ds41_page_kinds.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread $< $(BUILD)/host/src/gb10_display_carveout.o $(BUILD)/host/src/vision_nvme_offload.o $(BUILD)/host/src/pack_vmm_loader.o -ldl -o $@
 
 $(BUILD)/test_tp2_w2_nvme_engram_host: tests/test_tp2_w2_nvme_engram_host.cpp $(BUILD)/host/src/tp2_expert_offload.o include/ds41_engram_hot_cache.hpp include/ds41_engram_rowcache_4way.hpp include/ds41_engram_uring.hpp include/ds41_tp2_cross_layer_lookahead.hpp include/ds41_tp2_doorbell_abi.hpp include/ds41_tp2_nvme_proxy.hpp include/ds41_tp2_nvme_uring.hpp include/ds41_tp2_split_moe.cuh include/ds41_config.h | $(BUILD)
@@ -1077,10 +1081,10 @@ $(BUILD)/gen/embed_stage_host.inc: src/runtime/22b_embed_stage.cuh
 	sed 's/<<<\(.*\)>>>(/.launch(\1)(/' $< > $@.tmp && mv $@.tmp $@
 
 # Writes one full-size table (1.3 GB) to $TMPDIR and removes it.
-$(BUILD)/test_waveD_embed_offload_host: tests/test_waveD_embed_offload_host.cpp $(BUILD)/gen/embed_stage_host.inc $(BUILD)/host/src/pack_vmm_loader.o include/ds41_embed_nvme_cache.hpp include/ds41_engram_uring.hpp include/ds41_nvme_offload_spec.hpp include/ds41_vmm_loader.hpp include/ds41_config.h | $(BUILD)
+$(BUILD)/test_waveD_embed_offload_host: tests/test_waveD_embed_offload_host.cpp $(BUILD)/gen/embed_stage_host.inc $(BUILD)/host/src/pack_vmm_loader.o include/ds41_embed_nvme_cache.hpp include/ds41_engram_uring.hpp include/ds41_nvme_offload_spec.hpp include/ds41_vmm_loader.hpp include/ds41_page_kinds.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -I$(BUILD)/gen -pthread $< $(BUILD)/host/src/pack_vmm_loader.o -o $@
 
-DSPARK_EXPERT_STORE_HEADERS := include/ds41_dspark_expert_cache.hpp include/ds41_dspark_expert_store.hpp include/ds41_embed_nvme_cache.hpp include/ds41_engram_uring.hpp include/ds41_tp2_nvme_uring.hpp include/ds41_vmm_loader.hpp include/ds41_pack.h include/ds41_config.h
+DSPARK_EXPERT_STORE_HEADERS := include/ds41_dspark_expert_cache.hpp include/ds41_dspark_expert_store.hpp include/ds41_embed_nvme_cache.hpp include/ds41_engram_uring.hpp include/ds41_tp2_nvme_uring.hpp include/ds41_vmm_loader.hpp include/ds41_page_kinds.hpp include/ds41_pack.h include/ds41_config.h
 $(BUILD)/test_dspark_expert_store_host: tests/test_dspark_expert_store_host.cpp $(BUILD)/host/src/pack_vmm_loader.o $(BUILD)/host/src/tp2_expert_offload.o $(DSPARK_EXPERT_STORE_HEADERS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread $< $(BUILD)/host/src/pack_vmm_loader.o $(BUILD)/host/src/tp2_expert_offload.o -o $@
 
@@ -1327,6 +1331,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_dspark_adapt_blk_host $(BUILD)/test_
 	./$(BUILD)/test_p41f_attn_router_host
 	./$(BUILD)/test_p41a_ring_wait_host
 	./$(BUILD)/test_l2pf_windows_host
+	./$(BUILD)/test_page_kinds_host
 	./$(BUILD)/test_m32_fast_host
 	./$(BUILD)/test_m192_fast_host
 	./$(BUILD)/test_decode_evict_first_host
@@ -1401,10 +1406,10 @@ $(ASAN_BUILD)/test_glp_and_embed_host: tests/test_glp_and_embed_host.cpp $(ASAN_
 $(ASAN_BUILD)/test_dual_glp_host: $(DUAL_GLP_HOST_DEPS) $(ASAN_BUILD)/host/src/mock_engine.o $(ASAN_BUILD)/host/src/ds41_glp.o | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) -pthread tests/test_dual_glp_host.cpp $(ASAN_BUILD)/host/src/mock_engine.o $(ASAN_BUILD)/host/src/ds41_glp.o -o $@
 
-$(ASAN_BUILD)/test_v07_vision_host: tests/test_v07_vision_host.cpp $(ASAN_BUILD)/host/vision/ds41_vision_loader.o $(ASAN_BUILD)/host/src/pack_vmm_loader.o vision/ds41_vision.hpp vision/ds41_vision_cpu_ref.hpp include/ds41_vision_inject.hpp include/ds41_vision_tp.hpp include/ds41_vision_dp.hpp include/ds41_vision_vit_mma.hpp include/ds41_vision_job.hpp include/ds41_vmm_loader.hpp include/ds41_pack.h include/ds41_engram_prewarm.hpp include/ds41_engram_dedup.hpp include/ds41_engram_draft_prefetch.hpp include/ds41_startup_agree.hpp include/ds41_config.h | $(ASAN_BUILD)
+$(ASAN_BUILD)/test_v07_vision_host: tests/test_v07_vision_host.cpp $(ASAN_BUILD)/host/vision/ds41_vision_loader.o $(ASAN_BUILD)/host/src/pack_vmm_loader.o vision/ds41_vision.hpp vision/ds41_vision_cpu_ref.hpp include/ds41_vision_inject.hpp include/ds41_vision_tp.hpp include/ds41_vision_dp.hpp include/ds41_vision_vit_mma.hpp include/ds41_vision_job.hpp include/ds41_vmm_loader.hpp include/ds41_page_kinds.hpp include/ds41_pack.h include/ds41_engram_prewarm.hpp include/ds41_engram_dedup.hpp include/ds41_engram_draft_prefetch.hpp include/ds41_startup_agree.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_v07_vision_host.cpp $(ASAN_BUILD)/host/vision/ds41_vision_loader.o $(ASAN_BUILD)/host/src/pack_vmm_loader.o -lpthread -o $@
 
-$(ASAN_BUILD)/test_vision_tp_host: tests/test_vision_tp_host.cpp src/engine/04_net_helpers.cuh $(ASAN_BUILD)/host/vision/ds41_vision_loader.o $(ASAN_BUILD)/host/src/pack_vmm_loader.o vision/ds41_vision.hpp vision/ds41_vision_cpu_ref.hpp include/ds41_vision_inject.hpp include/ds41_vision_tp.hpp include/ds41_vision_dp.hpp include/ds41_vision_vit_mma.hpp include/ds41_vision_job.hpp include/ds41_vision_roce_bcast.hpp include/ds41_gpu_direct_ring.hpp include/ds41_vmm_loader.hpp include/ds41_pack.h include/ds41_engram_prewarm.hpp include/ds41_startup_agree.hpp include/ds41_config.h | $(ASAN_BUILD)
+$(ASAN_BUILD)/test_vision_tp_host: tests/test_vision_tp_host.cpp src/engine/04_net_helpers.cuh $(ASAN_BUILD)/host/vision/ds41_vision_loader.o $(ASAN_BUILD)/host/src/pack_vmm_loader.o vision/ds41_vision.hpp vision/ds41_vision_cpu_ref.hpp include/ds41_vision_inject.hpp include/ds41_vision_tp.hpp include/ds41_vision_dp.hpp include/ds41_vision_vit_mma.hpp include/ds41_vision_job.hpp include/ds41_vision_roce_bcast.hpp include/ds41_gpu_direct_ring.hpp include/ds41_vmm_loader.hpp include/ds41_page_kinds.hpp include/ds41_pack.h include/ds41_engram_prewarm.hpp include/ds41_startup_agree.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_vision_tp_host.cpp $(ASAN_BUILD)/host/vision/ds41_vision_loader.o $(ASAN_BUILD)/host/src/pack_vmm_loader.o -lpthread -o $@
 
 $(ASAN_BUILD)/test_vision_vit_mma_host: tests/test_vision_vit_mma_host.cpp include/ds41_fast.h include/ds41_vision_vit_mma.hpp include/ds41_vision_inject.hpp include/ds41_vision_tp.hpp include/ds41_vision_dp.hpp include/ds41_startup_agree.hpp include/ds41_config.h | $(ASAN_BUILD)
@@ -1518,6 +1523,8 @@ $(ASAN_BUILD)/test_engram_queue_lookahead_host: $(ENGRAM_QUEUE_LOOKAHEAD_HOST_DE
 
 $(ASAN_BUILD)/test_l2pf_windows_host: tests/test_l2pf_windows_host.cpp include/ds41_l2pf_windows.hpp include/ds41_dspark_wait_l2pf.hpp include/ds41_sharded_reads.cuh include/ds41_tp_policy.hpp include/ds41_early_work.hpp include/ds41_tp_layout.hpp include/ds41_router_l2_prefetch.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_l2pf_windows_host.cpp -o $@
+$(ASAN_BUILD)/test_page_kinds_host: tests/test_page_kinds_host.cpp include/ds41_page_kinds.hpp | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) tests/test_page_kinds_host.cpp -o $@
 $(ASAN_BUILD)/test_m32_fast_host: tests/test_m32_fast_host.cpp include/ds41_decode_m32_fast.hpp include/ds41_c1_decode.hpp include/ds41_decode_fused.cuh include/ds41_decode_evict_first.hpp include/ds41_decode_moe_lpt.cuh include/ds41_moe_w2_geom.hpp include/ds41_sharded_reads.cuh include/ds41_config.h include/ds41_tp_layout.hpp src/runtime/25_attention.cuh | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_m32_fast_host.cpp -o $@
 $(ASAN_BUILD)/test_engram_draft_lanes_host: $(DRAFT_LANES_DEPS) | $(ASAN_BUILD)
@@ -1645,7 +1652,7 @@ $(ASAN_BUILD)/test_tp2_kernels_host: tests/test_tp2_kernels_host.cpp include/ds4
 $(ASAN_BUILD)/test_tp2_nvme_cache_host: tests/test_tp2_nvme_cache_host.cpp $(ASAN_BUILD)/host/src/tp2_expert_offload.o include/ds41_tp2_dynamic_k.hpp include/ds41_tp2_expert_cache.hpp include/ds41_tp2_nvme_proxy.hpp include/ds41_tp2_nvme_uring.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) -pthread $< $(ASAN_BUILD)/host/src/tp2_expert_offload.o -o $@
 
-$(ASAN_BUILD)/test_tp2_budget_and_plan_host: tests/test_tp2_budget_and_plan_host.cpp $(ASAN_BUILD)/host/src/pack_vmm_loader.o include/ds41_tp2_kv_loan.hpp include/ds41_tp2_memory_budget.hpp include/ds41_tp2_prefill_plan.hpp include/ds41_vmm_loader.hpp include/ds41_config.h | $(ASAN_BUILD)
+$(ASAN_BUILD)/test_tp2_budget_and_plan_host: tests/test_tp2_budget_and_plan_host.cpp $(ASAN_BUILD)/host/src/pack_vmm_loader.o include/ds41_tp2_kv_loan.hpp include/ds41_tp2_memory_budget.hpp include/ds41_tp2_prefill_plan.hpp include/ds41_vmm_loader.hpp include/ds41_page_kinds.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) -pthread $< $(ASAN_BUILD)/host/src/pack_vmm_loader.o -o $@
 
 $(ASAN_BUILD)/test_tp2_stage_a_runtime_host: tests/test_tp2_stage_a_runtime_host.cpp $(ASAN_BUILD)/host/src/tp2_expert_offload.o include/ds41_tp4_runtime.hpp include/ds41_startup_agree.hpp include/ds41_tp2_experts_format.hpp include/ds41_tp2_doorbell_abi.hpp include/ds41_tp2_expert_cache.hpp include/ds41_tp2_memory_budget.hpp include/ds41_tp2_nvme_uring.hpp include/ds41_tp2_nvme_proxy.hpp include/ds41_config.h | $(ASAN_BUILD)
@@ -1654,7 +1661,7 @@ $(ASAN_BUILD)/test_tp2_stage_a_runtime_host: tests/test_tp2_stage_a_runtime_host
 $(ASAN_BUILD)/test_tp2_stage_a_engine_host: tests/test_tp2_stage_a_engine_host.cpp include/ds41_startup_agree.hpp include/ds41_tp2_dynamic_k.hpp include/ds41_tp2_experts_format.hpp include/ds41_tp2_memory_budget.hpp include/ds41_tp_layout.hpp include/ds41_tp_policy.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) $< -o $@
 
-$(ASAN_BUILD)/test_tp2_w1_memory_host: tests/test_tp2_w1_memory_host.cpp $(ASAN_BUILD)/host/src/gb10_display_carveout.o $(ASAN_BUILD)/host/src/vision_nvme_offload.o $(ASAN_BUILD)/host/src/pack_vmm_loader.o include/ds41_gb10_display_carveout.hpp include/ds41_packed_bf16.hpp include/ds41_tp2_expert_cache.hpp include/ds41_tp2_memory_budget.hpp include/ds41_vision_nvme_offload.hpp include/ds41_vmm_loader.hpp include/ds41_config.h | $(ASAN_BUILD)
+$(ASAN_BUILD)/test_tp2_w1_memory_host: tests/test_tp2_w1_memory_host.cpp $(ASAN_BUILD)/host/src/gb10_display_carveout.o $(ASAN_BUILD)/host/src/vision_nvme_offload.o $(ASAN_BUILD)/host/src/pack_vmm_loader.o include/ds41_gb10_display_carveout.hpp include/ds41_packed_bf16.hpp include/ds41_tp2_expert_cache.hpp include/ds41_tp2_memory_budget.hpp include/ds41_vision_nvme_offload.hpp include/ds41_vmm_loader.hpp include/ds41_page_kinds.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) -pthread $< $(ASAN_BUILD)/host/src/gb10_display_carveout.o $(ASAN_BUILD)/host/src/vision_nvme_offload.o $(ASAN_BUILD)/host/src/pack_vmm_loader.o -ldl -o $@
 
 $(ASAN_BUILD)/test_tp2_w2_nvme_engram_host: tests/test_tp2_w2_nvme_engram_host.cpp $(ASAN_BUILD)/host/src/tp2_expert_offload.o include/ds41_engram_hot_cache.hpp include/ds41_engram_rowcache_4way.hpp include/ds41_engram_uring.hpp include/ds41_tp2_cross_layer_lookahead.hpp include/ds41_tp2_doorbell_abi.hpp include/ds41_tp2_nvme_proxy.hpp include/ds41_tp2_nvme_uring.hpp include/ds41_tp2_split_moe.cuh include/ds41_config.h | $(ASAN_BUILD)
@@ -1762,6 +1769,7 @@ ASAN_BINS := \
 	$(ASAN_BUILD)/test_mhc_side_stream_host \
 	$(ASAN_BUILD)/test_mhc_sharded_host \
 	$(ASAN_BUILD)/test_l2pf_windows_host \
+	$(ASAN_BUILD)/test_page_kinds_host \
 	$(ASAN_BUILD)/test_m32_fast_host \
 	$(ASAN_BUILD)/test_m192_fast_host \
 	$(ASAN_BUILD)/test_engram_stall_host \
@@ -1993,7 +2001,7 @@ LIB_CUDA_DEFS := -DDS41_CUDA_MALLOC_SLAB=1 -DDS41_USE_CUDART=1 -DDS41_ENABLE_CUD
 ifeq ($(strip $(PREFIX_RESUME_VALIDATION)),1)
   LIB_CUDA_DEFS += -DDS41_PREFIX_RESUME_VALIDATION=1
 endif
-LIB_CUDA_OBJS := $(BUILD)/ds41_engine.o $(BUILD)/ds41_tp4_runtime.o $(BUILD)/pack_vmm_loader.o $(BUILD)/tp2_expert_offload.o $(BUILD)/gb10_display_carveout.o $(BUILD)/vision_nvme_offload.o $(BUILD)/ds41_glp.o $(BUILD)/rdma_direct4.o $(BUILD)/gpu_direct_ring.o $(BUILD)/ds41_vision_loader.o $(BUILD)/ds41_vision_kernels.o
+LIB_CUDA_OBJS := $(BUILD)/ds41_engine.o $(BUILD)/ds41_tp4_runtime.o $(BUILD)/ds41_page_kinds.o $(BUILD)/pack_vmm_loader.o $(BUILD)/tp2_expert_offload.o $(BUILD)/gb10_display_carveout.o $(BUILD)/vision_nvme_offload.o $(BUILD)/ds41_glp.o $(BUILD)/rdma_direct4.o $(BUILD)/gpu_direct_ring.o $(BUILD)/ds41_vision_loader.o $(BUILD)/ds41_vision_kernels.o
 
 # Optional dgx-spark-networking (sparknet) native C/CUDA transport (strict opt-in; pass SPARKNET_DIR=/path/to/dgx-spark-networking).
 SPARKNET_DIR ?=
@@ -2086,8 +2094,8 @@ test-mhc-sharded-gpu: $(BUILD)/test_mhc_sharded_gpu
 	./$<
 
 .PHONY: test-early-work-gpu
-$(BUILD)/test_early_work_gpu: tests/test_early_work_gpu.cu $(BUILD)/ds41_tp4_runtime.o $(BUILD)/tp2_expert_offload.o $(LIB_CUDA_HDRS) | $(BUILD)
-	$(NVCC) $(NVCC_FLAGS) tests/test_early_work_gpu.cu $(BUILD)/ds41_tp4_runtime.o $(BUILD)/tp2_expert_offload.o src/pack_vmm_loader.cpp src/ds41_glp.cpp -lcuda -lpthread -ldl -o $@
+$(BUILD)/test_early_work_gpu: tests/test_early_work_gpu.cu $(BUILD)/ds41_tp4_runtime.o $(BUILD)/ds41_page_kinds.o $(BUILD)/tp2_expert_offload.o $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) tests/test_early_work_gpu.cu $(BUILD)/ds41_tp4_runtime.o $(BUILD)/ds41_page_kinds.o $(BUILD)/tp2_expert_offload.o src/pack_vmm_loader.cpp src/ds41_glp.cpp -lcuda -lpthread -ldl -o $@
 
 # EARLY_WORK_PACK: a rank 0 pack with DSpark weights.
 test-early-work-gpu: $(BUILD)/test_early_work_gpu
@@ -2100,9 +2108,17 @@ $(BUILD)/test_l2pf_windows_gpu: tests/test_l2pf_windows_gpu.cu $(LIB_CUDA_HDRS) 
 test-l2pf-windows-gpu: $(BUILD)/test_l2pf_windows_gpu
 	./$<
 
+# DS41_PAGE_KINDS on one GB10: bytes, speed of one kind against both, memory given back. PAGE_KINDS_ARGS="--gib 90" for a real size.
+.PHONY: test-page-kinds-gpu
+$(BUILD)/test_page_kinds_gpu: tests/test_page_kinds_gpu.cu $(BUILD)/ds41_page_kinds.o $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $< $(BUILD)/ds41_page_kinds.o -lcuda -o $@
+
+test-page-kinds-gpu: $(BUILD)/test_page_kinds_gpu
+	./$< $(PAGE_KINDS_ARGS)
+
 # Compiles the runtime TU into the test; the other library objects satisfy its host references.
 .PHONY: test-numeric-quarantine-gpu
-QUARANTINE_GPU_OBJS := $(BUILD)/pack_vmm_loader.o $(BUILD)/tp2_expert_offload.o $(BUILD)/gb10_display_carveout.o $(BUILD)/ds41_glp.o $(BUILD)/rdma_direct4.o $(BUILD)/gpu_direct_ring.o
+QUARANTINE_GPU_OBJS := $(BUILD)/ds41_page_kinds.o $(BUILD)/pack_vmm_loader.o $(BUILD)/tp2_expert_offload.o $(BUILD)/gb10_display_carveout.o $(BUILD)/ds41_glp.o $(BUILD)/rdma_direct4.o $(BUILD)/gpu_direct_ring.o
 $(BUILD)/test_numeric_quarantine_gpu: tests/test_numeric_quarantine_gpu.cu $(QUARANTINE_GPU_OBJS) $(wildcard src/runtime/*.cuh) $(LIB_CUDA_HDRS) | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) $(QUARANTINE_GPU_DEFS) $< $(QUARANTINE_GPU_OBJS) -libverbs -lcuda -lpthread -ldl -o $@
 
@@ -2113,7 +2129,7 @@ test-numeric-quarantine-gpu: $(BUILD)/test_numeric_quarantine_gpu
 # MINV_ARGS, MINV_PACK, MINV_TOKENS and MINV_GLP are described in the test.
 .PHONY: test-prefill-m-invariance-gpu
 MINV_ARGS ?= 26166,30243 24097,-20992,26166,30243
-MINV_OBJS := $(BUILD)/ds41_tp4_runtime.o $(BUILD)/pack_vmm_loader.o $(BUILD)/tp2_expert_offload.o $(BUILD)/ds41_glp.o
+MINV_OBJS := $(BUILD)/ds41_tp4_runtime.o $(BUILD)/ds41_page_kinds.o $(BUILD)/pack_vmm_loader.o $(BUILD)/tp2_expert_offload.o $(BUILD)/ds41_glp.o
 $(BUILD)/test_prefill_m_invariance_gpu: tests/test_prefill_m_invariance_gpu.cu tests/test_p24b_ced_tail_gpu.cu tests/prefill_mock_agreement.hpp $(MINV_OBJS) $(LIB_CUDA_HDRS) | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) -DDS41_TEST_HOOKS=1 -Itests $< $(MINV_OBJS) -lcuda -lpthread -ldl -o $@
 

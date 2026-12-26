@@ -5940,6 +5940,7 @@ private:
     ds41::tp2::PoolBackingMode                   tp2_pool_mode_ = ds41::tp2::PoolBackingMode::HybridCudaMallocHostNuma;
     std::array<uint8_t*, kNumLayers>             tp2_resident_cuda_ptrs_{};
     std::array<bool, kNumLayers>                 tp2_resident_from_carveout_{};
+    void*                                        tp2_resident_range_ = nullptr; // DS41_PAGE_KINDS: holds the slabs of all layers
     ds41::gb10_carveout::Gb10DisplayCarveoutPool tp2_display_carveout_{};
     bool                                         tp2_carveout_probed_         = false;
     uint64_t                                     tp2_carveout_resident_bytes_ = 0ULL;
