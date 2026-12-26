@@ -685,13 +685,12 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 int parsed = std::atoi(ec);
                 if (parsed >= 64 && parsed <= ds41::runtime::kMaxPrefillChunk) env_chunk = parsed;
             }
-            // The scratch buffers get room for the chunks of the long rule. DS41_PREFIX_RESUME=1 needs full chunks, and so do
-            // the pairs of DS41_TP2_PREFILL_LAYER_MAJOR.
+            // The scratch buffers get room for the chunks of the long rule, on all ranks or on none.
             int32_t long_rows = ds41::prefill_long_rows(std::getenv("DS41_PREFILL_LONG_ROWS"), static_cast<int>(cfg->world_size), env_chunk);
             const bool long_asked = long_rows > 0;
             if (long_rows > fcfg.max_model_len || eng->tp4_weights.tp2_experts_bin_path().empty() ||
-                eng->prefix_resume_level == ds41::prefix_resume::kLevelStrict || ds41::runtime::Ds41Tp4Runtime::tp2_layer_major_asked() ||
-                !ds41::prefix_resume::settings_allow_one_class(static_cast<int>(cfg->world_size))) {
+                start_layer != 0 || end_layer != ds41::kNumLayers || !eng->cluster.sp_prefill_enabled() ||
+                ds41::long_chunk_blocker() != nullptr) {
                 long_rows = 0;
             }
             // Enforce configured free-RAM floor when > 8192 superbatch is requested
@@ -711,6 +710,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                         env_chunk = 8192;
                         long_rows = 0;
                     }
+                } else {
+                    long_rows = 0; // nobody knows whether they fit
                 }
             }
             // Each rank looked at its own memory. A chunk needs the same rows on every rank.
@@ -761,9 +762,11 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             if (long_asked) {
                 const bool same_bits = eng->tp4_runtime.micro_cont_runtime_ready() && ds41::prefix_resume::one_class(prefix_dispatch_thresholds(eng.get()));
                 eng->prefill_chunks.long_rows = same_bits ? long_rows : 0;
-                std::fprintf(stderr, "[ds41_engine] rank=%u DS41_PREFILL_LONG_ROWS=%d%s\n", cfg->rank, eng->prefill_chunks.long_rows,
-                             eng->prefill_chunks.long_rows > 0 ? "" : !same_bits ? " (off: chunks of other sizes would round differently with these settings)"
-                             : " (off on one of the ranks: too little free memory, no expert file, DS41_PREFIX_RESUME=1 or DS41_TP2_PREFILL_LAYER_MAJOR=1)");
+                const char* const blocker = ds41::long_chunk_blocker();
+                std::fprintf(stderr, "[ds41_engine] rank=%u DS41_PREFILL_LONG_ROWS=%d%s%s\n", cfg->rank, eng->prefill_chunks.long_rows,
+                             eng->prefill_chunks.long_rows > 0 ? "" : blocker ? ", needs the shipped value of "
+                             : " (off on one of the ranks: another setting than shipped, too little free memory or no expert file)",
+                             eng->prefill_chunks.long_rows > 0 || !blocker ? "" : blocker);
             }
             if (eng->glp_file.enabled) {
                 std::string glp_rt_err;

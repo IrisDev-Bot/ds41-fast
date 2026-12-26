@@ -150,17 +150,6 @@ inline constexpr bool one_class(const DispatchThresholds& th) noexcept {
     return std::max({th.sp_min_m, th.pp_min_m, th.kernel_min_m}) <= kDefaultClassMinRows;
 }
 
-// Can one_class() and micro_cont_supported() hold with these settings? For decisions before the runtime starts, which says
-// for certain. `world` > 1.
-inline bool settings_allow_one_class(int world) noexcept {
-    const auto on = [](const char* name) noexcept {
-        const char* e = std::getenv(name);
-        return !e || e[0] == '\0' || std::atoi(e) != 0;
-    };
-    return on("DS41_BATCH_INVARIANT_EXACT") && on("DS41_SP_PREFILL") && on("DS41_CED_PREFILL") && on("DS41_CED_EXACT_TRIM") &&
-           one_class(with_class_min({sp_min_rows_from_env(/*binv=*/true, world)}, class_min_override_from_env()));
-}
-
 // Smallest chunk in the class of a full chunk of `chunk` rows (for the startup log).
 inline constexpr int32_t class_min_rows(int32_t chunk, const DispatchThresholds& th) noexcept {
     int32_t lo = kBinvSmallMaxM + 1;

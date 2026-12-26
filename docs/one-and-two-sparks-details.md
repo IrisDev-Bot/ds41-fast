@@ -304,13 +304,13 @@ In the second half of the model, each layer needs fewer tokens of a prompt than 
 
 Two Sparks · `DS41_PREFILL_EVEN_ROWS=10240` · on
 
-A prompt that would end in a short chunk is cut into even ones, for example 24K tokens into 12K + 12K instead of 16K + 8K, with the same output bits; with a last chunk of 2K to 7K tokens the time to the first token fell by 4 to 6 %, for example from 6.45 to 6.09&nbsp;s at 34,817 tokens and from 4.81 to 4.59&nbsp;s at 23,599.
+A prompt that would end in a short chunk is cut into even ones, for example 24K tokens into 12K + 12K instead of 16K + 8K, with the same output bits; with a last chunk of 2K to 7K tokens the time to the first token fell by 4 to 6 %, for example from 6.45 to 6.09&nbsp;s at 34,817 tokens and from 4.81 to 4.59&nbsp;s at 23,599. Both were measured without the longer chunks below (`DS41_PREFILL_LONG_ROWS=0`); a prompt of 34,817 tokens that runs alone now takes those.
 
 ### One chunk less
 
 Two Sparks · `DS41_PREFILL_LONG_ROWS=18432` · on
 
-Every chunk of a prompt reads the experts again. If chunks of up to 18,432 instead of 16,384 tokens save one chunk, the prompt takes them, for example 17K + 17K for 34K tokens instead of three chunks. Same output bits. Measured at 2,200&nbsp;MHz, seconds to the first token:
+Every chunk of a prompt reads the experts again. If chunks of up to 18,432 instead of 16,384 tokens save a chunk, a prompt that runs alone takes them, for example 17K + 17K for 34K tokens instead of three chunks. Same output bits. Measured at 2,200&nbsp;MHz, seconds to the first token:
 
 | New tokens | `0` | `18432` | |
 | ---: | ---: | ---: | ---: |

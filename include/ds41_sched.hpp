@@ -390,6 +390,29 @@ inline int32_t prefill_long_rows(const char* v, int world_size, int32_t chunk) n
     return most > chunk ? most : 0;
 }
 
+// Longer chunks run only with the shipped value of every setting that they rest on, unset or written out. The first three
+// lines let a row get the same bits in chunks of all lengths, the fourth keeps the buffers as small as they were measured,
+// the last needs full chunks. Known before the ranks agree on the size, so nobody makes room for chunks that never come.
+struct LongChunkSetting {
+    const char* name;
+    const char* shipped; // with two nodes
+};
+inline constexpr LongChunkSetting kLongChunkSettings[] = {
+    {"DS41_BATCH_INVARIANT_EXACT", "1"}, {"DS41_SP_PREFILL", "1"}, {"DS41_SP_MIN_M", "640"},
+    {"DS41_PREFIX_CLASS_MIN_M", "1025"},
+    {"DS41_CED_PREFILL", "1"}, {"DS41_CED_EXACT_TRIM", "1"},
+    {"DS41_PF_SCRATCH", "1"}, {"DS41_SCRATCH_FIT", "1"}, {"DS41_PREFILL_SHARED", "0"},
+    {"DS41_PREFIX_RESUME", "2"}, {"DS41_TP2_PREFILL_LAYER_MAJOR", "0"},
+};
+// The first setting with another value, null if there is none.
+inline const char* long_chunk_blocker() noexcept {
+    for (const auto& s : kLongChunkSettings) {
+        const char* v = std::getenv(s.name);
+        if (v != nullptr && v[0] != '\0' && std::strcmp(v, s.shipped) != 0) return s.name;
+    }
+    return nullptr;
+}
+
 // Rows of the next chunk of a long prompt that has `remaining` rows left. Every chunk reads the experts again, so if chunks
 // of up to `long_rows` rows make one chunk less, all of them are a little longer than a full one, and even. Otherwise, if
 // the rest behind the full chunks is shorter than `even_rows`, all rows go into the same number of even chunks, unless

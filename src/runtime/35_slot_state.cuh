@@ -718,8 +718,6 @@ ds41::prefix_resume::DispatchThresholds Ds41Tp4Runtime::prefix_resume_dispatch_t
     return th;
 }
 
-bool Ds41Tp4Runtime::tp2_layer_major_asked() noexcept { return ds41::tp2_wave_lm::env_tp2_prefill_layer_major(); }
-
 bool Ds41Tp4Runtime::micro_cont_runtime_ready() const noexcept {
     const auto on = [](const char* name) noexcept {
         const char* e = std::getenv(name);

@@ -723,6 +723,11 @@ void test_command_matrix() {
                 Fwd f = base; // lookahead
                 add_lookahead(f, 16384);
                 cases.push_back(f);
+                if (m == ds41::kLongChunkRows) { // two chunks of DS41_PREFILL_LONG_ROWS behind each other
+                    f = base;
+                    add_lookahead(f, ds41::kLongChunkRows);
+                    cases.push_back(f);
+                }
                 f = base; // slice
                 f.slice = WirePrefillSlice{41u, 1u << ds41::prefill_slice::kMinCutLayer};
                 cases.push_back(f);
@@ -792,12 +797,14 @@ void test_command_matrix() {
                     std::memcpy(&flags, on.data() + 12, 4u);
                     CHECK((flags & kFwdFlagCompactPrefill) != 0u);
                 }
-                Mesh w(1, 4, true);
-                Got g;
-                CHECK(parse(w, on, g) && !w.poisoned_);
-                CHECK(same_got(g, ref));
-                CHECK((g.flags & kFwdFlagCompactPrefill) == 0u);
-                CHECK(parse(w, want, g) && same_got(g, ref)); // the long form still works while on
+                for (const int world : {4, 2}) {
+                    Mesh w(1, world, true);
+                    Got g;
+                    CHECK(parse(w, on, g) && !w.poisoned_);
+                    CHECK(same_got(g, ref));
+                    CHECK((g.flags & kFwdFlagCompactPrefill) == 0u);
+                    CHECK(parse(w, want, g) && same_got(g, ref)); // the long form still works while on
+                }
                 ++commands;
             }
         }

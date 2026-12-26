@@ -321,26 +321,6 @@ static void test_env() {
     unsetenv("DS41_PREFIX_RESUME");
 }
 
-// DS41_PREFILL_LONG_ROWS takes memory only if the settings let chunks of all lengths round alike.
-static void test_settings_of_one_class() {
-    const std::vector<std::pair<const char*, std::vector<const char*>>> breaks = {
-        {"DS41_BATCH_INVARIANT_EXACT", {"0"}}, {"DS41_SP_PREFILL", {"0"}}, {"DS41_CED_PREFILL", {"0"}},
-        {"DS41_CED_EXACT_TRIM", {"0"}}, {"DS41_SP_MIN_M", {"1026", "2048"}}, {"DS41_PREFIX_CLASS_MIN_M", {"0", "1026", "4096"}}};
-    for (const auto& b : breaks) unsetenv(b.first);
-    REQUIRE(pr::settings_allow_one_class(2));
-    for (const auto& b : breaks) {
-        for (const char* v : b.second) {
-            setenv(b.first, v, 1);
-            REQUIRE(!pr::settings_allow_one_class(2));
-        }
-        for (const char* v : {"", "1"}) { // the second: on, or a limit of at least 1,025 rows after all
-            setenv(b.first, v, 1);
-            REQUIRE(pr::settings_allow_one_class(2));
-        }
-        unsetenv(b.first);
-    }
-}
-
 static void test_cost_model() {
     REQUIRE(pr::prefill_cost_rows(0) == 0);
     REQUIRE(pr::prefill_cost_rows(1) == 40);
@@ -778,7 +758,6 @@ int main() {
     test_planner_fuzz();
     test_lcp_candidates();
     test_env();
-    test_settings_of_one_class();
     test_cost_model();
     test_page_sharing_model();
     test_alternation_contract();

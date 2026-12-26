@@ -2843,7 +2843,6 @@ public:
     void set_next_force_prefill_class(bool on) noexcept { pending_force_prefill_class_ = on; }
     // Can a forced small chunk repeat the kernels of a large one in this configuration?
     bool micro_cont_runtime_ready() const noexcept;
-    static bool tp2_layer_major_asked() noexcept; // DS41_TP2_PREFILL_LAYER_MAJOR as the runtime reads it
 
     // Does an image row change the dispatch of the OTHER rows of its prefill chunk? Yes where
     // ping-pong may run (a vision chunk never does). No if a GLP vector blocks ping-pong in a layer

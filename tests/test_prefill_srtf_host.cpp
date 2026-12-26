@@ -546,8 +546,26 @@ static void test_long_chunks() {
     for (const int world : {1, 3, 4}) CHECK(ds41::prefill_long_rows("1", world, C) == 0 && ds41::prefill_long_rows(nullptr, world, C) == 0);
 }
 
+// Longer chunks need the shipped value of the settings that they rest on.
+static void test_long_chunk_settings() {
+    for (const auto& s : ds41::kLongChunkSettings) unsetenv(s.name);
+    CHECK(ds41::long_chunk_blocker() == nullptr);
+    for (const auto& s : ds41::kLongChunkSettings) {
+        for (const char* same : {"", s.shipped}) {
+            setenv(s.name, same, 1);
+            CHECK(ds41::long_chunk_blocker() == nullptr);
+        }
+        for (const char* other : {"-1", "2048", "yes", std::strcmp(s.shipped, "0") == 0 ? "1" : "0"}) {
+            setenv(s.name, other, 1);
+            CHECK(ds41::long_chunk_blocker() == s.name);
+        }
+        unsetenv(s.name);
+    }
+}
+
 int main() {
     test_env();
+    test_long_chunk_settings();
     test_even_chunks();
     test_long_chunks();
     test_order();

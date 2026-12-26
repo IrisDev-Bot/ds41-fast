@@ -679,8 +679,21 @@ void check_recipe(const std::vector<Row>& rows) {
 
 } // namespace
 
+// Longer chunks are off with another value than the shipped one, so the two lists must not drift apart. The table has the
+// value of DS41_PREFILL_SHARED for one node.
+void check_long_chunk_settings(const std::vector<Row>& rows) {
+    for (const auto& s : ds41::kLongChunkSettings) {
+        for (const Row& r : rows) {
+            if (std::string(r.name) != s.name || std::string(s.name) == "DS41_PREFILL_SHARED") continue;
+            if (std::string(r.value) != s.shipped) fail(std::string(s.name) + ": kLongChunkSettings has " + s.shipped);
+        }
+    }
+    if (ds41::shared_prefill::max_parts(2, nullptr) != 0) fail("DS41_PREFILL_SHARED: kLongChunkSettings has 0 for two nodes");
+}
+
 int main() {
     const auto rows = table();
+    check_long_chunk_settings(rows);
     check_defaults(rows);
     check_docs(rows);
     check_unlisted_test_switches(rows);

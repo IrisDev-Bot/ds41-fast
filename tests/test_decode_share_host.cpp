@@ -770,6 +770,19 @@ static void test_alone() { // without a running answer nothing changes
     }
 }
 
+// Longer chunks end when another request comes: the chunk that runs stays as it is, the rest is cut as usual.
+static void test_long_chunk_then_company() {
+    Scenario sc;
+    sc.ranks = 2;
+    sc.script.push_back({0.0, Job{"needle", 36864, 1, 1.0}});
+    CHECK((Sim(sc, 1).run().chunks == std::vector<int>{18432, 18432}));
+    sc.script.push_back({0.5, Job{"chat", 40, 4000}});
+    std::vector<int> chunks = Sim(sc, 1).run().chunks;
+    CHECK(std::count(chunks.begin(), chunks.end(), 40) == 1);
+    chunks.erase(std::find(chunks.begin(), chunks.end(), 40));
+    CHECK((chunks == std::vector<int>{18432, 16384, 2048}));
+}
+
 // Both as measured on one Spark, in seconds: the model is not far off.
 static void test_model() {
     const auto first = [](int prompt) {
@@ -874,6 +887,7 @@ int main(int argc, char** argv) {
     test_queue(false);
     test_budget();
     test_alone();
+    test_long_chunk_then_company();
     test_model();
     test_batches();
     test_load();
