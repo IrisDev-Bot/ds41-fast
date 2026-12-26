@@ -92,7 +92,7 @@ struct Config {
         return n;
     }
     constexpr size_t gate4_layers() const noexcept { return gate4_index(kNumLayers); }
-    constexpr uint64_t extra_bytes() const noexcept; // GPU memory of the two opt-in parts
+    constexpr uint64_t extra_bytes() const noexcept; // GPU memory of `gate4` and `learn`
 };
 
 // "0-1,15-16" -> bits 0, 1, 15 and 16. Returns false and leaves `out` alone if the text is anything else.

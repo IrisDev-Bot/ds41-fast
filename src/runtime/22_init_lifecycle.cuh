@@ -2713,8 +2713,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     const uint64_t strip_ctr_bytes =
         ds41::tp2_split_moe::env_tp2_decode_stream() ? ds41::split_strips::kCounterWords * sizeof(uint32_t) : 0ULL;
     const uint64_t aux_tp2_bytes = aux_slots * slot_bytes + static_cast<uint64_t>(partials_bytes) + tma_bytes + counts_bytes +
-        strip_ctr_bytes + (prefill_stream ? tp2_guess_bytes() : 0ULL) + ds41::tp2::kPageBytes +
-        ds41::router_pred::config_from_env(weights_->world_size()).extra_bytes();
+        strip_ctr_bytes + (prefill_stream ? tp2_guess_bytes() : 0ULL) + ds41::tp2::kPageBytes;
     const uint64_t avail_mib = read_host_mem_available_mib_cqsp64();
     // cudaMalloc takes whole pages for the slab of each layer. Always the full 80 MiB: small tables are not counted anywhere else.
     const uint64_t whole_pages = is_mode_a ? ds41::tp2::kNumLayers * uint64_t{ds41::page_kinds::kPageBytes} : 0ULL;
@@ -2816,8 +2815,8 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         return false;
     }
 
-    // Next-layer read-ahead. Its slots are not part of the plan above, so the resident caps are the same with it on
-    // and off. If the RAM does not hold them as well, the offload runs without it.
+    // Next-layer read-ahead. Its slots and small gates are not part of the plan above, so the resident caps are the same with
+    // it on and off. If the RAM does not hold them as well, the offload runs without it.
     cold_shield_cfg_ = ds41::cold_shield::config_from_env(weights_->world_size());
     tp2_router_pred_ = ds41::router_pred::config_from_env(weights_->world_size());
     if (ds41::p20bd::env_cert_int8_router()) tp2_router_pred_.learn = false; // it leaves out scores that cannot win
@@ -2826,8 +2825,9 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     auto read_ahead  = tp2_stage_a::plan_read_ahead(
         tp2_router_pred_, std::getenv("DS41_TP2_LOOKAHEAD_MAX"), is_mode_a, weights_->world_size());
     if (read_ahead.max_guesses == 0u) tp2_router_pred_ = ds41::router_pred::Config{};
-    const uint64_t ahead_bytes = static_cast<uint64_t>(read_ahead.slots()) * slot_bytes;
-    if (ahead_bytes > 0ULL &&
+    const uint64_t ahead_slab_bytes = static_cast<uint64_t>(read_ahead.slots()) * slot_bytes;
+    const uint64_t ahead_bytes      = ahead_slab_bytes + tp2_router_pred_.extra_bytes();
+    if (ahead_slab_bytes > 0ULL &&
         !tp2_stage_a::check_tp2_mem_budget(
             avail_mib, min_free_ram_mib_, total_resident_bytes, aux_tp2_bytes + whole_pages + ahead_bytes,
             resident_slot_bytes, avg_cap, nullptr, nullptr, planned_carveout_resident_bytes)) {
@@ -2942,7 +2942,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         return false;
     }
     if (read_ahead.max_guesses > 0u &&
-        !tp2_probation_slab_.alloc(static_cast<size_t>(ahead_bytes), /*zero_init=*/false, /*for_uring_register=*/true)) {
+        !tp2_probation_slab_.alloc(static_cast<size_t>(ahead_slab_bytes), /*zero_init=*/false, /*for_uring_register=*/true)) {
         if (err_out) *err_out = "Failed allocating HOST_NUMA read-ahead slab";
         return false;
     }
