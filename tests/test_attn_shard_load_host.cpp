@@ -323,6 +323,10 @@ void test_scales() {
     CHECK(!cut_block32_scales({16u, 32u, 0u, 8192u}, 160u, 256u, s));    // between two scales
     CHECK(!cut_block32_scales({0u, 5120u, 4096u, 8192u}, 160u, 256u, s)); // beyond the last column
     CHECK(!cut_block32_scales({0u, 5120u, 0u, 4096u}, 160u, 255u, s));    // not the scales of this weight
+    std::vector<uint8_t> wide(160u * 257u);
+    CHECK(!cut_block32_scales({0u, 5120u, 0u, 4096u, 5120u, 8192u}, 160u, 257u, wide)); // one column too many for it
+    wide.resize(160u * 256u);
+    CHECK(cut_block32_scales({0u, 5120u, 0u, 4096u, 5120u, 8192u}, 160u, 256u, wide) && wide.size() == 160u * 128u);
     CHECK(s == all);
 }
 

@@ -38,6 +38,7 @@
 #include "ds41_dspark_moe_m3_pdl.hpp"
 #include "ds41_early_publish.hpp"
 #include "ds41_attn_shard_load.hpp"
+#include "ds41_dense_one_copy.hpp"
 #include "ds41_edit_copy.hpp"
 #include "ds41_embed_nvme_cache.hpp"
 #include "ds41_first_token.hpp"
@@ -312,6 +313,10 @@ std::vector<Row> table() {
         {"DS41_OFFLOAD_EMBED", "1", kOn, [] {
              return b(ds41::embed_offload::decide(2, std::getenv("DS41_OFFLOAD_EMBED"), false).offload);
          }},
+        {"DS41_DENSE_ONE_COPY", "1", kOn, [] {
+            // On at one and two nodes.
+            const auto on = [](int w) { return ds41::dense_one::decide(w, true, std::getenv("DS41_DENSE_ONE_COPY")).on; };
+            return on(3) || on(4) || on(1) != on(2) ? "other" : b(on(1)); }},
         {"DS41_SHARD_ATTN_DECODER", "1", kOn, [] {
              return b(ds41::attn_shard_load::decide(2, std::getenv("DS41_SHARD_ATTN_DECODER"), false).on);
          }},

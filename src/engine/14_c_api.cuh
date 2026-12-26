@@ -373,6 +373,13 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 std::fprintf(stderr, "[ds41_engine] rank=%u DS41_TP1_DSPARK_EXPERT_CACHE needs io_uring to read '%s', all draft "
                              "experts stay in memory\n", cfg->rank, cfg->pack_path);
             }
+            // DS41_DENSE_ONE_COPY: the raw weights of the large dense matrices go to host memory, the runtime packs them.
+            const auto dense_plan = ds41::dense_one::decide(
+                static_cast<int>(cfg->world_size), tp_policy.nvme_offload, std::getenv("DS41_DENSE_ONE_COPY"));
+            if (dense_plan.note) {
+                std::fprintf(stderr, "[ds41_engine] rank=%u DS41_DENSE_ONE_COPY %s\n", cfg->rank, dense_plan.note);
+            }
+            if (dense_plan.on) sinks.add(&eng->dense_store);
             if (!sinks.empty()) load_opts.external_sink = &sinks;
             // DS41_SHARD_ATTN_DECODER: two nodes leave the other node's heads of the decoder layers in the file.
             const auto attn_plan = ds41::attn_shard_load::decide(
@@ -382,11 +389,13 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 std::fprintf(stderr, "[ds41_engine] rank=%u %s: the attention stays whole\n", cfg->rank, attn_plan.note);
             }
             if (attn_plan.on) load_opts.block_of = &ds41::attn_shard_load::block_of;
+            eng->dense_store.configure(load_opts.block_of, static_cast<int>(cfg->rank), static_cast<int>(cfg->world_size));
             if (!eng->vmm_loader.load_file(cfg->pack_path, load_opts)) {
                 std::fprintf(stderr, "[ds41_engine] rank=%u failed to load pack '%s'\n",
                              cfg->rank, cfg->pack_path);
                 return DS41_ERR_INVALID_ARG;
             }
+            eng->dense_store.loaded();
             const auto& hdr = eng->vmm_loader.header();
             if (hdr.rank != cfg->rank || hdr.world_size != cfg->world_size) {
                 std::fprintf(stderr,
@@ -465,7 +474,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     /*require_all_40=*/false,
                     &bind_err,
                     tp2_expb_arg,
-                    draft_experts)) {
+                    draft_experts,
+                    dense_plan.on ? &eng->dense_store : nullptr)) {
                 std::fprintf(stderr, "[ds41_engine] rank=%u bind_from_pack failed: %s\n",
                              cfg->rank, bind_err.c_str());
                 return DS41_ERR_INVALID_ARG;
@@ -721,7 +731,12 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             ds41::runtime::EngramRuntimeProvider engram_prov = eng->engram_store.make_provider();
 
             std::string rt_err;
-            if (!eng->tp4_runtime.init(&eng->tp4_weights, fcfg, comm_hooks, engram_prov, &rt_err)) {
+            // Two nodes that pack their matrices at different speeds have not lost each other (5 s otherwise).
+            const bool packs = cfg->world_size == 2u && eng->tp4_weights.dense_store() != nullptr;
+            if (packs) eng->cluster.set_host_wait_ms(60000);
+            const bool rt_ok = eng->tp4_runtime.init(&eng->tp4_weights, fcfg, comm_hooks, engram_prov, &rt_err);
+            if (packs) eng->cluster.set_host_wait_ms(0);
+            if (!rt_ok) {
                 std::fprintf(stderr, "[ds41_engine] rank=%u Ds41Tp4Runtime::init failed: %s\n",
                              cfg->rank, rt_err.c_str());
                 return DS41_ERR_INTERNAL;
@@ -1603,7 +1618,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 // from the SSD without the others, and all agree on the smallest expert cache.
                 local_agree.settings = ds41::attn_shard_load::startup_settings(
                     static_cast<int>(cfg->world_size), std::getenv("DS41_SHARD_ATTN_DECODER"), !slice_caps.dec_cqsp64,
-                    ds41::attn_shard_load::dec_cqsp64_requested());
+                    ds41::attn_shard_load::dec_cqsp64_requested()) |
+                    ds41::dense_one::startup_settings(static_cast<int>(cfg->world_size), eng->tp4_weights.dense_store() != nullptr);
                 local_agree.binary_digest_u64 = ds41::prefill_slice::fold_startup_digest(
                     local_agree.binary_digest_u64, slice_caps);
                 if (eng->tp4_runtime.paired_32k_enabled()) {
