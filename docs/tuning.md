@@ -13,7 +13,7 @@ These are the only settings normally configured per cluster. `DS41_HOSTS`, `DS41
 | Setting | Default in `cluster.conf.example` | Purpose |
 | :--- | :--- | :--- |
 | `DS41_HOSTS` | `(spark-01 spark-02 spark-03 spark-04)` | Three or four SSH aliases in rank order. Their number selects TP=3 or TP=4. |
-| `DS41_PEERS` | `198.51.100.11..14:29610` | One IPv4:port per rank, in the same order (replace the RFC 5737 placeholders before a live launch). RoCE addresses behind a switch, management-LAN addresses on direct cables. |
+| `DS41_PEERS` | `198.51.100.11..14:29610` | One IPv4:port per rank, in the same order (replace the RFC 5737 placeholders before a live launch). RoCE addresses with two nodes or behind a switch, Tailscale or management-LAN addresses on the direct cables of three or four nodes. |
 | `DS41_VERBS` | `rocep1s0f0:3,roceP2p1s0f0:3` | Two RDMA devices sharing the first GID index. Three Sparks in a ring: four devices. |
 | `DS41_TP3_SWITCHED` | `0` (not in the example) | `1` runs three Sparks [behind a switch](tp3.md#behind-a-switch), with one port per Spark. Must match on all ranks; the launcher takes care of that. |
 | `DS41_PORT` | `8199` | Rank-0 HTTP loopback port (`127.0.0.1:<port>`). |

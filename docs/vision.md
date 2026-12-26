@@ -132,6 +132,8 @@ DS41_ENV=(DS41_VISION_ASYNC=1)
 
 The log line `vision job=... done: ... units in ... slices, gpu ... ms, wall ... ms` shows the encoder time and how long the image took in total.
 
+**Two nodes:** rank 0 encodes and sends the features to rank 1 over TCP, up to 160&nbsp;MiB for one chunk of the prompt, and running answers wait for it. So put the addresses of the cable into `DS41_PEERS` ([TP=2](tp2.md#configure-and-start)), not those of a slow management network.
+
 **Three nodes:** Vision works without any switch: rank 0 encodes and sends the features to ranks 1 and 2 over RoCE. `DS41_TP3_VISION_ROCE=0` sends them over TCP instead. `DS41_VISION_TP=1` is refused there, because the ViT does not split by three ([numbers](vision_1214_spec.md#three-ranks)).
 
 ## Send an Image
