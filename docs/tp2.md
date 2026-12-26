@@ -120,7 +120,7 @@ DS41_VERBS=rocep1s0f0:3,roceP2p1s0f0:3                  # device:GID index
 ```
 
 - **`DS41_HOSTS`** are SSH names. The Spark that you start from needs SSH without a password to both, also to itself.
-- **`DS41_PEERS`** is for the handshake and control messages. Use the addresses of the cable, or those of the management network. The model data always goes over the devices in `DS41_VERBS`.
+- **`DS41_PEERS`** is for the handshake, control messages and pictures. Use the addresses of the cable, because running answers wait while a picture is sent. Those of the management network work too, but over Wi-Fi this wait can take seconds. All other model data goes over the devices in `DS41_VERBS`.
 
 A start takes 75&nbsp;s. The first start takes longer, because it also compares the Engram tables with their checksums. The logs are `~/.cache/ds41-fast-cluster/rank<r>.log` on each Spark. After a good start both end with `READY engine='ds41-fast-sm121a-v0.6-tp2'` and have the same `residency_digest`. To stop, run `scripts/cluster_stop.sh --config cluster.conf`.
 

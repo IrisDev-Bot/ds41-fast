@@ -1032,14 +1032,14 @@ bool Ds41Tp4Runtime::forward_tokens(
                 "attn_mhc=%.2f attn_qkv=%.2f attn_kv_idx_flash=%.2f attn_wo_ar=%.2f "
                 "ffn_mhc=%.2f router_shared=%.2f routed_moe=%.2f moe_ar=%.2f lm_head=%.2f "
                 "dspark_body=%.2f dspark_head=%.2f dspark_prep=%.2f dspark_rollout=%.2f "
-                "dspark_attn=%.2f dspark_moe=%.2f dspark_ar=%.2f dspark_host_steps=%u\n",
+                "dspark_attn=%.2f dspark_moe=%.2f dspark_ar=%.2f dspark_host_steps=%u dspark_vocab=%d\n",
                 weights_->rank(), M, graph_segments, int(t.valid), t.us(p36a::AttnMhc), t.us(p36a::AttnQkv),
                 t.us(p36a::AttnKvIdxFlash), t.us(p36a::AttnWoAr), t.us(p36a::FfnMhc),
                 t.us(p36a::RouterShared), t.us(p36a::RoutedMoe), t.us(p36a::MoeAr),
                 t.head_ns * 0.001, draft ? d.body_ms * 1000 : 0, draft ? d.head_ms * 1000 : 0,
                 draft ? d.prep_ms * 1000 : 0, draft ? d.roll_ms * 1000 : 0,
                 draft ? d.attn_ms * 1000 : 0, draft ? d.moe_ms * 1000 : 0,
-                draft ? d.ar_ms * 1000 : 0, draft ? d.host_steps : 0u);
+                draft ? d.ar_ms * 1000 : 0, draft ? d.host_steps : 0u, draft ? last_draft_vocab_rows_ : 0);
             if (p38a::detail() && t.valid) {
                 p38a::Trace trace;
                 for (int l = cfg_.start_layer; l < cfg_.end_layer; ++l) trace.add(h_stage_stamps_, l);
@@ -1689,12 +1689,14 @@ bool Ds41Tp4Runtime::forward_tokens(
             if (use_engram_split) {
                 prestaged_engram_mask_ = 0x80u;
                 stop_early_prefetch(); // draft -> verify seam: layer 0 starts now
-                // DS41_TP2_ENGRAM_IN_WAIT: the projections start when a layer waits for the drive.
+                // DS41_TP2_ENGRAM_IN_WAIT: the projections start when a layer waits for the drive. A step with too many rows for
+                // that path never does.
                 const bool l14_early = early_l14_active(M, use_engram_split);
-                const int  in_wait   = l14_early ? tp2_engram_in_wait_ : 0;
-                const uint32_t before = in_wait ? tp2_proxy_.opened_layer().seq : 0u;
+                const int  in_wait   = l14_early && nvme_offload_takes_decode_split(M, /*sp_active=*/false, force_prefill_class_active_)
+                                           ? tp2_engram_in_wait_ : 0;
+                const uint32_t before = in_wait ? static_cast<uint32_t>(tp2_doorbell_host_->load_req_seq_acquire()) : 0u; // the last pass is over
                 // Both layers' rows then come on the side stream, behind all that is queued so far.
-                const bool l1_early = in_wait == 2 && d_engram_kv_l1_ != nullptr;
+                const bool l1_early = in_wait == 2 && d_engram_kv_l1_ != nullptr && cfg_.start_layer == 0; // layer 0 is the one that waits
                 const auto fork_early = [&] {
                     return check_cuda(cudaEventRecord(ev_early_fork_, stream_), "early Engram fork", err_out) &&
                            check_cuda(cudaStreamWaitEvent(s_early_, ev_early_fork_, 0), "early Engram wait", err_out);

@@ -362,12 +362,12 @@ void test_aligned_reads_choice() {
         const uint32_t align = resolve_aligned_reads(1, nullptr, map, &why);
         URING_CHECK(align == (why == nullptr ? kAlignedReadBytes : 0u));
         URING_CHECK(resolve_aligned_reads(1, "", map) == align);
-        for (const int world : {1, 2}) { // a value decides alone; without one, only one node is on
+        for (const int world : {1, 2, 3, 4}) { // a value decides alone; without one, one and two nodes are on
+            const char* also = "";
+            URING_CHECK(resolve_aligned_reads(world, nullptr, map, &also) == (world <= 2 ? align : 0u) && also == (world <= 2 ? why : nullptr));
             URING_CHECK(resolve_aligned_reads(world, "1", map) == kAlignedReadBytes);
             for (const char* off : {"0", "10", "-1", "1x", "on"}) URING_CHECK(resolve_aligned_reads(world, off, map) == 0u);
         }
-        const char* two = "";
-        URING_CHECK(resolve_aligned_reads(2, nullptr, map, &two) == 0u && two == nullptr);
         return std::string(why == nullptr ? "" : why);
     };
     const auto has = [](const std::string& text, const char* part) { return text.find(part) != std::string::npos; };

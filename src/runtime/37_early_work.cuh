@@ -491,8 +491,8 @@ bool Ds41Tp4Runtime::run_engram_l1_early(int M, std::string* err_out) {
 }
 
 // Holds back the forward, which has nothing else to queue, until the proxy has opened a layer behind request `after_seq` that
-// `starts` accepts. The proxy never waits for this thread. The request may still be the last one of the pass before, and after
-// 200 ms the work starts anyway: so it must be right at any time, beside everything the layers in between use.
+// `starts` accepts. The proxy never waits for this thread. After 200 ms the work starts anyway: so it must be right at any
+// time, beside everything the layers in between use.
 template <class F>
 void Ds41Tp4Runtime::wait_for_opened_layer(uint32_t after_seq, F starts) const noexcept {
     const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);

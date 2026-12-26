@@ -35,6 +35,7 @@
 #include "ds41_decode_fused.cuh"
 #include "ds41_decode_evict_first.hpp"
 #include "ds41_dspark_head_g16.hpp"
+#include "ds41_draft_vocab.hpp"
 #include "ds41_dspark_moe_m3_pdl.hpp"
 #include "ds41_early_publish.hpp"
 #include "ds41_attn_shard_load.hpp"
@@ -431,12 +432,12 @@ std::vector<Row> table() {
         {"DS41_OFFLOAD_READ_AHEAD_TAIL", "0", kOptIn, [] { return b(ds41::tp2::resolve_read_ahead_tail(std::getenv("DS41_OFFLOAD_READ_AHEAD_TAIL"))); }},
         {"DS41_OFFLOAD_READ_WINDOW", "0", kOptIn, [] { return b(ds41::tp2::resolve_read_window(std::getenv("DS41_OFFLOAD_READ_WINDOW"))); }},
         {"DS41_OFFLOAD_ALIGNED_READS", "1", kOn, [] {
-            // On at one node only, and only on a drive like the measured one.
+            // On at one and two nodes, and only on a drive like the measured one.
             ds41::tp2::DriveCommandMap spark{};
             spark.one_nvme = spark.known = spark.blocks_fit = true;
             const auto on = [](int w, const ds41::tp2::DriveCommandMap& d) {
                 return ds41::tp2::resolve_aligned_reads(w, std::getenv("DS41_OFFLOAD_ALIGNED_READS"), d) > 0u; };
-            return on(2, spark) || on(3, spark) || on(4, spark) || on(1, {}) ? std::string("other") : b(on(1, spark)); }},
+            return on(1, spark) != on(2, spark) || on(3, spark) || on(4, spark) || on(1, {}) || on(2, {}) ? std::string("other") : b(on(1, spark)); }},
         {"DS41_TP2_COLD_SHIELD", "0", kOptIn, [] {
             using ds41::cold_shield::config_from_env;
             return b(config_from_env(1).enabled || config_from_env(2).enabled); }},
@@ -460,6 +461,9 @@ std::vector<Row> table() {
         {"DS41_TP1_DSPARK_FAST_MOE", "1", kOn, [] { return b(ds41::dspark_moe_m3::env_tp1_dspark_fast_moe()); }},
         {"DS41_TP1_DSPARK_EXPERT_CACHE", "50", kOn, {}, "include/ds41_dspark_expert_store.hpp", "inline constexpr int kDefaultPercent = 50;"},
         {"DS41_DSPARK_MK_L2_KEEP_MIB", "20", kOn, {}, "include/ds41_dspark_fast_body.cuh", "inline constexpr int kDefaultMkL2KeepMib = 20;"},
+        {"DS41_DRAFT_VOCAB", "1", kOn, [] {
+            using ds41::draft_vocab::env_mode; using ds41::draft_vocab::Mode;
+            return env_mode(3) != Mode::Off || env_mode(4) != Mode::Off ? std::string("other") : b(env_mode(1) == Mode::On && env_mode(2) == Mode::On); }},
         {"DS41_TP2_COMPACT_SLOTS", "1", kOn, {}, "src/runtime/22_init_lifecycle.cuh", "!env_flag_default_on(\"DS41_TP2_COMPACT_SLOTS\")"},
         {"DS41_TP2_PREFILL_TMA", "1", kOn, [] {
              return b(ds41::tp2_prefill_tma::enabled_for(1152) && ds41::tp2_prefill_tma::enabled_for(2304));
@@ -515,7 +519,10 @@ std::vector<Row> table() {
         {"DS41_TP2_PROMO_STREAM", "1", kOn, [] { return up_to_two_nodes([](int w) { return ds41::tp2_split_moe::promo_stream_on(true, w, std::getenv("DS41_TP2_PROMO_STREAM")); }); }},
         {"DS41_TP2_COLD_BESIDE", "1", kOn, [] { return up_to_two_nodes([](int w) { return ds41::tp2_split_moe::cold_beside_on(true, w, std::getenv("DS41_TP2_COLD_BESIDE")); }); }},
         {"DS41_TP2_PROMO_IN_WAIT", "0", kOptIn, [] { return n(ds41::tp2_split_moe::promo_in_wait_level(true, true, std::getenv("DS41_TP2_PROMO_IN_WAIT"))); }},
-        {"DS41_TP2_ENGRAM_IN_WAIT", "0", kOptIn, [] { return n(ds41::early_work::engram_in_wait_level(1, ds41::early_work::kAll, std::getenv("DS41_TP2_ENGRAM_IN_WAIT"))); }},
+        {"DS41_TP2_ENGRAM_IN_WAIT", "2", kOn, [] {
+             // On at one node only.
+             const auto level = [](int w) { return ds41::early_work::engram_in_wait_level(w, ds41::early_work::kAll, std::getenv("DS41_TP2_ENGRAM_IN_WAIT")); };
+             return level(2) == 0 && level(3) == 0 && level(4) == 0 ? n(level(1)) : std::string("on at more than one node"); }},
         {"DS41_TP2_COMBINE_TX", "1", kOn, [] { return only_at_two_nodes([](int w) { return ds41::tp2_split_moe::combine_tx_on(w, std::getenv("DS41_TP2_COMBINE_TX")); }); }},
         {"DS41_TP2_LOOKAHEAD_MAX", "4", kValue, [] { return n(ds41::tp2::resolve_lookahead_max(std::getenv("DS41_TP2_LOOKAHEAD_MAX"), /*is_mode_a=*/true, /*world_size=*/2)); }},
         {"DS41_TP1_LAYER_MAJOR", "1", kOn, [] {
