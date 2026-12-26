@@ -1155,6 +1155,17 @@ impl LoadedEngine {
         }
     }
 
+    /// Hook of the mock library: how many scorings have stood still so far (`mock_steps(0)`).
+    #[cfg(test)]
+    pub fn mock_scorings(&self) -> u32 {
+        type FnMock = unsafe extern "C" fn(*mut c_void) -> u32;
+        unsafe {
+            let p = dlsym(self.lib, c"ds41_mock_scorings".as_ptr());
+            assert!(!p.is_null(), "not the mock library");
+            std::mem::transmute::<*mut c_void, FnMock>(p)(self.eng)
+        }
+    }
+
     pub fn cancel(&self, req_id: u64) -> i32 {
         unsafe { (self.fn_cancel)(self.eng, req_id) }
     }

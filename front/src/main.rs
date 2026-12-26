@@ -12062,29 +12062,39 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         assert!(cached_rows("async-shutdown").is_none());
     }
 
+    /// True if the stop does not wait for a scoring that stands still. Then the engine goes on, so that a failed test ends too.
+    fn stops_at_once(driver: &EngineDriver, engine: &ffi::LoadedEngine) -> bool {
+        std::thread::scope(|s| {
+            let stop = s.spawn(|| driver.shutdown());
+            let t0 = Instant::now();
+            while !stop.is_finished() && t0.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let stopped = stop.is_finished();
+            engine.mock_steps(u32::MAX);
+            stopped
+        })
+    }
+
     #[test]
     fn a_stop_during_a_scoring_starts_nothing_new() {
         let engine = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 4).unwrap());
         let driver = EngineDriver::with_coalesce_us(Arc::clone(&engine), 0);
         engine.mock_steps(0);
         let gone = AtomicBool::new(false);
-        let waiting = |scorings: usize, submits: usize| {
-            let g = driver.inbox.inbox.lock().unwrap();
-            g.scoring.is_some() && (g.prompt_logprobs.len(), g.submits.len()) == (scorings, submits)
-        };
         std::thread::scope(|s| {
             // While the first scoring runs, a second one and a generation come. The driver takes both together.
             let first = s.spawn(|| driver.eval_prompt_logprobs(vec![10, 20], false, LONG, &|| gone.load(Ordering::Acquire)));
-            wait_for("the first scoring runs", || waiting(0, 0));
-            let runs = || driver.inbox.inbox.lock().unwrap().scoring.clone().unwrap();
-            let first_runs = runs();
+            wait_for("the first scoring runs", || engine.mock_scorings() == 1);
             let second = s.spawn(|| driver.eval_prompt_logprobs(vec![10, 20], false, LONG, &|| false));
             let answer = s.spawn(|| driver.submit_once(&short_req(2, 3), vec![0, 42], Vec::new(), ffi::Ds41SubmitOpts::default(), None).2);
-            wait_for("both wait", || waiting(1, 1));
+            wait_for("both wait", || {
+                let g = driver.inbox.inbox.lock().unwrap();
+                (g.prompt_logprobs.len(), g.submits.len()) == (1, 1)
+            });
             gone.store(true, Ordering::Release);
-            wait_for("the second scoring runs", || !Arc::ptr_eq(&first_runs, &runs()));
-            driver.shutdown();
-            engine.mock_steps(u32::MAX);
+            wait_for("the second scoring runs", || engine.mock_scorings() == 2);
+            assert!(stops_at_once(&driver, &engine), "the stop waited for the whole prompt");
             assert_eq!(first.join().unwrap().err(), Some(GenerationError::Disconnected));
             assert_eq!(second.join().unwrap().err(), Some(GenerationError::EngineError(ffi::DS41_ERR_CANCELLED)));
             // The driver's own answer brings the prompt back; the one that stands in for a lost answer does not.
@@ -12100,15 +12110,8 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         engine.mock_steps(0); // the prompt is so long that it does not end by itself
         std::thread::scope(|s| {
             let scoring = s.spawn(|| driver.eval_prompt_logprobs(vec![10, 20, 30], false, LONG, &|| false));
-            wait_for("scoring runs", || driver.inbox.inbox.lock().unwrap().scoring.is_some());
-            let stop = s.spawn(|| driver.shutdown());
-            let t0 = Instant::now();
-            while !stop.is_finished() && t0.elapsed() < Duration::from_secs(20) {
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            let stopped = stop.is_finished();
-            engine.mock_steps(u32::MAX);
-            assert!(stopped, "the stop waited for the whole prompt");
+            wait_for("scoring runs", || engine.mock_scorings() == 1);
+            assert!(stops_at_once(&driver, &engine), "the stop waited for the whole prompt");
             let r = scoring.join().unwrap();
             assert!(matches!(r, Err(GenerationError::EngineError(ffi::DS41_ERR_CANCELLED))), "{:?}", r.err());
         });
