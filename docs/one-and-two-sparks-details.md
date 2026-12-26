@@ -163,7 +163,7 @@ One and two Sparks · `DS41_STREAM_PRICES=1`, `DS41_SAMPLED_STREAM_PLAN=1` · on
 
 The engine decides how many drafts to check from step times measured with one request. The older estimate made a further draft look too cheap. Measured at 2,200&nbsp;MHz and temperature 0 with own prompts, 300 generated tokens each: ten prose prompts went from 17.7 to 17.9&nbsp;tok/s on one Spark (1.4%) and from 42.8 to 43.5&nbsp;tok/s on two (1.6%, average of two starts each). Code stayed at 17.6&nbsp;tok/s on one Spark. On two Sparks code was slower, by 0.3% and 1.8% in the two pairs of starts. Structured text got the same drafts as before in that test. The answers were identical. Several requests at once keep the older estimate.
 
-With a temperature above 0 the step times alone gained nothing. Together with a better estimate of each draft (`DS41_SAMPLED_STREAM_PLAN=1`) prose got 2.0% faster on one Spark and 1.5% on two. On one Spark the plan also corrects how often the second candidate of the draft model is right (`DS41_SAMPLED_SIBLING=1`), which made prose 2.4% faster at temperature 0.7.
+With a temperature above 0 the step times alone gained nothing. Together with a better estimate of each draft (`DS41_SAMPLED_STREAM_PLAN=1`) prose got 2.0% faster on one Spark and 1.5% on two. The plan also corrects how often the second candidate of the draft model is right (`DS41_SAMPLED_SIBLING=1`), which made prose 2.4% faster on one Spark and 2.3% on two at temperature 0.7. At temperature 1 one Spark showed no clear difference, and two Sparks use the correction only below 0.95.
 
 ### Longer copies
 

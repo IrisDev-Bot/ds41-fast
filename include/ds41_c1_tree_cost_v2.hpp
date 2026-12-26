@@ -362,6 +362,12 @@ struct TreeCostV2Config {
         return out;
     }
 
+    // Does this step correct the second candidate? On two nodes only below temperature 0.95. Up to about 0.9 the plan expects
+    // too much of it for every kind of text, at 1 for prose only: there the correction took good branches from code and tools.
+    bool corrects_sibling(float temperature) const noexcept {
+        return sampled_sibling && (offload_world == 1 || temperature < 0.95f);
+    }
+
     // The prices of one step. The ones measured with one stream hold only while one request is live: with several, the
     // scheduler can still hand out a batch of one, so `before_split` counts the runnable requests before it split them.
     // They are for greedy requests: the planner of sampled ones estimates each draft differently, and there they gained
