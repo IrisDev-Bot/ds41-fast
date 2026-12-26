@@ -161,25 +161,12 @@ struct ActiveReq {
     void on_committed_token(int32_t tok) {
         sam_prompt.flush(sam, prompt);
         sam.append_tokens(&tok, 1);
-        if (edit_copy) {
-            if (!edit_copy->has_prompt()) edit_copy->store_prompt(prompt.data(), prompt.size());
-            edit_copy->store(tok);
-        }
+        ds41::edit_copy::commit(edit_copy, prompt, tok);
         if (pld_index) {
             pld_index->append(tok);
         } else {
             copy_drafter.add_source_tokens(&tok, 1);
         }
-    }
-    // DS41_EDIT_COPY, ready to draft: works through the tokens since the last draft, at first the whole prompt.
-    ds41::edit_copy::EditCopy* edit_copy_ready() noexcept {
-        if (!edit_copy) return nullptr;
-        try {
-            edit_copy->catch_up();
-        } catch (...) {
-            edit_copy.reset(); // out of memory: the request goes on without it
-        }
-        return edit_copy.get();
     }
     // Own draft state after the token that ends the prompt: SAM, PLD and, with BINV=1, TAGE.
     void learn_first_token(int32_t tok) {

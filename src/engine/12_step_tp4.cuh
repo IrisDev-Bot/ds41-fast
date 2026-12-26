@@ -3156,9 +3156,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 binv_exact, engine->spec_verify_policy, engine->c1_adapt_cfg.pld_stochastic,
                 r.params.temperature, r.params.top_p, r.params.top_k);
             // DS41_EDIT_COPY: earlier text with the changes the answer makes to it. Longer than what the drafter gives.
-            auto* const edit_copy = c1_edit_copy_step ? r.edit_copy_ready() : nullptr;
-            if (edit_copy && k_slot > 0 && copy_sampler_ok && !is_tp2_probe(sds)) {
-                const auto draft = edit_copy->propose(std::min({
+            if (c1_edit_copy_step && r.edit_copy && k_slot > 0 && copy_sampler_ok && !is_tp2_probe(sds)) {
+                const auto draft = ds41::edit_copy::draft(r.edit_copy, std::min({
                     engine->edit_copy_cfg.max_k, max_k_pos, max_k_gen, verify_limit - total_verify_rows - root_rows}));
                 const double other_ms = c1_kv_delta_ms - ds41::edit_copy::drafter_ms(static_cast<int>(engine->cfg.world_size), k_slot);
                 const int k = ds41::edit_copy::best_length(
@@ -5249,15 +5248,14 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
 
                     if (is_tp2_probe(sds)) continue; // no suffix after the token of the K=0 probe
                     // DS41_EDIT_COPY: the cursor goes on behind the drafter's tokens, as far as the cold shield reaches.
-                    auto* const edit_copy = c1_edit_copy_step && planned_num_forks == 0
-                        ? engine->reqs.at(sds.req_id).edit_copy_ready() : nullptr;
-                    if (edit_copy) {
+                    auto& edit_copy = engine->reqs.at(sds.req_id).edit_copy;
+                    if (c1_edit_copy_step && planned_num_forks == 0 && edit_copy) {
                         int most = engine->tp4_runtime.cold_shield_enabled()
                             ? std::min(engine->edit_copy_cfg.max_k, ds41::cold_shield::kMaxRows - 1)
                             : engine->edit_copy_cfg.max_k;
                         if (budget_step) most = std::min(most, b2_k_limit); // these rows count in b2_budget too
                         const size_t off = static_cast<size_t>(sds.neural_idx) * static_cast<size_t>(max_k_neural);
-                        const auto draft = edit_copy->propose(std::min({
+                        const auto draft = ds41::edit_copy::draft(edit_copy, std::min({
                             most - sds.k_neural, (max_model_len - 1) - r.next_pos - sds.k_neural,
                             r.params.max_tokens - r.generated - 1 - sds.k_neural, verify_limit - cur_batch_rows}),
                             draft_toks.data() + off, sds.k_neural);

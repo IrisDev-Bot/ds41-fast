@@ -325,7 +325,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_PREFILL_ROW_SPLIT_FORCE` | `0` | test only | Forces row-split GEMMs |
 | `DS41_FORCE_HOST_SLAB` | `0` | test only | Loads weights to host memory |
 | `DS41_TRACE_DUMP_PATH` | `0` | test only | Trace capture |
-| `DS41_SPEC_TRACE` | `0` | test only | File for one JSON line per decode step: drafts, confidences, verified rows, step time, cold experts. For a lone request it holds the token ids of the prompt and the answer. Rank 0 writes it. Output is unchanged |
+| `DS41_SPEC_TRACE` | `0` | test only | File for one JSON line per decode step: drafts, confidences, verified rows, step time, cold experts. For a lone request it holds the token ids of the prompt and the answer. Of a longer draft it lists the first 8 tokens. Rank 0 writes it. Output is unchanged |
 | `DS41_SPEC_TRACE_ROOT` | `0` | test only | With `DS41_SPEC_TRACE`: draft this many tokens (`1` to `8`) at every position and verify none, to compare draft policies offline on one text. A list such as `5,8` is taken in turn, one entry per request. Slow |
 | `DS41_REDRAW_TEST` | `0` | test only | `1`: every pass draws its rows once more as for `DS41_JSON_SCHEMA`, with all tokens allowed, and the engine stops if a token or score differs. Set it on every node |
 | `DS41_W4_PRUNE_STATS` | `0` | test only | Rank-0 Wave-4 WPR/DualConf provenance counters and summary log |
