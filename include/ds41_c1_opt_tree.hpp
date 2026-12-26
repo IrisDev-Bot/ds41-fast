@@ -74,13 +74,12 @@ inline constexpr double kKeepShippedReach = 0.4;
 
 struct OptTreeConfig {
     bool enabled = true; // DS41_C1_OPT_TREE (unset, empty or "1" = on, anything else = off)
-    bool long_drafts = false; // DS41_GREEDY_LONG_DRAFTS ("1" = on), one and two ranks: extend_full_draft() below
+    bool long_drafts = false; // DS41_GREEDY_LONG_DRAFTS (unset, empty or "1" = on), one and two ranks: extend_full_draft() below
 
     static OptTreeConfig from_env(int world_size = 4) noexcept {
         OptTreeConfig cfg{};
         cfg.enabled = default_on(std::getenv("DS41_C1_OPT_TREE"));
-        const char* v = std::getenv("DS41_GREEDY_LONG_DRAFTS");
-        cfg.long_drafts = cfg.enabled && world_size <= 2 && v && std::strcmp(v, "1") == 0;
+        cfg.long_drafts = cfg.enabled && world_size <= 2 && default_on(std::getenv("DS41_GREEDY_LONG_DRAFTS"));
         return cfg;
     }
 

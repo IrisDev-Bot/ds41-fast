@@ -565,6 +565,7 @@ void test_stream_prices() {
         return live_draft_depth(static_cast<uint32_t>(plan.k), conf, limit, pc, t.stream_prices);
     };
     unsetenv("DS41_TP2_DEAD_ROWS_TAU");
+    setenv("DS41_SAMPLED_STREAM_PLAN", "0", 1); // test_sampled_stream_plan() has the other one
     for (const int w : {1, 2}) {
         const double pc    = cost::stream_scale(w).init_p_cold;
         const auto   base  = Tree::from_env(cost::offload_scale_from_env(w), w);
@@ -626,6 +627,7 @@ void test_stream_prices() {
         CHECK(depth(two_live, limit, {mid}, fast, pc) == 1u);
         CHECK(depth(back, limit, {mid}, fast, pc) == 1u);
     }
+    unsetenv("DS41_SAMPLED_STREAM_PLAN");
 
     // One setting brings the former prices back, bit for bit (digests from before this change).
     setenv("DS41_STREAM_PRICES", "0", 1);
@@ -664,9 +666,9 @@ void test_sampled_stream_plan() {
     };
     unsetenv("DS41_SAMPLED_STREAM_PLAN");
     for (const int w : {1, 2}) {
-        const auto off = config(w, nullptr), on = config(w, "1");
-        CHECK(!off.sampled_stream && on.sampled_stream);
-        CHECK(off.digest_u64() == config(w, "0").digest_u64() && off.digest_u64() != on.digest_u64());
+        const auto off = config(w, "0"), on = config(w, "1");
+        CHECK(!off.sampled_stream && on.sampled_stream && config(w, nullptr).sampled_stream == (w == 1)); // on with one rank
+        CHECK(off.digest_u64() != on.digest_u64());
         for (const double p : {0.0, 0.06, 0.30, -1.0}) {
             CHECK(same(on.for_step(p, 1, 1, false), on.for_step(p, 1, 1, true)));
             CHECK(!same(on.for_step(p, 1, 1, false), off.for_step(p, 1, 1, false)));
@@ -721,7 +723,7 @@ void test_sampled_stream_plan() {
         for (int prev = 0, pos = 0; pos < kTokens; ++pos) plain.push_back(prev = target(prev, pos, seed));
         std::vector<int> shape[2];
         for (const bool on : {false, true}) {
-            const auto base = config(w, on ? "1" : nullptr);
+            const auto base = config(w, on ? "1" : "0");
             ds41::c1::TreeRenewalState state{};
             state.reset(base.for_step(-1.0, 1, 1, false));
             std::vector<int> text;

@@ -296,8 +296,8 @@ void test_long_drafts() {
         for (const char* v : {"", "0", "2", "true", "1"}) {
             setenv("DS41_GREEDY_LONG_DRAFTS", v, 1);
             const auto cfg = OptTreeConfig::from_env(world);
-            const bool want = world <= 2 && std::string(v) == "1";
-            CHECK(cfg.long_drafts == want, "only \"1\" on one and two ranks turns it on");
+            const bool want = world <= 2 && (!*v || std::string(v) == "1");
+            CHECK(cfg.long_drafts == want, "on with one and two ranks");
             CHECK((cfg.digest_u64() != OptTreeConfig{true}.digest_u64()) == want, "off leaves the startup digest unchanged");
         }
     }
