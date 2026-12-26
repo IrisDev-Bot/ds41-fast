@@ -1893,6 +1893,10 @@ fn engine_submit(
     if !opts.is_default() {
         return (ffi::DS41_ERR_NOT_FOUND, None);
     }
+    // This call cannot ask for missing pixels.
+    if images.iter().any(|img| img.patches_f32.is_empty()) {
+        return (ffi::DS41_ERR_OOM_FLOOR, None);
+    }
     let c_imgs: Vec<ffi::Ds41ImageInput> = images
         .iter()
         .map(|img| ffi::Ds41ImageInput {
@@ -12124,6 +12128,55 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         let rc = vision::submit_resolving(&bare, vec![0], images, |p, imgs| (ffi::DS41_ERR_IMAGE_DATA, (), p, imgs)).unwrap_err();
         assert!(vision::never_fit_text(rc).unwrap().contains("need 260 MiB"));
         assert!([ffi::DS41_ERR_OOM_FLOOR, ffi::DS41_ERR_INTERNAL, 0].iter().all(|&rc| vision::never_fit_text(rc).is_none()));
+
+        // DS41_VISION_ASYNC=1: 75 new images hold all the memory, and the known one before them needs some, too.
+        let mut images: Vec<_> = (0..76).map(|i| {
+            let i = if i == 0 { 0 } else { 100 + i };
+            vision::resolve_image(vision::parse_data_image_url(&tagged_png_url(&format!("known-{i}"))).unwrap(), &bare).unwrap()
+        }).collect();
+        assert_eq!(images.iter().filter(|i| i.patches_f32.is_empty()).count(), 1);
+        images[0].span_start = 1;
+        let mut encode = |input: vision::EncodeInput| {
+            drop(input);
+            vision_cache::FeatureBuf::zeroed(184 * 5120).ok_or(vision::SubmitResolveError::Engine(ffi::DS41_ERR_OOM_FLOOR))
+        };
+        let rc = vision::submit_resolving_with(&bare, vec![0], images, None, &|| false, Some(&mut encode), |p, mut imgs| {
+            assert_eq!(imgs[0].span_start, 1, "same order");
+            imgs.iter_mut().for_each(|i| i.result = if i.features.is_none() { ffi::DS41_IMAGE_NEEDED } else { ffi::DS41_IMAGE_CACHED });
+            (if imgs[0].features.is_none() { ffi::DS41_ERR_IMAGE_DATA } else { ffi::DS41_OK }, (), p, imgs)
+        });
+        assert_eq!(rc, Ok(()));
+
+        // A library without ds41_engine_submit_images copies the pixels at once, so all of them must be there.
+        let old = ffi::LoadedEngine::load_with_cfg(default_lib_path(), &cfg).unwrap().without_image_refs();
+        let others = vision::VisionHostReservation::try_reserve(vision::MAX_OUTSTANDING_VISION_HOST_BYTES).unwrap();
+        let mut images = [vision::resolve_image(vision::parse_data_image_url(&tagged_png_url("old")).unwrap(), &bare).unwrap()];
+        let ids = vec![encoding1214::IMAGE_TOKEN_ID; 184];
+        let mut go = || engine_submit(&old, &short_req(1, 1), &ids, &mut images, &ffi::Ds41SubmitOpts::default()).0;
+        assert_eq!(go(), ffi::DS41_ERR_OOM_FLOOR);
+        drop(others);
+    }
+
+    /// The reusable prefix gets shorter between the attempts: only the images that it no longer holds are decoded.
+    #[test]
+    fn a_shrinking_prefix_decodes_only_what_is_needed() {
+        let cache = vision_cache::FeatureCache::new(0, 0, false, Box::new(|| None));
+        cache.activate(b"w");
+        let images = (0..76).map(|i| {
+            let raw = vision::parse_data_image_url(&tagged_png_url(&format!("shrink-{i}"))).unwrap();
+            let grid = vision_cache::Grid { n_vit_h: 39, n_vit_w: 39, n_llm_h: 13, n_llm_w: 13, span_tokens: 184 };
+            cache.admit(cache.source_id(&raw), grid, None);
+            vision::resolve_image(raw, &cache).unwrap()
+        }).collect();
+        let mut decoded = Vec::new();
+        let rc = vision::submit_resolving(&cache, vec![0], images, |p, mut imgs| {
+            let have = imgs.iter().filter(|i| !i.patches_f32.is_empty()).count();
+            decoded.push(have);
+            imgs.iter_mut().for_each(|i| i.result = ffi::DS41_IMAGE_SKIPPED);
+            if have < 5 { imgs[75 - have].result = ffi::DS41_IMAGE_NEEDED; }
+            (if have < 5 { ffi::DS41_ERR_IMAGE_DATA } else { ffi::DS41_OK }, (), p, imgs)
+        });
+        assert_eq!((rc, decoded), (Ok(()), vec![0, 1, 2, 3, 4, 5]));
     }
 
     #[test]

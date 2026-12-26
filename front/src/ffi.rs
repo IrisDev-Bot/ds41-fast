@@ -1032,6 +1032,13 @@ impl LoadedEngine {
         }
     }
 
+    /// Like a library from before `ds41_engine_submit_images`.
+    #[cfg(test)]
+    pub fn without_image_refs(mut self) -> Self {
+        (self.fn_submit_images, self.fn_submit_images_ex) = (None, None);
+        self
+    }
+
     pub fn supports_image_refs(&self) -> bool {
         self.fn_submit_images.is_some()
     }
