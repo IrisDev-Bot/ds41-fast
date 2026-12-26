@@ -88,7 +88,7 @@ using Clock = std::chrono::steady_clock;
 
 // What the cut-out code needs from headers that require CUDA.
 namespace ds41::runtime {
-inline constexpr int kMaxPrefillBatch = 16384;
+inline constexpr int kMaxPrefillBatch = 18432;
 inline constexpr int kMaxDecodeBatch = 64;
 using kv_layout::kMaxSpecK;
 struct Ds41KvPool { static constexpr int kMaxForkBranches = kv_layout::kMaxForkBranches; };
@@ -713,7 +713,7 @@ void test_rows_uniform() {
 
 void test_command_matrix() {
     int commands = 0, bursts = 0;
-    for (int m : {1, 2, 128, 4096, 16384, 32768, 58000, 131072}) {
+    for (int m : {1, 2, 128, 4096, 16384, 18432, 32768, 58000, 131072}) {
         for (bool has_sp : {false, true}) {
             std::vector<Fwd> cases;
             const Fwd base = prefill(m, has_sp, uint32_t(m) + (has_sp ? 1u : 0u));
@@ -723,6 +723,11 @@ void test_command_matrix() {
                 Fwd f = base; // lookahead
                 add_lookahead(f, 16384);
                 cases.push_back(f);
+                if (m == ds41::kLongChunkRows) { // two chunks of DS41_PREFILL_LONG_ROWS behind each other
+                    f = base;
+                    add_lookahead(f, ds41::kLongChunkRows);
+                    cases.push_back(f);
+                }
                 f = base; // slice
                 f.slice = WirePrefillSlice{41u, 1u << ds41::prefill_slice::kMinCutLayer};
                 cases.push_back(f);
@@ -792,12 +797,14 @@ void test_command_matrix() {
                     std::memcpy(&flags, on.data() + 12, 4u);
                     CHECK((flags & kFwdFlagCompactPrefill) != 0u);
                 }
-                Mesh w(1, 4, true);
-                Got g;
-                CHECK(parse(w, on, g) && !w.poisoned_);
-                CHECK(same_got(g, ref));
-                CHECK((g.flags & kFwdFlagCompactPrefill) == 0u);
-                CHECK(parse(w, want, g) && same_got(g, ref)); // the long form still works while on
+                for (const int world : {4, 2}) {
+                    Mesh w(1, world, true);
+                    Got g;
+                    CHECK(parse(w, on, g) && !w.poisoned_);
+                    CHECK(same_got(g, ref));
+                    CHECK((g.flags & kFwdFlagCompactPrefill) == 0u);
+                    CHECK(parse(w, want, g) && same_got(g, ref)); // the long form still works while on
+                }
                 ++commands;
             }
         }

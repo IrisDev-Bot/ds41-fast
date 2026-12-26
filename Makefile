@@ -1136,7 +1136,12 @@ $(BUILD)/gen/kv_budget_host.inc: src/engine/10_step_common.cuh
 	@mkdir -p $(dir $@)
 	awk '/^inline void reserve_active_kv_budget_locked\(/ { on = 1 } on { print } on && /^}/ { exit }' $< > $@
 
-DECODE_SHARE_HOST_DEPS := tests/test_decode_share_host.cpp $(BUILD)/gen/kv_budget_host.inc include/ds41_decode_share.hpp include/ds41_shared_prefill.hpp include/ds41_tp1_layer_major.hpp include/ds41_prefill_slice.hpp include/ds41_sched.hpp include/ds41_config.h
+# Who may join a pass with several prompts, in the same way.
+$(BUILD)/gen/share_pass_host.inc: src/engine/10_step_common.cuh
+	@mkdir -p $(dir $@)
+	awk '/^inline [a-z0-9_:A-Z]+ (text_chunks|waits_for_prefill|can_share_pass)\(/ { on = 1 } on { print } /^}/ { on = 0 }' $< > $@
+
+DECODE_SHARE_HOST_DEPS := tests/test_decode_share_host.cpp $(BUILD)/gen/kv_budget_host.inc $(BUILD)/gen/share_pass_host.inc include/ds41_decode_share.hpp include/ds41_shared_prefill.hpp include/ds41_tp1_layer_major.hpp include/ds41_prefill_slice.hpp include/ds41_sched.hpp include/ds41_config.h
 $(BUILD)/test_decode_share_host: $(DECODE_SHARE_HOST_DEPS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) -I$(BUILD)/gen $< -o $@
 

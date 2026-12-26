@@ -145,6 +145,11 @@ inline constexpr uint32_t dispatch_class(int64_t m, const DispatchThresholds& th
            (m >= th.kernel_min_m ? 8u : 0u);
 }
 
+// Do all text chunks of kDefaultClassMinRows rows and more run one class of kernels, however long they are?
+inline constexpr bool one_class(const DispatchThresholds& th) noexcept {
+    return std::max({th.sp_min_m, th.pp_min_m, th.kernel_min_m}) <= kDefaultClassMinRows;
+}
+
 // Smallest chunk in the class of a full chunk of `chunk` rows (for the startup log).
 inline constexpr int32_t class_min_rows(int32_t chunk, const DispatchThresholds& th) noexcept {
     int32_t lo = kBinvSmallMaxM + 1;
@@ -519,6 +524,11 @@ inline bool micro_cont_requested_in_env() noexcept {
     const char* e = std::getenv("DS41_PREFIX_MICRO_CONT");
     return e && *e && std::strcmp(e, "0") != 0;
 }
+// Exactly "1": also in a configuration that was never compared with a cold prefill (micro_cont_tail_ok).
+inline bool micro_cont_one_in_env() noexcept {
+    const char* e = std::getenv("DS41_PREFIX_MICRO_CONT");
+    return e && std::strcmp(e, "1") == 0;
+}
 // What the toggle needs: prefix parking, and kernels whose per-row results do not depend on the
 // chunk size (BINV exact math, CED with the exact trim).
 //
@@ -530,10 +540,13 @@ inline bool micro_cont_requested_in_env() noexcept {
 inline constexpr bool micro_cont_supported(bool park, bool binv_exact, bool ced_exact) noexcept {
     return park && binv_exact && ced_exact;
 }
-// The decoder tail of the exact trim. Four ranks need Cyclic-4 (DS41_CED_CYCLIC4_SP=1, the default). Two ranks have a
-// block tail only, three have a cyclic tail of their own (DS41_TP3_CYCLIC3_CED, on by default). Three ranks: 168 of 168
-// states of 56 continuations equal a cold prefill (DS41_PREFIX_DIGEST=1), with that tail on. With 0 it was not compared.
-inline constexpr bool micro_cont_tail_ok(bool has_cyclic4, bool cyclic4_on) noexcept { return !has_cyclic4 || cyclic4_on; }
+// The decoder tail of the exact trim. `cyclic_on`: it really runs on cyclic rows. Four ranks need that (Cyclic-4,
+// DS41_CED_CYCLIC4_SP=1, the default). Two ranks have a block tail only. Three have a cyclic tail of their own
+// (DS41_TP3_CYCLIC3_CED, on by default), and with it 168 of 168 states of 56 continuations equal a cold prefill
+// (DS41_PREFIX_DIGEST=1). Their block tail was not compared, so it needs `asked`: DS41_PREFIX_MICRO_CONT=1 set by hand.
+inline constexpr bool micro_cont_tail_ok(int world, bool cyclic_on, bool asked) noexcept {
+    return world <= 2 || cyclic_on || (world == 3 && asked);
+}
 
 // The ranks of the cluster. Without sequence-parallel prefill several ranks run other mHC kernels in a cold chunk than
 // in a forced one, so they need it, and a tail that qualifies. One rank shares neither chunks nor tails: its cold chunks

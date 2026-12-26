@@ -215,7 +215,7 @@ One and two Sparks
 
 One and two Sparks · `DS41_TP2_WS_LOAN=1` · on
 
-The buffers of a 16K prefill chunk are idle while the server decodes, so they hold more experts then: about 215 on one Spark and 389 per Spark on two, with no more memory. A pass with more than 640 new tokens takes them back first, in about 50&nbsp;ms, and the most used experts stay. Same output bits.
+The buffers of a prefill chunk are idle while the server decodes, so they hold more experts then, with no more memory: about 215 on one Spark, where a chunk has up to 16,384 tokens, and 446 per Spark on two, where it has up to 18,432 (389 with `DS41_PREFILL_LONG_ROWS=0`). A pass with more than 640 new tokens takes them back first, in about 50&nbsp;ms, and the most used experts stay. Same output bits.
 
 ### Memory pages for later
 
@@ -304,7 +304,23 @@ In the second half of the model, each layer needs fewer tokens of a prompt than 
 
 Two Sparks · `DS41_PREFILL_EVEN_ROWS=10240` · on
 
-A prompt that would end in a short chunk is cut into even ones, for example 24K tokens into 12K + 12K instead of 16K + 8K, with the same output bits; with a last chunk of 2K to 7K tokens the time to the first token fell by 4 to 6 %, for example from 6.45 to 6.09&nbsp;s at 34,817 tokens and from 4.81 to 4.59&nbsp;s at 23,599.
+A prompt that would end in a short chunk is cut into even ones, for example 24K tokens into 12K + 12K instead of 16K + 8K, with the same output bits; with a last chunk of 2K to 7K tokens the time to the first token fell by 4 to 6 %, for example from 6.45 to 6.09&nbsp;s at 34,817 tokens and from 4.81 to 4.59&nbsp;s at 23,599. Both were measured without the longer chunks below (`DS41_PREFILL_LONG_ROWS=0`); a prompt of 34,817 tokens that runs alone now takes those.
+
+### One chunk less
+
+Two Sparks · `DS41_PREFILL_LONG_ROWS=18432` · on
+
+Every chunk of a prompt reads the experts again. If chunks of up to 18,432 instead of 16,384 tokens save a chunk, a prompt that runs alone takes them, for example 17K + 17K for 34K tokens instead of three chunks. Same output bits. Measured at 2,200&nbsp;MHz, seconds to the first token:
+
+| New tokens | `0` | `18432` | |
+| ---: | ---: | ---: | ---: |
+| 17,000 | 4.34 | 3.25 | -25% |
+| 32,000 | 5.36 | 5.37 | same |
+| 36,500 | 6.35 | 5.79 | -9% |
+
+Two starts each, new prompts. Lengths that need as many chunks as before do not change, for example 13K, 32K, 65K and 130K. Longer prompts gain less, because one chunk is a smaller part of them.
+
+The cost: a request that arrives while such a chunk runs waits for its end, on average over all moments up to 0.3&nbsp;s longer than before. As soon as another request is there, the next chunk has the usual size again. The larger buffers take the place of about 50 of 10,965 experts per Spark. Answers did not get measurably slower: prose +0.2%, code +0.1%, and two starts with the same setting differ by up to 0.4%.
 
 ## Prompts on one Spark
 

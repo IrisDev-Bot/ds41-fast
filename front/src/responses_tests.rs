@@ -597,6 +597,25 @@ fn tool_output_with_system_reminder_preserves_interleaved_thinking() {
 }
 
 #[test]
+fn an_engine_without_grammar_masks_refuses_a_schema_and_names_the_settings() {
+    let _on_guard = crate::json_schema::TestJsonSchemaGuard::set(true);
+    let (backend, tok) = (Backend::new(&[("fine", 1)]), BpeTokenizer1214::builtin_fallback());
+    let chat = r#"{"messages":[{"role":"user","content":"x"}],"max_tokens":8,"response_format":{"type":"json_object"}}"#;
+    let body = r#"{"input":"x","max_output_tokens":8,"text":{"format":{"type":"json_object"}}}"#;
+    let req = format!("POST {ROUTE} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+    let mut raw = Vec::new();
+    assert!(serve(&backend, &tok, &new_store(), true, req, &mut raw, &|| false).is_none());
+    for resp in [crate::handle_chat_completions(&backend, &tok, chat, &|| false), String::from_utf8(raw).unwrap()] {
+        assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "{resp}");
+        assert!(resp.contains("If DS41_BATCH_INVARIANT_EXACT and DS41_TC_DECODE_GEMV are both 0"), "{resp}");
+    }
+    assert!(backend.prompts.lock().unwrap().is_empty(), "nothing may reach the engine");
+    let plain = r#"{"messages":[{"role":"user","content":"x"}],"max_tokens":8}"#;
+    let resp = crate::handle_chat_completions(&backend, &tok, plain, &|| false);
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "no schema, no refusal: {resp}");
+}
+
+#[test]
 fn responses_api_enforces_text_format_json_schema_and_json_object_e2e() {
     let eng = Arc::new(ffi::LoadedEngine::load(crate::default_lib_path(), 4).unwrap());
     let driver = crate::EngineDriver::new(Arc::clone(&eng));

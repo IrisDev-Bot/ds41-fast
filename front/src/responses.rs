@@ -1290,7 +1290,7 @@ fn create<B: EngineBackend>(
             if !backend.grammar_enabled() {
                 return Err(unsupported(
                     "text.format",
-                    "Loaded engine library does not support constrained grammar masks (DS41_CAP_GRAMMAR_MASK)",
+                    json_schema::NO_GRAMMAR_MASKS,
                 ));
             }
             let defer_until = if params.thinking_mode != 0 {

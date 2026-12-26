@@ -419,7 +419,7 @@ void test_offload_cost_scale_one_and_two_ranks() {
 
     // Three and four ranks hold every expert in RAM.
     for (const int w : {3, 4}) CHECK(!cost::offload_scale_from_env(w).on());
-    CHECK(Tree::from_env({}, 3).digest_u64() == 0x8e1b992492841cc7ULL);
+    CHECK(Tree::from_env({}, 3).digest_u64() == 0x6db4e0e01c3631aaULL); // its own step times since v0.20.0
     CHECK(Tree::from_env({}, 4).digest_u64() == 0xa7e8257f75ec951fULL);
 
     // One rank: priced by default, off with the same switch. A miss costs twice as much as at two ranks.
@@ -537,8 +537,8 @@ void test_stream_prices() {
         CHECK(cost::stream_scale(w).more_rows_per_miss == cost::offload_scale(w).more_rows_per_miss);
         CHECK(cost::stream_scale(w).ram.more_rows > cost::offload_scale(w).ram.more_rows);
     }
-    // Three and four ranks: the same prices (digests in test 3e) and the same plans, hashed before this change.
-    CHECK(plan_hash(Tree::from_env({}, 3)) == 0x84b311a5a5067ff1ULL);
+    // Four ranks: the same prices (digest in test 3e) and the same plans, hashed before this change. Three have their own.
+    CHECK(plan_hash(Tree::from_env({}, 3)) == 0xf0d20c5347b0df66ULL);
     CHECK(plan_hash(Tree::from_env({}, 4)) == 0xd537a00bf1afe210ULL);
 
     // With many misses the ninth row still has a price: nothing is cut off at the limit.
@@ -717,12 +717,13 @@ void test_sampled_stream_plan() {
         for (int t = 0; t < kVocab; ++t) z[t] = static_cast<float>((prev * 17 + t * 7 + pos * 3) % 13) / 3.0f;
         return ds41::sample_token_exact(z, kVocab, static_cast<uint64_t>(pos), {seed, 1.0f, 1.0f, 0});
     };
-    int steps_on = 0, no_draft = 0, saved = 0, other_plan = 0;
+    int steps_on = 0, no_draft = 0, saved = 0, other_plan = 0, other_sibling = 0;
     for (const int w : {1, 2}) for (uint64_t seed = 1; seed <= 40; ++seed) {
         std::vector<int> plain;
         for (int prev = 0, pos = 0; pos < kTokens; ++pos) plain.push_back(prev = target(prev, pos, seed));
-        std::vector<int> shape[2];
-        for (const bool on : {false, true}) {
+        std::vector<int> shape[3];
+        for (const int arm : {0, 1, 2}) { // without the plan, with it, and with DS41_SAMPLED_SIBLING too
+            const bool on = arm > 0;
             const auto base = config(w, on ? "1" : "0");
             ds41::c1::TreeRenewalState state{};
             state.reset(base.for_step(-1.0, 1, 1, false));
@@ -747,7 +748,7 @@ void test_sampled_stream_plan() {
                 const auto prices = base.for_step(0.06, 1, 1, false);
                 const bool sampled_plan = prices.stream_prices;
                 CHECK(sampled_plan == on);
-                if (sampled_plan) budget::blend_tree_probs(5, 1.0f, conf, p, q, r);
+                if (sampled_plan) budget::blend_tree_probs(5, 1.0f, conf, p, q, r, arm == 2);
                 ds41::routing::Planner planner{};
                 planner.prepare(5, p, q, r, ds41::joint_survival::Model{});
                 planner.budget  = {8, 1, sampled_plan ? 0 : 1};
@@ -762,22 +763,23 @@ void test_sampled_stream_plan() {
                     if (k >= plan.K) break;
                     if (draft[k] != next) {
                         if (plan.F && plan.fork_depth[0] == k && plan.fork_rank[0] == 1 && sibling[k] == next) {
-                            text.push_back(target(next, pos + k + 1, seed)); ++emitted; saved += on;
+                            text.push_back(target(next, pos + k + 1, seed)); ++emitted; saved += arm == 1;
                         }
                         break;
                     }
                     prev = next;
                 }
                 state.observe_step(prices, emitted, plan.expected_emit, plan.expected_ms, true);
-                shape[on].push_back(plan.K * 10 + plan.F);
-                if (on) { ++steps_on; no_draft += plan.K == 0; }
+                shape[arm].push_back(plan.K * 10 + plan.F);
+                if (arm == 1) { ++steps_on; no_draft += plan.K == 0; }
             }
             text.resize(kTokens);
             CHECK(text == plain);
         }
         other_plan += shape[0] != shape[1];
+        other_sibling += shape[1] != shape[2];
     }
-    CHECK(other_plan == 80 && no_draft > steps_on / 100 && saved > 0);
+    CHECK(other_plan == 80 && other_sibling == 80 && no_draft > steps_on / 100 && saved > 0);
     std::printf("  80 texts of %d tokens equal plain sampling; with the switch %d of %d steps check no draft, %d siblings used\n",
                 kTokens, no_draft, steps_on, saved);
 
@@ -794,6 +796,87 @@ void test_sampled_stream_plan() {
     CHECK(e12.find("r.last_prefix_hits = hits;") != std::string::npos);
     // A copy from the text (DS41_EDIT_COPY) goes before them only if it is at least as long.
     CHECK(e12.find("if (n > 0 && n >= long_draft.add) {") != std::string::npos);
+}
+
+// DS41_SAMPLED_SIBLING: the plan of one sampled stream also corrects the chance of the second candidate.
+void test_sampled_sibling() {
+    std::printf("[Test 3e4] Second candidate of a single sampled stream...\n");
+    namespace cost = ds41::tp3_cost;
+    namespace budget = ds41::profiled_budget;
+    using Tree = ds41::c1::TreeCostV2Config;
+    const auto config = [](int w, const char* sibling) {
+        if (sibling) setenv("DS41_SAMPLED_SIBLING", sibling, 1);
+        const auto t = Tree::from_env(cost::offload_scale_from_env(w), w);
+        unsetenv("DS41_SAMPLED_SIBLING");
+        return t;
+    };
+    unsetenv("DS41_SAMPLED_SIBLING");
+    for (const int w : {1, 2}) {
+        CHECK(!config(w, "0").sampled_sibling && config(w, "1").sampled_sibling);
+        CHECK(config(w, nullptr).digest_u64() == config(w, w == 1 ? "1" : "0").digest_u64()); // on by default with one node
+        CHECK(config(w, "0").digest_u64() != config(w, "1").digest_u64()); // both nodes must agree at the start
+        CHECK(config(w, "1").for_step(0.06, 1, 1, false).sampled_sibling);
+        setenv("DS41_SAMPLED_STREAM_PLAN", "0", 1); // part of that plan
+        CHECK(!config(w, "1").sampled_sibling && config(w, "1").digest_u64() == config(w, nullptr).digest_u64());
+        unsetenv("DS41_SAMPLED_STREAM_PLAN");
+    }
+    for (const int w : {3, 4}) CHECK(!config(w, "1").sampled_sibling && config(w, "1").digest_u64() == config(w, nullptr).digest_u64());
+
+    // A probability for every input, also for broken ones; higher with the share, the confidence and the temperature.
+    for (const double t : {-1.0, 0.0, 0.01, 0.5, 0.7, 1.0, 1.2, 2.0, 1e9})
+        for (const double c : {0.0, 0.2, 0.9, 1.0})
+            for (int i = 0; i <= 100; ++i) {
+                const double x = budget::sibling_probability(i / 100.0, c, t);
+                CHECK(x > 0.0 && x < 1.0);
+                if (i) CHECK(x >= budget::sibling_probability((i - 1) / 100.0, c, t));
+                CHECK(x <= budget::sibling_probability(i / 100.0, std::min(1.0, c + 0.1), t));
+                CHECK(x <= budget::sibling_probability(i / 100.0, c, t + 0.1));
+            }
+    CHECK(budget::sibling_probability(0.5, 0.5, 0.1) == budget::sibling_probability(0.5, 0.5, 0.5)); // no fit beyond the ends
+    CHECK(budget::sibling_probability(0.5, 0.5, 1.2) == budget::sibling_probability(0.5, 0.5, 5.0));
+    CHECK(std::fabs(budget::sibling_probability(0.5, 0.5, 1.0) - 1.0 / (1.0 + std::exp(0.473))) < 1e-12);
+    {   // a second candidate that is next to impossible, without and with a third one
+        const float conf = 0.5f;
+        double p = 1.0, q = std::exp(-740.0), r = 0.0;
+        budget::blend_tree_probs(1, 0.001f, &conf, &p, &q, &r, true);
+        CHECK(q > 0.0 && q < 1.0 && r == 0.0);
+        p = 0.5, q = std::exp(-740.0), r = 0.4;
+        budget::blend_tree_probs(1, 0.001f, &conf, &p, &q, &r, true);
+        CHECK(q > 0.0 && r >= 0.0 && p + q + r <= 1.0 + 1e-12);
+    }
+
+    // In the plan: the first candidate as without it, the second one by the fit, the third keeps its ratio to the second.
+    SplitMix64 rng(21);
+    for (int i = 0; i < 4000; ++i) {
+        float  conf[8];
+        double p[8], q[8], r[8];
+        const float temp = i % 3 == 0 ? 0.6f : i % 3 == 1 ? 1.0f : 1.2f;
+        for (int j = 0; j < 8; ++j) {
+            conf[j] = static_cast<float>(rng.u01());
+            p[j] = i == 0 ? 1.0 : i == 1 ? 0.0 : rng.u01();
+            q[j] = (1.0 - p[j]) * rng.u01();
+            r[j] = (1.0 - p[j] - q[j]) * rng.u01();
+        }
+        q[1] = 0.0;      // no second candidate
+        conf[3] = -1.0f; // no confidence
+        double a1[8], a2[8], a3[8], b1[8], b2[8], b3[8];
+        for (int j = 0; j < 8; ++j) { a1[j] = b1[j] = p[j]; a2[j] = b2[j] = q[j]; a3[j] = b3[j] = r[j]; }
+        budget::blend_tree_probs(8, temp, conf, a1, a2, a3);
+        budget::blend_tree_probs(8, temp, conf, b1, b2, b3, true);
+        for (int j = 0; j < 8; ++j) {
+            CHECK(b1[j] == a1[j]);
+            CHECK(b2[j] >= 0.0 && b3[j] >= 0.0 && b1[j] + b2[j] + b3[j] <= 1.0 + 1e-12);
+            if (j == 1 || j == 3 || j >= 5 || a2[j] <= 0.0) { CHECK(b2[j] == a2[j] && b3[j] == a3[j]); continue; }
+            const double left = 1.0 - a1[j];
+            CHECK(std::fabs(b2[j] - left * budget::sibling_probability(a2[j] / left, conf[j], temp)) < 1e-12);
+            CHECK(b3[j] <= a3[j] * (b2[j] / a2[j]) + 1e-12);
+        }
+        double c1[8], c2[8]; // without a third candidate
+        std::copy(p, p + 8, c1); std::copy(q, q + 8, c2);
+        budget::blend_tree_probs(8, temp, conf, c1, c2, nullptr, true);
+        for (int j = 0; j < 8; ++j) CHECK(c1[j] == b1[j] && c2[j] == b2[j]);
+    }
+    CHECK(read_text_file("src/engine/12_step_tp4.cuh").find("step_tree_cost_v2.sampled_sibling);") != std::string::npos);
 }
 
 void test_k0_probe() {
@@ -1284,6 +1367,7 @@ int main() {
     test_offload_cost_scale_one_and_two_ranks();
     test_stream_prices();
     test_sampled_stream_plan();
+    test_sampled_sibling();
     test_k0_probe();
     test_k0_probe_survives_knapsack();
     test_lone_request_depth_cap();
