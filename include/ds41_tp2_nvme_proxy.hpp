@@ -443,6 +443,7 @@ public:
         abort_requested_.store(false, std::memory_order_release);
         opened_.store(0ULL, std::memory_order_release); // the request numbers start again
         copies_may_wait_ = false;
+        looked_up_       = LookedUp{};
         stats_ = Tp2NvmeProxyStats{};
         prof_cold_experts_read_.store(0ULL, std::memory_order_relaxed);
         prof_cold_bytes_read_.store(0ULL, std::memory_order_relaxed);
@@ -571,6 +572,38 @@ public:
         }
         if (engine_) return engine_->last_fault_code();
         return NvmeFaultCode::None;
+    }
+
+    // One line for the log once a fault is latched: the raw fault words and counters, and what the drive thread found when it
+    // last looked up a request: how many experts the GPU missed, and those among them that the cache already had. A lost copy
+    // looks like that. `inspect` = false: the words only. Never waits: a proxy that holds its lock is reported as busy.
+    void fault_report(uint32_t gpu_word, bool inspect, char* out, size_t bytes) const noexcept {
+        if (out == nullptr || bytes == 0u) return;
+        out[0] = '\0';
+        if (!doorbell_) return;
+        size_t     at  = 0u;
+        const auto put = [&](const char* format, auto... v) noexcept {
+            const int n = std::snprintf(out + at, bytes - at, format, v...);
+            at = n < 0 ? at : std::min(bytes - 1u, at + static_cast<size_t>(n));
+        };
+        // A failure moves the counters on too, to wake the GPU: they say how far it got, not that the bytes came.
+        put("offload fault: proxy_word=%u proxy_code=%u gpu_word=%u req_seq=%llu w13_done_seq=%llu done_seq=%llu promo_done_seq=%llu",
+            doorbell_->load_fault_acquire(), static_cast<uint32_t>(fault_code()), gpu_word,
+            static_cast<unsigned long long>(doorbell_->load_req_seq_acquire()),
+            static_cast<unsigned long long>(doorbell_->load_w13_done_seq_acquire()),
+            static_cast<unsigned long long>(doorbell_->load_done_seq_acquire()),
+            static_cast<unsigned long long>(doorbell_->load_promo_done_seq_acquire()));
+        if (!inspect) { put("%s", " lookup=not read"); return; }
+        const std::unique_lock<std::mutex> lk(io_mu_, std::try_to_lock);
+        if (!lk.owns_lock()) { put("%s", " lookup=busy"); return; }
+        put(" lookup: seq=%llu layer=%u gpu_missed=%u of_these_in_cache=", static_cast<unsigned long long>(looked_up_.seq),
+            looked_up_.layer, looked_up_.missed);
+        uint32_t n = 0u;
+        for (uint32_t e = 0u; e < kNumExperts; ++e) {
+            if (((looked_up_.known[e >> 6u] >> (e & 63u)) & 1u) != 0u && ++n <= 16u) put("%s%u", n > 1u ? "," : "", e);
+        }
+        if (n == 0u) put("%s", "none");
+        else if (n > 16u) put(" and %u more", n - 16u);
     }
 
     RankFaultVote local_fault_vote() const noexcept {
@@ -1444,6 +1477,15 @@ private:
         const bool admit_cold = (req_slot.flags & DOORBELL_FLAG_NO_ADMIT) == 0u &&
                                 (req_slot.flags & DOORBELL_FLAG_SCRATCH_SUBPASS) == 0u;
 
+        looked_up_ = {req_seq, layer, 0u, {}};
+        for (uint32_t w = 0u; w < kBitmapWords; ++w) {
+            for (uint64_t left = req_slot.cold_bm[w]; left != 0ULL; left &= left - 1ULL) {
+                const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(left));
+                ++looked_up_.missed;
+                if (cache_->is_expert_resident(layer, static_cast<uint16_t>(w * 64u + bit))) looked_up_.known[w] |= 1ULL << bit;
+            }
+        }
+
         LayerReservation res{};
         const bool res_ok = cache_->reserve_decode_bitmap(layer, active_bm, res, admit_cold);
         if (!res_ok) {
@@ -1929,6 +1971,12 @@ private:
     std::atomic<bool>   abort_requested_{false};
     std::atomic<uint64_t> last_seq_{0ULL};
     std::atomic<uint64_t> opened_{0ULL}; // OpenedLayer
+    struct LookedUp { // for fault_report(): the last request, before anything was read for it
+        uint64_t seq    = 0ULL;
+        uint32_t layer  = 0u;
+        uint32_t missed = 0u;              // experts without a slot on the GPU
+        uint64_t known[kBitmapWords]{};    // those of them that the cache counted as resident
+    } looked_up_;
     bool                  copies_may_wait_ = false; // a request came from a pass that may hold copies back
 
     uint32_t                    staging_cursor_ = 0u;

@@ -2726,6 +2726,13 @@ public:
             tp2_doorbell_host_,
             tp2_gpu_fault_host_) || !draft_experts_ok(nullptr);
     }
+    // One line for the log after a fault, "" without experts on the SSD. After a lost GPU fence it has the fault words only.
+    void nvme_fault_report(char* out, size_t bytes) const noexcept {
+        if (bytes != 0u) out[0] = '\0';
+        if (!nvme_offload_active_) return;
+        const uint32_t gpu_word = tp2_gpu_fault_host_ ? __atomic_load_n(tp2_gpu_fault_host_, __ATOMIC_ACQUIRE) : 0u;
+        tp2_proxy_.fault_report(gpu_word, !teardown_quarantined(), out, bytes);
+    }
     // False after a missing expert of the draft model could not be read. Drafts made since then are worthless.
     bool draft_experts_ok(std::string* err_out) const noexcept {
         if (!draft_expert_wait_.active()) return true;
