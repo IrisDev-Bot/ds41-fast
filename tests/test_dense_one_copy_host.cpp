@@ -73,11 +73,19 @@ void test_cpu_lists() {
     CHECK(one::cpu_list_mib(path.c_str()) == 1536u * static_cast<uint64_t>(::sysconf(_SC_PAGESIZE)) >> 20);
     (void)::unlink(path.c_str());
     CHECK(one::cpu_list_mib(path.c_str()) == 0u);
-    // 4930 MiB freed, 4533 taken: 397 more are free. MemAvailable shows 300 less than before, so 697 are missing in it.
-    static_assert(one::unseen_mib(100000u, 4930u, 4533u, 99700u) == 697u);
-    static_assert(one::unseen_mib(100000u, 4930u, 4533u, 100500u) == 0u); // it shows more than that, from somebody else
-    static_assert(one::unseen_mib(0u, 4930u, 4533u, 100u) == 0u && one::unseen_mib(100000u, 4930u, 4533u, 0u) == 0u); // not read
-    static_assert(one::unseen_mib(100000u, 30u, 20u, 50000u) == 30u); // somebody else took memory: not more than was freed
+    // 4930 MiB freed, 4533 taken: MemAvailable should show 397 more. It shows 300 less, so 697 are missing in it.
+    one::Unseen u;
+    u.lists = 500u;
+    u.packed(100000u, 4930u, 4533u, 99700u, 1557u);
+    CHECK(u.now(99700u, 1557u) == 697u);
+    CHECK(u.now(100300u, 1557u) == 97u);  // the lists get shorter, and MemAvailable shows more
+    CHECK(u.now(100397u, 1557u) == 0u);   // it shows everything, others have filled the lists again
+    CHECK(u.now(99000u, 1557u) == 697u);  // others have taken memory since
+    CHECK(u.now(99700u, 600u) == 100u && u.now(99700u, 400u) == 0u && u.now(0u, 1557u) == 0u);
+    u.packed(100000u, 4930u, 4533u, 99700u, 628u); // most of what is missing is not in the lists
+    CHECK(u.now(99700u, 1557u) == 128u);
+    u.packed(0u, 4930u, 4533u, 100u, 1557u);
+    CHECK(u.now(1u, 1557u) == 0u);
 }
 
 struct FakeSink final : pk::ExternalTensorSink {

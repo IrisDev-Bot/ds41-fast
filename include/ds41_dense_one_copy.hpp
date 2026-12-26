@@ -134,11 +134,21 @@ inline Id id_of(std::string_view name) noexcept {
 }
 inline Id id_of(const pack::TensorEntry& e) noexcept { return id_of(std::string_view(e.name, strnlen(e.name, sizeof(e.name)))); }
 
-// MemAvailable was `before` in front of the packing and is `after` behind it, all in MiB. How much of the `freed` memory does
-// it not show yet? `used`: what the packing has taken.
-constexpr uint64_t unseen_mib(uint64_t before, uint64_t freed, uint64_t used, uint64_t after) noexcept {
-    return before != 0u && after != 0u && before + freed > used + after ? std::min(before + freed - used - after, freed) : 0u;
-}
+// What the packing has freed and MemAvailable does not show yet, because it is in the lists that the kernel keeps for each CPU.
+// All numbers in MiB, 0: not read. At most what was missing right after the packing, and what is missing now.
+struct Unseen {
+    uint64_t expect = 0u; // MemAvailable after the packing if it showed everything
+    uint64_t lists  = 0u; // in the lists before the packing
+    uint64_t most   = 0u;
+    static constexpr uint64_t over(uint64_t a, uint64_t b) noexcept { return a > b ? a - b : 0u; }
+    void packed(uint64_t before, uint64_t freed, uint64_t taken, uint64_t after, uint64_t lists_after) noexcept {
+        expect = before == 0u || after == 0u ? 0u : over(before + freed, taken);
+        most   = std::min(over(expect, after), over(lists_after, lists));
+    }
+    uint64_t now(uint64_t available, uint64_t lists_now) const noexcept {
+        return available == 0u ? 0u : std::min({most, over(expect, available), over(lists_now, lists)});
+    }
+};
 
 // Free memory in the lists that the kernel keeps for each CPU. The next allocation can have it, but MemAvailable leaves it
 // out. After the packing that is up to 770 MiB, and it takes minutes until the lists are short again.
