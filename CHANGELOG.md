@@ -19,6 +19,7 @@ Measured at 2,200&nbsp;MHz, each change alone, so do not add them up. All are on
 - **Longer and copied drafts (`DS41_GREEDY_LONG_DRAFTS`, `DS41_EDIT_COPY`):** structured text, edits and agents +5.0% at temperature 0, code +4.6%. Prose does not change.
 - **Weights loaded while the Sparks exchange data (`DS41_GAP_L2PF`):** 1.3% less time per step on prose.
 - **First token** 5% sooner with prompts of 1.5K to 11K tokens.
+- **No work behind the end of an answer:** 25&nbsp;ms less per answer, 3% of a short tool call.
 
 ### Fixed (v0.20.0)
 
