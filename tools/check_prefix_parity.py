@@ -29,6 +29,7 @@ import random
 import re
 import sys
 import uuid
+from collections import Counter
 from typing import Dict, List, Tuple
 
 from bench_full_suite import OpenAIClient, RequestResult
@@ -42,8 +43,9 @@ CASES = ((9000, 30, 40), (9000, 500, 25), (24000, 45, 420), (24000, 900, 60), (2
 TURNS = ((9000, 20), (24000, 300), (9000, 9100, 9200, 9300))
 THINKING = ((24000, 400), (40000, 400))
 
-DIGEST = re.compile(r"prefix_digest rank=(\d+) seq=(\d+) ok=(\d) last,taps,dspark=(\S+) (dwin=\S+) "
+DIGEST = re.compile(r"prefix_digest rank=(\d) seq=(\d+) ok=(\d) last,taps,dspark=(\S+) (dwin=\S+) "
                     r"carry_pos=(\S+) rings=(\S+) comp=(\S+) idx=(\S*)")
+NODES = re.compile(r"ds41-serve (?:worker )?rank=\d(?:/| world_size=)(\d)")
 RESUME = re.compile(r"prefix_resume req=\d+ .*?level=(\d+) P=(\d+) lcp=\d+ keep=(\d+) .*?rows=(\d+)")
 
 
@@ -116,15 +118,22 @@ def run(args: argparse.Namespace) -> int:
 def compare_logs(paths: List[str]) -> int:
     seen: Dict[Tuple[int, int], List[Tuple[str, ...]]] = {}
     levels: Dict[int, Tuple[int, int, int]] = {}
+    silent, nodes = [], 0
     for path in paths:
+        before = sum(map(len, seen.values()))
         with open(path, encoding="utf-8", errors="replace") as fh:
             for line in fh:
                 m = DIGEST.search(line)
                 if m:
                     seen.setdefault((int(m[1]), int(m[2])), []).append(m.groups()[2:])
+                m = NODES.search(line)
+                if m:
+                    nodes = max(nodes, int(m[1]))
                 m = RESUME.search(line)
                 if m:
                     levels[int(m[2])] = (int(m[1]), int(m[3]), int(m[4]))
+        if sum(map(len, seen.values())) == before:
+            silent.append(path)
     compared, bad = 0, 0
     for (rank, seq), rows in sorted(seen.items()):
         if len(rows) < 2:
@@ -147,14 +156,19 @@ def compare_logs(paths: List[str]) -> int:
         bad += bool(parts)
         print(f"rank {rank} prompt {seq:>6} ({how}): " + ("DIFFERENT: " + ", ".join(parts) if parts else "equal")
               + (", drafter state differs" if drafts else ""))
-    ranks = {rank for rank, _ in seen}
-    missing = max(1, len(ranks)) * pairs() - compared
-    print(f"{compared - bad} of {compared} prompts equal, ranks {sorted(ranks)}" + (f", {missing} missing" if missing > 0 else ""))
+    ranks = sorted({rank for rank, _ in seen})
+    # Every node needs every prompt that one of them has twice, also a node that logged nothing.
+    pairs_of = Counter(rank for (rank, _), rows in seen.items() if len(rows) > 1)
+    wanted = max(pairs(), len({seq for (_, seq), rows in seen.items() if len(rows) > 1}))
+    missing = sum(wanted - pairs_of[rank] for rank in range(max([nodes - 1, 0, *ranks]) + 1))
+    print(f"{compared - bad} of {compared} prompts equal, ranks {ranks}" + (f", {missing} missing" if missing > 0 else ""))
+    for path in silent:
+        print(f"No prefix_digest line in {path}")
     if compared == 0:
         print("Nothing to compare. Was the server started with DS41_PREFIX_DIGEST=1 on all ranks?")
     elif not any(v[0] == 3 for v in levels.values()):
         print("No layer-20 resume (level=3) in these logs. DS41_L20_CKPT=1 was off or did not apply.")
-    return 1 if bad or missing > 0 else 0
+    return 1 if bad or missing > 0 or silent else 0
 
 
 def main() -> int:
