@@ -1,5 +1,6 @@
 // Host test of include/ds41_draft_end.hpp: whole answers with and without the rows behind a drafted end, also when the
-// drafter is wrong about it. Text, steps and committed length must be the same, and no row may read the end token.
+// drafter is wrong about it. Text, steps, committed length and what the statistics learn must be the same, and no row may
+// read the end token.
 #include "ds41_draft_end.hpp"
 #include "ds41_tp2_cold_shield.hpp"
 
@@ -11,6 +12,7 @@
 #include <iterator>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 #define CHECK(c) do { if (!(c)) { std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); std::exit(1); } } while (0)
@@ -30,13 +32,14 @@ int32_t target(const std::vector<int32_t>& context, uint64_t seed) {
 }
 
 struct Answer { std::vector<int32_t> text; std::vector<int> steps; // tokens of every pass
+                std::vector<std::pair<int32_t, bool>> learnt;              // of every pass: drafts that hold, one was wrong
                 long rows = 0, end_rows = 0; int wrong_end = 0, right_end = 0, one_row = 0; };
 
 struct Request { uint64_t seed; int32_t max_tokens; bool ignore_eos; bool fork; };
 
 // One pass: the last token, the drafts, and at most one runner-up of a draft with a row of its own.
 Answer decode(const Request& q, bool cut) {
-    Answer out;
+    Answer out{};
     std::vector<int32_t> context{3, 4, 5};
     for (;;) {
         const int left = q.max_tokens - static_cast<int>(out.text.size());
@@ -49,34 +52,38 @@ Answer decode(const Request& q, bool cut) {
             draft.push_back(rng() % 10 < 8 ? t : rng() % 3 == 0 ? kEnd : static_cast<int32_t>(rng() % kVocab));
             ahead.push_back(draft.back());
         }
-        int32_t k = static_cast<int32_t>(draft.size());
+        int32_t k = static_cast<int32_t>(draft.size()), rows = k + 1;
         int32_t fork_at = q.fork && k > 0 ? static_cast<int32_t>(rng() % static_cast<uint64_t>(k)) : -1;
         const int32_t alt = static_cast<int32_t>(rng() % kVocab);
         if (fork_at >= 0 && alt == draft[static_cast<size_t>(fork_at)]) fork_at = -1;
         const int32_t first_end = ds41::draft_end::before_end(k, [&](int32_t j) { return draft[static_cast<size_t>(j)]; });
-        if (cut && ds41::draft_end::applies(false, q.ignore_eos)) {
-            k = first_end;
-            if (fork_at >= k || alt == kEnd) fork_at = -1; // as 12_step_tp4.cuh does
+        if (cut && !q.ignore_eos) { // as 12_step_tp4.cuh does
+            if (first_end < k) { k = first_end + 1; rows = k; }
+            if (fork_at >= rows - 1 || alt == kEnd) fork_at = -1;
         }
         // Row j reads the context and the first j drafts.
         std::vector<int32_t> sampled;
         auto read = context;
-        for (int32_t j = 0; j <= k; ++j) {
+        for (int32_t j = 0; j < rows; ++j) {
             if (j > 0) { read.push_back(draft[static_cast<size_t>(j - 1)]); out.end_rows += read.back() == kEnd; }
             sampled.push_back(target(read, q.seed));
         }
-        out.rows += k + 1 + (fork_at >= 0);
+        out.rows += rows + (fork_at >= 0);
         out.end_rows += fork_at >= 0 && alt == kEnd;
-        const int a = ds41::cold_shield::walk(k, INT32_MAX, [&](int32_t j) { return sampled[static_cast<size_t>(j)] == draft[static_cast<size_t>(j)]; }).accepted;
+        const auto walked = ds41::cold_shield::walk(k, rows, [&](int32_t j) { return sampled[static_cast<size_t>(j)] == draft[static_cast<size_t>(j)]; });
+        const int a = walked.accepted;
+        // What the statistics learn: how many drafts hold up to the end token, and whether one was wrong.
+        const int32_t known = std::min(first_end + 1, static_cast<int32_t>(draft.size()));
+        out.learnt.push_back({std::min(walked.hits, known), walked.hits < known && walked.checked > walked.hits});
         std::vector<int32_t> emit(sampled.begin(), sampled.begin() + a + 1);
         if (fork_at == a && emit.back() == alt) {
             auto side = context;
             side.insert(side.end(), emit.begin(), emit.end());
             emit.push_back(target(side, q.seed));
         }
-        if (first_end < static_cast<int32_t>(draft.size()) && a >= std::min(first_end, k)) {
+        if (first_end < static_cast<int32_t>(draft.size()) && a >= first_end) {
             ++(emit[static_cast<size_t>(first_end)] == kEnd ? out.right_end : out.wrong_end);
-            out.one_row += k == 0;
+            out.one_row += rows == 1;
         }
         int n = 0;
         bool done = false;
@@ -99,7 +106,7 @@ void whole_answers() {
         const Answer all = decode(q, false), cut = decode(q, true);
         CHECK(all.text == cut.text);
         // A runner-up of the end token itself is not tried any more, so with one the steps may differ, never the text.
-        if (!q.fork) CHECK(all.steps == cut.steps);
+        if (!q.fork) CHECK(all.steps == cut.steps && all.learnt == cut.learnt);
         else forks_differ += all.steps != cut.steps;
         if (q.ignore_eos) { CHECK(all.rows == cut.rows); continue; }
         CHECK(cut.end_rows == 0);
@@ -120,8 +127,6 @@ void exact_verification_keeps_its_drafts() {
     const double p = 0.2, q = 0.5;
     CHECK(std::abs(q * (p / q) - p) < 1e-12);
     CHECK(std::abs(q * p - p) > 0.05);
-    CHECK(!ds41::draft_end::applies(true, false) && !ds41::draft_end::applies(false, true) && !ds41::draft_end::applies(true, true));
-    CHECK(ds41::draft_end::applies(false, false));
 }
 
 void counts() {
@@ -138,8 +143,8 @@ void place_in_the_engine() {
     const std::string s((std::istreambuf_iterator<char>(f)), {});
     size_t at = 0;
     for (const char* x : {"sds.sam_chain_tokens = std::move(chain_toks);", "tree_v2_planned_k += long_draft.add;", "if (!stops_at_end(sds)) continue;",
-                          "ds41::draft_end::before_end(", "snap_ks.push_back(sds.k_slot);", "alt == ds41::kEosTokenId && stops_at_end(dec_slots[0])",
-                          "v_tokens.push_back(d_tok);"}) {
+                          "ds41::draft_end::before_end(", "snap_ks.push_back(sds.rows() - 1);", "total_verify_rows += sds.rows();", "alt == ds41::kEosTokenId && stops_at_end(dec_slots[0])",
+                          "j < sds.rows() - 1; ++j", "v_tokens.push_back(d_tok);", "std::min(sds.rows(), live_rows)", "walk(sds.k_slot, slot_live,"}) {
         at = s.find(x, at);
         CHECK(at != std::string::npos);
     }

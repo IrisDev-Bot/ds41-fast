@@ -7,17 +7,16 @@
 // emitted. They read the end token and what the drafter made up after it, whose experts are often on the SSD: one row less
 // was 412 -> 216 ms for the last pass of a short tool call on one Spark.
 //
-// With greedy and shared-Gumbel verification the token of a row depends on its context, the seed and the position alone, so
-// the output, the steps and the committed state do not change. Exact `token` and `block` verification keep all drafts: there
-// the output depends on how many are tested. `ignore_eos` keeps them too, the answer goes on behind the end token.
+// The end token stays the last draft that the pass checks, so the acceptance statistics learn what they learnt before. With
+// greedy and shared-Gumbel verification the token of a row depends on its context, the seed and the position alone, so the
+// text and the committed state do not change. Exact `token` and `block` verification keep all rows: there the output
+// depends on how many drafts are tested. `ignore_eos` keeps them too, because the answer goes on behind the end token.
 
 #include "ds41_config.h"
 
 #include <cstdint>
 
 namespace ds41::draft_end {
-
-constexpr bool applies(bool exact_verify, bool ignore_eos) noexcept { return !exact_verify && !ignore_eos; }
 
 // How many of `drafts` tokens come before the first end token. `token(j)` is draft j.
 template <class Token>
