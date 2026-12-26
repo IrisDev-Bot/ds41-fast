@@ -2796,6 +2796,9 @@ public:
         tp2_lone_id_ = id;
         if (!alone) tp2_new_chat_.end();
     }
+    // After the step: passes outside of one, such as the replay of a cached prompt, start no new conversation.
+    void tp2_clear_lone_request() noexcept { tp2_alone_ = false; }
+    void tp2_end_new_chat() noexcept { tp2_new_chat_.end(); }
     void tp2_set_decode_active(bool active) noexcept {
         if (!nvme_offload_active_ || active == tp2_decode_active_flag_) return;
         tp2_decode_active_flag_ = active;

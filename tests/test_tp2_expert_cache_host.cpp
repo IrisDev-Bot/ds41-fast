@@ -515,7 +515,7 @@ void test_new_chat_rule_against_mirror() {
         auto hist   = std::make_unique<PrefillRoutingHistogram>();
         TopicTraffic traffic(12u);
         LayerReservation res{};
-        uint32_t seeds = 0u, other_victims = 0u, prompts = 0u, refused = 0u, not_now = 0u;
+        uint32_t seeds = 0u, other_victims = 0u, prompts = 0u, refused = 0u, not_now = 0u, between = 0u;
         bool same = true;
         for (uint32_t t = 1u; same && t <= 6000u; ++t) {
             const auto eids = traffic.next();
@@ -543,15 +543,16 @@ void test_new_chat_rule_against_mirror() {
                 }
                 std::sort(want.begin(), want.end());
                 for (const uint32_t n : not_here) not_now += !want.empty() && n > ~want[std::min<size_t>(want.size(), kAdmit) - 1u].first;
-                // The waves: ascending ids, eight missing experts in each.
+                // The waves: ascending ids, eight missing experts in each. A resident belongs to the wave of the missing one before it.
                 std::array<bool, kNumExperts>    active{};
                 std::array<int16_t, kNumExperts> wave_of{};
                 std::map<uint16_t, int>          wave;
                 for (uint32_t e = 0u, missing = 0u; e < kNumExperts; ++e) {
                     const auto id = static_cast<uint16_t>(e);
                     active[e]  = now.count(id) != 0u;
-                    wave_of[e] = static_cast<int16_t>(missing / 8u);
                     missing += active[e] && !mirror->has(id);
+                    wave_of[e] = static_cast<int16_t>(std::max(missing, 1u) - 1u) / 8;
+                    between += active[e] && mirror->has(id) && missing > 0u && missing % 8u == 0u;
                     if (waves && active[e]) wave[id] = wave_of[e];
                 }
                 const PrefillSweepOrder  order{active.data(), wave_of.data()};
@@ -587,6 +588,7 @@ void test_new_chat_rule_against_mirror() {
         CHECK(seeds > 100u && other_victims > 20u);
         all_refused += refused;
         all_not_now += not_now;
+        CHECK(between > 20u); // residents behind the last missing expert of a wave
     }
     CHECK(all_refused > 100u && all_not_now > 100u);
 

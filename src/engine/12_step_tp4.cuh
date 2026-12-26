@@ -654,6 +654,10 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         }
         engine->tp4_runtime.tp2_set_lone_request(live == 1, live == 1 ? serial : 0u);
     };
+    struct LoneRequestScope {
+        ds41::runtime::Ds41Tp4Runtime& rt;
+        ~LoneRequestScope() { rt.tp2_clear_lone_request(); }
+    } lone_request_scope{engine->tp4_runtime};
     note_lone_request();
     const bool slice_policy = slice.cfg.enabled && engine->cluster.is_active();
     const bool slice_bookkeeping = slice_policy || slice.cfg.force_mask != 0u || slice.active();
