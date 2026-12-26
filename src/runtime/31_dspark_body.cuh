@@ -181,8 +181,8 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                     dspark_cfg_.decode_fused && dspark_cfg_.tc_decode_gemv && (M_pre >= 1 && M_pre <= 128) &&
                     ((qr_local & 7) == 0) && ((kv_local & 7) == 0) && ((H & 31) == 0) &&
                     (lw.wq_a.cols == H) && (lw.wkv.cols == H) &&
-                    ((reinterpret_cast<uintptr_t>(lw.wq_a.weight) & 15u) == 0u) &&
-                    ((reinterpret_cast<uintptr_t>(lw.wkv.weight) & 15u) == 0u);
+                    ((ds41::dense_one::bits(lw.wq_a.weight) & 15u) == 0u) &&
+                    ((ds41::dense_one::bits(lw.wkv.weight) & 15u) == 0u);
                 const bool use_dmr_qkv =
                     (use_fp4_qkv || p12_qkv_ok) &&
                     ds41::dspark_diet_p20a::can_use_dspark_direct_mr_qkv(
@@ -304,7 +304,7 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                     ds41::dspark_body_opt::launch_dspark_dedup_scatter_rope_tail64_bf16(
                         d_o_local_, d_positions_, freqs32, d_q_local_, B, blk, H_local, kHeadDim, stream_);
                 } else if (M_ded <= 32 && ((H_local * kHeadDim) & 31) == 0 && (kQLoraRank & 255) == 0 &&
-                           ((reinterpret_cast<uintptr_t>(lw.wq_b.weight) & 15u) == 0u)) {
+                           ((ds41::dense_one::bits(lw.wq_b.weight) & 15u) == 0u)) {
                     ds41::dspark_body_opt::launch_dspark_dedup_wq_b_rope(
                         d_act_fp8_, d_act_scale_, lw.wq_b.weight, lw.wq_b.scale,
                         d_positions_, freqs32, d_q_local_, B, blk, H_local * kHeadDim, kQLoraRank, wqb_row_off, stream_);
@@ -334,7 +334,7 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                     const bool p12_dspark_wqb_ok =
                         dspark_cfg_.decode_fused && dspark_cfg_.tc_decode_gemv && (M_cur >= 1 && M_cur <= 128) &&
                         (((H_local * kHeadDim) & 31) == 0) && (lw.wq_b.cols == kQLoraRank) &&
-                        ((reinterpret_cast<uintptr_t>(lw.wq_b.weight) & 15u) == 0u);
+                        ((ds41::dense_one::bits(lw.wq_b.weight) & 15u) == 0u);
                     if (p12_dspark_wqb_ok) {
                         ds41::decode_fused::launch_wq_b_rope_p12(
                             d_act_fp8_, d_act_scale_, lw.wq_b.weight, lw.wq_b.scale, d_q_local_,
@@ -378,8 +378,8 @@ bool Ds41Tp4Runtime::run_dspark_body_eager(
                 dspark_cfg_.decode_fused && dspark_cfg_.tc_decode_gemv && (M_cur >= 1 && M_cur <= p12_wo_max_m) &&
                 (lw.wo_a.cols == 4096) && ((kOLoraRank & 31) == 0) && ((o_mid_local_dim & 31) == 0) &&
                 ((H & 15) == 0) &&
-                ((reinterpret_cast<uintptr_t>(lw.wo_a.weight) & 15u) == 0u) &&
-                ((reinterpret_cast<uintptr_t>(lw.wo_b.weight) & 15u) == 0u);
+                ((ds41::dense_one::bits(lw.wo_a.weight) & 15u) == 0u) &&
+                ((ds41::dense_one::bits(lw.wo_b.weight) & 15u) == 0u);
 
             bool dmr_wob_armed = false;
             bool dmr_wob_use_rsag = false;

@@ -1047,7 +1047,7 @@ inline uint32_t append_irq_pads(
     return pads;
 }
 
-// DS41_OFFLOAD_ALIGNED_READS=1, the default at W=1: experts start at any 4 KiB of the file, and the kernel cuts a read
+// DS41_OFFLOAD_ALIGNED_READS=1, the default at W=1 and 2: experts start at any 4 KiB of the file, and the kernel cuts a read
 // into commands of 128 KiB from its start, so every command touches two blocks of the drive. With `1` the first request of
 // a read is short and ends on a whole block of 128 KiB; all commands after it are whole blocks. The bytes read stay the
 // same, and every request is still a multiple of 4 KiB, so what takes the plain reads takes these too.
@@ -1076,7 +1076,7 @@ inline uint32_t resolve_aligned_reads(
 ) noexcept {
     if (why_plain != nullptr) *why_plain = nullptr;
     if (env != nullptr && env[0] != '\0') return env[0] == '1' && env[1] == '\0' ? kAlignedReadBytes : 0u;
-    if (world_size != 1) return 0u;
+    if (world_size != 1 && world_size != 2) return 0u;
     const char* const why = plain_reads_reason(drive);
     if (why_plain != nullptr) *why_plain = why;
     return why == nullptr ? kAlignedReadBytes : 0u;

@@ -69,6 +69,7 @@
 #include "ds41_c1_dinkelbach.hpp"
 #include "ds41_c1_routing_tree.hpp"
 #include "ds41_prompt_lookup.hpp"
+#include "ds41_draft_end.hpp"
 #include "ds41_edit_copy.hpp"
 #include "ds41_c1_adaptive_depth.hpp"
 #include "ds41_spec_trace.hpp"

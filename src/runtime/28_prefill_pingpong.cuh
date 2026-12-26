@@ -871,7 +871,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
             use_p13d_gemm(mb.m_sp, mb.m) && (mb.m_sp > 0) &&
             ((kQLoraRank & 127) == 0) && ((kHeadDim & 127) == 0) && ((H & 63) == 0) &&
             (lw.wq_a.cols == H) && (lw.wkv.cols == H) &&
-            (((reinterpret_cast<uintptr_t>(lw.wq_a.weight) | reinterpret_cast<uintptr_t>(lw.wkv.weight)) & 15u) == 0u) &&
+            (((ds41::dense_one::bits(lw.wq_a.weight) | ds41::dense_one::bits(lw.wkv.weight)) & 15u) == 0u) &&
             (((reinterpret_cast<uintptr_t>(sc_sp) | reinterpret_cast<uintptr_t>(lw.wq_a.scale) |
                reinterpret_cast<uintptr_t>(lw.wkv.scale)) & 1u) == 0u);
         if (p13d_qkv_ok &&
@@ -924,7 +924,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
             use_p13d_gemm(mb.m, mb.m) &&
             (((H_local * kHeadDim) & 127) == 0) && ((kQLoraRank & 63) == 0) && (kHeadDim == 512) &&
             (lw.wq_b.cols == kQLoraRank) && ((wqb_row_off & 31) == 0) &&
-            ((reinterpret_cast<uintptr_t>(lw.wq_b.weight) & 15u) == 0u) &&
+            ((ds41::dense_one::bits(lw.wq_b.weight) & 15u) == 0u) &&
             (((reinterpret_cast<uintptr_t>(mb.act_sc) | reinterpret_cast<uintptr_t>(lw.wq_b.scale)) & 1u) == 0u);
         rope_pending[mb.idx] = p13d_wqb_ok &&
             dense_p::try_wq_b_no_rope(dense, mb.act_fp8, mb.act_sc, lw.wq_b.weight, lw.wq_b.scale, d_q_local_,
@@ -1269,7 +1269,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
         if (mb.m_sp <= 0) return true;
         const LayerWeights& lw = weights_->layer(L);
         const bool wob_a2a_ok = H == 5120 && lw.wo_b.cols == 8192 &&
-            ((reinterpret_cast<uintptr_t>(lw.wo_b.weight) & 15u) == 0u);
+            ((ds41::dense_one::bits(lw.wo_b.weight) & 15u) == 0u);
         if (wob_a2a_ok &&
             dense_p::try_wo_b_a2a(dense, mb.a2a_rx, lw.wo_b.weight, lw.wo_b.scale, mb.sub_out_bf16,
                                   mb.m_sp, mb.m_sp_stride, H, stream_)) {
@@ -1441,7 +1441,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
             use_p13d_gemm(mb.m_sp, mb.m) && (mb.m_sp > 0) &&
             ((kQLoraRank & 127) == 0) && ((kHeadDim & 127) == 0) && ((H & 63) == 0) &&
             (lw.wq_a.cols == H) && (lw.wkv.cols == H) &&
-            (((reinterpret_cast<uintptr_t>(lw.wq_a.weight) | reinterpret_cast<uintptr_t>(lw.wkv.weight)) & 15u) == 0u) &&
+            (((ds41::dense_one::bits(lw.wq_a.weight) | ds41::dense_one::bits(lw.wkv.weight)) & 15u) == 0u) &&
             (((reinterpret_cast<uintptr_t>(sc_sp) | reinterpret_cast<uintptr_t>(lw.wq_a.scale) |
                reinterpret_cast<uintptr_t>(lw.wkv.scale)) & 1u) == 0u);
         if (p13d_qkv_ok &&
@@ -1509,7 +1509,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
             const bool p13d_wqb_ok =
                 use_p13d_gemm(mb.m_sp, mb.m) && ((wqb_n & 127) == 0) && ((kQLoraRank & 63) == 0) &&
                 (kHeadDim == 512) && (enc_lw.wq_b.cols == kQLoraRank) &&
-                ((reinterpret_cast<uintptr_t>(enc_lw.wq_b.weight) & 15u) == 0u) &&
+                ((ds41::dense_one::bits(enc_lw.wq_b.weight) & 15u) == 0u) &&
                 (((reinterpret_cast<uintptr_t>(qr_sc_sp) | reinterpret_cast<uintptr_t>(enc_lw.wq_b.scale)) & 1u) == 0u);
             rope_in_flash = p13d_wqb_ok &&
                 dense_p::try_wq_b_no_rope(dense, qr_fp8_sp, qr_sc_sp, enc_lw.wq_b.weight, enc_lw.wq_b.scale, d_q_local_,
@@ -1785,7 +1785,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
         ds41::pp_prof::ScopeGuard sg_wob(pp_prof, L, ds41::pp_prof::Stage::kWob, stream_);
         const bool wob_c4_pp_ok =
             (mb.m_sp >= 16) && (H == 5120) && (lw.wo_b.cols == 8192) &&
-            ((reinterpret_cast<uintptr_t>(lw.wo_b.weight) & 15u) == 0u) &&
+            ((ds41::dense_one::bits(lw.wo_b.weight) & 15u) == 0u) &&
             (env_batch_invariant_exact() == 0 || mb.m > 1024);
         if (wob_c4_pp_ok && pp_prof.active()) pp_prof.gates().wob_c4_used = true;
         if (wob_c4_pp_ok &&
@@ -2151,7 +2151,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
         const int n_tiles256 = H / 256; // 20
         const int nt_per_band = (mb.m <= 1024) ? 10 : ((mb.m <= 4096) ? 4 : ((mb.m <= 8192) ? 2 : 1));
         const bool band_sh_inline = run_shared && ((I_sh & 31) == 0) &&
-                                    ((reinterpret_cast<uintptr_t>(lw.shared_w2.weight) & 15u) == 0u);
+                                    ((ds41::dense_one::bits(lw.shared_w2.weight) & 15u) == 0u);
 
         // Pass 16B: Mode 2 Direct-MR W2 Slot-5 TX (consume cluster-agreed plan when present!)
         const auto m2_dmr_plan =
@@ -2218,7 +2218,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                 run_shared, band_sh_inline, (sh_ptr != nullptr), 0,
                 mb.m, H, I_sh, lw.shared_w2.rows, lw.shared_w2.cols,
                 reinterpret_cast<uintptr_t>(d_shared_act_fp8_), reinterpret_cast<uintptr_t>(d_shared_act_sc_),
-                reinterpret_cast<uintptr_t>(lw.shared_w2.weight),
+                ds41::dense_one::bits(lw.shared_w2.weight),
                 reinterpret_cast<uintptr_t>(lw.shared_w2.scale));
             const bool use_p24a_early_res = ds41::prefill_p24a::can_use_p24a_early_reserve(
                 ds41::prefill_p24a::env_w2_p24a_enabled(),
@@ -3242,7 +3242,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                                        (l2_persist_max_bytes_ > 0u) && (l2_policy_max_win_bytes_ > 0u);
             const bool h16_use_discard = h16_p15q_ok && env_prefill_discard_l2();
             const bool band_sh_inline = run_shared && ((I_sh & 31) == 0) &&
-                                        ((reinterpret_cast<uintptr_t>(lw.shared_w2.weight) & 15u) == 0u);
+                                        ((ds41::dense_one::bits(lw.shared_w2.weight) & 15u) == 0u);
             if (cdf.valid) {
                 last_prefill_diag_.cdfp16_bands = cdf.cdfp16_bands;
                 // The joint CSR still has global token IDs here. Consume it
@@ -3581,7 +3581,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                         run_shared, half_sh_inline, (sh_ptr != nullptr), 0,
                         mb.m, H, I_sh, lw.shared_w2.rows, lw.shared_w2.cols,
                         reinterpret_cast<uintptr_t>(sh_fp8), reinterpret_cast<uintptr_t>(sh_sc),
-                        reinterpret_cast<uintptr_t>(lw.shared_w2.weight),
+                        ds41::dense_one::bits(lw.shared_w2.weight),
                         reinterpret_cast<uintptr_t>(lw.shared_w2.scale), I_rank);
                     if (pp_prof.active() && mb.idx == 1) {
                         pp_prof.gates().p24a_layers += use_p24a_h16;
@@ -4082,7 +4082,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
             // Pass 15R/16B: Hide shared_w2(A) inside COMM6 ONLY when not using Pass 16B L2-hot in-band shared_w2!
             const bool m1_inband_sh =
                 run_shared && ds41::prefill_p16b::env_prefill_inband_shared_w2() &&
-                ((I_sh & 31) == 0) && ((reinterpret_cast<uintptr_t>(lw.shared_w2.weight) & 15u) == 0u);
+                ((I_sh & 31) == 0) && ((ds41::dense_one::bits(lw.shared_w2.weight) & 15u) == 0u);
             if (run_shared && m1_shw2_ovl && !m1_inband_sh) {
                 ds41::pp_prof::ScopeGuard sg_sh(pp_prof, L, ds41::pp_prof::Stage::kW2Shared, stream_);
                 if (!check_cuda(launch_linear_fp8_prequant(d_shared_act_fp8_, d_shared_act_sc_, lw.shared_w2, d_shared_out_, false,
@@ -4190,7 +4190,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                     run_shared, m1_inband_sh, (sh_ptr != nullptr), 0,
                     M, H, I_sh, lw.shared_w2.rows, lw.shared_w2.cols,
                     reinterpret_cast<uintptr_t>(d_shared_act_fp8_), reinterpret_cast<uintptr_t>(d_shared_act_sc_),
-                    reinterpret_cast<uintptr_t>(lw.shared_w2.weight),
+                    ds41::dense_one::bits(lw.shared_w2.weight),
                     reinterpret_cast<uintptr_t>(lw.shared_w2.scale), I_rank);
                 const bool use_p24b_m1 = p24b_candidate && can_fuse_sh;
                 const bool use_p24a_m1 = p24a_candidate && !use_p24b_m1;

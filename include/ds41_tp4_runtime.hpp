@@ -961,6 +961,7 @@ inline bool preload_mode_b_residency_from_expb(
 #include "ds41_l2pf_windows.hpp"
 #include "ds41_lmhead_g16_rt.hpp"
 #include "ds41_dspark_head_g16.hpp"
+#include "ds41_draft_vocab.hpp"
 #include "ds41_mhc_sharded.hpp"
 #include "ds41_multislot_sync.hpp"
 #include "ds41_moe_tetris.hpp"
@@ -987,6 +988,7 @@ inline bool preload_mode_b_residency_from_expb(
 #include "ds41_tp3_rank2.hpp"
 #include "ds41_tp_weight_check.hpp"
 #include "ds41_vmm_loader.hpp"
+#include "ds41_dense_one_copy.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -1124,7 +1126,7 @@ struct DenseTensorView {
 };
 
 struct Fp8WeightView {
-    const uint8_t* weight = nullptr; // [rows, cols] F8_E4M3
+    ds41::dense_one::WeightPtr weight = nullptr; // [rows, cols] F8_E4M3
     const uint8_t* scale  = nullptr; // [rows/32, cols/32] raw UE8M0 (decoded once if pack used SCALE_HYB)
     int            rows   = 0;
     int            cols   = 0;
@@ -1139,8 +1141,12 @@ struct Fp8WeightView {
     uint64_t       scale_nbytes = 0u;
     // Some columns of a wider matrix. The kernels stay those of the whole matrix, which gives the same bits.
     bool           cut_cols = false;
+    // DS41_DENSE_ONE_COPY: `weight` is null unless DenseRaw has unpacked the layer. The matrix is there all the time.
+    bool           packed_only = false;
 
-    bool valid() const noexcept { return weight != nullptr && scale != nullptr && rows > 0 && cols > 0; }
+    bool valid() const noexcept {
+        return (packed_only || ds41::dense_one::is_set(weight)) && scale != nullptr && rows > 0 && cols > 0;
+    }
 };
 
 struct Mxfp4ExpertTable {
@@ -1345,6 +1351,10 @@ struct LmHeadG16View {
     const float*   bound2   = nullptr; // [vocab_local] the same for both planes
     int            vocab_local  = 0;       // 32,320 on four ranks; 43,104, 43,104, 43,072 on three
     int            vocab_offset = 0;
+    // DS41_DRAFT_VOCAB: row p of all four is row row_ids[p] of the shard, the rows of the smaller draft vocabulary come
+    // first. nullptr: rows in their own order.
+    const int32_t* row_ids    = nullptr;   // [vocab_local]
+    int            draft_rows = 0;
 
     bool valid() const noexcept {
         return coarse != nullptr && residual != nullptr && bound1 != nullptr && bound2 != nullptr &&
@@ -1447,7 +1457,8 @@ public:
         bool require_all_40 = true,
         std::string* err_out = nullptr,
         const std::string& experts_bin_path = "",
-        ds41::dspark_expert_cache::DsparkExpertStore* draft_experts = nullptr
+        ds41::dspark_expert_cache::DsparkExpertStore* draft_experts = nullptr,
+        ds41::dense_one::HostStore* dense_store = nullptr
     );
 
     void set_tp2_experts_bin_path(const std::string& path) { tp2_experts_bin_path_ = path; }
@@ -1504,6 +1515,8 @@ public:
     // DS41_TP1_DSPARK_EXPERT_CACHE: serves the routed experts of the draft model that the loader left out of the slab. It is
     // open before bind_from_pack() and outlives the weights.
     ds41::dspark_expert_cache::DsparkExpertStore* draft_expert_store() const noexcept { return draft_experts_; }
+    // DS41_DENSE_ONE_COPY: the weights of the large dense matrices that the loader left out of the slab. Outlives the weights.
+    ds41::dense_one::HostStore* dense_store() const noexcept { return dense_store_; }
     bool embed_bound() const noexcept { return embed_w_.valid() || embed_cache_ != nullptr; }
     const DenseTensorView& final_norm() const noexcept { return final_norm_w_; }
     const DenseTensorView& head_weight() const noexcept { return head_w_; }
@@ -1586,6 +1599,7 @@ private:
     DenseTensorView embed_w_{};
     ds41::embed_offload::EmbedNvmeCache* embed_cache_ = nullptr;
     ds41::dspark_expert_cache::DsparkExpertStore* draft_experts_ = nullptr;
+    ds41::dense_one::HostStore* dense_store_ = nullptr;
     DenseTensorView final_norm_w_{};
     DenseTensorView head_w_{};
     CertInt8HeadView cert_int8_head_{};
@@ -2615,7 +2629,7 @@ struct RuntimeOpProfile {
 // ============================================================================
 class Ds41Tp4Runtime {
 public:
-    Ds41Tp4Runtime() = default;
+    Ds41Tp4Runtime(); // in the library, where the types of all members are complete
     ~Ds41Tp4Runtime();
 
     Ds41Tp4Runtime(const Ds41Tp4Runtime&) = delete;
@@ -2638,6 +2652,11 @@ public:
 
     bool is_initialized() const noexcept { return initialized_; }
     bool has_dspark() const noexcept { return initialized_ && weights_ && weights_->has_dspark(); }
+    // Can sample_rows_masked() repeat a draw? Its buffers are allocated at the start, only with grammar::env_masked_draws(). With both
+    // of these switches off the dense head adds in another order than the 4-bit head, and a repeated draw could have another winner.
+    bool masked_draws_ready() const noexcept {
+        return d_masked_ && d_masked_logits_ && h_masked_ && (batch_invariant_exact_ > 0 || tc_decode_gemv_);
+    }
     bool hfd_enabled() const noexcept { return hfd_bank_ != nullptr && hfd_cfg_.enabled; }
     bool pb_cert_ready() const noexcept { return pb_cert_ready_; }
     bool pf_scratch_enabled() const noexcept { return pf_scratch_enabled_; }
@@ -2650,6 +2669,14 @@ public:
     bool cert_int8_wide_fused() const noexcept { return cert_int8_wide_fused_; }
     bool dspark_m3_allow_m16() const noexcept { return dspark_m3_allow_m16_; }
     int  dspark_c16_blk() const noexcept { return dspark_c16_blk_; }
+    // DS41_DRAFT_VOCAB: the rows of the next target pass, and the whole text of a slot after it changed without one.
+    void follow_draft_vocab(int32_t slot, const std::vector<int32_t>& tokens) noexcept {
+        if (draft_vocab_.rows > 0 && slot >= 0) draft_vocab_follow_.follow(slot, tokens.data(), tokens.size(), kv_pool_.slot_reset_epoch(slot));
+    }
+    void note_draft_vocab(const int32_t* slot_ids, const int32_t* token_ids, const int32_t* positions, int count) noexcept {
+        if (draft_vocab_.rows > 0) draft_vocab_follow_.note(slot_ids, token_ids, positions, count, [&](int slot) { return kv_pool_.slot_reset_epoch(slot); });
+    }
+    int  last_draft_vocab_rows() const noexcept { return last_draft_vocab_rows_; } // rows of this rank the last draft chose from
     int  last_dspark_body_blk() const noexcept { return last_dspark_body_blk_; }
     bool reset_hfd_slot(int32_t slot_id);
     bool prime_hfd_slot(int32_t slot_id, const int32_t* h_prompt_tokens, int32_t num_tokens);
@@ -2868,74 +2895,6 @@ public:
         } else {
             pending_vision_inject_ = ds41::vision::VisionInjectDesc{};
         }
-    }
-
-    // Constrained JSON-schema decoding: allocate/upload/confirm one-shot per-row vocabulary
-    // bitmasks synchronously BEFORE vote_all_ranks so every TP4 rank agrees on both allocation
-    // and GPU upload completion prior to entering any subsequent forward/sample collective.
-    // Non-throwing (`noexcept`) and zero host copies so OOM can never bypass the lockstep vote.
-    void clear_pending_grammar_masks() noexcept {
-        pending_grammar_active_ = false;
-        staged_grammar_rows_    = 0;
-        staged_grammar_words_   = 0u;
-    }
-
-    bool stage_and_upload_grammar_masks(
-        const ds41::grammar::StagedGrammarMasks* staged
-    ) noexcept {
-        clear_pending_grammar_masks();
-        if (!staged || staged->num_rows <= 0 || staged->v_words == 0u || !staged->any_active()) {
-            return true;
-        }
-        if (!initialized_ || teardown_quarantined()) {
-            return false;
-        }
-        const size_t need_masks =
-            static_cast<size_t>(staged->num_rows) * static_cast<size_t>(staged->v_words);
-        if (staged->masks.size() < need_masks ||
-            staged->row_active.size() < static_cast<size_t>(staged->num_rows)) {
-            return false;
-        }
-        if (!ensure_grammar_mask_scratch(staged->num_rows, staged->v_words)) {
-            return false;
-        }
-        const size_t mask_bytes = need_masks * sizeof(uint32_t);
-        const size_t flag_bytes = static_cast<size_t>(staged->num_rows) * sizeof(uint8_t);
-        std::memcpy(h_grammar_masks_stage_.get(), staged->masks.data(), mask_bytes);
-        std::memcpy(h_grammar_row_active_stage_.get(), staged->row_active.data(), flag_bytes);
-        bool any_submitted = false;
-        bool ok = true;
-        if (cudaMemcpyAsync(d_grammar_masks_, h_grammar_masks_stage_.get(),
-                            mask_bytes, cudaMemcpyHostToDevice, stream_) == cudaSuccess) {
-            any_submitted = true;
-        } else {
-            ok = false;
-        }
-        if (ok) {
-            if (cudaMemcpyAsync(d_grammar_row_active_, h_grammar_row_active_stage_.get(),
-                                flag_bytes, cudaMemcpyHostToDevice, stream_) == cudaSuccess) {
-                any_submitted = true;
-            } else {
-                ok = false;
-            }
-        }
-        if (any_submitted && cudaStreamSynchronize(stream_) != cudaSuccess) {
-            ok = false;
-            mark_teardown_quarantined();
-            // Retain participating host DMA staging buffers in process quarantine when GPU fence is lost.
-            (void)h_grammar_masks_stage_.release();
-            (void)h_grammar_row_active_stage_.release();
-            h_grammar_masks_stage_cap_ = 0u;
-            h_grammar_flags_stage_cap_ = 0u;
-        }
-        if (!ok) {
-            clear_pending_grammar_masks();
-            return false;
-        }
-        staged_grammar_rows_    = staged->num_rows;
-        staged_grammar_words_   = staged->v_words;
-        pending_grammar_active_ = true;
-        return true;
     }
 
     // Full 40-layer forward pass for both prefill (M = 1..4096) and decode (M = 1..64).
@@ -3792,6 +3751,16 @@ public:
         const ds41::SampleParams* sample_params,
         int count,
         TokenSampleOutput* out_toks,
+        std::string* err_out = nullptr
+    );
+    // Draws rows of the last pass, or the last token of a slot, again under a grammar mask. Every rank calls it with the same
+    // rows. Norm, dense head, noise and tie rule are those of a masked draw inside the pass, so the token and its score are too.
+    // Changes no state of the slots, the drafter or the pass. `masks`: vocab_words(kVocabSize) words per row.
+    bool sample_rows_masked(
+        const ds41::grammar::MaskedRow* rows,
+        int n,
+        const uint32_t* masks,
+        TokenSampleOutput* out,
         std::string* err_out = nullptr
     );
 
@@ -5163,6 +5132,21 @@ private:
     const float*     d_dspark_int4_rscale_  = nullptr; // aliased from active_dspark_int8_head()->row_scale
     int              dspark_int4_v_local_   = 0;
     int              dspark_int4_hidden_    = 0;
+    // DS41_DRAFT_VOCAB: the drafter leaves out the tokens of scripts that the text does not use.
+    bool init_draft_vocab(std::string* err_out);
+    // `token`: the last one of the text, at position `anchor`. It may not have been fed yet.
+    bool draft_vocab_fits(int slot, int token, int anchor) const noexcept {
+        return draft_vocab_.rows > 0 && ds41::draft_vocab::kept(token) &&
+               draft_vocab_follow_.small_ok(slot, anchor, kv_pool_.slot_reset_epoch(slot));
+    }
+    bool draft_vocab_small(const int32_t* slot_ids, const int32_t* tokens, const int32_t* anchor_positions,
+                           const ds41::SampleParams* sample_params, int B) const noexcept;
+    void count_draft_vocab(bool small) noexcept;
+    int  last_draft_vocab_rows_ = 0;
+    ds41::draft_vocab::Tables     draft_vocab_{};
+    ds41::draft_vocab::Follow     draft_vocab_follow_;
+    ds41::draft_vocab::Mode       draft_vocab_mode_ = ds41::draft_vocab::Mode::Off;
+    struct { uint64_t drafts = 0, small = 0, choices = 0; } draft_vocab_count_;
     // Pass 20A Opt 1: L2-resident per-row symmetric INT8 Markov-256 head (~8.4 MB/rank)
     int8_t*          d_dspark_mk_i8_w_      = nullptr; // [V_local, D_mk]
     float*           d_dspark_mk_i8_sc_     = nullptr; // [V_local]
@@ -5331,6 +5315,7 @@ private:
         float         dspark_mk_scale     = 1.0f;
         const int8_t* mk_i8_w             = nullptr;
         const float*  mk_i8_sc            = nullptr;
+        bool          small_vocab         = false; // DS41_DRAFT_VOCAB: the base logits and mk_i8_* have its rows
     };
     DsparkForkContCtx last_dspark_cont_ctx_{};
 
@@ -5513,6 +5498,15 @@ private:
     uint64_t        dspark_override_digest_u64_ = 0ULL;
     // Pass 15N: Optional 0-ULP Z2B-MXFP8 decode bridge (owned, fail-closed fallback to raw FP8)
     ds41::z2b::RuntimeBridge* z2b_bridge_ = nullptr;
+    // DS41_DENSE_ONE_COPY: raw weights of the large dense matrices for prefill, src/runtime/21b_dense_one_copy.cuh.
+    struct DenseOneCopy;
+    struct DenseRaw;
+    std::unique_ptr<DenseOneCopy> dense_one_;
+    bool        init_dense_one_copy(std::string* err_out);
+    bool        dense_complete(std::string* err_out) const;
+    uint64_t    dense_free_mib(uint64_t avail_mib) const noexcept;
+    void        dense_graph_ran() noexcept;
+    uintptr_t   dense_address(const Fp8WeightView& w, int kind) const noexcept;
     // v0.7 Native Vision: opt-in gate + one-shot embedding injection descriptor & lazy device staging buffers
     // (0 bytes allocated and 0 kernels launched on text-only servers!)
     bool                           vision_enabled_ = false;
@@ -5610,74 +5604,30 @@ private:
     int32_t*                             h_pbc_any_uncert_      = nullptr; // pinned [1]
     PbCertStepTelemetry                  last_pb_cert_tel_{};
 
-    // Lazy device buffers for one-shot per-row grammar bitmasks (allocated only when first used).
-    bool                                 pending_grammar_active_ = false;
-    int                                  staged_grammar_rows_    = 0;
-    uint32_t                             staged_grammar_words_   = 0u;
-    uint32_t*                            d_grammar_masks_            = nullptr;
-    uint8_t*                             d_grammar_row_active_       = nullptr;
-    int                                  grammar_mask_rows_cap_      = 0;
-    uint32_t                             grammar_mask_words_cap_     = 0u;
-    std::unique_ptr<uint32_t[]>          h_grammar_masks_stage_;
-    std::unique_ptr<uint8_t[]>           h_grammar_row_active_stage_;
-    size_t                               h_grammar_masks_stage_cap_  = 0u;
-    size_t                               h_grammar_flags_stage_cap_  = 0u;
-
-    bool ensure_grammar_mask_scratch(int need_rows, uint32_t need_words) noexcept {
-        if (need_rows <= 0 || need_words == 0u) return true;
-        if (teardown_quarantined()) return false;
-        const size_t need_mask_elems = static_cast<size_t>(need_rows) * static_cast<size_t>(need_words);
-        const size_t need_flag_elems = static_cast<size_t>(need_rows);
-        if (d_grammar_masks_ && d_grammar_row_active_ &&
-            need_rows <= grammar_mask_rows_cap_ && need_words <= grammar_mask_words_cap_ &&
-            h_grammar_masks_stage_ && h_grammar_masks_stage_cap_ >= need_mask_elems &&
-            h_grammar_row_active_stage_ && h_grammar_flags_stage_cap_ >= need_flag_elems) {
-            return true;
-        }
-        const int rcap = std::max(need_rows, std::max(grammar_mask_rows_cap_, 16));
-        const uint32_t wcap = std::max(need_words, grammar_mask_words_cap_);
-        const size_t h_mask_elems = static_cast<size_t>(rcap) * static_cast<size_t>(wcap);
-        const size_t h_flag_elems = static_cast<size_t>(rcap);
-        std::unique_ptr<uint32_t[]> nh_masks(new (std::nothrow) uint32_t[h_mask_elems]);
-        std::unique_ptr<uint8_t[]>  nh_flags(new (std::nothrow) uint8_t[h_flag_elems]);
-        if (!nh_masks || !nh_flags) {
-            return false;
-        }
-        const bool need_dev_alloc =
-            !(d_grammar_masks_ && d_grammar_row_active_ &&
-              need_rows <= grammar_mask_rows_cap_ && need_words <= grammar_mask_words_cap_);
-        uint32_t* n_masks = nullptr;
-        uint8_t*  n_flags = nullptr;
-        if (need_dev_alloc) {
-            const size_t mask_bytes = h_mask_elems * sizeof(uint32_t);
-            const size_t flag_bytes = h_flag_elems * sizeof(uint8_t);
-            if (cudaMalloc(reinterpret_cast<void**>(&n_masks), mask_bytes) != cudaSuccess ||
-                cudaMalloc(reinterpret_cast<void**>(&n_flags), flag_bytes) != cudaSuccess) {
-                if (n_masks) (void)cudaFree(n_masks);
-                if (n_flags) (void)cudaFree(n_flags);
-                return false;
-            }
-        }
-        if (stream_ && cudaStreamSynchronize(stream_) != cudaSuccess) {
-            mark_teardown_quarantined();
-            if (n_masks) (void)cudaFree(n_masks);
-            if (n_flags) (void)cudaFree(n_flags);
-            return false;
-        }
-        if (need_dev_alloc) {
-            if (d_grammar_masks_) (void)cudaFree(d_grammar_masks_);
-            if (d_grammar_row_active_) (void)cudaFree(d_grammar_row_active_);
-            d_grammar_masks_        = n_masks;
-            d_grammar_row_active_   = n_flags;
-            grammar_mask_rows_cap_  = rcap;
-            grammar_mask_words_cap_ = wcap;
-        }
-        h_grammar_masks_stage_      = std::move(nh_masks);
-        h_grammar_row_active_stage_ = std::move(nh_flags);
-        h_grammar_masks_stage_cap_  = h_mask_elems;
-        h_grammar_flags_stage_cap_  = h_flag_elems;
-        return true;
-    }
+    // Scratch of sample_rows_masked(), apart from everything a pass or a drafter uses: their logits stay readable after a redraw.
+    struct MaskedDrawInput {
+        static constexpr int kRows = ds41::grammar::kMaxMaskedRows;
+        uint64_t seeds[kRows];
+        uint64_t pos[kRows];
+        float    temps[kRows];
+        float    pre_mix[kRows][kHcMult];
+        uint8_t  active[kRows];
+        uint32_t masks[kRows * ds41::grammar::vocab_words(kVocabSize)];
+    };
+    struct MaskedDrawDevice {
+        MaskedDrawInput in;
+        alignas(256) __nv_bfloat16 h4[MaskedDrawInput::kRows][kHcMult][kHiddenSize]; // only stream 0 is ever written
+        alignas(256) __nv_bfloat16 x_norm[MaskedDrawInput::kRows][kHiddenSize];
+        double  scores[MaskedDrawInput::kRows];
+        int32_t ids[MaskedDrawInput::kRows];
+    };
+    struct MaskedDrawHost {
+        MaskedDrawInput            in;
+        DistributedArgmaxCandidate best[MaskedDrawInput::kRows];
+    };
+    MaskedDrawDevice* d_masked_        = nullptr;
+    float*            d_masked_logits_ = nullptr; // [kRows, head_rows]
+    MaskedDrawHost*   h_masked_        = nullptr; // pinned
 
     // NVMe Expert Offload of W <= 2 (Mode A Hybrid cudaMalloc+HOST_NUMA default; Mode B Direct-VMM fallback)
     bool init_nvme_offload(std::string* err_out);

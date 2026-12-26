@@ -939,7 +939,7 @@ public:
 #endif
         return ds41::ctrl::kRdmaCtrlMaxPayloadBytes;
     }
-    // DS41_ROCE_PREFILL_CTRL: compact CMD_FORWARD rows, and RDMA bursts for a CMD_FORWARD longer than one slot.
+    // DS41_ROCE_PREFILL_CTRL: compact CMD_FORWARD rows, and RDMA bursts for a CMD_FORWARD or CMD_GRAMMAR_MASK longer than one slot.
     bool roce_prefill_ctrl_enabled() const noexcept { return roce_prefill_ctrl_; }
     // DS41_PREFILL_MULTI_PAIR_CMD: the token ids of a long prompt reach the workers once, not with every 32K pair.
     bool multi_pair_cmd_enabled() const noexcept { return multi_pair_cmd_; }
@@ -2723,9 +2723,9 @@ public:
                        (paired_32k ? sizeof(WirePaired32k) : 0u) +
                        (cold_shield ? sizeof(*cold_shield) : 0u) +
                        (layer_major ? sizeof(*layer_major) : 0u);
-        // Vision-bearing and grammar-masked forwards MUST travel over the exact same TCP FIFO as
-        // CMD_VISION_CHUNK / CMD_GRAMMAR_MASK so RDMA ctrl can NEVER overtake staged state!
-        const bool force_tcp = has_vis_seq || force_tcp_next_ctrl_;
+        // Vision-bearing forwards MUST travel over the exact same TCP FIFO as
+        // CMD_VISION_CHUNK so RDMA ctrl can NEVER overtake staged state!
+        const bool force_tcp = has_vis_seq;
         ds41::prefill_run::TxPlan run{};
         if (pair_run) {
             const bool rdma = rdma_ctrl_state() == ds41::ctrl::RdmaCtrlState::ActiveHealthy;
@@ -2826,7 +2826,6 @@ public:
             p += sizeof(*layer_major);
         }
 
-        force_tcp_next_ctrl_ = false;
         if (force_tcp) {
             const auto tx_dl = std::chrono::steady_clock::now() +
                 std::chrono::milliseconds(ds41::kv_vmm::kDefaultTxTimeoutMs);
@@ -3145,13 +3144,6 @@ public:
         std::memcpy(p, &position, sizeof(int32_t));
         p += sizeof(int32_t);
         std::memcpy(p, &wsp, sizeof(wsp));
-        const bool force_tcp = force_tcp_next_ctrl_;
-        force_tcp_next_ctrl_ = false;
-        if (force_tcp) {
-            const auto tx_dl = std::chrono::steady_clock::now() +
-                std::chrono::milliseconds(ds41::kv_vmm::kDefaultTxTimeoutMs);
-            return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(), /*force_tcp=*/true, &tx_dl);
-        }
         return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(), /*force_tcp=*/false);
     }
 
@@ -3187,13 +3179,6 @@ public:
         }
         // Same channel as the one-slot command: at most 2,068 bytes, so RDMA takes it whole. TCP runs
         // over the management network, whose load would then show up in every cached first token.
-        const bool force_tcp = force_tcp_next_ctrl_;
-        force_tcp_next_ctrl_ = false;
-        if (force_tcp) {
-            const auto tx_dl = std::chrono::steady_clock::now() +
-                std::chrono::milliseconds(ds41::kv_vmm::kDefaultTxTimeoutMs);
-            return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(), /*force_tcp=*/true, &tx_dl);
-        }
         return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(), /*force_tcp=*/false);
     }
 
@@ -3317,7 +3302,6 @@ public:
         tx_cmd_buf_.resize(sizeof(hdr) + payload_bytes);
         std::memcpy(tx_cmd_buf_.data(), &hdr, sizeof(hdr));
         std::memcpy(tx_cmd_buf_.data() + sizeof(hdr), target_ids, payload_bytes);
-        force_tcp_next_ctrl_ = false;
         const auto tx_dl = std::chrono::steady_clock::now() +
             std::chrono::milliseconds(ds41::kv_vmm::kDefaultTxTimeoutMs);
         return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(), /*force_tcp=*/true, &tx_dl);
@@ -3649,8 +3633,8 @@ public:
     //     commit `d_rx_completion` after the final chunk ONLY if the ring remains healthy (P0-3).
     //   - On ring4 (DS41_RING4_VISION_ROCE=1) the proxies send the bytes around the ring in both directions,
     //     see GpuDirectRingProxy::run_direct_ring4_bcast. The kernels are the same.
-    //   - With three ranks (DS41_TP3_VISION_ROCE=1) both workers are one hop away. There a slot is used again only
-    //     after its last reader has released it, and rank 0 has to do that itself: it receives nothing.
+    //   - With two or three ranks (DS41_TP2_VISION_ROCE, DS41_TP3_VISION_ROCE) every worker is one hop away. There a slot
+    //     is used again only after its last reader has released it, and rank 0 has to do that itself: it receives nothing.
     bool ring_bcast_root0_bytes(
         const void* d_src_root0,
         void* d_dst_worker,
@@ -3735,40 +3719,25 @@ public:
     }
 #endif
 
-    // Constrained JSON-schema decoding: broadcast compact active-row per-row vocab bitmasks over
-    // TCP FIFO and pin the immediately following CMD_FORWARD / CMD_SAMPLE_FROM_HIDDEN to TCP FIFO
-    // so RDMA ctrl can never overtake the staged mask.
-    bool broadcast_grammar_masks(const ds41::grammar::StagedGrammarMasks& staged) {
+    // Rows whose token a JSON schema refused, each with its mask: every rank draws them again (sample_rows_masked).
+    bool broadcast_masked_rows(const ds41::grammar::MaskedRow* rows, int n, const uint32_t* masks, uint32_t words) {
         if (!is_active() || rank_ != 0) return true;
-        if (staged.num_rows <= 0 || staged.v_words == 0u || !staged.any_active()) return true;
+        if (!rows || !masks || n <= 0 || n > ds41::grammar::kMaxMaskedRows || words == 0u) return false;
         if (pending_trunc_.has_pending() && !flush_pending_truncate()) return false;
-        StepCmdHeader hdr{
-            kCtrlMagic,
-            CMD_GRAMMAR_MASK,
-            static_cast<uint32_t>(staged.num_rows),
-            staged.v_words,
-            static_cast<uint32_t>(staged.active_row_count()),
-        };
-        const size_t payload_bytes = staged.packed_wire_bytes();
-        tx_cmd_buf_.resize(sizeof(hdr) + payload_bytes);
-        std::memcpy(tx_cmd_buf_.data(), &hdr, sizeof(hdr));
-        staged.pack_wire_payload(tx_cmd_buf_.data() + sizeof(hdr));
-        const auto tx_dl = std::chrono::steady_clock::now() +
-            std::chrono::milliseconds(ds41::kv_vmm::kDefaultTxTimeoutMs);
-        if (!broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(), /*force_tcp=*/true, &tx_dl)) {
-            return false;
-        }
-        force_tcp_next_ctrl_ = true;
-        return true;
+        const uint32_t count = static_cast<uint32_t>(n);
+        const StepCmdHeader hdr{kCtrlMagic, CMD_GRAMMAR_MASK, count, words, 0u};
+        const size_t row_bytes = static_cast<size_t>(count) * sizeof(*rows);
+        const size_t payload   = ds41::grammar::masked_rows_bytes(count, words);
+        tx_cmd_buf_.resize(sizeof(hdr) + payload);
+        uint8_t* p = tx_cmd_buf_.data();
+        std::memcpy(p, &hdr, sizeof(hdr));
+        std::memcpy(p + sizeof(hdr), rows, row_bytes);
+        std::memcpy(p + sizeof(hdr) + row_bytes, masks, payload - row_bytes);
+        return broadcast_ctrl_packet(p, tx_cmd_buf_.size(), /*force_tcp=*/false, /*deadline=*/nullptr, /*allow_burst=*/true);
     }
 
-    const ds41::grammar::StagedGrammarMasks& last_worker_grammar_masks() const noexcept {
-        return worker_grammar_masks_;
-    }
-
-    bool last_worker_grammar_decode_ok() const noexcept {
-        return worker_grammar_decode_ok_;
-    }
+    const std::vector<ds41::grammar::MaskedRow>& last_worker_masked_rows() const noexcept { return worker_masked_rows_; }
+    const std::vector<uint32_t>& last_worker_masks() const noexcept { return worker_masks_; }
 
     const std::vector<uint32_t>& last_worker_vis_positions() const noexcept { return worker_vis_positions_; }
     const std::vector<uint16_t>& last_worker_vis_embeds() const noexcept { return worker_vis_embeds_bf16_; }
@@ -4609,59 +4578,20 @@ public:
             return WorkerPollStatus::CmdVisionEncodeDp;
         }
         if (hdr.op == CMD_GRAMMAR_MASK) {
-            worker_grammar_decode_ok_ = false;
-            const uint32_t num_rows   = hdr.count;
-            const uint32_t v_words    = hdr.flags;
-            const uint32_t active_cnt = hdr.prompt_total_len;
-            const uint32_t max_words  = ds41::grammar::vocab_words(ds41::kVocabSize) + 64u;
-            if (num_rows == 0u || num_rows > static_cast<uint32_t>(ds41::kMaxDecodeRows) ||
-                v_words == 0u || v_words > max_words || active_cnt > num_rows) {
+            if (hdr.count == 0u || hdr.count > static_cast<uint32_t>(ds41::grammar::kMaxMaskedRows) ||
+                hdr.flags != ds41::grammar::vocab_words(ds41::kVocabSize) || hdr.prompt_total_len != 0u) {
                 poisoned_ = true;
                 return WorkerPollStatus::Error;
             }
             reader.tighten_deadline(
                 std::chrono::steady_clock::now() +
                 std::chrono::milliseconds(ds41::kv_vmm::kDefaultTxTimeoutMs));
-            const size_t payload_bytes =
-                static_cast<size_t>(num_rows) +
-                static_cast<size_t>(active_cnt) * static_cast<size_t>(v_words) * sizeof(uint32_t);
-            // Non-throwing receive/decode path: if host allocation fails on this worker, drain the
-            // exact payload into a fixed stack buffer so the socket stays framed AND this worker
-            // still enters the mandatory all-rank vote with `local_ok = false`!
-            bool alloc_ok = false;
-            try {
-                if (worker_grammar_raw_buf_.size() < payload_bytes) {
-                    worker_grammar_raw_buf_.resize(payload_bytes);
-                }
-                alloc_ok = true;
-            } catch (...) {
-                alloc_ok = false;
-            }
-            if (!alloc_ok) {
-                uint8_t drain[4096];
-                size_t rem = payload_bytes;
-                while (rem > 0u) {
-                    const size_t n = std::min(rem, sizeof(drain));
-                    if (!reader.read_exact(drain, n)) {
-                        poisoned_ = true;
-                        return WorkerPollStatus::Error;
-                    }
-                    rem -= n;
-                }
-                worker_grammar_masks_.clear();
-                worker_grammar_decode_ok_ = false;
-                return WorkerPollStatus::CmdGrammarMask;
-            }
-            if (!reader.read_exact(worker_grammar_raw_buf_.data(), payload_bytes)) {
+            worker_masked_rows_.resize(hdr.count);
+            worker_masks_.resize(static_cast<size_t>(hdr.count) * hdr.flags);
+            if (!reader.read_exact(worker_masked_rows_.data(), worker_masked_rows_.size() * sizeof(worker_masked_rows_[0])) ||
+                !reader.read_exact(worker_masks_.data(), worker_masks_.size() * sizeof(worker_masks_[0]))) {
                 poisoned_ = true;
                 return WorkerPollStatus::Error;
-            }
-            try {
-                worker_grammar_decode_ok_ = worker_grammar_masks_.unpack_wire_payload(
-                    static_cast<int32_t>(num_rows), v_words, worker_grammar_raw_buf_.data(), payload_bytes);
-            } catch (...) {
-                worker_grammar_masks_.clear();
-                worker_grammar_decode_ok_ = false;
             }
             return WorkerPollStatus::CmdGrammarMask;
         }
@@ -10891,10 +10821,8 @@ private:
     WireLayerMajor worker_layer_major_{};
     ds41::cold_shield::Rows worker_cold_shield_{};
     std::vector<WireSampleParams> worker_wire_sp_;
-    ds41::grammar::StagedGrammarMasks worker_grammar_masks_{};
-    std::vector<uint8_t> worker_grammar_raw_buf_;
-    bool worker_grammar_decode_ok_ = false;
-    bool force_tcp_next_ctrl_ = false;
+    std::vector<ds41::grammar::MaskedRow> worker_masked_rows_;
+    std::vector<uint32_t> worker_masks_;
     PinnedHostBuf<float> h_ar_buf_;
     PinnedHostBuf<float> h_ar_pair_;
     // Pass 6A/6E/11A/14A/14D: Zero-Copy GPU-Polled Direct-4 RoCE Ring (36/12/3 MiB 1-chunk slots!)

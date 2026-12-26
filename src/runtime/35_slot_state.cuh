@@ -726,9 +726,7 @@ bool Ds41Tp4Runtime::micro_cont_runtime_ready() const noexcept {
         return !e || e[0] == '\0' || std::atoi(e) != 0;
     };
     const bool sp = prefix_resume_dispatch_thresholds().sp_min_m != std::numeric_limits<int32_t>::max();
-    const bool tail = ds41::prefix_resume::micro_cont_tail_ok(
-        tp_policy_.cyclic4_tail, ced_cyclic4_on(),
-        ds41::prefix_resume::micro_cont_strict_opt_in_from_env() || ds41::l20_ckpt::enabled_from_env());
+    const bool tail = ds41::prefix_resume::micro_cont_tail_ok(tp_policy_.cyclic4_tail, ced_cyclic4_on());
     const bool ced_exact = on("DS41_CED_PREFILL") && on("DS41_CED_EXACT_TRIM") && cfg_.start_layer == 0 &&
                            cfg_.end_layer == kNumLayers;
     const bool ranks = weights_ && ds41::prefix_resume::micro_cont_ranks_ok(weights_->world_size(), sp, tail);
@@ -743,10 +741,6 @@ bool Ds41Tp4Runtime::sample_from_slot_last_hidden(
     TokenSampleOutput* out_tok,
     std::string* err_out
 ) {
-    const bool has_grammar_mask = pending_grammar_active_;
-    const int grammar_rows = staged_grammar_rows_;
-    const uint32_t grammar_words = staged_grammar_words_;
-    clear_pending_grammar_masks();
     if (!initialized_ || slot_id < 0 || slot_id >= cfg_.max_slots || position < 0 || !out_tok) {
         if (err_out) *err_out = "Invalid arguments in sample_from_slot_last_hidden";
         return false;
@@ -843,7 +837,7 @@ bool Ds41Tp4Runtime::sample_from_slot_last_hidden(
         return false;
     }
 
-    const auto head_path = lm_head_path(1, has_grammar_mask);
+    const auto head_path = lm_head_path(1, /*needs_all_logits=*/false);
 
     if (head_path == ds41::lmhead_g16::HeadPath::kG16) {
         if (!run_lmhead_g16(1, /*exchange=*/false, err_out)) return false;
@@ -867,28 +861,14 @@ bool Ds41Tp4Runtime::sample_from_slot_last_hidden(
             return false;
         }
     } else {
-        if (has_grammar_mask && h_row_fault_ != nullptr) {
-            rt_row_fault_kernel<<<1, 256, 0, stream_>>>(d_x_norm_, h_row_fault_, 1, kHiddenSize);
-        }
         if (!check_cuda(launch_linear_dense<false, 0>(
                             d_x_norm_, hw.data, hw.dtype, d_logits_local_, 1, V_local, kHiddenSize, 1.0f, nullptr, stream_),
                         "lm_head dense linear (slot_state)", err_out)) {
             return false;
         }
-        if (has_grammar_mask) {
-            if (grammar_rows < 1 || grammar_words == 0u || !d_grammar_masks_ || !d_grammar_row_active_) {
-                if (err_out) *err_out = "Invalid pre-staged grammar mask in sample_from_slot_last_hidden";
-                return false;
-            }
-            rt_lm_head_local_argmax_kernel<true><<<1, 256, 0, stream_>>>(
-                d_logits_local_, d_sample_seeds_, d_sample_pos_, d_sample_temps_,
-                d_arg_scores_, d_arg_ids_, 1, V_local, vocab_off,
-                d_grammar_masks_, d_grammar_row_active_, static_cast<int>(grammar_words));
-        } else {
-            rt_lm_head_local_argmax_kernel<false><<<1, 256, 0, stream_>>>(
-                d_logits_local_, d_sample_seeds_, d_sample_pos_, d_sample_temps_,
-                d_arg_scores_, d_arg_ids_, 1, V_local, vocab_off);
-        }
+        rt_lm_head_local_argmax_kernel<false><<<1, 256, 0, stream_>>>(
+            d_logits_local_, d_sample_seeds_, d_sample_pos_, d_sample_temps_,
+            d_arg_scores_, d_arg_ids_, 1, V_local, vocab_off, d_x_norm_);
         if (!check_cuda(cudaPeekAtLastError(), "rt_lm_head_local_argmax_kernel (slot_state)", err_out)) {
             return false;
         }
@@ -913,8 +893,7 @@ bool Ds41Tp4Runtime::sample_from_slot_last_hidden(
     double h_score = dma->score;
     const int32_t h_id = dma->id;
 
-    const bool hidden_bad = has_grammar_mask && h_row_fault_ != nullptr && h_row_fault_[0] != 0u;
-    if (hidden_bad || slot_state_faulted_at(slot_id, position)) h_score = ds41::numeric_guard::fault_score();
+    if (slot_state_faulted_at(slot_id, position)) h_score = ds41::numeric_guard::fault_score();
     DistributedArgmaxCandidate cand{h_score, h_id, 0};
     if (weights_->world_size() > 1) {
         const uint32_t seq = comm_seq_++;
@@ -976,14 +955,6 @@ bool Ds41Tp4Runtime::sample_from_slots_last_hidden_batch(
     TokenSampleOutput* out_toks,
     std::string* err_out
 ) {
-    // A8 batched exact-prefix sampling is unconstrained-only (coordinator falls back to per-slot
-    // grammar-masked sampling whenever any exact-prefix hit has an active grammar). Fail closed
-    // and clear any stray staged mask so it can never be silently ignored or leak into future steps.
-    if (pending_grammar_active_) {
-        clear_pending_grammar_masks();
-        if (err_out) *err_out = "Unexpected pending grammar mask in sample_from_slots_last_hidden_batch";
-        return false;
-    }
     if (!initialized_ || !slot_ids || !positions || !out_toks || count <= 0) {
         if (err_out) *err_out = "Invalid arguments in sample_from_slots_last_hidden_batch";
         return false;
@@ -1125,7 +1096,7 @@ bool Ds41Tp4Runtime::sample_from_slots_last_hidden_batch(
                 }
                 rt_lm_head_local_argmax_kernel<<<1, 256, 0, stream_>>>(
                     d_logits_local_, d_sample_seeds_ + b, d_sample_pos_ + b, d_sample_temps_ + b,
-                    d_arg_scores_ + b, d_arg_ids_ + b, 1, V_local, vocab_off);
+                    d_arg_scores_ + b, d_arg_ids_ + b, 1, V_local, vocab_off, d_x_norm_ + static_cast<size_t>(b) * kHiddenSize);
                 if (!check_cuda(cudaPeekAtLastError(), "rt_lm_head_local_argmax_kernel (batch slot_state scalar)", err_out)) {
                     return false;
                 }
@@ -1138,7 +1109,7 @@ bool Ds41Tp4Runtime::sample_from_slots_last_hidden_batch(
             }
             rt_lm_head_local_argmax_kernel<<<B, 256, 0, stream_>>>(
                 d_logits_local_, d_sample_seeds_, d_sample_pos_, d_sample_temps_,
-                d_arg_scores_, d_arg_ids_, B, V_local, vocab_off);
+                d_arg_scores_, d_arg_ids_, B, V_local, vocab_off, d_x_norm_);
             if (!check_cuda(cudaPeekAtLastError(), "rt_lm_head_local_argmax_kernel (batch slot_state)", err_out)) {
                 return false;
             }
@@ -1181,6 +1152,83 @@ bool Ds41Tp4Runtime::sample_from_slots_last_hidden_batch(
             out_toks[off + b].best_score = h_lm_arg_out_[b].score;
         }
         off += B;
+    }
+    return true;
+}
+
+bool Ds41Tp4Runtime::sample_rows_masked(
+    const ds41::grammar::MaskedRow* rows,
+    int n,
+    const uint32_t* masks,
+    TokenSampleOutput* out,
+    std::string* err_out
+) {
+    const auto fail = [&](const char* why) {
+        if (err_out) *err_out = std::string("sample_rows_masked: ") + why;
+        return false;
+    };
+    if (!initialized_ || !rows || !masks || !out || n <= 0 || n > MaskedDrawInput::kRows) return fail("invalid arguments");
+    const auto& fnw = weights_->final_norm();
+    const auto& hw  = weights_->head_weight();
+    if (!cfg_.run_lm_head || !fnw.valid() || !hw.valid() || !masked_draws_ready()) return fail("no head or no buffers");
+    if (teardown_quarantined()) return fail("runtime quarantined after a lost GPU fence");
+    constexpr uint32_t kWords = ds41::grammar::vocab_words(kVocabSize);
+    const int pass_rows = std::min(dspark_last_batch_m_, dspark_max_tap_rows_);
+    auto& in = h_masked_->in;
+    for (int i = 0; i < n; ++i) {
+        const auto& r = rows[i];
+        if (r.slot < 0 || r.slot >= cfg_.max_slots || r.position < 0 || r.batch_row >= pass_rows) return fail("row out of range");
+        in.seeds[i]  = r.seed;
+        in.pos[i]    = static_cast<uint64_t>(r.position);
+        in.temps[i]  = r.temperature;
+        in.active[i] = 1u;
+        for (int s = 0; s < kHcMult; ++s) in.pre_mix[i][s] = s == 0 ? 1.0f : 0.0f;
+    }
+    std::memcpy(in.masks, masks, static_cast<size_t>(n) * kWords * sizeof(uint32_t));
+
+    TcDecodeGemvScopeGuard tc_gemv_guard(freeze_tc_decode_gemv(), tc_decode_gemv_, batch_invariant_exact_);
+    const int V_local = hw.rows;
+    const auto queue = [&]() {
+        for (int i = 0; i < n; ++i) { // the stored state has its four streams mixed already
+            const __nv_bfloat16* src = rows[i].batch_row >= 0
+                ? d_batch_last_hidden_ + static_cast<size_t>(rows[i].batch_row) * kHiddenSize
+                : d_slot_last_hidden_ + static_cast<size_t>(rows[i].slot) * kHiddenSize;
+            if (!check_cuda(cudaMemcpyAsync(d_masked_->h4[i][0], src, kHiddenSize * sizeof(__nv_bfloat16),
+                                            cudaMemcpyDeviceToDevice, stream_), "masked draw hidden", err_out)) return false;
+        }
+        const size_t in_bytes = offsetof(MaskedDrawInput, masks) + static_cast<size_t>(n) * kWords * sizeof(uint32_t);
+        if (!check_cuda(cudaMemcpyAsync(&d_masked_->in, &in, in_bytes, cudaMemcpyHostToDevice, stream_),
+                        "masked draw inputs", err_out)) return false;
+        rt_mhc_pre_mix_rmsnorm_kernel<<<n, 256, 0, stream_>>>(
+            &d_masked_->h4[0][0][0], &d_masked_->in.pre_mix[0][0], fnw.data, fnw.dtype, &d_masked_->x_norm[0][0],
+            n, kHiddenSize, kRmsNormEps);
+        if (!check_cuda(launch_linear_dense<false, 0>(&d_masked_->x_norm[0][0], hw.data, hw.dtype, d_masked_logits_,
+                                                      n, V_local, kHiddenSize, 1.0f, nullptr, stream_),
+                        "masked draw head", err_out)) return false;
+        rt_lm_head_local_argmax_kernel<true><<<n, 256, 0, stream_>>>(
+            d_masked_logits_, d_masked_->in.seeds, d_masked_->in.pos, d_masked_->in.temps, d_masked_->scores, d_masked_->ids,
+            n, V_local, weights_->head_vocab_offset(), &d_masked_->x_norm[0][0], d_masked_->in.masks, d_masked_->in.active, static_cast<int>(kWords));
+        rt_lm_head_pack_arg_cands_kernel<<<1, 32, 0, stream_>>>(d_masked_->scores, d_masked_->ids, h_masked_->best, n);
+        return check_cuda(cudaGetLastError(), "masked draw kernels", err_out);
+    };
+    const bool queued = queue();
+    if (const cudaError_t sync = cudaStreamSynchronize(stream_); sync != cudaSuccess) {
+        mark_teardown_quarantined(); // first, so that the buffers of a lost fence stay
+        return check_cuda(sync, "sync masked draw", err_out);
+    }
+    if (!queued) return false;
+
+    auto* best = h_masked_->best;
+    for (int i = 0; i < n; ++i) {
+        if (slot_state_faulted_at(rows[i].slot, rows[i].position)) best[i].score = ds41::numeric_guard::fault_score();
+    }
+    if (weights_->world_size() > 1) {
+        const uint32_t seq = comm_seq_++;
+        if (!comm_.allreduce_argmax || !comm_.allreduce_argmax(best, n, seq)) return fail("allreduce_argmax failed");
+    }
+    for (int i = 0; i < n; ++i) {
+        out[i].token_id   = best[i].token_id;
+        out[i].best_score = best[i].score;
     }
     return true;
 }

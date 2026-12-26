@@ -13,7 +13,7 @@
 use crate::dsml_parser::{MarkedText, PostThinkStopFilter, StreamEvent, StreamingDsmlSseState, ToolCall, ToolParam};
 use crate::encoding1214::{encode_normalized, image_order, normalize_messages, ChatMessage, ContentBlock, THINK_END};
 use crate::json_schema::{self, CompiledSchema};
-use crate::response_store::{History, ResponseStore, StoreLimits};
+use crate::response_store::{waiting_bytes, History, ResponseStore, StoreLimits};
 use crate::tokenizer1214::BpeTokenizer1214;
 use crate::{ffi, http_json_error, json_escape, parse_json, vision, EngineBackend, GenerationError, JsonVal};
 use std::collections::HashSet;
@@ -1081,6 +1081,8 @@ struct Prepared {
     history: History,
     prompt: Vec<i32>,
     images: Vec<vision::PreparedImage>,
+    /// For `request.input`, which waits for the store, and for `history`.
+    kept: vision::VisionHostReservation,
 }
 
 fn prepare(
@@ -1094,6 +1096,12 @@ fn prepare(
     let mut request = parse_request(root, store.enabled())?;
     let req_id = crate::NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
     let mut params = crate::parse_chat_req_params(&request.chat, req_id)?;
+    request.input.shrink_to_fit(); // the parser leaves room for more items
+    let new = if request.store { waiting_bytes(&request.input) } else { 0 };
+    // An earlier conversation needs a byte: it may leave the store meanwhile and counts in full then (`History::release`),
+    // so none is taken while the waiting requests already hold more than the limit.
+    let kept = vision::reserve_kept(new.max(usize::from(request.previous.is_some())))
+        .map_err(|e| error("503 Service Unavailable", "server_error", Some("input"), None, &e))?;
     let history = match &request.previous {
         None => History::default(),
         Some(id) => store.history(id).ok_or_else(|| {
@@ -1132,7 +1140,7 @@ fn prepare(
         return Err(error("400 Bad Request", "invalid_request_error", Some("input"), Some("context_length_exceeded"), &message));
     }
     params.max_tokens = params.max_tokens.min(remaining.min(i32::MAX as usize) as i32);
-    Ok(Prepared { request, params, history, prompt, images: c.images })
+    Ok(Prepared { request, params, history, prompt, images: c.images, kept })
 }
 
 fn submit_error(rc: i32) -> String {
@@ -1267,7 +1275,7 @@ fn create<B: EngineBackend>(
     disconnected: &dyn Fn() -> bool,
 ) -> Result<(), String> {
     let p = prepare(root, store, tokenizer, backend.vision_enabled(), backend.max_model_len(), disconnected)?;
-    let Prepared { mut request, params, mut history, prompt, images } = p;
+    let Prepared { mut request, params, mut history, prompt, images, kept } = p;
     let resolved_model = backend
         .model_catalog()
         .resolve(request.requested_model.as_deref())
@@ -1358,11 +1366,12 @@ fn create<B: EngineBackend>(
         Err(e) => Status::Failed("server_error", e.message()),
     };
 
+    let mut items = request.input;
     let full = if envelope.store && matches!(status, Status::Completed | Status::Incomplete) {
-        let mut items = request.input;
         items.extend(out.items.iter().cloned());
         Some(history.append(items))
     } else {
+        drop(items);
         None
     };
     envelope.store = full.is_some();
@@ -1376,6 +1385,7 @@ fn create<B: EngineBackend>(
             body = envelope.render(status.clone(), &out.items, Some(&usage));
         }
     }
+    drop((kept, history)); // the store has the input now, or nobody: a client that reads slowly holds no room
     let reply = if request.stream {
         out.event(&format!("response.{}", status.name()), format_args!("\"response\":{body}"));
         out.frames

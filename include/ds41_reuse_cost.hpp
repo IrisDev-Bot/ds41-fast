@@ -52,9 +52,6 @@ struct Passes {
     }
 };
 
-// The same for one request. With a grammar its chunks run one by one, so its cached prefix always pays.
-inline Passes for_request(const Passes& p, bool grammar) noexcept { return grammar ? Passes{} : p; }
-
 // Passes over the encoder experts for `rows` rows in the chunks of the scheduler. Only full ones go together.
 inline int64_t encoder_passes(int64_t rows, const Passes& p) noexcept {
     int64_t n = 0;

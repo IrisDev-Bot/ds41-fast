@@ -25,9 +25,9 @@
 #
 # Environment / --config variables (defaults are RFC 5737 documentation placeholders — override them):
 #   DS41_HOSTS            1 to 4 distinct SSH targets in rank order (default: "spark-01 spark-02 spark-03 spark-04")
-#   DS41_PEERS            One IPv4:port per rank, in the same order. RoCE addresses behind a switch,
-#                         Tailscale or management-LAN addresses on direct cables (docs/tp4.md, docs/tp3.md,
-#                         docs/switchless-ring.md)
+#   DS41_PEERS            One IPv4:port per rank, in the same order. RoCE addresses with two nodes or
+#                         behind a switch, Tailscale or management-LAN addresses on the direct cables of three or
+#                         four nodes (docs/tp2.md, docs/tp4.md, docs/tp3.md, docs/switchless-ring.md)
 #                         (default: "198.51.100.11:29610,198.51.100.12:29610,198.51.100.13:29610,198.51.100.14:29610")
 #   DS41_PEERS_RAIL1      Legacy secondary list (unused by the engine)
 #                         (default: "192.0.2.1:29611,192.0.2.2:29611,192.0.2.3:29611,192.0.2.4:29611")
@@ -984,6 +984,8 @@ RUN_ENV+=(${ENV_WORDS[@]+"${ENV_WORDS[@]}"})
 setsid env -u DS41_CUDA_LIB_DIR -u DS41_VISION_PACK "${RUN_ENV[@]}" "$BIN" --lib "$LIB" --rank "$RANK" --world-size "$WORLD_SIZE" --pack "$PACK_DIR/rank$RANK.ds41" --max-slots "$MAX_SLOTS" ${NET_ARGS[@]+"${NET_ARGS[@]}"} ${EXTRA_TOK[@]+"${EXTRA_TOK[@]}"} ${EXTRA_VIS[@]+"${EXTRA_VIS[@]}"} ${EXTRA_GLP[@]+"${EXTRA_GLP[@]}"} "$@" >>"$LOG" 2>&1 </dev/null 9>&- &
 PID=$!
 START="$(proc_start "$PID")" || fail "rank $RANK exited immediately: $(tail -n 5 "$LOG" | tr "\n" "|")"
+# Before anything can wait or fail: without this file the stop script would not find the server.
+write_pidfile "$PID_FILE" "$PID" "$START" "$GEN_ID" "$BIN" || { [ "$(proc_start "$PID" || true)" = "$START" ] && kill -KILL "$PID" 2>/dev/null; fail "cannot write $PID_FILE"; }
 end=$((SECONDS + 10)); ok=0
 while [ "$(proc_start "$PID" || true)" = "$START" ]; do
   if [ "$(proc_arg0 "$PID")" = "$BIN" ]; then ok=1; break; fi
@@ -992,9 +994,9 @@ while [ "$(proc_start "$PID" || true)" = "$START" ]; do
 done
 if [ "$ok" != 1 ]; then
   [ "$(proc_start "$PID" || true)" = "$START" ] && kill -KILL "$PID" 2>/dev/null
+  unlink_owned_pidfile "$PID_FILE" "$PID" "$START" "$GEN_ID" "$BIN"
   fail "rank $RANK did not start (pid $PID): $(tail -n 5 "$LOG" | tr "\n" "|")"
 fi
-write_pidfile "$PID_FILE" "$PID" "$START" "$GEN_ID" "$BIN" || { same_proc "$PID" "$START" "$BIN" && kill -KILL "$PID" 2>/dev/null; fail "cannot write $PID_FILE"; }
 setsid bash -c "$WD_BODY" "$WD_TAG" "$PID" "$START" "$FLOOR_MIB" "$LOG" >/dev/null 2>&1 </dev/null 9>&- &
 WPID=$!
 WSTART="$(proc_start "$WPID" || true)"
@@ -1006,9 +1008,9 @@ while [ -n "$WSTART" ]; do
 done
 if [ "$ok" != 1 ] || ! write_pidfile "$WD_FILE" "$WPID" "$WSTART" "$GEN_ID" "$WD_TAG"; then
   [ "$ok" = 1 ] && same_proc "$WPID" "$WSTART" "$WD_TAG" && kill -KILL "$WPID" 2>/dev/null
+  # The pid file stays: with it the rollback waits until the server has ended, and removes it then.
   same_proc "$PID" "$START" "$BIN" && kill -TERM "$PID" 2>/dev/null || true
-  unlink_owned_pidfile "$PID_FILE" "$PID" "$START" "$GEN_ID" "$BIN"
-  fail "rank $RANK watchdog failed to start; ds41-serve stopped"
+  fail "rank $RANK watchdog failed to start; ds41-serve is being stopped"
 fi
 echo "LAUNCHED rank=$RANK gen=$GEN_ID pid=$PID watchdog=$WPID log=$LOG"
 '

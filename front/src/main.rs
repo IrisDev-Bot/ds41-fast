@@ -771,6 +771,9 @@ impl<'a> JsonParser<'a> {
                     return Ok(run.to_string());
                 }
                 out.push_str(run);
+                if out.capacity() > 1 << 20 {
+                    out.shrink_to_fit(); // an escape can double the buffer, and a large input may wait for minutes
+                }
                 return Ok(out);
             }
             if self.pos > run_start {
@@ -1468,6 +1471,15 @@ fn thinking_allowed(root: &JsonVal) -> bool {
         })
 }
 
+/// The other ways to turn thinking off in chat completions: `thinking: {"type": "disabled"}`, at the top level or
+/// in `chat_template_kwargs`, and `thinking_mode: "chat"` in the latter.
+fn thinking_disabled(root: &JsonVal) -> bool {
+    let is = |v: Option<&JsonVal>, text: &str| v.and_then(JsonVal::as_str) == Some(text);
+    let disabled = |fields: &JsonVal| is(fields.get("thinking").and_then(|t| t.get("type")), "disabled");
+    disabled(root)
+        || root.get("chat_template_kwargs").is_some_and(|k| disabled(k) || is(k.get("thinking_mode"), "chat"))
+}
+
 fn parse_seed(value: &str) -> Option<u64> {
     value.parse::<u64>().ok().or_else(|| value.parse::<i64>().ok().map(|n| n as u64))
 }
@@ -1585,7 +1597,7 @@ fn parse_chat_req_params(root: &JsonVal, req_id: u64) -> Result<ffi::Ds41ReqPara
         Some("max") => 100,
         _ => integer("reasoning_effort", 75, 0, 100)?,
     };
-    let reasoning_effort = if thinking_allowed(root) { reasoning_effort } else { 0 };
+    let reasoning_effort = if thinking_allowed(root) && !thinking_disabled(root) { reasoning_effort } else { 0 };
     Ok(ffi::Ds41ReqParams {
         request_id: req_id,
         seed,
@@ -1963,9 +1975,7 @@ fn engine_submit_with_grammar(
     opts: &ffi::Ds41SubmitOpts,
     grammar: Option<&Arc<json_schema::SchemaMask>>,
 ) -> (i32, Option<u32>, Option<i32>) {
-    // The engine compares a cached prefix with a cold prefill at submit, before it sees the grammar.
-    let opts = if grammar.is_some() { opts.with_grammar(engine.info().capabilities) } else { *opts };
-    let (rc, ex_cached) = engine_submit(engine, params, prompt_ids, images, &opts);
+    let (rc, ex_cached) = engine_submit(engine, params, prompt_ids, images, opts);
     if rc != ffi::DS41_OK {
         return (rc, None, None);
     }
@@ -11581,6 +11591,36 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             assert_eq!((p.reasoning_effort, p.thinking_mode), (exp_effort, exp_think), "val={val}");
         }
 
+        // Every way to turn thinking off, and fields that look like one but leave it on
+        for (fields, on) in [
+            (r#""enable_thinking":false"#, false),
+            (r#""thinking":false"#, false),
+            (r#""thinking":{"type":"disabled"}"#, false),
+            (r#""chat_template_kwargs":{"enable_thinking":false}"#, false),
+            (r#""chat_template_kwargs":{"thinking":false}"#, false),
+            (r#""chat_template_kwargs":{"thinking":{"type":"disabled"}}"#, false),
+            (r#""chat_template_kwargs":{"thinking_mode":"chat"}"#, false),
+            (r#""thinking":{"type":"disabled"},"reasoning_effort":"max""#, false),
+            (r#""thinking":{"type":"enabled"}"#, true),
+            (r#""thinking":{}"#, true),
+            (r#""thinking":null"#, true),
+            (r#""chat_template_kwargs":{"thinking_mode":"thinking"}"#, true),
+            (r#""chat_template_kwargs":null"#, true),
+        ] {
+            let p = parse_chat_req_params(&parse_json(&format!("{{{fields}}}")).unwrap(), 611).unwrap();
+            assert_eq!(p.thinking_mode != 0, on, "{fields}");
+            assert_eq!(p.reasoning_effort > 0, on, "{fields}");
+        }
+        // /v1/messages goes by its own `thinking` field; of the others only the booleans count there, as before
+        for (kwargs, expected) in [
+            (r#"{"thinking_mode":"chat"}"#, (true, 100)),
+            (r#"{"thinking":{"type":"disabled"}}"#, (true, 100)),
+            (r#"{"enable_thinking":false}"#, (false, 0)),
+        ] {
+            let body = format!(r#"{{"thinking":{{"type":"adaptive"}},"output_config":{{"effort":"max"}},"chat_template_kwargs":{kwargs}}}"#);
+            assert_eq!(anthropic_thinking_config(&parse_json(&body).unwrap()), expected, "{kwargs}");
+        }
+
         // 6. Literal <｜deepseek_image｜> in text no longer errors, and empty billing-header block dropped cleanly
         let img_msgs = vec![ChatMessage {
             role: "user".to_string(),
@@ -12121,7 +12161,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         };
         let tok = default_fallback_tokenizer();
         let chat = |b: &str| handle_chat_completions(&engine, tok, b, &|| false);
-        let text = "the images of this request that are not cached need 260 MiB, the server takes 256 MiB at a time";
+        let text = "the pixels of the images in this request need 260 MiB, the server takes 256 MiB at a time";
         let (many, one) = (body("never", 76), body("later", 1)); // 3.41 MiB each
         for _ in 0..2 {
             let r = chat(&many);
@@ -12188,17 +12228,19 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         // DS41_VISION_CACHE_VERIFY=1: cached images bring their pixels, 75 of them at most. Without the ones in the prefix.
         let verify = vision_cache::FeatureCache::new(1 << 30, 0, true, Box::new(|| None));
         verify.activate(b"w");
+        let images_grid = vision_cache::Grid { n_vit_h: 39, n_vit_w: 39, n_llm_h: 13, n_llm_w: 13, span_tokens: 184 };
         for i in 0..77 {
             let raw = vision::parse_data_image_url(&tagged_png_url(&format!("many-{i}"))).unwrap();
-            let grid = vision_cache::Grid { n_vit_h: 39, n_vit_w: 39, n_llm_h: 13, n_llm_w: 13, span_tokens: 184 };
             // The last one is known, but no longer cached.
-            verify.admit(verify.source_id(&raw), grid, if i < 76 { vision_cache::FeatureBuf::zeroed(184 * 5120) } else { None });
+            verify.admit(verify.source_id(&raw), images_grid, if i < 76 { vision_cache::FeatureBuf::zeroed(184 * 5120) } else { None });
         }
-        // `submit` as the engine does it, with the first `prefix` images in the prefix.
-        let compare = |ids: std::ops::Range<usize>, prefix: usize, encode: Option<&mut vision::EncodeFn>| {
-            let images: Vec<_> = ids.map(|i| image(&verify, i)).collect();
-            let cached = images.iter().filter(|i| i.features.is_some()).count();
+        // `submit` as the engine does it, with the first images in the prefix: `prefixes` for one attempt after the other.
+        let compare_shrinking = |ids: &[usize], prefixes: &[usize], encode: Option<&mut vision::EncodeFn>| {
+            let images: Vec<_> = ids.iter().map(|&i| image(&verify, i)).collect();
+            let cached: Vec<_> = images.iter().map(|i| i.features.is_some()).collect();
+            let mut attempts = prefixes.iter().chain(std::iter::repeat(prefixes.last().unwrap()));
             vision::submit_resolving_with(&verify, vec![0], images, None, &|| false, encode, |p, mut imgs| {
+                let prefix = *attempts.next().unwrap();
                 let mut rc = ffi::DS41_OK;
                 for (i, img) in imgs.iter_mut().enumerate() {
                     let r = img.ffi_ref(true);
@@ -12208,10 +12250,13 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
                         rc = ffi::DS41_ERR_IMAGE_DATA;
                     }
                     let both = !r.patches_f32.is_null() && !r.features_bf16.is_null() && r.flags & ffi::DS41_IMAGE_FLAG_VERIFY != 0;
-                    assert!(rc != ffi::DS41_OK || both == (prefix..cached).contains(&i), "image {i} is compared");
+                    assert!(rc != ffi::DS41_OK || both == (i >= prefix && cached[i]), "image {i} is compared");
                 }
                 (rc, (), p, imgs)
             })
+        };
+        let compare = |ids: std::ops::Range<usize>, prefix: usize, encode: Option<&mut vision::EncodeFn>| {
+            compare_shrinking(&ids.collect::<Vec<_>>(), &[prefix], encode)
         };
         assert_eq!((compare(0..75, 0, None), compare(0..76, 1, None)), (Ok(()), Ok(())));
         assert!(vision::never_fit_text(compare(0..76, 0, None).unwrap_err().rc()).unwrap().contains("need 260 MiB"));
@@ -12225,24 +12270,34 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         // Encoder jobs run first and give the memory back: one next to 75 cached images, then 75 next to a cached one.
         assert_eq!(compare(1..77, 0, Some(&mut encode)), Ok(()));
         assert_eq!(compare(76..152, 0, Some(&mut encode)), Ok(()));
+        // The new image was in the prefix when the 75 others were decoded, and is not any more: they make room for its job.
+        let ids: Vec<_> = std::iter::once(300).chain(0..75).collect();
+        let known = vision::parse_data_image_url(&tagged_png_url("many-300")).unwrap();
+        verify.admit(verify.source_id(&known), images_grid, None);
+        assert_eq!(compare_shrinking(&ids, &[1, 0], Some(&mut encode)), Ok(()));
     }
 
-    /// Many requests that wait, each with the file of an image that the server has seen before: together they stay below the
-    /// limit, the others get a 503 or 529, and every way out gives the memory back.
+    /// Many requests that wait, each with the file of an image that the server has seen before or with an input that
+    /// /v1/responses is going to store: together they stay below the limit, the others get a 503 or 529, and every way out
+    /// gives the memory back.
     #[test]
     fn files_of_waiting_requests_share_one_limit() {
         if std::env::var_os("OWN_TEST_PROCESS").is_none() {
             let out = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "tests::files_of_waiting_requests_share_one_limit"])
-                .env("OWN_TEST_PROCESS", "1").env("DS41_MIN_FREE_MIB", "1000000000").output().unwrap(); // no RAM to spare: the lower limit
+                .env("OWN_TEST_PROCESS", "1")
+                .env("DS41_MIN_FREE_MIB", "1000000000") // no RAM to spare: the lower limit
+                .envs([("DS41_VISION_CACHE_MIB", "256"), ("DS41_VISION_CACHE_RESERVE_MIB", "0"), ("DS41_VISION_CACHE_VERIFY", "0"), ("DS41_REQ_TIMEOUT_SECS", "3600")])
+                .output().unwrap();
             assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
             return;
         }
         const MIB: usize = 1 << 20;
         // An image makes every step take 0.4 s, for a minute, so the answer below runs until it is dropped.
-        let (engine, driver) = vision_async_driver(ffi::MockVision { unit_us: 40_000, sleep_us: 400_000, ..Default::default() });
+        let slow = ffi::MockVision { unit_us: 40_000, sleep_us: 400_000, ..Default::default() };
+        let (engine, driver) = vision_async_driver(slow);
         let cache = vision_cache::global();
-        // Two images of 8 MiB each that are known, but not cached.
+        // Two images of 8 MiB that are known, but not cached.
         let fill = 8 * MIB - vision::decode_base64(&tiny_valid_png_base64()).unwrap().len();
         let urls = ["a", "b"].map(|c| tagged_png_url(&c.repeat(fill)));
         let files = [0, 1].map(|i| vision::parse_data_image_url(&urls[i]).unwrap());
@@ -12260,44 +12315,155 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         prompt.extend(std::iter::repeat_n(encoding1214::IMAGE_TOKEN_ID, 184));
         prompt.extend([20, 30]);
 
-        let (stop, gone) = (AtomicBool::new(false), AtomicUsize::new(0));
-        let (waiting, refused) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
-        std::thread::scope(|s| {
-            let image = s.spawn(|| image_request(&driver, 1, "limit", LONG, &|| stop.load(Ordering::Acquire)));
-            wait_for("the image runs", || engine.vision_poll(1, &mut []).is_ok());
-            let endless = ffi::Ds41SubmitOpts { ignore_eos: 1, ..Default::default() };
-            let answer = driver.submit_request_ex(&short_req(2, 100_000), vec![0, 42], endless).unwrap();
-            let scoring = s.spawn(|| driver.eval_prompt_logprobs(vec![10, 20], false, LONG, &|| false).is_ok());
-            wait_for("scoring waits", || !driver.inbox.inbox.lock().unwrap().prompt_logprobs.is_empty());
-            // 40 requests with 8 MiB each: 32 wait for their place, 8 are refused.
-            let requests: Vec<_> = (0..40).map(|i| {
-                let (known, ask, prompt, waiting, refused, gone) = (&known, &ask, prompt.clone(), &waiting, &refused, &gone);
-                s.spawn(move || match known(0) {
-                    Ok(img) => {
-                        let place = waiting.fetch_add(1, Ordering::AcqRel);
-                        Some(ask(10 + i, prompt, img, &|| place < gone.load(Ordering::Acquire)))
-                    }
-                    Err(e) => { refused.lock().unwrap().push(e); None }
-                })
-            }).collect();
-            wait_for("all have asked", || waiting.load(Ordering::Acquire) + refused.lock().unwrap().len() == 40);
-            assert_eq!((vision::kept_file_bytes(), refused.lock().unwrap().len()), (256 * MIB, 8));
+        // Runs `work` while every new request has to wait, until `work` calls its argument.
+        let waiting_room = |work: &dyn Fn(&dyn Fn())| {
+            let stop = AtomicBool::new(false);
+            assert_eq!(engine.mock_vision_async(&slow), ffi::DS41_OK);
+            std::thread::scope(|s| {
+                let image = s.spawn(|| image_request(&driver, 1, "limit", LONG, &|| stop.load(Ordering::Acquire)));
+                wait_for("the image runs", || (1..999).any(|job| engine.vision_poll(job, &mut []).is_ok()));
+                let endless = ffi::Ds41SubmitOpts { ignore_eos: 1, ..Default::default() };
+                let answer = std::cell::Cell::new(Some(driver.submit_request_ex(&short_req(2, 100_000), vec![0, 42], endless).unwrap()));
+                let scoring = s.spawn(|| driver.eval_prompt_logprobs(vec![10, 20], false, LONG, &|| false).is_ok());
+                wait_for("scoring waits", || !driver.inbox.inbox.lock().unwrap().prompt_logprobs.is_empty());
+                work(&|| {
+                    assert!(!scoring.is_finished());
+                    stop.store(true, Ordering::Release);
+                    drop(answer.take());
+                    wait_for("the image is stopped", || image.is_finished());
+                    engine.mock_vision_async(&ffi::MockVision::default());
+                });
+                assert!(scoring.join().unwrap() && image.join().unwrap().is_err());
+            });
+        };
+
+        // 40 requests with a file of 8 MiB each: 32 wait for their place, 8 are refused.
+        let (gone, waiting, refused) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+        waiting_room(&|open| std::thread::scope(|s| {
+            let (known, ask, prompt, waiting, refused, gone) = (&known, &ask, &prompt, &waiting, &refused, &gone);
+            let requests: Vec<_> = (0..40).map(|i| s.spawn(move || match known(0) {
+                Ok(img) => {
+                    let place = waiting.fetch_add(1, Ordering::AcqRel);
+                    Some(ask(10 + i, prompt.clone(), img, &|| place < gone.load(Ordering::Acquire)))
+                }
+                Err(_) => { refused.fetch_add(1, Ordering::AcqRel); None }
+            })).collect();
+            wait_for("all have asked", || waiting.load(Ordering::Acquire) + refused.load(Ordering::Acquire) == 40);
+            assert_eq!((vision::kept_file_bytes(), refused.load(Ordering::Acquire)), (256 * MIB, 8));
             // Ten clients hang up.
             gone.store(10, Ordering::Release);
             wait_for("ten files are given back", || vision::kept_file_bytes() == 176 * MIB);
-            assert!(!scoring.is_finished());
             // The others get their answer, or the error of a server without a free place.
-            stop.store(true, Ordering::Release);
-            drop(answer);
-            assert!(scoring.join().unwrap() && image.join().unwrap().is_err());
-            engine.mock_vision_async(&ffi::MockVision::default());
+            open();
             let ends: Vec<_> = requests.into_iter().filter_map(|r| r.join().unwrap()).collect();
             let count = |ok: fn(&Result<usize, GenerationError>) -> bool| ends.iter().filter(|r| ok(r)).count();
             assert_eq!(count(|r| matches!(r, Err(GenerationError::Disconnected))), 10);
             let (answers, full) = (count(|r| matches!(r, Ok(3))), count(|r| matches!(r, Err(GenerationError::EngineError(ffi::DS41_ERR_ADMISSION)))));
             assert!(answers > 0 && answers + full == 22, "{answers} {full}");
-        });
+        }));
         assert_eq!(vision::kept_file_bytes(), 0);
+
+        // The same with /v1/responses, which keeps the input for the store. The image is cached now, so nobody needs its file.
+        let cached = known(0).unwrap();
+        assert_eq!(vision::kept_file_bytes(), 0);
+        drop(cached);
+        let tok = default_fallback_tokenizer();
+        let responses = |image: &str| {
+            let input = format!(r#"{{"model":"deepseek-v4.1-flash-1214","max_output_tokens":16,"input":[{{"role":"user","content":[{{"type":"input_image","image_url":"{image}"}}]}}]}}"#);
+            format!("POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{input}", input.len())
+        };
+        let kept = response_store::ResponseStore::new(response_store::StoreLimits { max_responses: 64, max_bytes: 1 << 30, ttl: None });
+        let JsonVal::Obj(fields) = parse_json(responses(&urls[0]).split_once("\r\n\r\n").unwrap().1).unwrap() else { panic!() };
+        // Not a copy: that has no spare room.
+        let Some((_, JsonVal::Arr(mut items))) = fields.into_iter().find(|(key, _)| key == "input") else { panic!() };
+        items.shrink_to_fit();
+        let need = response_store::waiting_bytes(&items);
+        assert!(need > urls[0].len() && need < urls[0].len() + 2000, "{need}");
+        let escaped = parse_json(&format!(r#""{}\n""#, urls[0])).unwrap(); // a line break at the end does not double it
+        assert!(response_store::waiting_bytes(&vec![escaped]) < urls[0].len() + 2000);
+        items.reserve_exact(1 << 20); // room without items is memory, too
+        assert!(response_store::waiting_bytes(&items) > need + (16 << 20));
+        let (request, fit) = (responses(&urls[0]), 256 * MIB / need);
+        let refused = Mutex::new(Vec::new());
+        gone.store(0, Ordering::Release);
+        waiting_room(&|open| std::thread::scope(|s| {
+            let (driver, kept, request, refused, gone) = (&driver, &kept, &request, &refused, &gone);
+            let requests: Vec<_> = (0..40).map(|i| s.spawn(move || {
+                let mut out = Vec::new();
+                assert!(responses::serve(driver, tok, kept, false, request.clone(), &mut out, &|| i < gone.load(Ordering::Acquire)).is_none());
+                let out = String::from_utf8(out).unwrap();
+                if out.contains("waiting requests hold") { refused.lock().unwrap().push(i); }
+                out
+            })).collect();
+            wait_for("the others are refused", || refused.lock().unwrap().len() == 40 - fit);
+            assert_eq!(vision::kept_file_bytes(), fit * need);
+            gone.store(20, Ordering::Release);
+            let left = (20..40).filter(|i| !refused.lock().unwrap().contains(i)).count();
+            wait_for("the inputs of those who hang up are given back", || vision::kept_file_bytes() == left * need);
+            open();
+            let mut stored = 0;
+            for (i, r) in requests.into_iter().enumerate() {
+                let (out, no) = (r.join().unwrap(), refused.lock().unwrap().contains(&i));
+                stored += usize::from(out.contains("\"store\":true"));
+                if no { assert!(out.starts_with("HTTP/1.1 503 "), "{out}"); }
+                else if i < 20 { assert!(out.is_empty() || out.contains("client disconnected"), "{out}"); }
+                else { assert!(out.contains("\"store\":true") || out.contains("server_is_overloaded"), "{out}"); }
+            }
+            assert!(stored > 0);
+        }));
+        assert_eq!(vision::kept_file_bytes(), 0);
+        assert!(vision::reserve_kept(256 * MIB + 1).unwrap_err().ends_with("the input is too large, send less"));
+
+        // The time is over while a large input waits.
+        waiting_room(&|open| {
+            let (mut out, held) = (Vec::new(), std::cell::Cell::new(0));
+            TEST_TIMEOUT_OVERRIDE.with(|c| c.set(Some(Duration::from_millis(300))));
+            let look = || { held.set(held.get().max(vision::kept_file_bytes())); false };
+            assert!(responses::serve(&driver, tok, &kept, false, request.clone(), &mut out, &look).is_none());
+            TEST_TIMEOUT_OVERRIDE.with(|c| c.set(None));
+            let out = String::from_utf8(out).unwrap();
+            assert!(out.starts_with("HTTP/1.1 504 ") && out.contains("timed out"), "{out}");
+            assert_eq!((held.get(), vision::kept_file_bytes()), (need, 0));
+            open();
+        });
+
+        // A request goes on with a stored conversation that is deleted while it waits: the conversation counts until the
+        // request ends or the store has it again. If that is more than the limit, long conversations have to wait.
+        let http = |method: &str, path: &str, body: &str, gone: &dyn Fn() -> bool| {
+            let mut out = Vec::new();
+            let req = format!("{method} /v1/responses{path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            assert!(responses::serve(&driver, tok, &kept, false, req, &mut out, gone).is_none());
+            String::from_utf8(out).unwrap()
+        };
+        let id_of = |out: &str| { let at = out.find("\"resp_").unwrap_or_else(|| panic!("{out}")) + 1; out[at..].split('"').next().unwrap().to_string() };
+        let first = |_: usize| id_of(&http("POST", "", request.split_once("\r\n\r\n").unwrap().1, &|| false));
+        let next = |id: &str| format!(r#"{{"model":"deepseek-v4.1-flash-1214","max_output_tokens":2,"input":"go on","previous_response_id":"{id}"}}"#);
+        let long = [0, 1, 2].map(first);
+        assert_eq!(vision::kept_file_bytes(), 0);
+        // A request has its conversation when it looks at its connection for the first time.
+        let (hang_up, has_it) = (AtomicBool::new(false), [false, false].map(AtomicBool::new));
+        waiting_room(&|open| std::thread::scope(|s| {
+            let (http, next, long, hang_up, has_it) = (&http, &next, &long, &hang_up, &has_it);
+            let ends = s.spawn(move || http("POST", "", &next(&long[0]), &|| { has_it[0].store(true, Ordering::Release); hang_up.load(Ordering::Acquire) }));
+            let stays = s.spawn(move || http("POST", "", &next(&long[1]), &|| { has_it[1].store(true, Ordering::Release); false }));
+            wait_for("both have their conversation", || has_it.iter().all(|b| b.load(Ordering::Acquire)));
+            assert_eq!(vision::kept_file_bytes(), 2);
+            for id in &long[..2] { assert!(http("DELETE", &format!("/{id}"), "", &|| false).contains("\"deleted\":true")); }
+            assert!(vision::kept_file_bytes() > 2 * need);
+            let others = vision::reserve_kept(256 * MIB - vision::kept_file_bytes()).unwrap();
+            let r = http("POST", "", &next(&long[2]), &|| false);
+            assert!(r.starts_with("HTTP/1.1 503 ") && r.contains("waiting requests hold 256 MiB"), "{r}");
+            drop(others);
+            hang_up.store(true, Ordering::Release);
+            let out = ends.join().unwrap();
+            assert!(out.is_empty() || out.contains("client disconnected"), "{out}");
+            wait_for("one conversation is given back", || (need..2 * need).contains(&vision::kept_file_bytes()));
+            open();
+            let out = stays.join().unwrap();
+            assert!(out.contains("\"store\":true"), "{out}");
+        }));
+        assert_eq!(vision::kept_file_bytes(), 0);
+
         // An error of the engine: no place for the image in the prompt.
         let img = known(1).unwrap();
         assert_eq!(vision::kept_file_bytes(), 8 * MIB);
@@ -12307,20 +12473,17 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         // The answers over HTTP.
         let image = &urls[1];
         let body = format!(r#"{{"model":"deepseek-v4.1-flash-1214","max_tokens":1,"messages":[{{"role":"user","content":[{{"type":"image_url","image_url":{{"url":"{image}"}}}}]}}]}}"#);
-        let input = format!(r#"{{"model":"deepseek-v4.1-flash-1214","max_output_tokens":16,"input":[{{"role":"user","content":[{{"type":"input_image","image_url":"{image}"}}]}}]}}"#);
-        let responses = format!("POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{input}", input.len());
-        let tok = default_fallback_tokenizer();
         let store = response_store::ResponseStore::new(response_store::StoreLimits { max_responses: 0, max_bytes: 0, ttl: None });
         let all = || {
             let mut out = Vec::new();
-            assert!(responses::serve(&driver, tok, &store, false, responses.clone(), &mut out, &|| false).is_none());
+            assert!(responses::serve(&driver, tok, &store, false, responses(image), &mut out, &|| false).is_none());
             [handle_chat_completions(&driver, tok, &body, &|| false), handle_anthropic_messages(&driver, tok, &body, &|| false),
              handle_anthropic_count_tokens(tok, &body, true, &|| false), String::from_utf8(out).unwrap()]
         };
         let others: Vec<_> = (0..32).map(|_| known(1).unwrap()).collect();
         for (r, code) in all().iter().zip(["503", "529", "529", "503"]) {
             assert!(r.starts_with(&format!("HTTP/1.1 {code} ")), "{code}: {r}");
-            assert!(r.contains("the images of waiting requests hold 256 MiB, this one needs 8 MiB, the limit is 256 MiB now"), "{r}");
+            assert!(r.contains("waiting requests hold 256 MiB of images and long inputs, this one needs 8 MiB, the limit is 256 MiB now"), "{r}");
         }
         drop(others);
         for r in all() { assert!(r.starts_with("HTTP/1.1 200 "), "{r}"); }
@@ -15851,30 +16014,6 @@ sys.stdout.buffer.write(out.tobytes())
         assert!(matches!(res, Err(GenerationError::Disconnected)), "disconnected submit must abort cleanly");
         assert!(drv.is_healthy());
         assert_eq!(drv.metrics_snapshot().active_slots, 0, "aborted queued submit must not leak a slot");
-    }
-
-    #[test]
-    fn a_submit_with_a_grammar_says_so_if_the_library_knows_the_flag() {
-        let glp = ffi::Ds41SubmitOpts { cache_salt_hash: 7, flags: ffi::DS41_REQ_FLAG_GLP_DISABLE, ..Default::default() };
-        for opts in [ffi::Ds41SubmitOpts::default(), glp] {
-            // An older library, with every other capability: the bit would make it refuse the request.
-            assert_eq!(opts.with_grammar(!ffi::DS41_CAP_REQ_FLAG_GRAMMAR), opts);
-            let new = opts.with_grammar(ffi::DS41_CAP_REQ_FLAG_GRAMMAR);
-            assert_eq!(new, ffi::Ds41SubmitOpts { flags: opts.flags | ffi::DS41_REQ_FLAG_GRAMMAR, ..opts });
-            assert_eq!(new.flags & !ffi::DS41_REQ_FLAG_KNOWN_MASK, 0);
-        }
-
-        let eng = ffi::LoadedEngine::load(default_lib_path(), 4).unwrap();
-        assert_ne!(eng.info().capabilities & ffi::DS41_CAP_REQ_FLAG_GRAMMAR, 0);
-        let params = |request_id| ffi::Ds41ReqParams {
-            request_id, seed: 1, temperature: 0.0, top_p: 1.0, top_k: 0, max_tokens: 4, reasoning_effort: 0, thinking_mode: 0,
-        };
-        let opts = ffi::Ds41SubmitOpts::default().with_grammar(eng.info().capabilities);
-        assert_eq!(engine_submit(&eng, &params(1), &[0, 10, 20], &mut [], &opts).0, ffi::DS41_OK);
-        // What a library does with a bit that it does not know.
-        let unknown = ffi::Ds41SubmitOpts { flags: 1 << 7, ..Default::default() };
-        assert_eq!(engine_submit(&eng, &params(2), &[0, 10, 20], &mut [], &unknown).0, ffi::DS41_ERR_INVALID_ARG);
-        assert_eq!(eng.cancel(1), ffi::DS41_OK);
     }
 
     #[test]

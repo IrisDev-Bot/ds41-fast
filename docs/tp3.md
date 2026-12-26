@@ -19,7 +19,8 @@ This page has only what is specific to three Sparks. The steps that all topologi
 - **Memory:** each Spark holds a third of the model instead of a quarter, about 22&nbsp;GiB more. The KV pool and the Engram cache are therefore smaller, and less of the pool can be in memory at once.
 - **Pack:** the shards are uneven (24, 24 and 16 attention heads), so a four-rank pack does not work. The engine checks this when it loads.
 - **Output:** not expected to match a four-Spark run bit for bit, because the partial sums are split differently.
-- **Off:** a few fast paths that need four ranks, among them the two- and four-wave sends, layer 20 checkpoints and tensor-parallel vision. Each rank logs the full list at startup (`world_size=3 (TP3) keeps these off`).
+- **Off:** a few fast paths that need four ranks, among them the two- and four-wave sends and tensor-parallel vision. Each rank logs the full list at startup (`world_size=3 (TP3) keeps these off`).
+- **Opt-in and not tested here:** layer 20 checkpoints (`DS41_L20_CKPT=1`).
 
 ## Cables
 
@@ -97,7 +98,7 @@ This matters most when the management network is Wi-Fi. Up to v0.19.0, new promp
 | v0.19.0 | 7 of 8 | 2.0 / 2.6&nbsp;s | 18.4&nbsp;s |
 | v0.20.0 | 0 of 8 | 1.4 / 1.5&nbsp;s | 17.0&nbsp;s |
 
-What still goes over `DS41_PEERS`: a few KB for each picture, log probabilities of a prompt and, with `DS41_JSON_SCHEMA=1`, the steps of a JSON schema. `DS41_VISION_DP=1` adds up to about 20 MiB for each picture. If RDMA for pictures is not available, another 20 MiB go this way.
+What still goes over `DS41_PEERS`: a few KB for each picture and log probabilities of a prompt. The masks of a JSON schema use the cables, and only when the schema refuses a token ([details](tuning.md#ds41_json_schema)). `DS41_VISION_DP=1` adds up to about 20 MiB for each picture. If RDMA for pictures is not available, another 20 MiB go this way.
 
 ### Behind a switch
 
@@ -141,6 +142,31 @@ None of the five has been timed on three Sparks yet.
 ### Short chunks with images
 
 Split prefill from 256 rows gives text the same bits as before. A chunk of 256 to 639 rows that contains an image leaves the small-batch kernels for the prefill kernels, so its output can differ from that of a start with `DS41_FORCE_PREFILL_FAST=15`. Without images, or with `DS41_VISION=0`, nothing changes.
+
+## Short next turns and copied drafts
+
+Both are on by default with three Sparks since v0.20.0. The output stays the same.
+
+**The next turn of a conversation** with up to 1,024 new tokens computes only these (`DS41_PREFIX_MICRO_CONT`). Before, it computed about the last 5,000 tokens again. First text at the client, median of five, in ms:
+
+| Cached tokens | 60 new, before / now | 200 new | 450 new | 900 new |
+| ---: | ---: | ---: | ---: | ---: |
+| 6,000 | 604 / **108** | 604 / **210** | 603 / **236** | 598 / **286** |
+| 16,800 | 793 / **112** | 797 / **213** | 779 / **242** | 744 / **298** |
+| 33,000 | 841 / **114** | 803 / **219** | 808 / **247** | 770 / **302** |
+| 60,000 | 638 / **122** | 636 / **224** | 639 / **251** | 643 / **311** |
+
+**Copied drafts** (`DS41_EDIT_COPY`) help where an answer repeats earlier text with changes. One stream, own prompts, only the time of the decode steps:
+
+| Text | Before | Now | |
+| :--- | ---: | ---: | ---: |
+| Agent (5 prompts) | 131.9&nbsp;tok/s | **137.9** | +4.5% |
+| Edits (5) | 152.3 | **159.8** | +4.9% |
+| Structured (6) | 119.7 | **123.8** | +3.4% |
+| Code (8), temperature 0 / 1 | 122.6 / 121.9 | **124.9 / 125.6** | +1.9% / +3.0% |
+| Prose (8) | 68.4 | 68.4 | 0.0% |
+
+Ten of the 24 prompts that are not prose gain 3 to 37%, and some lose up to 2.7%.
 
 ## Check the shards on one Spark
 

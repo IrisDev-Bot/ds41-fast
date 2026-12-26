@@ -77,11 +77,11 @@ protected:
     ~ExternalTensorSink() = default;
 };
 
-// Two sinks behind one. A tensor goes to the first one that wants it.
+// Up to three sinks behind one. A tensor goes to the first one that wants it.
 class ExternalTensorSinks final : public ExternalTensorSink {
 public:
-    void add(ExternalTensorSink* sink) noexcept { (a_ ? b_ : a_) = sink; }
-    bool empty() const noexcept { return a_ == nullptr; }
+    void add(ExternalTensorSink* sink) noexcept { (!s_[0] ? s_[0] : !s_[1] ? s_[1] : s_[2]) = sink; }
+    bool empty() const noexcept { return s_[0] == nullptr; }
     bool wants(const TensorEntry& e) const noexcept override { return pick(e) != nullptr; }
     bool absorb(const TensorEntry& e, uint64_t off, const uint8_t* src, size_t n) override {
         ExternalTensorSink* const s = pick(e);
@@ -90,15 +90,16 @@ public:
 
 private:
     ExternalTensorSink* pick(const TensorEntry& e) const noexcept {
-        return a_ && a_->wants(e) ? a_ : b_ && b_->wants(e) ? b_ : nullptr;
+        for (ExternalTensorSink* s : s_) if (s && s->wants(e)) return s;
+        return nullptr;
     }
-    ExternalTensorSink* a_ = nullptr;
-    ExternalTensorSink* b_ = nullptr;
+    ExternalTensorSink* s_[3] = {};
 };
 
 // One block of a raw row-major tensor, in elements. A vector has one column. rows == 0: the whole tensor.
 struct TensorBlock {
     uint64_t row = 0u, rows = 0u, col = 0u, cols = 0u;
+    uint64_t of_rows = 0u, of_cols = 0u; // the whole tensor, 0: not known
     constexpr bool set() const noexcept { return rows != 0u; }
 };
 
@@ -122,11 +123,12 @@ inline PackedRange copy_block_part(const TensorBlock& b, uint64_t cols, uint64_t
 }
 
 // The scales (one byte per 32 x 32 block, s_rows x s_cols) of block `b` of an FP8 weight. False if `b` does not lie on
-// the grid or outside of `scales`.
+// the grid or outside of `scales`, or if `scales` does not belong to a tensor of this size.
 inline bool cut_block32_scales(const TensorBlock& b, uint64_t s_rows, uint64_t s_cols, std::vector<uint8_t>& scales) {
     const TensorBlock s{b.row / 32u, b.rows / 32u, b.col / 32u, b.cols / 32u};
     if (((b.row | b.rows | b.col | b.cols) % 32u) != 0u || scales.size() != s_rows * s_cols || !s.set() ||
-        s.row + s.rows > s_rows || s.col + s.cols > s_cols) {
+        s.row + s.rows > s_rows || s.col + s.cols > s_cols ||
+        (b.of_cols != 0u && (s_rows * 32u != b.of_rows || s_cols * 32u != b.of_cols))) {
         return false;
     }
     std::vector<uint8_t> out(scales.size());

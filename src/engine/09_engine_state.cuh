@@ -218,6 +218,7 @@ struct ds41_engine_t {
     ds41::edit_copy::Config edit_copy_cfg{}; // DS41_EDIT_COPY, rank 0
     ds41_tokenizer_t        tokenizer{};     // set by the server
     ds41::spec_trace::Tracer spec_trace; // DS41_SPEC_TRACE, rank 0, test only
+    bool redraw_test = false;            // DS41_REDRAW_TEST, rank 0, test only
     void log_c1_spec_stats(const char* tag) const noexcept {
         if (!c1_adapt_cfg.spec_stats || cfg.rank != 0) return;
         c1_spec_stats.log_summary(tag);
@@ -291,7 +292,7 @@ struct ds41_engine_t {
     // is meant for single-tenant deployments; set DS41_PREFIX_PARK=0 for multi-tenant serving.
     bool prefix_park_enabled = ds41::default_on_unless_zero("DS41_PREFIX_PARK");
     bool terminal_fault = false;     // latched on fatal cluster teardown to block subsequent graph/step execution
-    bool step_committed_mutation = false; // set once a step irreversibly mutates request/output state
+    bool step_committed_mutation = false; // set once a step irreversibly mutates request/output state or starts to draft
     bool end_early_enabled = true;   // Pass 6A: DS41_END_EARLY (default 1) — immediate DONE flush & slot release!
     // Pass 19E: Opt-in live W=128 <think> trace collector (`DS41_TRACE_DUMP_PATH`, strictly OFF by default!)
     bool trace_dump_enabled = false;
@@ -375,6 +376,7 @@ struct ds41_engine_t {
     ds41::pack::PackVmmLoader vmm_loader;
     ds41::embed_offload::EmbedNvmeCache embed_cache; // DS41_OFFLOAD_EMBED; tp4_weights points to it
     ds41::dspark_expert_cache::DsparkExpertStore draft_experts; // DS41_TP1_DSPARK_EXPERT_CACHE; tp4_weights points to it
+    ds41::dense_one::HostStore dense_store; // DS41_DENSE_ONE_COPY; tp4_weights points to it
     ds41::runtime::Ds41ModelWeights tp4_weights;
     ds41::runtime::Ds41Tp4Runtime tp4_runtime;
     ClusterMesh cluster;
@@ -414,6 +416,14 @@ struct ds41_engine_t {
         std::vector<int32_t> win_rows;
         std::vector<int32_t> win_pos;
         std::vector<ds41_step_token_t> step_produced;
+        std::vector<ds41::grammar::SampledPath<ds41::runtime::TokenSampleOutput>> grammar_paths; // requests with a JSON schema
+        std::vector<int32_t> grammar_drafts;
+        ds41::grammar::MaskedRedraw<ds41::runtime::TokenSampleOutput> grammar_redraw;
+        int    redrawn   = 0;   // of the last redraw_refused_locked(): rows, and the time for their masks and draws
+        double redraw_ms = 0.0;
+        std::vector<ds41::grammar::MaskedRow> test_rows; // DS41_REDRAW_TEST: rows of the pass
+        std::vector<const ds41::runtime::TokenSampleOutput*> test_want; // and what it drew, nullptr where another way verifies
+        uint64_t test_equal = 0u;
 
         void reserve_for(size_t max_slots, size_t max_rows) {
             const size_t s = std::max<size_t>(max_slots, 32u);
