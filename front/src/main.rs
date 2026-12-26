@@ -5297,7 +5297,7 @@ fn build_grammar_mask(
     if !grammar_enabled {
         return Err(sampling_error(
             param_name,
-            "Loaded engine library does not support constrained grammar masks (DS41_CAP_GRAMMAR_MASK)",
+            json_schema::NO_GRAMMAR_MASKS,
             "unsupported_parameter",
         ));
     }
