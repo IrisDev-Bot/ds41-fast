@@ -261,7 +261,8 @@ struct Result {
 constexpr uint8_t kOld = 0xA5; // what the slab held before
 constexpr size_t kGuard = 64;
 
-// One broadcast as the engine does it, the part of rank r. `shift` moves source and target off their alignment.
+// One broadcast as the engine does it, the part of rank r. `shift` moves source and target off their alignment. A second one
+// into the same `out` finds what the first one left: the worker has one buffer and one completion record.
 void broadcast_on(Rig& g, int r, Result& out, const std::vector<uint8_t>& img, size_t cap, uint32_t vseq, size_t shift = 0) {
     Mesh& m = g.mesh[size_t(r)];
     if (r == 0) {
@@ -272,6 +273,7 @@ void broadcast_on(Rig& g, int r, Result& out, const std::vector<uint8_t>& img, s
         return;
     }
     std::vector<uint8_t> dst(img.size() + 2 * kGuard + shift, kOld);
+    std::copy_n(out.rx[size_t(r)].begin(), std::min(out.rx[size_t(r)].size(), img.size()), dst.begin() + long(kGuard + shift));
     out.ok[size_t(r)] = m.ring_bcast_root0_bytes(nullptr, dst.data() + kGuard + shift, img.size(), cap, kStream, vseq,
                                                  &out.comp[size_t(r)]);
     for (size_t i = 0; i < kGuard + shift; ++i) CHECK(dst[i] == kOld, "wrote before the slab");
@@ -279,8 +281,7 @@ void broadcast_on(Rig& g, int r, Result& out, const std::vector<uint8_t>& img, s
     out.rx[size_t(r)].assign(dst.begin() + long(kGuard + shift), dst.begin() + long(kGuard + shift + img.size()));
 }
 
-Result broadcast(Rig& g, const std::vector<uint8_t>& img, size_t cap, uint32_t vseq, size_t shift = 0) {
-    Result out;
+Result broadcast(Rig& g, const std::vector<uint8_t>& img, size_t cap, uint32_t vseq, size_t shift = 0, Result out = {}) {
     on_ranks([&](int r) { broadcast_on(g, r, out, img, cap, vseq, shift); }, world);
     return out;
 }
@@ -524,7 +525,7 @@ void test_late_worker() {
 
 // The second image fails while the slab still holds a mix. The worker behind the fault injects nothing.
 void test_faults() {
-    const auto img = image(1234, 16 * kRow);
+    const auto img = image(1234, 16 * kRow), before = image(4321, 16 * kRow);
     const size_t cap = 4 * kRow; // four chunks, two rails each
     wait_timeout_ms = 100;
     int cases = 0;
@@ -534,9 +535,11 @@ void test_faults() {
             for (uint64_t chunk = 1; chunk <= 4; ++chunk, ++cases) {
                 Rig g(1u << 16);
                 g.c.direct_fabric.lose = [=](const DirectFabric::Write& w) {
-                    return w.n > 0 && w.dst == worker && w.rail == rail && w.seq == chunk;
+                    return w.n > 0 && w.dst == worker && w.rail == rail && w.seq == 4 + chunk;
                 };
-                const Result res = broadcast(g, img, cap, 50);
+                const Result good = broadcast(g, before, cap, 49); // its rows and its record are still there
+                check_exact(good, before, 49);
+                const Result res = broadcast(g, img, cap, 50, 0, good);
                 CHECK(!completed(res, worker, 50), "worker %d missed rail %u of chunk %d", worker, rail, int(chunk));
                 CHECK(res.comp[size_t(worker)].status == ds41::vision::kVisionRxFault, "status");
                 check_injection(res, worker, img, 50, false);
@@ -594,12 +597,12 @@ struct Watchdog {
 
 // One rank stops for good. `ranks` start the broadcast, the others never come.
 void test_dead_rank(const std::vector<int>& ranks, size_t rows, int limit_ms) {
+    const Watchdog dog("test_dead_rank", 2 * limit_ms); // also while the rig goes away
     Rig g(1u << 16);
     const auto img = image(99, rows * kRow);
     std::array<ds41::vision::VisionRxCompletion, 3> comp{};
     std::vector<uint8_t> rx(img.size(), kOld);
     wait_timeout_ms = 100; // in the engine the GPU gives up after 40 million polls
-    const Watchdog dog("test_dead_rank", 2 * limit_ms);
     const auto t0 = std::chrono::steady_clock::now();
     const auto ms = [&] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); };
     for (const int r : ranks) { // one after the other is enough: none of them can finish
