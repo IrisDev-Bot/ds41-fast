@@ -1,3 +1,12 @@
+/// The one of the standard library panics if the log cannot be written, for example because the drive is full. That would end
+/// the thread that drives the engine, or the answer of a request. It stands before the modules, so they all use this one.
+macro_rules! eprintln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 mod dsml_parser;
 mod encoding1214;
 mod ffi;
@@ -2078,6 +2087,8 @@ struct DriverQueue {
     // Set and cleared only under the mutex. An active driver may skip
     // locking between steps when no submit, cancel or shutdown is pending.
     pending: AtomicBool,
+    #[cfg(test)]
+    panic: AtomicBool,
 }
 
 #[derive(Default)]
@@ -2090,6 +2101,29 @@ struct DriverInbox {
     scoring: Option<Arc<AtomicBool>>,
     shutdown: bool,
     faulted_rc: Option<i32>,
+}
+
+/// Lives as long as the driver thread. If that ends without a shutdown, by whatever error in the program, nobody steps the
+/// engine any more: /health says so, and whoever waits or comes later gets an error at once.
+struct DriverAlive {
+    queue: Arc<DriverQueue>,
+    queued_submits: Arc<AtomicU64>,
+    faulted: Arc<AtomicBool>,
+}
+
+impl Drop for DriverAlive {
+    fn drop(&mut self) {
+        let mut guard = self.queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.shutdown {
+            return;
+        }
+        self.faulted.store(true, Ordering::Release);
+        guard.faulted_rc.get_or_insert(ffi::DS41_ERR_INTERNAL);
+        self.queued_submits.store(0, Ordering::Relaxed);
+        let left = (std::mem::take(&mut guard.submits), std::mem::take(&mut guard.prompt_logprobs), std::mem::take(&mut guard.encodes));
+        drop(guard);
+        drop(left); // the other ends of their channels see that no answer comes
+    }
 }
 
 fn parse_driver_coalesce_us(driver_env: Option<&str>, batch_env: Option<&str>, max_slots: u32) -> u64 {
@@ -2461,6 +2495,7 @@ impl EngineDriver {
         let handle = std::thread::Builder::new()
             .name("ds41-engine-driver".to_string())
             .spawn(move || {
+                let _alive = DriverAlive { queue: Arc::clone(&inbox_bg), queued_submits: Arc::clone(&queued_bg), faulted: Arc::clone(&faulted_bg) };
                 driver_loop(
                     engine,
                     inbox_bg,
@@ -3118,6 +3153,8 @@ fn driver_loop(
                     window.observe(after, guard.submits.len());
                 }
             }
+            #[cfg(test)]
+            assert!(!queue.panic.load(Ordering::Acquire), "asked for by a test");
             queue.pending.store(false, Ordering::Release);
             queued_submits.store(0, Ordering::Relaxed);
             // Preserve `guard.shutdown` and `guard.faulted_rc` so late callers never block after shutdown or fault.
@@ -4897,12 +4934,20 @@ fn anthropic_input_usage_fields(prompt_tokens: usize, cached_tokens: usize) -> S
     )
 }
 
+/// The end of a chat stream. `head` is what all its chunks begin with. The usage comes in a chunk without choices, like from
+/// OpenAI: only if the client asks for it, because many programs read `choices[0]` of every chunk.
+fn chat_stream_end(head: &str, finish_reason: &str, usage: Option<String>) -> String {
+    let usage = usage.map_or(String::new(), |u| format!("data: {{{head},\"choices\":[],\"usage\":{u}}}\n\n"));
+    format!("data: {{{head},\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{finish_reason}\"}}]}}\n\n{usage}data: [DONE]\n\n")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn format_openai_chat_response_with_stop(
     req_id: u64,
     created: u64,
     model_id: &str,
     stream: bool,
+    include_usage: bool,
     prompt_tokens: usize,
     cached_tokens: usize,
     completion_tokens: usize,
@@ -4939,16 +4984,11 @@ fn format_openai_chat_response_with_stop(
                  \"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":{tc_json}}},\"finish_reason\":null}}]}}\n\n"
             ));
         }
-        sse.push_str(&format!(
-            "data: {{\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_esc}\",\
-             \"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{finish_reason}\"}}]}}\n\n"
+        sse.push_str(&chat_stream_end(
+            &format!("\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_esc}\""),
+            finish_reason,
+            include_usage.then(|| openai_usage_json(prompt_tokens, completion_tokens, cached_tokens, Some(reasoning_tokens))),
         ));
-        sse.push_str(&format!(
-            "data: {{\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_esc}\",\
-             \"choices\":[],\"usage\":{}}}\n\n",
-            openai_usage_json(prompt_tokens, completion_tokens, cached_tokens, Some(reasoning_tokens))
-        ));
-        sse.push_str("data: [DONE]\n\n");
         format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             sse.len(), sse
@@ -4993,6 +5033,7 @@ fn format_openai_chat_response(
         created,
         DEFAULT_MODEL_ID,
         stream,
+        false,
         prompt_tokens,
         0,
         completion_tokens,
@@ -5543,6 +5584,7 @@ fn handle_parsed_chat<B: EngineBackend>(
         Err(resp) => return resp,
     };
     let stream = json_bool_or(&root, "stream", false);
+    let include_usage = parse_stream_include_usage(&root) == Ok(true);
     let tools_enabled = request_has_tools_enabled(&root);
     let stop_sequences = match parse_openai_stop_sequences(&root) {
         Ok(s) => s,
@@ -5647,6 +5689,7 @@ fn handle_parsed_chat<B: EngineBackend>(
         created,
         &resolved_model.model_id,
         stream,
+        include_usage,
         prompt_len,
         cached_prompt_tokens(gen.prefix, prompt_len),
         gen.completion_tokens,
@@ -6163,6 +6206,7 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
         return;
     }
 
+    let include_usage = parse_stream_include_usage(&root) == Ok(true);
     let resolved_model = match resolve_openai_model(&backend.model_catalog(), &root) {
         Ok(m) => m,
         Err(resp) => {
@@ -6461,13 +6505,10 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
     } else {
         "length"
     };
-    let tail = format!(
-        "data: {{\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_esc}\",\
-         \"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{finish_reason}\"}}]}}\n\n\
-         data: {{\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_esc}\",\
-         \"choices\":[],\"usage\":{}}}\n\n\
-         data: [DONE]\n\n",
-        openai_usage_json(prompt_len, completion_tokens, cached_tokens, Some(reasoning.count))
+    let tail = chat_stream_end(
+        &format!("\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_esc}\""),
+        finish_reason,
+        include_usage.then(|| openai_usage_json(prompt_len, completion_tokens, cached_tokens, Some(reasoning.count))),
     );
     let _ = write_sse_frame(tcp, &tail);
 }
@@ -9236,6 +9277,59 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         assert_eq!(driver.metrics().active_slots, 1);
         driver.faulted.store(true, Ordering::Release);
         assert!(probe().starts_with("HTTP/1.1 503"));
+    }
+
+    /// The drive of the log is full, or its reader is gone: the engine driver and the answers go on without it.
+    #[test]
+    fn a_log_that_cannot_be_written_stops_nothing() {
+        if std::env::var_os("OWN_TEST_PROCESS").is_none() {
+            let (log, reader) = std::os::unix::net::UnixStream::pair().unwrap();
+            drop(reader);
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::a_log_that_cannot_be_written_stops_nothing", "--nocapture"])
+                .env("OWN_TEST_PROCESS", "1")
+                .env("DS41_PROFILE_STEP", "1") // the driver writes a line after a request
+                .stderr(std::os::fd::OwnedFd::from(log))
+                .output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+            return;
+        }
+        std::panic::set_hook(Box::new(|p| println!("{p}")));
+        assert!(std::io::stderr().write_all(b"x").is_err(), "this log can be written");
+        let driver = EngineDriver::new(Arc::new(ffi::LoadedEngine::load(default_lib_path(), 1).unwrap()));
+        let start = Instant::now();
+        for _ in 0..3 {
+            let answer = handle_chat_completions(
+                &driver, default_fallback_tokenizer(), r#"{"messages":[{"role":"user","content":"Hi"}],"max_tokens":3}"#,
+                &|| start.elapsed() > Duration::from_secs(30),
+            );
+            assert!(answer.starts_with("HTTP/1.1 200"), "{answer:?}");
+        }
+        assert!(submit_error_openai(ffi::DS41_ERR_ADMISSION, &short_req(1, 1), 1).starts_with("HTTP/1.1 503"));
+    }
+
+    /// Whatever ends the driver thread: nobody waits for it, and /health says that the server needs a restart.
+    #[test]
+    fn a_driver_that_ended_is_a_fault() {
+        let driver = EngineDriver::with_coalesce_us(Arc::new(ffi::LoadedEngine::load(default_lib_path(), 2).unwrap()), 0);
+        let health = || handle_http_with_driver(&driver, default_fallback_tokenizer(), "GET /health HTTP/1.1\r\n\r\n");
+        assert!(health().starts_with("HTTP/1.1 200"));
+        let limit = Duration::from_secs(20);
+        let lost = || Some(GenerationError::EngineError(ffi::DS41_ERR_INTERNAL));
+        // The driver ends when it takes this one.
+        driver.inbox.panic.store(true, Ordering::Release);
+        let start = Instant::now();
+        assert_eq!(driver.eval_prompt_logprobs(vec![10, 20], false, limit, &|| false).err(), lost());
+        while driver.is_healthy() && start.elapsed() < limit {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(health().starts_with("HTTP/1.1 503") && health().contains("faulted"));
+        // Those who come later.
+        let late = driver.submit_request_ex_cancellable(&short_req(1, 1), vec![0, 42], ffi::Ds41SubmitOpts::default(), limit, &|| false);
+        assert_eq!(late.err(), lost());
+        assert_eq!(driver.eval_prompt_logprobs(vec![10, 20], false, limit, &|| false).err(), lost());
+        assert_eq!(driver.queue_depth(), 0);
+        assert!(start.elapsed() < limit, "they waited for nobody");
     }
 
     #[test]
@@ -14499,7 +14593,7 @@ sys.stdout.buffer.write(out.tobytes())
     const ANTH_JSON_REQ: &str = "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n\
         {\"model\":\"x\",\"stream\":false,\"max_tokens\":64,\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"hi there\"}]}";
     const OAI_STREAM_REQ: &str = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n\
-        {\"model\":\"x\",\"stream\":true,\"max_tokens\":64,\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"hi there\"}]}";
+        {\"model\":\"x\",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":64,\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"hi there\"}]}";
     const OAI_JSON_REQ: &str = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n\
         {\"model\":\"x\",\"stream\":false,\"max_tokens\":64,\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"hi there\"}]}";
 
@@ -14541,7 +14635,7 @@ sys.stdout.buffer.write(out.tobytes())
             let backend = ScriptedBackend::from_token_chunks(chunks);
             let req = format!(
                 "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n\
-                 {{\"stream\":{stream},\"max_tokens\":512,\"temperature\":0,\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}]{extra}}}"
+                 {{\"stream\":{stream},\"max_tokens\":512,\"temperature\":0,\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}]{extra},\"stream_options\":{{\"include_usage\":true}}}}"
             );
             let mut out = Vec::new();
             assert!(try_serve_openai_chat_live(&backend, default_fallback_tokenizer(), &req, &mut out, &|| false));
@@ -14650,6 +14744,41 @@ sys.stdout.buffer.write(out.tobytes())
         let root = parse_json(json.split_once("\r\n\r\n").unwrap().1).unwrap();
         assert_eq!(usage_num(&root, &["usage", "input_tokens"]), 3);
         assert_eq!(usage_num(&root, &["usage", "cache_read_input_tokens"]), p - 3);
+    }
+
+    /// Both ways to answer a stream.
+    #[test]
+    fn a_chat_stream_has_a_chunk_without_choices_only_on_request() {
+        let n = default_fallback_tokenizer().encode_prompt(&generated(&"Hello there".to_string())).len() + 1; // and the end token
+        let read = |options: &str| {
+            let body = format!(r#"{{"stream":true,"max_tokens":512{options},"messages":[{{"role":"user","content":"hi"}}]}}"#);
+            let mut live = Vec::new();
+            let req = format!("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n{body}");
+            assert!(try_serve_openai_chat_live(&scripted_hello(None, None), default_fallback_tokenizer(), &req, &mut live, &|| false));
+            let whole = handle_chat_completions(&scripted_hello(None, None), default_fallback_tokenizer(), &body, &|| false);
+            [String::from_utf8(live).unwrap(), whole].map(|raw| {
+                let chunks: Vec<_> = sse_payloads(&raw).into_iter().map(|(_, d)| d).collect();
+                assert_eq!(chunks.last().map(String::as_str), Some("[DONE]"), "{raw}");
+                chunks[..chunks.len() - 1].iter().map(|d| {
+                    let v = parse_json(d).unwrap();
+                    let choice = v.get("choices").and_then(JsonVal::as_arr).unwrap().first().cloned();
+                    let end = choice.as_ref().and_then(|c| c.get("finish_reason")).and_then(JsonVal::as_str).map(str::to_string);
+                    (choice.is_some(), end, v.get("usage").map(|u| usage_num(u, &["completion_tokens"])))
+                }).collect::<Vec<_>>()
+            })
+        };
+        for options in ["", r#","stream_options":null"#, r#","stream_options":{}"#, r#","stream_options":{"include_usage":false}"#,
+                        r#","stream_options":{"include_usage":"yes"}"#] {
+            for chunks in read(options) {
+                let (last, others) = chunks.split_last().unwrap();
+                assert_eq!(last, &(true, Some("stop".to_string()), None), "{options}");
+                assert!(!others.is_empty() && others.iter().all(|c| c == &(true, None, None)), "{options}: {others:?}");
+            }
+        }
+        for chunks in read(r#","stream_options":{"include_usage":true}"#) {
+            assert_eq!(chunks[chunks.len() - 2..], [(true, Some("stop".to_string()), None), (false, None, Some(n))]);
+            assert!(chunks[..chunks.len() - 2].iter().all(|c| c == &(true, None, None)));
+        }
     }
 
     #[test]

@@ -89,6 +89,7 @@ def run_suite(
             "top_p": 1.0,
             "seed": seed_base + i,
             "stream": True,
+            "stream_options": {"include_usage": True},
         }
         req = urllib.request.Request(
             f"{base_url}/v1/chat/completions",
