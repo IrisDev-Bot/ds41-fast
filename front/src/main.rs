@@ -5400,6 +5400,14 @@ fn prepare_chat_with_vision_and_schema(
         let msg = format!("{{\"error\":\"{}\"}}", json_escape(&err));
         http_json_error("400 Bad Request", &msg)
     })?;
+    // A schema describes a whole answer, from its first token.
+    if compiled_schema.is_some() && !encoded.starts_answer() {
+        return Err(sampling_error(
+            "response_format",
+            "json_schema / json_object needs a new answer: it does not go with a task, or with wo_eos on a last message that has text",
+            "invalid_value",
+        ));
+    }
     // A task token or an open assistant turn leaves no reasoning to split off.
     params.thinking_mode = u8::from(encoded.opens_thinking());
     Ok((params, encoded, images, compiled_schema))
@@ -16327,6 +16335,22 @@ sys.stdout.buffer.write(out.tobytes())
             let resp_tc = handle_chat_completions(&driver, &tok, &req_tc, &|| false);
             assert!(resp_tc.starts_with("HTTP/1.1 400 Bad Request"), "expected 400 for tool_choice={tc_val}+json_object, got: {resp_tc}");
             assert!(resp_tc.contains("tool_choice"), "error must reference tool_choice: {resp_tc}");
+        }
+
+        // 6b. A continued answer, or one after a task token, has no first token that a schema could start from
+        for (messages, code) in [
+            (r#"{"role":"user","content":"obj"},{"role":"assistant","content":"{\"a\":","wo_eos":true}"#, "400"),
+            (r#"{"role":"user","content":"obj","task":"action"}"#, "400"),
+            (r#"{"role":"user","content":"obj"},{"role":"assistant","content":"{}"},{"role":"user","content":"obj"}"#, "200"),
+            (r#"{"role":"user","content":"obj"},{"role":"assistant","content":"{}"}"#, "200"),
+            (r#"{"role":"user","content":"obj"},{"role":"assistant","reasoning_content":"r","content":"","wo_eos":true}"#, "200"),
+        ] {
+            for thinking in [true, false] {
+                let body = format!(r#"{{"messages":[{messages}],"thinking":{thinking},"max_tokens":64,"response_format":{{"type":"json_object"}}}}"#);
+                let resp = handle_chat_completions(&driver, &tok, &body, &|| false);
+                assert!(resp.starts_with(&format!("HTTP/1.1 {code} ")), "{body}: {resp}");
+                assert_eq!(resp.contains("wo_eos"), code == "400", "{resp}");
+            }
         }
 
         // 7. P2-02: Top-level response_format supersedes conflicting system-message response_format field

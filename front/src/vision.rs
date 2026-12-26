@@ -844,12 +844,14 @@ pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
     if input.len() > MAX_BASE64_BYTES {
         return Err(format!("image base64 payload exceeds limit ({MAX_BASE64_BYTES} bytes)"));
     }
-    let mut clean: Vec<u8> = Vec::with_capacity(input.len());
-    for &b in input.as_bytes() {
-        if !b.is_ascii_whitespace() {
-            clean.push(b);
-        }
-    }
+    let mut filtered;
+    let clean = if input.bytes().any(|b| b.is_ascii_whitespace()) {
+        filtered = Vec::with_capacity(input.len());
+        filtered.extend(input.bytes().filter(|b| !b.is_ascii_whitespace()));
+        &filtered[..]
+    } else {
+        input.as_bytes()
+    };
     if clean.is_empty() {
         return Err("empty base64 image data".to_string());
     }
@@ -861,16 +863,20 @@ pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
         return Err(format!("decoded image exceeds limit ({MAX_RAW_IMAGE_BYTES} bytes)"));
     }
 
+    // 255: not in the alphabet
+    const VALUES: [u8; 256] = {
+        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut t = [255; 256];
+        let mut i = 0;
+        while i < 64 {
+            t[alphabet[i] as usize] = i as u8;
+            i += 1;
+        }
+        t
+    };
     #[inline]
     fn val(b: u8) -> Option<u8> {
-        match b {
-            b'A'..=b'Z' => Some(b - b'A'),
-            b'a'..=b'z' => Some(b - b'a' + 26),
-            b'0'..=b'9' => Some(b - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
+        Some(VALUES[b as usize]).filter(|&v| v != 255)
     }
 
     let mut out = Vec::with_capacity(est_out);
@@ -1339,6 +1345,47 @@ mod tests {
         let limit = |held: usize, available: u64| kept_file_limit(held * MIB, Some(available << 20), 3584 << 20) / MIB;
         assert_eq!([limit(300, 9000), limit(300, 3684), limit(300, 3584), limit(300, 3583), limit(300, 0)], [1024, 400, 300, 299, 256]);
         assert_eq!(kept_file_limit(300 * MIB, None, 0), 256 * MIB, "MemAvailable unknown");
+    }
+
+    #[test]
+    fn base64_values_errors_and_line_breaks() {
+        const ALPHABET: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        const CHAR: &str = "invalid base64 character";
+        const PAD: &str = "invalid base64 padding";
+        // Every character in every place, against a value that is looked up in the alphabet.
+        for c in (0..=300).filter_map(char::from_u32) {
+            for at in 0..4 {
+                let mut q = ['Q'; 4];
+                q[at] = c;
+                let s: String = q.iter().collect();
+                let got = decode_base64(&s);
+                let v: Option<u32> = q.iter().try_fold(0, |v, &c| ALPHABET.find(c).map(|i| v << 6 | i as u32));
+                match v {
+                    Some(v) => assert_eq!(got.unwrap(), v.to_be_bytes()[1..]),
+                    None if c == '=' && at == 3 => assert_eq!(got.unwrap(), [0x41, 0x04]),
+                    None if c == '=' && at == 2 => assert_eq!(got.unwrap_err(), PAD),
+                    None if c.len_utf8() == 1 && !c.is_ascii_whitespace() => assert_eq!(got.unwrap_err(), CHAR),
+                    None => assert_eq!(got.unwrap_err(), "invalid base64 length (must be multiple of 4)"),
+                }
+            }
+        }
+        // The first fault counts.
+        for (s, e) in [("QQ=Q", PAD), ("QQ==QQQQ", PAD), ("QQQ=QQQQ", PAD), ("!Q=Q", CHAR), ("QQQQ!Q==", CHAR), ("QQ=!", PAD), ("QQ==QQ!Q", PAD),
+                       ("", "empty base64 image data"), (" \n\t", "empty base64 image data")] {
+            assert_eq!(decode_base64(s).unwrap_err(), e, "{s:?}");
+        }
+        // Line breaks and blanks anywhere change nothing.
+        let raw: Vec<u8> = (0..1000u32).map(|i| (i * i / 7) as u8).collect();
+        for n in 995..1000 {
+            let mut s = String::new();
+            for part in raw[..n].chunks(3) {
+                let v = part.iter().fold(0u32, |v, &b| v << 8 | b as u32) << (8 * (3 - part.len()));
+                (0..4).for_each(|i| s.push(if i <= part.len() { ALPHABET.as_bytes()[(v >> (18 - 6 * i)) as usize & 63] as char } else { '=' }));
+            }
+            let wrapped: String = s.chars().enumerate().flat_map(|(i, c)| [Some(c), [Some('\n'), Some(' '), None, None, Some('\r')][i % 5]].into_iter().flatten()).collect();
+            assert_eq!(decode_base64(&s).unwrap(), raw[..n]);
+            assert_eq!(decode_base64(&wrapped).unwrap(), raw[..n]);
+        }
     }
 
     #[test]
