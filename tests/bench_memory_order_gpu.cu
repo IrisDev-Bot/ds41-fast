@@ -80,7 +80,7 @@ int main(int argc, char** argv) {
     using namespace ds41::sort_memory;
     SortedMemory memory;
     size_t planned = 0; // host memory that --between wants while the pages are held
-    for (const std::string& item : split(between)) if (item.rfind("pin:", 0) == 0 || item.rfind("touch:", 0) == 0) planned += static_cast<size_t>(std::max(0L, std::atol(item.c_str() + item.find(':') + 1))) << 30;
+    for (const std::string& item : split(between)) if (item.rfind("pin:", 0) == 0 || item.rfind("touch:", 0) == 0) planned += static_cast<size_t>(std::clamp(std::atol(item.c_str() + item.find(':') + 1), 0L, 1000L)) << 30;
     if (!sort.empty()) {
         const Order order = sort == "ba" ? Order::kTwoThenOne : sort == "turns" ? Order::kTurns : Order::kOneThenTwo;
         const Result r = sort == "each" ? memory.take(floor_bytes + planned, 3500.0) : sort_free_memory(floor_bytes, 3500.0, order);
@@ -93,7 +93,7 @@ int main(int argc, char** argv) {
         const size_t colon = item.find(':'), gib = size_t{1} << 30;
         const std::string what = item.substr(0, colon); char* end = nullptr;
         const long much = colon == std::string::npos ? 0 : std::strtol(item.c_str() + colon + 1, &end, 10);
-        if (much < 1 || *end) { std::printf("RESULT not measured, unknown action %s\n", item.c_str()); return false; }
+        if (much < 1 || much > (what == "wait" ? 3600000L : 1000L) || *end) { std::printf("RESULT not measured, unknown action %s\n", item.c_str()); return false; }
         const auto t = std::chrono::steady_clock::now(); const size_t bytes = static_cast<size_t>(much) * gib;
         if ((what == "pin" || what == "touch") && available_bytes() < floor_bytes + bytes) { std::printf("RESULT not measured, too little memory for %s\n", what.c_str()); return false; }
         if (what == "wait") std::this_thread::sleep_for(std::chrono::milliseconds(much));

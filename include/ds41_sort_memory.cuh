@@ -154,7 +154,7 @@ public:
     // kSorted: the pages are held until malloc() and end(). Any other state: nothing is held, malloc() is a plain cudaMalloc.
     // kBroken: the process has to end.
     Result take(size_t leave_bytes, double limit_ms, bool (*go_on)() noexcept = nullptr) {
-        if (used_) { Result r; r.why = "taken before"; return r; }
+        if (used_) { Result r; r.why = "taken before"; return result_.state == State::kBroken ? result_ : r; }
         used_ = true;
         leave_ = leave_bytes;
         const auto enough = [](const void* leave) { return available_bytes() >= *static_cast<const size_t*>(leave); };
@@ -173,7 +173,9 @@ public:
             result_.pages = pages_->size();
             if (!*why && !page_sort::sort_pages(pages_->base(), pages_->size(), limit_ms, kinds.data(), &result_.sort, nullptr, {}, enough, &leave_)) why = result_.sort.why;
             if (result_.sort.broken) return broken("the GPU does not answer");
+            const auto done = std::chrono::steady_clock::now();
             if (!pages_->unmap()) return broken("the driver did not unmap the memory");
+            result_.give_ms = since(done);
             const bool sorted = !*why && !result_.sort.one_kind;
             const std::vector<CUmemGenericAllocationHandle> all = pages_->hand_over();
             for (size_t i = 0; i < all.size(); ++i) list_[sorted ? kinds[i] : 0].push_back(all[i]);
@@ -196,11 +198,12 @@ public:
     cudaError_t malloc(void** p, size_t bytes, size_t extra = 0) {
         if (result_.state == State::kBroken) return cudaErrorUnknown;
         const bool   holding = held_bytes() > 0;
+        bool         all_from_here = result_.state != State::kSorted; // else there is nothing to count
         const size_t need = pages_for(bytes) + extra;
         if (list_[kind_].size() < need && list_[3 - kind_].size() > list_[kind_].size()) kind_ = 3 - kind_;
         auto& l = list_[kind_];
         const size_t n = std::min(need, l.size());
-        if (holding && n < need) ++not_exchanged_;
+        all_from_here = all_from_here || n == need;
         size_t left = need - n;
         for (const int k : {0, 3 - kind_}) if (!release(k, left)) return cudaErrorUnknown;
         size_t given = 0;
@@ -208,11 +211,12 @@ public:
         if (given < n) { (void)broken("the driver did not take a page back"); return e; }
         l.resize(l.size() - n);
         if (e == cudaErrorMemoryAllocation && holding) {
-            ++not_exchanged_;
+            all_from_here = false;
             (void)cudaGetLastError();
             if (end().state == State::kBroken) return e;
             e = cudaMalloc(p, bytes);
         }
+        not_exchanged_ += !all_from_here;
         while (held_bytes() > 0 && available_bytes() < leave_) { size_t some = kLookEvery; for (const int k : {0, 3 - kind_, kind_}) if (!release(k, some)) return cudaErrorUnknown; }
         return e;
     }
@@ -226,7 +230,7 @@ public:
         if (order == Order::kTurns) while (ok && (!list_[1].empty() || !list_[2].empty())) { size_t one = 1, two = 1; ok = release(1, one) && release(2, two); }
         for (const int k : {first, 0, 3 - first}) { size_t all = list_[k].size(); ok = ok && release(k, all); }
         if (!ok) return result_;
-        result_.give_ms = since(start);
+        result_.give_ms += since(start); // with the unmapping
         pages_.reset();
         static const char* const text[] = {"sorted", "left as it is, one kind", "not sorted"};
         std::fprintf(stderr, "[ds41_pages] free memory %s: %zu MiB taken in %.2f s, %zu MiB left meanwhile, rest given back in %.2f s%s%s\n", text[static_cast<int>(result_.state)],
