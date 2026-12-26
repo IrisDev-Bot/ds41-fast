@@ -173,6 +173,7 @@ ds41_status_t finish_request_tp4_locked(ds41_engine_t* engine, uint64_t id) {
         }
     }
     if (it->second.inflight_hold.active()) note_prefix_outcome_locked(engine, it->second); // cancelled while held
+    engine->step_committed_mutation = true; // from here a failure leaves a suspect donor behind that nobody would evict
     engine->reqs.erase(it);
     for (const int32_t donor : {suspect_donor, suspect_live_donor}) {
         for (const int32_t s : engine->parked_mgr.lineage(donor)) { // empty if the first donor's walk got it

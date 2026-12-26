@@ -485,7 +485,9 @@ static bool reset_slot_lockstep_locked(ds41_engine_t* e, int32_t slot) {
     e->slot_resume_prov[slot].reset();
     return true;
 }
+static bool g_evict_fails = false;
 static bool evict_parked_slot_lockstep_locked(ds41_engine_t* e, int32_t slot) {
+    if (g_evict_fails) throw std::bad_alloc();
     return e->parked_mgr.evict_slot(slot) && reset_slot_lockstep_locked(e, slot);
 }
 static void latch_kv_vmm_fatal_locked(ds41_engine_t*, const char*) {}
@@ -616,24 +618,50 @@ static void test_fault_before_a_held_request_attaches() {
 }
 
 // DS41_END_EARLY=0: an ended request keeps its slot until the end of the step. A numerical fault must not, or a request
-// that waits for another one waits a step longer, and longer still if each step brings a new fault.
+// that waits for another one waits a step longer, and longer still if each step brings a new fault. If the cleanup runs out
+// of memory, the donor is still parked and the fault is forgotten: the step must count as changed, which ends the engine.
 static void test_fault_ends_at_once_without_end_early() {
     using numeric_guard::Fault;
     const auto prompt = seq(8192, 0);
-    for (const bool end_early : {true, false}) for (const Fault fault : {Fault::kNone, Fault::kGrammar, Fault::kNonFinite}) {
+    auto longer = prompt;
+    longer.resize(16384, 9);
+    for (const bool end_early : {true, false}) for (const bool out_of_memory : {false, true})
+    for (const Fault fault : {Fault::kNone, Fault::kGrammar, Fault::kNonFinite, Fault::kUncertified}) {
         ds41_engine_t e;
         e.end_early_enabled = end_early;
         e.run(1, 0, prompt, 40);
         REQUIRE(finish_request_tp4_locked(&e, 1) == DS41_OK && e.parked_mgr.is_parked(0));
         e.run(2, 1, prompt, 16, 0, 8192);
-        (fault == Fault::kNone ? e.reqs.at(2).cancelled : e.reqs.at(2).resume_no_park) = true;
+        e.run(3, 2, longer, 0, 0, 8192);    // another one with the same donor, at the end of its prompt
+        ActiveReq& held = e.reqs[4];        // and one that waits for it
+        held.admit_serial = 4;
+        held.slot_id = 3;
+        held.prompt = longer;
+        held.inflight_hold = {3, 3, 8192, 16384, false};
+        e.reqs.at(2).cancelled = fault == Fault::kNone;
         e.reqs.at(2).fault = fault;
+        const bool suspect = fault == Fault::kNonFinite || fault == Fault::kUncertified, at_once = end_early || suspect;
         std::vector<ds41_step_token_t> produced;
         std::vector<uint64_t> finished_ids;
-        REQUIRE(reap_ended(&e, 2, produced, finished_ids) == DS41_OK && produced.size() == 1u && produced[0].request_id == 2u);
-        const bool suspect = fault == Fault::kNonFinite, at_once = end_early || suspect;
-        REQUIRE(e.reqs.count(2) == !at_once && finished_ids.size() == !at_once);
+        e.step_committed_mutation = false;
+        if (out_of_memory) {
+            if (!suspect) continue;
+            g_evict_fails = true;
+            bool thrown = false;
+            try { (void)reap_ended(&e, 2, produced, finished_ids); } catch (const std::bad_alloc&) { thrown = true; }
+            g_evict_fails = false;
+            REQUIRE(thrown && e.parked_mgr.is_parked(0) && !fault_cleanup_pending_locked(&e) && e.step_committed_mutation);
+            continue;
+        }
+        REQUIRE(reap_ended(&e, 2, produced, finished_ids) == DS41_OK && produced.size() == 1u);
+        const ds41_step_token_t& t = produced[0];
+        REQUIRE(t.request_id == 2u && t.token_id == kEosTokenId && t.is_finished == 1u && t.reserved == static_cast<uint8_t>(fault));
+        REQUIRE(t.finish_reason == (fault == Fault::kNone ? 3u : numeric_guard::kFinishReasonFault));
+        REQUIRE(e.reqs.count(2) == !at_once && finished_ids == (at_once ? std::vector<uint64_t>{} : std::vector<uint64_t>{2}));
         REQUIRE(!fault_cleanup_pending_locked(&e) && e.parked_mgr.is_parked(0) == !suspect);
+        // The waiting one goes on in this very step: it attaches, or starts cold if its leader read suspect pages, too.
+        REQUIRE(resolve_inflight_holds_locked(&e, {2, 3, 4}) && !held.inflight_hold.active());
+        REQUIRE(e.tp4_runtime.pool.slots_share_pages(2, 3) == !suspect);
     }
 }
 
