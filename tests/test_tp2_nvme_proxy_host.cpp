@@ -809,10 +809,12 @@ struct SeedRank {
     std::array<std::vector<uint8_t>, 2>   banks;
     std::vector<std::function<void()>>    stream;
     size_t                                done = 0u;
-    bool                                  eager = false;
+    bool                                  eager = false, new_chat = false;
+    uint32_t                              other_victims = 0u; // of the last sweep, against the plan without the rule
 
-    void init(uint32_t bank_slots, bool run_eagerly) {
-        eager = run_eagerly;
+    void init(uint32_t bank_slots, bool run_eagerly, bool new_chat_rule = false) {
+        eager    = run_eagerly;
+        new_chat = new_chat_rule;
         PROXY_CHECK(staging.alloc(4u * kSlotB, true, true));
         PROXY_CHECK(pad.alloc(kPageBytes, true, true));
         std::vector<RegisteredBufDesc> bufs = {{staging.data(), staging.requested_bytes()},
@@ -823,6 +825,7 @@ struct SeedRank {
         ccfg.avg_cap           = 200u;
         ccfg.nonuniform_caps   = false;
         ccfg.expert_slot_bytes = kSlotB;
+        if (new_chat) ccfg.policy = EvictionPolicy::CoRoutedNext;
         PROXY_CHECK(cache.init(ccfg));
         slots.assign(static_cast<size_t>(cache.layer_cap(kLayer)) * kSlotB, 0u);
         for (auto& b : banks) b.assign(static_cast<size_t>(bank_slots) * kSlotB, 0u);
@@ -849,7 +852,7 @@ struct SeedRank {
     }
 
     // run_tp2_prefill_wave_sweep() with these routed rows per expert.
-    uint32_t sweep(const std::vector<int32_t>& rows, uint32_t bank_slots, bool bulk, uint32_t max_seeds) {
+    uint32_t sweep(const std::vector<int32_t>& rows, uint32_t bank_slots, bool bulk, uint32_t max_seeds, bool first_chunk = false) {
         run_to(stream.size()); // the sweep reads the routed experts back, which waits for the stream
         std::array<bool, kNumExperts> resident{}, active{};
         std::vector<int32_t> active_exp, offs{0};
@@ -866,8 +869,13 @@ struct SeedRank {
 
         std::vector<PrefillAdmitEntry> seeds;
         const PrefillSweepOrder order{active.data(), plan.wave_of_eid.data()};
-        PROXY_CHECK(cache.layer(kLayer).plan_post_prefill_admit(hist, max_seeds, seeds, &order));
+        std::vector<PrefillAdmitEntry> old_plan;
+        PROXY_CHECK(cache.layer(kLayer).plan_post_prefill_admit(hist, max_seeds, old_plan, &order));
+        proxy.plan_prefill_seeds(kLayer, hist, max_seeds, order, seeds, new_chat, new_chat && first_chunk);
         PROXY_CHECK(seeds.size() <= max_seeds);
+        other_victims = 0u;
+        for (size_t i = 0u; i < seeds.size() && i < old_plan.size(); ++i) other_victims += seeds[i].victim_eid != old_plan[i].victim_eid;
+        PROXY_CHECK(new_chat || other_victims == 0u);
         for (size_t i = 0u; i < seeds.size(); ++i) {
             PROXY_CHECK(active[seeds[i].expert_id] && !resident[seeds[i].expert_id]);
             PROXY_CHECK(hist.count(kLayer, static_cast<uint16_t>(seeds[i].victim_eid)) < seeds[i].prefill_count);
@@ -1022,11 +1030,11 @@ void test_suite_7_prefill_seed() {
         PROXY_CHECK(!r.active());
     }
 
-    uint64_t total_admitted = 0ULL, total_sweeps = 0ULL;
-    for (const uint32_t bank_slots : {3u, 8u, 64u}) {
+    uint64_t total_admitted = 0ULL, total_sweeps = 0ULL, other_plans = 0ULL;
+    for (const bool new_chat : {false, true}) for (const uint32_t bank_slots : {3u, 8u, 64u}) {
         SeedRank rank[2];
-        rank[0].init(bank_slots, /*run_eagerly=*/false);
-        rank[1].init(bank_slots, /*run_eagerly=*/true);
+        rank[0].init(bank_slots, /*run_eagerly=*/false, new_chat);
+        rank[1].init(bank_slots, /*run_eagerly=*/true, new_chat);
         uint64_t rng = 0x9E3779B97F4A7C15ULL ^ bank_slots;
         const auto next = [&rng]() { rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27; return rng * 0x2545F4914F6CDD1DULL; };
         int32_t pos = 0;
@@ -1057,12 +1065,13 @@ void test_suite_7_prefill_seed() {
                 const uint64_t digest = rk.cache.state_digest_u64();
                 std::array<bool, kNumExperts> was{};
                 for (uint16_t e = 0u; e < kNumExperts; ++e) was[e] = rk.cache.is_expert_resident(SeedRank::kLayer, e);
-                admitted[r] = rk.sweep(rows, bank_slots, bulk, 16u);
+                const bool first = it % 5 == 0;
+                admitted[r] = rk.sweep(rows, bank_slots, bulk, 16u, first);
                 // More rows of the prompt now hit a resident expert than with the residents of before.
                 uint64_t old_rows = 0ULL;
                 for (uint16_t e = 0u; e < kNumExperts; ++e) old_rows += was[e] ? rk.hist.count(SeedRank::kLayer, e) : 0u;
                 PROXY_CHECK(admitted[r] == 0u ? rk.resident_rows() == old_rows : rk.resident_rows() > old_rows);
-                if (admitted[r] == 0u) PROXY_CHECK(rk.cache.state_digest_u64() == digest);
+                if (admitted[r] == 0u && !new_chat) PROXY_CHECK(rk.cache.state_digest_u64() == digest);
                 for (const uint16_t e : just_used) PROXY_CHECK(rk.cache.is_expert_resident(SeedRank::kLayer, e));
                 if (r == 1u || it % 7 == 0) rk.check_consistent();
             }
@@ -1070,11 +1079,13 @@ void test_suite_7_prefill_seed() {
             PROXY_CHECK(rank[0].cache.state_digest_u64() == rank[1].cache.state_digest_u64());
             total_admitted += admitted[0];
             ++total_sweeps;
+            other_plans += rank[0].other_victims;
         }
         for (auto& rk : rank) rk.check_consistent();
         PROXY_CHECK(rank[0].proxy.stats().prefill_seeded == rank[1].proxy.stats().prefill_seeded);
     }
     PROXY_CHECK(total_admitted > total_sweeps);
+    PROXY_CHECK(other_plans > 100ULL); // the rule of a new conversation did choose otherwise
 
     // The residents decide where a sweep cuts its waves. The sums of the same rows do not depend on that.
     for (const uint32_t bank_slots : {3u, 8u, 64u}) {

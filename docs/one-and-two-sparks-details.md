@@ -382,7 +382,7 @@ The GPU cannot cache the memory that the drive fills. When several chunks go thr
 
 One Spark · `DS41_TP2_NEW_CHAT=1` · on
 
-The prompt of a new chat keeps up to 16 of its experts per layer in RAM, and others have to go. With the switch, those that only the last answer used go first, and those that are often used together with the prompt's experts stay longer. It applies to a prompt that is read from its first token while no other request runs. Same output bits. Two orders at 2,200&nbsp;MHz, temperature 0, 5,320 experts in RAM, short prompts:
+Each pass over the prompt of a new chat keeps up to 16 of its experts per layer in RAM, and others have to go. Normally an expert stays longer if the last answer used it often. With the switch that no longer counts; experts that are often used together with those of the new prompt stay longer instead. It applies to a prompt that is read from its first token while no other request runs. Same output bits. Two orders at 2,200&nbsp;MHz, temperature 0, 5,320 experts in RAM, short prompts:
 
 | Answer | Answers per setting | Missing experts per answer | Time saved per answer |
 | :--- | ---: | ---: | ---: |
