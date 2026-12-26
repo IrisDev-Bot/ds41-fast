@@ -498,8 +498,9 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
                 (!late_join && !check_cuda(cudaEventRecord(tp2_promo_ev_[1], s_aux_), "tp2 promo done record", err_out))) {
                 return false;
             }
-            // Behind the record above, or the join of the router prediction below would wait for it.
-            if (!launch_gap_l2pf(l2pf_windows::kGapExperts, layer_id, M, err_out, gap_here ? ev_gap_l2pf_ : nullptr)) return false;
+            // Behind the record above, or the join of the router prediction below would wait for it. Not in a layer with an
+            // expert from the drive: DRAM is busy with it and its promotion there.
+            if (!launch_gap_l2pf(l2pf_windows::kGapExperts, layer_id, M, err_out, gap_here ? ev_gap_l2pf_ : nullptr, d_tp2_num_cold_)) return false;
             if (!check_cuda(ds41::tp2_split_moe::launch_tp2_canonical_combine_f32(
                     run_shared ? d_shared_out_ : nullptr, d_tp2_partials_, d_moe_out,
                     M, H, stream_, /*discard_partials_l2=*/true, tp2_gpu_fault_dev_,
