@@ -4,10 +4,11 @@
 // include/ds41_sort_memory.cuh: memory of one kind from a plain cudaMalloc
 //
 // The 2 MiB pages of a GB10 are of two kinds, and memory of one kind is read about 9 % faster than a mix (see
-// ds41_page_sort.hpp). The driver hands out first what was given back last, roughly in that order. So SortedMemory takes the
-// free memory page by page, finds the kind of each, and for every large allocation it gives back just as many pages of one
-// kind and calls cudaMalloc at once. sort_free_memory gives everything back kind after kind, for who allocates later: that
-// comes in long stretches of one kind too, but other users of memory in between fray them.
+// ds41_page_sort.hpp). The driver hands out first what was given back last, roughly in that order. So take the free memory page
+// by page, find the kind of each, and for every large allocation give back just as many pages of one kind and call cudaMalloc
+// at once: malloc_on_pages(), for an engine that holds sorted pages itself. SortedMemory does all of it. sort_free_memory()
+// gives everything back kind after kind, for who allocates later: that comes in long stretches of one kind too, but other
+// users of memory in between fray them.
 //
 // Held pages cost 58 KiB of tables each (3 %), what comes from cudaMalloc does not. Nothing is written, no root rights, no
 // files. If the process ends in the middle, the driver takes everything back. Linux gives file cache away for it, as it does
@@ -104,8 +105,8 @@ public:
         if (reserved_) { if (cuMemAddressFree(base_, reserved_) != CUDA_SUCCESS) return false; reserved_ = 0; }
         return true;
     }
-    // Page i back to the driver, after unmap(). Every page once.
-    bool give_back(size_t i) { return cuMemRelease(handles_[i]) == CUDA_SUCCESS; }
+    // The handles belong to the caller from now on, page i is number i. After unmap().
+    std::vector<CUmemGenericAllocationHandle> hand_over() { return std::move(handles_); }
 
     const void* base() const noexcept { return reinterpret_cast<const void*>(base_); }
     size_t size() const noexcept { return handles_.size(); }
@@ -128,7 +129,18 @@ private:
     std::vector<CUmemGenericAllocationHandle> handles_;
 };
 
-// The free memory of a Spark, sorted by kind and held page by page.
+inline size_t pages_for(size_t bytes) noexcept { return (bytes + page_sort::kPageBytes - 1) / page_sort::kPageBytes; }
+
+// A plain cudaMalloc that lands on pages of one kind: gives back the `n` pages, which are mapped nowhere, and asks for `bytes` at
+// once. n: pages_for(bytes). Nobody else may allocate at this moment. `given`: how many went back. If that is less than n, the
+// driver refused a handle: the start has to stop. The memory counts as free only between the two calls.
+inline cudaError_t malloc_on_pages(void** p, size_t bytes, const CUmemGenericAllocationHandle* pages, size_t n, size_t* given) {
+    for (*given = 0; *given < n; ++*given) if (cuMemRelease(pages[*given]) != CUDA_SUCCESS) return cudaErrorUnknown;
+    return cudaMalloc(p, bytes);
+}
+
+// The free memory of a Spark, sorted by kind and held page by page. For programs of their own; an engine that counts its free
+// memory for other things has to add what is held.
 class SortedMemory {
 public:
     SortedMemory() = default;
@@ -136,16 +148,18 @@ public:
     SortedMemory& operator=(const SortedMemory&) = delete;
     ~SortedMemory() { (void)end(); }
 
-    // Takes all free memory but `leave_bytes` and sorts it. The GPU has to be idle, a CUDA context current, and nobody else may
-    // take memory meanwhile: if the free memory falls below `leave_bytes` anyway, everything goes back at once. About 2 s to
+    // Takes all free memory but `leave_bytes` and sorts it, once. The GPU has to be idle, a CUDA context current, and nobody else
+    // may take memory meanwhile: if the free memory falls below `leave_bytes` anyway, everything goes back at once. About 2 s to
     // take 100 GiB and 3 s to sort. `go_on` is asked once, when the memory is taken.
     // kSorted: the pages are held until malloc() and end(). Any other state: nothing is held, malloc() is a plain cudaMalloc.
     // kBroken: the process has to end.
     Result take(size_t leave_bytes, double limit_ms, bool (*go_on)() noexcept = nullptr) {
-        if (pages_) return fail("taken already");
+        if (used_) { Result r; r.why = "taken before"; return r; }
+        used_ = true;
+        leave_ = leave_bytes;
         const auto enough = [](const void* leave) { return available_bytes() >= *static_cast<const size_t*>(leave); };
         try {
-            const size_t floor = leave_bytes > SIZE_MAX - kSpareBytes ? SIZE_MAX : leave_bytes + kSpareBytes, available = available_bytes();
+            const size_t floor = leave_ > SIZE_MAX - kSpareBytes ? SIZE_MAX : leave_ + kSpareBytes, available = available_bytes();
             const size_t most = available > floor ? (available - floor) / (page_sort::kPageBytes + kTableBytes) : 0;
             if (most < static_cast<size_t>(page_sort::kMinPages)) return fail("too little free memory");
             std::vector<uint8_t> kinds(most, page_sort::kUnknown);
@@ -157,11 +171,12 @@ public:
             result_.take_ms = since(start);
             result_.available = available_bytes();
             result_.pages = pages_->size();
-            if (!*why && !page_sort::sort_pages(pages_->base(), pages_->size(), limit_ms, kinds.data(), &result_.sort, nullptr, {}, enough, &leave_bytes)) why = result_.sort.why;
-            const bool sorted = !*why && !result_.sort.one_kind;
-            for (size_t i = pages_->size(); i > 0; --i) list_[sorted ? kinds[i - 1] : 0].push_back(i - 1); // given back from the end
+            if (!*why && !page_sort::sort_pages(pages_->base(), pages_->size(), limit_ms, kinds.data(), &result_.sort, nullptr, {}, enough, &leave_)) why = result_.sort.why;
             if (result_.sort.broken) return broken("the GPU does not answer");
             if (!pages_->unmap()) return broken("the driver did not unmap the memory");
+            const bool sorted = !*why && !result_.sort.one_kind;
+            const std::vector<CUmemGenericAllocationHandle> all = pages_->hand_over();
+            for (size_t i = 0; i < all.size(); ++i) list_[sorted ? kinds[i] : 0].push_back(all[i]);
             result_.state = sorted ? State::kSorted : !*why ? State::kNotNeeded : State::kNotDone;
             result_.why = why;
             if (!sorted) (void)end();
@@ -171,19 +186,35 @@ public:
 
     size_t held_bytes() const noexcept { return (list_[0].size() + list_[1].size() + list_[2].size()) * page_sort::kPageBytes; }
     const Result& result() const noexcept { return result_; }
+    // Allocations that did not get all their pages from here, or only at the second try.
+    int not_exchanged() const noexcept { return not_exchanged_; }
 
     // A plain cudaMalloc that gets memory of one kind, as long as there is enough. It stays with a kind until that is used up,
-    // so in a row of allocations the kind changes once. If the driver has no memory, everything goes back and it is asked once
-    // more: this never fails where a plain cudaMalloc would not. Not thread-safe, nobody else may allocate at the same moment.
-    cudaError_t malloc(void** p, size_t bytes) {
-        const size_t need = (bytes + page_sort::kPageBytes - 1) / page_sort::kPageBytes;
+    // so in a row of allocations the kind changes once. `extra`: pages that go back on top. If the driver has no memory,
+    // everything goes back and it is asked once more: this never fails where a plain cudaMalloc would not. If the free memory is
+    // below `leave_bytes` afterwards, more pages go back. Not thread-safe.
+    cudaError_t malloc(void** p, size_t bytes, size_t extra = 0) {
+        if (result_.state == State::kBroken) return cudaErrorUnknown;
+        const bool   holding = held_bytes() > 0;
+        const size_t need = pages_for(bytes) + extra;
         if (list_[kind_].size() < need && list_[3 - kind_].size() > list_[kind_].size()) kind_ = 3 - kind_;
-        size_t left = need;
-        for (const int k : {kind_, 0, 3 - kind_}) if (!release(k, left)) return cudaErrorMemoryAllocation; // broken: the process has to end
-        const cudaError_t e = cudaMalloc(p, bytes);
-        if (e == cudaSuccess || held_bytes() == 0) return e;
-        (void)cudaGetLastError();
-        return end().state == State::kBroken ? e : cudaMalloc(p, bytes);
+        auto& l = list_[kind_];
+        const size_t n = std::min(need, l.size());
+        if (holding && n < need) ++not_exchanged_;
+        size_t left = need - n;
+        for (const int k : {0, 3 - kind_}) if (!release(k, left)) return cudaErrorUnknown;
+        size_t given = 0;
+        cudaError_t e = malloc_on_pages(p, bytes, l.data() + (l.size() - n), n, &given);
+        if (given < n) { (void)broken("the driver did not take a page back"); return e; }
+        l.resize(l.size() - n);
+        if (e == cudaErrorMemoryAllocation && holding) {
+            ++not_exchanged_;
+            (void)cudaGetLastError();
+            if (end().state == State::kBroken) return e;
+            e = cudaMalloc(p, bytes);
+        }
+        while (held_bytes() > 0 && available_bytes() < leave_) { size_t some = kLookEvery; for (const int k : {0, 3 - kind_, kind_}) if (!release(k, some)) return cudaErrorUnknown; }
+        return e;
     }
 
     // Gives back what is left, kind after kind (the unknown pages between them) or in turn.
@@ -194,8 +225,8 @@ public:
         bool ok = true;
         if (order == Order::kTurns) while (ok && (!list_[1].empty() || !list_[2].empty())) { size_t one = 1, two = 1; ok = release(1, one) && release(2, two); }
         for (const int k : {first, 0, 3 - first}) { size_t all = list_[k].size(); ok = ok && release(k, all); }
+        if (!ok) return result_;
         result_.give_ms = since(start);
-        if (!ok) return broken("the driver did not take the memory back");
         pages_.reset();
         static const char* const text[] = {"sorted", "left as it is, one kind", "not sorted"};
         std::fprintf(stderr, "[ds41_pages] free memory %s: %zu MiB taken in %.2f s, %zu MiB left meanwhile, rest given back in %.2f s%s%s\n", text[static_cast<int>(result_.state)],
@@ -217,17 +248,19 @@ private:
     bool release(int kind, size_t& count) {
         auto& l = list_[kind];
         for (; count > 0 && !l.empty(); --count) {
-            const size_t i = l.back();
+            const CUmemGenericAllocationHandle h = l.back();
             l.pop_back();
-            if (!pages_->give_back(i)) { (void)broken("the driver did not take a page back"); return false; }
+            if (cuMemRelease(h) != CUDA_SUCCESS) { (void)broken("the driver did not take a page back"); return false; }
         }
         return true;
     }
 
-    std::unique_ptr<Pages> pages_;
-    std::vector<size_t>    list_[3]; // pages that are held: unknown, kind 1, kind 2
-    int                    kind_ = 1;
-    Result                 result_;
+    std::unique_ptr<Pages> pages_;   // there from take() to end()
+    std::vector<CUmemGenericAllocationHandle> list_[3]; // held: unknown, kind 1, kind 2
+    size_t leave_ = 0;
+    int    kind_ = 1, not_exchanged_ = 0;
+    bool   used_ = false;
+    Result result_;
 };
 
 // Puts all free memory but `leave_bytes` in order for whoever allocates next: see SortedMemory::take.
