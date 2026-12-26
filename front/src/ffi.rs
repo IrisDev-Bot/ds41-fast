@@ -1143,6 +1143,18 @@ impl LoadedEngine {
         }
     }
 
+    /// Hook of the mock library: the next `steps` steps work, all later ones do nothing until the next call
+    /// (`u32::MAX` = no limit). So a job or an answer stays as it is until the test lets it go on.
+    #[cfg(test)]
+    pub fn mock_steps(&self, steps: u32) {
+        type FnMock = unsafe extern "C" fn(*mut c_void, u32) -> i32;
+        unsafe {
+            let p = dlsym(self.lib, c"ds41_mock_steps".as_ptr());
+            assert!(!p.is_null(), "not the mock library");
+            assert_eq!(std::mem::transmute::<*mut c_void, FnMock>(p)(self.eng, steps), DS41_OK);
+        }
+    }
+
     pub fn cancel(&self, req_id: u64) -> i32 {
         unsafe { (self.fn_cancel)(self.eng, req_id) }
     }

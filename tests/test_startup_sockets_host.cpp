@@ -151,7 +151,7 @@ int free_base_port() {
 }
 
 int connect_to(int port) {
-    for (int i = 0; i < 400; ++i) {
+    for (int i = 0; i < 4000; ++i) { // 20 s: a busy machine may start the listener late
         const int s = loopback_socket();
         const sockaddr_in a = loopback(port);
         if (::connect(s, reinterpret_cast<const sockaddr*>(&a), sizeof(a)) == 0) return s;
@@ -289,8 +289,16 @@ void test_silent_stranger_is_dropped() {
     g_connect_sec = 3;
     std::vector<int> fds;
     std::thread s([&] {
-        for (int i = 0; i < 20; ++i) fds.push_back(connect_to(base + 101)); // more than rank 0 keeps
-        CHECK(closed_within(fds[0], 2500));
+        fds.push_back(connect_to(base + 101));
+        // More than rank 0 keeps, but no faster than it takes them: only five fit in the queue of the port, and Linux
+        // lets the next one wait a full second. Three of those, and rank 0 has stopped listening, as it should.
+        const sockaddr_in a = loopback(base + 101);
+        for (int i = 1; i < 20; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            const int fd = connect_until(a, Clock::now() + std::chrono::milliseconds(100));
+            if (fd >= 0) fds.push_back(fd);
+        }
+        CHECK(closed_within(fds[0], 2500) && closed_within(fds.back(), 2500));
     });
     const double sec = seconds_of([&] { c.run([&](Mesh& m) { return connect_rank(m, base); }, /*absent=*/1); });
     s.join();

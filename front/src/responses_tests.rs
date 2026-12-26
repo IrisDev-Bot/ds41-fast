@@ -1,11 +1,53 @@
 use super::*;
 use crate::{StepBatch, StepRecv, StepResult};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::sync::{mpsc, Mutex};
+
+/// Counts the heap bytes that a thread has allocated and not freed.
+struct CountingAllocator;
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
+thread_local!(static HELD: Cell<isize> = const { Cell::new(0) });
+
+fn held() -> isize {
+    HELD.with(Cell::get)
+}
+
+fn count(old: usize, new: usize, ok: bool) {
+    if ok {
+        let _ = HELD.try_with(|h| h.set(h.get() + new as isize - old as isize));
+    }
+}
+
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        let p = System.alloc(l);
+        count(0, l.size(), !p.is_null());
+        p
+    }
+    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+        let p = System.alloc_zeroed(l);
+        count(0, l.size(), !p.is_null());
+        p
+    }
+    unsafe fn realloc(&self, old: *mut u8, l: Layout, new_size: usize) -> *mut u8 {
+        let p = System.realloc(old, l, new_size);
+        count(l.size(), new_size, !p.is_null());
+        p
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        System.dealloc(p, l);
+        count(l.size(), 0, true);
+    }
+}
 
 /// Replays scripted generations and records every prompt it was given.
 struct Backend {
     runs: Mutex<Vec<Vec<StepResult>>>,
     prompts: Mutex<Vec<Vec<i32>>>,
+    /// `held()` at the place where a request waits for the engine.
+    held: Mutex<Vec<isize>>,
     images: Mutex<Vec<usize>>,
     cached: u32,
 }
@@ -29,7 +71,7 @@ impl Backend {
                 tokens.chunks(3).map(|c| Ok(StepBatch::from_slice(c))).collect()
             })
             .collect();
-        Self { runs: Mutex::new(runs), prompts: Mutex::default(), images: Mutex::default(), cached: 0 }
+        Self { runs: Mutex::new(runs), prompts: Mutex::default(), held: Mutex::default(), images: Mutex::default(), cached: 0 }
     }
 
     fn prompt(&self, i: usize) -> Vec<i32> {
@@ -45,6 +87,7 @@ impl EngineBackend for Backend {
         true
     }
     fn submit_request<'a>(&'a self, _: &ffi::Ds41ReqParams, prompt: Vec<i32>) -> Result<StepRecv<'a>, i32> {
+        self.held.lock().unwrap().push(held());
         let batches = self.runs.lock().unwrap().remove(0);
         let reused_tokens = self.cached;
         let prefix = ffi::Ds41PrefixInfo { kind: 1, reused_tokens, prompt_tokens: prompt.len() as u32, reserved: 0 };
@@ -327,11 +370,12 @@ fn effort_changes_rerender_the_whole_history() {
 
 #[test]
 fn unknown_expired_and_uncancellable_ids_return_errors() {
-    let b = Backend::new(&[("x</think>y", 1)]);
-    let st = ResponseStore::new(StoreLimits { max_responses: 16, max_bytes: 1 << 20, ttl: Some(Duration::from_millis(200)) });
+    let b = Backend::new(&[("x</think>y", 1), ("x</think>y", 1)]);
+    let store = |ttl| ResponseStore::new(StoreLimits { max_responses: 16, max_bytes: 1 << 20, ttl });
+    let (st, short) = (store(None), store(Some(Duration::from_millis(1))));
     let code = |v: &JsonVal| text(v.get("error").unwrap(), "code").to_string();
-    let chain = |id: &str| call(&b, &st, "POST", ROUTE, &format!(r#"{{"input":"x","previous_response_id":"{id}"}}"#));
-    let (status, v) = chain("resp_nope");
+    let chain = |st: &ResponseStore, id: &str| call(&b, st, "POST", ROUTE, &format!(r#"{{"input":"x","previous_response_id":"{id}"}}"#));
+    let (status, v) = chain(&st, "resp_nope");
     assert!(status.contains("400"));
     assert_eq!(code(&v), "previous_response_not_found");
     for (method, path) in [("GET", "resp_nope"), ("DELETE", "resp_nope"), ("POST", "resp_nope/cancel")] {
@@ -342,8 +386,9 @@ fn unknown_expired_and_uncancellable_ids_return_errors() {
     let id = text(&post(&b, &st, r#"{"input":"x"}"#), "id").to_string();
     assert!(call(&b, &st, "POST", &format!("{ROUTE}/{id}/cancel"), "").0.contains("400"));
     assert!(call(&b, &st, "GET", &format!("{ROUTE}/{id}?stream=true"), "").0.contains("400"));
-    std::thread::sleep(Duration::from_millis(250));
-    assert_eq!(code(&chain(&id).1), "previous_response_not_found");
+    let expired = text(&post(&b, &short, r#"{"input":"x"}"#), "id").to_string();
+    std::thread::sleep(Duration::from_millis(5));
+    assert_eq!(code(&chain(&short, &expired).1), "previous_response_not_found");
 
     // Reading by ID needs a local Host header, like POST.
     let req = format!("GET {ROUTE}/{id} HTTP/1.1\r\nHost: evil.example\r\n\r\n");
@@ -818,6 +863,7 @@ fn malformed_tool_call_at_token_limit_is_always_failed() {
             let b = Backend {
                 runs: Mutex::new(vec![batches]),
                 prompts: Mutex::default(),
+                held: Mutex::default(),
                 images: Mutex::default(),
                 cached: 0,
             };
@@ -830,6 +876,67 @@ fn malformed_tool_call_at_token_limit_is_always_failed() {
                 "chunk_sz={chunk_sz}"
             );
             assert!(st.history(text(&v, "id")).is_none(), "failed response must not be stored");
+        }
+    }
+}
+
+/// While it waits, and while the answer runs, a request holds its long tools once, as the answer shows them, and its input
+/// only if that is going to be stored.
+#[test]
+fn a_waiting_request_holds_its_tools_once() {
+    const MIB: usize = 1 << 20;
+    /// The length of every write, and `held()` meanwhile.
+    struct Writes(Vec<u8>, Vec<(usize, isize)>);
+    impl Write for Writes {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.1.push((bytes.len(), held()));
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let (long, st) = ("d".repeat(8 * MIB), ResponseStore::new(StoreLimits { max_responses: 4, max_bytes: 64 * MIB, ttl: None }));
+    for (stream, stored) in [(false, false), (false, true), (true, false), (true, true)] {
+        let b = Backend::new(&[("Hm.</think>One and two and three and four.", 1)]);
+        // `note` does not get into the prompt, so the short context of the test is enough.
+        let req = format!(
+            "POST {ROUTE} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n{{\"stream\":{stream},\"store\":{stored},\"tool_choice\":\"none\",\
+             \"tools\":[{{\"type\":\"function\",\"name\":\"f\",\"description\":\"{long}\"}}],\
+             \"input\":[{{\"role\":\"user\",\"content\":\"Hi\",\"note\":\"{}\"}}]}}",
+            &long[..4 * MIB]
+        );
+        let mut out = Writes(Vec::with_capacity(64 * MIB), Vec::with_capacity(1000));
+        let before = held() - req.capacity() as isize; // `serve` takes the request
+        assert!(serve(&b, tokenizer(), &st, false, req, &mut out, &|| false).is_none());
+        let mib = |held: isize| (held - before) as f64 / MIB as f64;
+        let kept = if stored { 12.0 } else { 8.0 };
+        let waiting = mib(b.held.lock().unwrap()[0]);
+        assert!((kept..kept + 0.5).contains(&waiting), "stream={stream} store={stored}: {waiting} MiB");
+        let tokens: Vec<f64> = out.1.iter().filter(|w| w.0 < MIB).map(|w| mib(w.1)).collect();
+        assert_eq!(tokens.is_empty(), !stream);
+        assert!(tokens.iter().all(|m| (kept..kept + 0.5).contains(m)), "stream={stream} store={stored}: {tokens:?} MiB");
+        // The first events have them once more, in a buffer that may have room for twice as much.
+        let first: Vec<f64> = out.1.iter().take(2).filter(|w| stream && w.0 > MIB).map(|w| mib(w.1)).collect();
+        assert!(first.len() == if stream { 2 } else { 0 } && first.iter().all(|m| *m < kept + 16.5), "{first:?} MiB");
+        // The client gets the same answer as before, with the tools.
+        let answer = String::from_utf8(out.0).unwrap();
+        assert_eq!(answer.matches(&long).count(), if stream { 3 } else { 1 });
+        assert!(answer.contains("One and two and three and four.") && answer.contains(&format!("\"store\":{stored},")));
+        let id = answer.split("\"resp_").nth(1).and_then(|s| s.split('"').next()).unwrap();
+        let items = st.history(&format!("resp_{id}")).map(|h| h.items().len());
+        assert_eq!(items, stored.then_some(3)); // the input, the reasoning, the message
+        if stored {
+            // A client that reads the stored response gets it from the store, not from a copy.
+            let mut out = Writes(Vec::with_capacity(16 * MIB), Vec::with_capacity(10));
+            let before = held();
+            let req = format!("GET {ROUTE}/resp_{id} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+            assert!(serve(&b, tokenizer(), &st, false, req, &mut out, &|| false).is_none());
+            assert!(out.1.iter().all(|w| w.1 - before < MIB as isize / 2), "{:?}", out.1);
+            let (head, body) = std::str::from_utf8(&out.0).unwrap().split_once("\r\n\r\n").unwrap();
+            assert!(head.starts_with("HTTP/1.1 200 OK\r\n") && head.contains(&format!("\r\nContent-Length: {}\r\n", body.len())), "{head}");
+            assert!(body.len() > 8 * MIB && parse_json(body).is_ok());
         }
     }
 }
