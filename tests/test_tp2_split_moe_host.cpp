@@ -889,6 +889,8 @@ void test_promotion_stream_joins() {
     CHECK(fwd.find("const bool l1_early = in_wait == 2 && d_engram_kv_l1_ != nullptr && cfg_.start_layer == 0;") != std::string::npos);
     // A step that reads its experts as a prefill does opens no layer, and nobody may wait for one.
     CHECK(fwd.find("in_wait   = l14_early && nvme_offload_takes_decode_split(M, /*sp_active=*/false, force_prefill_class_active_)") != std::string::npos);
+    // The proxy can open the last layer of the pass before only now, and that is no wait of this pass.
+    CHECK(fwd.find("const uint32_t before = in_wait ? static_cast<uint32_t>(tp2_doorbell_host_->load_req_seq_acquire()) : 0u;") != std::string::npos);
     // A runtime that starts again with other nodes keeps neither switch.
     const size_t offload = init.find("bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {");
     for (const char* reset : {"tp2_promo_in_wait_           = 0;", "tp2_engram_in_wait_          = 0;"}) {
