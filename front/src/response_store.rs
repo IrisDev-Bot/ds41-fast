@@ -121,6 +121,13 @@ fn heap_bytes(v: &JsonVal) -> usize {
     }
 }
 
+/// The room that new items need while they wait for the store. Up to 256 KiB is free: ordinary text is never refused, and
+/// the 256 connections together hold about 64 MiB that way.
+pub fn waiting_bytes(items: &[JsonVal]) -> usize {
+    let bytes = size_of_val(items) + items.iter().map(heap_bytes).sum::<usize>();
+    if bytes > 256 << 10 { bytes } else { 0 }
+}
+
 struct Entry {
     body: Arc<str>,
     history: History,

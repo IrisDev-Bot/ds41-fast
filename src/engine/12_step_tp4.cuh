@@ -1611,7 +1611,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         is_final_prefill_chunk,
                         cur_vis_class_pre,
                         r.grammar.active(),
-                        force_prefill_class,
+                        // A replay has no prefill end on the other nodes, so their draft tables would not be primed.
+                        force_prefill_class || engine->tp4_runtime.hfd_enabled(),
                         slice.active(),
                         engine->batch_invariant_exact
                     },
