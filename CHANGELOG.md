@@ -60,6 +60,7 @@ Measured at 2,200&nbsp;MHz, each change alone, so do not add them up. All are on
 
 - Packs stay valid.
 - The startup protocol goes from 22 to **25**: update `ds41-serve` and `libds41_fast.so` together on all Sparks.
+- The number of the C interface goes from 3 to **4**, so a library and a server of different releases refuse each other.
 - With `DS41_JSON_SCHEMA=1`, a JSON schema cannot continue a text (`"wo_eos": true`) or answer a `task`: HTTP `400`. Before, the JSON could be broken.
 - Programs that use the C interface: grammar hooks now need `DS41_JSON_SCHEMA=1` on every Spark when the engine starts (`DS41_REDRAW_TEST=1` switches their buffers on too). Without it `DS41_CAP_GRAMMAR_MASK` is not set.
 
