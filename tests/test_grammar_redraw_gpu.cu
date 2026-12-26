@@ -7,9 +7,10 @@
 //   1. the final norm of the stored state has the bits of the norm in the pass;
 //   2. the free winner of a row, if its mask allows it, is the winner under the mask, with the same score bits;
 //   3. any other row, drawn again among up to eight rows of the pass, gives the token and the score bits of the mask in the pass;
-//   4. a row that is not finite or all zero is a fault in the free pass, with the mask and drawn again, whatever the mask allows.
+//   4. a row that is not finite or all zero is a fault in the free pass, with the mask and drawn again, whatever the mask allows;
+//   5. all of this is the same for one to four ranks, and of equal scores the smallest allowed id wins, by its known number.
 // That the 4-bit head gives the free winner of the dense head, ties included, is the subject of bench_lmhead_g16_2stage_gpu.
-// Prints the time of the kernels of a redraw at the end (without the command, the uploads and the reduction).
+// Prints the time of the kernels of a redraw at the end (without the masks, the command, the uploads and the reduction).
 #include "../src/ds41_tp4_runtime.cu"
 
 #include <random>
@@ -49,15 +50,17 @@ struct Draw { // the end of a pass, or a redraw
     uint8_t*  active = dev<uint8_t>(M);
     double*   score = dev<double>(M);
     int32_t*  id = dev<int32_t>(M);
-    Cand*     best = dev<Cand>(M);
+    Cand*     best = nullptr; // host memory, as in the runtime
+    Draw() { CU(cudaMallocHost(&best, M * sizeof(Cand))); }
     void norm(const BF* w, int n) { rt_mhc_pre_mix_rmsnorm_kernel<<<n, 256>>>(h4, mix, w, pack::DTYPE_BF16, x, n, H, kRmsNormEps); }
     template <bool Masked> std::vector<Cand> argmax(const tp::Range& part, int n) {
         rt_lm_head_local_argmax_kernel<Masked><<<n, 256>>>(
             logits, seeds, pos, temps, score, id, n, static_cast<int>(part.size()), static_cast<int>(part.first),
-            Masked ? masks : nullptr, Masked ? active : nullptr, Masked ? static_cast<int>(kWords) : 0);
+            x, Masked ? masks : nullptr, Masked ? active : nullptr, Masked ? static_cast<int>(kWords) : 0);
         rt_lm_head_pack_arg_cands_kernel<<<1, 32>>>(score, id, best, n);
         CU(cudaGetLastError());
-        return get(best, size_t(n));
+        CU(cudaDeviceSynchronize());
+        return {best, best + n};
     }
     Winners winners(const BF* w, int world, int n, bool free) {
         std::vector<std::vector<Cand>> f, m;
@@ -131,18 +134,20 @@ int run() {
         pass.norm(norm_w, M);
         const auto x_pass = get(pass.x, size_t(M) * H);
 
+        std::vector<uint32_t> masks(size_t(M) * kWords);
+        for (int m = 0; m < M; ++m) { // half of the tokens, few of them, three, all but the first ones, all
+            uint32_t* mask = masks.data() + size_t(m) * kWords;
+            const int kind = int(rng() % 5u), first = kind == 4 ? 0 : int(rng() % unsigned(V));
+            if (kind == 0) for (uint32_t i = 0; i < kWords; ++i) mask[i] = uint32_t(rng());
+            if (kind == 1) for (uint32_t i = 0; i < kWords; ++i) mask[i] = uint32_t(rng() & rng() & rng() & rng() & rng() & rng());
+            if (kind == 2) for (int k = 0; k < 3; ++k) { const int t = int(rng() % unsigned(V)); mask[t >> 5] |= 1u << (t & 31); }
+            if (kind >= 3) for (int t = first; t < V; ++t) mask[t >> 5] |= 1u << (t & 31);
+        }
+        put(pass.masks, masks);
+        Winners one_rank;
         for (int world = 1; world <= 4; ++world) {
-            std::vector<uint32_t> masks(size_t(M) * kWords);
-            for (int m = 0; m < M; ++m) { // half of the tokens, few of them, three, all but the first ones, all
-                uint32_t* mask = masks.data() + size_t(m) * kWords;
-                const int kind = int(rng() % 5u), first = kind == 4 ? 0 : int(rng() % unsigned(V));
-                if (kind == 0) for (uint32_t i = 0; i < kWords; ++i) mask[i] = uint32_t(rng());
-                if (kind == 1) for (uint32_t i = 0; i < kWords; ++i) mask[i] = uint32_t(rng() & rng() & rng() & rng() & rng() & rng());
-                if (kind == 2) for (int k = 0; k < 3; ++k) { const int t = int(rng() % unsigned(V)); mask[t >> 5] |= 1u << (t & 31); }
-                if (kind >= 3) for (int t = first; t < V; ++t) mask[t >> 5] |= 1u << (t & 31);
-            }
-            put(pass.masks, masks);
             const auto all = pass.winners(w, world, M, true);
+            if (world == 1) one_rank = all;
             std::vector<int> refused;
             for (int m = 0; m < M; ++m) {
                 const auto &free = all.free[size_t(m)], &want = all.masked[size_t(m)];
@@ -151,12 +156,17 @@ int run() {
                 const bool allowed = grammar::bit_allowed(masks.data() + size_t(m) * kWords, kWords, free.token_id);
                 if (!allowed || bad) refused.push_back(m); // the engine stops at a fault, but its redraw would see it as well
                 if (bad) { ++faults[allowed]; continue; }
+                REQUIRE(same(free, one_rank.free[size_t(m)]) && same(want, one_rank.masked[size_t(m)]));
+                if (temps[m] == 0.0f && free.token_id % 1000 == 7) { // every token of that kind has this score
+                    int t = 7;
+                    while (t < V && !grammar::bit_allowed(masks.data() + size_t(m) * kWords, kWords, t)) t += 1000;
+                    REQUIRE(free.token_id == 7 && (t < V ? want.token_id == t && want.score == free.score : want.score < free.score));
+                }
                 if (allowed) {
                     REQUIRE(same(want, free));
                     ++kept[temps[m] > 0.0f];
                     tied += temps[m] == 0.0f && free.token_id % 1000 == 7;
                 } else if (temps[m] == 0.0f && free.token_id % 1000 == 7 && want.token_id % 1000 == 7) {
-                    REQUIRE(want.score == free.score && want.token_id > free.token_id);
                     ++moved;
                     const auto part = tp::vocab_range(0, world);
                     moved_rank += free.token_id < part.last && want.token_id >= part.last;
@@ -195,6 +205,15 @@ int run() {
     REQUIRE(kept[0] > 1000 && kept[1] > 1000 && redrawn[0] > 1000 && redrawn[1] > 1000 && tied > 100 && moved > 100 && moved_rank > 20);
     REQUIRE(faults[0] > 50 && faults[1] > 50);
 
+    {
+        std::vector<BF> h(size_t(M) * 4 * H, __float2bfloat16(0.0f)); // healthy rows, T=0 and T=1 in turn, half of the tokens allowed
+        std::vector<uint32_t> masks(size_t(M) * kWords);
+        std::vector<float> temps(M);
+        for (int m = 0; m < M; ++m) for (int d = 0; d < H; ++d) h[size_t(m) * 4 * H + d] = __float2bfloat16(gauss(rng));
+        for (int m = 0; m < M; ++m) temps[m] = float(m & 1);
+        for (auto& v : masks) v = uint32_t(rng());
+        put(again.h4, h); put(again.masks, masks); put(again.temps, temps);
+    }
     for (int world = 1; world <= 4; ++world) {
         const auto part = tp::vocab_range(0, world);
         std::printf("kernels of a redraw on rank 0 of %d:", world);
@@ -206,7 +225,7 @@ int run() {
                 again.norm(norm_w, n);
                 CU(launch_linear_dense<false, 0>(again.x, w, pack::DTYPE_BF16, again.logits, n, static_cast<int>(part.size()), H, 1.0f, nullptr, nullptr));
                 rt_lm_head_local_argmax_kernel<true><<<n, 256>>>(again.logits, again.seeds, again.pos, again.temps, again.score, again.id,
-                                                                 n, static_cast<int>(part.size()), 0, again.masks, again.active, int(kWords));
+                                                                 n, static_cast<int>(part.size()), 0, again.x, again.masks, again.active, int(kWords));
                 rt_lm_head_pack_arg_cands_kernel<<<1, 32>>>(again.score, again.id, again.best, n);
                 CU(cudaDeviceSynchronize());
                 ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count());

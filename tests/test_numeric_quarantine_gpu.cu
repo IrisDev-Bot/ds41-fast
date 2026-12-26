@@ -65,7 +65,7 @@ struct Head {
     }
     void bf16(int M) {
         launch_linear_dense<false, 0>(X, W, pack::DTYPE_BF16, logits, M, V, K, 1.0f, nullptr, 0);
-        rt_lm_head_local_argmax_kernel<<<M, 256>>>(logits, seeds, pos, temps, score, id, M, V, 0);
+        rt_lm_head_local_argmax_kernel<<<M, 256>>>(logits, seeds, pos, temps, score, id, M, V, 0, X);
     }
 };
 
@@ -489,8 +489,15 @@ int run(bool bench) {
             }
         }
     }
+    // A healthy hidden state whose logits are all zero on this rank is no fault: the smallest id wins at T=0.
+    put(h.X, x); put(h.logits, std::vector<float>(size_t(8) * V, 0.0f));
+    rt_lm_head_local_argmax_kernel<<<8, 256>>>(h.logits, h.seeds, h.pos, h.temps, h.score, h.id, 8, V, 0, h.X);
+    {
+        const auto s = get(h.score, 8); const auto id = get(h.id, 8); const auto t = get(h.temps, 8);
+        for (int m = 0; m < 8; ++m) REQUIRE(!numeric_guard::score_faulted(s[m]) && (t[m] > 0.0f || (s[m] == 0.0 && id[m] == 0)));
+    }
     // One NaN logit, greedy and sampled, on one rank; then the in-graph and prompt reductions.
-    put(h.X, x); h.bf16(8);
+    h.bf16(8);
     auto lg = get(h.logits, size_t(8) * V);
     auto* d_gather = dev<DistributedArgmaxCandidate>(32);
     for (int rank = 0; rank < 4; ++rank) for (const int r : {0, 1, 2}) {

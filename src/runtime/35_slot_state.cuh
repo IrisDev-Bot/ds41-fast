@@ -868,7 +868,7 @@ bool Ds41Tp4Runtime::sample_from_slot_last_hidden(
         }
         rt_lm_head_local_argmax_kernel<false><<<1, 256, 0, stream_>>>(
             d_logits_local_, d_sample_seeds_, d_sample_pos_, d_sample_temps_,
-            d_arg_scores_, d_arg_ids_, 1, V_local, vocab_off);
+            d_arg_scores_, d_arg_ids_, 1, V_local, vocab_off, d_x_norm_);
         if (!check_cuda(cudaPeekAtLastError(), "rt_lm_head_local_argmax_kernel (slot_state)", err_out)) {
             return false;
         }
@@ -1096,7 +1096,7 @@ bool Ds41Tp4Runtime::sample_from_slots_last_hidden_batch(
                 }
                 rt_lm_head_local_argmax_kernel<<<1, 256, 0, stream_>>>(
                     d_logits_local_, d_sample_seeds_ + b, d_sample_pos_ + b, d_sample_temps_ + b,
-                    d_arg_scores_ + b, d_arg_ids_ + b, 1, V_local, vocab_off);
+                    d_arg_scores_ + b, d_arg_ids_ + b, 1, V_local, vocab_off, d_x_norm_ + static_cast<size_t>(b) * kHiddenSize);
                 if (!check_cuda(cudaPeekAtLastError(), "rt_lm_head_local_argmax_kernel (batch slot_state scalar)", err_out)) {
                     return false;
                 }
@@ -1109,7 +1109,7 @@ bool Ds41Tp4Runtime::sample_from_slots_last_hidden_batch(
             }
             rt_lm_head_local_argmax_kernel<<<B, 256, 0, stream_>>>(
                 d_logits_local_, d_sample_seeds_, d_sample_pos_, d_sample_temps_,
-                d_arg_scores_, d_arg_ids_, B, V_local, vocab_off);
+                d_arg_scores_, d_arg_ids_, B, V_local, vocab_off, d_x_norm_);
             if (!check_cuda(cudaPeekAtLastError(), "rt_lm_head_local_argmax_kernel (batch slot_state)", err_out)) {
                 return false;
             }
@@ -1185,7 +1185,12 @@ bool Ds41Tp4Runtime::sample_rows_masked(
         for (int s = 0; s < kHcMult; ++s) in.pre_mix[i][s] = s == 0 ? 1.0f : 0.0f;
     }
     std::memcpy(in.masks, masks, static_cast<size_t>(n) * kWords * sizeof(uint32_t));
-    last_dspark_cont_ctx_.valid = false; // it reads d_logits_local_
+    // Both read d_logits_local_: the update of the draft weights on its own stream, and a fork that goes on.
+    if (hfd_upd_pending_ && ev_hfd_upd_done_ != nullptr) {
+        if (!check_cuda(cudaStreamWaitEvent(stream_, ev_hfd_upd_done_, 0), "wait HFD before a masked draw", err_out)) return false;
+        hfd_upd_pending_ = false;
+    }
+    last_dspark_cont_ctx_.valid = false;
 
     TcDecodeGemvScopeGuard tc_gemv_guard(freeze_tc_decode_gemv(), tc_decode_gemv_, batch_invariant_exact_);
     const int V_local = hw.rows;
@@ -1208,7 +1213,7 @@ bool Ds41Tp4Runtime::sample_rows_masked(
                         "masked draw head", err_out)) return false;
         rt_lm_head_local_argmax_kernel<true><<<n, 256, 0, stream_>>>(
             d_logits_local_, d_masked_->in.seeds, d_masked_->in.pos, d_masked_->in.temps, d_masked_->scores, d_masked_->ids,
-            n, V_local, weights_->head_vocab_offset(), d_masked_->in.masks, d_masked_->in.active, static_cast<int>(kWords));
+            n, V_local, weights_->head_vocab_offset(), &d_masked_->x_norm[0][0], d_masked_->in.masks, d_masked_->in.active, static_cast<int>(kWords));
         rt_lm_head_pack_arg_cands_kernel<<<1, 32, 0, stream_>>>(d_masked_->scores, d_masked_->ids, h_masked_->best, n);
         return check_cuda(cudaGetLastError(), "masked draw kernels", err_out);
     };

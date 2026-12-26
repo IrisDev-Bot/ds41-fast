@@ -2488,7 +2488,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 trace.fwd1   = trace_fwd1;
                 trace.redrawn   = dsc.redrawn;
                 trace.redraw_ms = dsc.redraw_ms;
-                trace.emitted.assign(1u, fout.sampled[0].token_id);
+                if (!rq.faulted()) trace.emitted.assign(1u, fout.sampled[0].token_id);
                 const auto st = engine->tp4_runtime.nvme_offload_stats();
                 engine->spec_trace.write(trace, st.total_lookups, st.total_cold_misses, st.total_nvme_wait_ns);
             } else if (engine->spec_trace.on()) {
@@ -2501,7 +2501,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 trace.requests.resize(static_cast<size_t>(M));
                 for (int i = 0; i < M; ++i) {
                     trace.requests[static_cast<size_t>(i)].req     = decode_ids[static_cast<size_t>(i)];
-                    trace.requests[static_cast<size_t>(i)].emitted = 1;
+                    trace.requests[static_cast<size_t>(i)].emitted = engine->reqs.at(decode_ids[static_cast<size_t>(i)]).faulted() ? 0 : 1;
                 }
                 const auto st = engine->tp4_runtime.nvme_offload_stats();
                 engine->spec_trace.write(trace, st.total_lookups, st.total_cold_misses, st.total_nvme_wait_ns);
