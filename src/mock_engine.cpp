@@ -760,7 +760,7 @@ ds41_status_t ds41_engine_step_early(
     static constexpr int32_t kMockThinkEndId = 128799; // builtin_fallback </think>
     float logits[kMockVocab];
     const uint32_t g_words = ds41::grammar::vocab_words(ds41::kVocabSize);
-    ds41::grammar::StagedGrammarMasks g_staged;
+    std::vector<uint32_t> g_mask(g_words);
     for (const auto& al : allocs) {
         if (*out_count >= max_out_tokens) break;
         auto& r = engine->reqs.at(al.request_id);
@@ -772,12 +772,12 @@ ds41_status_t ds41_engine_step_early(
         bool grammar_fault = false;
 
         if (r.grammar.active()) {
-            g_staged.reset(1, g_words);
-            if (!r.grammar.build_verify_masks(nullptr, 0u, g_words, g_staged.masks.data(), g_staged.row_active.data())) {
+            uint8_t row_active = 0u;
+            if (!r.grammar.build_verify_masks(nullptr, 0u, g_words, g_mask.data(), &row_active)) {
                 grammar_fault = true;
             } else {
-                const bool active = g_staged.row_active[0] != 0u;
-                const uint32_t* mask_row = active ? g_staged.row_ptr(0) : nullptr;
+                const bool active = row_active != 0u;
+                const uint32_t* mask_row = active ? g_mask.data() : nullptr;
                 const auto allowed_id = [&](int32_t id) -> bool {
                     return !active || ds41::grammar::bit_allowed(mask_row, g_words, id);
                 };

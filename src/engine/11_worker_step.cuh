@@ -513,21 +513,13 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
             return DS41_OK;
         }
         case WorkerPollStatus::CmdGrammarMask: {
-            if (!engine->use_tp4_runtime || !engine->tp4_runtime.is_initialized()) {
-                return DS41_ERR_INTERNAL;
-            }
-            const bool local_ok =
-                engine->cluster.last_worker_grammar_decode_ok() &&
-                engine->tp4_runtime.stage_and_upload_grammar_masks(
-                    &engine->cluster.last_worker_grammar_masks());
-            if (!local_ok) {
-                std::fprintf(stderr, "[ds41_engine] worker rank=%u grammar mask stage/upload failed\n",
-                             engine->cfg.rank);
-            }
-            bool all_ok = false;
-            const bool vote_ok = engine->tp4_runtime.vote_all_ranks(local_ok, &all_ok);
-            if (!vote_ok || !all_ok) {
-                engine->tp4_runtime.clear_pending_grammar_masks();
+            if (!engine->use_tp4_runtime || !engine->tp4_runtime.is_initialized()) return DS41_ERR_INTERNAL;
+            const auto& rows = engine->cluster.last_worker_masked_rows();
+            ds41::runtime::TokenSampleOutput drawn[ds41::grammar::kMaxMaskedRows];
+            std::string err;
+            if (!engine->tp4_runtime.sample_rows_masked(
+                    rows.data(), static_cast<int>(rows.size()), engine->cluster.last_worker_masks().data(), drawn, &err)) {
+                std::fprintf(stderr, "[ds41_engine] worker rank=%u %s\n", engine->cfg.rank, err.c_str());
                 return DS41_ERR_INTERNAL;
             }
             return DS41_OK;
@@ -1100,7 +1092,6 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                                 inline_snap_slots.data(), inline_snap_ks.data(), B_snap, engine->tp4_runtime.stream())) {
                             std::fprintf(stderr, "[ds41_engine] worker rank=%u inline batch spec snapshot failed: tearing down mesh\n",
                                          engine->cfg.rank);
-                            engine->tp4_runtime.clear_pending_grammar_masks();
                             if (vis_tx_guard.armed) {
                                 engine->cluster.abort_after_vision_fault();
                                 vis_tx_guard.armed = false;
@@ -1124,7 +1115,6 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                                     engine->tp4_runtime.stream())) {
                                 std::fprintf(stderr, "[ds41_engine] worker rank=%u inline spec snapshot failed: tearing down mesh\n",
                                              engine->cfg.rank);
-                                engine->tp4_runtime.clear_pending_grammar_masks();
                                 if (vis_tx_guard.armed) {
                                     engine->cluster.abort_after_vision_fault();
                                     vis_tx_guard.armed = false;
@@ -1440,7 +1430,6 @@ ds41_status_t step_worker_locked(ds41_engine_t* engine) {
         ~WorkerStepFailGuard() noexcept {
             if (!ok && eng) {
                 if (eng->use_tp4_runtime) {
-                    eng->tp4_runtime.clear_pending_grammar_masks();
                     if (eng->tp4_runtime.has_pending_async_checkpoint()) {
                         (void)eng->tp4_runtime.cancel_pending_async_checkpoint(-1);
                     }

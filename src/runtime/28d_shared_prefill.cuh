@@ -199,7 +199,7 @@ const char* Ds41Tp4Runtime::share_reject_reason(const std::vector<SharedPrefillP
     const bool alone  = parts.size() == 1u;
     const bool images = vision_enabled_ && (pending_vision_inject_.num_embeds > 0u || pending_vision_class_);
     if (images && !alone) return "image rows";
-    if (pending_force_prefill_class_ || pending_grammar_active_) return "forced class or grammar";
+    if (pending_force_prefill_class_) return "forced class";
     if (kv_pool_.has_active_fork()) return "fork";
     for (int l = 0; l < kNumLayers; ++l) {
         if (glp_post_layer_active(l) || glp_hc_fold_layer_active(l)) return "GLP";

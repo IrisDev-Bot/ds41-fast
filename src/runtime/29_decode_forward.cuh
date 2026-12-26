@@ -479,15 +479,7 @@ bool Ds41Tp4Runtime::forward_tokens(
     l20_frontier_active_ = false;
     const bool from_l20 = p32k_l20_handoff || tp2_lm_l20_handoff || l20_frontier;
     L20CaptureScope l20_capture(this, /*keep_outer=*/(p32k_l20_handoff || tp2_lm_l20_handoff));
-    // One-shot per-row grammar bitmasks: consume and clear immediately at the very top of
-    // forward_tokens (BEFORE any early error return) so a staged mask can never leak across steps.
-    const bool has_grammar_mask = pending_grammar_active_;
-    const int staged_g_rows = staged_grammar_rows_;
-    const uint32_t staged_g_words = staged_grammar_words_;
-    pending_grammar_active_ = false;
-    staged_grammar_rows_ = 0;
-    staged_grammar_words_ = 0u;
-    // DS41_PREFIX_MICRO_CONT one-shot, consumed here for the same reason.
+    // DS41_PREFIX_MICRO_CONT one-shot, consumed before any early error return so that it never reaches the next pass.
     const bool micro_forced_class = pending_force_prefill_class_;
     pending_force_prefill_class_ = false;
     struct ForcePrefillClassScope {
@@ -775,7 +767,7 @@ bool Ds41Tp4Runtime::forward_tokens(
     gin.ring_max_elems        = comm_.graph_max_allreduce_elems;
     gin.hidden_size           = static_cast<size_t>(kHiddenSize);
     gin.profile_step          = (op_prof_ != nullptr);
-    gin.has_custom_init_state = (d_init_streams4 != nullptr) || vis_chunk_active_ || has_grammar_mask;
+    gin.has_custom_init_state = (d_init_streams4 != nullptr) || vis_chunk_active_;
     gin.run_embed             = cfg_.run_embed;
     const bool want_keep_full_logits = (out != nullptr && out->keep_full_logits);
     const bool keep_full_logits_graph_ok = want_keep_full_logits && (M <= logits_buf_rows_);
@@ -4014,12 +4006,11 @@ bool Ds41Tp4Runtime::forward_tokens(
         }
 
         const bool needs_all_logits =
-            has_grammar_mask || (out && (out->h_local_logits_out != nullptr || out->keep_full_logits));
+            out && (out->h_local_logits_out != nullptr || out->keep_full_logits);
         prepare_lm_head(M_head, needs_all_logits);
         const auto head_path = lm_head_path(M_head, needs_all_logits);
 
         const bool use_pb_cert_eager =
-            !has_grammar_mask &&
             pb_cert_ready_ &&
             (out != nullptr && out->keep_full_logits && out->skip_target_sample &&
              !out->disable_pb_cert && out->h_local_logits_out == nullptr) &&
@@ -4100,24 +4091,6 @@ bool Ds41Tp4Runtime::forward_tokens(
                 op_prof_->lm_head_gemm_ms += static_cast<double>(ms);
             }
         } else {
-            const uint32_t* gm_dev = nullptr;
-            const uint8_t*  gm_act = nullptr;
-            int gm_words = 0;
-            if (has_grammar_mask && !skip_target_sample_eager) {
-                if (staged_g_rows != M_head || staged_g_words == 0u ||
-                    !d_grammar_masks_ || !d_grammar_row_active_) {
-                    if (err_out) *err_out = "Grammar mask row count mismatch against LM head M_head";
-                    return false;
-                }
-                // Preserve zero-hidden-state & non-finite row validation (matches cert-int8 head
-                // row_norm_ok protection for both grammar and co-batched unconstrained rows!).
-                if (h_row_fault_ != nullptr) {
-                    rt_row_fault_kernel<<<M_head, 256, 0, stream_>>>(d_x_norm_, h_row_fault_, M_head, kHiddenSize);
-                }
-                gm_dev   = d_grammar_masks_;
-                gm_act   = d_grammar_row_active_;
-                gm_words = static_cast<int>(staged_g_words);
-            }
             for (int m0 = 0; m0 < M_head; m0 += logits_buf_rows_) {
                 const int mc = std::min(logits_buf_rows_, M_head - m0);
                 if (op_prof_) cudaEventRecord(prof_ev0_, stream_);
@@ -4137,18 +4110,9 @@ bool Ds41Tp4Runtime::forward_tokens(
                 }
 
                 if (!skip_target_sample_eager) {
-                    if (gm_dev) {
-                        const uint32_t* gm_chunk = gm_dev + static_cast<size_t>(m0) * static_cast<size_t>(gm_words);
-                        const uint8_t* gm_act_chunk = gm_act + m0;
-                        rt_lm_head_local_argmax_kernel<true><<<mc, 256, 0, stream_>>>(
-                            d_logits_local_, d_sample_seeds_ + m0, d_sample_pos_ + m0, d_sample_temps_ + m0,
-                            d_arg_scores_ + m0, d_arg_ids_ + m0, mc, V_local, vocab_off,
-                            gm_chunk, gm_act_chunk, gm_words);
-                    } else {
-                        rt_lm_head_local_argmax_kernel<false><<<mc, 256, 0, stream_>>>(
-                            d_logits_local_, d_sample_seeds_ + m0, d_sample_pos_ + m0, d_sample_temps_ + m0,
-                            d_arg_scores_ + m0, d_arg_ids_ + m0, mc, V_local, vocab_off);
-                    }
+                    rt_lm_head_local_argmax_kernel<false><<<mc, 256, 0, stream_>>>(
+                        d_logits_local_, d_sample_seeds_ + m0, d_sample_pos_ + m0, d_sample_temps_ + m0,
+                        d_arg_scores_ + m0, d_arg_ids_ + m0, mc, V_local, vocab_off);
                     if (!check_cuda(cudaPeekAtLastError(), "rt_lm_head_local_argmax_kernel", err_out)) {
                         return false;
                     }
@@ -4200,7 +4164,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         // rank-ordered byte gather as decode, then reproduce both host
         // hypercube comparisons after the existing sync. M>=16 ensures
         // room for four candidates in the pinned max_M staging buffer.
-        const bool ring_prompt = last_only && !has_grammar_mask && M >= 16 && M <= 128 && prompt_total_len &&
+        const bool ring_prompt = last_only && M >= 16 && M <= 128 && prompt_total_len &&
             weights_->world_size() > 1 &&
             gpu_merge_comm_ready(weights_->world_size(), static_cast<bool>(comm_.allgather_decode_bytes),
                                  comm_.allgather_decode_bytes_graph_capturable) &&
@@ -4253,8 +4217,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         if (!ring_prompt) {
             for (int i = 0; i < M_head; ++i) {
                 const int m = use_slice_tails ? head_rows[static_cast<size_t>(i)] : (m_head_start + i);
-                const bool hidden_bad = has_grammar_mask && h_row_fault_ != nullptr && h_row_fault_[i] != 0u;
-                if (hidden_bad || slot_state_faulted_at(slot_ids[m], positions[m])) {
+                if (slot_state_faulted_at(slot_ids[m], positions[m])) {
                     cands[i].score = ds41::numeric_guard::fault_score();
                 }
             }

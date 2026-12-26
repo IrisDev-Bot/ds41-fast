@@ -54,6 +54,8 @@ struct Step {
     int      verified = 0, neural = 0, rows = 1, accepted = 0, forks = 0;
     bool     fork_hit = false;
     std::vector<int32_t> emitted;
+    int      redrawn = 0;        // rows whose token a JSON schema refused
+    double   redraw_ms = 0.0;    // its masks and these draws, part of "commit"
     double   p_cold = 0.0;
     Clock::time_point begin{}, draft0{}, draft1{}, fwd0{}, fwd1{};
 };
@@ -132,9 +134,9 @@ public:
                      s.accepted, s.forks, s.fork_hit ? 1 : 0);
         list(s.emitted.data(), static_cast<int>(s.emitted.size()));
         // Milliseconds: since the last step ended, plan, draft, prepare, verify pass, commit.
-        std::fprintf(f_, ",\"t\":[%.3f,%.3f,%.3f,%.3f,%.3f,%.3f],\"lk\":%llu,\"ms\":%llu,\"nw\":%.3f,\"pc\":%.4f}\n",
+        std::fprintf(f_, ",\"t\":[%.3f,%.3f,%.3f,%.3f,%.3f,%.3f],\"rd\":[%d,%.3f],\"lk\":%llu,\"ms\":%llu,\"nw\":%.3f,\"pc\":%.4f}\n",
                      have_end_ ? ms_between(end_, s.begin) : -1.0, ms_between(s.begin, s.draft0), ms_between(s.draft0, s.draft1),
-                     ms_between(s.draft1, s.fwd0), ms_between(s.fwd0, s.fwd1), ms_between(s.fwd1, now),
+                     ms_between(s.draft1, s.fwd0), ms_between(s.fwd0, s.fwd1), ms_between(s.fwd1, now), s.redrawn, s.redraw_ms,
                      static_cast<unsigned long long>(lookups - lookups_), static_cast<unsigned long long>(misses - misses_),
                      static_cast<double>(wait_ns - wait_ns_) * 1e-6, s.p_cold);
         lookups_ = lookups;

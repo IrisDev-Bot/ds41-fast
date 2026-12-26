@@ -31,7 +31,7 @@ Measured at 2,200&nbsp;MHz, each change alone, so do not add them up. All are on
 ### Upgrade (v0.20.0)
 
 - Packs stay valid.
-- The startup protocol goes from 22 to **24**: update `ds41-serve` and `libds41_fast.so` together on all Sparks.
+- The startup protocol goes from 22 to **25**: update `ds41-serve` and `libds41_fast.so` together on all Sparks.
 
 ## v0.19.0 — 2026-12-25
 

@@ -4742,7 +4742,6 @@ ds41_status_t ds41_engine_abort_all(ds41_engine_t* engine) {
                 }
             }
             engine->tp4_runtime.set_next_vision_inject(nullptr);
-            engine->tp4_runtime.clear_pending_grammar_masks();
             if (sync_ok) {
                 // Slots are freed below without a reset, which would clear these.
                 for (int s = 0; s < ds41::kMaxSlots; ++s) engine->tp4_runtime.clear_slot_state_fault(s);
@@ -4868,7 +4867,6 @@ ds41_status_t ds41_engine_step_early(
             ~PublicStepFailGuard() noexcept {
                 if (!ok && eng) {
                     if (eng->use_tp4_runtime) {
-                        eng->tp4_runtime.clear_pending_grammar_masks();
                         if (eng->tp4_runtime.has_pending_async_checkpoint()) {
                             (void)eng->tp4_runtime.cancel_pending_async_checkpoint(-1);
                         }
