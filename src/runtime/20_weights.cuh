@@ -588,6 +588,11 @@ bool Ds41ModelWeights::decode_or_bind_fp8(
     const auto* const host = dense_store_ ? dense_store_->find(*ew) : nullptr;
     const uint8_t* wp = host ? host->raw : loader.tensor_data(ew);
     const uint8_t* sp = loader.tensor_data(es);
+    const auto scales_fit = [&] { // what the packing reads
+        if (!host || out.fp8_block32_valid) return true;
+        if (err_out) *err_out = "DS41_DENSE_ONE_COPY: " + s_name + " does not have one scale for each 32 x 32 weights";
+        return false;
+    };
     if (!wp || !sp) {
         if (err_out) *err_out = "Null FP8 data pointer for: " + w_name;
         return false;
@@ -618,7 +623,7 @@ bool Ds41ModelWeights::decode_or_bind_fp8(
         out.m3_fp8_layout_valid = ds41::dspark_moe_m3::shared_fp8_m3_layout_valid(
             wp, ew->dtype, ew->ndim, out.rows, out.cols, out.weight_nbytes,
             sp, es->dtype, es->ndim, static_cast<int>(es->shape[0]), static_cast<int>(es->shape[1]), es->data_nbytes);
-        return true;
+        return scales_fit();
     }
     if (es->dtype == ds41::pack::DTYPE_SCALE_HYB || es->dtype == ds41::pack::DTYPE_F8_E8M0) {
         std::vector<uint8_t> host_hyb;
@@ -665,7 +670,7 @@ bool Ds41ModelWeights::decode_or_bind_fp8(
         out.m3_fp8_layout_valid = ds41::dspark_moe_m3::shared_fp8_m3_layout_valid(
             wp, ew->dtype, ew->ndim, out.rows, out.cols, out.weight_nbytes,
             d_sc, es->dtype, es->ndim, s_rows, s_cols, static_cast<uint64_t>(decoded.size()));
-        return true;
+        return scales_fit();
     }
     if (err_out) *err_out = "Unsupported scale dtype for: " + s_name;
     return false;

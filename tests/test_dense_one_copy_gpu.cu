@@ -61,7 +61,6 @@ namespace z2b = ds41::z2b;
 using BF    = __nv_bfloat16;
 using Bytes = std::vector<uint8_t>;
 constexpr int H = kHiddenSize, Q = kQLoraRank, OR = kOLoraRank, GK = 4096, MaxM = 48;
-constexpr int kRows[] = {1, 2, 3, 8, 9, 16, 17, 25, 32, 33, 48};
 cudaStream_t s{};
 int bad = 0;
 
@@ -108,6 +107,7 @@ struct Matrix {
             std::fprintf(stderr, "a matrix does not pack\n"); std::exit(3);
         }
         GPU(z2b::upload_z2b_tensor(b, z));
+        GPU(cudaDeviceSynchronize()); // the kernels run on another stream
     }
     Fp8WeightView raw() const {
         Fp8WeightView v{};
@@ -171,7 +171,8 @@ void rows(int layer, int heads, const Four& f) {
     for (auto* b : {&aq, &ao, &ab, &a2}) fill<<<256, 256, 0, s>>>(b->p, b->n, seed += 12, false);
     for (auto* b : {&saq, &sao, &sab, &sa2}) fill<<<256, 256, 0, s>>>(b->p, b->n, seed += 12, true);
     const int groups = heads / 8;
-    for (const int m : kRows) {
+    GPU(cudaDeviceSynchronize()); // the copies above are on another stream
+    for (int m = 1; m <= MaxM; ++m) {
         const auto compare = [&](const char* name, const std::vector<Out>& outs, auto prefill, auto packed) {
             for (const auto& o : outs) GPU(cudaMemsetAsync(o.p, 0x5a, o.row * m, s));
             GPU(prefill());
@@ -472,7 +473,7 @@ int run(int argc, char** argv) {
         std::fflush(stdout);
     }
     std::fclose(f);
-    if (compared != copies * 2 * 4 * int(std::size(kRows))) { ++bad; std::printf("[FAIL] only %d comparisons\n", compared); }
+    if (compared != copies * 2 * 4 * MaxM) { ++bad; std::printf("[FAIL] only %d comparisons\n", compared); }
     std::printf("%s: %d matrices unpacked in 3 ways, %d comparisons with the prefill kernels\n", bad ? "FAIL" : "PASS", copies * 8, compared);
     return bad ? 1 : 0;
 }

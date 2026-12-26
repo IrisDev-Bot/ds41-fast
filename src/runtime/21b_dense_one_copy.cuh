@@ -97,7 +97,7 @@ bool Ds41Tp4Runtime::dense_complete(std::string* err_out) const {
 // What the packing has given back and MemAvailable does not show yet: the growth of the kernel's lists, at most what was
 // freed. Each node adds its own number before the nodes agree on the smallest count of slots.
 uint64_t Ds41Tp4Runtime::dense_free_mib() const noexcept {
-    if (!dense_one_) return 0u;
+    if (!dense_one_ || dense_one_->lists_mib == 0u) return 0u;
     const uint64_t now = ds41::dense_one::cpu_list_mib();
     const uint64_t mib = std::min(now > dense_one_->lists_mib ? now - dense_one_->lists_mib : 0u, dense_one_->freed_mib);
     std::fprintf(stderr, "[ds41_dense] rank=%d %llu MiB more are free than MemAvailable says\n", weights_->rank(), static_cast<unsigned long long>(mib));
