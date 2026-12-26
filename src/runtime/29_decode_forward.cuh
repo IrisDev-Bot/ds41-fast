@@ -541,6 +541,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         if (err_out) *err_out = "Runtime quarantined after lost GPU fence in forward_tokens";
         return false;
     }
+    if (!tp2_finish_broken_pass(err_out)) return false;
     const int ws_rows = ds41::tp2_ws::claim_rows(M, sp_prefill_eligible_for_rows(M),
                                                  prefill_slice_cuts_ != nullptr && *prefill_slice_cuts_ != 0u);
     if (!tp2_ws_claim(ws_rows, err_out)) return false;
@@ -1683,6 +1684,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                 l14_lid);
 
             uint8_t engram_bits = 0u;
+            tp2_pass_open_ = tp2_promo_in_wait_ != 0; // closed behind the last segment, a return before that leaves it open
             if (use_engram_split) {
                 prestaged_engram_mask_ = 0x80u;
                 stop_early_prefetch(); // draft -> verify seam: layer 0 starts now
@@ -1691,7 +1693,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                 const int  in_wait   = l14_early ? tp2_engram_in_wait_ : 0;
                 const uint32_t before = in_wait ? tp2_proxy_.opened_layer().seq : 0u;
                 // Both layers' rows then come on the side stream, behind all that is queued so far.
-                const bool l1_early = in_wait == 2;
+                const bool l1_early = in_wait == 2 && d_engram_kv_l1_ != nullptr;
                 const auto fork_early = [&] {
                     return check_cuda(cudaEventRecord(ev_early_fork_, stream_), "early Engram fork", err_out) &&
                            check_cuda(cudaStreamWaitEvent(s_early_, ev_early_fork_, 0), "early Engram wait", err_out);
@@ -1776,6 +1778,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                     return false;
                 }
             }
+            tp2_pass_open_ = false; // its last layer has finished the copies
             // A batch with more rows than the split path takes ran as a prefill sweep, so its reads end here as they do in the
             // forward below. No read is open after any other batch.
             if (!finish_tp2_prefill_reads(err_out)) return false;
@@ -4617,6 +4620,7 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
             };
 
             // Quiesce any trailing decode doorbell & GPU staging release before touching prefill banks.
+            if (!tp2_finish_broken_pass(err_out)) return fail_tp2_lm();
             {
                 const uint64_t req_s = tp2_doorbell_host_->load_req_seq_acquire();
                 const uint64_t t0_ns = ds41::tp2::steady_now_ns();

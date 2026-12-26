@@ -441,6 +441,9 @@ public:
         overflow_in_use_seq_ = 0ULL;
         ring_faulted_.store(false, std::memory_order_release);
         abort_requested_.store(false, std::memory_order_release);
+        opened_.store(0ULL, std::memory_order_release); // the request numbers start again
+        copies_may_wait_ = false;
+        looked_up_       = LookedUp{};
         stats_ = Tp2NvmeProxyStats{};
         prof_cold_experts_read_.store(0ULL, std::memory_order_relaxed);
         prof_cold_bytes_read_.store(0ULL, std::memory_order_relaxed);
@@ -571,6 +574,38 @@ public:
         return NvmeFaultCode::None;
     }
 
+    // One line for the log once a fault is latched: the raw fault words and counters, and what the drive thread found when it
+    // last looked up a request: how many experts the GPU missed, and those among them that the cache already had. A lost copy
+    // looks like that. `inspect` = false: the words only. Never waits: a proxy that holds its lock is reported as busy.
+    void fault_report(uint32_t gpu_word, bool inspect, char* out, size_t bytes) const noexcept {
+        if (out == nullptr || bytes == 0u) return;
+        out[0] = '\0';
+        if (!doorbell_) return;
+        size_t     at  = 0u;
+        const auto put = [&](const char* format, auto... v) noexcept {
+            const int n = std::snprintf(out + at, bytes - at, format, v...);
+            at = n < 0 ? at : std::min(bytes - 1u, at + static_cast<size_t>(n));
+        };
+        // A failure moves the counters on too, to wake the GPU: they say how far it got, not that the bytes came.
+        put("offload fault: proxy_word=%u proxy_code=%u gpu_word=%u req_seq=%llu w13_done_seq=%llu done_seq=%llu promo_done_seq=%llu",
+            doorbell_->load_fault_acquire(), static_cast<uint32_t>(fault_code()), gpu_word,
+            static_cast<unsigned long long>(doorbell_->load_req_seq_acquire()),
+            static_cast<unsigned long long>(doorbell_->load_w13_done_seq_acquire()),
+            static_cast<unsigned long long>(doorbell_->load_done_seq_acquire()),
+            static_cast<unsigned long long>(doorbell_->load_promo_done_seq_acquire()));
+        if (!inspect) { put("%s", " lookup=not read"); return; }
+        const std::unique_lock<std::mutex> lk(io_mu_, std::try_to_lock);
+        if (!lk.owns_lock()) { put("%s", " lookup=busy"); return; }
+        put(" lookup: seq=%llu layer=%u gpu_missed=%u of_these_in_cache=", static_cast<unsigned long long>(looked_up_.seq),
+            looked_up_.layer, looked_up_.missed);
+        uint32_t n = 0u;
+        for (uint32_t e = 0u; e < kNumExperts; ++e) {
+            if (((looked_up_.known[e >> 6u] >> (e & 63u)) & 1u) != 0u && ++n <= 16u) put("%s%u", n > 1u ? "," : "", e);
+        }
+        if (n == 0u) put("%s", "none");
+        else if (n > 16u) put(" and %u more", n - 16u);
+    }
+
     RankFaultVote local_fault_vote() const noexcept {
         return RankFaultVote{cfg_.rank, is_faulted(), fault_code()};
     }
@@ -649,6 +684,10 @@ public:
         if (!initialized_ || is_faulted() || !split_table_) return false;
         if (entry.layer >= kNumLayers || entry.expert_id >= kNumExperts || entry.ram_slot < 0) return false;
         uint8_t* const dst = backing_.resident_slot_ptr(entry.layer, static_cast<uint32_t>(entry.ram_slot));
+        if (!slot_is_settled_locked(entry.layer, entry.victim_eid)) {
+            latch_proxy_fault_locked(NvmeFaultCode::Aborted);
+            return false;
+        }
         if (!dst || !cache_->layer_mut(entry.layer).apply_post_prefill_entry(entry, used)) return false;
         if (entry.victim_eid >= 0) {
             const uint16_t victim = static_cast<uint16_t>(entry.victim_eid);
@@ -689,6 +728,7 @@ public:
         if (!cache_->lend_slots(slots, evicted)) return false;
         for (const auto& ev : evicted) {
             const uint16_t eid = static_cast<uint16_t>(ev.expert_id);
+            if (!slot_is_settled_locked(ev.layer, ev.expert_id)) { latch_proxy_fault_locked(NvmeFaultCode::Aborted); return false; }
             split_table_->clear_hot(ev.layer, eid);
             if (slot_table_) slot_table_->clear_entry(ev.layer, eid);
         }
@@ -730,10 +770,12 @@ public:
         if (!cache_->reclaim_loans_keep_hot(moves, gone)) return false;
         for (const auto& ev : gone) {
             const uint16_t eid = static_cast<uint16_t>(ev.expert_id);
+            if (!slot_is_settled_locked(ev.layer, ev.expert_id)) { latch_proxy_fault_locked(NvmeFaultCode::Aborted); return false; }
             split_table_->clear_hot(ev.layer, eid);
             if (slot_table_) slot_table_->clear_entry(ev.layer, eid);
         }
         for (const auto& mv : moves) {
+            if (!slot_is_settled_locked(mv.layer, mv.expert_id)) { latch_proxy_fault_locked(NvmeFaultCode::Aborted); return false; }
             uint8_t* const src = backing_.resident_slot_ptr(mv.layer, static_cast<uint32_t>(mv.from));
             uint8_t* const dst = backing_.resident_slot_ptr(mv.layer, static_cast<uint32_t>(mv.to));
             move(slot_ref_address(dst), slot_ref_address(src));
@@ -1023,6 +1065,14 @@ private:
             case NvmeFaultCode::Aborted: return kTp2FaultAborted;
             default:                     return kTp2FaultIoError;
         }
+    }
+
+    // The rule of DS41_TP2_PROMO_IN_WAIT: a slot changes hands only if the GPU has published its expert, which it does behind
+    // the last byte of the copy. A copy that somebody forgot then costs time or stops the server, but no slot ever has two
+    // experts, and no pointer leads to a slot that is not filled. False = keep the slot. `eid` < 0: the slot is empty.
+    bool slot_is_settled_locked(uint32_t layer, int32_t eid) const noexcept {
+        return !copies_may_wait_ || !split_table_ || eid < 0 ||
+               split_table_->load_hot_ptr_acquire(layer, static_cast<uint16_t>(eid)) != nullptr;
     }
 
     // One slot of the probation ring: the leading bytes of an expert that was read ahead of its layer.
@@ -1427,6 +1477,15 @@ private:
         const bool admit_cold = (req_slot.flags & DOORBELL_FLAG_NO_ADMIT) == 0u &&
                                 (req_slot.flags & DOORBELL_FLAG_SCRATCH_SUBPASS) == 0u;
 
+        looked_up_ = {req_seq, layer, 0u, {}};
+        for (uint32_t w = 0u; w < kBitmapWords; ++w) {
+            for (uint64_t left = req_slot.cold_bm[w]; left != 0ULL; left &= left - 1ULL) {
+                const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(left));
+                ++looked_up_.missed;
+                if (cache_->is_expert_resident(layer, static_cast<uint16_t>(w * 64u + bit))) looked_up_.known[w] |= 1ULL << bit;
+            }
+        }
+
         LayerReservation res{};
         const bool res_ok = cache_->reserve_decode_bitmap(layer, active_bm, res, admit_cold);
         if (!res_ok) {
@@ -1482,6 +1541,15 @@ private:
         if (mode_a && last_promo_seq_ != 0ULL && !records_free && !wait_promo_done_locked(last_promo_seq_)) {
             reject(NvmeFaultCode::Aborted);
             return;
+        }
+
+        // An expert whose victim is not settled is computed from its read buffer and does not stay, as beyond the staging ring.
+        copies_may_wait_ |= mode_a && records_free;
+        for (auto& adm : res.admissions) {
+            if (!slot_is_settled_locked(layer, adm.victim_eid)) {
+                adm.ram_slot   = kNotResident;
+                adm.victim_eid = -1;
+            }
         }
 
         // Allocate staging / destination slots FIRST (waiting on `promo_done_seq` before
@@ -1903,6 +1971,13 @@ private:
     std::atomic<bool>   abort_requested_{false};
     std::atomic<uint64_t> last_seq_{0ULL};
     std::atomic<uint64_t> opened_{0ULL}; // OpenedLayer
+    struct LookedUp { // for fault_report(): the last request, before anything was read for it
+        uint64_t seq    = 0ULL;
+        uint32_t layer  = 0u;
+        uint32_t missed = 0u;              // experts without a slot on the GPU
+        uint64_t known[kBitmapWords]{};    // those of them that the cache counted as resident
+    } looked_up_;
+    bool                  copies_may_wait_ = false; // a request came from a pass that may hold copies back
 
     uint32_t                    staging_cursor_ = 0u;
     std::vector<uint64_t>       staging_slot_seq_;

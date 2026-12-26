@@ -2544,6 +2544,9 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     tp2_decode_active_flag_      = false;
     tp2_residency_digest_u64_    = 0ULL;
     tp2_step_id_                 = 1ULL;
+    tp2_promo_in_wait_           = 0; // both also for a runtime that starts again with more nodes and returns below
+    tp2_engram_in_wait_          = 0;
+    tp2_pass_open_               = false;
     tp1_lm_subs_                 = 0;
     share_max_parts_             = 0;
     tp2_carveout_resident_bytes_ = 0ULL;
