@@ -86,22 +86,48 @@ int main() {
         for (int i = 0; i < 80; ++i) m.kind[static_cast<size_t>(20480 + i)] = i >= 40;
         auto elapsed = [&m]() { return m.now_ms; };
         std::vector<uint8_t> k(20480); pk::Report r;
-        pk::PageSorter<Memory, decltype(elapsed)> s(m, elapsed, k.size(), 3000, 40, 40);
+        std::vector<uint32_t> ref[2];
+        for (uint32_t i = 0; i < 80; ++i) ref[i >= 40].push_back(20480 + i);
+        pk::PageSorter<Memory, decltype(elapsed)> s(m, elapsed, k.size(), 3000, ref);
         REQUIRE(s.run(k.data(), r));
         size_t same = 0; for (size_t i = 0; i < k.size(); ++i) same += k[i] == (m.kind[i] ? 2 : 1);
         REQUIRE(same > k.size() * 99 / 100);
         Memory a(20480 + 80, 1.0, 0.0); // all pages alike
         auto e2 = [&a]() { return a.now_ms; };
-        pk::PageSorter<Memory, decltype(e2)> s2(a, e2, k.size(), 3000, 40, 40);
+        pk::PageSorter<Memory, decltype(e2)> s2(a, e2, k.size(), 3000, ref);
         REQUIRE(!s2.run(k.data(), r) && r.ms < 150);
     }
     // Too much noise: no answer is right, a wrong one with a good conscience is not.
     { Memory m(51200, 0.5, 0.0); m.noise = 3.0; const auto x = run(m, 3000); REQUIRE(!x.ok || x.right > 0.9); }
     // Short of time: most of what was read once is right, the rest is unknown.
-    { Memory m(51200, 0.5, 0.0); const auto x = run(m, 400); REQUIRE(x.ok && x.right > 0.97 && x.known > 0.3 && x.known < 0.6 && x.r.ms < 600); }
+    { Memory m(51200, 0.5, 0.0); const auto x = run(m, 480); REQUIRE(x.ok && x.right > 0.97 && x.known > 0.3 && x.known < 0.6 && x.r.ms < 600); }
     { Memory m(51200, 0.5, 0.0); const auto x = run(m, 0); REQUIRE(!x.ok); }
     // An error of the reader, few pages.
     { Memory m(51200, 0.5, 0.0); m.fail_after = 300; const auto x = run(m, 3000); REQUIRE(!x.ok); }
     { Memory m(500, 0.5, 0.0); const auto x = run(m, 3000); REQUIRE(!x.ok && x.r.tests == 0); }
+    { // Pages that are all alike, but the times jump in step with the order of the tests (found by a review).
+        int reads = 0, sets = 0;
+        auto liar = [&](const uint32_t*, int tests, int per, float* us) {
+            for (int t = 0; t < tests; ++t) us[t] = per > 2 ? (sets++ == 2 ? 1300.0f : 1000.0f) : reads < 2048 ? ((reads + t) / 64 % 2 ? 18.0f : 16.0f) : (t % 2 ? 18.0f : 16.0f);
+            if (per == 2) reads += tests;
+            return true;
+        };
+        auto elapsed = []() { return 0.0; };
+        std::vector<uint8_t> k(1024); pk::Report r;
+        pk::PageSorter<decltype(liar), decltype(elapsed)> s(liar, elapsed, k.size(), 3000);
+        REQUIRE(!s.run(k.data(), r) && sets == 36);
+        for (const uint8_t q : k) REQUIRE(q == 0);
+    }
+    for (int stop = 0; stop < 60; ++stop) { // the time runs out between any two looks at the clock
+        Memory m(8192, 0.5, 0.0);
+        int looks = 0;
+        auto elapsed = [&]() { return looks++ < stop ? 0.0 : 1e6; };
+        std::vector<uint8_t> k(8192, 9); pk::Report r;
+        pk::PageSorter<Memory, decltype(elapsed)> s(m, elapsed, k.size(), 3000);
+        const bool ok = s.run(k.data(), r);
+        size_t known = 0, same = 0;
+        for (size_t i = 0; i < k.size(); ++i) if (k[i]) { ++known; same += (k[i] == 1) == (m.kind[i] == 1); }
+        REQUIRE(ok ? std::max(same, known - same) > known * 95 / 100 : known == 0);
+    }
     std::printf("PASS page sorting on simulated memory\n");
 }

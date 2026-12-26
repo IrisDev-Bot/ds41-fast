@@ -60,7 +60,7 @@ __global__ void read_tests_kernel(const uint32_t* __restrict__ pages, uint32_t t
         span[0] = end - ns;
         span[1] = static_cast<unsigned long long>(clock64() - c0);
     }
-    if (x == 0x9E3779B9u) sink[lane] = x;
+    if (x == 0x9E3779B9u) atomicExch(&sink[lane], x); // never mind the value: the loads must not be optimized away
 }
 
 class GpuReader {
@@ -68,14 +68,11 @@ public:
     static constexpr int kWarmUp = 8; // tests in front of every launch that are not used
     ReadShape shape;
 
-    // Page number i is base + i * 2 MiB, or one of the known pages from n_pages on.
-    GpuReader(const void* base, size_t n_pages, const Known* known) : base_(reinterpret_cast<size_t>(base) / kPageBytes), n_(n_pages) {
+    // Page number i is base + i * 2 MiB. Numbers from n_pages on are for known pages that lie somewhere else.
+    GpuReader(const void* base, size_t n_pages) : base_(reinterpret_cast<size_t>(base) / kPageBytes), n_(n_pages) {
         cudaDeviceProp prop{};
         int dev = 0;
-        const auto on_border = [](const void* p) { return reinterpret_cast<size_t>(p) % kPageBytes == 0; };
-        if (!on_border(base)) err_ = cudaErrorInvalidValue;
-        if (known) for (const auto& v : known->page) for (const uint8_t* p : v) if (!on_border(p)) err_ = cudaErrorInvalidValue;
-        if (known) for (const auto& v : known->page) for (const uint8_t* p : v) known_.push_back(static_cast<uint32_t>(reinterpret_cast<size_t>(p) / kPageBytes));
+        if (reinterpret_cast<size_t>(base) % kPageBytes != 0) err_ = cudaErrorInvalidValue;
         if (note(cudaGetDevice(&dev)) && note(cudaGetDeviceProperties(&prop, dev)) &&
             note(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking))) blocks_ = prop.multiProcessorCount;
     }
@@ -87,6 +84,15 @@ public:
     GpuReader& operator=(const GpuReader&) = delete;
 
     cudaError_t error() const noexcept { return err_; }
+
+    // The number of a known page.
+    uint32_t number(const uint8_t* page) {
+        const size_t p = reinterpret_cast<size_t>(page);
+        if (p % kPageBytes != 0) err_ = cudaErrorInvalidValue;
+        if (p / kPageBytes >= base_ && p / kPageBytes < base_ + n_) return static_cast<uint32_t>(p / kPageBytes - base_);
+        known_.push_back(static_cast<uint32_t>(p / kPageBytes));
+        return static_cast<uint32_t>(n_ + known_.size() - 1);
+    }
 
     bool operator()(const uint32_t* pages, int tests, int per_test, float* us) {
         for (int from = 0; from < tests; from += kPassTests)
@@ -158,9 +164,11 @@ private:
 inline bool sort_pages(const void* base, size_t n_pages, double limit_ms, uint8_t* kinds, Report* report = nullptr, const Known* known = nullptr) {
     const auto start = std::chrono::steady_clock::now();
     auto elapsed = [start]() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(); };
-    GpuReader reader(base, n_pages, known);
+    GpuReader reader(base, n_pages);
+    std::vector<uint32_t> numbers[2];
+    if (known) for (int k = 0; k < 2; ++k) for (const uint8_t* p : known->page[k]) numbers[k].push_back(reader.number(p));
     Report r;
-    PageSorter<GpuReader, decltype(elapsed)> sorter(reader, elapsed, n_pages, limit_ms, known ? known->page[0].size() : 0, known ? known->page[1].size() : 0);
+    PageSorter<GpuReader, decltype(elapsed)> sorter(reader, elapsed, n_pages, limit_ms, known ? numbers : nullptr);
     const bool ok = sorter.run(kinds, r);
     char line[512];
     print_line(line, sizeof line, r, ok);

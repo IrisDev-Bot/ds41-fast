@@ -51,7 +51,9 @@ inline constexpr int kMinPages   = 1024;  // below that sorting is not worth it
 inline constexpr int kMinRefs    = 16;    // 16 pairs of pages are 64 MiB, more than the L2 holds
 inline constexpr int kPassTests  = 4096;  // tests per launch, the clock is looked at in between
 inline constexpr int kSetPages   = 128;
-inline constexpr int kSets       = 8;     // of each sort in the final check
+inline constexpr int kRounds     = 12;    // of the final check, three sets each
+inline constexpr int kMinRounds  = 10;    // with the mixed set as the slowest one
+inline constexpr double kCheckMs = 80.0;  // of the limit are kept for that check
 inline constexpr int kMaxPasses  = 12;
 inline constexpr double kMinHumps  = 1.8;   // distance of the humps in standard deviations
 inline constexpr double kUsable    = 0.12;  // a test further away from the median was disturbed, kinds make 3 %
@@ -59,7 +61,8 @@ inline constexpr double kMinGain   = 1.03;  // one kind against a mix, 1.10 meas
 inline constexpr double kSure      = 0.998; // a page above this is not read again
 inline constexpr double kAccept    = 0.90;  // below this it stays kUnknown
 
-// Pages of kind 1 and of kind 2 from an earlier call, mapped anywhere on a 2 MiB border. At least kMinRefs of kind 1.
+// Pages of kind 1 and of kind 2 from an earlier call, mapped anywhere on a 2 MiB border, 64 of each are good. At least
+// 2 * kMinRefs of kind 1 and kMinRefs of kind 2, all different.
 struct Known { std::vector<const uint8_t*> page[2]; };
 
 struct Report {
@@ -140,14 +143,16 @@ inline TwoHumps fit_two_humps(const std::vector<float>& x) {
 }
 
 // `measure(pages, tests, pages_per_test, us)`: reads the pages of each test together, writes its time and
-// returns false after an error. `elapsed_ms()`: time since the start.
+// returns false after an error. `elapsed_ms()`: time since the start. The limit is looked at between launches of 4,096
+// tests, about 70 ms each, so a call can end that much later.
 template <class Measure, class Elapsed>
 class PageSorter {
 public:
-    // Page numbers from n_pages on are the known pages: first those of kind 1, then those of kind 2.
-    PageSorter(Measure& measure, Elapsed& elapsed_ms, size_t n_pages, double limit_ms, size_t known_1 = 0, size_t known_2 = 0)
-        : measure_(measure), elapsed_(elapsed_ms), n_(n_pages), limit_(limit_ms), known_(known_1 + known_2 > 0) {
-        for (size_t i = 0; i < known_1 + known_2; ++i) ref_[i < known_1 ? 0 : 1].push_back(static_cast<uint32_t>(n_pages + i));
+    // known[k]: numbers of pages of kind k + 1. A known page that is one of the n_pages has the number that it has there, others
+    // have numbers from n_pages on, and only `measure` knows where they are.
+    PageSorter(Measure& measure, Elapsed& elapsed_ms, size_t n_pages, double limit_ms, const std::vector<uint32_t>* known = nullptr)
+        : measure_(measure), elapsed_(elapsed_ms), n_(n_pages), limit_(limit_ms - kCheckMs), known_(known != nullptr) {
+        if (known) for (int k = 0; k < 2; ++k) ref_[k] = known[k];
     }
 
     bool run(uint8_t* kinds, Report& r) {
@@ -332,7 +337,7 @@ private:
             const std::ptrdiff_t k = i + lag;
             return k < 0 || k >= n || k / kPassTests != i / kPassTests ? 0.0 : slow[static_cast<size_t>(k)];
         };
-        for (int round = 0; round < 6; ++round) {
+        for (int round = 0; round < 6 && (round < 3 || elapsed_() < limit_); ++round) {
             if (done >= 32 * ref.size()) {
                 std::vector<int> count(ref.size(), 0);
                 std::fill(per_ref.begin(), per_ref.end(), 0.0);
@@ -400,11 +405,12 @@ private:
 
     bool sort(uint8_t* kinds, Report& r) {
         if (n_ < static_cast<size_t>(kMinPages)) return fail(r, "too few pages");
+        if (elapsed_() >= limit_) return fail(r, "no time left");
         if (known_) {
             if (const char* why = check_known(r)) return fail(r, why);
         } else {
             const char* why = find_references(r);
-            if (why) why = find_references(r); // once more with other pages, the first ones may have been read at a bad moment
+            if (why && elapsed_() < limit_) why = find_references(r); // once more with other pages, the first ones may have been read at a bad moment
             if (why) return fail(r, why);
             if (ref_[0].size() < ref_[1].size()) std::swap(ref_[0], ref_[1]); // kind 1 is the one with more references
         }
@@ -419,6 +425,7 @@ private:
         for (int turn = 0; turn < kMaxPasses && !todo.empty() && elapsed_() < limit_; ++turn) {
             const int with = (turn & 1) != 0 && ref_[1].size() >= static_cast<size_t>(kMinRefs) ? 1 : 0;
             if (!pass(todo, with, odds, x, done, r)) return fail(r, "a kernel failed");
+            if (done == 0) break; // the time ran out in between
             if (turn == 0) {
                 wide = fit_two_humps(x);
                 r.humps = wide.apart();
@@ -464,7 +471,9 @@ private:
         return check(kinds, r);
     }
 
-    // Sets of kSetPages pages: kind 1, kind 2, half and half, in turn.
+    // Rounds of three sets of kSetPages pages: kind 1, kind 2, half and half, in random order, so that a disturbance of the
+    // machine cannot follow them. The mixed set has to be the slowest of its round nearly always, by 3 % in the median. If
+    // all pages are alike, the first condition alone holds once in 1,800 times.
     bool check(const uint8_t* kinds, Report& r) {
         std::vector<uint32_t> of[2];
         for (size_t i = 0; i < n_; ++i) if (kinds[i] != kUnknown) of[kinds[i] - 1].push_back(static_cast<uint32_t>(i));
@@ -474,18 +483,32 @@ private:
         }
         size_t at[2] = {0, 0};
         std::vector<uint32_t> list;
-        for (int s = 0; s < kSets; ++s)
-            for (int sort_of = 0; sort_of < 3; ++sort_of)
+        std::vector<int> sort_of;
+        for (int s = 0; s < kRounds; ++s) {
+            int order[3] = {0, 1, 2};
+            for (uint32_t k = 2; k > 0; --k) std::swap(order[k], order[random(k + 1)]);
+            for (const int o : order) {
+                sort_of.push_back(o);
                 for (int k = 0; k < kSetPages; ++k) {
-                    const int kind = sort_of < 2 ? sort_of : (k & 1);
+                    const int kind = o < 2 ? o : (k & 1);
                     list.push_back(of[kind][at[kind]++ % of[kind].size()]);
                 }
+            }
+        }
         std::vector<float> us;
         if (!read(list, kSetPages, us, r)) return fail(r, "a kernel failed");
-        double sum[3] = {0.0, 0.0, 0.0};
-        for (size_t i = 0; i < us.size(); ++i) sum[i % 3] += us[i];
-        for (int i = 0; i < 3; ++i) r.gbps[i] = sum[i] > 0.0 ? static_cast<double>(kSetPages * kPageBytes) * kSets / sum[i] * 1e-3 : 0.0;
-        if (!(std::min(r.gbps[0], r.gbps[1]) >= kMinGain * r.gbps[2])) return fail(r, "sets of one kind are not faster");
+        std::vector<double> time[3], gain;
+        int slowest = 0;
+        for (int s = 0; s < kRounds; ++s) {
+            double t[3] = {0.0, 0.0, 0.0};
+            for (int k = 0; k < 3; ++k) t[sort_of[static_cast<size_t>(3 * s + k)]] = us[static_cast<size_t>(3 * s + k)];
+            for (int k = 0; k < 3; ++k) time[k].push_back(t[k]);
+            gain.push_back(t[2] / std::max(1e-9, std::max(t[0], t[1])));
+            slowest += gain.back() > 1.0;
+        }
+        const auto median = [](std::vector<double>& v) { std::nth_element(v.begin(), v.begin() + kRounds / 2, v.end()); return v[kRounds / 2]; };
+        for (int k = 0; k < 3; ++k) r.gbps[k] = static_cast<double>(kSetPages * kPageBytes) / std::max(1e-9, median(time[k])) * 1e-3;
+        if (slowest < kMinRounds || !(median(gain) >= kMinGain)) return fail(r, "sets of one kind are not faster");
         return true;
     }
 
