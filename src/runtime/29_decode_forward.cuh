@@ -1193,7 +1193,10 @@ bool Ds41Tp4Runtime::forward_tokens(
         fill_tap_dst(h_slab->tap_slot_dst);
         h_slab->cold_shield = shield;
         h_slab->run_key = tp2_router_pred_.learn
-            ? tp2_run_key_.pass([&](int m) { return static_cast<int>(slot_ids[m]); }, positions, M, gin.is_prefill) : 0ULL;
+            ? tp2_run_key_.pass([&](int m) {
+                  const int f = kv_pool_.find_fork_index_by_dst(slot_ids[m]);
+                  return f >= 0 ? kv_pool_.fork_src_slot(f) : static_cast<int>(slot_ids[m]);
+              }, positions, M, gin.is_prefill) : 0ULL;
         if (want_prestage_decode) {
             fill_comp_pairs(h_slab->comp_pair_even, h_slab->comp_save_even);
             if (do_head && !skip_target_sample_eff) {

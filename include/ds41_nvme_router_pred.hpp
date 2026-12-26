@@ -209,7 +209,8 @@ constexpr uint64_t Config::extra_bytes() const noexcept {
 
 class RunKey {
 public:
-    // Key of a decode pass, 0 = no correction. `row_slot(m)` = slot of the request that row m belongs to.
+    // Key of a decode pass, 0 = no correction. `row_slot(m)` = slot of the request that row m belongs to; for the row of a
+    // draft fork that is the slot it was forked from.
     template <class RowSlot>
     uint64_t pass(RowSlot&& row_slot, const int32_t* positions, int rows, bool prefill) noexcept {
         bool one = !prefill && rows >= 1 && rows <= kMaxRows;
