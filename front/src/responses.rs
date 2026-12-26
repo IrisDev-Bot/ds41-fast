@@ -13,7 +13,7 @@
 use crate::dsml_parser::{MarkedText, PostThinkStopFilter, StreamEvent, StreamingDsmlSseState, ToolCall, ToolParam};
 use crate::encoding1214::{encode_normalized, image_order, normalize_messages, ChatMessage, ContentBlock, THINK_END};
 use crate::json_schema::{self, CompiledSchema};
-use crate::response_store::{above_free_part, waiting_bytes, History, ResponseStore, StoreLimits};
+use crate::response_store::{above_free_part, heap_bytes, waiting_bytes, History, ResponseStore, StoreLimits};
 use crate::tokenizer1214::BpeTokenizer1214;
 use crate::{ffi, http_json_error, json_escape, parse_json, vision, EngineBackend, GenerationError, JsonVal};
 use std::collections::HashSet;
@@ -1090,6 +1090,8 @@ struct Prepared {
     images: Vec<vision::PreparedImage>,
     /// For `request.input`, which waits for the store, and for `history`.
     kept: vision::VisionHostReservation,
+    /// For the tools and instructions of `request`, until the envelope has them.
+    kept_fields: vision::VisionHostReservation,
 }
 
 fn prepare(
@@ -1109,6 +1111,10 @@ fn prepare(
     // so none is taken while the waiting requests already hold more than the limit.
     let kept = vision::reserve_kept(new.max(usize::from(request.previous.is_some())))
         .map_err(|e| error("503 Service Unavailable", "server_error", Some("input"), None, &e))?;
+    // The tools are there twice, as they came and in chat form. A new image may wait for its decoder below.
+    let own = heap_bytes(&request.tools) + request.instructions.as_ref().map_or(0, String::capacity);
+    let kept_fields = vision::reserve_kept(above_free_part(own) + above_free_part(heap_bytes(&request.chat)))
+        .map_err(|e| error("503 Service Unavailable", "server_error", None, None, &e))?;
     let history = match &request.previous {
         None => History::default(),
         Some(id) => store.history(id).ok_or_else(|| {
@@ -1147,7 +1153,7 @@ fn prepare(
         return Err(error("400 Bad Request", "invalid_request_error", Some("input"), Some("context_length_exceeded"), &message));
     }
     params.max_tokens = params.max_tokens.min(remaining.min(i32::MAX as usize) as i32);
-    Ok(Prepared { request, params, history, prompt, images: c.images, kept })
+    Ok(Prepared { request, params, history, prompt, images: c.images, kept, kept_fields })
 }
 
 fn submit_error(rc: i32) -> String {
@@ -1282,7 +1288,7 @@ fn create<B: EngineBackend>(
     disconnected: &dyn Fn() -> bool,
 ) -> Result<(), String> {
     let p = prepare(root, store, tokenizer, backend.vision_enabled(), backend.max_model_len(), disconnected)?;
-    let Prepared { mut request, params, mut history, prompt, images, kept } = p;
+    let Prepared { mut request, params, mut history, prompt, images, kept, kept_fields } = p;
     let resolved_model = backend
         .model_catalog()
         .resolve(request.requested_model.as_deref())
@@ -1320,6 +1326,7 @@ fn create<B: EngineBackend>(
     // other copies go now; only the store needs the input and the history.
     let mut items = std::mem::take(&mut request.input);
     drop(request);
+    drop(kept_fields);
     if !envelope.store {
         items = Vec::new();
         history = History::default();
@@ -1360,6 +1367,7 @@ fn create<B: EngineBackend>(
         for name in ["response.created", "response.in_progress"] {
             // One at a time: each has the tools and instructions again, and the client may read slowly.
             out.event(name, format_args!("\"response\":{}", envelope.render(Status::InProgress, &[], None)));
+            // Counted, not refused: the answer runs already, so clients that stop reading here can pass the limit for a while.
             let _room = vision::count_kept(above_free_part(out.frames.len()));
             if crate::write_sse_frame(writer, &out.frames).is_err() {
                 return Ok(()); // dropping the stream cancels the request

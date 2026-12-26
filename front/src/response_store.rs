@@ -126,7 +126,7 @@ impl History {
     }
 }
 
-fn heap_bytes(v: &JsonVal) -> usize {
+pub fn heap_bytes(v: &JsonVal) -> usize {
     match v {
         JsonVal::Null | JsonVal::Bool(_) => 0,
         JsonVal::Num(n) => n.heap_bytes(),
@@ -144,8 +144,8 @@ pub fn waiting_bytes(items: &Vec<JsonVal>) -> usize {
     above_free_part(items.capacity() * size_of::<JsonVal>() + items.iter().map(heap_bytes).sum::<usize>())
 }
 
-/// Up to 256 KiB is free: ordinary text and ordinary tools are never refused. A request has this twice, for its input and
-/// for what its answer repeats (tools, instructions), so the 256 connections together hold about 128 MiB that way.
+/// Up to 256 KiB is free: ordinary text and ordinary tools are never refused. A request has this up to three times, for its
+/// input and for its tools and instructions in two forms, so the 256 connections together hold about 192 MiB that way.
 pub fn above_free_part(bytes: usize) -> usize {
     if bytes > 256 << 10 { bytes } else { 0 }
 }

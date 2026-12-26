@@ -12294,7 +12294,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
                 .args(["--exact", "tests::files_of_waiting_requests_share_one_limit"])
                 .env("OWN_TEST_PROCESS", "1")
                 .env("DS41_MIN_FREE_MIB", "1000000000") // no RAM to spare: the lower limit
-                .envs([("DS41_VISION_CACHE_MIB", "256"), ("DS41_VISION_CACHE_RESERVE_MIB", "0"), ("DS41_VISION_CACHE_VERIFY", "0"), ("DS41_REQ_TIMEOUT_SECS", "3600")])
+                .envs([("DS41_VISION_CACHE_MIB", "256"), ("DS41_VISION_CACHE_RESERVE_MIB", "0"), ("DS41_VISION_CACHE_VERIFY", "0"), ("DS41_REQ_TIMEOUT_SECS", "300")])
                 .output().unwrap();
             assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
             return;
@@ -12464,30 +12464,36 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         }));
         assert_eq!(vision::kept_file_bytes(), 0);
 
-        // Nothing is stored and the input is short, but the tools are long. The answer shows them, so they wait, too: there
-        // is room for three of five requests with 8 MiB each.
+        // Nothing is stored and the input is short, but the tools are long. The answer shows them, so they wait, too. Each
+        // request has 8 MiB, and needs room for 16 before it waits: with 33 MiB, three of five wait.
         let tools = |bytes: usize| format!(
             r#"{{"model":"deepseek-v4.1-flash-1214","max_output_tokens":2,"store":false,"input":"go on","tool_choice":"none","tools":[{{"type":"function","name":"f","description":"{}"}}]}}"#,
             "d".repeat(bytes)
         );
-        let (long, refused, others) = (tools(8 * MIB), AtomicUsize::new(0), vision::reserve_kept(231 * MIB).unwrap());
-        let held = |n: usize| (n * 8 * MIB..n * 8 * MIB + 5000).contains(&(vision::kept_file_bytes() - 231 * MIB));
+        let (long, refused, others) = (tools(8 * MIB), AtomicUsize::new(0), vision::reserve_kept(223 * MIB).unwrap());
+        let held = |n: usize| (n * 8 * MIB..n * 8 * MIB + 5000).contains(&(vision::kept_file_bytes() - 223 * MIB));
         hang_up.store(false, Ordering::Release);
         waiting_room(&|open| std::thread::scope(|s| {
             let (http, long, refused, hang_up) = (&http, &long, &refused, &hang_up);
-            for _ in 0..5 {
+            for i in 0..5 {
                 s.spawn(move || {
                     let out = http("POST", "", long, &|| hang_up.load(Ordering::Acquire));
                     if out.starts_with("HTTP/1.1 503 ") && out.contains("waiting requests hold") { refused.fetch_add(1, Ordering::AcqRel); }
                     else { assert!(out.is_empty() || out.contains("client disconnected"), "{out}"); }
                 });
+                wait_for("three wait and two are refused", || held(3.min(i + 1)) && refused.load(Ordering::Acquire) == i.saturating_sub(2));
             }
-            wait_for("three wait and two are refused", || refused.load(Ordering::Acquire) == 2 && held(3));
             hang_up.store(true, Ordering::Release);
             wait_for("their room is given back", || held(0));
             open();
         }));
         assert!(http("POST", "", &long, &|| false).starts_with("HTTP/1.1 200 ") && held(0));
+        // They count before a new image waits for its decoder. The server has them twice until then, and once afterwards.
+        let new = tagged_png_url("limit-tools");
+        let with_image = long.replace(r#""go on""#, &format!(r#"[{{"role":"user","content":[{{"type":"input_image","image_url":"{new}"}}]}}]"#));
+        let looks = std::cell::RefCell::new(Vec::new());
+        assert!(http("POST", "", &with_image, &|| { looks.borrow_mut().push([2, 1].map(held)); false }).starts_with("HTTP/1.1 200 "));
+        assert_eq!((looks.borrow()[0], *looks.borrow().last().unwrap()), ([true, false], [false, true]));
         drop(others);
         // Ordinary tools are free, also when there is no room left.
         let others = vision::reserve_kept(256 * MIB).unwrap();
