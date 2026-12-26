@@ -14,8 +14,9 @@
 //   order    BufferOwner says who has to wait for whom. Attention and shared expert have a part of the buffer each.
 //   halves   With two nodes decode reads the half of its own heads. In the encoder layers prefill needs both halves, so each
 //            half is packed on its own.
-//   short    A prompt of up to 48 rows uses the packed kernels of decode for these four matrices and unpacks nothing. They
-//            give the same bytes as its own kernels (tests/test_dense_one_copy_gpu.cu).
+//   short    A prefill kernel call with up to 48 rows uses the packed kernels of decode instead and unpacks nothing. They
+//            give the same bytes as its own kernels (tests/test_dense_one_copy_gpu.cu). The rows are those of the call:
+//            all prompts that are read together, or the last few rows of a long one.
 //
 // The scales stay raw, the packed kernels read the same ones. Plain C++17, no CUDA.
 
@@ -87,14 +88,14 @@ struct WeightPtr {
 };
 constexpr bool is_set(const WeightPtr& w) noexcept { return w.set(); }
 inline void mark(WeightPtr& w) noexcept { w.must = true; }
-// The address for a check of its alignment. The test build puts this in place of the casts.
 inline uintptr_t bits(const WeightPtr& w) noexcept { return reinterpret_cast<uintptr_t>(w.p); }
-inline uintptr_t bits(const uint8_t* w) noexcept { return reinterpret_cast<uintptr_t>(w); }
 #else
 using WeightPtr = const uint8_t*;
 constexpr bool is_set(const uint8_t* w) noexcept { return w != nullptr; }
 inline void mark(WeightPtr&) noexcept {}
 #endif
+// The address of a weight, for a check of its alignment.
+inline uintptr_t bits(const uint8_t* w) noexcept { return reinterpret_cast<uintptr_t>(w); }
 
 // ---- Names ---------------------------------------------------------------------------------------------------------
 struct Id {
@@ -188,6 +189,18 @@ public:
         return x.taken && x.have == x.bytes() ? &x : nullptr;
     }
     void free_raw(int layer, int kind) noexcept { drop(m_[static_cast<size_t>(layer)][static_cast<size_t>(kind)]); }
+    // The first matrix that has no view, because its layer is not complete in the pack, or that did not come whole.
+    Id unconnected() const noexcept {
+        for (int L = 0; L < kNumLayers; ++L) {
+            for (int k = 0; k < kKinds; ++k) {
+                const Matrix& x = m_[static_cast<size_t>(L)][static_cast<size_t>(k)];
+                if (x.taken && (x.have != x.bytes() || !views_[static_cast<size_t>(L)][static_cast<size_t>(k)].weight)) return {L, k};
+            }
+        }
+        return {};
+    }
+    // After the last tensor of the pack.
+    void loaded() noexcept { std::vector<uint8_t>().swap(part_); }
     uint64_t raw_bytes() const noexcept {
         uint64_t n = 0u;
         for (const auto& l : m_) for (const auto& x : l) n += x.raw ? x.bytes() : 0u;
@@ -210,6 +223,8 @@ public:
         *views_[static_cast<size_t>(layer)][static_cast<size_t>(kind)].packed_only = false;
         free_raw(layer, kind);
     }
+    // Before the memory of such a matrix is freed.
+    void gone(int layer, int kind) noexcept { point(layer, kind, nullptr); }
 
 private:
     static void drop(Matrix& x) noexcept {

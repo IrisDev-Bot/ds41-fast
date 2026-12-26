@@ -7,6 +7,9 @@
 
 #include <cuda_runtime.h>
 
+#include <array>
+#include <vector>
+
 namespace ds41::dense_one {
 
 // The decoder of the check at the start (z2b_verify_roundtrip_gpu_kernel) with a store in place of the comparison. One
@@ -61,5 +64,112 @@ __global__ void count_differences_kernel(const uint4* a, uint32_t stride, const 
     }
     if (n != 0u) atomicAdd(count, n);
 }
+
+// A matrix that no packed kernel reads moves from host memory to the GPU and keeps its address there.
+inline cudaError_t place_raw(HostStore& store, int layer, int kind, std::vector<void*>& owned) {
+    const HostStore::Matrix* m = store.find(layer, kind);
+    void*                    p = nullptr;
+    cudaError_t              st = cudaMalloc(&p, m->bytes());
+    if (st != cudaSuccess) return st;
+    owned.push_back(p);
+    st = cudaMemcpy(p, m->raw, m->bytes(), cudaMemcpyHostToDevice);
+    if (st == cudaSuccess) store.stays_raw(layer, kind, static_cast<const uint8_t*>(p));
+    return st;
+}
+
+// One matrix. One node packs it as one block. Two nodes pack the halves of an encoder layer on their own, so that decode
+// reads the blob of its half. Prefill needs both.
+struct Packed {
+    struct Block { z2b::Z2bView view{}; uint64_t at = 0u; }; // `at`: its first byte in the raw matrix
+    std::array<Block, 2> block{};
+    int                  n = 0;          // 0: raw on the GPU
+    uint32_t             row_bytes = 0u; // of the raw matrix
+    uint64_t bytes() const noexcept {
+        uint64_t sum = 0u;
+        for (int i = 0; i < n; ++i) sum += static_cast<uint64_t>(block[static_cast<size_t>(i)].view.N) * block[static_cast<size_t>(i)].view.K;
+        return sum;
+    }
+};
+
+// The packed matrices and the buffer in which kernels find the raw bytes of one layer.
+class Unpacker {
+public:
+    std::array<std::array<Packed, kKinds>, kNumLayers> packed{};
+
+    Unpacker() = default;
+    Unpacker(const Unpacker&)            = delete;
+    Unpacker& operator=(const Unpacker&) = delete;
+    ~Unpacker() {
+        for (Part& p : parts_) {
+            if (p.unpacked) (void)cudaEventDestroy(p.unpacked);
+            if (p.read) (void)cudaEventDestroy(p.read);
+        }
+        if (buffer_) (void)cudaFree(buffer_);
+    }
+    cudaError_t init(const Layout& layout) {
+        layout_ = layout;
+        cudaError_t st = cudaMalloc(&buffer_, layout.bytes);
+        for (Part& p : parts_) {
+            if (st == cudaSuccess) st = cudaEventCreateWithFlags(&p.unpacked, cudaEventDisableTiming);
+            if (st == cudaSuccess) st = cudaEventCreateWithFlags(&p.read, cudaEventDisableTiming);
+        }
+        return st;
+    }
+    uint8_t*      place(int kind) const noexcept { return buffer_ + layout_.at[static_cast<size_t>(kind)]; }
+    uint64_t      bytes() const noexcept { return layout_.bytes; }
+    const Packed& matrix(int layer, int kind) const noexcept { return packed[static_cast<size_t>(layer)][static_cast<size_t>(kind)]; }
+
+    // Unpacks one part of `layer` on `stream`, unless it is there. The caller launches its kernels on the same stream and
+    // then calls launched().
+    cudaError_t need(int layer, int group, cudaStream_t stream) {
+        Part&                   p   = parts_[static_cast<size_t>(group)];
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        cudaError_t             st  = cudaStreamIsCapturing(stream, &cap);
+        if (st != cudaSuccess) return st;
+        const bool recording = cap != cudaStreamCaptureStatusNone;
+        const auto s = p.owner.begin(layer, stream, recording);
+        if (s.wait_readers) st = cudaStreamWaitEvent(stream, p.read, 0);
+        if (st == cudaSuccess && s.wait_unpack) st = cudaStreamWaitEvent(stream, p.unpacked, 0);
+        if (s.unpack) {
+            for (int k = 0; k < kKinds; ++k) {
+                if (group_of(k) != group) continue;
+                const Packed& w = matrix(layer, k);
+                for (int i = 0; i < w.n && st == cudaSuccess; ++i) {
+                    const auto& b = w.block[static_cast<size_t>(i)];
+                    st = launch_unpack(b.view, place(k) + b.at, w.row_bytes, stream);
+                }
+            }
+            if (st == cudaSuccess && !recording) st = cudaEventRecord(p.unpacked, stream);
+        }
+        if (st != cudaSuccess) p.owner.forget(stream);
+        return st;
+    }
+    // The kernels that read the part are on `stream`, or one of them has failed.
+    void launched(int group, cudaStream_t stream) noexcept {
+        Part&                   p   = parts_[static_cast<size_t>(group)];
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        const bool recording = cudaStreamIsCapturing(stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone;
+        if (!recording && cudaEventRecord(p.read, stream) != cudaSuccess) (void)cudaStreamSynchronize(stream);
+        p.owner.end(stream, recording);
+    }
+    // A graph has been started or recorded on `stream`. If it unpacks, the buffer holds another layer than the owner remembers.
+    void graph_ran(cudaStream_t stream) noexcept {
+        for (Part& p : parts_) {
+            if (!p.owner.recorded()) continue;
+            if (cudaEventRecord(p.read, stream) != cudaSuccess) (void)cudaStreamSynchronize(stream);
+            p.owner.forget(stream);
+        }
+    }
+
+private:
+    struct Part {
+        BufferOwner owner;
+        cudaEvent_t unpacked = nullptr;
+        cudaEvent_t read     = nullptr;
+    };
+    Layout                    layout_{};
+    uint8_t*                  buffer_ = nullptr;
+    std::array<Part, kGroups> parts_{};
+};
 
 } // namespace ds41::dense_one

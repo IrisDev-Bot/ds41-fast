@@ -324,6 +324,15 @@ struct RuntimeBridge {
         stats_.dspark_z2b_bytes     = 0u;
     }
 
+    // Whether the blob of a main model matrix is still in memory.
+    bool holds(const Z2bView& v) const noexcept {
+        const auto same = [&v](const Z2bDeviceTensor& t) noexcept { return t.valid() && t.view.panels == v.panels && t.view.N == v.N && t.view.K == v.K; };
+        for (const auto& ls : layers_) {
+            for (const MatrixSlot* s : {&ls.wo_b, &ls.wq_b, &ls.wo_a, &ls.shared_w2}) if (same(s->dev)) return true;
+        }
+        return std::any_of(prefill_only_.begin(), prefill_only_.end(), same);
+    }
+
     bool active() const noexcept { return active_; }
     bool all_dense_active() const noexcept { return all_dense_active_; }
     bool dspark_active() const noexcept { return dspark_active_; }
@@ -533,7 +542,7 @@ struct RuntimeBridge {
             h_w.resize(max_w_bytes);
             h_s.resize(max_s_bytes);
             layers_.resize(static_cast<size_t>(num_layers));
-            prefill_only_.reserve(sources.size());
+            if (host) prefill_only_.reserve(sources.size());
         } catch (...) {
             return fail_closed("host staging allocation", -1, 0u);
         }
@@ -608,6 +617,8 @@ struct RuntimeBridge {
             }
             if (!blob.compressed) {
                 stats_.skipped_ratio++;
+                // Prefill needs the matrix raw then, so decode reads it raw too. Never one half packed next to a raw matrix.
+                if (src.prefill_only) take_back(src.layer_id, src.kind);
                 continue;
             }
 
@@ -891,6 +902,7 @@ struct RuntimeBridge {
             sources.swap(all);
         }
         const bool main_ok = init_from_sources(sources, end_l, R, stream, zcfg, host);
+        if (host && !main_ok) return false; // the packed matrices are freed and there are no others, also if the draft model packs
         if (zcfg.dspark_enabled && weights.has_dspark()) {
             (void)init_dspark_from_runtime_weights(weights, H, q_lora_rank, stream, zcfg);
         }
@@ -1570,6 +1582,19 @@ struct RuntimeBridge {
     }
 
 private:
+    // One block of a matrix does not pack, so the block before it is not needed either.
+    void take_back(int layer, Z2bMatrixKind kind) noexcept {
+        LayerSlots& ls = layers_[static_cast<size_t>(layer)];
+        const bool  qb = kind == Z2bMatrixKind::WqB, oa = kind == Z2bMatrixKind::WoA, ob = kind == Z2bMatrixKind::WoB;
+        MatrixSlot& s  = qb ? ls.wq_b : oa ? ls.wo_a : ob ? ls.wo_b : ls.shared_w2;
+        if (!s.valid()) return;
+        --(qb ? stats_.encoded_wq_b : oa ? stats_.encoded_wo_a : ob ? stats_.encoded_wo_b : stats_.encoded_shared_w2);
+        stats_.raw_bytes_total -= static_cast<size_t>(s.dev.hdr.N) * s.dev.hdr.K + raw_scale_byte_count(s.dev.hdr.N, s.dev.hdr.K, ScaleMode::Block32x32Raw8);
+        stats_.z2b_bytes_total -= s.dev.bytes;
+        free_z2b_tensor(s.dev);
+        s = MatrixSlot{};
+    }
+
     std::vector<LayerSlots> layers_;
     std::vector<Z2bDeviceTensor> prefill_only_; // the halves of the other node, DS41_DENSE_ONE_COPY
     std::vector<LayerSlots> dspark_layers_;

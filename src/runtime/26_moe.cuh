@@ -1136,12 +1136,12 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
     const bool wide_sh    = decode_schedule && (M <= sh_max_m) && run_shared && wide_sh_enabled_ && (s_aux_ != nullptr);
     const bool can_fuse_sh_dec_outer =
         (M >= 1 && M <= sh_max_m) && tc_dec && ((I_shared & 31) == 0) && ((H & 31) == 0) &&
-        ((reinterpret_cast<uintptr_t>(lw.shared_w1.weight) & 15u) == 0u) &&
-        ((reinterpret_cast<uintptr_t>(lw.shared_w3.weight) & 15u) == 0u);
+        ((ds41::dense_one::bits(lw.shared_w1.weight) & 15u) == 0u) &&
+        ((ds41::dense_one::bits(lw.shared_w3.weight) & 15u) == 0u);
     const bool p12_sh_w2_outer =
         can_fuse_sh_dec_outer && env_decode_fused() && (!force_prefill_kernels) &&
         ((H & 15) == 0) && (lw.shared_w2.cols == I_shared) &&
-        ((reinterpret_cast<uintptr_t>(lw.shared_w2.weight) & 15u) == 0u);
+        ((ds41::dense_one::bits(lw.shared_w2.weight) & 15u) == 0u);
     // Decide P24B before scheduling the shared producer. A disabled Direct-MR
     // path, incompatible band width or MAX_M cap must retain the P13C cutoff.
     const bool use_w2_opt = (M >= 129) && env_prefill_opt_enabled();
@@ -1321,8 +1321,8 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
            reinterpret_cast<uintptr_t>(lw.shared_w3.scale)) & 1u) == 0u);
     const bool prefill_sh_shape_ok =
         (I_shared & 63) == 0 && (H & 63) == 0 &&
-        ((reinterpret_cast<uintptr_t>(lw.shared_w1.weight) & 15u) == 0u) &&
-        ((reinterpret_cast<uintptr_t>(lw.shared_w3.weight) & 15u) == 0u);
+        ((ds41::dense_one::bits(lw.shared_w1.weight) & 15u) == 0u) &&
+        ((ds41::dense_one::bits(lw.shared_w3.weight) & 15u) == 0u);
     auto launch_shared_w1w3_rows = [&](int first, int rows, cudaStream_t sh_stream) {
         return ds41::prefill_attn_opt::launch_prefill_shared_w1w3_opt(
             d_act_fp8_ + static_cast<size_t>(first) * H, d_act_scale_ + static_cast<size_t>(first) * (H / 32),
@@ -2198,11 +2198,11 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         // 335.5 MB/L of d_shared_out_ DRAM round-trip with 0-ULP bit-exact FP32!
         const bool can_fuse_prefill_sh =
             run_shared && (I_shared & 63) == 0 && (H & 63) == 0 &&
-            ((reinterpret_cast<uintptr_t>(lw.shared_w1.weight) & 15u) == 0u) &&
-            ((reinterpret_cast<uintptr_t>(lw.shared_w3.weight) & 15u) == 0u);
+            ((ds41::dense_one::bits(lw.shared_w1.weight) & 15u) == 0u) &&
+            ((ds41::dense_one::bits(lw.shared_w3.weight) & 15u) == 0u);
         const bool use_l2_shared_band =
             !wide_sh && can_fuse_prefill_sh && (M >= 256) &&
-            ((I_shared & 31) == 0) && ((reinterpret_cast<uintptr_t>(lw.shared_w2.weight) & 15u) == 0u);
+            ((I_shared & 31) == 0) && ((ds41::dense_one::bits(lw.shared_w2.weight) & 15u) == 0u);
 
         bool shared_done = wide_sh;
         if (!wide_sh && run_shared) {
@@ -2781,7 +2781,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 run_shared, band_sh_inline, (sh_ptr != nullptr), 0,
                 M, H, I_shared, lw.shared_w2.rows, lw.shared_w2.cols,
                 reinterpret_cast<uintptr_t>(d_shared_act_fp8_), reinterpret_cast<uintptr_t>(d_shared_act_sc_),
-                reinterpret_cast<uintptr_t>(lw.shared_w2.weight),
+                ds41::dense_one::bits(lw.shared_w2.weight),
                 reinterpret_cast<uintptr_t>(lw.shared_w2.scale), I_rank);
             const bool use_p24a_fused_sh = !use_ced_w2_p24b && can_fuse_sh;
             if (one_w2 && (!use_p24a_sb || !use_p24a_fused_sh)) { // no other kernel reads the pointers of the waves

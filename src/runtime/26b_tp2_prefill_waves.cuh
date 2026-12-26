@@ -441,7 +441,7 @@ bool Ds41Tp4Runtime::agree_tp2_one_w2(std::string* err_out) {
                     w.shared_w2.rows, w.shared_w2.cols, reinterpret_cast<uintptr_t>(d_shared_act_fp8_),
                     reinterpret_cast<uintptr_t>(d_shared_act_sc_), dense_address(w.shared_w2, ds41::dense_one::kSharedW2),
                     reinterpret_cast<uintptr_t>(w.shared_w2.scale), nvme_spec().inter_per_rank) ||
-                ((reinterpret_cast<uintptr_t>(w.shared_w1.weight) | reinterpret_cast<uintptr_t>(w.shared_w3.weight)) & 15u) != 0u) {
+                ((ds41::dense_one::bits(w.shared_w1.weight) | ds41::dense_one::bits(w.shared_w3.weight)) & 15u) != 0u) {
                 return false;
             }
         }

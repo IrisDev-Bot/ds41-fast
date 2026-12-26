@@ -1345,6 +1345,26 @@ bool Ds41ModelWeights::bind_from_pack(
         side_state_.vision_offload_active = true;
     }
 
+    if (dense_store_) {
+        namespace one = ds41::dense_one;
+        if (const one::Id id = dense_store_->unconnected(); id.valid()) {
+            if (err_out) {
+                *err_out = "DS41_DENSE_ONE_COPY: layer " + std::to_string(id.layer) + " has " + one::kind_name(id.kind) +
+                           ", but it is not complete in the pack";
+            }
+            return false;
+        }
+        if (!nvme_offload_active_) { // several layers in work at a time would share the buffer
+            std::fprintf(stderr, "[ds41_dense] rank=%d all experts are in memory, so DS41_DENSE_ONE_COPY has no effect\n", rank_);
+            for (int L = 0; L < kNumLayers; ++L) {
+                for (int k = 0; k < one::kKinds; ++k) {
+                    if (dense_store_->find(L, k) &&
+                        !check_cuda(one::place_raw(*dense_store_, L, k, owned_gpu_allocs_), "dense raw", err_out)) return false;
+                }
+            }
+            dense_store_ = nullptr;
+        }
+    }
     return num_bound_layers_ > 0;
 }
 

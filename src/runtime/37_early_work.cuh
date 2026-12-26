@@ -182,7 +182,7 @@ bool Ds41Tp4Runtime::init_tp3_qtail(std::string* err_out) {
         const auto& lw = weights_->layer(L);
         // Rank 2 reads rows of the others, so it needs all 64 heads.
         if (!lw.wq_b.valid() || lw.attn_sharded_in_pack || lw.wq_b.rows != kNumHeads * kHeadDim || lw.wq_b.cols != kQLoraRank ||
-            (reinterpret_cast<uintptr_t>(lw.wq_b.weight) & 15u) != 0u || lw.q_norm.dtype != ds41::pack::DTYPE_BF16) {
+            (ds41::dense_one::bits(lw.wq_b.weight) & 15u) != 0u || lw.q_norm.dtype != ds41::pack::DTYPE_BF16) {
             off = "needs a pack with the whole wq_b on every rank";
         }
     }

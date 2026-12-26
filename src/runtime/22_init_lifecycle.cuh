@@ -2371,6 +2371,7 @@ bool Ds41Tp4Runtime::init(
     if (!start_draft_experts(err_out) ||
         !init_nvme_offload(err_out) ||
         !init_l20_ckpt(err_out) ||
+        !dense_complete(err_out) ||
         !check_cuda(cudaStreamSynchronize(stream_), "Ds41Tp4Runtime::init final sync", err_out)) {
         destroy();
         return false;

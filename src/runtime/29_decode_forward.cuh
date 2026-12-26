@@ -4978,8 +4978,8 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
                     const uint8_t* p2_fp8 = sc_p2[s] + sc_l.act_fp8_off;
                     const uint8_t* p2_sc  = sc_p2[s] + sc_l.act_scale_off;
                     if ((I_shared & 63) == 0 && (H & 63) == 0 &&
-                        ((reinterpret_cast<uintptr_t>(lw.shared_w1.weight) & 15u) == 0u) &&
-                        ((reinterpret_cast<uintptr_t>(lw.shared_w3.weight) & 15u) == 0u)) {
+                        ((ds41::dense_one::bits(lw.shared_w1.weight) & 15u) == 0u) &&
+                        ((ds41::dense_one::bits(lw.shared_w3.weight) & 15u) == 0u)) {
                         if (env_prefill_attn_opt() &&
                             (((reinterpret_cast<uintptr_t>(p2_sc) | reinterpret_cast<uintptr_t>(lw.shared_w1.scale) |
                                reinterpret_cast<uintptr_t>(lw.shared_w3.scale)) & 1u) == 0u)) {

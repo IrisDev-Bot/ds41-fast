@@ -395,6 +395,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                              cfg->rank, cfg->pack_path);
                 return DS41_ERR_INVALID_ARG;
             }
+            eng->dense_store.loaded();
             const auto& hdr = eng->vmm_loader.header();
             if (hdr.rank != cfg->rank || hdr.world_size != cfg->world_size) {
                 std::fprintf(stderr,

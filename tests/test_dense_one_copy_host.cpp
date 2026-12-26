@@ -138,6 +138,21 @@ void test_store_and_pointers() {
     CHECK(s->find(0, one::kWqB) && !s->find(0, one::kWqB)->raw && s->raw_bytes() == sum - small[0].data_nbytes);
     s->stays_raw(5, one::kWoA, buffer);
     CHECK(v->weight[5][one::kWoA] == buffer && !v->packed[5][one::kWoA] && !s->find(5, one::kWoA)->raw);
+    s->gone(5, one::kWoA);
+    CHECK(!one::is_set(v->weight[5][one::kWoA]) && !v->packed[5][one::kWoA]);
+    s->loaded(); // the same matrices are still there
+    CHECK(s->find(0, one::kWqB) && s->find(5, one::kWoA));
+
+    // A pack with a part of a layer: the binding skips the layer, so nobody would ever place its matrix.
+    {
+        auto p = std::make_unique<one::HostStore>();
+        CHECK(!p->unconnected().valid());
+        const auto stray = entry("layers.5.attn.wo_a.weight", 8192u, 4096u);
+        p->absorb(stray, 0u, std::vector<uint8_t>(4096u).data(), 4096u);
+        CHECK(p->unconnected().layer == 5 && p->unconnected().kind == one::kWoA); // also not whole
+        p->connect(5, one::kWoA, {&v->weight[5][one::kWoA], &v->packed[5][one::kWoA]});
+        CHECK(p->unconnected().valid() && !p->find(5, one::kWoA));
+    }
 
     // Two nodes keep their own heads of the decoder layers.
     for (const int rank : {0, 1}) {

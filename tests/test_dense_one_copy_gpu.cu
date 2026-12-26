@@ -4,19 +4,50 @@
 //
 //   unpack   every byte of a matrix that is packed and unpacked again, without gaps and with a longer row (one half of
 //            wo_b next to the other). Nothing outside of the rows changes.
-//   rows     the packed kernels of a decode step against the kernels that a prompt of up to 48 rows takes. They must give
-//            the same bytes, or such a prompt may not use them.
+//   rows     the packed kernels of a decode step against the prefill kernels, for the 1 to 48 rows of one call and with the
+//            flags that prefill uses. They must give the same bytes, or prefill may not use them.
+//   order    a recorded graph that unpacks three layers is replayed again and again. In between another stream and the same
+//            one unpack and read other layers. Every reader must find its own layer.
+//   start    a matrix that fails its check stops the start, also if the draft model packs afterwards. If one half of a
+//            matrix does not pack, the other half does not stay packed either.
 //
-// Both with the whole matrices of one node and with the half that each of two nodes reads.
+// The first two with the whole matrices of one node and with the half that each of two nodes reads.
 // dense8.bin holds, layer after layer, wq_b, wo_a, wo_b and shared W2, weights then scales, in the shape of one node.
 // The launchers are the shipped ones: the test compiles the part of the runtime that has them.
 // Exit code: 0 all bytes equal, 1 a difference, 2 a CUDA error, 3 no weights.
-#define DS41_TP4_RUNTIME_LINEAR_ONLY
-#include "../src/ds41_tp4_runtime.cu"
+#include "ds41_tp4_runtime.hpp"
+#include "ds41_cuda_primitives.cuh"
+#include "ds41_csa2_prefill_prune.cuh"
+#include "ds41_dense_one_copy.cuh"
+#include "ds41_hfd_fastweights_cuda.cuh"
+#include "ds41_prefill_attn_opt.cuh"
+#include "ds41_prefill_cqsp64_enc.cuh"
+#include "ds41_prefill_mhc_direct_ag.cuh"
+#include "ds41_prefill_superbatch.cuh"
+#include "ds41_z2b_mxfp8_cuda.cuh"
+#include "ds41_z2b_runtime_bridge.cuh"
+
+#include <cublasLt.h>
+#include <dlfcn.h>
+#include <sstream>
+#define DS41_TP4_RUNTIME_TU 1
+namespace ds41::runtime {
+namespace {
+#include "../src/runtime/01_device_primitives.cuh"
+#include "../src/runtime/02_env_flags.cuh"
+#include "../src/runtime/03_device_mem_mma.cuh"
+#include "ds41_prefill_opt.cuh"
+inline bool prefill_cublaslt_allowed() { return false; } // part 04, for wide prompts
+#include "../src/runtime/06_norm_rope_quant.cuh"
+#include "../src/runtime/07_linear_mxfp8.cuh"
+} // namespace
+} // namespace ds41::runtime
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <iterator>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -119,7 +150,7 @@ Bytes read(const std::vector<Out>& outs, int m) {
 
 struct Four { Matrix qb, oa, ob, w2; };
 
-int compared = 0, refused = 0;
+int compared = 0;
 
 // `heads`: 64 on one node, 32 on each of two.
 void rows(int layer, int heads, const Four& f) {
@@ -149,7 +180,8 @@ void rows(int layer, int heads, const Four& f) {
             if (const cudaError_t e = packed(); e != cudaSuccess) {
                 if (e != cudaErrorNotSupported) GPU(e);
                 (void)cudaGetLastError();
-                ++refused;
+                ++bad;
+                std::printf("[FAIL] %s, %d heads, layer %d, %d rows: no packed kernel takes it\n", name, heads, layer, m);
                 return;
             }
             const Bytes got = read(outs, m);
@@ -158,7 +190,7 @@ void rows(int layer, int heads, const Four& f) {
             ++compared;
             if (d) { ++bad; std::printf("[FAIL] %s, %d heads, layer %d, %d rows: %zu of %zu bytes differ from prefill\n", name, heads, layer, m, d, got.size()); }
         };
-        const bool pdl = m <= 16;
+        constexpr bool pdl = false; // as packed_prefill
         compare("wq_b", {{oq.p, size_t(heads) * kHeadDim * 2}},
             [&] { return ds41::prefill_attn_opt::launch_prefill_wq_b_rope_fused(aq.p, saq.p, f.qb.w.p, f.qb.sw.p, oq.p, pos.p, freq.p, m, heads * kHeadDim, Q, 0, s); },
             [&] { return z2b::launch_z2b_rope_bf16_decode<kHeadDim>(aq.p, saq.p, f.qb.z.view, oq.p, m, pos.p, freq.p, pdl, true, s); });
@@ -170,8 +202,191 @@ void rows(int layer, int heads, const Four& f) {
             [&] { z2b::Z2bDecodeLaunchConfig cfg{}; cfg.enable_pdl = pdl; return z2b::launch_linear_z2b_mxfp8_decode(ab.p, sab.p, f.ob.z.view, fo.p, m, cfg, s); });
         compare("shared W2", {{fo.p, size_t(H) * 4}},
             [&] { return launch_linear_fp8_prequant(a2.p, sa2.p, f.w2.raw(), fo.p, false, m, H, f.w2.cols, 0, 0, s, 1, 0, 0, 0, 0, 0, nullptr, nullptr, false, true); },
-            [&] { return z2b::launch_z2b_shared_w2_decode(a2.p, sa2.p, f.w2.z.view, fo.p, m, pdl, true, nullptr, nullptr, {}, s); });
+            [&] { return z2b::launch_z2b_shared_w2_decode(a2.p, sa2.p, f.w2.z.view, fo.p, m, pdl, ds41::decode_fused::decode_tide_enabled(), nullptr, nullptr, {}, s); });
     }
+}
+
+// ---- order ---------------------------------------------------------------------------------------------------------
+// Holds the stream back, so that a kernel on another one overtakes it if nothing makes that one wait.
+__global__ void spin(uint32_t us) {
+    const uint64_t end = clock64() + uint64_t(us) * 2000u;
+    while (clock64() < end) {}
+}
+
+void order(const Four& a, const Four& b, const Four& b0, const Four& b1) {
+    const auto kinds = [](const Four& f) { return std::array<const Matrix*, one::kKinds>{&f.qb, &f.oa, &f.ob, &f.w2}; };
+    one::Layout l{};
+    for (int k = 0; k < one::kKinds; ++k) { l.at[size_t(k)] = l.bytes; l.bytes += kinds(a)[size_t(k)]->hw.size(); }
+    one::Unpacker u;
+    GPU(u.init(l));
+    std::array<std::array<const uint8_t*, one::kKinds>, 3> want{}; // layer 0: a. Layer 1: b. Layer 2: b from two halves.
+    for (int k = 0; k < one::kKinds; ++k) {
+        const size_t  i  = size_t(k);
+        const Matrix &ma = *kinds(a)[i], &mb = *kinds(b)[i], &h0 = *kinds(b0)[i], &h1 = *kinds(b1)[i];
+        const auto    whole = [](const Matrix& m) { one::Packed p{}; p.block[0].view = m.z.view; p.n = 1; p.row_bytes = uint32_t(m.cols); return p; };
+        u.packed[0][i] = whole(ma);
+        u.packed[1][i] = whole(mb);
+        one::Packed two{};
+        two.block[0].view = h0.z.view;
+        two.block[1]      = {h1.z.view, h1.cols == mb.cols ? h0.hw.size() : size_t(h0.cols)};
+        two.n             = 2;
+        two.row_bytes     = uint32_t(mb.cols);
+        u.packed[2][i]    = two;
+        want[0][i] = ma.w.p;
+        want[1][i] = want[2][i] = mb.w.p;
+    }
+    cudaStream_t side{};
+    cudaEvent_t  join{};
+    GPU(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
+    GPU(cudaEventCreateWithFlags(&join, cudaEventDisableTiming));
+    Buf<uint32_t> wrong(1);
+    GPU(cudaMemset(wrong.p, 0, 4));
+    int reads = 0;
+    const auto use = [&](int layer, int group, cudaStream_t st) {
+        GPU(u.need(layer, group, st));
+        spin<<<1, 1, 0, st>>>(700);
+        for (int k = 0; k < one::kKinds; ++k) {
+            if (one::group_of(k) != group) continue;
+            const Matrix& m = *kinds(a)[size_t(k)];
+            one::count_differences_kernel<<<1024, 256, 0, st>>>(reinterpret_cast<const uint4*>(u.place(k)), uint32_t(m.cols) / 16u,
+                reinterpret_cast<const uint4*>(want[size_t(layer)][size_t(k)]), uint32_t(m.cols) / 16u, uint32_t(m.rows), wrong.p);
+        }
+        GPU(cudaGetLastError());
+        u.launched(group, st);
+        ++reads;
+    };
+    cudaGraph_t     g{};
+    cudaGraphExec_t e{};
+    GPU(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
+    for (int L = 0; L < 3; ++L) for (int group = 0; group < one::kGroups; ++group) use(L, group, s);
+    GPU(cudaStreamEndCapture(s, &g));
+    GPU(cudaGraphInstantiate(&e, g, 0));
+    std::mt19937 rng(2027);
+    for (int round = 0; round < 40; ++round) {
+        const int before = int(rng() % 4u);
+        for (int i = 0; i < before; ++i) use(int(rng() % 3u), int(rng() % 2u), rng() % 2u ? side : s);
+        GPU(cudaEventRecord(join, side)); // the runtime joins its side stream before every graph
+        GPU(cudaStreamWaitEvent(s, join, 0));
+        GPU(cudaGraphLaunch(e, s));
+        u.graph_ran(s);
+        // A decode pass in between. The replay leaves layer 2 behind, and the next reader may be on the other stream.
+        use(int(rng() % 3u), int(rng() % 2u), rng() % 4u ? side : s);
+    }
+    GPU(cudaStreamSynchronize(s));
+    GPU(cudaStreamSynchronize(side));
+    uint32_t n = 0;
+    GPU(cudaMemcpy(&n, wrong.p, 4, cudaMemcpyDeviceToHost));
+    if (n) { ++bad; std::printf("[FAIL] order: %u words of 16 bytes differ\n", n); }
+    std::printf("order: 40 replays of a graph with 6 unpackings, %d reads in between, %u wrong words\n", reads - 6, n);
+    GPU(cudaGraphExecDestroy(e));
+    GPU(cudaGraphDestroy(g));
+    GPU(cudaEventDestroy(join));
+    GPU(cudaStreamDestroy(side));
+}
+
+// ---- start ---------------------------------------------------------------------------------------------------------
+struct Model {
+    int                         world, own;
+    std::array<LayerWeights, 2> layers{};
+    Ds41DsparkWeights           draft{};
+    int  rank() const { return own; }
+    int  world_size() const { return world; }
+    bool has_layer(int L) const { return L < 2; }
+    bool has_dspark() const { return true; }
+    const LayerWeights&      layer(int L) const { return layers[size_t(L)]; }
+    const Ds41DsparkWeights& dspark() const { return draft; }
+};
+struct Loaded final : z2b::HostWeights {
+    const Four* f[2];
+    int         stop; // the call that finds a difference
+    struct Seen { int layer; z2b::Z2bMatrixKind kind; z2b::Z2bView view; };
+    std::vector<Seen> seen;
+    Loaded(const Four& a, const Four& b, int stop_at) : f{&a, &b}, stop(stop_at) { seen.reserve(64); }
+    const Matrix& of(int L, z2b::Z2bMatrixKind k) const noexcept {
+        const Four& x = *f[L];
+        return k == z2b::Z2bMatrixKind::WqB ? x.qb : k == z2b::Z2bMatrixKind::WoA ? x.oa : k == z2b::Z2bMatrixKind::WoB ? x.ob : x.w2;
+    }
+    Raw raw(int L, z2b::Z2bMatrixKind k) const noexcept override {
+        if (k == z2b::Z2bMatrixKind::IdxWqB) return {};
+        return {of(L, k).hw.data(), uint32_t(of(L, k).rows), uint32_t(of(L, k).cols)};
+    }
+    bool packed(int L, z2b::Z2bMatrixKind k, uint64_t, const z2b::Z2bView& v, const uint8_t*, cudaStream_t) noexcept override {
+        if (int(seen.size()) == stop) return false;
+        seen.push_back({L, k, v});
+        return true;
+    }
+};
+
+void start(const Four& a, const Four& b) {
+    const Four* const of[2] = {&a, &b};
+    struct { int start_layer = 0, end_layer = 2; } cfg;
+    z2b::Z2bRuntimeConfig z{};
+    z.min_free_ram_mib = 1024u;
+    const auto check = [&](bool ok, const char* what, int stop) {
+        if (!ok) { ++bad; std::printf("[FAIL] start: %s (difference at matrix %d)\n", what, stop); }
+    };
+    const auto model = [&](int world, int rank) {
+        Model m{world, rank};
+        for (int L = 0; L < 2; ++L) {
+            LayerWeights& lw = m.layers[size_t(L)];
+            lw.bound     = true;
+            lw.wq_b      = of[L]->qb.raw();
+            lw.wo_a      = of[L]->oa.raw();
+            lw.wo_b      = of[L]->ob.raw();
+            lw.shared_w2 = of[L]->w2.raw();
+            lw.shared_w1 = lw.shared_w2;
+            std::swap(lw.shared_w1.rows, lw.shared_w1.cols);
+            for (Fp8WeightView* v : {&lw.wq_b, &lw.wo_a, &lw.wo_b, &lw.shared_w2}) { v->weight = nullptr; v->packed_only = true; }
+        }
+        m.draft.bound = true;
+        m.draft.num_layers = 1;
+        auto& d = m.draft.layers[0];
+        d.bound = true;
+        d.wq_b  = a.qb.raw();
+        d.wo_a  = a.oa.raw();
+        d.wo_b  = a.ob.raw();
+        return m;
+    };
+    const auto init = [&](z2b::RuntimeBridge& zb, const Model& m, Loaded& h) {
+        return zb.init_from_runtime_weights(m, cfg, H, kIndexHeads * kIndexHeadDim, Q, [](int) noexcept { return false; }, s, z, &h);
+    };
+    for (const int stop : {-1, 0, 3, 7}) {
+        const Model m = model(1, 0);
+        Loaded      h(a, b, stop);
+        z2b::RuntimeBridge zb;
+        const bool ok = init(zb, m, h);
+        check(ok == (stop < 0), stop < 0 ? "all matrices are good, but it fails" : "a matrix differs, but the start goes on", stop);
+        if (stop < 0) check(h.seen.size() == 8u && zb.dspark_active(), "not all matrices are packed", stop);
+        for (const auto& x : h.seen) check(zb.holds(x.view) == ok, ok ? "a packed matrix is gone" : "a failed start keeps a matrix", stop);
+    }
+    // Two nodes, and a limit between the two halves of one matrix: its first half packs, the second does not.
+    int split = 0;
+    for (const auto kind : {z2b::Z2bMatrixKind::WqB, z2b::Z2bMatrixKind::WoA, z2b::Z2bMatrixKind::WoB}) {
+        double ratio[2];
+        for (const int half : {0, 1}) {
+            const Matrix& w  = Loaded(a, b, -1).of(0, kind);
+            const bool    ob = kind == z2b::Z2bMatrixKind::WoB;
+            Matrix        x(ob ? w.rows : w.rows / 2, ob ? w.cols / 2 : w.cols);
+            x.cut(w, ob ? 0 : half * x.rows, ob ? half * x.cols : 0);
+            ratio[half] = double(x.z.bytes) / double(x.hw.size() + x.hs.size());
+        }
+        z.max_size_ratio = (ratio[0] + ratio[1]) / 2;
+        const Model m = model(2, ratio[0] < ratio[1] ? 0 : 1);
+        Loaded      h(a, b, -1);
+        z2b::RuntimeBridge zb;
+        const bool ok = init(zb, m, h);
+        size_t held = 0;
+        for (size_t i = 0; i < h.seen.size(); ++i) {
+            const auto& x = h.seen[i];
+            const bool  own_only = std::count_if(h.seen.begin(), h.seen.end(), [&](const auto& y) { return y.layer == x.layer && y.kind == x.kind; }) == 1;
+            split += own_only;
+            held  += ok && !own_only;
+            check(zb.holds(x.view) == (ok && !own_only), own_only ? "one half stays packed next to a raw matrix" : "a packed matrix is gone", -1);
+        }
+        check(!ok || held > 0u, "active without a matrix", -1);
+    }
+    check(split > 0, "no matrix had only one half that packs", -1);
+    std::printf("start: 4 starts of one node, 3 of two nodes, %d halves taken back\n", split);
 }
 
 int run(int argc, char** argv) {
@@ -182,18 +397,31 @@ int run(int argc, char** argv) {
         if (o == "--weights") file = argv[i + 1]; else if (o == "--copies") copies = std::atoi(argv[i + 1]);
         else { std::fprintf(stderr, "unknown %s\n", o.c_str()); return 3; }
     }
-    FILE* f = file ? std::fopen(file, "rb") : nullptr;
-    if (!f) { std::fprintf(stderr, "--weights <dense8.bin>\n"); return 3; }
+    FILE* f = file && copies >= 2 ? std::fopen(file, "rb") : nullptr;
+    if (!f) { std::fprintf(stderr, "--weights <dense8.bin> [--copies 2..8]\n"); return 3; }
     GPU(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
     Four whole{{64 * kHeadDim, Q}, {8 * OR, GK}, {H, 8 * OR}, {H, kMoeInterSize}};
     Four half{{32 * kHeadDim, Q}, {4 * OR, GK}, {H, 4 * OR}, {H, kMoeInterSize / 2}};
+    const auto cut = [](Four& h, const Four& w, int n) { // the half of node n
+        h.qb.cut(w.qb, n * h.qb.rows, 0);
+        h.oa.cut(w.oa, n * h.oa.rows, 0);
+        h.ob.cut(w.ob, 0, n * h.ob.cols);
+        h.w2.cut(w.w2, 0, n * h.w2.cols);
+    };
+    {
+        Four first{{64 * kHeadDim, Q}, {8 * OR, GK}, {H, 8 * OR}, {H, kMoeInterSize}};
+        Four other{{32 * kHeadDim, Q}, {4 * OR, GK}, {H, 4 * OR}, {H, kMoeInterSize / 2}};
+        for (Four* x : {&first, &whole}) for (Matrix* m : {&x->qb, &x->oa, &x->ob, &x->w2}) m->read(f);
+        cut(half, whole, 0);
+        cut(other, whole, 1);
+        order(first, whole, half, other);
+        start(first, whole);
+        std::fflush(stdout);
+        std::rewind(f);
+    }
     for (int c = 0; c < copies; ++c) {
         for (Matrix* m : {&whole.qb, &whole.oa, &whole.ob, &whole.w2}) m->read(f);
-        const int n = c & 1; // the half of node n
-        half.qb.cut(whole.qb, n * half.qb.rows, 0);
-        half.oa.cut(whole.oa, n * half.oa.rows, 0);
-        half.ob.cut(whole.ob, 0, n * half.ob.cols);
-        half.w2.cut(whole.w2, 0, n * half.w2.cols);
+        cut(half, whole, c & 1);
         for (const Four* x : {&whole, &half}) {
             unpack("wq_b", c, x->qb); unpack("wo_a", c, x->oa); unpack("wo_b", c, x->ob); unpack("shared W2", c, x->w2);
         }
@@ -203,7 +431,8 @@ int run(int argc, char** argv) {
         std::fflush(stdout);
     }
     std::fclose(f);
-    std::printf("%s: %d matrices unpacked in 3 ways, %d comparisons with the prefill kernels, %d refused\n", bad ? "FAIL" : "PASS", copies * 8, compared, refused);
+    if (compared != copies * 2 * 4 * int(std::size(kRows))) { ++bad; std::printf("[FAIL] only %d comparisons\n", compared); }
+    std::printf("%s: %d matrices unpacked in 3 ways, %d comparisons with the prefill kernels\n", bad ? "FAIL" : "PASS", copies * 8, compared);
     return bad ? 1 : 0;
 }
 } // namespace ds41::runtime::one_copy_test

@@ -39,8 +39,8 @@ bool Ds41Tp4Runtime::l2pf_w2_will_fire(int layer_id, const LayerWeights& lw, int
         env_decode_fused() && env_tc_decode_gemv() && (M >= 1 && M <= 128) &&
         ((qr_local & 7) == 0) && ((kv_local & 7) == 0) && ((kHiddenSize & 31) == 0) &&
         (lw.wq_a.cols == kHiddenSize) && (lw.wkv.cols == kHiddenSize) &&
-        ((reinterpret_cast<uintptr_t>(lw.wq_a.weight) & 15u) == 0u) &&
-        ((reinterpret_cast<uintptr_t>(lw.wkv.weight) & 15u) == 0u);
+        ((ds41::dense_one::bits(lw.wq_a.weight) & 15u) == 0u) &&
+        ((ds41::dense_one::bits(lw.wkv.weight) & 15u) == 0u);
     const bool p12_qkv_post_norms_ok =
         env_decode_fused() && lw.q_norm.dtype == ds41::pack::DTYPE_BF16;
     const bool use_direct_mr_qkv =
@@ -403,7 +403,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
             use_p13d_gemm(M_sp, M) && (M_sp > 0) &&
             ((kQLoraRank & 127) == 0) && ((kHeadDim & 127) == 0) && ((kHiddenSize & 63) == 0) &&
             (lw.wq_a.cols == kHiddenSize) && (lw.wkv.cols == kHiddenSize) &&
-            (((reinterpret_cast<uintptr_t>(lw.wq_a.weight) | reinterpret_cast<uintptr_t>(lw.wkv.weight)) & 15u) == 0u) &&
+            (((ds41::dense_one::bits(lw.wq_a.weight) | ds41::dense_one::bits(lw.wkv.weight)) & 15u) == 0u) &&
             (((reinterpret_cast<uintptr_t>(sc_sp) | reinterpret_cast<uintptr_t>(lw.wq_a.scale) |
                reinterpret_cast<uintptr_t>(lw.wkv.scale)) & 1u) == 0u);
         if (M_sp > 0) {
@@ -513,14 +513,14 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                 const int32_t* pos_wqb_cq = use_dec_cqsp64
                     ? (d_c4_pos_sp_ + delta_sp_r)
                     : (d_positions_ + sp_ro);
-                const Fp8WeightView& cq_wq_b = lw.wq_b.packed_only ? lw.wq_b : enc_cqsp64_layers_[static_cast<size_t>(layer_id)].wq_b;
+                const Fp8WeightView& cq_wq_b = lw.attn_sharded_in_pack ? enc_cqsp64_layers_[static_cast<size_t>(layer_id)].wq_b : lw.wq_b;
                 if (!raw_ready()) return false;
                 const int wqb_n = ds41::prefill_cqsp64::kCqsp64OFlatAllDim;
                 const bool p13d_wqb_cq_ok =
                     use_p13d_gemm(m_wqb_cq, M) &&
                     ((wqb_n & 127) == 0) && ((kQLoraRank & 63) == 0) && (kHeadDim == 512) &&
                     (cq_wq_b.cols == kQLoraRank) &&
-                    ((reinterpret_cast<uintptr_t>(cq_wq_b.weight) & 15u) == 0u) &&
+                    ((ds41::dense_one::bits(cq_wq_b.weight) & 15u) == 0u) &&
                     (((reinterpret_cast<uintptr_t>(qr_sc_cq) | reinterpret_cast<uintptr_t>(cq_wq_b.scale)) & 1u) == 0u);
                 rope_in_flash = p13d_wqb_cq_ok &&
                     dense_p::try_wq_b_no_rope(dense, qr_fp8_cq, qr_sc_cq, cq_wq_b.weight, cq_wq_b.scale, d_q_local_,
@@ -697,7 +697,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                 use_p13d_gemm(wqb_m, M) &&
                 (((H_local * kHeadDim) & 127) == 0) && ((kQLoraRank & 63) == 0) && (kHeadDim == 512) &&
                 (lw.wq_b.cols == kQLoraRank) && ((wqb_row_off & 31) == 0) &&
-                ((reinterpret_cast<uintptr_t>(lw.wq_b.weight) & 15u) == 0u) &&
+                ((ds41::dense_one::bits(lw.wq_b.weight) & 15u) == 0u) &&
                 (((reinterpret_cast<uintptr_t>(d_act_scale_) | reinterpret_cast<uintptr_t>(lw.wq_b.scale)) & 1u) == 0u);
             rope_in_flash = p13d_wqb_sp_ok &&
                 dense_p::try_wq_b_no_rope(dense, d_act_fp8_, d_act_scale_, lw.wq_b.weight, lw.wq_b.scale, d_q_local_,
@@ -742,8 +742,8 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
             (!use_shard_qkv) && (!force_prefill_kernels) && (M_q == M) && (M >= 1 && M <= fused_max_m) && env_tc_decode_gemv() &&
             ((kQLoraRank & 31) == 0) && ((kHeadDim & 31) == 0) && ((kHiddenSize & 31) == 0) &&
             (lw.wq_a.cols == kHiddenSize) && (lw.wkv.cols == kHiddenSize) &&
-            ((reinterpret_cast<uintptr_t>(lw.wq_a.weight) & 15u) == 0u) &&
-            ((reinterpret_cast<uintptr_t>(lw.wkv.weight) & 15u) == 0u);
+            ((ds41::dense_one::bits(lw.wq_a.weight) & 15u) == 0u) &&
+            ((ds41::dense_one::bits(lw.wkv.weight) & 15u) == 0u);
         if (use_shard_qkv) {
             q_path |= p38a::Sharded;
             const auto qkv = ds41::sharded::qkv_shard(R, W); // 320 + 128 rows on each of four ranks
@@ -754,8 +754,8 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                 env_decode_fused() && env_tc_decode_gemv() && (M >= 1 && M <= fused_max_m) &&
                 ((qr_local & 7) == 0) && ((kv_local & 7) == 0) && ((kHiddenSize & 31) == 0) &&
                 (lw.wq_a.cols == kHiddenSize) && (lw.wkv.cols == kHiddenSize) &&
-                ((reinterpret_cast<uintptr_t>(lw.wq_a.weight) & 15u) == 0u) &&
-                ((reinterpret_cast<uintptr_t>(lw.wkv.weight) & 15u) == 0u);
+                ((ds41::dense_one::bits(lw.wq_a.weight) & 15u) == 0u) &&
+                ((ds41::dense_one::bits(lw.wkv.weight) & 15u) == 0u);
             const bool p12_qkv_post_norms_ok =
                 env_decode_fused() && lw.q_norm.dtype == ds41::pack::DTYPE_BF16;
             const bool use_direct_mr_qkv =
@@ -1006,7 +1006,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
             const bool p12_wqb_ok =
                 env_decode_fused() && env_tc_decode_gemv() && (M >= 1 && M <= fused_max_m) &&
                 (((H_local * kHeadDim) & 31) == 0) && (lw.wq_b.cols == kQLoraRank) &&
-                ((reinterpret_cast<uintptr_t>(lw.wq_b.weight) & 15u) == 0u);
+                ((ds41::dense_one::bits(lw.wq_b.weight) & 15u) == 0u);
             if (qtail_heads > 0) {
                 // Always the raw weights: a Z2B copy holds only the rows of its own rank.
                 if (!check_cuda(ds41::tp3_qtail::launch_wq_b_rope(
@@ -1104,7 +1104,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
             const bool p12_wqb_ok =
                 env_decode_fused() && env_tc_decode_gemv() && (M >= 1 && M <= fused_max_m) &&
                 (((H_local * kHeadDim) & 31) == 0) && (lw.wq_b.cols == kQLoraRank) &&
-                ((reinterpret_cast<uintptr_t>(lw.wq_b.weight) & 15u) == 0u);
+                ((ds41::dense_one::bits(lw.wq_b.weight) & 15u) == 0u);
             if (p12_wqb_ok) {
                 if (!sp_active && !force_prefill_kernels && M <= 48 && z2b_bridge_ &&
                     z2b_bridge_->try_launch_wq_b_rope(
@@ -1138,7 +1138,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
             (M_q == M) && use_p13d_gemm(M, M) &&
             ((kQLoraRank & 127) == 0) && ((kHeadDim & 127) == 0) && ((kHiddenSize & 63) == 0) &&
             (lw.wq_a.cols == kHiddenSize) && (lw.wkv.cols == kHiddenSize) &&
-            (((reinterpret_cast<uintptr_t>(lw.wq_a.weight) | reinterpret_cast<uintptr_t>(lw.wkv.weight)) & 15u) == 0u) &&
+            (((ds41::dense_one::bits(lw.wq_a.weight) | ds41::dense_one::bits(lw.wkv.weight)) & 15u) == 0u) &&
             (((reinterpret_cast<uintptr_t>(d_act_scale_) | reinterpret_cast<uintptr_t>(lw.wq_a.scale) |
                reinterpret_cast<uintptr_t>(lw.wkv.scale)) & 1u) == 0u);
         if (p13d_qkv_nonsp_ok) {
@@ -1216,7 +1216,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
             use_p13d_gemm(M_q, M) &&
             (((H_local * kHeadDim) & 127) == 0) && ((kQLoraRank & 63) == 0) && (kHeadDim == 512) &&
             (lw.wq_b.cols == kQLoraRank) && ((wqb_row_off & 31) == 0) &&
-            ((reinterpret_cast<uintptr_t>(lw.wq_b.weight) & 15u) == 0u) &&
+            ((ds41::dense_one::bits(lw.wq_b.weight) & 15u) == 0u) &&
             (((reinterpret_cast<uintptr_t>(d_act_scale_) | reinterpret_cast<uintptr_t>(lw.wq_b.scale)) & 1u) == 0u);
         rope_in_flash = !wqb_done && p13d_wqb_ok &&
             dense_p::try_wq_b_no_rope(dense, d_act_fp8_, d_act_scale_, lw.wq_b.weight, lw.wq_b.scale, d_q_local_,
@@ -1848,7 +1848,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                     (!force_prefill_kernels) && (M_q >= 1 && M_q <= 32) &&
                     env_decode_fused() && env_tc_decode_gemv() &&
                     (lw.idx_wq_b.cols == kQLoraRank) &&
-                    ((reinterpret_cast<uintptr_t>(lw.idx_wq_b.weight) & 15u) == 0u);
+                    ((ds41::dense_one::bits(lw.idx_wq_b.weight) & 15u) == 0u);
 
                 bool iq_qdq_done = false;
                 bool iw_done     = false;
@@ -2668,7 +2668,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
         // Local 8-group wo_a -> ZERO wo_a2a -> Local Canonical-4 wo_b (Persist2CTA, 125 TF)!
         const int m_wo_cq = use_dec_cqsp64 ? M_sp_q : M_sp;
         if (m_wo_cq > 0) {
-            const Fp8WeightView& cq_wo_a = lw.wo_a.packed_only ? lw.wo_a : enc_cqsp64_layers_[static_cast<size_t>(layer_id)].wo_a;
+            const Fp8WeightView& cq_wo_a = lw.attn_sharded_in_pack ? enc_cqsp64_layers_[static_cast<size_t>(layer_id)].wo_a : lw.wo_a;
             if (!raw_ready()) return false;
             constexpr int o_groups_all = ds41::prefill_cqsp64::kCqsp64OGroupsAll; // 8
             constexpr int o_mid_all    = ds41::prefill_cqsp64::kCqsp64OMidAllDim; // 8192
@@ -2698,7 +2698,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
             tp2_trace_stage(PfStage::WoA, layer_id);
             const bool wob_c4_ok =
                 (m_wo_cq >= 16) && (kHiddenSize == 5120) && (lw.wo_b.cols == 8192) &&
-                ((reinterpret_cast<uintptr_t>(lw.wo_b.weight) & 15u) == 0u) &&
+                ((ds41::dense_one::bits(lw.wo_b.weight) & 15u) == 0u) &&
                 (env_batch_invariant_exact() == 0 || M > 1024 || force_prefill_kernels);
             if (wob_c4_ok &&
                 dense_p::try_wo_b(dense, W, mid_fp8, mid_sc, lw.wo_b.weight, lw.wo_b.scale, d_sub_out_bf16_,
@@ -2750,7 +2750,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
         const bool fuse_woa_quant = ((M_q > 128) || force_prefill_kernels ||
                                      (!force_prefill_kernels && M_q >= 1 && M_q <= 128 && env_tc_decode_gemv())) &&
                                     ((kOLoraRank & 31) == 0) && ((o_mid_local_dim & 31) == 0) &&
-                                    ((reinterpret_cast<uintptr_t>(lw.wo_a.weight) & 15u) == 0u);
+                                    ((ds41::dense_one::bits(lw.wo_a.weight) & 15u) == 0u);
         const int a2a_stride = sp_cyclic4 ? M_sp_q_stride : M_sp_stride;
         const int a2a_m_sp   = sp_cyclic4 ? M_sp_q : M_sp;
         const int a2a_m_pad  = a2a_stride * 4;
@@ -2780,12 +2780,12 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                 (!force_prefill_kernels) && (!use_sp_wo_a2a) && (M_q >= 1) &&
                 env_decode_fused() && env_tc_decode_gemv() &&
                 ((kHiddenSize & 15) == 0) &&
-                ((reinterpret_cast<uintptr_t>(lw.wo_b.weight) & 15u) == 0u);
+                ((ds41::dense_one::bits(lw.wo_b.weight) & 15u) == 0u);
             const bool p15k_sp_wo_ok =
                 use_sp_wo_a2a && p13d_woa_ok &&
                 (!sp_cyclic4 || use_p13d_gemm(a2a_m_sp, M)) &&
                 (kHiddenSize == 5120) && (kOLoraRank == 1024) && (o_groups_local == 2) &&
-                (lw.wo_b.cols == 8192) && ((reinterpret_cast<uintptr_t>(lw.wo_b.weight) & 15u) == 0u);
+                (lw.wo_b.cols == 8192) && ((ds41::dense_one::bits(lw.wo_b.weight) & 15u) == 0u);
             const bool woa_done = packed_prefill && z2b_bridge_->try_launch_wo_a_fp8(
                 layer_id, d_act_fp8_, d_act_scale_, mid_fp8, mid_sc, M_q, kOLoraRank, 4096, o_groups_local, group_base * kOLoraRank,
                 /*enable_pdl=*/false, stream_);
@@ -2955,7 +2955,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                         const bool p15k_c4_wob_ok =
                             use_p13d_gemm(a2a_m_sp, M) &&
                             (kHiddenSize == 5120) && (lw.wo_b.cols == 8192) &&
-                            ((reinterpret_cast<uintptr_t>(lw.wo_b.weight) & 15u) == 0u);
+                            ((ds41::dense_one::bits(lw.wo_b.weight) & 15u) == 0u);
                         if (p15k_c4_wob_ok) {
                             if (!check_cuda(ds41::prefill_p15k::launch_p15k_wo_b_sp_a2a_64x128_k128(
                                     a2a_rx, lw.wo_b.weight, lw.wo_b.scale, d_sub_out_bf16_,
