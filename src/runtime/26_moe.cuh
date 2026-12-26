@@ -1266,7 +1266,10 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 ds41::decode_fused::decode_tide_enabled())) {
             // Z2B writes the same shared output and joins through ev_shared_done_.
             return cudaGetLastError();
-        } else if (p12_sh_w2_ok) {
+        }
+        DenseRaw raw(*this, layer_id, ds41::dense_one::kShared);
+        if (const cudaError_t st = raw.need(sh_stream); st != cudaSuccess) return st;
+        if (p12_sh_w2_ok) {
             return ds41::decode_fused::launch_shared_w2_p12(
                 d_shared_act_fp8_, d_shared_act_sc_,
                 lw.shared_w2.weight, lw.shared_w2.scale,
@@ -1364,6 +1367,13 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             }
             if ((serr = cudaGetLastError()) != cudaSuccess) return serr;
             tp2_trace_stage(PfStage::SharedW1W3, layer_id);
+            if (dense_one_ && force_prefill_kernels && !sp_active && M <= ds41::dense_one::kPackedPrefillRows &&
+                z2b_bridge_->try_launch_shared_w2(layer_id, d_shared_act_fp8_, d_shared_act_sc_, d_shared_out_, M, H, I_shared, sh_stream,
+                                                  {}, /*enable_pdl=*/false, ds41::decode_fused::decode_tide_enabled())) {
+                return cudaGetLastError();
+            }
+            DenseRaw raw(*this, layer_id, ds41::dense_one::kShared);
+            if ((serr = raw.need(sh_stream)) != cudaSuccess) return serr;
             return launch_linear_fp8_prequant(d_shared_act_fp8_, d_shared_act_sc_, lw.shared_w2, d_shared_out_, false,
                                               M, H, I_shared, 0, 0, sh_stream,
                                               1, 0, 0, 0, 0, 0, nullptr, nullptr, false, force_prefill_kernels);
@@ -1378,6 +1388,8 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             rt_shared_swiglu_clamp_bf16_kernel<<<(tot_s + 255) / 256, 256, 0, sh_stream>>>(
                 d_shared_gate_, d_shared_up_, d_shared_act_, tot_s);
             if ((serr = cudaGetLastError()) != cudaSuccess) return serr;
+            DenseRaw raw(*this, layer_id, ds41::dense_one::kShared);
+            if ((serr = raw.need(sh_stream)) != cudaSuccess) return serr;
             return launch_linear_fp8(d_shared_act_, d_shared_act_fp8_, d_shared_act_sc_, lw.shared_w2, d_shared_out_, false,
                                      M, H, I_shared, 0, 0, sh_stream);
         }
@@ -2070,7 +2082,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                         next_lid, M, wqb_rows, next_lw.wq_b.cols, wqb_off, z2b_ptr, z2b_bytes)) {
                     p1 = z2b_ptr;
                     b1 = std::min<size_t>(z2b_bytes, 8ULL * 1024 * 1024);
-                } else {
+                } else if (!next_lw.wq_b.packed_only) {
                     p1 = next_lw.wq_b.weight + static_cast<size_t>(wqb_off) * next_lw.wq_b.cols;
                     b1 = std::min<size_t>(static_cast<size_t>(wqb_rows) * next_lw.wq_b.cols, 8ULL * 1024 * 1024);
                 }
@@ -2148,6 +2160,8 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
     }
 
     if (use_a4_c4_prefill || one_w2) {
+        DenseRaw raw(*this, layer_id, ds41::dense_one::kShared); // the bands below run W2 of the shared expert on stream_
+        if (!check_cuda(raw.need(stream_), "unpack the shared expert", err_out)) return false;
         // Pass 6D: L2-Hot Per-Band Shared W2!
         // When fused shared W1+W3 runs at prefill M >= 256, run ONLY shared W1+W3+SwiGLU+Quant
         // into d_shared_act_fp8_/sc_ (4.7 MB) here, then run shared W2 PER-BAND directly into

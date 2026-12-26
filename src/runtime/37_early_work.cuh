@@ -406,7 +406,7 @@ bool Ds41Tp4Runtime::start_seam_prefetch(std::string* err_out) {
     ew::PfSpan s[3];
     if (lw.wq_a.valid() && lw.wq_a.rows == kQLoraRank) s[0] = shard_span(lw.wq_a, ds41::tp::q_lora_range(R, W));
     if (lw.wkv.valid() && lw.wkv.rows == kHeadDim) s[1] = shard_span(lw.wkv, ds41::tp::kv_latent_range(R, W));
-    if (lw.wq_b.valid() && off_b + rows_b <= lw.wq_b.rows)
+    if (lw.wq_b.valid() && !lw.wq_b.packed_only && off_b + rows_b <= lw.wq_b.rows)
         s[2] = ew::pf_span(lw.wq_b.weight, off_b, rows_b, lw.wq_b.cols, SIZE_MAX);
     return start_early_prefetch(s, err_out);
 }

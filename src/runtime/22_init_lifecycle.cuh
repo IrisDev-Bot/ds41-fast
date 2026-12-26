@@ -2231,12 +2231,18 @@ bool Ds41Tp4Runtime::init(
         std::fprintf(stderr, "[ds41_tp4] rank=%d single-batch prefill attention above layer %d: %s\n", weights_->rank(),
                      kNumEncoderLayers - 1, dec_cqsp64_enabled_ ? "CQSP-64" : "by heads");
     }
+    if (!init_dense_one_copy(err_out)) {
+        destroy();
+        return false;
+    }
     // Pass 9C: Pre-warm cuBLASLt handle, SFB swizzle cache, and heuristics once at boot
     // (eliminates the +890-1,000 ms cold first-prefill stall!).
+    if (dense_one_) dense_one_->show_all(true);
     if (!prewarm_prefill_cublaslt(err_out)) {
         destroy();
         return false;
     }
+    if (dense_one_) dense_one_->show_all(false);
     // Pass 41F audit fix: pre-build inline W2 scale tables once at boot (strictly
     // outside CUDA Graph capture so M=7 graph capture never hits cudaMalloc!).
     if (ds41::decode_moe_lpt::inline_w2_enabled() && !weights_->nvme_offload_active()) {
@@ -2254,7 +2260,7 @@ bool Ds41Tp4Runtime::init(
     // & runs zero-scratch GPU 0-bit-diff round-trip verification; falls back to raw FP8 on any error).
     // With NVMe offload (W <= 2) Z2B defaults OFF (reclaiming ~7.6 GiB for expert residency) unless
     // explicitly enabled via DS41_Z2B_MXFP8=1.
-    if (!weights_->nvme_offload_active() || ds41::tp2_budget::env_z2b_mxfp8_for_world(weights_->world_size())) {
+    if (!dense_one_ && (!weights_->nvme_offload_active() || ds41::tp2_budget::env_z2b_mxfp8_for_world(weights_->world_size()))) {
         const auto zcfg = ds41::z2b::Z2bRuntimeConfig::from_env(min_free_ram_mib_);
         auto* zb = new ds41::z2b::RuntimeBridge();
         if (zb->init_from_runtime_weights(
@@ -4776,6 +4782,8 @@ void Ds41Tp4Runtime::destroy() {
         }
         z2b_bridge_ = nullptr;
     }
+    if (preserve_gpu_bufs) (void)dense_one_.release();
+    dense_one_.reset();
     if (hfd_bank_) {
         if (!preserve_gpu_bufs) {
             hfd_bank_->destroy();

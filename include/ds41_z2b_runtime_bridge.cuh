@@ -220,6 +220,16 @@ struct Z2bBridgeStats {
 
 #if defined(__CUDACC__)
 
+// DS41_DENSE_ONE_COPY: the raw weights are in host memory and are freed as soon as a matrix is packed.
+struct HostWeights {
+    virtual const uint8_t* raw(int layer, Z2bMatrixKind kind) const noexcept = 0; // null: not one of them, skip it
+    // Called for each packed matrix after its check. `d_raw`: its raw weights on the GPU, until the call returns.
+    virtual bool packed(int layer, Z2bMatrixKind kind, const Z2bView& view, const uint8_t* d_raw, cudaStream_t stream) noexcept = 0;
+
+protected:
+    ~HostWeights() = default;
+};
+
 // Self-contained GPU runtime bridge owned by Ds41Tp4Runtime.
 struct RuntimeBridge {
     static constexpr uint32_t kWoaScratchMaxM    = kZ2bWoaMaxM;
@@ -266,6 +276,7 @@ struct RuntimeBridge {
         uint32_t       src_cols      = 0u;  // full matrix row stride (>= K)
         uint32_t       row_off       = 0u;  // row slice offset (multiple of 32)
         uint32_t       col_off       = 0u;  // column slice offset (multiple of 32)
+        const uint8_t* h_weight      = nullptr; // in place of d_weight: N x K bytes in host memory
     };
 
     RuntimeBridge() = default;
@@ -371,7 +382,7 @@ struct RuntimeBridge {
 
     static bool source_eligible(const InitSource& src, bool all_dense, bool selective = false) noexcept {
         if (!projection_enabled(src.kind, all_dense, selective)) return false;
-        if (!src.d_weight || !src.d_scale) return false;
+        if ((!src.d_weight && !src.h_weight) || !src.d_scale) return false;
         if (!shape_ok(src.N, src.K, static_cast<uint32_t>(ScaleMode::Block32x32Raw8))) return false;
         if (src.src_cols < src.K || (src.src_cols & 31u) != 0u ||
             (src.col_off & 31u) != 0u || (src.row_off & 31u) != 0u) return false;
@@ -393,7 +404,8 @@ struct RuntimeBridge {
         int num_layers,
         int rank,
         cudaStream_t stream,
-        const Z2bRuntimeConfig& cfg = Z2bRuntimeConfig::from_env()
+        const Z2bRuntimeConfig& cfg = Z2bRuntimeConfig::from_env(),
+        HostWeights* host = nullptr
     ) noexcept {
         destroy();
         stats_ = Z2bBridgeStats{};
@@ -436,9 +448,10 @@ struct RuntimeBridge {
             const size_t est = (raw_b * 92u) / 100u + (32ULL << 20);
             return (est + (1ULL << 20) - 1ULL) >> 20;
         };
-        uint64_t need_mib = need_mib_for(est_raw_bytes);
+        // With `host` each matrix gives back more than its packed form takes.
+        uint64_t need_mib = need_mib_for(host ? 2u * max_w_bytes : est_raw_bytes);
         if (!ram_budget_allows(avail_mib, need_mib, cfg.min_free_ram_mib, cfg.headroom_mib)) {
-            if (eff_all_dense) {
+            if (eff_all_dense && !host) {
                 // Gracefully downgrade to Pass 15N selective subset (wo_b + shared_w2 + idx_wq_b)
                 const uint64_t need_all_mib = need_mib;
                 eff_all_dense = false;
@@ -497,7 +510,7 @@ struct RuntimeBridge {
         if (cudaMalloc(&d_err_cnt, sizeof(uint32_t)) != cudaSuccess) {
             return fail_closed("cudaMalloc d_err_cnt", -1, 0u);
         }
-        if (any_strided) {
+        if (any_strided || host) {
             if (cudaMalloc(&d_tmp_w, max_w_bytes) != cudaSuccess ||
                 cudaMalloc(&d_tmp_s, max_s_bytes) != cudaSuccess) {
                 return fail_closed("cudaMalloc strided verify scratch", -1, 0u);
@@ -537,12 +550,17 @@ struct RuntimeBridge {
             const size_t wb = static_cast<size_t>(src.N) * src.K;
             const size_t sb = raw_scale_byte_count(src.N, src.K, ScaleMode::Block32x32Raw8);
             const uint32_t kb_src = src.src_cols >> 5u;
-            const uint8_t* d_src_w = src.d_weight + static_cast<size_t>(src.row_off) * src.src_cols;
+            const uint8_t* d_src_w = src.h_weight ? d_tmp_w : src.d_weight + static_cast<size_t>(src.row_off) * src.src_cols;
             const uint8_t* d_src_s = src.d_scale  + static_cast<size_t>(src.row_off >> 5u) * kb_src;
             const bool is_strided  = (src.col_off != 0u) || (src.src_cols != src.K);
 
             cudaError_t st = cudaSuccess;
-            if (!is_strided) {
+            if (src.h_weight) { // whole matrices only
+                st = is_strided ? cudaErrorInvalidValue : cudaMemcpyAsync(d_tmp_w, src.h_weight, wb, cudaMemcpyHostToDevice, stream);
+                if (st == cudaSuccess) {
+                    st = cudaMemcpyAsync(h_s.data(), d_src_s, sb, cudaMemcpyDeviceToHost, stream);
+                }
+            } else if (!is_strided) {
                 st = cudaMemcpyAsync(h_w.data(), d_src_w, wb, cudaMemcpyDeviceToHost, stream);
                 if (st == cudaSuccess) {
                     st = cudaMemcpyAsync(h_s.data(), d_src_s, sb, cudaMemcpyDeviceToHost, stream);
@@ -569,7 +587,7 @@ struct RuntimeBridge {
             Z2bBlob blob;
             const auto t_enc0 = std::chrono::steady_clock::now();
             const bool enc_ok = encode_mxfp8(
-                h_w.data(), h_s.data(), src.N, src.K, ScaleMode::Block32x32Raw8, enc_opts, blob);
+                src.h_weight ? src.h_weight : h_w.data(), h_s.data(), src.N, src.K, ScaleMode::Block32x32Raw8, enc_opts, blob);
             const auto t_enc1 = std::chrono::steady_clock::now();
             stats_.encode_ms += std::chrono::duration<double, std::milli>(t_enc1 - t_enc0).count();
 
@@ -631,6 +649,10 @@ struct RuntimeBridge {
                 free_z2b_tensor(slot.dev);
                 stats_.not_readable++;
                 continue;
+            }
+            if (src.h_weight && !host->packed(src.layer_id, src.kind, slot.dev.view, d_src_w, stream)) {
+                free_z2b_tensor(slot.dev);
+                return fail_closed("the unpacked weights differ", src.layer_id, 0u);
             }
 
             LayerSlots& ls = layers_[static_cast<size_t>(src.layer_id)];
@@ -712,7 +734,8 @@ struct RuntimeBridge {
         int q_lora_rank,
         IsIdxFn&& is_idx_layer,
         cudaStream_t stream,
-        Z2bRuntimeConfig zcfg = Z2bRuntimeConfig::from_env()
+        Z2bRuntimeConfig zcfg = Z2bRuntimeConfig::from_env(),
+        HostWeights* host = nullptr
     ) noexcept {
         if (!zcfg.enabled) {
             destroy();
@@ -745,7 +768,7 @@ struct RuntimeBridge {
                 InitSource s{};
                 s.layer_id = L;
                 s.kind     = Z2bMatrixKind::WoB;
-                s.d_weight = lw.wo_b.weight;
+                s.d_weight = host ? nullptr : static_cast<const uint8_t*>(lw.wo_b.weight);
                 s.d_scale  = lw.wo_b.scale;
                 s.N        = static_cast<uint32_t>(H);
                 s.K        = static_cast<uint32_t>(shard.o_mid);
@@ -763,7 +786,7 @@ struct RuntimeBridge {
                     InitSource s{};
                     s.layer_id = L;
                     s.kind     = Z2bMatrixKind::WqB;
-                    s.d_weight = lw.wq_b.weight;
+                    s.d_weight = host ? nullptr : static_cast<const uint8_t*>(lw.wq_b.weight);
                     s.d_scale  = lw.wq_b.scale;
                     s.N        = static_cast<uint32_t>(wqb_n);
                     s.K        = static_cast<uint32_t>(q_lora_rank);
@@ -783,7 +806,7 @@ struct RuntimeBridge {
                     InitSource s{};
                     s.layer_id = L;
                     s.kind     = Z2bMatrixKind::WoA;
-                    s.d_weight = lw.wo_a.weight;
+                    s.d_weight = host ? nullptr : static_cast<const uint8_t*>(lw.wo_a.weight);
                     s.d_scale  = lw.wo_a.scale;
                     s.N        = static_cast<uint32_t>(woa_n);
                     s.K        = 4096u;
@@ -801,7 +824,7 @@ struct RuntimeBridge {
                 InitSource s{};
                 s.layer_id = L;
                 s.kind     = Z2bMatrixKind::SharedW2;
-                s.d_weight = lw.shared_w2.weight;
+                s.d_weight = host ? nullptr : static_cast<const uint8_t*>(lw.shared_w2.weight);
                 s.d_scale  = lw.shared_w2.scale;
                 s.N        = static_cast<uint32_t>(H);
                 s.K        = static_cast<uint32_t>(lw.shared_w2.cols);
@@ -827,7 +850,11 @@ struct RuntimeBridge {
                 sources.push_back(s);
             }
         }
-        const bool main_ok = init_from_sources(sources, end_l, R, stream, zcfg);
+        if (host) { // nothing in memory twice
+            for (auto& s : sources) s.h_weight = host->raw(s.layer_id, s.kind);
+            sources.erase(std::remove_if(sources.begin(), sources.end(), [](const InitSource& s) { return !s.h_weight; }), sources.end());
+        }
+        const bool main_ok = init_from_sources(sources, end_l, R, stream, zcfg, host);
         if (zcfg.dspark_enabled && weights.has_dspark()) {
             (void)init_dspark_from_runtime_weights(weights, H, q_lora_rank, stream, zcfg);
         }

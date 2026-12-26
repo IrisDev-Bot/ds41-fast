@@ -373,6 +373,13 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 std::fprintf(stderr, "[ds41_engine] rank=%u DS41_TP1_DSPARK_EXPERT_CACHE needs io_uring to read '%s', all draft "
                              "experts stay in memory\n", cfg->rank, cfg->pack_path);
             }
+            // DS41_DENSE_ONE_COPY: the raw weights of the large dense matrices go to host memory, the runtime packs them.
+            const auto dense_plan = ds41::dense_one::decide(
+                static_cast<int>(cfg->world_size), tp_policy.nvme_offload, std::getenv("DS41_DENSE_ONE_COPY"));
+            if (dense_plan.note) {
+                std::fprintf(stderr, "[ds41_engine] rank=%u DS41_DENSE_ONE_COPY %s\n", cfg->rank, dense_plan.note);
+            }
+            if (dense_plan.on) sinks.add(&eng->dense_store);
             if (!sinks.empty()) load_opts.external_sink = &sinks;
             // DS41_SHARD_ATTN_DECODER: two nodes leave the other node's heads of the decoder layers in the file.
             const auto attn_plan = ds41::attn_shard_load::decide(
@@ -382,6 +389,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 std::fprintf(stderr, "[ds41_engine] rank=%u %s: the attention stays whole\n", cfg->rank, attn_plan.note);
             }
             if (attn_plan.on) load_opts.block_of = &ds41::attn_shard_load::block_of;
+            eng->dense_store.configure(load_opts.block_of, static_cast<int>(cfg->rank), static_cast<int>(cfg->world_size));
             if (!eng->vmm_loader.load_file(cfg->pack_path, load_opts)) {
                 std::fprintf(stderr, "[ds41_engine] rank=%u failed to load pack '%s'\n",
                              cfg->rank, cfg->pack_path);
@@ -465,7 +473,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     /*require_all_40=*/false,
                     &bind_err,
                     tp2_expb_arg,
-                    draft_experts)) {
+                    draft_experts,
+                    dense_plan.on ? &eng->dense_store : nullptr)) {
                 std::fprintf(stderr, "[ds41_engine] rank=%u bind_from_pack failed: %s\n",
                              cfg->rank, bind_err.c_str());
                 return DS41_ERR_INVALID_ARG;
