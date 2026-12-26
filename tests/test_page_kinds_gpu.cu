@@ -301,7 +301,7 @@ int main() {
         for (size_t i = 0; i < slab.size(); ++i) check_bytes(slab[i], size[i], d_wrong);
         std::this_thread::sleep_for(std::chrono::seconds(10)); // the driver still cleans what went back
         where("with them");
-        CHECK(sees(was - (all >> 20) - on_sorted_mib / 64u - 512u)); // slabs on sorted pages cost about 1.3 % more than their size
+        CHECK(sees(was - (all >> 20) - on_sorted_mib / 64u - 512u)); // they take about 1.3 % more than their size
         int fast = 0, tested = 0;
         for (size_t i = 0; i < whole_slabs; ++i) {
             const size_t whole = (reinterpret_cast<size_t>(slab[i]) + pk::kPageBytes - 1u) / pk::kPageBytes * pk::kPageBytes;

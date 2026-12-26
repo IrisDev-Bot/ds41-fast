@@ -377,8 +377,8 @@ bool device_malloc(void** p, size_t bytes) noexcept {
     Store& s = store();
     const std::lock_guard<std::mutex> hold(s.lock);
     if (g_lost.load()) return false;
-    // No look at the free memory: the caller has counted it, as without sorting. Slabs on sorted pages cost about 1.3 % more
-    // than their size as long as they exist, and the kernel keeps some free pages in lists that MemAvailable leaves out.
+    // No look at the free memory: the caller has counted it, as without sorting. The slabs take about 1.3 % more than their size,
+    // so MemAvailable is lower here than the plan says.
     if (!s.held || s.held->held_bytes() == 0u) return cudaMalloc(p, bytes) == cudaSuccess;
     const int         missed = s.held->not_exchanged();
     const cudaError_t e      = s.held->malloc(p, bytes);
