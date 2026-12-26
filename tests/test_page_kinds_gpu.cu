@@ -21,6 +21,7 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <unistd.h>
 
 namespace pk = ds41::page_kinds;
 static int g_fail = 0;
@@ -86,6 +87,22 @@ static bool declined(const pk::Slab& s) { const bool no = s.p == nullptr && s.de
 // Memory may be held or read after such a failure: no step after it.
 static void go(bool ok, const char* what) { if (!ok) { std::fprintf(stderr, "FAIL: %s\n", what); std::_Exit(2); } }
 static uint64_t free_mib() { uint64_t m = 0u; CHECK(ds41::kv_vmm::read_proc_memavailable_mib_noalloc(m)); return m; }
+// Where the memory is, in MiB. lists: free pages that the kernel keeps for each CPU, MemAvailable leaves them out.
+static void where(const char* when) {
+    std::printf("%s, MiB:", when);
+    char line[256], name[64];
+    unsigned long long kb = 0u, lists = 0u, n = 0u;
+    if (std::FILE* const f = std::fopen("/proc/meminfo", "r")) {
+        while (std::fgets(line, sizeof line, f))
+            if (std::sscanf(line, "%63[^:]: %llu", name, &kb) == 2 && kb >= 65536u && std::strncmp(name, "Vmalloc", 7) != 0) std::printf(" %s %llu", name, kb >> 10);
+        (void)std::fclose(f);
+    }
+    if (std::FILE* const f = std::fopen("/proc/zoneinfo", "r")) {
+        while (std::fgets(line, sizeof line, f)) if (std::sscanf(line, " count: %llu", &n) == 1) lists += n;
+        (void)std::fclose(f);
+    }
+    std::printf(" lists %llu\n", lists * static_cast<unsigned long long>(::sysconf(_SC_PAGESIZE)) >> 20);
+}
 // What went back is seen some seconds later.
 static bool sees(uint64_t mib) {
     uint64_t m = 0u;
@@ -250,15 +267,16 @@ int main() {
     CHECK(free_mib() + 512u > before);
 
     // The expert slots: plain cudaMalloc slabs on pages that went back right before. As in the server only 4 GiB stay free
-    // meanwhile. With more, cudaMalloc takes other pages too. The slabs need all of it and 512 MiB more than the caller may
-    // count on, because right after the sorting some free memory does not show yet. Every slab has to come all the same.
+    // meanwhile. With more, cudaMalloc takes other pages too. The slabs need nearly all of it, and cost more than their size, so
+    // the limit does not hold at the end. Every slab has to come all the same.
     {
         constexpr size_t    kSlab = size_t{2300} << 20;
         const uint64_t      was   = free_mib();
         go(was >= uint64_t{60} << 10, "enough free memory");
-        const size_t        all   = (static_cast<size_t>(was - kKeepMiB) + 512u) << 20, whole_slabs = all / kSlab - 1u;
+        const size_t        all   = static_cast<size_t>(was - kKeepMiB - 512u) << 20, whole_slabs = all / kSlab - 1u;
         std::vector<size_t> size(whole_slabs, kSlab);
         size.push_back(all - whole_slabs * kSlab);
+        where("before the expert slabs");
         go(pk::hold_free(kKeepMiB, 0), "hold_free");
         const size_t held   = pk::held_mib();
         const bool   sorted = held != 0u;
@@ -266,27 +284,37 @@ int main() {
         g_declined += pk::hold_declined();
         one_kind = one_kind || pk::one_kind();
         std::vector<void*> slab(size.size(), nullptr);
-        for (size_t i = 0; i < slab.size(); ++i) go(pk::device_malloc(&slab[i], size[i]), "device_malloc");
+        std::vector<bool>  on_sorted(size.size());
+        size_t             on_sorted_mib = 0u;
+        for (size_t i = 0; i < slab.size(); ++i) {
+            go(free_mib() + pk::held_mib() >= (size[i] >> 20) + 2048u, "enough memory for the next slab"); // cudaMalloc does not look
+            const int so_far = pk::sorted_mallocs();
+            go(pk::device_malloc(&slab[i], size[i]), "device_malloc");
+            on_sorted[i] = pk::sorted_mallocs() > so_far;
+            if (on_sorted[i]) on_sorted_mib += size[i] >> 20;
+        }
         go(pk::give_back_rest(), "give_back_rest");
         std::printf("%zu expert slabs of %zu MiB, %d on sorted pages, %llu MiB were free, now %llu\n", slab.size(), all >> 20, pk::sorted_mallocs(),
                     static_cast<unsigned long long>(was), static_cast<unsigned long long>(free_mib()));
         // What the pages of both kinds are enough for, without a rest of each and up to 2 % of unclear ones.
         CHECK(sorted ? static_cast<size_t>(pk::sorted_mallocs()) + 3u >= held / (kSlab >> 20) : pk::sorted_mallocs() == 0);
-        check_bytes(slab[0], kSlab, d_wrong);
-        check_bytes(slab.back(), size.back(), d_wrong);
+        for (size_t i = 0; i < slab.size(); ++i) check_bytes(slab[i], size[i], d_wrong);
         std::this_thread::sleep_for(std::chrono::seconds(10)); // the driver still cleans what went back
-        CHECK(sees(was - (all >> 20) - 512u));
-        int fast = 0;
+        where("with them");
+        CHECK(sees(was - (all >> 20) - on_sorted_mib / 64u - 512u)); // slabs on sorted pages cost about 1.3 % more than their size
+        int fast = 0, tested = 0;
         for (size_t i = 0; i < whole_slabs; ++i) {
             const size_t whole = (reinterpret_cast<size_t>(slab[i]) + pk::kPageBytes - 1u) / pk::kPageBytes * pk::kPageBytes;
             const double v     = set_speed(pages_of(reinterpret_cast<const void*>(whole), 0u, kSlab / pk::kPageBytes - 1u));
             std::printf("%s%.1f", i == 0u ? "expert slabs, GB/s: " : i % 20u == 0u ? "\n  " : " ", v);
-            fast += v > 245.0;
+            tested += on_sorted[i];
+            fast += on_sorted[i] && v > 245.0;
         }
-        std::printf("\n");
-        CHECK(!sorted || fast * 4 >= pk::sorted_mallocs() * 3); // the free memory that was not held gets into some of them
+        std::printf("\n%d of %d on sorted pages are fast\n", fast, tested);
+        CHECK(!sorted || (tested > 0 && fast * 4 >= tested * 3)); // the free memory that was not held gets into some of them
         for (void* q : slab) CK(cudaFree(q));
         CHECK(sees(was - 512u));
+        where("without them");
         void* plain = nullptr; // nothing is held any more
         CHECK(pk::device_malloc(&plain, size_t{64} << 20));
         CK(cudaFree(plain));

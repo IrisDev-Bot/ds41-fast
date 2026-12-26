@@ -2852,8 +2852,8 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         const auto     t0     = std::chrono::steady_clock::now();
         const uint64_t kv     = kv_pool_.vmm_state().reserved_va_bytes() - kv_pool_.vmm_state().physical_mapped_bytes();
         const uint64_t wanted = kv + aux_slots * slot_bytes + ahead_bytes + (first_use_mib << 20);
-        // Every page with a handle of its own needs a table. When the pages that hold_free() sorts have gone back, about 1 GiB is
-        // still missing for some seconds.
+        // Every page with a handle of its own needs a table. Slabs on the pages that hold_free() sorts cost about 1.3 % more than
+        // their size, 1.1 GiB on one Spark.
         const uint64_t extra  = whole_pages + (sort_slots ? 1ULL << 30 : 0ULL) + wanted / ds41::page_kinds::kPageBytes * ds41::page_kinds::kHandleBytes;
         const size_t   held   = kv_pool_.vmm_hold_pages(static_cast<size_t>(tp2_stage_a::hold_bytes_above_floor(
             avail_mib, min_free_ram_mib_, total_resident_bytes + extra, planned_carveout_resident_bytes, wanted)));
