@@ -8,10 +8,12 @@
 //   equal   the two sortings against each other
 //   slow    --slow N: every page N times beside kind 1 and N times beside kind 2, in random order, medians. Its references come from
 //           a table of 24 x 64 pairs read eight times, not from the sorting
+// --hold N: N GiB of other memory of this process, written before the pages are taken, as the expert slots of an engine are.
+// --warm S: S seconds of reading and computing before the sorting, for a warm GPU.
 // --shapes 1: how far apart are equal and different pairs with other ways to read? (warps, rows of a page, their order)
 // --raw file: the time of every test of one more sorting.
 //
-//   bench_page_sort_gpu [--gib N] [--first N] [--slow N] [--shapes 1] [--limit ms] [--seed N] [--csv file] [--raw file]
+//   bench_page_sort_gpu [--gib N] [--first N] [--slow N] [--shapes 1] [--limit ms] [--seed N] [--csv file] [--raw file] [--hold N] [--warm S]
 //                       [--warps N] [--mul N] [--shift N]
 //
 // On an error the process ends at once and the driver takes the memory back.
@@ -50,6 +52,12 @@ __global__ void read_units(const uint8_t* base, const uint32_t* at, uint32_t uni
     if (x == 0x9E3779B9u) atomicExch(&sink[threadIdx.x & 63], x);
 }
 
+__global__ void heat(int turns, uint32_t* sink) {
+    float a = static_cast<float>(threadIdx.x), b = 0.5f, c = 1.5f, d = 2.5f;
+    for (int i = 0; i < turns; ++i) { a = a * 0.999f + 0.1f; b = b * 0.998f + a; c = c * 0.997f + b; d = d * 0.996f + c; }
+    if (a + b + c + d == 12345.0f) atomicExch(&sink[threadIdx.x & 63], 1u);
+}
+
 // The times of every test of a sorting, for --raw: pages, us.
 struct Recorder {
     ps::GpuReader reader; std::FILE* f;
@@ -64,12 +72,14 @@ static double since(std::chrono::steady_clock::time_point t) { return std::chron
 static double quant(std::vector<double> v, double q) { if (v.empty()) return 0.0; std::sort(v.begin(), v.end()); return v[static_cast<size_t>(q * static_cast<double>(v.size() - 1) + 0.5)]; }
 
 int main(int argc, char** argv) {
-    long gib = 16, first_gib = 0; int slow = 8, shapes = 0, seed = 1; ps::ReadShape shape; double limit = 5000.0; std::string csv, raw;
+    long gib = 16, first_gib = 0; int slow = 8, shapes = 0, seed = 1, hold = 0, warm = 0; ps::ReadShape shape; double limit = 5000.0; std::string csv, raw;
     for (int i = 1; i + 1 < argc; i += 2) {
         if (!std::strcmp(argv[i], "--gib")) gib = std::atol(argv[i + 1]);
         else if (!std::strcmp(argv[i], "--slow")) slow = std::atoi(argv[i + 1]);
         else if (!std::strcmp(argv[i], "--shapes")) shapes = std::atoi(argv[i + 1]);
         else if (!std::strcmp(argv[i], "--first")) first_gib = std::atol(argv[i + 1]);
+        else if (!std::strcmp(argv[i], "--hold")) hold = std::atoi(argv[i + 1]);
+        else if (!std::strcmp(argv[i], "--warm")) warm = std::atoi(argv[i + 1]);
         else if (!std::strcmp(argv[i], "--warps")) shape.warps = static_cast<uint32_t>(std::atoi(argv[i + 1]));
         else if (!std::strcmp(argv[i], "--mul")) shape.mul = static_cast<uint32_t>(std::atoi(argv[i + 1]));
         else if (!std::strcmp(argv[i], "--shift")) shape.shift = static_cast<uint32_t>(std::atoi(argv[i + 1]));
@@ -80,13 +90,15 @@ int main(int argc, char** argv) {
         else { std::fprintf(stderr, "unknown argument %s\n", argv[i]); return 2; }
     }
     if (first_gib == 0) first_gib = gib / 2;
-    if (first_gib < 4 || gib - first_gib < 4 || slow < 2 || limit <= 0.0 || shape.warps < 1 || shape.warps > 32 || shape.mul % 2 == 0) {
-        std::fprintf(stderr, "--first and the rest from 4 GiB, --slow from 2, --limit above 0, --warps 1 to 32, --mul odd\n"); return 2; }
+    if (first_gib < 4 || gib - first_gib < 4 || slow < 2 || limit <= 0.0 || shape.warps < 1 || shape.warps > 32 || shape.mul % 2 == 0 || hold < 0 || warm < 0 || warm > 60) {
+        std::fprintf(stderr, "--first and the rest from 4 GiB, --slow from 2, --limit above 0, --warps 1 to 32, --mul odd, --warm to 60\n"); return 2; }
     const auto available_gib = []() { long kib = 0; char line[128]; if (std::FILE* f = std::fopen("/proc/meminfo", "r")) { while (std::fgets(line, sizeof line, f)) if (std::sscanf(line, "MemAvailable: %ld", &kib) == 1) break; std::fclose(f); } return kib >> 20; };
-    if (available_gib() < gib + 10) { std::fprintf(stderr, "%ld GiB of memory available, %ld and 10 to spare needed\n", available_gib(), gib); return 2; }
+    if (available_gib() < gib + hold + 10) { std::fprintf(stderr, "%ld GiB of memory available, %ld and 10 to spare needed\n", available_gib(), gib + hold); return 2; }
     CK(cudaSetDevice(0));
     cudaDeviceProp prop{};
     CK(cudaGetDeviceProperties(&prop, 0));
+    void* held = nullptr;
+    if (hold) { CK(cudaMalloc(&held, static_cast<size_t>(hold) << 30)); CK(cudaMemset(held, 1, static_cast<size_t>(hold) << 30)); }
     const size_t n = static_cast<size_t>(gib) * 512, total = n * ps::kPageBytes;
     CUmemAllocationProp ap{};
     ap.type = CU_MEM_ALLOCATION_TYPE_PINNED;
@@ -131,6 +143,17 @@ int main(int argc, char** argv) {
         gain = std::min(gain, g);
         return g;
     };
+
+    if (warm) { // the same multiply-adds in all threads, and pages from all over the memory in between
+        std::vector<uint32_t> all(n); for (size_t i = 0; i < n; ++i) all[i] = static_cast<uint32_t>(i);
+        const auto from = std::chrono::steady_clock::now();
+        while (since(from) < warm) {
+            sets(all, 20);
+            for (int k = 0; k < 20; ++k) heat<<<8 * prop.multiProcessorCount, 256, 0, st>>>(20000, sink);
+            CK(cudaGetLastError()); CK(cudaStreamSynchronize(st));
+        }
+        std::printf("%d s of load before the sorting, %d GiB held\n", warm, hold);
+    }
 
     // Kinds of 24 + 64 random pages out of all their pairs, read eight times: the references of the slow judge and of --shapes.
     // Not taken from the sorting.
@@ -210,7 +233,7 @@ int main(int argc, char** argv) {
         size_t same = 0, both = 0;
         for (size_t i = 0; i < n; ++i) if (a[i] && b[i]) { ++both; same += a[i] == b[i]; }
         std::printf("    %.2f %% equal of %zu pages known in both\n", 100.0 * static_cast<double>(std::max(same, both - same)) / static_cast<double>(std::max<size_t>(1, both)), both);
-        return both < n / 2 ? 0.0 : static_cast<double>(std::max(same, both - same)) / static_cast<double>(both);
+        return both < n * 95 / 100 ? 0.0 : static_cast<double>(std::max(same, both - same)) / static_cast<double>(both);
     };
     bool sorted = call("one call", 0, n, nullptr);
     if (sorted) judge(kinds);
@@ -263,6 +286,7 @@ int main(int argc, char** argv) {
         std::vector<double> diff(n), half[2] = {std::vector<double>(n), std::vector<double>(n)};
         for (size_t i = 0; i < n; ++i) { diff[i] = score(i, 2); half[0][i] = score(i, 0); half[1][i] = score(i, 1); }
         const double lo = quant(diff, .001), hi = quant(diff, .999); int bin[40] = {0};
+        if (!(hi > lo)) { std::printf("    all pages read alike\nFAIL\n"); return 1; }
         for (double d : diff) bin[std::clamp(static_cast<int>((d - lo) / (hi - lo) * 40), 0, 39)]++;
         std::printf("    %d times beside each kind, %.1f s, us beside kind 2 minus us beside kind 1, %.2f to %.2f:", slow, since(t0), lo, hi); for (int b : bin) std::printf(" %d", b);
         int best = 12; for (int b = 12; b < 28; ++b) if (bin[b] < bin[best]) best = b;
@@ -277,7 +301,7 @@ int main(int argc, char** argv) {
     }
     const bool pass = sorted && gain > 1.05 && equal > 0.99 && right > 0.99;
     CK(cudaStreamDestroy(st)); CK(cudaFree(at)); CK(cudaFree(sink));
-    CU(cuMemUnmap(va, total)); CU(cuMemAddressFree(va, total));
+    CU(cuMemUnmap(va, total)); CU(cuMemAddressFree(va, total)); if (held) CK(cudaFree(held));
     std::printf("%s: smallest gain of a kind over all pages %.1f %%, equal answers of the two sortings %.2f %%, right after the slow judge %.2f %%\n", pass ? "PASS" : "FAIL", 100.0 * (gain - 1.0), 100.0 * equal, 100.0 * right);
     return pass ? 0 : 1;
 }

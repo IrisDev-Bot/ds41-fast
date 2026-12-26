@@ -132,20 +132,27 @@ int main() {
         std::printf("delayed by %.0f us: %d, %zu of %zu known pages wrong, %d unknown, %.0f ms\n", delay, ok, known - same, known, r.pages[0], r.ms);
         REQUIRE(ok ? known - same <= known / 100 : known == 0);
     }
-    { // Pages that are all alike, but the times jump in step with the order of the tests (found by a review).
-      for (int first = 0; first < 4; ++first) { // which set of a round is slow, 3: only one in all
-        int reads = 0, sets = 0;
-        auto liar = [&](const uint32_t*, int tests, int per, float* us) {
-            for (int t = 0; t < tests; ++t, sets += per > 2) us[t] = per > 2 ? ((first < 3 ? sets % 3 == first : sets == 2) ? 1300.0f : 1000.0f) : reads < 2048 ? ((reads + t) / 64 % 2 ? 18.0f : 16.0f) : (t % 2 ? 18.0f : 16.0f);
-            if (per == 2) reads += tests;
+    // A lying memory (found by a review): pairs show kinds that do not exist, and the proof must not believe them although one set
+    // of every round, always at the same place, takes longer. slow_place 3: only one set in all.
+    for (int slow_place = 0; slow_place < 4; ++slow_place) {
+        int sets = 0;
+        auto liar = [&](const uint32_t* pages, int tests, int per, float* us) {
+            for (int t = 0; t < tests; ++t) {
+                if (per == 2) us[t] = ((pages[2 * t] ^ pages[2 * t + 1]) & 1u ? 17.0f : 16.0f) + 0.01f * static_cast<float>(t % 7);
+                else { us[t] = (slow_place < 3 ? sets % 3 == slow_place : sets == 2) ? 1300.0f : 1000.0f; ++sets; }
+            }
             return true;
         };
         auto elapsed = []() { return 0.0; };
         std::vector<uint8_t> k(1024); pk::Report r;
         pk::PageSorter<decltype(liar), decltype(elapsed)> s(liar, elapsed, k.size(), 3000);
-        REQUIRE(!s.run(k.data(), r));
+        REQUIRE(!s.run(k.data(), r) && sets == 36);
         for (const uint8_t q : k) REQUIRE(q == 0);
-      }
+    }
+    { // Outliers on both sides in the first launch must not end the sorting (found by a review).
+        std::vector<float> us;
+        for (int i = 0; i < 4096; ++i) us.push_back((i % 8 == 0 ? 13.0f : i % 8 == 7 ? 20.0f : i % 2 ? 16.0f : 17.0f) + 0.02f * static_cast<float>(i % 11));
+        REQUIRE(pk::fit_two_humps(pk::undisturbed(us)).apart() > 5.0);
     }
     for (int stop = 0; stop < 60; ++stop) { // the time runs out between any two looks at the clock
         Memory m(8192, 0.5, 0.0);

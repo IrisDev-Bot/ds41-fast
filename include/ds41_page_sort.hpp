@@ -115,6 +115,16 @@ struct TwoHumps {
     }
 };
 
+// The times with NaN for those that are too far from the median.
+inline std::vector<float> undisturbed(std::vector<float> us) {
+    if (us.empty()) return us;
+    std::vector<float> s = us;
+    std::nth_element(s.begin(), s.begin() + static_cast<std::ptrdiff_t>(s.size() / 2), s.end());
+    const float mid = s[s.size() / 2];
+    for (float& f : us) if (!(std::fabs(f - mid) < static_cast<float>(kUsable) * mid)) f = std::numeric_limits<float>::quiet_NaN();
+    return us;
+}
+
 inline TwoHumps fit_two_humps(const std::vector<float>& x) {
     TwoHumps h;
     std::vector<float> s;
@@ -294,6 +304,7 @@ private:
         for (int k = 0; k < 2; ++k) for (const uint32_t p : ref_[k]) { all.push_back(p); sign.push_back(k ? -1.0 : 1.0); }
         const char* const few = "too few known pages";
         if (ref_[0].size() < static_cast<size_t>(2 * kMinRefs) || ref_[1].size() < static_cast<size_t>(kMinRefs)) return few;
+        constexpr size_t kFar = 7; // tests, 28 MiB: more than the L2
         const size_t n = all.size();
         std::vector<size_t> order(n);
         for (size_t i = 0; i < n; ++i) order[i] = i;
@@ -301,6 +312,14 @@ private:
         std::vector<size_t> a, b;
         for (int turn = 0; turn < 8; ++turn) { // other partners every time, and a page comes back after n / 3 tests: it has left the L2
             for (size_t i = n - 1; i > 0; --i) std::swap(order[i], order[random(static_cast<uint32_t>(i + 1))]);
+            // The first kFar tests of a turn take no page of the last kFar tests of the turn before.
+            const auto recent = [&](size_t p) { for (size_t i = a.size() - std::min(a.size(), kFar); i < a.size(); ++i) if (a[i] == p || b[i] == p) return true; return false; };
+            const auto early = [&](size_t i) { return i < kFar || (i >= n / 3 && i < n / 3 + kFar); };
+            for (size_t i = 0, free = 0; i < n; ++i) {
+                if (!early(i) || !recent(order[i])) continue;
+                while (early(free) || recent(order[free])) ++free; // there are n - 4 * kFar or more of them
+                std::swap(order[i], order[free++]);
+            }
             for (size_t i = 0; i < n; ++i) {
                 a.push_back(order[i]); b.push_back(order[(i + n / 3) % n]);
                 list.push_back(all[a.back()]); list.push_back(all[b.back()]);
@@ -361,7 +380,7 @@ private:
             if (!read(list, 2, us, r)) return false;
             x.insert(x.end(), us.begin(), us.end());
             done += take;
-            if (r.humps == 0.0 && done == take && fit_two_humps(x).apart() < 0.6 * kMinHumps) break; // all alike: do not read the rest
+            if (r.humps == 0.0 && done == take && fit_two_humps(undisturbed(x)).apart() < 0.6 * kMinHumps) break; // all alike: do not read the rest
         }
         if (done == 0) return true;
         // Reads are in flight when the counter passes a border, so a part of every test falls into its neighbours, up to a

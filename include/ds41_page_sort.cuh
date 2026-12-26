@@ -198,8 +198,8 @@ inline bool sort_pages(const void* base, size_t n_pages, double limit_ms, uint8_
     if (!ok) {
         std::fill(kinds, kinds + n_pages, kUnknown);
         r.pages[0] = static_cast<int>(n_pages); r.pages[1] = r.pages[2] = 0;
-        r.ms = elapsed();
     }
+    r.ms = elapsed();
     char line[512];
     print_line(line, sizeof line, r, ok);
     std::fprintf(stderr, "[ds41_pages] %s%s%s\n", line, error != cudaSuccess ? " | " : "", error != cudaSuccess ? cudaGetErrorString(error) : "");
