@@ -82,6 +82,8 @@ The server listens on `127.0.0.1:8199` only and has no authentication. To use it
 | `WARNING:` with `watermark boost` or `vm.watermark_boost_factor` | The start goes on, but with fewer experts in RAM. `sudo sysctl -w vm.watermark_boost_factor=0` prevents it ([why](one-and-two-sparks-details.md#a-warning-about-the-watermark-boost)) |
 | `io_uring` is not allowed in a container | Start the container with `--security-opt seccomp=scripts/seccomp-io-uring.json` |
 
+**Locked memory:** The engine locks more than 2&nbsp;GiB of RAM so that the SSD can write into it. Where the server starts, `ulimit -l` should say `unlimited`. DGX OS 7.5.0 sets this for logins, but Docker containers and systemd services have 8&nbsp;MiB by default. In Docker add `--ulimit memlock=-1`, in a systemd service `LimitMEMLOCK=infinity`.
+
 ## Results
 
 Measured on 2026-12-25 with v0.19.0: default settings, CUDA 13.5.79 build, vision on, GLP off, GPU clock capped at 2,200&nbsp;MHz. After the start, 6.3&nbsp;GiB of memory were free, and RAM held 132 of the 384 experts per layer on average (106 to 214). `speedbench`, `sparkDash` with long prompts and `sparkDash` with 8 streams ran on the same server, in this order. SparkModelBench ran on another start of the server. The speeds were measured with limits of 320K tokens per request and 2M for all; the larger ones of now keep as many experts in RAM and change no output.
