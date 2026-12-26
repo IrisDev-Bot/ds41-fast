@@ -71,6 +71,7 @@
 #include "ds41_vision_roce_bcast.hpp"
 #include "ds41_wormhole_roce.cuh"
 #include "ds41_z2b_runtime_bridge.cuh"
+#include "ds41_dense_one_copy.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -84,6 +85,7 @@
 #include <math_constants.h>
 #if defined(__linux__)
 #include <dlfcn.h>
+#include <malloc.h>
 #endif
 
 #include <algorithm>
@@ -95,6 +97,7 @@
 #include <fstream>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <unordered_map>
 #include <utility>
@@ -128,6 +131,7 @@ namespace {
 } // namespace
 #include "runtime/20_weights.cuh"
 #include "runtime/21_kv_pool.cuh"
+#include "runtime/21b_dense_one_copy.cuh"
 #include "runtime/22_init_lifecycle.cuh"
 #include "runtime/22b_embed_stage.cuh"
 #include "runtime/23_cqsp_comm.cuh"

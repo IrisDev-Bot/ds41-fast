@@ -2176,6 +2176,7 @@ void z2b_verify_roundtrip_gpu_kernel(
 struct Z2bDeviceTensor {
     void*     d_blob = nullptr;
     size_t    bytes  = 0u;
+    bool      lent   = false; // the memory belongs to the caller of upload_z2b_tensor()
     Z2bHeader hdr{};
     Z2bView   view{};
 
@@ -2183,16 +2184,19 @@ struct Z2bDeviceTensor {
 };
 
 inline void free_z2b_tensor(Z2bDeviceTensor& t) {
-    if (t.d_blob) cudaFree(t.d_blob);
+    if (t.d_blob && !t.lent) cudaFree(t.d_blob);
     t = Z2bDeviceTensor{};
 }
 
-inline cudaError_t upload_z2b_tensor(const Z2bBlob& blob, Z2bDeviceTensor& out) {
+// `at`: GPU memory of the caller for the blob. Null: cudaMalloc.
+inline cudaError_t upload_z2b_tensor(const Z2bBlob& blob, Z2bDeviceTensor& out, void* at = nullptr) {
     free_z2b_tensor(out);
     if (!blob.compressed || !validate_blob(blob.bytes.data(), blob.bytes.size())) {
         return cudaErrorInvalidValue;
     }
-    cudaError_t st = cudaMalloc(&out.d_blob, blob.bytes.size());
+    out.d_blob = at;
+    out.lent   = at != nullptr;
+    cudaError_t st = at ? cudaSuccess : cudaMalloc(&out.d_blob, blob.bytes.size());
     if (st != cudaSuccess) return st;
     st = cudaMemcpy(out.d_blob, blob.bytes.data(), blob.bytes.size(), cudaMemcpyHostToDevice);
     if (st != cudaSuccess) {

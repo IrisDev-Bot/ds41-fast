@@ -988,6 +988,7 @@ inline bool preload_mode_b_residency_from_expb(
 #include "ds41_tp3_rank2.hpp"
 #include "ds41_tp_weight_check.hpp"
 #include "ds41_vmm_loader.hpp"
+#include "ds41_dense_one_copy.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -1123,7 +1124,7 @@ struct DenseTensorView {
 };
 
 struct Fp8WeightView {
-    const uint8_t* weight = nullptr; // [rows, cols] F8_E4M3
+    ds41::dense_one::WeightPtr weight = nullptr; // [rows, cols] F8_E4M3
     const uint8_t* scale  = nullptr; // [rows/32, cols/32] raw UE8M0 (decoded once if pack used SCALE_HYB)
     int            rows   = 0;
     int            cols   = 0;
@@ -1138,8 +1139,12 @@ struct Fp8WeightView {
     uint64_t       scale_nbytes = 0u;
     // Some columns of a wider matrix. The kernels stay those of the whole matrix, which gives the same bits.
     bool           cut_cols = false;
+    // DS41_DENSE_ONE_COPY: `weight` is null unless DenseRaw has unpacked the layer. The matrix is there all the time.
+    bool           packed_only = false;
 
-    bool valid() const noexcept { return weight != nullptr && scale != nullptr && rows > 0 && cols > 0; }
+    bool valid() const noexcept {
+        return (packed_only || ds41::dense_one::is_set(weight)) && scale != nullptr && rows > 0 && cols > 0;
+    }
 };
 
 struct Mxfp4ExpertTable {
@@ -1450,7 +1455,8 @@ public:
         bool require_all_40 = true,
         std::string* err_out = nullptr,
         const std::string& experts_bin_path = "",
-        ds41::dspark_expert_cache::DsparkExpertStore* draft_experts = nullptr
+        ds41::dspark_expert_cache::DsparkExpertStore* draft_experts = nullptr,
+        ds41::dense_one::HostStore* dense_store = nullptr
     );
 
     void set_tp2_experts_bin_path(const std::string& path) { tp2_experts_bin_path_ = path; }
@@ -1507,6 +1513,8 @@ public:
     // DS41_TP1_DSPARK_EXPERT_CACHE: serves the routed experts of the draft model that the loader left out of the slab. It is
     // open before bind_from_pack() and outlives the weights.
     ds41::dspark_expert_cache::DsparkExpertStore* draft_expert_store() const noexcept { return draft_experts_; }
+    // DS41_DENSE_ONE_COPY: the weights of the large dense matrices that the loader left out of the slab. Outlives the weights.
+    ds41::dense_one::HostStore* dense_store() const noexcept { return dense_store_; }
     bool embed_bound() const noexcept { return embed_w_.valid() || embed_cache_ != nullptr; }
     const DenseTensorView& final_norm() const noexcept { return final_norm_w_; }
     const DenseTensorView& head_weight() const noexcept { return head_w_; }
@@ -1589,6 +1597,7 @@ private:
     DenseTensorView embed_w_{};
     ds41::embed_offload::EmbedNvmeCache* embed_cache_ = nullptr;
     ds41::dspark_expert_cache::DsparkExpertStore* draft_experts_ = nullptr;
+    ds41::dense_one::HostStore* dense_store_ = nullptr;
     DenseTensorView final_norm_w_{};
     DenseTensorView head_w_{};
     CertInt8HeadView cert_int8_head_{};
@@ -2618,7 +2627,7 @@ struct RuntimeOpProfile {
 // ============================================================================
 class Ds41Tp4Runtime {
 public:
-    Ds41Tp4Runtime() = default;
+    Ds41Tp4Runtime(); // in the library, where the types of all members are complete
     ~Ds41Tp4Runtime();
 
     Ds41Tp4Runtime(const Ds41Tp4Runtime&) = delete;
@@ -5539,6 +5548,15 @@ private:
     uint64_t        dspark_override_digest_u64_ = 0ULL;
     // Pass 15N: Optional 0-ULP Z2B-MXFP8 decode bridge (owned, fail-closed fallback to raw FP8)
     ds41::z2b::RuntimeBridge* z2b_bridge_ = nullptr;
+    // DS41_DENSE_ONE_COPY: raw weights of the large dense matrices for prefill, src/runtime/21b_dense_one_copy.cuh.
+    struct DenseOneCopy;
+    struct DenseRaw;
+    std::unique_ptr<DenseOneCopy> dense_one_;
+    bool        init_dense_one_copy(std::string* err_out);
+    bool        dense_complete(std::string* err_out) const;
+    uint64_t    dense_free_mib(uint64_t avail_mib) const noexcept;
+    void        dense_graph_ran() noexcept;
+    uintptr_t   dense_address(const Fp8WeightView& w, int kind) const noexcept;
     // v0.7 Native Vision: opt-in gate + one-shot embedding injection descriptor & lazy device staging buffers
     // (0 bytes allocated and 0 kernels launched on text-only servers!)
     bool                           vision_enabled_ = false;
