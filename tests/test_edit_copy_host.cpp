@@ -348,6 +348,16 @@ static void test_without_a_tokenizer() {
     CHECK(guard != std::string::npos && api.find("make_unique<ds41::edit_copy::EditCopy>") > guard, "the cursor is made without a tokenizer");
 }
 
+// With the B2 adapter a request has a budget of drafts (p36c::PrimaryBudget). Every draft of a step is charged to it, so a
+// copy behind the drafter's tokens has to stay inside it as well.
+static void test_draft_budget() {
+    std::ifstream f("src/engine/12_step_tp4.cuh");
+    const std::string step((std::istreambuf_iterator<char>(f)), {});
+    const size_t cap = step.find("\n                        if (budget_step) most = std::min(most, b2_k_limit);");
+    const size_t use = step.find("most - sds.k_neural, (max_model_len - 1)");
+    CHECK(cap != std::string::npos && use != std::string::npos && cap < use, "a copy behind the drafter ignores the draft budget");
+}
+
 static void test_default() {
     using ds41::edit_copy::Config;
     const auto at = [](const char* v, int world) {
@@ -366,6 +376,7 @@ static void test_default() {
 int main() {
     test_default();
     test_without_a_tokenizer();
+    test_draft_budget();
     test_records(0);
     test_records(3000);
     test_numbered_lines();

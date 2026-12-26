@@ -5252,9 +5252,10 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     auto* const edit_copy = c1_edit_copy_step && planned_num_forks == 0
                         ? engine->reqs.at(sds.req_id).edit_copy_ready() : nullptr;
                     if (edit_copy) {
-                        const int most = engine->tp4_runtime.cold_shield_enabled()
+                        int most = engine->tp4_runtime.cold_shield_enabled()
                             ? std::min(engine->edit_copy_cfg.max_k, ds41::cold_shield::kMaxRows - 1)
                             : engine->edit_copy_cfg.max_k;
+                        if (budget_step) most = std::min(most, b2_k_limit); // these rows count in b2_budget too
                         const size_t off = static_cast<size_t>(sds.neural_idx) * static_cast<size_t>(max_k_neural);
                         const auto draft = edit_copy->propose(std::min({
                             most - sds.k_neural, (max_model_len - 1) - r.next_pos - sds.k_neural,
