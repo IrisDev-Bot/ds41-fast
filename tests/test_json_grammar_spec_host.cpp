@@ -293,7 +293,7 @@ void test_redraw_equals_masks_in_the_pass() {
             int32_t budget = 0;
             int offset = 0;
         };
-        const int world = 1 << (rng() % 3u), count = 1 + static_cast<int>(rng() % 12u);
+        const int world = 1 + static_cast<int>(rng() % 4u), count = 1 + static_cast<int>(rng() % 12u);
         const uint64_t text = rng();
         const float liking = static_cast<float>(rng() % 3u) * 1.5f; // how much the model prefers what the grammar allows
         std::vector<Request> reqs(static_cast<size_t>(count));
@@ -389,6 +389,7 @@ void test_redraw_equals_masks_in_the_pass() {
                 q.reference, q.prefix, q.drafts, kTestVocab, q.sp, q.budget, kTokEos, world,
                 [&](const std::vector<int32_t>& seq, std::vector<float>& out) { model(q, seq, out); });
             std::vector<int32_t> got;
+            std::vector<double> scores;
             uint8_t reason = 0u;
             if (path_of[i] >= 0 && paths[static_cast<size_t>(path_of[i])].failed) {
                 reason = ds41::numeric_guard::kFinishReasonFault;
@@ -399,12 +400,14 @@ void test_redraw_equals_masks_in_the_pass() {
                 const int32_t rc = row.faulted() ? ds41::grammar::kAdvanceDeadEnd : q.now.advance_committed(&row.token_id, 1u);
                 if (rc == ds41::grammar::kAdvanceDeadEnd) { reason = ds41::numeric_guard::kFinishReasonFault; ++faults; break; }
                 got.push_back(row.token_id);
+                scores.push_back(row.score);
                 ++rows_total;
                 if (row.token_id == kTokEos || rc == ds41::grammar::kAdvanceComplete) { reason = 1u; ++completes; }
                 else if (static_cast<int32_t>(got.size()) >= q.budget) reason = 2u;
                 else if (j >= static_cast<int>(q.drafts.size()) || row.token_id != q.drafts[static_cast<size_t>(j)]) break;
             }
             assert(got == want.emitted && reason == want.finish_reason);
+            assert(scores.empty() || std::memcmp(scores.data(), want.scores.data(), scores.size() * sizeof(double)) == 0);
             // The next masks are the same, so the state of the grammar is.
             if (q.now.active() && reason == 0u) {
                 std::vector<uint32_t> a(words), b(words);

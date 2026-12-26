@@ -5549,7 +5549,7 @@ private:
     int32_t*                             h_pbc_any_uncert_      = nullptr; // pinned [1]
     PbCertStepTelemetry                  last_pb_cert_tel_{};
 
-    // Scratch of sample_rows_masked(), apart from everything a pass or a drafter uses.
+    // Scratch of sample_rows_masked(). Its logits go to d_logits_local_, which nothing reads any more at that time.
     struct MaskedDrawInput {
         static constexpr int kRows = ds41::grammar::kMaxMaskedRows;
         uint64_t seeds[kRows];
@@ -5569,11 +5569,9 @@ private:
     struct MaskedDrawHost {
         MaskedDrawInput            in;
         DistributedArgmaxCandidate best[MaskedDrawInput::kRows];
-        uint32_t                   bad_hidden[MaskedDrawInput::kRows];
     };
-    MaskedDrawDevice* d_masked_        = nullptr;
-    float*            d_masked_logits_ = nullptr; // [kRows, head_rows]
-    MaskedDrawHost*   h_masked_        = nullptr; // pinned
+    MaskedDrawDevice* d_masked_ = nullptr;
+    MaskedDrawHost*   h_masked_ = nullptr; // pinned
 
     // NVMe Expert Offload of W <= 2 (Mode A Hybrid cudaMalloc+HOST_NUMA default; Mode B Direct-VMM fallback)
     bool init_nvme_offload(std::string* err_out);

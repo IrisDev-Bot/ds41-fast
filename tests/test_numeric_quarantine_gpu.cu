@@ -475,13 +475,12 @@ int run(bool bench) {
             sink->head_row = 0u;
             path ? h.cert(M) : h.bf16(M);
             const auto s = get(h.score, M); const auto id = get(h.id, M);
-            REQUIRE(sink->head_row == (path == 1 || kind < 3 ? uint32_t(r) + 1u : 0u));
+            REQUIRE(sink->head_row == uint32_t(r) + 1u);
             for (int m = 0; m < M; ++m) {
                 REQUIRE(id[m] >= 0 && id[m] < V);
                 REQUIRE(row_fault[m] == (m == r ? 1u : 0u));
                 if (m == r) {
-                    // The BF16 path sees finite (zero) logits for an all-zero row.
-                    if (path == 1 || kind < 3) REQUIRE(numeric_guard::score_faulted(s[m]));
+                    REQUIRE(numeric_guard::score_faulted(s[m]));
                 } else {
                     REQUIRE(!numeric_guard::score_faulted(s[m]));
                     REQUIRE(std::memcmp(&s[m], &clean_s[M][m], 8) == 0 && id[m] == clean_i[M][m]);

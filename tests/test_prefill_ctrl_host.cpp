@@ -1330,16 +1330,16 @@ std::vector<FailCase> fail_cases() {
     return {{"burst", pair_with_lookahead(40u)}, {"vision over TCP", vision}, {"one message", prefill(300, true, 43u)}};
 }
 
-// Rows that a JSON schema refused, with their masks: over RDMA from 1 row to the most one command takes, behind the
-// truncation that was still waiting, unchanged. A broken command poisons the worker.
+// Rows that a JSON schema refused, with their masks, from 1 row to the most one command takes: over RDMA, or over TCP without
+// bursts, unchanged, behind the truncation that was still waiting and before the next command. A broken one poisons the worker.
 void test_masked_rows() {
     namespace gm = ds41::grammar;
     const uint32_t words = gm::vocab_words(ds41::kVocabSize);
     std::mt19937 rng(20u);
-    int cases = 0;
-    for (const auto& k : kNets) {
+    int cases = 0, tcp = 0;
+    for (const auto& k : kNets) for (const bool bursts : {true, false}) {
         for (int n : {1, 2, 3, gm::kMaxMaskedRows}) {
-            Cluster c(k.world, k.net, true);
+            Cluster c(k.world, k.net, bursts);
             std::vector<gm::MaskedRow> rows;
             for (int i = 0; i < n; ++i) {
                 rows.push_back({(uint64_t(rng()) << 32) | rng(), int32_t(i) - 1, int32_t(rng() % 64u), int32_t(rng() % 900000u), 0.5f * float(i)});
@@ -1354,14 +1354,16 @@ void test_masked_rows() {
                     CHECK(next_command(*w).st == WorkerPollStatus::CmdPrefillResume && w->short_cmd == 4711u);
                     CHECK(next_command(*w).st == WorkerPollStatus::CmdGrammarMask);
                     CHECK(same_vec(w->last_worker_masked_rows(), rows) && same_vec(w->last_worker_masks(), masks));
+                    CHECK(next_command(*w).st == WorkerPollStatus::CmdPrefillResume && w->short_cmd == 4712u);
                 });
             }
-            CHECK(c.head.broadcast_masked_rows(rows.data(), n, masks.data(), words));
+            CHECK(c.head.broadcast_masked_rows(rows.data(), n, masks.data(), words) && send_short(c, 4712u));
             for (auto& t : readers) t.join();
-            // Eight masks are 160 KB: with small slots that is more than what the ring holds at once, so it takes TCP.
-            const bool fits = gm::masked_rows_bytes(uint32_t(n), words) + sizeof(StepCmdHeader) <=
-                              pc::burst_room(true, true, false, false, c.head.rdma_ctrl_max_payload(), 1u);
-            CHECK((c.tcp_bytes() == 0u) == fits && !c.overrun());
+            const size_t bytes = gm::masked_rows_bytes(uint32_t(n), words) + sizeof(StepCmdHeader); // 129 KB for eight
+            const bool rdma = bursts || bytes <= c.head.rdma_ctrl_max_payload();
+            CHECK(rdma ? c.tcp_bytes() == 0u : c.tcp_bytes() >= bytes * size_t(k.world - 1));
+            CHECK(!c.overrun());
+            tcp += !rdma;
             CHECK(!c.head.broadcast_masked_rows(rows.data(), 0, masks.data(), words));
             CHECK(!c.head.broadcast_masked_rows(rows.data(), gm::kMaxMaskedRows + 1, masks.data(), words));
             ++cases;
@@ -1383,7 +1385,8 @@ void test_masked_rows() {
         (void)parse(w, bytes, g);
         CHECK(g.st == (broken == 0 ? WorkerPollStatus::CmdGrammarMask : WorkerPollStatus::Error) && w.poisoned_ == (broken != 0));
     }
-    std::printf("[PASS] masked rows: %d commands of 1 to %d rows\n", cases, gm::kMaxMaskedRows);
+    CHECK(tcp > 0 && tcp < cases);
+    std::printf("[PASS] masked rows: %d commands of 1 to %d rows, %d over TCP\n", cases, gm::kMaxMaskedRows, tcp);
 }
 
 // The same commands while the channel is healthy: they take the paths that the test below closes.

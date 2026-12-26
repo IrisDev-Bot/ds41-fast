@@ -1130,8 +1130,7 @@ bool Ds41Tp4Runtime::init(
         !alloc_rest_z(&d_cert_coarse_, std::max<size_t>(static_cast<size_t>(cert_int8_max_m_) * head_rows, static_cast<size_t>(cert_int8_max_m_) * 48u * 2u) * sizeof(double), "d_cert_coarse") ||
         !alloc_rest_z(&d_cert_surv_ids_, static_cast<size_t>(16) * head_rows * sizeof(int32_t), "d_cert_surv_ids") ||
         !alloc_rest_z(&d_batch_last_hidden_, static_cast<size_t>(dspark_max_tap_rows_) * H * sizeof(__nv_bfloat16), "d_batch_last_hidden") ||
-        !alloc_rest_z(&d_masked_, sizeof(MaskedDrawDevice), "d_masked") ||
-        !alloc_rest_z(&d_masked_logits_, static_cast<size_t>(MaskedDrawInput::kRows) * head_rows * sizeof(float), "d_masked_logits")) {
+        !alloc_rest_z(&d_masked_, sizeof(MaskedDrawDevice), "d_masked")) {
         destroy();
         return false;
     }
@@ -4463,7 +4462,6 @@ void Ds41Tp4Runtime::destroy() {
     freep(d_comp_pair_even_); freep(d_comp_save_even_);
     freep(d_logits_local_);
     freep(d_masked_);
-    freep(d_masked_logits_);
     freep(d_draft_logits_local_);
     bv_draft_rows_cap_ = 0;
     bv_draft_v_local_ = 0;

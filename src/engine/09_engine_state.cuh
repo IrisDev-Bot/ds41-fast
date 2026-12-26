@@ -417,6 +417,8 @@ struct ds41_engine_t {
         std::vector<ds41::grammar::SampledPath<ds41::runtime::TokenSampleOutput>> grammar_paths; // requests with a JSON schema
         std::vector<int32_t> grammar_drafts;
         ds41::grammar::MaskedRedraw<ds41::runtime::TokenSampleOutput> grammar_redraw;
+        int    redrawn   = 0;   // of the last redraw_refused_locked(): rows, and the time for their masks and draws
+        double redraw_ms = 0.0;
 
         void reserve_for(size_t max_slots, size_t max_rows) {
             const size_t s = std::max<size_t>(max_slots, 32u);

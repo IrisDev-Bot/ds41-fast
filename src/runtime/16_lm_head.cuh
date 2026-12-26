@@ -42,11 +42,13 @@ __global__ void rt_lm_head_local_argmax_kernel(
 
     double best_s = -1e300;
     int32_t best_id = vocab_offset;
-    bool bad = false; // any NaN/Inf logit in this row (numerical quarantine)
+    // Numerical quarantine: a NaN/Inf logit, or only zeros, which is what a hidden state of zeros gives.
+    bool bad = false, nonzero = false;
     if (greedy) {
         for (int v = tid; v < V_local; v += blockDim.x) {
             float lv = row[v];
             bad |= !isfinite(lv);
+            nonzero |= lv != 0.0f;
             int32_t gid = vocab_offset + v;
             if constexpr (HasGrammarMask) {
                 if (row_mask != nullptr) {
@@ -70,6 +72,7 @@ __global__ void rt_lm_head_local_argmax_kernel(
             bool active = (v < V_local);
             const float lv = active ? row[v] : 0.0f;
             bad |= (active && !isfinite(lv));
+            nonzero |= lv != 0.0f;
             const int32_t gid = vocab_offset + v;
             if constexpr (HasGrammarMask) {
                 if (active && row_mask != nullptr) {
@@ -84,6 +87,7 @@ __global__ void rt_lm_head_local_argmax_kernel(
                 &sm_cta_ord, best_s, best_id);
         }
     }
+    if (__syncthreads_or(nonzero ? 1 : 0) == 0) bad = true;
     if (bad) best_s = ds41::numeric_guard::fault_score(); // wins every max reduction below
 
     __shared__ double sm_s[256];

@@ -5,6 +5,7 @@
 #include "ds41_numeric_guard.hpp"
 #include "ds41_sampler.hpp"
 #include "ds41_spec_oracle.hpp"
+#include "ds41_tp_layout.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -369,17 +370,16 @@ inline MaskedArgmaxResult sample_masked_token_exact(
     uint32_t words,
     int world_size = 1
 ) noexcept {
-    if (world_size <= 1 || world_size > ds41::kWorldSize || vocab_size < world_size || (vocab_size % world_size) != 0) {
+    if (world_size <= 1 || world_size > ds41::kWorldSize) {
         auto r = sample_masked_shard_exact(logits, vocab_size, 0, seq_pos, params, row_mask, words);
         if (ds41::numeric_guard::score_faulted(r.score)) r.faulted = true;
         return r;
     }
-    const int32_t v_local = vocab_size / world_size;
     MaskedArgmaxResult shards[ds41::kWorldSize]{};
     for (int r = 0; r < world_size; ++r) {
-        const int32_t off = r * v_local;
-        shards[r] = sample_masked_shard_exact(
-            logits + off, v_local, off, seq_pos, params, row_mask, words);
+        const auto part = ds41::tp::split_blocks(vocab_size, ds41::tp::kScaleBlock, r, world_size); // as tp::vocab_range()
+        shards[r] = sample_masked_shard_exact(logits + part.first, static_cast<int32_t>(part.size()), static_cast<int32_t>(part.first),
+                                              seq_pos, params, row_mask, words);
     }
     return reduce_masked_shards_exact(shards, world_size);
 }
@@ -393,6 +393,7 @@ inline MaskedArgmaxResult sample_masked_token_exact(
 //   - Never advances `grammar` on rejected drafts or trailing tokens past completion.
 struct SpecVerifyStepOutcome {
     std::vector<int32_t> emitted;
+    std::vector<double>  scores;               // of the emitted tokens
     int32_t              accepted_drafts = 0;
     bool                 finished        = false;
     uint8_t              finish_reason   = 0u; // 0=none, 1=eos/complete, 2=length, 4=fault
@@ -433,6 +434,7 @@ inline SpecVerifyStepOutcome run_spec_verify_step_reference(
 
     std::vector<int32_t> target_toks(static_cast<size_t>(m), eos_token_id);
     std::vector<bool>    row_faulted(static_cast<size_t>(m), false);
+    std::vector<double>  row_scores(static_cast<size_t>(m), 0.0);
     std::vector<float>   row_logits(static_cast<size_t>(vocab_size), 0.0f);
     std::vector<int32_t> seq = committed_prefix;
     // Production `forward_tokens` samples row `r` at anchor position `committed_prefix.size() - 1 + r`.
@@ -448,6 +450,7 @@ inline SpecVerifyStepOutcome run_spec_verify_step_reference(
             row_logits.data(), vocab_size, base_pos + static_cast<uint64_t>(r), sp, mask_ptr, words, world_size);
         target_toks[static_cast<size_t>(r)] = sampled.token_id;
         row_faulted[static_cast<size_t>(r)] = sampled.faulted;
+        row_scores[static_cast<size_t>(r)]  = sampled.score;
     }
 
     int32_t a = 0;
@@ -473,6 +476,7 @@ inline SpecVerifyStepOutcome run_spec_verify_step_reference(
             break;
         }
         out.emitted.push_back(tok);
+        out.scores.push_back(row_scores[static_cast<size_t>(j)]);
         ++emitted_cnt;
         if (j < a) out.accepted_drafts++;
         if (tok == eos_token_id || g_rc == kAdvanceComplete) {

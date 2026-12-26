@@ -233,9 +233,12 @@ inline bool check_sampled_row(ActiveReq& r, uint64_t id, const ds41::runtime::To
 // Replaces every sampled token of `paths` (decode_scratch.grammar_paths) that a grammar refuses by the masked draw of the same
 // row. Must be the last collective of the pass: the workers draw when the command reaches them, after everything else that
 // belongs to the pass.
-inline bool redraw_refused_locked(ds41_engine_t* engine, int* redrawn = nullptr) {
+inline bool redraw_refused_locked(ds41_engine_t* engine) {
     constexpr uint32_t words = ds41::grammar::vocab_words(ds41::kVocabSize);
-    auto& paths = engine->decode_scratch.grammar_paths;
+    const auto t0 = std::chrono::steady_clock::now();
+    auto& paths   = engine->decode_scratch.grammar_paths;
+    auto& redrawn = engine->decode_scratch.redrawn;
+    redrawn = 0;
     const bool ok = engine->decode_scratch.grammar_redraw.run(paths, words, [&](
             const ds41::grammar::MaskedRow* rows, int n, const uint32_t* masks, ds41::runtime::TokenSampleOutput* out) {
         std::string err;
@@ -246,7 +249,8 @@ inline bool redraw_refused_locked(ds41_engine_t* engine, int* redrawn = nullptr)
         }
         engine->cluster.note_collective_sync();
         return true;
-    }, redrawn);
+    }, &redrawn);
+    engine->decode_scratch.redraw_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     for (const auto& p : paths) {
         if (!p.failed) continue;
         auto& r = engine->reqs.at(p.request);
@@ -2456,15 +2460,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             }
             pf_guard.abort_nonblocking = false;
             engine->cluster.note_collective_sync();
-            if (dp) {
-                dp->target_forward_ms += StepProfileStats::ms_since(tf);
-                dp->step_total_ms += StepProfileStats::ms_since(t_dec0);
-                dp->decode_steps++;
-                dp->decode_m_sum += static_cast<uint64_t>(M);
-                dp->decode_out_sum += static_cast<uint64_t>(M);
-                const auto gstats = engine->tp4_runtime.decode_graph_stats();
-                dp->maybe_flush_decode(&gstats);
-            }
+            if (dp) dp->target_forward_ms += StepProfileStats::ms_since(tf);
             if (static_cast<int>(fout.sampled.size()) < M) {
                 return DS41_ERR_INTERNAL;
             }
@@ -2475,8 +2471,15 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 const auto& r = engine->reqs.at(id);
                 add_grammar_path(engine, id, r, i, r.next_pos, &fout.sampled[static_cast<size_t>(i)], 1, nullptr);
             }
-            int redrawn = 0;
-            if (!redraw_refused_locked(engine, &redrawn)) return DS41_ERR_INTERNAL;
+            if (!redraw_refused_locked(engine)) return DS41_ERR_INTERNAL;
+            if (dp) {
+                dp->step_total_ms += StepProfileStats::ms_since(t_dec0);
+                dp->decode_steps++;
+                dp->decode_m_sum += static_cast<uint64_t>(M);
+                dp->decode_out_sum += static_cast<uint64_t>(M);
+                const auto gstats = engine->tp4_runtime.decode_graph_stats();
+                dp->maybe_flush_decode(&gstats);
+            }
             if (engine->spec_trace.on() && M == 1) { // a step without drafts, test only
                 const auto& rq = engine->reqs.at(decode_ids[0]);
                 engine->spec_trace.begin_request(decode_ids[0], rq.prompt, rq.params.temperature, rq.params.seed);
@@ -2487,8 +2490,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 trace.begin  = trace_t0;
                 trace.draft0 = trace.draft1 = trace.fwd0 = trace_fwd0;
                 trace.fwd1   = trace_fwd1;
-                trace.redrawn   = redrawn;
-                trace.redraw_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - trace_fwd1).count();
+                trace.redrawn   = dsc.redrawn;
+                trace.redraw_ms = dsc.redraw_ms;
                 trace.emitted.assign(1u, fout.sampled[0].token_id);
                 const auto st = engine->tp4_runtime.nvme_offload_stats();
                 engine->spec_trace.write(trace, st.total_lookups, st.total_cold_misses, st.total_nvme_wait_ns);
@@ -6079,7 +6082,6 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             }
 
             if (any_grammar_verify) {
-                const auto t0 = std::chrono::steady_clock::now();
                 auto& drafts = dsc.grammar_drafts;
                 drafts.clear();
                 drafts.reserve(static_cast<size_t>(total_verify_rows)); // the paths point into it
@@ -6092,10 +6094,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                                      fout.sampled.data() + sds.batch_offset,
                                      std::min({sds.rows(), live_rows, r.params.max_tokens - r.generated}), first_draft);
                 }
-                int redrawn = 0;
-                if (!redraw_refused_locked(engine, &redrawn)) return DS41_ERR_INTERNAL;
-                trace.redrawn   = redrawn;
-                trace.redraw_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                if (!redraw_refused_locked(engine)) return DS41_ERR_INTERNAL;
+                trace.redrawn   = dsc.redrawn;
+                trace.redraw_ms = dsc.redraw_ms;
             }
 
             // 3d. Exact Lossless Prefix Verification + Fork Sibling Commit + Metrics + Lockstep KV Rollback
@@ -6251,7 +6252,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     }
                 }
                 // Pass 23A: Opt-in unbiased global 4-rank `DS41TRC2` trace dump (`DS41_TRACE_DUMP_PATH`, strictly OFF by default!)
-                if (engine->trace_dump_enabled && engine->trace_dump_file.is_open() &&
+                if (engine->trace_dump_enabled && engine->trace_dump_file.is_open() && trace.redrawn == 0 && // it reuses the logits
                     !sds.used_copy_draft && sds.neural_idx >= 0 && sds.k_slot > 0 && !trace_dspark_x_norm.empty()) {
                     const uint64_t step_id = ++engine->trace_dump_step;
                     const int blk_cap = engine->tp4_runtime.last_dspark_x_stride();

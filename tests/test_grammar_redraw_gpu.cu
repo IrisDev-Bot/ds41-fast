@@ -1,22 +1,25 @@
 // tests/test_grammar_redraw_gpu.cu - the masked draw behind a pass equals a mask inside the pass, bit for bit, on one GB10.
 //
 // A pass keeps the hidden state of each row with its four streams mixed (rt_capture_last_hidden_kernel). Where a JSON schema
-// refuses the winner of a row, sample_rows_masked() draws again from that state. For 16 rows per pass, on the head shards of
-// one, two, three and four ranks, greedy and at several temperatures, with equal rows in the head (exact ties):
+// refuses the winner of a row, sample_rows_masked() draws again from that state. Here with its kernels, on the vocabulary
+// ranges of one to four ranks and their reduction, 16 rows per pass, greedy and at several temperatures, with equal rows in the
+// head (exact ties, also between ranks):
 //   1. the final norm of the stored state has the bits of the norm in the pass;
 //   2. the free winner of a row, if its mask allows it, is the winner under the mask, with the same score bits;
 //   3. any other row, drawn again among up to eight rows of the pass, gives the token and the score bits of the mask in the pass;
-//   4. a row that is not finite or all zero is reported in both ways.
+//   4. a row that is not finite or all zero is a fault in the free pass, with the mask and drawn again, whatever the mask allows.
 // That the 4-bit head gives the free winner of the dense head, ties included, is the subject of bench_lmhead_g16_2stage_gpu.
-// Prints the time of a redraw at the end.
+// Prints the time of the kernels of a redraw at the end (without the command, the uploads and the reduction).
 #include "../src/ds41_tp4_runtime.cu"
 
 #include <random>
 
 namespace ds41::runtime {
 namespace {
-#define REQUIRE(c) do { if (!(c)) { std::fprintf(stderr, "FAIL %s:%d %s\n", __FILE__, __LINE__, #c); std::exit(1); } } while (0)
-#define CU(e) REQUIRE((e) == cudaSuccess)
+#define REQUIRE(...) do { if (!(__VA_ARGS__)) { std::fprintf(stderr, "FAIL %s:%d %s\n", __FILE__, __LINE__, #__VA_ARGS__); std::exit(1); } } while (0)
+#define CU(...) REQUIRE((__VA_ARGS__) == cudaSuccess)
+using BF   = __nv_bfloat16;
+using Cand = DistributedArgmaxCandidate;
 constexpr int H = kHiddenSize, M = 16, V = kVocabSize, kN = ds41::grammar::kMaxMaskedRows;
 constexpr uint32_t kWords = ds41::grammar::vocab_words(V);
 
@@ -24,8 +27,8 @@ template <class T> T* dev(size_t n) { T* p = nullptr; CU(cudaMalloc(&p, n * size
 template <class T> void put(T* d, const std::vector<T>& h) { CU(cudaMemcpy(d, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice)); }
 template <class T> std::vector<T> get(const T* d, size_t n) { std::vector<T> h(n); CU(cudaMemcpy(h.data(), d, n * sizeof(T), cudaMemcpyDeviceToHost)); return h; }
 
-// Weights around zero from a hash. Token ids that are 7 modulo 1000 repeat token 7: ties across every shard.
-__global__ void fill_head(__nv_bfloat16* w) {
+// Weights around zero from a hash. Token ids that are 7 modulo 1000 repeat token 7: ties across every range.
+__global__ void fill_head(BF* w) {
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= static_cast<size_t>(V) * H) return;
     size_t gid = i / H;
@@ -37,65 +40,79 @@ __global__ void fill_head(__nv_bfloat16* w) {
     w[i] = __float2bfloat16((static_cast<float>(x & 0xFFFFu) / 32768.0f - 1.0f) * 0.02f);
 }
 
-struct Sampled { std::vector<double> score; std::vector<int32_t> id; };
-struct Draw { // as in sample_rows_masked() and in the pass before it
-    __nv_bfloat16 *h4 = dev<__nv_bfloat16>(size_t(M) * 4 * H), *x = dev<__nv_bfloat16>(size_t(M) * H);
+struct Winners { std::vector<Cand> free, masked; };
+struct Draw { // the end of a pass, or a redraw
+    BF *h4 = dev<BF>(size_t(M) * 4 * H), *x = dev<BF>(size_t(M) * H);
     float *mix = dev<float>(M * 4), *temps = dev<float>(M), *logits = dev<float>(size_t(M) * V);
     uint64_t *seeds = dev<uint64_t>(M), *pos = dev<uint64_t>(M);
-    uint32_t *masks = dev<uint32_t>(size_t(M) * kWords), *bad = dev<uint32_t>(M);
-    uint8_t* active = dev<uint8_t>(M);
-    double* score = dev<double>(M);
-    int32_t* id = dev<int32_t>(M);
-    void norm(const __nv_bfloat16* w, int n) {
-        rt_mhc_pre_mix_rmsnorm_kernel<<<n, 256>>>(h4, mix, w, pack::DTYPE_BF16, x, n, H, kRmsNormEps);
-        rt_row_fault_kernel<<<n, 256>>>(x, bad, n, H);
-    }
-    void head(const __nv_bfloat16* w, int rows, int n) {
-        CU(launch_linear_dense<false, 0>(x, w, pack::DTYPE_BF16, logits, n, rows, H, 1.0f, nullptr, nullptr));
-    }
-    template <bool Masked> Sampled argmax(int rows, int offset, int n) {
-        rt_lm_head_local_argmax_kernel<Masked><<<n, 256>>>(logits, seeds, pos, temps, score, id, n, rows, offset,
-                                                           Masked ? masks : nullptr, Masked ? active : nullptr, Masked ? int(kWords) : 0);
+    uint32_t* masks = dev<uint32_t>(size_t(M) * kWords);
+    uint8_t*  active = dev<uint8_t>(M);
+    double*   score = dev<double>(M);
+    int32_t*  id = dev<int32_t>(M);
+    Cand*     best = dev<Cand>(M);
+    void norm(const BF* w, int n) { rt_mhc_pre_mix_rmsnorm_kernel<<<n, 256>>>(h4, mix, w, pack::DTYPE_BF16, x, n, H, kRmsNormEps); }
+    template <bool Masked> std::vector<Cand> argmax(const tp::Range& part, int n) {
+        rt_lm_head_local_argmax_kernel<Masked><<<n, 256>>>(
+            logits, seeds, pos, temps, score, id, n, static_cast<int>(part.size()), static_cast<int>(part.first),
+            Masked ? masks : nullptr, Masked ? active : nullptr, Masked ? static_cast<int>(kWords) : 0);
+        rt_lm_head_pack_arg_cands_kernel<<<1, 32>>>(score, id, best, n);
         CU(cudaGetLastError());
-        return {get(score, n), get(id, n)};
+        return get(best, size_t(n));
+    }
+    Winners winners(const BF* w, int world, int n, bool free) {
+        std::vector<std::vector<Cand>> f, m;
+        for (int rank = 0; rank < world; ++rank) {
+            const auto part = tp::vocab_range(rank, world);
+            CU(launch_linear_dense<false, 0>(x, w + size_t(part.first) * H, pack::DTYPE_BF16, logits, n, static_cast<int>(part.size()), H,
+                                             1.0f, nullptr, nullptr));
+            if (free) f.push_back(argmax<false>(part, n));
+            m.push_back(argmax<true>(part, n));
+        }
+        const auto reduce = [&](const std::vector<std::vector<Cand>>& ranks) {
+            std::vector<Cand> out;
+            for (int i = 0; i < n && !ranks.empty(); ++i) {
+                Cand g[4] = {};
+                for (int rank = 0; rank < world; ++rank) g[rank] = ranks[size_t(rank)][size_t(i)];
+                out.push_back(world == 1 ? g[0] : p36a::prompt_winner(g, static_cast<int>(i % world), world));
+            }
+            return out;
+        };
+        return {reduce(f), reduce(m)};
     }
 };
-bool same_bits(double a, double b) { return std::memcmp(&a, &b, 8) == 0; }
+bool same(const Cand& a, const Cand& b) { return a.token_id == b.token_id && std::memcmp(&a.score, &b.score, 8) == 0; }
+bool fault(const Cand& c) { return numeric_guard::score_faulted(c.score); }
 
 int run() {
     std::mt19937_64 rng(20u);
-    auto* w = dev<__nv_bfloat16>(size_t(V) * H);
-    auto* norm_w = dev<__nv_bfloat16>(H);
+    auto *w = dev<BF>(size_t(V) * H), *norm_w = dev<BF>(H), *stored = dev<BF>(size_t(M) * H);
     fill_head<<<static_cast<unsigned>((size_t(V) * H + 255u) / 256u), 256>>>(w);
-    std::vector<__nv_bfloat16> nw(H);
+    CU(cudaGetLastError());
+    std::vector<BF> nw(H);
     for (auto& v : nw) v = __float2bfloat16(0.5f + float(rng() % 1000u) * 1e-3f);
     put(norm_w, nw);
-    auto* stored = dev<__nv_bfloat16>(size_t(M) * H);
+    const auto w7 = get(w + size_t(7) * H, H);
     Draw pass, again;
-    {
-        std::vector<float> one(M * 4, 0.0f);
-        for (int m = 0; m < M; ++m) one[size_t(m) * 4] = 1.0f;
-        put(again.mix, one);
-        put(again.active, std::vector<uint8_t>(M, 1u));
-        put(pass.active, std::vector<uint8_t>(M, 1u));
-    }
-    long kept = 0, redrawn = 0, tied = 0, tie_moves = 0, broken = 0;
+    std::vector<float> one(M * 4, 0.0f);
+    for (int m = 0; m < M; ++m) one[size_t(m) * 4] = 1.0f;
+    put(again.mix, one);
+    put(again.active, std::vector<uint8_t>(M, 1u));
+    put(pass.active, std::vector<uint8_t>(M, 1u));
+
+    long kept[2] = {}, redrawn[2] = {}, tied = 0, moved = 0, moved_rank = 0, faults[2] = {};
     std::normal_distribution<float> gauss;
-    const int kRounds = 60;
-    for (int round = 0; round < kRounds; ++round) {
-        std::vector<__nv_bfloat16> h(size_t(M) * 4 * H);
+    for (int round = 0; round < 300; ++round) {
+        std::vector<BF> h(size_t(M) * 4 * H);
         std::vector<float> mix(M * 4), temps(M);
         std::vector<uint64_t> seeds(M), pos(M);
         const float size = std::pow(10.0f, float(int(rng() % 5u)) - 2.0f);
         for (auto& v : h) v = __float2bfloat16(gauss(rng) * size);
-        // A few rows point at the repeated token, so that the best score is a tie.
-        const auto w7 = get(w + size_t(7) * H, H);
         for (int m = 0; m < M; ++m) {
             for (int s = 0; s < 4; ++s) mix[size_t(m) * 4 + s] = gauss(rng) * 0.5f + 0.25f;
             temps[m] = m % 3 == 0 ? 0.0f : m % 3 == 1 ? 1.0f : 0.3f + 0.1f * float(rng() % 10u);
             seeds[m] = rng();
             pos[m]   = rng() % 1000000u;
-            if (m % 4 != 0) continue;
+            if (m % 4 != 0) continue; // these point at the repeated token, so that the best score is a tie
             const float sum = mix[size_t(m) * 4] + mix[size_t(m) * 4 + 1] + mix[size_t(m) * 4 + 2] + mix[size_t(m) * 4 + 3];
             for (int s = 0; s < 4; ++s) {
                 for (int d = 0; d < H; ++d) {
@@ -104,98 +121,93 @@ int run() {
                 }
             }
         }
-        if (round % 5 == 4) { // rows the pass must report
-            for (int s = 0; s < 4; ++s) for (int d = 0; d < H; ++d) h[(size_t(5) * 4 + s) * H + d] = __float2bfloat16(0.0f);
+        const bool broken = round % 5 == 4; // row 5 all zero, row 10 with an infinity
+        if (broken) {
+            std::fill_n(h.begin() + size_t(5) * 4 * H, size_t(4) * H, __float2bfloat16(0.0f));
             h[size_t(10) * 4 * H + 77] = __float2bfloat16(std::numeric_limits<float>::infinity());
         }
         put(pass.h4, h); put(pass.mix, mix); put(pass.temps, temps); put(pass.seeds, seeds); put(pass.pos, pos);
         rt_capture_last_hidden_kernel<<<dim3((H + 255) / 256, M), 256>>>(pass.h4, pass.mix, nullptr, stored, nullptr, M, M, H);
         pass.norm(norm_w, M);
-        const auto bad = get(pass.bad, M);
         const auto x_pass = get(pass.x, size_t(M) * H);
 
         for (int world = 1; world <= 4; ++world) {
-            for (int rank = 0; rank < world; ++rank) {
-                if (world > 1 && rank != int(rng() % unsigned(world))) continue;
-                const int base = (V / 32 / world) * 32; // whole words are enough here, the shipped shards are tested elsewhere
-                const int offset = rank * base, rows = rank + 1 == world ? V - offset : base;
-                const auto* shard = w + size_t(offset) * H;
-                pass.head(shard, rows, M);
-                const auto free = pass.argmax<false>(rows, offset, M);
-                // Masks: dense, thin, single tokens, and for the ties all repeated tokens but the smaller ones.
-                std::vector<uint32_t> masks(size_t(M) * kWords);
-                for (int m = 0; m < M; ++m) {
-                    uint32_t* mask = masks.data() + size_t(m) * kWords;
-                    const int kind = int(rng() % 4u);
-                    if (kind == 0) for (uint32_t i = 0; i < kWords; ++i) mask[i] = uint32_t(rng());
-                    if (kind == 1) for (uint32_t i = 0; i < kWords; ++i) mask[i] = uint32_t(rng() & rng() & rng() & rng() & rng() & rng());
-                    if (kind == 2) for (int k = 0; k < 3; ++k) { const int t = offset + int(rng() % unsigned(rows)); mask[t >> 5] |= 1u << (t & 31); }
-                    if (kind == 3) {
-                        const int first = offset + int(rng() % unsigned(rows));
-                        for (int t = first; t < V; ++t) mask[t >> 5] |= 1u << (t & 31);
-                    }
+            std::vector<uint32_t> masks(size_t(M) * kWords);
+            for (int m = 0; m < M; ++m) { // half of the tokens, few of them, three, all but the first ones, all
+                uint32_t* mask = masks.data() + size_t(m) * kWords;
+                const int kind = int(rng() % 5u), first = kind == 4 ? 0 : int(rng() % unsigned(V));
+                if (kind == 0) for (uint32_t i = 0; i < kWords; ++i) mask[i] = uint32_t(rng());
+                if (kind == 1) for (uint32_t i = 0; i < kWords; ++i) mask[i] = uint32_t(rng() & rng() & rng() & rng() & rng() & rng());
+                if (kind == 2) for (int k = 0; k < 3; ++k) { const int t = int(rng() % unsigned(V)); mask[t >> 5] |= 1u << (t & 31); }
+                if (kind >= 3) for (int t = first; t < V; ++t) mask[t >> 5] |= 1u << (t & 31);
+            }
+            put(pass.masks, masks);
+            const auto all = pass.winners(w, world, M, true);
+            std::vector<int> refused;
+            for (int m = 0; m < M; ++m) {
+                const auto &free = all.free[size_t(m)], &want = all.masked[size_t(m)];
+                const bool bad = broken && (m == 5 || m == 10);
+                REQUIRE(fault(free) == bad && fault(want) == bad);
+                const bool allowed = grammar::bit_allowed(masks.data() + size_t(m) * kWords, kWords, free.token_id);
+                if (!allowed || bad) refused.push_back(m); // the engine stops at a fault, but its redraw would see it as well
+                if (bad) { ++faults[allowed]; continue; }
+                if (allowed) {
+                    REQUIRE(same(want, free));
+                    ++kept[temps[m] > 0.0f];
+                    tied += temps[m] == 0.0f && free.token_id % 1000 == 7;
+                } else if (temps[m] == 0.0f && free.token_id % 1000 == 7 && want.token_id % 1000 == 7) {
+                    REQUIRE(want.score == free.score && want.token_id > free.token_id);
+                    ++moved;
+                    const auto part = tp::vocab_range(0, world);
+                    moved_rank += free.token_id < part.last && want.token_id >= part.last;
                 }
-                put(pass.masks, masks);
-                const auto want = pass.argmax<true>(rows, offset, M);
-                std::vector<int> refused;
-                for (int m = 0; m < M; ++m) {
-                    const bool finite = free.score[m] < 1e299;
-                    const int32_t t = free.id[m];
-                    if (finite && ds41::grammar::bit_allowed(masks.data() + size_t(m) * kWords, kWords, t)) {
-                        REQUIRE(want.id[m] == t && same_bits(want.score[m], free.score[m]));
-                        ++kept;
-                        tied += temps[m] == 0.0f && t % 1000 == 7;
-                    } else {
-                        refused.push_back(m);
-                        tie_moves += finite && t % 1000 == 7 && want.id[m] % 1000 == 7 && same_bits(want.score[m], free.score[m]);
-                    }
+            }
+            std::shuffle(refused.begin(), refused.end(), rng);
+            for (size_t off = 0; off < refused.size(); off += kN) {
+                const int n = int(std::min<size_t>(kN, refused.size() - off));
+                std::vector<float> t(n);
+                std::vector<uint64_t> s(n), p(n);
+                std::vector<uint32_t> k(size_t(n) * kWords);
+                for (int i = 0; i < n; ++i) {
+                    const int m = refused[off + size_t(i)];
+                    CU(cudaMemcpy(again.h4 + size_t(i) * 4 * H, stored + size_t(m) * H, H * 2, cudaMemcpyDeviceToDevice));
+                    t[i] = temps[m]; s[i] = seeds[m]; p[i] = pos[m];
+                    std::copy_n(masks.data() + size_t(m) * kWords, kWords, k.data() + size_t(i) * kWords);
                 }
-                std::shuffle(refused.begin(), refused.end(), rng);
-                for (size_t off = 0; off < refused.size(); off += kN) {
-                    const int n = int(std::min<size_t>(kN, refused.size() - off));
-                    std::vector<float> t(n);
-                    std::vector<uint64_t> s(n), p(n);
-                    std::vector<uint32_t> k(size_t(n) * kWords);
-                    for (int i = 0; i < n; ++i) {
-                        const int m = refused[off + size_t(i)];
-                        CU(cudaMemcpy(again.h4 + size_t(i) * 4 * H, stored + size_t(m) * H, H * 2, cudaMemcpyDeviceToDevice));
-                        t[i] = temps[m]; s[i] = seeds[m]; p[i] = pos[m];
-                        std::copy_n(masks.data() + size_t(m) * kWords, kWords, k.data() + size_t(i) * kWords);
-                    }
-                    put(again.temps, t); put(again.seeds, s); put(again.pos, p); put(again.masks, k);
-                    again.norm(norm_w, n);
-                    const auto x = get(again.x, size_t(n) * H);
-                    const auto b = get(again.bad, n);
-                    again.head(shard, rows, n);
-                    const auto got = again.argmax<true>(rows, offset, n);
-                    for (int i = 0; i < n; ++i) {
-                        const int m = refused[off + size_t(i)];
-                        REQUIRE(b[i] == bad[m]);
-                        broken += b[i] != 0u;
-                        REQUIRE(b[i] != 0u || std::memcmp(x.data() + size_t(i) * H, x_pass.data() + size_t(m) * H, H * 2) == 0);
-                        REQUIRE(b[i] != 0u || (got.id[i] == want.id[m] && same_bits(got.score[i], want.score[m])));
-                        ++redrawn;
-                    }
+                put(again.temps, t); put(again.seeds, s); put(again.pos, p); put(again.masks, k);
+                again.norm(norm_w, n);
+                const auto x = get(again.x, size_t(n) * H);
+                const auto got = again.winners(w, world, n, false).masked;
+                for (int i = 0; i < n; ++i) {
+                    const int m = refused[off + size_t(i)];
+                    if (broken && (m == 5 || m == 10)) { REQUIRE(fault(got[size_t(i)])); continue; }
+                    REQUIRE(std::memcmp(x.data() + size_t(i) * H, x_pass.data() + size_t(m) * H, H * 2) == 0);
+                    REQUIRE(same(got[size_t(i)], all.masked[size_t(m)]));
+                    ++redrawn[temps[m] > 0.0f];
                 }
             }
         }
     }
-    std::printf("rows whose free winner is allowed: %ld, the same token and score under the mask (%ld greedy ties)\n", kept, tied);
-    std::printf("rows drawn again: %ld, the same as with the mask in the pass (%ld moved to an equal token, %ld reported)\n", redrawn, tie_moves, broken);
-    REQUIRE(kept > 500 && redrawn > 500 && tied > 20 && tie_moves > 5 && broken > 20);
+    std::printf("free winner allowed, the same token and score under the mask: %ld greedy (%ld of them ties), %ld sampled\n", kept[0], tied, kept[1]);
+    std::printf("drawn again, the same as with the mask in the pass: %ld greedy (%ld moved to an equal token, %ld of them on another rank), %ld sampled\n",
+                redrawn[0], moved, moved_rank, redrawn[1]);
+    std::printf("faults seen in all ways: %ld with an allowed winner, %ld with a refused one\n", faults[1], faults[0]);
+    REQUIRE(kept[0] > 1000 && kept[1] > 1000 && redrawn[0] > 1000 && redrawn[1] > 1000 && tied > 100 && moved > 100 && moved_rank > 20);
+    REQUIRE(faults[0] > 50 && faults[1] > 50);
 
     for (int world = 1; world <= 4; ++world) {
-        const int rows = V / world;
-        std::printf("redraw on 1 of %d:", world);
+        const auto part = tp::vocab_range(0, world);
+        std::printf("kernels of a redraw on rank 0 of %d:", world);
         for (int n : {1, 2, 4, 8}) {
             std::vector<double> ms;
             for (int i = 0; i < 40; ++i) {
                 CU(cudaDeviceSynchronize());
                 const auto a = std::chrono::steady_clock::now();
                 again.norm(norm_w, n);
-                again.head(w, rows, n);
+                CU(launch_linear_dense<false, 0>(again.x, w, pack::DTYPE_BF16, again.logits, n, static_cast<int>(part.size()), H, 1.0f, nullptr, nullptr));
                 rt_lm_head_local_argmax_kernel<true><<<n, 256>>>(again.logits, again.seeds, again.pos, again.temps, again.score, again.id,
-                                                                 n, rows, 0, again.masks, again.active, int(kWords));
+                                                                 n, static_cast<int>(part.size()), 0, again.masks, again.active, int(kWords));
+                rt_lm_head_pack_arg_cands_kernel<<<1, 32>>>(again.score, again.id, again.best, n);
                 CU(cudaDeviceSynchronize());
                 ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count());
             }
