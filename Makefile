@@ -1959,6 +1959,20 @@ test-tp2-combine-tx-gpu: $(BUILD)/test_tp2_combine_tx_gpu
 # Routed experts of one decode step at the widths of one and two ranks, from a pool larger than the L2: the bytes of every
 # variant and the time of 40 layers. No model needed. SPLIT_MOE_ARGS="--width 2304 --rows 3 --experts 13".
 .PHONY: bench-split-moe-decode-gpu
+$(BUILD)/test_page_sort_host: tests/test_page_sort_host.cpp include/ds41_page_sort.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+.PHONY: test-page-sort-host bench-page-sort-gpu
+test-page-sort-host: $(BUILD)/test_page_sort_host
+	./$(BUILD)/test_page_sort_host
+test-host: test-page-sort-host
+
+$(BUILD)/bench_page_sort_gpu: tests/bench_page_sort_gpu.cu include/ds41_page_sort.cuh include/ds41_page_sort.hpp | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $< -lcuda -o $@
+
+bench-page-sort-gpu: $(BUILD)/bench_page_sort_gpu
+	./$(BUILD)/bench_page_sort_gpu --slow 8
+
 $(BUILD)/bench_packed_dense_gpu: tests/bench_packed_dense_gpu.cu include/ds41_z2b_mxfp8.cuh include/ds41_z2b_mxfp8.hpp include/ds41_z2b_mxfp8_cuda.cuh include/ds41_decode_fused.cuh | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) -Xptxas=-v,--warn-on-spills $< -lcuda -lpthread -ldl -o $@
 
