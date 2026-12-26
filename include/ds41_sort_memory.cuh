@@ -80,7 +80,7 @@ public:
         while (handles_.size() < most) {
             if (handles_.size() % kLookEvery == 0) { // with access given first: page and access tables cost 3 % on top
                 if (!open_to_gpu(dev)) return no;
-                if (available_bytes() < floor + kLookEvery * page_sort::kPageBytes) break;
+                if (available_bytes() < floor + std::min(kLookEvery, most - handles_.size()) * (page_sort::kPageBytes + kTableBytes)) break;
                 if (late()) return kLate;
             }
             CUmemGenericAllocationHandle h = 0;
@@ -137,7 +137,7 @@ inline Result sort_free_memory(size_t leave_bytes, double limit_ms, Order order,
     std::unique_ptr<Pages> pages;
     std::vector<size_t> back;
     try {
-        const size_t floor = leave_bytes + kSpareBytes, available = available_bytes(), most = available > floor ? (available - floor) / (page_sort::kPageBytes + kTableBytes) : 0;
+        const size_t floor = leave_bytes > SIZE_MAX - kSpareBytes ? SIZE_MAX : leave_bytes + kSpareBytes, available = available_bytes(), most = available > floor ? (available - floor) / (page_sort::kPageBytes + kTableBytes) : 0;
         std::vector<uint8_t> kinds(most, page_sort::kUnknown);
         std::vector<size_t> list[3];
         for (auto& l : list) l.reserve(most);
