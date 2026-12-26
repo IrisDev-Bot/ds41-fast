@@ -23,7 +23,7 @@ Both versions ran in turn on the same Sparks, with default settings and the GPU 
 ### Upgrade (v0.20.0)
 
 - Packs stay valid.
-- Update `ds41-serve` and `libds41_fast.so` together on all Sparks. Different versions refuse each other (startup protocol 22 → **25**, C interface 3 → **4**).
+- Update `ds41-serve` and `libds41_fast.so` together on all Sparks. v0.20.0 refuses older files (startup protocol 22 → **25**, C interface 3 → **4**).
 - **With sparknet**, as on a ring of four Sparks: remove `SPARKNET_ROCE_QP_TIMEOUT=10` from your `cluster.conf` ([why](docs/running.md#two-to-four-sparks-set-a-longer-network-limit)).
 - **With `DS41_JSON_SCHEMA=1`:** a schema can no longer continue a text (`"wo_eos": true`) or answer a `task`. Such requests get HTTP `400`; before, the JSON could be broken.
 - Programs that use the C interface with grammars: [what changes](docs/tuning.md#ds41_json_schema).
@@ -34,10 +34,10 @@ Each change was measured alone, so do not add them up. All are on by default. [T
 
 **One Spark**
 
-- **All answers:** the start sorts the memory so that it reads faster (`DS41_PAGE_KINDS`), and large matrices are kept only once. A step takes 2.8% and 2.2% less time on prose, 1.5% each on code.
+- **All answers:** the start sorts the memory so that it reads faster (`DS41_PAGE_KINDS`), and four large matrices of each layer are kept only once. A step takes 2.8% and 2.2% less time on prose, 1.5% each on code.
 - **Edits, tools and structured text:** about 2% faster, because drafts copy earlier text with changes.
-- **Temperature above 0:** prose is 2.0 to 2.4% faster with a better choice of drafts.
-- **New chats:** the first answer is complete 65&nbsp;ms (prose) to 135&nbsp;ms (code) sooner. Every answer ends about 155&nbsp;ms sooner.
+- **Temperature above 0:** prose is 2.0% faster with a better choice of drafts, and at 0.7 another 2.4%.
+- **New chats:** the first answer is complete 65&nbsp;ms (prose) to 135&nbsp;ms (code) sooner. Answers that end by themselves are done about 155&nbsp;ms sooner.
 - **Smaller changes:** better reads from the SSD, lighter drafts and work that starts earlier.
 
 **Two Sparks**
@@ -63,12 +63,12 @@ Each change was measured alone, so do not add them up. All are on by default. [T
 ### Fixed (v0.20.0)
 
 - **Two to four Sparks, a short pause of the network** could stop the engine. The network card now keeps trying several times longer. Since v0.6.0.
-- **Three Sparks, long pauses with `DS41_PEERS` on Wi-Fi:** running chats no longer wait for that network. With four long prompts 7 of 8 rounds had a pause above 1.6&nbsp;s, now none ([table](docs/tp3.md#control-traffic-over-the-cables)).
-- **Three and four Sparks, a long prompt that never started:** from about 17,000 tokens on (25,000 on three) it could wait without end while short prompts kept coming. In v0.12.0 to v0.19.0, on three Sparks since v0.16.0.
+- **Three Sparks, long pauses with `DS41_PEERS` on Wi-Fi:** running chats no longer wait for that network when a conversation leaves the memory, the context memory grows or a picture is shared. With four long prompts 7 of 8 rounds had a pause above 1.6&nbsp;s, now none ([table](docs/tp3.md#control-traffic-over-the-cables)).
+- **Three and four Sparks, a long prompt that never started:** from about 17,000 tokens on (25,000 on three) it could wait without end while short prompts kept coming next to running answers. Now at most three rounds of short prompts go first. In v0.12.0 to v0.19.0, on three Sparks since v0.16.0.
 - **Three and four Sparks, too little free memory:** the start says so before it loads anything. If only the larger prompt chunks do not fit, it uses smaller ones and logs a warning.
 - **An interrupted start** no longer blocks the next one while it reads new Engram files.
-- **A drive that hangs** while the server stops can no longer write into memory that was already freed. Very unlikely.
-- **One Spark, memory runs out while a draft is prepared:** the engine now always stops with a final error. Before, a program that calls the library itself could try the step again and get other tokens.
+- **A drive that hangs** while the server stops can no longer write into memory that was already freed. Very unlikely, and also in v0.19.0.
+- **One Spark, memory runs out while a draft is prepared:** the engine now always stops with a final error, as the server already did. Before, a program that calls the library itself could try the step again and get other tokens.
 - **Turning thinking off:** `"thinking": {"type": "disabled"}` and `chat_template_kwargs: {"thinking_mode": "chat"}` were ignored in chat completions and now work.
 
 ## v0.19.0 — 2026-12-25

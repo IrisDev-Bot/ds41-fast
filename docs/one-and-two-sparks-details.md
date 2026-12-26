@@ -27,7 +27,7 @@ One change at a time against the same version without it, at 2,200&nbsp;MHz. **�
 | Change | Setting | One Spark | Two Sparks |
 | :--- | :--- | :--- | :--- |
 | Sorted memory pages | `DS41_PAGE_KINDS` | prose −2.7 to −2.9%, code −1.4 to −1.6% | about −3% |
-| Large matrices kept once, packed | `DS41_DENSE_ONE_COPY` | prose −2.2%, code about −1.5% | prose −1.1 to −1.6%, code −0.9 to −1.6%; first token of prompts from 32K about 1% later |
+| `wq_b`, `wo_a`, `wo_b` and the W2 of the shared expert kept once, packed | `DS41_DENSE_ONE_COPY` | prose −2.2%, code about −1.5% | prose −1.1 to −1.6%, code −0.9 to −1.6%; first token of prompts from 32K about 1% later |
 | Better reads from the SSD | `DS41_OFFLOAD_ALIGNED_READS` | prose −1.5%, code and four chats −3% | about −0.6% |
 | Better plan for drafts, temperature above 0 | `DS41_SAMPLED_STREAM_PLAN` | prose +2.0% | prose +1.5% |
 | Better second drafts, temperature 0.7 | `DS41_SAMPLED_SIBLING` | prose +2.4% | prose +2.3% |
@@ -37,13 +37,13 @@ One change at a time against the same version without it, at 2,200&nbsp;MHz. **�
 | Attention starts earlier | `DS41_ATTN_L2PF_LATE_JOIN` | prose −1.0% | – |
 | Read-ahead starts earlier | `DS41_OFFLOAD_ROUTER_PRED_FIRST` | prose −0.6% | – |
 | Lighter drafts | `DS41_DRAFT_VOCAB` | English prose about −1% | English prose about −1% |
-| No work behind the end of an answer | always on | 155&nbsp;ms per answer, 5% of a short tool call | 25&nbsp;ms, 3% |
+| No work behind the end of an answer that ends by itself | always on | 155&nbsp;ms per answer, 5% of a short tool call | 25&nbsp;ms, 3% |
 | New chats | `DS41_TP2_NEW_CHAT` | first answer complete 65&nbsp;ms (prose) to 135&nbsp;ms (code) sooner | – |
 | One chunk less for some long prompts | `DS41_PREFILL_LONG_ROWS` | – | first token of 17K new tokens 25% sooner, of 36.5K 9% |
 | Pictures over the cable | `DS41_TP2_VISION_ROCE` | – | running answers wait less for a new picture if `DS41_PEERS` is a slow network |
-| Shorter start | always on | checksums with the processor's own instructions | the same |
+| Shorter start, any number of Sparks | always on | checksums with the processor's own instructions, for the same files as before | the same |
 
-Prose does not change with the copied and longer drafts.
+Prose does not change with the copied and longer drafts. At temperature 1 the second drafts bring no clear gain. The reads from the SSD stay as they were on drives that do not suit them ([which](tuning.md#ds41_offload_aligned_reads)).
 
 ## Experts on the SSD
 

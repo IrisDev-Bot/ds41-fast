@@ -237,6 +237,8 @@ Three NVIDIA DGX Sparks in a switchless 200G RoCE ring, default settings, CUDA&n
 | :--- | ---: | ---: | ---: | ---: |
 | Decode together, tok/s | TBD-310 | TBD-311 | 324.9 | 450.6 |
 
+Prose, temperature 1.0, 400 tokens per answer. 32 chats: two runs. 64 chats: median of three, the first one right after a start gave 425.4.
+
 ### SparkModelBench (`v0.16.0`, 7/7 lanes, `--effort low`, suite `f69e4fda7cc9`)
 
 | Test | TP=3 Switchless Ring (`v0.16.0`) |

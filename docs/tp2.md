@@ -161,7 +161,7 @@ Measured on 2026-12-26 with one 200G cable and v0.20.0: default settings, CUDA 1
 
 OPEN-2
 
-These prompts are synthetic. Ordinary text needs more experts from the SSD: with v0.19.0 it reached three quarters of these rates at 32K and four fifths at 128K ([numbers](one-and-two-sparks-details.md#ordinary-text-as-a-prompt)). `sparkDash` itself reports a higher rate, because it subtracts the TBD-217&nbsp;s of a very short prompt ([how](benchmarks.md#how-sparkdash-measures)): TBD-218&nbsp;tok/s at 32K and TBD-219&nbsp;tok/s at 128K.
+These prompts are synthetic. Ordinary text needs more experts from the SSD: with v0.19.0 its rate was three quarters of the `sparkDash` rate of that version at 32K and four fifths at 128K ([numbers](one-and-two-sparks-details.md#ordinary-text-as-a-prompt)). `sparkDash` itself reports a higher rate, because it subtracts the TBD-217&nbsp;s of a very short prompt ([how](benchmarks.md#how-sparkdash-measures)): TBD-218&nbsp;tok/s at 32K and TBD-219&nbsp;tok/s at 128K.
 
 | `sparkDash`, chats at once | 4 | 8 |
 | :--- | ---: | ---: |
@@ -198,7 +198,7 @@ More: [known limits](one-and-two-sparks-details.md#known-limits).
 | The first answers after a start are slow | Normal. The server still learns which experts your texts need. Send a few prompts before you measure |
 | Everything is slower than in the results | Check that both devices of the cable are in `DS41_VERBS`, and measure the cable as shown [above](#cable-and-addresses) |
 | New conversations with the same system prompt and tools start slowly | `DS41_PREFIX_SPLIT=1` keeps that part for later ones ([details](one-and-two-sparks-details.md#shared-beginnings-of-conversations)) |
-| Long prompts or images get HTTP 503 | Set `DS41_TP2_AVG_CAP` to a number. `auto` gives the average in [Results](#results), and each step down frees 360&nbsp;MiB on each Spark |
+| Long prompts or images get HTTP 503 | Set `DS41_TP2_AVG_CAP` to a number. `auto` equals about TBD-224 without a desktop session, and each step down frees about 360&nbsp;MiB on each Spark. A number also turns `DS41_PREFILL_LONG_ROWS` off and sets `DS41_TP2_PREFILL_BANK_SLOTS` to `8` |
 | Everything pauses for seconds after days of use | Free memory is in small pieces: [Long pauses](running.md#long-pauses) |
 
 <a id="settings--tuning"></a>
@@ -210,7 +210,7 @@ The defaults are good values for two Sparks, and the launcher sets the same ones
 
 | Setting | Default | What it does |
 | :--- | :--- | :--- |
-| `DS41_TP2_AVG_CAP` | `auto` | Memory for experts: `auto` fills what is free, a number is the average per layer in places of 9&nbsp;MiB |
+| `DS41_TP2_AVG_CAP` | `auto` | Memory for experts: `auto` fills what is free, a number is the average per layer in places of 9&nbsp;MiB. Experts are stored a little smaller, so more of them fit than the number says |
 | `DS41_DECODE_SHARE` | `0` | Percent of the time for running answers while prompts are being read, up to `90` |
 | `DS41_PREFIX_SPLIT` | `0` | `1` computes the shared beginning of new conversations only once |
 | `DS41_VISION` | `1` | `0` turns images off and saves 211&nbsp;MiB |
@@ -221,12 +221,12 @@ The defaults are good values for two Sparks, and the launcher sets the same ones
 | `DS41_MIN_FREE_MIB` | `3072` | The engine is stopped below this much free memory |
 | `DS41_ENGRAM_CACHE_MIB` | `384` | RAM cache for the Engram tables; `auto` uses 384&nbsp;MiB at most |
 
-The next ones make the engine faster. None of them changes the output, and `0` turns each off unless the table says otherwise. Change one at a time and compare with your own prompts.
+The next ones make the engine faster. None of them changes the output. `0` turns a setting off, unless its default is a word or the table names another value. Change one at a time and compare with your own prompts.
 
 | Setting | Default | What it does |
 | :--- | :--- | :--- |
 | `DS41_PAGE_KINDS` | `1` | The start sorts the memory so that the weights read faster. It takes 5 to 9&nbsp;s longer for that; `0` = off |
-| `DS41_DENSE_ONE_COPY` | `1` | Keeps large matrices in memory only once, packed. With `0` answers are slower, but the first token of long prompts comes about 1% sooner |
+| `DS41_DENSE_ONE_COPY` | `1` | Keeps four large matrices of each layer in memory only once, packed. With `0` answers are slower, but the first token of long prompts comes about 1% sooner |
 | `DS41_EDIT_COPY` | `1` | Drafts copy earlier text of the chat with the changes that the answer makes, up to 15 tokens per step |
 | `DS41_TP2_CAP_PROFILE` | `routed` | Gives each place in RAM to the layer where it saves the most reads; `entropy` is the older split |
 | `DS41_TP2_EVICTION` | `corouted-next` | Keeps the experts that usually come next; `corouted` and `lfu` are the older rules |
