@@ -158,21 +158,6 @@ __device__ __forceinline__ uint4 ld_global_nc_evict_first_u4(const uint4* ptr) n
 #endif
 }
 
-// Stores of data that nothing reads soon: written through, or first in line to leave L2.
-__device__ __forceinline__ void st_global_wt_u4(uint4* ptr, uint4 v) noexcept {
-    asm volatile("st.global.wt.v4.u32 [%0], {%1, %2, %3, %4};" :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
-}
-__device__ __forceinline__ void st_global_evict_first_u4(uint4* ptr, uint4 v) noexcept {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
-    uint64_t pol;
-    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
-    asm volatile("st.global.L2::cache_hint.v4.u32 [%0], {%1, %2, %3, %4}, %5;"
-                 :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w), "l"(pol) : "memory");
-#else
-    *ptr = v;
-#endif
-}
-
 // Discard a single 128-byte aligned dead cache line in L2 (`sm_120+` guarded).
 // MUST only be called after the final read of the line and before any reuse.
 __device__ __forceinline__ void discard_global_l2_128b(void* ptr) noexcept {

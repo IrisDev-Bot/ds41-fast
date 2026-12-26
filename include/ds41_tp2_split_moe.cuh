@@ -339,17 +339,6 @@ inline int promo_in_wait_level(bool promo_stream, bool cold_beside, const char* 
     return promo_stream && cold_beside && env != nullptr ? std::clamp(std::atoi(env), 0, 2) : 0;
 }
 
-// DS41_TP2_PROMO_STORE: how the promotions write a slot. With normal stores the changed lines stay in L2 until a later
-// kernel of the attention needs the room. 0 = normal, 1 = written through, 2 = L2::evict_first.
-enum class SlotStore : int { kNormal, kWriteThrough, kEvictFirst };
-inline SlotStore promo_store(const char* env) noexcept {
-    return static_cast<SlotStore>(env != nullptr ? std::clamp(std::atoi(env), 0, 2) : 0);
-}
-inline SlotStore env_promo_store() noexcept {
-    static const SlotStore v = promo_store(std::getenv("DS41_TP2_PROMO_STORE"));
-    return v;
-}
-
 // DS41_TP2_COMBINE_TX: the sum of a decode layer goes straight into the send buffer of its all-reduce.
 inline bool combine_tx_on(int world_size, const char* env) noexcept {
     return world_size > 1 && on_up_to_two_ranks(world_size, env);
@@ -1236,22 +1225,17 @@ __device__ __forceinline__ void read_w2_scale_chunk(
 }
 
 // This thread's share of a grid-wide copy of `bytes` from cold staging memory. The `L2::evict_first` hint is
-// on the staging source. `store`: how the resident destination is written, see DS41_TP2_PROMO_STORE.
+// ONLY on the staging source; the resident destination stays L2-cacheable.
 __device__ __forceinline__ void copy_from_staging_strided(
-    uint8_t* dst, const uint8_t* src, size_t bytes, size_t global_tid, size_t global_stride, SlotStore store = SlotStore::kNormal
+    uint8_t* dst, const uint8_t* src, size_t bytes, size_t global_tid, size_t global_stride
 ) {
     size_t done = 0u;
     if (((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) & 15u) == 0u) {
         const uint4* src4 = reinterpret_cast<const uint4*>(src);
         uint4*       dst4 = reinterpret_cast<uint4*>(dst);
         const size_t n_u4 = bytes >> 4;
-        const auto copy = [&](auto put) {
-            for (size_t i = global_tid; i < n_u4; i += global_stride) put(dst4 + i, ds41::ptx_l2::ld_global_nc_evict_first_u4(src4 + i));
-        };
-        switch (store) {
-            case SlotStore::kNormal:       copy([](uint4* to, uint4 v) { *to = v; }); break;
-            case SlotStore::kWriteThrough: copy([](uint4* to, uint4 v) { ds41::ptx_l2::st_global_wt_u4(to, v); }); break;
-            case SlotStore::kEvictFirst:   copy([](uint4* to, uint4 v) { ds41::ptx_l2::st_global_evict_first_u4(to, v); }); break;
+        for (size_t i = global_tid; i < n_u4; i += global_stride) {
+            dst4[i] = ds41::ptx_l2::ld_global_nc_evict_first_u4(src4 + i);
         }
         done = n_u4 << 4;
     }
@@ -1264,15 +1248,15 @@ __device__ __forceinline__ void copy_from_staging_strided(
 // order threads arrive. Returns false if one does not fit.
 __device__ __forceinline__ bool write_resident_slot_strided(
     uint8_t* ref, const uint8_t* src_ref, size_t blob_bytes, uint32_t* d_pool_used, size_t global_tid, size_t global_stride,
-    ds41::tp2::SlotPart part = ds41::tp2::SlotPart::kAll, SlotStore store = SlotStore::kNormal
+    ds41::tp2::SlotPart part = ds41::tp2::SlotPart::kAll
 ) {
     uint8_t* const       dst = ds41::tp2::slot_ref_address(ref);
     const uint8_t* const src = ds41::tp2::slot_ref_address(src_ref);
     const ds41::tp2::SlotWritePlan plan =
         ds41::tp2::slot_write_plan(blob_bytes, ds41::tp2::slot_ref_is_compact(ref), part);
     if (!plan.valid) return false;
-    copy_from_staging_strided(dst + plan.copy[0].dst, src + plan.copy[0].src, plan.copy[0].bytes, global_tid, global_stride, store);
-    copy_from_staging_strided(dst + plan.copy[1].dst, src + plan.copy[1].src, plan.copy[1].bytes, global_tid, global_stride, store);
+    copy_from_staging_strided(dst + plan.copy[0].dst, src + plan.copy[0].src, plan.copy[0].bytes, global_tid, global_stride);
+    copy_from_staging_strided(dst + plan.copy[1].dst, src + plan.copy[1].src, plan.copy[1].bytes, global_tid, global_stride);
     const ds41::tp2::CompactSlotLayout& l = plan.l;
     uint8_t* const scales = dst + l.off_s1;
     bool           fits   = true;
@@ -1328,7 +1312,7 @@ __device__ __forceinline__ bool promo_orders_current(
 // (nullable). Returns false if the scales of one did not fit.
 __device__ __forceinline__ bool write_promotions_strided(
     const Tp2PromotionRecord* records, uint32_t n_promos, uint32_t layer, size_t blob_bytes, uint32_t* d_pool_used,
-    size_t global_tid, size_t global_stride, ds41::tp2::SlotPart part, SlotStore store
+    size_t global_tid, size_t global_stride, ds41::tp2::SlotPart part
 ) {
     bool fits = true;
     for (uint32_t i = 0u; i < n_promos; ++i) {
@@ -1338,7 +1322,7 @@ __device__ __forceinline__ bool write_promotions_strided(
             continue;
         }
         fits &= write_resident_slot_strided(pr.dst_resident_ptr, pr.src_staging_ptr, blob_bytes,
-                                            d_pool_used != nullptr ? d_pool_used + i : nullptr, global_tid, global_stride, part, store);
+                                            d_pool_used != nullptr ? d_pool_used + i : nullptr, global_tid, global_stride, part);
     }
     return fits;
 }
@@ -3691,8 +3675,7 @@ static __global__ void rt_tp2_promote_staging_to_resident_kernel(
     size_t    discard_sc_lines = 0u,                  // number of interior 128B lines in act_sc
     bool      early_w13 = false,                      // rt_tp2_promote_w13_early_kernel ran for this layer
     PromoOrders* __restrict__ d_orders = nullptr,     // written by rt_tp2_wait_cold_kernel for this request
-    bool      hold = false,                           // copy and publish nothing, rt_tp2_promote_held_kernel does it later
-    SlotStore store = SlotStore::kNormal
+    bool      hold = false                            // copy and publish nothing, rt_tp2_promote_held_kernel does it later
 ) {
     const size_t global_tid    = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) +
                                  static_cast<size_t>(threadIdx.x);
@@ -3728,7 +3711,7 @@ static __global__ void rt_tp2_promote_staging_to_resident_kernel(
 
     const bool scales_fit = detail::write_promotions_strided(
         d_orders->records, n_promos, layer, copy_bytes, d_barrier_ctr != nullptr ? d_barrier_ctr + 1u : nullptr,
-        global_tid, global_stride, part, store);
+        global_tid, global_stride, part);
     if (!scales_fit) {
         // Boot checked every expert of the file, so these bytes are not what the file held then.
         detail::atomic_or_sys_u32(&doorbell->fault, kTp2FaultInvalid);
@@ -3789,8 +3772,7 @@ static __global__ void rt_tp2_promote_held_kernel(
     int32_t* __restrict__ hot_slot_ids,               // [layers][384]
     uint32_t* __restrict__ d_barrier_ctr,             // [kTp2PromoCtrWords]
     size_t copy_bytes,
-    PromoOrders* __restrict__ d_orders,
-    SlotStore store
+    PromoOrders* __restrict__ d_orders
 ) {
     if (!d_orders->held || (d_only_if != nullptr && *d_only_if == 0u)) return;
     const uint32_t n     = d_orders->n;
@@ -3798,7 +3780,7 @@ static __global__ void rt_tp2_promote_held_kernel(
     if (!detail::write_promotions_strided(
             d_orders->records, n, layer, copy_bytes, d_barrier_ctr + 1u,
             static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x, static_cast<size_t>(gridDim.x) * blockDim.x,
-            d_orders->w13_written ? ds41::tp2::SlotPart::kW2 : ds41::tp2::SlotPart::kAll, store)) {
+            d_orders->w13_written ? ds41::tp2::SlotPart::kW2 : ds41::tp2::SlotPart::kAll)) {
         detail::atomic_or_sys_u32(&doorbell->fault, kTp2FaultInvalid);
     }
     if (!detail::promo_last_block(d_barrier_ctr)) return;
@@ -3824,15 +3806,14 @@ static __global__ void rt_tp2_promote_w13_early_kernel(
     const PromoOrders* __restrict__ d_orders, // written by rt_tp2_wait_cold_w13_kernel for this request
     uint32_t* __restrict__ d_barrier_ctr, // [kTp2PromoCtrWords], the promotion kernel resets the pool counters
     uint32_t layer,
-    size_t copy_bytes,
-    SlotStore store = SlotStore::kNormal
+    size_t copy_bytes
 ) {
     if (*d_wait_required == 0u || !detail::promo_orders_current(doorbell, d_req_seq_state, d_orders)) return;
     if (!d_orders->w13_written) return; // not this time, all of it comes later
     if (!detail::write_promotions_strided(
             d_orders->records, d_orders->n, layer, copy_bytes, d_barrier_ctr + 1u,
             static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x, static_cast<size_t>(gridDim.x) * blockDim.x,
-            ds41::tp2::SlotPart::kW13, store)) {
+            ds41::tp2::SlotPart::kW13)) {
         detail::atomic_or_sys_u32(&doorbell->fault, kTp2FaultInvalid);
     }
 }
@@ -4614,8 +4595,7 @@ inline cudaError_t launch_tp2_decode_phase_b_cold_pipelined(
 
     if (early.grid_ctas > 0) {
         rt_tp2_promote_w13_early_kernel<<<early.grid_ctas, 256, 0, stream>>>(
-            doorbell, d_req_seq_state, d_wait_required, early.d_orders, early.d_barrier_ctr, early.layer, early.copy_bytes,
-            env_promo_store());
+            doorbell, d_req_seq_state, d_wait_required, early.d_orders, early.d_barrier_ctr, early.layer, early.copy_bytes);
         err = cudaPeekAtLastError();
         if (err != cudaSuccess) return err;
     }
@@ -4761,7 +4741,7 @@ inline cudaError_t launch_tp2_promote_staging_to_resident(
         layer, copy_bytes, hot_slot_ids, cold_staging_slots,
         d_cold_eids, d_num_cold,
         act_r.begin_addr, act_r.num_lines,
-        sc_r.begin_addr, sc_r.num_lines, early_w13, d_orders, hold, env_promo_store());
+        sc_r.begin_addr, sc_r.num_lines, early_w13, d_orders, hold);
     return cudaPeekAtLastError();
 }
 
@@ -4775,7 +4755,7 @@ inline cudaError_t launch_tp2_promote_held(
         return cudaErrorInvalidValue;
     }
     rt_tp2_promote_held_kernel<<<grid_ctas, 256, 0, stream>>>(
-        doorbell, d_only_if, d_fault_out, hot_slot_ptrs, hot_slot_ids, d_barrier_ctr, copy_bytes, d_orders, env_promo_store());
+        doorbell, d_only_if, d_fault_out, hot_slot_ptrs, hot_slot_ids, d_barrier_ctr, copy_bytes, d_orders);
     return cudaPeekAtLastError();
 }
 

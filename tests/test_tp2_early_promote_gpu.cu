@@ -136,7 +136,7 @@ struct Rig {
     void w2_done(uint64_t seq) { db->out_promo_seq = db->done_seq = seq; }
     void early(int grid, bool wait = true, bool skip_if_complete = false) {
         if (wait) CHECK_CUDA(sp::launch_tp2_wait_cold_w13(db, d_req, d_wait, d_nc, d_fault, s, 1000u, nullptr, nullptr, nullptr, nullptr, d_orders, skip_if_complete));
-        sp::rt_tp2_promote_w13_early_kernel<<<grid, 256, 0, s>>>(db, d_req, d_wait, d_orders, d_ctr, kLayer, slot, sp::env_promo_store());
+        sp::rt_tp2_promote_w13_early_kernel<<<grid, 256, 0, s>>>(db, d_req, d_wait, d_orders, d_ctr, kLayer, slot);
         CHECK_CUDA(cudaGetLastError());
     }
     // The launchers refuse the copies without one of the words they need, before they launch anything.
