@@ -196,7 +196,7 @@ int main() {
         CUmemAccessDesc access{};
         access.location = {CU_MEM_LOCATION_TYPE_DEVICE, 0};
         access.flags    = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-        bool readable = got == 256 && cuMemAddressReserve(&at, 256u * pk::kPageBytes, 0u, 0u, 0u) == CUDA_SUCCESS;
+        bool readable = got == 256 && cuMemAddressReserve(&at, 256u * pk::kPageBytes, pk::kPageBytes, 0u, 0u) == CUDA_SUCCESS;
         for (int i = 0; readable && i < got; ++i) readable = cuMemMap(at + static_cast<size_t>(i) * pk::kPageBytes, pk::kPageBytes, 0u, h[i], 0u) == CUDA_SUCCESS;
         readable = readable && cuMemSetAccess(at, 256u * pk::kPageBytes, &access, 1u) == CUDA_SUCCESS;
         if (!readable) { std::fprintf(stderr, "FAIL: the pages of the stock could not be mapped\n"); std::_Exit(2); }
