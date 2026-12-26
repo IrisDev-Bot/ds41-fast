@@ -1007,6 +1007,10 @@ void test_suite_7_prefill_seed() {
         PROXY_CHECK(!r.active() && !r.take_first(1u));
         r.begin_chunk(true, 0, false, 0u); // beside another request
         PROXY_CHECK(!r.active() && !r.take_first(1u));
+        r.begin_chunk(true, 0, true, 6u);
+        r.end(); // a request that came between two parts of a chunk
+        r.begin_chunk(false, 500, true, 6u);
+        PROXY_CHECK(!r.active() && !r.take_first(3u));
         r.begin_chunk(true, 0, true, 7u);
         PROXY_CHECK(r.active() && r.take_first(1u));
         r.begin_chunk(false, 500, false, 0u); // another request has come

@@ -596,7 +596,7 @@ public:
     bool on() const noexcept { return on_; }
 
     // Before every prefill chunk. `fresh`: the chunk does not continue the last one. `alone`: no other request exists,
-    // and `id` is this one. A second question can go on exactly where the first prompt ended, so the id counts too.
+    // and `id` is this one, never used twice. A second question can go on exactly where the first prompt ended.
     void begin_chunk(bool fresh, int32_t first_pos, bool alone, uint64_t id) noexcept {
         if (fresh || id != id_) {
             active_ = on_ && first_pos == 0;

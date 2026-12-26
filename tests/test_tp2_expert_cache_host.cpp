@@ -447,7 +447,7 @@ void test_co_routed_lockstep_and_abort(EvictionPolicy policy) {
 // scores, protected experts. Prompts of a new conversation use the new rule, the others today's.
 class NewChatMirror {
 public:
-    explicit NewChatMirror(uint32_t cap) { for (uint32_t e = 0u; e < cap; ++e) resident_.insert(static_cast<uint16_t>(e)); }
+    NewChatMirror(uint32_t cap, bool forward) : forward_(forward) { for (uint32_t e = 0u; e < cap; ++e) resident_.insert(static_cast<uint16_t>(e)); }
 
     void step(const std::set<uint16_t>& active, const LayerReservation& res) {
         for (const auto& a : res.admissions) { resident_.erase(static_cast<uint16_t>(a.victim_eid)); resident_.insert(a.expert_id); }
@@ -460,7 +460,7 @@ public:
             ++uses_[e];
             last_[e] = steps_;
             for (const uint16_t f : active) ++pairs_[f][e];
-            for (const uint16_t f : before_) ++pairs_[f][e];
+            for (const uint16_t f : before_) ++(forward_ ? pairs_[f][e] : pairs_[e][f]); // e follows f, or f came before e
         }
         before_ = active;
     }
@@ -493,9 +493,10 @@ private:
     int64_t score(uint16_t e, const std::set<uint16_t>& context) const {
         const uint64_t lift = std::min<uint64_t>(0xFFFFu, (steps_ + 1u) * 16u / (uses_[e] + 1u));
         int64_t v = 4 * log2_q10_reference(static_cast<uint32_t>(recent_[e] + topic_[e] / 256u + 1u));
-        for (const uint16_t f : context) v += log2_q10_reference(static_cast<uint32_t>(pairs_[f][e] * lift + 64u));
+        for (const uint16_t f : context) v += log2_q10_reference(static_cast<uint32_t>(pairs_[f][e] * lift + (forward_ ? 64u : 256u)));
         return v;
     }
+    bool                              forward_; // CoRoutedNext
     std::set<uint16_t>                resident_, before_;
     std::array<uint64_t, kNumExperts> recent_{}, topic_{}, uses_{}, last_{};
     std::array<std::array<uint64_t, kNumExperts>, kNumExperts> pairs_{};
@@ -505,16 +506,16 @@ private:
 void test_new_chat_rule_against_mirror() {
     std::printf("[Test 11] DS41_TP2_NEW_CHAT: every victim equals the mirror's...\n");
     constexpr uint32_t kAdmit = 16u;
-    uint32_t all_refused = 0u;
-    for (const uint32_t cap : {40u, 129u, 228u}) { // with 40 places the last steps protect most of them
+    uint32_t all_refused = 0u, all_not_now = 0u;
+    for (const bool forward : {true, false}) for (const uint32_t cap : {40u, 129u, 228u}) { // with 40 places the last steps protect most of them
         auto dir = std::make_unique<Tp2LayerDirectory>();
-        dir->init(3u, cap, 0u, EvictionPolicy::CoRoutedNext);
+        dir->init(3u, cap, 0u, forward ? EvictionPolicy::CoRoutedNext : EvictionPolicy::CoRouted);
         for (uint32_t s = 0u; s < cap; ++s) CHECK(dir->assign_initial(s, static_cast<uint16_t>(s), 257u + cap - s));
-        auto mirror = std::make_unique<NewChatMirror>(cap);
+        auto mirror = std::make_unique<NewChatMirror>(cap, forward);
         auto hist   = std::make_unique<PrefillRoutingHistogram>();
         TopicTraffic traffic(12u);
         LayerReservation res{};
-        uint32_t seeds = 0u, other_victims = 0u, prompts = 0u, refused = 0u;
+        uint32_t seeds = 0u, other_victims = 0u, prompts = 0u, refused = 0u, not_now = 0u;
         bool same = true;
         for (uint32_t t = 1u; same && t <= 6000u; ++t) {
             const auto eids = traffic.next();
@@ -527,29 +528,34 @@ void test_new_chat_rule_against_mirror() {
             for (uint32_t chunk = 0u; same && chunk < 1u + prompts % 2u; ++chunk) { // a prompt of one or two chunks
                 std::map<uint16_t, uint32_t> rows;
                 if (chunk == 0u) hist->reset();
-                for (int i = 0; i < 30; ++i) for (const uint16_t e : traffic.next()) hist->record(3u, e);
+                std::set<uint16_t> now; // of this chunk; the counts are those of the whole prompt
+                for (int i = 0; i < 30; ++i) for (const uint16_t e : traffic.next()) { hist->record(3u, e); now.insert(e); }
+                const bool waves = prompts % 4u >= 2u; // half of the prompts with the waves of a sweep
                 std::vector<std::pair<uint32_t, uint16_t>> want; // most rows first, then the lower id
+                std::vector<uint32_t> not_here;                  // rows of missing experts that only the last chunk used
                 std::vector<PrefillAdmitEntry> before, plan;
                 for (uint16_t e = 0u; e < kNumExperts; ++e) {
                     if (hist->count(3u, e) == 0u) continue;
                     rows[e] = hist->count(3u, e);
-                    if (!mirror->has(e)) want.push_back({~rows[e], e});
+                    if (mirror->has(e)) continue;
+                    if (waves && now.count(e) == 0u) not_here.push_back(rows[e]);
+                    else want.push_back({~rows[e], e});
                 }
                 std::sort(want.begin(), want.end());
-                // Every other prompt with the waves of a sweep: ascending ids, eight missing experts in each.
+                for (const uint32_t n : not_here) not_now += !want.empty() && n > ~want[std::min<size_t>(want.size(), kAdmit) - 1u].first;
+                // The waves: ascending ids, eight missing experts in each.
                 std::array<bool, kNumExperts>    active{};
                 std::array<int16_t, kNumExperts> wave_of{};
                 std::map<uint16_t, int>          wave;
                 for (uint32_t e = 0u, missing = 0u; e < kNumExperts; ++e) {
                     const auto id = static_cast<uint16_t>(e);
-                    active[e]  = rows.count(id) != 0u;
+                    active[e]  = now.count(id) != 0u;
                     wave_of[e] = static_cast<int16_t>(missing / 8u);
                     missing += active[e] && !mirror->has(id);
-                    if (prompts % 2u == 0u || !active[e]) continue;
-                    wave[id] = wave_of[e];
+                    if (waves && active[e]) wave[id] = wave_of[e];
                 }
                 const PrefillSweepOrder  order{active.data(), wave_of.data()};
-                const PrefillSweepOrder* sweep = wave.empty() ? nullptr : &order;
+                const PrefillSweepOrder* sweep = waves ? &order : nullptr;
                 (void)dir->plan_post_prefill_admit(*hist, kAdmit, before, sweep);
                 if (new_chat && chunk == 0u) { dir->begin_new_chat(); mirror->new_chat(); }
                 same = dir->plan_post_prefill_admit(*hist, kAdmit, plan, sweep, new_chat);
@@ -574,13 +580,15 @@ void test_new_chat_rule_against_mirror() {
                 seeds += static_cast<uint32_t>(plan.size());
             }
         }
-        std::printf("  cap %u: %u prompts, %u experts kept, %u of them for another victim, %u refused\n", cap, prompts, seeds, other_victims, refused);
+        std::printf("  %s, cap %u: %u prompts, %u experts kept, %u of them for another victim, %u refused, %u not in this chunk\n",
+                    forward ? "next" : "last", cap, prompts, seeds, other_victims, refused, not_now);
         CHECK(same);
         CHECK(dir->verify_invariants());
         CHECK(seeds > 100u && other_victims > 20u);
         all_refused += refused;
+        all_not_now += not_now;
     }
-    CHECK(all_refused > 100u);
+    CHECK(all_refused > 100u && all_not_now > 100u);
 
     // The LFU has no such counts: the call changes nothing.
     auto lfu = std::make_unique<Tp2LayerDirectory>();

@@ -766,7 +766,7 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
     if (tp2_wave_trace_) {
         std::string& t = tp2_wave_trace_->text;
         t += "{\"k\":\"X\",\"L\":" + std::to_string(layer) + ",\"M\":" + std::to_string(rows) +
-             ",\"new_chat\":" + (tp2_new_chat_.active() ? "1" : "0") + ",\"res\":\"";
+             ",\"new_chat\":" + (tp2_seeds_from(rows) && tp2_new_chat_.active() ? "1" : "0") + ",\"res\":\"";
         for (int e = 0; e < kNumRoutedExperts; ++e) t += resident[static_cast<size_t>(e)] ? '1' : '0';
         t += "\",\"pairs\":[";
         std::array<int, kNumRoutedExperts> pairs{};
