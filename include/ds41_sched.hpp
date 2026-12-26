@@ -236,7 +236,8 @@ struct PrefillOrder {
     // One and two ranks with the experts on the drive: a step may run only the first group of its plan, because the prompt in
     // it is suspended between two layers or because of DS41_DECODE_SHARE, and some steps run none.
     bool     one_group      = false;
-    bool     no_turn        = false; // this step encodes images, so its queue is empty on purpose (DS41_VISION_ASYNC)
+    // This step runs no prompt, so its queue is empty on purpose: it only decodes (hold_for_decode) or encodes images.
+    bool     no_turn        = false;
 
     bool aged(const PrefillQueueItem& q) const noexcept { return srtf && q.wait_turns >= max_wait_turns; }
 

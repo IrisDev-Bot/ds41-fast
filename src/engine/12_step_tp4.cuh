@@ -798,6 +798,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         if (!run_vision_quantum_locked(engine)) return DS41_ERR_INTERNAL;
     } else {
         slice.held = hold_prefill ? slice.held + 1 : 0;
+        if (hold_prefill) pf_order.no_turn = true; // the long prompt that waits for the answers keeps its turn
     }
     std::vector<ds41::PrefillQueueItem> pf_q;
     for (uint64_t id : req_ids) {
