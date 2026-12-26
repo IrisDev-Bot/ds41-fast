@@ -2715,6 +2715,10 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         strip_ctr_bytes + (prefill_stream ? tp2_guess_bytes() : 0ULL) + ds41::tp2::kPageBytes +
         ds41::router_pred::config_from_env(weights_->world_size()).extra_bytes();
     const uint64_t avail_mib = read_host_mem_available_mib_cqsp64();
+    if (avail_mib == 0ULL) { // the checks below let it pass, and cudaMalloc does not look
+        if (err_out) *err_out = "MemAvailable could not be read from /proc/meminfo";
+        return false;
+    }
     // cudaMalloc takes whole pages for the slab of each layer. Always the full 80 MiB: small tables are not counted anywhere else.
     const uint64_t whole_pages = is_mode_a ? ds41::tp2::kNumLayers * uint64_t{ds41::page_kinds::kPageBytes} : 0ULL;
 
@@ -2835,6 +2839,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
                      weights_->rank(), static_cast<unsigned long long>(ahead_bytes >> 20));
     }
 
+    const bool sort_slots = is_mode_a && ds41::page_kinds::switch_from_env(weights_->world_size()).experts();
     // The slabs below take nearly every free 2 MiB page of the node. The pages for what comes later are set aside first:
     // the staging slabs, the context memory that is not mapped yet and the buffers of the first requests.
     struct HeldPages {
@@ -2847,9 +2852,9 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         const auto     t0     = std::chrono::steady_clock::now();
         const uint64_t kv     = kv_pool_.vmm_state().reserved_va_bytes() - kv_pool_.vmm_state().physical_mapped_bytes();
         const uint64_t wanted = kv + aux_slots * slot_bytes + ahead_bytes + (first_use_mib << 20);
-        // Every page with a handle of its own needs a table, those held here and those that device_malloc() sorts: 80 MiB pay
-        // for the latter.
-        const uint64_t extra  = whole_pages + (80ULL << 20) + wanted / ds41::page_kinds::kPageBytes * ds41::page_kinds::kHandleBytes;
+        // Every page with a handle of its own needs a table. When the pages that hold_free() sorts have gone back, about 1 GiB is
+        // still missing for some seconds.
+        const uint64_t extra  = whole_pages + (sort_slots ? 1ULL << 30 : 0ULL) + wanted / ds41::page_kinds::kPageBytes * ds41::page_kinds::kHandleBytes;
         const size_t   held   = kv_pool_.vmm_hold_pages(static_cast<size_t>(tp2_stage_a::hold_bytes_above_floor(
             avail_mib, min_free_ram_mib_, total_resident_bytes + extra, planned_carveout_resident_bytes, wanted)));
         std::fprintf(stderr, "[ds41_tp2] rank=%d holds %zu of %llu MiB for later requests while the experts get their memory (%.0f ms)\n",
@@ -2864,7 +2869,6 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         struct SortedPages {
             ~SortedPages() { (void)ds41::page_kinds::give_back_rest(); }
         } sorted_pages;
-        const bool sort_slots = ds41::page_kinds::switch_from_env(weights_->world_size()).experts();
         if (sort_slots && !ds41::page_kinds::hold_free(min_free_ram_mib_, weights_->rank())) {
             if (err_out) *err_out = "DS41_PAGE_KINDS: memory could not be given back";
             return false;
@@ -2897,8 +2901,8 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
             return false;
         }
         if (sort_slots) {
-            std::fprintf(stderr, "[ds41_memory] rank=%d expert slots: %d of %td slabs came right after enough pages of one kind went back\n", weights_->rank(), ds41::page_kinds::sorted_mallocs(),
-                         std::count(tp2_resident_from_carveout_.begin(), tp2_resident_from_carveout_.end(), false));
+            std::fprintf(stderr, "[ds41_memory] rank=%d expert slots: %d of %td slabs came right after enough pages of one kind went back, now %llu MiB are free\n", weights_->rank(), ds41::page_kinds::sorted_mallocs(),
+                         std::count(tp2_resident_from_carveout_.begin(), tp2_resident_from_carveout_.end(), false), static_cast<unsigned long long>(read_host_mem_available_mib_cqsp64()));
         }
     } else {
         for (uint32_t l = 0u; l < ds41::tp2::kNumLayers; ++l) {
