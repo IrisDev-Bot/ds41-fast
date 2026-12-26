@@ -33,6 +33,7 @@ struct Result {
     State       state = State::kNotDone;
     const char* why = "";
     size_t      pages = 0;
+    size_t      available = 0; // bytes that were free while the pages were taken
     double      take_ms = 0.0, give_ms = 0.0;
     page_sort::Report sort;
 };
@@ -48,7 +49,8 @@ inline size_t available_bytes() {
     return static_cast<size_t>(kib) << 10;
 }
 
-inline constexpr size_t kSpareBytes = size_t{512} << 20; // not taken either: tables of the driver, the sorting itself, what others need meanwhile
+inline constexpr size_t kSpareBytes = size_t{1} << 30; // not taken either: the sorting itself, what others need meanwhile
+inline constexpr size_t kTableBytes = 60000;             // what the driver needs for every page of its own, measured with 595 on DGX OS 7
 inline constexpr size_t kLookEvery  = 64;                // pages between two looks at the free memory
 inline constexpr double kTakeMs     = 4000.0;            // longest time to take the pages, 100 GiB need 2,000
 
@@ -76,7 +78,8 @@ public:
         if (cuMemAddressReserve(&base_, most * page_sort::kPageBytes, 0, 0, 0) != CUDA_SUCCESS) return no;
         reserved_ = most * page_sort::kPageBytes;
         while (handles_.size() < most) {
-            if (handles_.size() % kLookEvery == 0) {
+            if (handles_.size() % kLookEvery == 0) { // with access given first: page and access tables cost 3 % on top
+                if (!open_to_gpu(dev)) return no;
                 if (available_bytes() < floor + kLookEvery * page_sort::kPageBytes) break;
                 if (late()) return kLate;
             }
@@ -88,10 +91,7 @@ public:
             if (cuMemMap(base_ + mapped_, page_sort::kPageBytes, 0, h, 0) != CUDA_SUCCESS) return no;
             mapped_ += page_sort::kPageBytes;
         }
-        CUmemAccessDesc access{};
-        access.location = prop.location;
-        access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-        if (mapped_ && cuMemSetAccess(base_, mapped_, &access, 1) != CUDA_SUCCESS) return no;
+        if (!open_to_gpu(dev)) return no;
         if (late()) return kLate;
         return handles_.size() * 10 >= most * 9 ? "" : "only a part of the free memory could be taken"; // sorting a part leaves the rest as it was
     }
@@ -109,8 +109,19 @@ public:
 
 private:
     static constexpr const char* kLate = "taking the pages took too long"; // the memory is in small pieces
+    // The GPU may use what was mapped since the last call.
+    bool open_to_gpu(CUdevice dev) {
+        if (open_ == mapped_) return true;
+        CUmemAccessDesc access{};
+        access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        access.location.id = dev;
+        access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        if (cuMemSetAccess(base_ + open_, mapped_ - open_, &access, 1) != CUDA_SUCCESS) return false;
+        open_ = mapped_;
+        return true;
+    }
     CUdeviceptr base_ = 0;
-    size_t      mapped_ = 0, reserved_ = 0;
+    size_t      mapped_ = 0, open_ = 0, reserved_ = 0;
     std::vector<CUmemGenericAllocationHandle> handles_;
 };
 
@@ -126,7 +137,7 @@ inline Result sort_free_memory(size_t leave_bytes, double limit_ms, Order order,
     std::unique_ptr<Pages> pages;
     std::vector<size_t> back;
     try {
-        const size_t floor = leave_bytes + kSpareBytes, available = available_bytes(), most = available > floor ? (available - floor) / page_sort::kPageBytes : 0;
+        const size_t floor = leave_bytes + kSpareBytes, available = available_bytes(), most = available > floor ? (available - floor) / (page_sort::kPageBytes + kTableBytes) : 0;
         std::vector<uint8_t> kinds(most, page_sort::kUnknown);
         std::vector<size_t> list[3];
         for (auto& l : list) l.reserve(most);
@@ -137,6 +148,7 @@ inline Result sort_free_memory(size_t leave_bytes, double limit_ms, Order order,
         else r.why = pages->take(most, floor, kTakeMs);
         if (!*r.why && go_on && !go_on()) r.why = "somebody else uses the GPU";
         r.take_ms = ms(t);
+        r.available = available_bytes();
         r.pages = pages->size();
         if (!*r.why && !page_sort::sort_pages(pages->base(), pages->size(), limit_ms, kinds.data(), &r.sort, nullptr, {}, enough, &leave_bytes)) r.why = r.sort.why;
         const bool sorted = !*r.why && !r.sort.one_kind;
@@ -158,8 +170,8 @@ inline Result sort_free_memory(size_t leave_bytes, double limit_ms, Order order,
     } catch (const std::bad_alloc&) { r.why = "no host memory"; } // only before anything is taken
     if (r.state == State::kBroken) (void)pages.release(); // the driver takes all of it back when the process ends
     static const char* const text[] = {"put in order", "left as it is, one kind", "not put in order", "NOT GIVEN BACK"};
-    std::fprintf(stderr, "[ds41_pages] free memory %s: %zu MiB taken in %.2f s, given back in %.2f s%s%s\n", text[static_cast<int>(r.state)],
-                 r.pages * (page_sort::kPageBytes >> 20), r.take_ms * 1e-3, r.give_ms * 1e-3, *r.why ? " | " : "", r.why);
+    std::fprintf(stderr, "[ds41_pages] free memory %s: %zu MiB taken in %.2f s, %zu MiB left, given back in %.2f s%s%s\n", text[static_cast<int>(r.state)],
+                 r.pages * (page_sort::kPageBytes >> 20), r.take_ms * 1e-3, r.available >> 20, r.give_ms * 1e-3, *r.why ? " | " : "", r.why);
     return r;
 }
 
