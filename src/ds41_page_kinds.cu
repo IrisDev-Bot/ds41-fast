@@ -331,6 +331,11 @@ bool held_well(Store& s) noexcept {
     return !g_lost.load();
 }
 
+void not_given_back() noexcept {
+    std::fprintf(stderr, "[ds41_memory] some of the memory of the packed weights could not be given back, it stays until the process ends\n");
+    g_lost.store(true);
+}
+
 bool give_back_rest() noexcept {
     Store& s = store();
     const std::lock_guard<std::mutex> hold(s.lock);

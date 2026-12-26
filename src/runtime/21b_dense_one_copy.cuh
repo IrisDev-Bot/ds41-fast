@@ -140,6 +140,7 @@ bool Ds41Tp4Runtime::init_dense_one_copy(std::string* err_out) {
     auto zb = std::make_unique<ds41::z2b::RuntimeBridge>();
     const bool some  = zb->init_from_runtime_weights(*weights_, cfg_, kHiddenSize, kIndexHeads * kIndexHeadDim, kQLoraRank,
                                                      [](int L) noexcept { return is_index_source_layer(L); }, stream_, zcfg, &packer);
+    d.gpu.blobs.give_back_rest();
     if (!ds41::page_kinds::give_back_rest() || d.gpu.blobs.lost()) return fail("memory could not be given back");
     const auto stats = zb->stats();
     if (d.gpu.blobs.sorted() != 0u) {

@@ -433,6 +433,8 @@ void start(const Four& a, const Four& b) {
         }
         const size_t blobs = t.zb.stats().z2b_bytes_total; // a half that is not needed leaves no hole
         check(t.u.blobs.bytes() == 0u || (t.u.blobs.used() >= blobs && t.u.blobs.used() < blobs + 16u * 4096u), "the packed matrices do not lie one behind the other", k);
+        t.u.blobs.give_back_rest();
+        check(!t.u.blobs.lost() && t.u.blobs.bytes() - t.u.blobs.used() < (size_t{2} << 20), "the memory of the half that went back stays", k);
         check(t.raw == raw && t.packed == packed && t.ids.size() == 8u - packed && t.zb.stats().raw_bytes_total == small, "the counts are wrong", k);
         ++split;
         std::printf("start: two nodes, limit %.5f: %u matrices packed, %u raw\n", z.max_size_ratio, packed, 8u - packed);

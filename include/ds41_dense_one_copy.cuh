@@ -146,6 +146,18 @@ public:
         const CUdeviceptr at = reinterpret_cast<CUdeviceptr>(p);
         if (at >= base_ && at < base_ + used_) used_ = end_ = at - base_;
     }
+    // Behind the last piece: gives back the pages that only pieces before back_to() have reached.
+    void   give_back_rest() noexcept {
+        if (base_ == 0u || lost_ || pages_.empty() || mapped_ - pages_.back().bytes < used_) return;
+        lost_ = cudaDeviceSynchronize() != cudaSuccess; // cudaFree waits for the kernels, cuMemUnmap does not
+        while (!lost_ && !pages_.empty() && mapped_ - pages_.back().bytes >= used_) {
+            const Pages p = pages_.back();
+            lost_ = cuMemUnmap(base_ + mapped_ - p.bytes, p.bytes) != CUDA_SUCCESS || cuMemRelease(p.handle) != CUDA_SUCCESS;
+            if (lost_) break;
+            pages_.pop_back();
+            mapped_ -= p.bytes;
+        }
+    }
     // Where the pages of each four layers are, for log_speed(). DS41_PAGE_KINDS changes the kind of the pages between two layers.
     std::vector<page_kinds::Span> four_layers() const {
         std::vector<page_kinds::Span> out;
@@ -184,15 +196,16 @@ private:
         return cuMemCreate(&h, bytes, &prop_, 0u) == CUDA_SUCCESS;
     }
     void close() noexcept {
-        if (base_ == 0u || lost_) return;
+        if (base_ == 0u) return;
         // cudaFree waits for the kernels, cuMemUnmap does not. If the GPU no longer answers, the memory stays until the process ends.
-        if (cudaDeviceSynchronize() != cudaSuccess) return;
-        size_t at = 0u;
-        for (const Pages& p : pages_) { // what cannot be given back is left alone, Linux takes it at the end of the process
-            if (cuMemUnmap(base_ + at, p.bytes) != CUDA_SUCCESS || cuMemRelease(p.handle) != CUDA_SUCCESS) return;
-            at += p.bytes;
+        bool   back = !lost_ && cudaDeviceSynchronize() == cudaSuccess;
+        size_t at   = 0u;
+        for (size_t i = 0; back && i < pages_.size(); ++i) { // what cannot be given back is left alone, Linux takes it at the end of the process
+            back = cuMemUnmap(base_ + at, pages_[i].bytes) == CUDA_SUCCESS && cuMemRelease(pages_[i].handle) == CUDA_SUCCESS;
+            at += pages_[i].bytes;
         }
-        (void)cuMemAddressFree(base_, size_);
+        if (back) (void)cuMemAddressFree(base_, size_);
+        else page_kinds::not_given_back();
         base_ = 0u;
     }
     CUmemAllocationProp prop_{};

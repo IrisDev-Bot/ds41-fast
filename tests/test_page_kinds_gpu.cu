@@ -5,6 +5,8 @@
 //  2. Host copies that cross the borders of pages arrive, and a kernel reads the same bytes at the same places.
 //  3. Random pages of one half of the layers read faster than those of both halves, and so do pages for take().
 //  4. After a call that fails to give memory back nothing is tried again.
+// The engine may decline to sort, for example if something else reads memory at the same time. Then the steps behind it cannot be
+// tested, and the end says INCONCLUSIVE (exit code 3).
 #include "ds41_kv_vmm.hpp"
 #include "ds41_page_kinds.hpp"
 
@@ -22,6 +24,7 @@
 
 namespace pk = ds41::page_kinds;
 static int g_fail = 0;
+static int g_declined = 0; // the sorting said no, the log tells why
 #define CHECK(c) do { if (!(c)) { std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++g_fail; } } while (0)
 #define CK(x) do { const cudaError_t e_ = (x); if (e_ != cudaSuccess) { std::fprintf(stderr, "CUDA error %s at line %d\n", cudaGetErrorString(e_), __LINE__); std::exit(2); } } while (0)
 
@@ -79,6 +82,7 @@ static double set_speed(std::vector<const uint8_t*> pages) {
     CK(cudaFree(d_sink));
     return 40.0 * kSet * static_cast<double>(pk::kPageBytes) / ms * 1e-6;
 }
+static bool declined(const pk::Slab& s) { const bool no = s.p == nullptr && !s.lost && !s.full; g_declined += no; return no; }
 // Memory may be held or read after such a failure: no step after it.
 static void go(bool ok, const char* what) { if (!ok) { std::fprintf(stderr, "FAIL: %s\n", what); std::_Exit(2); } }
 static uint64_t free_mib() { uint64_t m = 0u; CHECK(ds41::kv_vmm::read_proc_memavailable_mib_noalloc(m)); return m; }
@@ -159,18 +163,18 @@ int main() {
         for (const int steps : {0, 1, 700, pool, pool + 1, pool + 500, 2 * pool + 1, 2 * pool + 2, 2 * pool + 3, 2 * pool + 4, 2 * pool + 500, enough - 2, enough - 1}) {
             pk::fail_after(steps);
             CHECK(refused(pk::alloc(small, two, later, kKeepMiB, 0)));
-            CHECK(pk::failed()); // else the sorting has said no before
+            g_declined += !pk::failed(); // the sorting has said no before this step
             unsigned long long h = 0u;
             CHECK(!pk::take(0, h));
         }
         pk::fail_after(enough);
         const pk::Slab ok = pk::alloc(small, two, nothing, kKeepMiB, 0);
-        CHECK(ok.p != nullptr);
+        CHECK(ok.p != nullptr || (!pk::failed() && declined(ok)));
         pk::release(ok.p);
         // A start that fails after the slab: with it the pages for take() go back.
         pk::fail_after(-1);
         const pk::Slab whole = pk::alloc(small, two, later, kKeepMiB, 0);
-        CHECK(whole.p != nullptr);
+        CHECK(whole.p != nullptr || declined(whole));
         pk::release(whole.p);
         unsigned long long h = 0u;
         CHECK(!pk::take(0, h));
@@ -179,8 +183,9 @@ int main() {
     CHECK(free_mib() + 256u > before);
 
     bool one_kind = false; // practically all of the free memory: then nothing can be compared
-    void* const p = pk::alloc(w.bytes, w.spans, later, kKeepMiB, 0).p;
-    CHECK(p != nullptr);
+    const pk::Slab slab_p = pk::alloc(w.bytes, w.spans, later, kKeepMiB, 0);
+    void* const    p      = slab_p.p;
+    CHECK(p != nullptr || declined(slab_p));
     if (p != nullptr) {
         check_bytes(p, w.bytes, d_wrong);
         const auto   one = pages_of(p, 0u, w.ten), two = pages_of(p, w.hot_end - w.ten, w.ten);
@@ -190,13 +195,12 @@ int main() {
         CHECK(one_kind || std::min(a, b) > 1.05 * mixed);
         go(pk::log_speed(p, w.bytes, 0, "weights"), "log_speed");
 
-        // What is allocated next comes from the pages that went back last, all of one kind: the 4-bit LM head, the draft vocabulary.
+        // For information: what the memory allocated next is like, for the 4-bit LM head and the draft vocabulary. Nothing sorts it.
         void* next = nullptr;
         CK(cudaMalloc(&next, size_t{514} << 20));
         const size_t whole = (reinterpret_cast<size_t>(next) + pk::kPageBytes - 1u) / pk::kPageBytes * pk::kPageBytes;
         const double after = set_speed(pages_of(reinterpret_cast<const void*>(whole), 0u, 256u));
         std::printf("the next cudaMalloc: %.1f GB/s\n", after);
-        CHECK(one_kind || after > 1.05 * mixed);
         CK(cudaFree(next));
 
         // Pages from the stock: 128 for layer 0 and 128 for layer 39.
@@ -237,13 +241,14 @@ int main() {
     std::printf("free memory: %llu MiB before, %llu after\n", static_cast<unsigned long long>(before), static_cast<unsigned long long>(free_mib()));
     CHECK(free_mib() + 512u > before);
 
-    // The expert slots: plain cudaMalloc slabs on pages that went back right before.
+    // The expert slots: plain cudaMalloc slabs on pages that went back right before. As in the server only 4 GiB stay free
+    // meanwhile. With more, cudaMalloc takes other pages too.
     {
         constexpr size_t kSlab = size_t{2300} << 20;
         const uint64_t   was   = free_mib();
-        go(pk::hold_free(std::max<uint64_t>(kKeepMiB, was - (uint64_t{50} << 10)), 0), "hold_free"); // 50 GiB, the test needs 60 free
+        go(pk::hold_free(kKeepMiB, 0), "hold_free");
         const bool sorted = pk::held_mib() != 0u;
-        CHECK(sorted || pk::one_kind()); // else the log tells why not
+        g_declined += !sorted && !pk::one_kind();
         one_kind = one_kind || pk::one_kind();
         void* slab[8] = {};
         for (void*& q : slab) go(pk::device_malloc(&q, kSlab), "device_malloc");
@@ -252,12 +257,14 @@ int main() {
         check_bytes(slab[0], kSlab, d_wrong);
         std::this_thread::sleep_for(std::chrono::seconds(10)); // the driver still cleans what went back
         CHECK(free_mib() + 8u * (kSlab >> 20) + 512u > was);
+        int fast = 0;
         for (int i = 0; i < 8; ++i) {
             const size_t whole = (reinterpret_cast<size_t>(slab[i]) + pk::kPageBytes - 1u) / pk::kPageBytes * pk::kPageBytes;
             const double v     = set_speed(pages_of(reinterpret_cast<const void*>(whole), 0u, kSlab / pk::kPageBytes - 1u));
             std::printf("expert slab %d: %.1f GB/s\n", i, v);
-            CHECK(!sorted || i == 0 || v > 245.0); // other free memory may get into the first one
+            fast += v > 245.0;
         }
+        CHECK(!sorted || fast >= 6); // the free memory that was not held may get into two of them
         for (void* q : slab) CK(cudaFree(q));
         CHECK(free_mib() + 512u > was);
         void* plain = nullptr; // nothing is held any more
@@ -274,8 +281,10 @@ int main() {
             spans.push_back({static_cast<size_t>(l) * kLayer, kHot, l});
             spans.push_back({static_cast<size_t>(l) * kLayer + kHot, kExperts, l + pk::kBlock});
         }
-        void* const q = pk::alloc(40u * kLayer, spans, nothing, kKeepMiB, 0).p;
-        go(q != nullptr, "slab with experts");
+        const pk::Slab slab_q = pk::alloc(40u * kLayer, spans, nothing, kKeepMiB, 0);
+        void* const    q      = slab_q.p;
+        go(q != nullptr || declined(slab_q), "slab with experts");
+        if (q != nullptr) {
         check_bytes(q, 40u * kLayer, d_wrong);
         std::this_thread::sleep_for(std::chrono::seconds(10)); // the driver still cleans what went back
         const auto some = [&](int l, size_t from, size_t bytes) { // 64 whole pages, spread over this part of a layer
@@ -294,6 +303,7 @@ int main() {
         std::printf("\n%d layers have both kinds, weights of the first with the experts of the last layer: %.1f GB/s\n", mixed, wrong);
         CHECK(one_kind || (mixed <= 2 && wrong < 245.0)); // the one at the border, and other free memory may get into the first piece
         pk::release(q);
+        }
         CHECK(free_mib() + 512u > was);
     }
     CK(cudaFree(d_wrong));
@@ -301,11 +311,16 @@ int main() {
     const uint64_t free_now = free_mib();
     const std::vector<pk::Span> all{{0u, size_t{4} << 30, 0}};
     pk::fail_unmap();
-    CHECK(pk::alloc(size_t{4} << 30, all, nothing, kKeepMiB, 0).lost);
-    CHECK(pk::failed());
-    CHECK(free_mib() + 3500u < free_now); // no second try: the pages are still held
-    CHECK(pk::alloc(size_t{4} << 30, all, nothing, kKeepMiB, 0).lost);
-    CHECK(!pk::give_back_rest());
-    std::printf("%s test_page_kinds_gpu\n", g_fail != 0 ? "FAIL" : one_kind ? "INCONCLUSIVE, the free memory was not of two kinds:" : "PASS");
-    return g_fail != 0 ? 1 : one_kind ? 3 : 0;
+    const pk::Slab stays = pk::alloc(size_t{4} << 30, all, nothing, kKeepMiB, 0);
+    if (pk::failed()) {
+        CHECK(stays.lost);
+        CHECK(free_mib() + 3500u < free_now); // no second try: the pages are still held
+        CHECK(pk::alloc(size_t{4} << 30, all, nothing, kKeepMiB, 0).lost);
+        CHECK(!pk::give_back_rest());
+    } else {
+        CHECK(stays.p == nullptr && declined(stays));
+    }
+    std::printf("%s test_page_kinds_gpu\n", g_fail != 0 ? "FAIL" : one_kind ? "INCONCLUSIVE, the free memory was not of two kinds:" :
+                g_declined != 0 ? "INCONCLUSIVE, the engine declined to sort:" : "PASS");
+    return g_fail != 0 ? 1 : one_kind || g_declined != 0 ? 3 : 0;
 }

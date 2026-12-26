@@ -2841,8 +2841,11 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         const auto     t0     = std::chrono::steady_clock::now();
         const uint64_t kv     = kv_pool_.vmm_state().reserved_va_bytes() - kv_pool_.vmm_state().physical_mapped_bytes();
         const uint64_t wanted = kv + aux_slots * slot_bytes + ahead_bytes + (first_use_mib << 20);
+        // cudaMalloc takes whole pages for each slab below. Every page with a handle of its own needs a table, those held here
+        // and those that device_malloc() sorts: a page more for each slab pays for the latter.
+        const uint64_t extra  = 2ULL * ds41::tp2::kNumLayers * ds41::page_kinds::kPageBytes + wanted / ds41::page_kinds::kPageBytes * ds41::page_kinds::kHandleBytes;
         const size_t   held   = kv_pool_.vmm_hold_pages(static_cast<size_t>(tp2_stage_a::hold_bytes_above_floor(
-            avail_mib, min_free_ram_mib_, total_resident_bytes, planned_carveout_resident_bytes, wanted)));
+            avail_mib, min_free_ram_mib_, total_resident_bytes + extra, planned_carveout_resident_bytes, wanted)));
         std::fprintf(stderr, "[ds41_tp2] rank=%d holds %zu of %llu MiB for later requests while the experts get their memory (%.0f ms)\n",
                      weights_->rank(), held >> 20, static_cast<unsigned long long>(wanted >> 20),
                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
@@ -2856,8 +2859,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
             ~SortedPages() { (void)ds41::page_kinds::give_back_rest(); }
         } sorted_pages;
         const bool sort_slots = ds41::page_kinds::switch_from_env(weights_->world_size()).experts();
-        // The budget above counts bytes, device_malloc() whole pages of 2 MiB.
-        if (sort_slots && !ds41::page_kinds::hold_free(min_free_ram_mib_ - 2u * ds41::tp2::kNumLayers, weights_->rank())) {
+        if (sort_slots && !ds41::page_kinds::hold_free(min_free_ram_mib_, weights_->rank())) {
             if (err_out) *err_out = "DS41_PAGE_KINDS: memory could not be given back";
             return false;
         }

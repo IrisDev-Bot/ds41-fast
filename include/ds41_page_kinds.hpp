@@ -145,6 +145,8 @@ void release(void* p);
 bool take(int layer, unsigned long long& handle) noexcept;
 // Gives back what nobody took, as release() does. False: some memory could not be given back, do not start.
 bool give_back_rest() noexcept;
+// Pages from take() or beside them could not be given back: no start any more in this process.
+void not_given_back() noexcept;
 
 // For the large slabs of the expert slots, which one handle for each page would cost 3 % of their memory. hold_free() takes the
 // free memory but keep_free_mib, sorts it and holds it until give_back_rest(). Meanwhile each device_malloc() gives back just as

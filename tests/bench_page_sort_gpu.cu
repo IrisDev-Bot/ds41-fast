@@ -227,6 +227,11 @@ int main(int argc, char** argv) {
     }
     const int two = call(one == 1 ? "second, with known pages" : "second, without known pages", cut_at, n - cut_at, one == 1 ? &known : nullptr);
     const bool together = one == 1 && two == 1; // the numbers of both calls mean the same
+    if (together) { // the engine sorts twice too, but without pages it knows
+        const std::vector<uint8_t> with = kinds;
+        if (call("second, without known pages", cut_at, n - cut_at, nullptr) == 1) compare("without against with them", kinds, with, cut_at, n, swapped(kinds, with, cut_at, n));
+        kinds = with;
+    }
     if (one == 1) judge("first part", kinds, 0, cut_at, together);
     if (two == 1) judge("second part", kinds, cut_at, n, together);
     // Every sorted part against another answer for it. A part of one kind has its own speed as the proof.
