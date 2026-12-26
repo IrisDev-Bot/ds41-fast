@@ -4271,6 +4271,8 @@ private:
     // DS41_TP3_QTAIL_HEADS: what rank 2 reads of `wq_b` after the slice in wq_b_slice_span. Empty elsewhere.
     l2pf_windows::Span qtail_rest_span(const LayerWeights& lw, int M) const;
     l2pf_windows::Span engram_wkv_head_span(const LayerWeights& lw, int M) const;
+    // The matrix that the router of this layer reads first on this rank. `rank2_routes`: ds41::tp3_rank2::router_pass().
+    l2pf_windows::Span router_gate_span(const LayerWeights& lw, int M, bool rank2_routes) const;
     // `behind`: an event on stream_ to start behind, or null for the end of stream_ now.
     bool launch_gap_l2pf(unsigned bit, int layer_id, int M, std::string* err_out, cudaEvent_t behind = nullptr);
     l2pf_windows::Span lm_head_first_span(int M, bool needs_all_logits) const;
