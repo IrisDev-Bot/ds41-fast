@@ -1517,7 +1517,7 @@ fn anthropic_invalid_error(message: &str) -> String {
 
 /// The answer when the images of a request cannot be taken: 529 if other requests hold the memory, otherwise 400.
 fn image_error_anthropic(err: &str) -> String {
-    if !err.contains("vision host memory budget exceeded") {
+    if !vision::is_overload(err) {
         return anthropic_invalid_error(err);
     }
     let msg = format!(r#"{{"type":"error","error":{{"type":"overloaded_error","message":"{}"}}}}"#, json_escape(err));
@@ -5353,7 +5353,7 @@ fn prepare_chat_with_vision_and_schema(
         }
     }
     let (mut msgs, images) = parse_chat_messages_until(root, vision_enabled, disconnected).map_err(|err| {
-        let status = if err.contains("vision host memory budget exceeded") {
+        let status = if vision::is_overload(&err) {
             "503 Service Unavailable"
         } else {
             "400 Bad Request"
@@ -5414,7 +5414,7 @@ fn prepare_chat(
 #[allow(clippy::too_many_arguments)]
 fn submit_chat_cancellable<'a, B: EngineBackend>(
     backend: &'a B,
-    root: &JsonVal,
+    root: JsonVal,
     params: &mut ffi::Ds41ReqParams,
     prompt_ids: Vec<i32>,
     images: Vec<vision::PreparedImage>,
@@ -5446,6 +5446,7 @@ fn submit_chat_cancellable<'a, B: EngineBackend>(
     } else if (params.max_tokens as usize) > remaining {
         params.max_tokens = remaining.min(MAX_TOKENS_CAP as usize) as i32;
     }
+    drop(root); // it holds the images as base64, and the request may wait for minutes
     backend
         .submit_request_full_cancellable(params, prompt_ids, images, opts, grammar, timeout, disconnected)
         .map_err(|err| match err {
@@ -5473,7 +5474,7 @@ fn submit_chat<'a, B: EngineBackend>(
 ) -> Result<StepRecv<'a>, String> {
     submit_chat_cancellable(
         backend,
-        root,
+        root.clone(),
         params,
         prompt_ids,
         images,
@@ -5546,7 +5547,7 @@ fn handle_parsed_chat<B: EngineBackend>(
 
     let stream_rx = match submit_chat_cancellable(
         backend,
-        &root,
+        root,
         &mut params,
         prompt_ids,
         images,
@@ -5559,7 +5560,6 @@ fn handle_parsed_chat<B: EngineBackend>(
         Err(Some(response)) => return response,
         Err(None) => return String::new(),
     };
-    drop(root);
 
     let max_steps = compute_max_steps(prompt_len, params.max_tokens);
     let thinking_on = params.thinking_mode != 0;
@@ -6190,7 +6190,7 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
     let mut first_step = None;
     let mut stream = match submit_chat_cancellable(
         backend,
-        &root,
+        root,
         &mut params,
         prompt_ids,
         images,
@@ -6206,7 +6206,6 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
         }
         Err(None) => return,
     };
-    drop(root);
     stream.set_streaming();
 
     let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n";
@@ -12234,13 +12233,14 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     fn files_of_waiting_requests_share_one_limit() {
         if std::env::var_os("OWN_TEST_PROCESS").is_none() {
             let out = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "tests::files_of_waiting_requests_share_one_limit"]).env("OWN_TEST_PROCESS", "1").output().unwrap();
+                .args(["--exact", "tests::files_of_waiting_requests_share_one_limit"])
+                .env("OWN_TEST_PROCESS", "1").env("DS41_MIN_FREE_MIB", "1000000000").output().unwrap(); // no RAM to spare: the lower limit
             assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
             return;
         }
         const MIB: usize = 1 << 20;
-        // An image makes every step take 50 ms, so the answer below runs until it is dropped.
-        let (engine, driver) = vision_async_driver(ffi::MockVision { unit_us: 40_000, sleep_us: 50_000, ..Default::default() });
+        // An image makes every step take 0.4 s, for a minute, so the answer below runs until it is dropped.
+        let (engine, driver) = vision_async_driver(ffi::MockVision { unit_us: 40_000, sleep_us: 400_000, ..Default::default() });
         let cache = vision_cache::global();
         // Two images of 8 MiB each that are known, but not cached.
         let fill = 8 * MIB - vision::decode_base64(&tiny_valid_png_base64()).unwrap().len();

@@ -520,7 +520,7 @@ impl Conversation<'_> {
                         self.disconnected,
                     );
                     blocks.extend(image.map_err(|e| {
-                        if e.contains("vision host memory budget exceeded") {
+                        if crate::vision::is_overload(&e) {
                             error("503 Service Unavailable", "server_error", Some(&path), None, &e)
                         } else {
                             invalid(&path, &e)
@@ -1267,7 +1267,7 @@ fn create<B: EngineBackend>(
     disconnected: &dyn Fn() -> bool,
 ) -> Result<(), String> {
     let p = prepare(root, store, tokenizer, backend.vision_enabled(), backend.max_model_len(), disconnected)?;
-    let Prepared { mut request, params, history, prompt, images } = p;
+    let Prepared { mut request, params, mut history, prompt, images } = p;
     let resolved_model = backend
         .model_catalog()
         .resolve(request.requested_model.as_deref())
@@ -1300,6 +1300,11 @@ fn create<B: EngineBackend>(
     let mut envelope = Envelope::new(&request, &params)?;
     let mut out = Output::new(&request)?;
     let mut usage = Usage { input: prompt.len(), ..Usage::default() };
+    if !envelope.store {
+        // Only the store needs them, and the request may wait for minutes.
+        request.input = Vec::new();
+        history = History::default();
+    }
     let mut stream = match backend.submit_request_full_cancellable(
         &params,
         prompt,

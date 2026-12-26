@@ -178,6 +178,14 @@ pub struct VisionHostGuard<'a> {
 
 pub type VisionHostReservation = VisionHostGuard<'static>;
 
+/// How an error starts when other requests hold the memory for images.
+const BUDGET_EXCEEDED: &str = "vision host memory budget exceeded";
+
+/// The client may try again later: the answer is a 503 or 529 and not a 400.
+pub fn is_overload(err: &str) -> bool {
+    err.starts_with(BUDGET_EXCEEDED)
+}
+
 impl<'a> VisionHostGuard<'a> {
     pub fn try_reserve_in(counter: &'a AtomicUsize, bytes: usize, cap: usize) -> Result<Self, String> {
         if bytes == 0 {
@@ -190,7 +198,7 @@ impl<'a> VisionHostGuard<'a> {
                 .filter(|&v| v <= cap)
                 .ok_or_else(|| {
                     format!(
-                        "vision host memory budget exceeded (active={} + need={} > cap={} bytes)",
+                        "{BUDGET_EXCEEDED} (active={} + need={} > cap={} bytes)",
                         cur, bytes, cap
                     )
                 })?;
@@ -248,22 +256,33 @@ struct KeptFile {
 
 impl KeptFile {
     fn new(bytes: Vec<u8>) -> Result<Self, String> {
-        let (held, need) = (KEPT_FILE_BYTES.load(Ordering::Acquire), bytes.len());
-        let all = held.saturating_add(need);
-        // These bytes are in memory already, so MemAvailable does not count them any more.
-        let limit = if all <= MIN_KEPT_FILE_BYTES {
-            MIN_KEPT_FILE_BYTES
-        } else {
-            kept_file_limit(all, crate::vision_cache::mem_available(), crate::vision_cache::min_free_bytes())
-        };
-        let _reservation = VisionHostGuard::try_reserve_in(&KEPT_FILE_BYTES, need, limit).map_err(|_| {
-            let mib = |b: usize| b.div_ceil(1 << 20);
-            format!(
-                "vision host memory budget exceeded: the images of waiting requests hold {} MiB, this one needs {} MiB, the limit is {} MiB now; try again later or send smaller ones",
-                mib(held), mib(need), mib(limit)
-            )
-        })?;
-        Ok(Self { bytes, _reservation })
+        let need = bytes.len();
+        if need == 0 {
+            return Ok(Self::none()); // also while less than `held` is allowed
+        }
+        let mut held = KEPT_FILE_BYTES.load(Ordering::Acquire);
+        loop {
+            let all = held.saturating_add(need);
+            // These bytes are in memory already, so MemAvailable does not count them any more.
+            let limit = if all <= MIN_KEPT_FILE_BYTES {
+                MIN_KEPT_FILE_BYTES
+            } else {
+                kept_file_limit(all, crate::vision_cache::mem_available(), crate::vision_cache::min_free_bytes())
+            };
+            // The limit belongs to this `held`: if that has changed meanwhile, look again.
+            let fits = all <= limit;
+            match KEPT_FILE_BYTES.compare_exchange(held, if fits { all } else { held }, Ordering::AcqRel, Ordering::Acquire) {
+                Err(now) => held = now,
+                Ok(_) if fits => return Ok(Self { bytes, _reservation: VisionHostGuard { counter: &KEPT_FILE_BYTES, bytes: need } }),
+                Ok(_) => {
+                    let mib = |b: usize| b.div_ceil(1 << 20);
+                    return Err(format!(
+                        "{BUDGET_EXCEEDED}: the images of waiting requests hold {} MiB, this one needs {} MiB, the limit is {} MiB now; try again later or send smaller ones",
+                        mib(held), mib(need), mib(limit)
+                    ));
+                }
+            }
+        }
     }
 
     fn none() -> Self {
