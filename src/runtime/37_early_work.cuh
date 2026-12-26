@@ -182,7 +182,7 @@ bool Ds41Tp4Runtime::init_tp3_qtail(std::string* err_out) {
         const auto& lw = weights_->layer(L);
         // Rank 2 reads rows of the others, so it needs all 64 heads.
         if (!lw.wq_b.valid() || lw.attn_sharded_in_pack || lw.wq_b.rows != kNumHeads * kHeadDim || lw.wq_b.cols != kQLoraRank ||
-            (reinterpret_cast<uintptr_t>(lw.wq_b.weight) & 15u) != 0u || lw.q_norm.dtype != ds41::pack::DTYPE_BF16) {
+            (ds41::dense_one::bits(lw.wq_b.weight) & 15u) != 0u || lw.q_norm.dtype != ds41::pack::DTYPE_BF16) {
             off = "needs a pack with the whole wq_b on every rank";
         }
     }
@@ -410,7 +410,7 @@ bool Ds41Tp4Runtime::start_seam_prefetch(std::string* err_out) {
     size_t packed_bytes = 0u;
     if (z2b_bridge_ && z2b_bridge_->wq_b_prefetch_span(0, 1, rows_b, kQLoraRank, off_b, packed, packed_bytes))
         s[2] = ew::pf_span(packed, 0, static_cast<int>(packed_bytes / 128u), 128, SIZE_MAX);
-    else if (lw.wq_b.valid() && off_b + rows_b <= lw.wq_b.rows)
+    else if (lw.wq_b.valid() && !lw.wq_b.packed_only && off_b + rows_b <= lw.wq_b.rows)
         s[2] = ew::pf_span(lw.wq_b.weight, off_b, rows_b, lw.wq_b.cols, SIZE_MAX);
     return start_early_prefetch(s, err_out);
 }

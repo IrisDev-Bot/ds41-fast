@@ -6,6 +6,8 @@
 // Ds41Tp4Runtime Implementation
 // ============================================================================
 
+Ds41Tp4Runtime::Ds41Tp4Runtime() = default;
+
 Ds41Tp4Runtime::~Ds41Tp4Runtime() {
     destroy();
 }
@@ -2233,12 +2235,18 @@ bool Ds41Tp4Runtime::init(
         std::fprintf(stderr, "[ds41_tp4] rank=%d single-batch prefill attention above layer %d: %s\n", weights_->rank(),
                      kNumEncoderLayers - 1, dec_cqsp64_enabled_ ? "CQSP-64" : "by heads");
     }
+    if (!init_dense_one_copy(err_out)) {
+        destroy();
+        return false;
+    }
     // Pass 9C: Pre-warm cuBLASLt handle, SFB swizzle cache, and heuristics once at boot
     // (eliminates the +890-1,000 ms cold first-prefill stall!).
+    if (dense_one_) dense_one_->show_all(true);
     if (!prewarm_prefill_cublaslt(err_out)) {
         destroy();
         return false;
     }
+    if (dense_one_) dense_one_->show_all(false);
     // Pass 41F audit fix: pre-build inline W2 scale tables once at boot (strictly
     // outside CUDA Graph capture so M=7 graph capture never hits cudaMalloc!).
     if (ds41::decode_moe_lpt::inline_w2_enabled() && !weights_->nvme_offload_active()) {
@@ -2256,7 +2264,7 @@ bool Ds41Tp4Runtime::init(
     // & runs zero-scratch GPU 0-bit-diff round-trip verification; falls back to raw FP8 on any error).
     // With NVMe offload (W <= 2) Z2B defaults OFF (reclaiming ~7.6 GiB for expert residency) unless
     // explicitly enabled via DS41_Z2B_MXFP8=1.
-    if (!weights_->nvme_offload_active() || ds41::tp2_budget::env_z2b_mxfp8_for_world(weights_->world_size())) {
+    if (!dense_one_ && (!weights_->nvme_offload_active() || ds41::tp2_budget::env_z2b_mxfp8_for_world(weights_->world_size()))) {
         const auto zcfg = ds41::z2b::Z2bRuntimeConfig::from_env(min_free_ram_mib_);
         auto* zb = new ds41::z2b::RuntimeBridge();
         if (zb->init_from_runtime_weights(
@@ -2366,6 +2374,7 @@ bool Ds41Tp4Runtime::init(
     if (!start_draft_experts(err_out) ||
         !init_nvme_offload(err_out) ||
         !init_l20_ckpt(err_out) ||
+        !dense_complete(err_out) ||
         !check_cuda(cudaStreamSynchronize(stream_), "Ds41Tp4Runtime::init final sync", err_out)) {
         destroy();
         return false;
@@ -2717,7 +2726,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         const uint64_t auto_headroom_mib = tp2_stage_a::auto_headroom_mib(weights_->world_size()) -
             (engram_.startup_spare_bytes ? uint64_t{engram_.startup_spare_bytes(cfg_.max_batch_tokens)} >> 20 : 0ULL);
         const tp2_stage_a::AutoSlotBudget own_budget{
-            avail_mib, min_free_ram_mib_, aux_tp2_bytes,
+            avail_mib + dense_free_mib(), min_free_ram_mib_, aux_tp2_bytes,
             is_mode_a ? tp2_display_carveout_.remaining_bytes() : 0ULL, resident_slot_bytes,
             auto_headroom_mib, offload_spec.min_layer_cap, default_avg_cap};
         std::array<tp2_stage_a::AutoSlotBudget, kWorldSize> budgets{};
@@ -2972,8 +2981,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
 
     tp2_promo_late_  = ds41::tp2_split_moe::promo_stream_on(is_mode_a, weights_->world_size(), std::getenv("DS41_TP2_PROMO_STREAM"));
     tp2_cold_beside_ = ds41::tp2_split_moe::cold_beside_on(is_mode_a, weights_->world_size(), std::getenv("DS41_TP2_COLD_BESIDE"));
-    tp2_promo_in_wait_ = ds41::tp2_split_moe::promo_in_wait_level(tp2_promo_late_, tp2_cold_beside_, weights_->world_size(),
-                                                                  std::getenv("DS41_TP2_PROMO_IN_WAIT"));
+    tp2_promo_in_wait_ = ds41::tp2_split_moe::promo_in_wait_level(tp2_promo_late_, tp2_cold_beside_, std::getenv("DS41_TP2_PROMO_IN_WAIT"));
     tp2_engram_in_wait_ = ds41::early_work::engram_in_wait_level(weights_->world_size(), ds41::early_work::mask(),
                                                                  std::getenv("DS41_TP2_ENGRAM_IN_WAIT"));
     if (!alloc_dev_z(&d_tp2_work_ctrs_,     12u * sizeof(uint32_t), "d_tp2_work_ctrs") ||
@@ -3106,9 +3114,12 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     dec_ucfg.enable_apst_keepalive = true;
     dec_ucfg.apst_keepalive_ms     = ds41::tp2::kApstKeepaliveMs; // 7 ms
     dec_ucfg.drive                 = ds41::tp2::read_drive_command_map(tp2_experts_fd_);
-    std::fprintf(stderr, "[ds41_tp2_nvme] rank=%d reads: at most %u KiB per drive command, expert file in %zu extents%s\n",
+    const char* why_plain          = nullptr;
+    dec_ucfg.align_bytes           = ds41::tp2::resolve_aligned_reads(
+        weights_->world_size(), std::getenv("DS41_OFFLOAD_ALIGNED_READS"), dec_ucfg.drive, &why_plain);
+    std::fprintf(stderr, "[ds41_tp2_nvme] rank=%d reads: at most %u KiB per drive command, expert file in %zu extents, %s%s%s\n",
                  weights_->rank(), dec_ucfg.drive.command_bytes / 1024u, dec_ucfg.drive.borders.size() + 1u,
-                 dec_ucfg.align_bytes > 0u ? ", aligned" : "");
+                 dec_ucfg.align_bytes > 0u ? "aligned" : "plain", why_plain != nullptr ? ": " : "", why_plain != nullptr ? why_plain : "");
     const bool ahead_tail = ds41::tp2::resolve_read_ahead_tail(std::getenv("DS41_OFFLOAD_READ_AHEAD_TAIL"));
     if (ahead_tail) dec_ucfg.read_ahead_chunks = ds41::tp2::kReadAheadTailChunks;
     if (!tp2_uring_.init(dec_ucfg,
@@ -3134,6 +3145,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     ds41::tp2::Tp2NvmeEngineConfig pf_ucfg{};
     pf_ucfg.enable_apst_keepalive = false;
     pf_ucfg.drive                 = dec_ucfg.drive;
+    pf_ucfg.align_bytes           = dec_ucfg.align_bytes;
     if (prefill_stream) {
         pf_ucfg.read_ahead_chunk_bytes = ds41::tp2::kStreamChunkBytes;
         pf_ucfg.read_ahead_chunks      = ds41::tp2::kStreamWindowBytes / ds41::tp2::kStreamChunkBytes;
@@ -4839,6 +4851,8 @@ void Ds41Tp4Runtime::destroy() {
         }
         z2b_bridge_ = nullptr;
     }
+    if (preserve_gpu_bufs) (void)dense_one_.release();
+    dense_one_.reset();
     if (hfd_bank_) {
         if (!preserve_gpu_bufs) {
             hfd_bank_->destroy();

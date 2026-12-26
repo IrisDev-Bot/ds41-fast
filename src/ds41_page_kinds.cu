@@ -33,7 +33,6 @@ public:
 
     uint8_t* base() const noexcept { return reinterpret_cast<uint8_t*>(base_); }
     size_t   size() const noexcept { return handles_.size(); }
-    size_t   bytes(size_t i) const noexcept { return handles_[i].bytes; }
 
     bool take(size_t bytes) {
         handles_.push_back({0u, 0u}); // first the room: a handle without an owner would be lost

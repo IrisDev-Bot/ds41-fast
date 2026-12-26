@@ -20,6 +20,7 @@
 #include <new>
 #include <poll.h>
 #include <sys/socket.h>
+#include <functional>
 #include <mutex>
 #include <thread>
 #include <unistd.h>
@@ -909,6 +910,7 @@ struct RankPools {
     FakeVmmBackend be[4];
     TxOutcome out[4]{};
     bool press[4]{};
+    std::function<bool(int)> pressed = [](int) { return false; }; // is rank r short of memory now
 
     explicit RankPools(int w = 4) : world(w) {
         const size_t pbytes[2] = {18432u, 4352u};
@@ -917,10 +919,10 @@ struct RankPools {
             be[r].init_from(vmm[r]);
         }
     }
-    void grow(RingVote& v, const std::vector<int32_t>& slabs, int pressed_rank = -1, int slow_rank = -1, int64_t slow_ms = 0) {
+    void grow(RingVote& v, const std::vector<int32_t>& slabs, int slow_rank = -1, int64_t slow_ms = 0) {
         v.on_all([&](int r) {
             out[r] = run_ring_grow(
-                r == pressed_rank,
+                [&]() noexcept { return pressed(r); },
                 [&]() noexcept {
                     if (r == slow_rank) std::this_thread::sleep_for(v.scaled(slow_ms));
                     return vmm[r].map_slabs(slabs, be[r]);
@@ -931,7 +933,7 @@ struct RankPools {
     void shrink(RingVote& v, const std::vector<int32_t>& slabs, int fatal_rank = -1, int slow_rank = -1, int64_t slow_ms = 0) {
         v.on_all([&](int r) {
             out[r] = run_ring_shrink(
-                false,
+                [&]() noexcept { return pressed(r); },
                 [&]() noexcept {
                     if (r == fatal_rank) return ShrinkValResult::kFatal;
                     return vmm[r].validate_shrink_slabs(slabs) ? ShrinkValResult::kValid : ShrinkValResult::kRejectClean;
@@ -956,8 +958,10 @@ static void test_ring_grow_and_shrink() {
     const auto expect_votes = [](const RingVote& v, int n) { for (const int got : v.votes) REQ_CHECK(got == n); };
     {
         RankPools p;
-        { RingVote v; p.grow(v, {0, 1}, /*pressed_rank=*/2); p.expect(TxOutcome::kCommitted, 2); expect_votes(v, 2); }
+        p.pressed = [](int r) { return r == 2; };
+        { RingVote v; p.grow(v, {0, 1}); p.expect(TxOutcome::kCommitted, 2); expect_votes(v, 2); }
         for (const bool pr : p.press) REQ_CHECK(pr); // every rank learns that rank 2 is short of memory
+        p.pressed = [](int) { return false; };
         const int32_t live = p.vmm[1].alloc_page();
         REQ_CHECK(live == 0);
         { RingVote v; p.shrink(v, {0}); p.expect(TxOutcome::kRejected, 2); expect_votes(v, 3); } // rank 1 needs slab 0: no rank unmaps
@@ -988,6 +992,27 @@ static void test_ring_grow_and_shrink() {
         expect_votes(v, 2);
         REQ_CHECK(p.vmm[3].quarantined());
     }
+}
+
+// Rank 2 is short of memory only while it holds the slab. Each rank looks once, when just its last vote is missing, so every rank
+// learns how things stand after the change and not before it.
+static void test_ring_pressure_after_the_change() {
+    RankPools p;
+    const auto run = [&p](bool shrink, TxOutcome want, int mapped, int votes, bool short_now) {
+        RingVote v;
+        int looks[4]{};
+        p.pressed = [&](int r) {
+            REQ_CHECK(v.votes[r] == votes - 1 && ++looks[r] == 1);
+            return r == 2 && p.vmm[r].mapped_slabs() > 0;
+        };
+        if (shrink) p.shrink(v, {0}); else p.grow(v, {0});
+        p.expect(want, mapped);
+        for (int r = 0; r < p.world; ++r) REQ_CHECK(looks[r] == 1 && v.votes[r] == votes && p.press[r] == short_now);
+    };
+    run(false, TxOutcome::kCommitted, 1, 2, true);
+    run(true, TxOutcome::kCommitted, 0, 4, false);
+    p.be[1].fail_map_clean_after = p.be[1].map_calls;
+    run(false, TxOutcome::kRejected, 0, 3, false); // rank 1 refuses, so rank 2 has given its slab back
 }
 
 // One rank fails before any one of its messages, so that some ranks may have a result and others not. With two, three and four
@@ -1027,7 +1052,7 @@ static void test_ring_fault_between_two_messages() {
                         bool next[4]{};
                         for (int r = 0; r < world; ++r) if (p.out[r] == TxOutcome::kFatal) v.leave(r);
                         v.on_all([&](int r) {
-                            if (p.out[r] != TxOutcome::kFatal) next[r] = run_ring_probe(true, false, RingVote::Rank{v, r});
+                            if (p.out[r] != TxOutcome::kFatal) next[r] = run_ring_probe(true, [] { return false; }, RingVote::Rank{v, r});
                         });
                         for (const bool n : next) REQ_CHECK(!n);
                     }
@@ -1061,12 +1086,12 @@ static void test_ring_waits_for_a_slow_rank() {
     { // Eviction and probe.
         RingVote v(4, 20);
         bool ok[4]{};
-        v.on_all([&](int r) { if (r == 1) slow(v); ok[r] = run_ring_probe(true, false, RingVote::Rank{v, r}); });
+        v.on_all([&](int r) { if (r == 1) slow(v); ok[r] = run_ring_probe(true, [] { return false; }, RingVote::Rank{v, r}); });
         for (const bool o : ok) REQ_CHECK(o);
         ready_again(v);
     }
     RankPools p;
-    { RingVote v(4, 20); p.grow(v, {0}, -1, /*slow_rank=*/1, kSlowMs); p.expect(TxOutcome::kCommitted, 1); ready_again(v); }
+    { RingVote v(4, 20); p.grow(v, {0}, /*slow_rank=*/1, kSlowMs); p.expect(TxOutcome::kCommitted, 1); ready_again(v); }
     { RingVote v(4, 20); p.shrink(v, {0}, -1, /*slow_rank=*/1, kSlowMs); p.expect(TxOutcome::kCommitted, 0); ready_again(v); }
     // Rank 3 stays silent before its first vote, or before the last one: no rank hangs, and rank 0 does not report success.
     for (const int silent_after : {0, 1}) {
@@ -1081,7 +1106,7 @@ static void test_ring_waits_for_a_slow_rank() {
                 return;
             }
             q.out[r] = run_ring_grow(
-                false, [&]() noexcept { return q.vmm[r].map_slabs(slabs, q.be[r]); },
+                [] { return false; }, [&]() noexcept { return q.vmm[r].map_slabs(slabs, q.be[r]); },
                 [&]() noexcept { return q.vmm[r].unmap_slabs(slabs, q.be[r]); }, RingVote::Rank{v, r});
         });
         REQ_CHECK(std::chrono::steady_clock::now() - t0 < 4 * v.scaled(kDefaultTxTimeoutMs));
@@ -1673,7 +1698,7 @@ static void test_ring_probe_votes() {
             RingVote v;
             bool ok[4]{}, press[4]{};
             v.on_all([&](int r) {
-                ok[r] = run_ring_probe(r != faulted, ((pressed >> r) & 1) != 0, RingVote::Rank{v, r}, &press[r]);
+                ok[r] = run_ring_probe(r != faulted, [&] { return ((pressed >> r) & 1) != 0; }, RingVote::Rank{v, r}, &press[r]);
             });
             for (int r = 0; r < 4; ++r) {
                 REQ_CHECK(ok[r] == (faulted < 0));
@@ -1688,7 +1713,7 @@ static void test_ring_probe_votes() {
         v.fail_rank = 0;
         v.fail_step = step;
         bool ok[4]{}, press[4]{true, true, true, true};
-        v.on_all([&](int r) { ok[r] = run_ring_probe(true, true, RingVote::Rank{v, r}, &press[r]); });
+        v.on_all([&](int r) { ok[r] = run_ring_probe(true, [] { return true; }, RingVote::Rank{v, r}, &press[r]); });
         REQ_CHECK(!ok[0] && !press[0]);
     }
 }
@@ -1846,6 +1871,7 @@ int main() {
     test_vmm_env_defaults_and_rollback();
     test_meminfo_engram_floor_and_startup_digest();
     test_ring_grow_and_shrink();
+    test_ring_pressure_after_the_change();
     test_ring_fault_between_two_messages();
     test_ring_waits_for_a_slow_rank();
     test_control_channel_and_nvme_faults();

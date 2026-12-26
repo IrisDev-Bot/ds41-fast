@@ -74,7 +74,7 @@
 
 set -euo pipefail
 
-VERSION="v0.19.0"
+VERSION="v0.20.0"
 SCRIPT_NAME="$(basename "$0")"
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd -P)"
 HTTP_BIND_HOST="127.0.0.1"
@@ -578,9 +578,9 @@ warn_legacy_config() {
   local old_bins=() p base check_base
   for p in "$DS41_LIB" "$DS41_SERVE_BIN"; do
     base="$(basename "$p")"
-    # Strip transport tags like -sparknet-v080 so they do not trip the ds41-fast v0.6..v0.18 check.
+    # Strip transport tags like -sparknet-v080 so they do not trip the ds41-fast v0.6..v0.19 check.
     check_base="$(printf '%s' "$base" | sed -E 's/sparknet[-_]v[0-9]+(\.[0-9]+)*//g')"
-    if [[ "$check_base" =~ (v0\.[6-9]|v0\.1[0-8]|v0[6-9]0|v01[0-8]) ]]; then
+    if [[ "$check_base" =~ (v0\.[6-9]|v0\.1[0-9]|v0[6-9]0|v01[0-9]) ]]; then
       old_bins+=("$base")
     fi
   done

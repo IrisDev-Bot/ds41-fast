@@ -810,12 +810,10 @@ void test_promotion_stream_joins() {
         CHECK(!sp::promo_stream_on(false, w, nullptr) && !sp::promo_stream_on(false, w, "1"));
         CHECK(!sp::cold_beside_on(false, w, nullptr) && !sp::cold_beside_on(false, w, "1"));
     }
-    // DS41_TP2_PROMO_IN_WAIT: 2 at one node and 0 at two unless it is exactly "0", "1" or "2", and only with the stream that it needs.
-    for (int w : {1, 2}) {
-        for (const char* v : {static_cast<const char*>(nullptr), "", "3", "-1", "20", "on"}) CHECK(sp::promo_in_wait_level(true, true, w, v) == (w == 1 ? 2 : 0));
-        CHECK(sp::promo_in_wait_level(true, true, w, "0") == 0 && sp::promo_in_wait_level(true, true, w, "1") == 1 && sp::promo_in_wait_level(true, true, w, "2") == 2);
-        for (const char* v : {static_cast<const char*>(nullptr), "1", "2"}) CHECK(sp::promo_in_wait_level(false, true, w, v) == 0 && sp::promo_in_wait_level(true, false, w, v) == 0);
-    }
+    // DS41_TP2_PROMO_IN_WAIT: off by default, and only with the stream that it needs.
+    for (const char* off : {static_cast<const char*>(nullptr), "", "0", "-1"}) CHECK(sp::promo_in_wait_level(true, true, off) == 0);
+    CHECK(sp::promo_in_wait_level(true, true, "1") == 1 && sp::promo_in_wait_level(true, true, "2") == 2 && sp::promo_in_wait_level(true, true, "3") == 2);
+    CHECK(sp::promo_in_wait_level(false, true, "1") == 0 && sp::promo_in_wait_level(true, false, "1") == 0);
     // Three and four ranks never get there: only an active offload runs the function that reads the switches.
     CHECK(!ds41::tp::NvmeOffloadSpec::for_world(3).active && !ds41::tp::NvmeOffloadSpec::for_world(4).active);
 

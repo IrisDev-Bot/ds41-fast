@@ -1643,6 +1643,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                     }
                 }
                 if (d_stage_stamps_ && launched_graph) ++graph_segments;
+                dense_graph_ran(); // also after a capture that failed
                 if (!launched_graph) {
                     decode_graphs_.record_eager_fallback();
                     const bool seg_ok = run_decode_graph_segment(
@@ -4963,6 +4964,8 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
                 // The ReduceScatter sums both ranks, so only rank 0 adds a replicated shared expert (as in 26_moe.cuh).
                 const bool run_shared = (!lw.shared_replicated || weights_->rank() == 0) &&
                                         lw.shared_w1.valid() && lw.shared_w3.valid() && lw.shared_w2.valid();
+                std::optional<DenseRaw> raw(std::in_place, *this, L, ds41::dense_one::kShared, sub_m[0]);
+                if (run_shared && !check_cuda(raw->need(stream_), "tp2_lm unpack the shared expert", err_out)) return fail_tp2_lm();
                 for (int s = 0; s < kS; ++s) {
                     const int M_s = sub_m[s];
                     const auto& sc_l = lm_plan.subchunks[static_cast<size_t>(s)];
@@ -4975,8 +4978,8 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
                     const uint8_t* p2_fp8 = sc_p2[s] + sc_l.act_fp8_off;
                     const uint8_t* p2_sc  = sc_p2[s] + sc_l.act_scale_off;
                     if ((I_shared & 63) == 0 && (H & 63) == 0 &&
-                        ((reinterpret_cast<uintptr_t>(lw.shared_w1.weight) & 15u) == 0u) &&
-                        ((reinterpret_cast<uintptr_t>(lw.shared_w3.weight) & 15u) == 0u)) {
+                        ((ds41::dense_one::bits(lw.shared_w1.weight) & 15u) == 0u) &&
+                        ((ds41::dense_one::bits(lw.shared_w3.weight) & 15u) == 0u)) {
                         if (env_prefill_attn_opt() &&
                             (((reinterpret_cast<uintptr_t>(p2_sc) | reinterpret_cast<uintptr_t>(lw.shared_w1.scale) |
                                reinterpret_cast<uintptr_t>(lw.shared_w3.scale)) & 1u) == 0u)) {
@@ -5004,6 +5007,8 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
                         return fail_tp2_lm();
                     }
                 }
+
+                raw.reset();
 
                 // Step 2b — ONE NVMe wave sweep across both 16K sub-chunks!
                 auto bind_csr = [&](int s) -> bool {

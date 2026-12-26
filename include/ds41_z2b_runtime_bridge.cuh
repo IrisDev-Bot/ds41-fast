@@ -220,6 +220,22 @@ struct Z2bBridgeStats {
 
 #if defined(__CUDACC__)
 
+// DS41_DENSE_ONE_COPY: the raw weights are in host memory and are freed as soon as a matrix is packed.
+struct HostWeights {
+    struct Raw { const uint8_t* weight = nullptr; uint32_t rows = 0u, cols = 0u; };
+    virtual Raw raw(int layer, Z2bMatrixKind kind) const noexcept = 0; // no weight: not one of them, skip it
+    // GPU memory for the next packed block, null: take cudaMalloc. The block keeps it once packed() has returned true.
+    virtual void* room(int layer, size_t bytes) noexcept = 0;
+    // The block at `blob`, the last one that was kept, is not needed: the other half of its matrix does not pack.
+    virtual void dropped(int layer, Z2bMatrixKind kind, const void* blob) noexcept = 0;
+    // Called for each packed block after its check. `at`: its first byte in the raw matrix. `d_raw`: its raw bytes on the
+    // GPU without gaps, until the call returns.
+    virtual bool packed(int layer, Z2bMatrixKind kind, uint64_t at, const Z2bView& view, const uint8_t* d_raw, cudaStream_t stream) noexcept = 0;
+
+protected:
+    ~HostWeights() = default;
+};
+
 // Self-contained GPU runtime bridge owned by Ds41Tp4Runtime.
 struct RuntimeBridge {
     static constexpr uint32_t kWoaScratchMaxM    = kZ2bWoaMaxM;
@@ -266,6 +282,8 @@ struct RuntimeBridge {
         uint32_t       src_cols      = 0u;  // full matrix row stride (>= K)
         uint32_t       row_off       = 0u;  // row slice offset (multiple of 32)
         uint32_t       col_off       = 0u;  // column slice offset (multiple of 32)
+        const uint8_t* h_weight      = nullptr; // in place of d_weight: the whole matrix in host memory
+        bool           prefill_only  = false;   // the block of the other node. Follows the own block of the same matrix.
     };
 
     RuntimeBridge() = default;
@@ -282,6 +300,8 @@ struct RuntimeBridge {
             free_z2b_tensor(ls.idx_wq_b.dev);
         }
         layers_.clear();
+        for (auto& z : prefill_only_) free_z2b_tensor(z.dev);
+        prefill_only_.clear();
         destroy_dspark();
         if (d_woa_scratch_bf16_) { cudaFree(d_woa_scratch_bf16_); d_woa_scratch_bf16_ = nullptr; }
         if (d_woa_blk_ctr_)      { cudaFree(d_woa_blk_ctr_);      d_woa_blk_ctr_      = nullptr; }
@@ -306,6 +326,22 @@ struct RuntimeBridge {
         stats_.encoded_dspark_total = 0u;
         stats_.dspark_raw_bytes     = 0u;
         stats_.dspark_z2b_bytes     = 0u;
+    }
+
+    // Whether this blob of a main model matrix is still in memory. `other`: the half of the other node.
+    bool holds(int layer, Z2bMatrixKind kind, bool other, const Z2bView& v) const noexcept {
+        const auto same = [&v](const Z2bDeviceTensor& t) noexcept { return t.valid() && t.view.panels == v.panels && t.view.N == v.N && t.view.K == v.K; };
+        if (other) {
+            return std::any_of(prefill_only_.begin(), prefill_only_.end(), [&](const OtherHalf& h) noexcept {
+                return h.layer == layer && h.kind == kind && same(h.dev);
+            });
+        }
+        const MatrixSlot* const s = slot_of(layer, kind);
+        return s && same(s->dev);
+    }
+    bool holds_any(int layer, Z2bMatrixKind kind) const noexcept {
+        const MatrixSlot* const s = slot_of(layer, kind);
+        return (s && s->valid()) || std::any_of(prefill_only_.begin(), prefill_only_.end(), [&](const OtherHalf& h) noexcept { return h.layer == layer && h.kind == kind; });
     }
 
     bool active() const noexcept { return active_; }
@@ -367,7 +403,7 @@ struct RuntimeBridge {
 
     static bool source_eligible(const InitSource& src, bool all_dense, bool selective = false) noexcept {
         if (!projection_enabled(src.kind, all_dense, selective)) return false;
-        if (!src.d_weight || !src.d_scale) return false;
+        if ((!src.d_weight && !src.h_weight) || !src.d_scale) return false;
         if (!shape_ok(src.N, src.K, static_cast<uint32_t>(ScaleMode::Block32x32Raw8))) return false;
         if (src.src_cols < src.K || (src.src_cols & 31u) != 0u ||
             (src.col_off & 31u) != 0u || (src.row_off & 31u) != 0u) return false;
@@ -389,7 +425,8 @@ struct RuntimeBridge {
         int num_layers,
         int rank,
         cudaStream_t stream,
-        const Z2bRuntimeConfig& cfg = Z2bRuntimeConfig::from_env()
+        const Z2bRuntimeConfig& cfg = Z2bRuntimeConfig::from_env(),
+        HostWeights* host = nullptr
     ) noexcept {
         destroy();
         stats_ = Z2bBridgeStats{};
@@ -432,9 +469,10 @@ struct RuntimeBridge {
             const size_t est = (raw_b * 92u) / 100u + (32ULL << 20);
             return (est + (1ULL << 20) - 1ULL) >> 20;
         };
-        uint64_t need_mib = need_mib_for(est_raw_bytes);
+        // With `host` each matrix gives back more than its packed form takes.
+        uint64_t need_mib = need_mib_for(host ? 2u * max_w_bytes : est_raw_bytes);
         if (!ram_budget_allows(avail_mib, need_mib, cfg.min_free_ram_mib, cfg.headroom_mib)) {
-            if (eff_all_dense) {
+            if (eff_all_dense && !host) {
                 // Gracefully downgrade to Pass 15N selective subset (wo_b + shared_w2 + idx_wq_b)
                 const uint64_t need_all_mib = need_mib;
                 eff_all_dense = false;
@@ -493,7 +531,7 @@ struct RuntimeBridge {
         if (cudaMalloc(&d_err_cnt, sizeof(uint32_t)) != cudaSuccess) {
             return fail_closed("cudaMalloc d_err_cnt", -1, 0u);
         }
-        if (any_strided) {
+        if (any_strided || host) {
             if (cudaMalloc(&d_tmp_w, max_w_bytes) != cudaSuccess ||
                 cudaMalloc(&d_tmp_s, max_s_bytes) != cudaSuccess) {
                 return fail_closed("cudaMalloc strided verify scratch", -1, 0u);
@@ -515,6 +553,7 @@ struct RuntimeBridge {
             h_w.resize(max_w_bytes);
             h_s.resize(max_s_bytes);
             layers_.resize(static_cast<size_t>(num_layers));
+            if (host) prefill_only_.reserve(sources.size());
         } catch (...) {
             return fail_closed("host staging allocation", -1, 0u);
         }
@@ -526,19 +565,34 @@ struct RuntimeBridge {
         enc_opts.allow_delta4_scales   = false;
         enc_opts.verify_host_roundtrip = false;
 
+        bool own_packed = false;
         for (const auto& src : sources) {
+            if (src.prefill_only && !own_packed) continue; // the matrix stays raw
+            own_packed = src.prefill_only;
             if (src.layer_id < 0 || src.layer_id >= num_layers) continue;
             if (!source_eligible(src, eff_all_dense, cfg.selective)) continue;
 
             const size_t wb = static_cast<size_t>(src.N) * src.K;
             const size_t sb = raw_scale_byte_count(src.N, src.K, ScaleMode::Block32x32Raw8);
             const uint32_t kb_src = src.src_cols >> 5u;
-            const uint8_t* d_src_w = src.d_weight + static_cast<size_t>(src.row_off) * src.src_cols;
+            const uint8_t* d_src_w = src.h_weight ? d_tmp_w : src.d_weight + static_cast<size_t>(src.row_off) * src.src_cols;
             const uint8_t* d_src_s = src.d_scale  + static_cast<size_t>(src.row_off >> 5u) * kb_src;
             const bool is_strided  = (src.col_off != 0u) || (src.src_cols != src.K);
 
             cudaError_t st = cudaSuccess;
-            if (!is_strided) {
+            const uint64_t at     = static_cast<uint64_t>(src.row_off) * src.src_cols + src.col_off;
+            const uint8_t* h_raw  = h_w.data();
+            if (src.h_weight) {
+                if (!is_strided) h_raw = src.h_weight + at;
+                for (uint32_t r = 0u; is_strided && r < src.N; ++r) {
+                    std::memcpy(h_w.data() + static_cast<size_t>(r) * src.K, src.h_weight + at + static_cast<size_t>(r) * src.src_cols, src.K);
+                }
+                st = cudaMemcpyAsync(d_tmp_w, h_raw, wb, cudaMemcpyHostToDevice, stream);
+                if (st == cudaSuccess) {
+                    st = cudaMemcpy2DAsync(h_s.data(), src.K >> 5u, d_src_s + (src.col_off >> 5u), kb_src,
+                                           src.K >> 5u, src.N >> 5u, cudaMemcpyDeviceToHost, stream);
+                }
+            } else if (!is_strided) {
                 st = cudaMemcpyAsync(h_w.data(), d_src_w, wb, cudaMemcpyDeviceToHost, stream);
                 if (st == cudaSuccess) {
                     st = cudaMemcpyAsync(h_s.data(), d_src_s, sb, cudaMemcpyDeviceToHost, stream);
@@ -564,23 +618,29 @@ struct RuntimeBridge {
 
             Z2bBlob blob;
             const auto t_enc0 = std::chrono::steady_clock::now();
-            const bool enc_ok = encode_mxfp8(
-                h_w.data(), h_s.data(), src.N, src.K, ScaleMode::Block32x32Raw8, enc_opts, blob);
+            bool enc_ok = false;
+            try {
+                enc_ok = encode_mxfp8(h_raw, h_s.data(), src.N, src.K, ScaleMode::Block32x32Raw8, enc_opts, blob);
+            } catch (...) { // no memory
+            }
             const auto t_enc1 = std::chrono::steady_clock::now();
             stats_.encode_ms += std::chrono::duration<double, std::milli>(t_enc1 - t_enc0).count();
 
             if (!enc_ok) {
                 return fail_closed("encode_mxfp8 error", src.layer_id, 0u);
             }
-            if (!blob.compressed) {
+            // In place of the raw weights only what is smaller, whatever DS41_Z2B_MAX_RATIO says.
+            if (!blob.compressed || (src.h_weight && blob.bytes.size() >= wb)) {
                 stats_.skipped_ratio++;
+                // Prefill needs the matrix raw then, so decode reads it raw too. Never one half packed next to a raw matrix.
+                if (src.prefill_only) take_back(src.layer_id, src.kind, *host);
                 continue;
             }
 
             MatrixSlot slot{};
             slot.row_off = src.row_off;
             slot.col_off = src.col_off;
-            st = upload_z2b_tensor(blob, slot.dev);
+            st = upload_z2b_tensor(blob, slot.dev, src.h_weight ? host->room(src.layer_id, blob.bytes.size()) : nullptr);
             if (st != cudaSuccess) {
                 free_z2b_tensor(slot.dev);
                 return fail_closed("upload_z2b_tensor OOM/error", src.layer_id, 0u);
@@ -592,7 +652,7 @@ struct RuntimeBridge {
             if (is_strided) {
                 const uint32_t kb_dst = src.K >> 5u;
                 const uint32_t kb_off = src.col_off >> 5u;
-                st = cudaMemcpy2DAsync(
+                if (!src.h_weight) st = cudaMemcpy2DAsync(
                     d_tmp_w, src.K,
                     d_src_w + src.col_off, src.src_cols,
                     src.K, src.N, cudaMemcpyDeviceToDevice, stream);
@@ -620,12 +680,23 @@ struct RuntimeBridge {
                 free_z2b_tensor(slot.dev);
                 return fail_closed("GPU round-trip verify mismatch", src.layer_id, vfy_errs);
             }
-            if (cfg.only_readable && !takes(src.kind, slot.dev.view, 1)) {
+            if (cfg.only_readable && !src.prefill_only && !takes(src.kind, slot.dev.view, 1)) {
                 static constexpr const char* kNames[] = {"wo_b", "shared_w2", "idx_wq_b", "wq_b", "wo_a"};
                 std::fprintf(stderr, "[ds41_z2b] rank=%d layer %d: %s stays raw, %u escape words in a row tile\n", rank,
                              src.layer_id, kNames[static_cast<uint32_t>(src.kind)], slot.dev.hdr.max_rowtile_words);
                 free_z2b_tensor(slot.dev);
                 stats_.not_readable++;
+                continue;
+            }
+            if (src.h_weight && !host->packed(src.layer_id, src.kind, at, slot.dev.view, d_src_w, stream)) {
+                free_z2b_tensor(slot.dev);
+                return fail_closed("the unpacked weights differ", src.layer_id, 0u);
+            }
+            own_packed = true;
+            stats_.raw_bytes_total += blob.stats.raw_total_bytes;
+            stats_.z2b_bytes_total += slot.dev.bytes;
+            if (src.prefill_only) {
+                prefill_only_.push_back({src.layer_id, src.kind, slot.dev});
                 continue;
             }
 
@@ -657,8 +728,6 @@ struct RuntimeBridge {
                     stats_.encoded_idx_wq_b++;
                     break;
             }
-            stats_.raw_bytes_total += blob.stats.raw_total_bytes;
-            stats_.z2b_bytes_total += slot.dev.bytes;
         }
 
         cleanup_tmp();
@@ -708,8 +777,9 @@ struct RuntimeBridge {
         int q_lora_rank,
         IsIdxFn&& is_idx_layer,
         cudaStream_t stream,
-        Z2bRuntimeConfig zcfg = Z2bRuntimeConfig::from_env()
-    ) noexcept {
+        Z2bRuntimeConfig zcfg = Z2bRuntimeConfig::from_env(),
+        HostWeights* host = nullptr
+    ) noexcept try {
         if (!zcfg.enabled) {
             destroy();
             stats_ = Z2bBridgeStats{};
@@ -741,7 +811,7 @@ struct RuntimeBridge {
                 InitSource s{};
                 s.layer_id = L;
                 s.kind     = Z2bMatrixKind::WoB;
-                s.d_weight = lw.wo_b.weight;
+                s.d_weight = host ? nullptr : static_cast<const uint8_t*>(lw.wo_b.weight);
                 s.d_scale  = lw.wo_b.scale;
                 s.N        = static_cast<uint32_t>(H);
                 s.K        = static_cast<uint32_t>(shard.o_mid);
@@ -759,7 +829,7 @@ struct RuntimeBridge {
                     InitSource s{};
                     s.layer_id = L;
                     s.kind     = Z2bMatrixKind::WqB;
-                    s.d_weight = lw.wq_b.weight;
+                    s.d_weight = host ? nullptr : static_cast<const uint8_t*>(lw.wq_b.weight);
                     s.d_scale  = lw.wq_b.scale;
                     s.N        = static_cast<uint32_t>(wqb_n);
                     s.K        = static_cast<uint32_t>(q_lora_rank);
@@ -779,7 +849,7 @@ struct RuntimeBridge {
                     InitSource s{};
                     s.layer_id = L;
                     s.kind     = Z2bMatrixKind::WoA;
-                    s.d_weight = lw.wo_a.weight;
+                    s.d_weight = host ? nullptr : static_cast<const uint8_t*>(lw.wo_a.weight);
                     s.d_scale  = lw.wo_a.scale;
                     s.N        = static_cast<uint32_t>(woa_n);
                     s.K        = 4096u;
@@ -797,7 +867,7 @@ struct RuntimeBridge {
                 InitSource s{};
                 s.layer_id = L;
                 s.kind     = Z2bMatrixKind::SharedW2;
-                s.d_weight = lw.shared_w2.weight;
+                s.d_weight = host ? nullptr : static_cast<const uint8_t*>(lw.shared_w2.weight);
                 s.d_scale  = lw.shared_w2.scale;
                 s.N        = static_cast<uint32_t>(H);
                 s.K        = static_cast<uint32_t>(lw.shared_w2.cols);
@@ -823,11 +893,39 @@ struct RuntimeBridge {
                 sources.push_back(s);
             }
         }
-        const bool main_ok = init_from_sources(sources, end_l, R, stream, zcfg);
+        if (host) { // nothing in memory twice
+            std::vector<InitSource> all;
+            for (InitSource& s : sources) {
+                const HostWeights::Raw w = host->raw(s.layer_id, s.kind);
+                if (!w.weight || w.cols != s.src_cols) continue;
+                s.h_weight = w.weight;
+                // Prefill of two nodes reads both halves of the encoder layers. Decode knows the blob of its own half only.
+                InitSource other   = s;
+                other.prefill_only = true;
+                if (w.rows == 2u * s.N && w.cols == s.K) {
+                    other.row_off = s.N - s.row_off;
+                } else if (w.rows == s.N && w.cols == 2u * s.K) {
+                    other.col_off = s.K - s.col_off;
+                } else if (w.rows == s.N && w.cols == s.K) {
+                    other.prefill_only = false;
+                } else {
+                    continue;
+                }
+                all.push_back(s);
+                if (other.prefill_only) all.push_back(other);
+            }
+            sources.swap(all);
+        }
+        const bool main_ok = init_from_sources(sources, end_l, R, stream, zcfg, host);
+        if (host && !main_ok) return false; // the packed matrices are freed and there are no others, also if the draft model packs
         if (zcfg.dspark_enabled && weights.has_dspark()) {
             (void)init_dspark_from_runtime_weights(weights, H, q_lora_rank, stream, zcfg);
         }
         return main_ok || dspark_active_;
+    } catch (...) {
+        std::fprintf(stderr, "[ds41_z2b] FAIL-CLOSED (no memory for the list of matrices)\n");
+        destroy();
+        return false;
     }
 
     // Pass 27C: Encode & GPU-verify DSpark 3-layer dense projections (`wq_b`, `wo_a`, `wo_b`, `shared_w2`).
@@ -951,9 +1049,12 @@ struct RuntimeBridge {
             if (st != cudaSuccess) return fail_dspark();
 
             Z2bBlob blob;
-            if (!encode_mxfp8(h_w.data(), h_s.data(), src.N, src.K, ScaleMode::Block32x32Raw8, enc_opts, blob)) {
-                return fail_dspark();
+            bool    enc_ok = false;
+            try {
+                enc_ok = encode_mxfp8(h_w.data(), h_s.data(), src.N, src.K, ScaleMode::Block32x32Raw8, enc_opts, blob);
+            } catch (...) { // no memory
             }
+            if (!enc_ok) return fail_dspark();
             if (!blob.compressed) continue;
 
             MatrixSlot slot{};
@@ -1022,7 +1123,7 @@ struct RuntimeBridge {
         int q_lora_rank,
         cudaStream_t stream,
         const Z2bRuntimeConfig& zcfg = Z2bRuntimeConfig::from_env()
-    ) noexcept {
+    ) noexcept try {
         if (!zcfg.enabled || !zcfg.dspark_enabled || !weights.has_dspark()) return false;
         const auto& dsp   = weights.dspark();
         const int R       = weights.rank();
@@ -1081,6 +1182,8 @@ struct RuntimeBridge {
             }
         }
         return init_dspark_from_sources(sources, dsp.num_layers, R, stream, zcfg);
+    } catch (...) { // no memory for the list, nothing is packed yet
+        return false;
     }
 
     bool try_launch_wo_b(
@@ -1503,7 +1606,34 @@ struct RuntimeBridge {
     }
 
 private:
+    const MatrixSlot* slot_of(int layer, Z2bMatrixKind kind) const noexcept {
+        if (layer < 0 || static_cast<size_t>(layer) >= layers_.size()) return nullptr;
+        const LayerSlots& ls = layers_[static_cast<size_t>(layer)];
+        switch (kind) {
+            case Z2bMatrixKind::WqB:      return &ls.wq_b;
+            case Z2bMatrixKind::WoA:      return &ls.wo_a;
+            case Z2bMatrixKind::WoB:      return &ls.wo_b;
+            case Z2bMatrixKind::SharedW2: return &ls.shared_w2;
+            case Z2bMatrixKind::IdxWqB:   return &ls.idx_wq_b;
+        }
+        return nullptr;
+    }
+    // One block of a matrix does not pack, so the block before it is not needed either.
+    void take_back(int layer, Z2bMatrixKind kind, HostWeights& host) noexcept {
+        MatrixSlot& s = const_cast<MatrixSlot&>(*slot_of(layer, kind));
+        if (!s.valid()) return;
+        const bool qb = kind == Z2bMatrixKind::WqB, oa = kind == Z2bMatrixKind::WoA, ob = kind == Z2bMatrixKind::WoB;
+        --(qb ? stats_.encoded_wq_b : oa ? stats_.encoded_wo_a : ob ? stats_.encoded_wo_b : stats_.encoded_shared_w2);
+        stats_.raw_bytes_total -= static_cast<size_t>(s.dev.hdr.N) * s.dev.hdr.K + raw_scale_byte_count(s.dev.hdr.N, s.dev.hdr.K, ScaleMode::Block32x32Raw8);
+        stats_.z2b_bytes_total -= s.dev.bytes;
+        host.dropped(layer, kind, s.dev.d_blob);
+        free_z2b_tensor(s.dev);
+        s = MatrixSlot{};
+    }
+
     std::vector<LayerSlots> layers_;
+    struct OtherHalf { int layer; Z2bMatrixKind kind; Z2bDeviceTensor dev; };
+    std::vector<OtherHalf>  prefill_only_; // the halves of the other node, DS41_DENSE_ONE_COPY
     std::vector<LayerSlots> dspark_layers_;
     __nv_bfloat16*          d_woa_scratch_bf16_ = nullptr;
     uint32_t*               d_woa_blk_ctr_      = nullptr;

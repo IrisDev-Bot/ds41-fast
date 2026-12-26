@@ -1,5 +1,38 @@
 # Changelog
 
+## v0.20.0 — unreleased
+
+Faster answers on one and two Sparks, no more long pauses on three, and more pictures per conversation. The output stays bit-identical to v0.19.0 at temperature 0 and with a fixed seed.
+
+### Faster (v0.20.0)
+
+Measured at 2,200&nbsp;MHz, each change alone, so do not add them up. All are on by default. [Every setting](docs/tuning.md).
+
+**One Spark**
+
+- **Better reads from the SSD (`DS41_OFFLOAD_ALIGNED_READS`):** a step takes 1.5% less time on prose, 3% on code and with four chats.
+- **Better plan for drafts (`DS41_SAMPLED_STREAM_PLAN`):** prose +2.0% with a temperature above 0. Two Sparks: +1.5%.
+- **Work that starts earlier (`DS41_ATTN_L2PF_LATE_JOIN`, `DS41_OFFLOAD_ROUTER_PRED_FIRST`):** 1.0% and 0.6% less time per step on prose.
+
+**Two Sparks**
+
+- **Longer and copied drafts (`DS41_GREEDY_LONG_DRAFTS`, `DS41_EDIT_COPY`):** structured text, edits and agents +5.0% at temperature 0, code +4.6%. Prose does not change.
+- **Weights loaded while the Sparks exchange data (`DS41_GAP_L2PF`):** 1.3% less time per step on prose.
+- **First token** 5% sooner with prompts of 1.5K to 11K tokens.
+
+### Fixed (v0.20.0)
+
+- **Three Sparks:** running chats no longer pause for the management network when a conversation is evicted, the context memory grows or a picture arrives. With `DS41_PEERS` on Wi-Fi, 7 of 8 rounds of four staggered 15K prompts had a pause above 1.6&nbsp;s with v0.19.0, and none of 8 with v0.20.0. [More](docs/tp3.md).
+
+### New (v0.20.0)
+
+- **More pictures:** up to 128 per request and 26,214 picture tokens, for example 40 of 1024×1024. Requests above a limit get a clear error with the numbers. [Limits](docs/vision.md).
+
+### Upgrade (v0.20.0)
+
+- Packs stay valid.
+- The startup protocol goes from 22 to **24**: update `ds41-serve` and `libds41_fast.so` together on all Sparks.
+
 ## v0.19.0 — 2026-12-25
 
 Adds **one Spark (TP=1)** and **two Sparks (TP=2)**, next to three and four. The model is larger than their memory, so the most used experts stay in RAM and the engine reads the others from the SSD. The weights are the original ones. Two Sparks need one QSFP cable and no switch, one Spark needs no network.
