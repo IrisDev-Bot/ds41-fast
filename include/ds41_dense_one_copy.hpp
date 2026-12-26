@@ -180,9 +180,6 @@ public:
             if (((b.row | b.rows | b.col | b.cols) % 32u) != 0u || b.row + b.rows > whole.rows || b.col + b.cols > whole.cols) return false;
             void* const p = ::mmap(nullptr, static_cast<size_t>(b.rows * b.cols), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
             if (p == MAP_FAILED) return false;
-#ifdef MADV_HUGEPAGE
-            (void)::madvise(p, static_cast<size_t>(b.rows * b.cols), MADV_HUGEPAGE); // large pages again for the experts later
-#endif
             x = Matrix{static_cast<uint8_t*>(p), b, 0u, true, cut};
         }
         part_.resize(std::max(part_.size(), n));
