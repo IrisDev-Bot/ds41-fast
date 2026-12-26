@@ -1649,43 +1649,54 @@ bool Ds41Tp4Runtime::ensure_dspark_mk_int8_head(
 }
 
 // DS41_DRAFT_VOCAB. Local to a rank: without it the drafter reads all rows, and the other ranks do not notice.
-void Ds41Tp4Runtime::init_draft_vocab() {
+bool Ds41Tp4Runtime::init_draft_vocab(std::string* err_out) {
     namespace dv = ds41::draft_vocab;
     const dv::Mode mode = dv::env_mode(weights_->world_size());
-    if (mode == dv::Mode::Off) return;
+    if (mode == dv::Mode::Off) return true;
     const auto& g16_view = weights_->lmhead_g16();
     const int shard = weights_->head_weight().rows, D_mk = dspark_mk_i8_d_mk_;
     const char* why = g16_view.row_ids == nullptr ? "it needs DS41_LMHEAD_G16"
         : !dspark_head_g16_ || !dspark_head_bf16_refine_ ? "it needs DS41_DSPARK_HEAD_G16 and DS41_DSPARK_HEAD_BF16_REFINE"
         : !dspark_mk_int8_ready_ || dspark_mk_i8_v_local_ != shard ? "it needs the INT8 Markov table"
         : gumbel_top8_cfg_.hybrid_toprace ? "it does not work with DS41_HYBRID_TOPRACE" : nullptr;
-    cudaError_t st = cudaSuccess;
     if (why == nullptr) {
-        st = dvoc::build(draft_vocab_, g16_view.draft_rows, g16_view.row_ids, d_dspark_mk_i8_w_, d_dspark_mk_i8_sc_,
-                         owned_dspark_int8_head_.row_scale, D_mk, stream_);
-        if (st != cudaSuccess) { why = cudaGetErrorString(st); (void)cudaGetLastError(); }
+        const cudaError_t st = dvoc::build(draft_vocab_, g16_view.draft_rows, g16_view.row_ids, d_dspark_mk_i8_w_, d_dspark_mk_i8_sc_,
+                                           owned_dspark_int8_head_.row_scale, D_mk, stream_);
+        if (st == cudaErrorMemoryAllocation) why = "no memory for its tables";
+        else if (!check_cuda(st, "build the tables of DS41_DRAFT_VOCAB", err_out)) return false;
     }
     if (why != nullptr) {
         std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_DRAFT_VOCAB: not active, %s\n", weights_->rank(), why);
-        return;
+        return true;
     }
     draft_vocab_mode_ = mode;
     draft_vocab_follow_.reset(cfg_.max_slots);
     std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_DRAFT_VOCAB=%d: drafts read %d of %d rows (%.1f MiB of copies)\n",
                  weights_->rank(), static_cast<int>(mode), draft_vocab_.rows, shard,
                  static_cast<double>(dv::Tables::bytes(draft_vocab_.rows, D_mk)) / (1 << 20));
+    return true;
 }
 
-// True if no request of the batch has fed a token of another script lately. A draft that is queued behind the target pass
-// has only the anchor of that pass.
-bool Ds41Tp4Runtime::draft_vocab_small(const int32_t* slot_ids, const int32_t* anchor_positions,
-                                       const ds41::SampleParams* sample_params, int B) const noexcept {
-    if (draft_vocab_.rows == 0 || B <= 0) return false;
-    for (int b = 0; b < B; ++b) {
-        if (!ds41::draft_vocab::in_turn(draft_vocab_mode_, anchor_positions[b], sample_params ? sample_params[b].seed : 0u) ||
-            !draft_vocab_follow_.small_ok(slot_ids[b], anchor_positions[b], kv_pool_.slot_reset_epoch(slot_ids[b]))) return false;
+// True if the small vocabulary fits every request of the batch. A draft that is queued behind the target pass has only the
+// last token before that pass; try_reuse_c1_draft() asks again.
+bool Ds41Tp4Runtime::draft_vocab_small(const int32_t* slot_ids, const int32_t* tokens, const int32_t* anchor_positions,
+                                       const ds41::SampleParams* sample_params, int B) noexcept {
+    namespace dv = ds41::draft_vocab;
+    bool small = draft_vocab_.rows > 0 && B > 0;
+    for (int b = 0; small && b < B; ++b) {
+        small = dv::in_turn(draft_vocab_mode_, anchor_positions[b], sample_params ? sample_params[b].seed : 0u) &&
+                draft_vocab_fits(slot_ids[b], tokens[b], anchor_positions[b]);
     }
-    return true;
+    if (draft_vocab_mode_ == dv::Mode::Pick) { // the lines of all ranks must be the same
+        draft_vocab_small_drafts_ += small;
+        draft_vocab_choices_ = draft_vocab_choices_ * 1000003u + (small ? 2u : 1u);
+        if (++draft_vocab_drafts_ % 256 == 0) {
+            std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_DRAFT_VOCAB: %llu drafts, %llu with the small vocabulary, choices %016llx\n", weights_->rank(),
+                         static_cast<unsigned long long>(draft_vocab_drafts_), static_cast<unsigned long long>(draft_vocab_small_drafts_),
+                         static_cast<unsigned long long>(draft_vocab_choices_));
+        }
+    }
+    return small;
 }
 
 bool Ds41Tp4Runtime::ensure_dspark_shortlist_scratch(int min_k, std::string* err_out) {

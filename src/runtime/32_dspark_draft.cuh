@@ -51,6 +51,8 @@ bool Ds41Tp4Runtime::try_reuse_c1_draft(int slot, int token, int anchor, int k, 
         dspark_win_last_pos_[slot] != anchor || kv_pool_.slot_seq_len(slot) != anchor + 1 ||
         !pipe->matches_draft(slot, token, anchor, k, kv_pool_.slot_reset_epoch(slot),
                              sp, coupling, dspark_win_valid_count_[slot])) return true;
+    // Queued before the token was known: a new draft if the small vocabulary turns out to be the wrong one.
+    if (draft_vocab_.rows > 0 && last_draft_vocab_rows_ == draft_vocab_.rows && !draft_vocab_fits(slot, token, anchor)) return true;
 
     // This path is strictly local. No graph launch, collective, or eager fallback.
     InflightDsparkWinGuard inflight_win_guard{this, true};
@@ -826,7 +828,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         use_fused_markov_argmax_eff_r16 && mk_i8_w != nullptr && mk_i8_w == d_dspark_mk_i8_w_ && hybrid_k_race == 0 &&
         !need_draft_logits_buf && !use_causal_refiner && !use_mk_shortlist_1ag && !use_gumbel_1ag &&
         !res16_active && !hfd_active && !p25b_sp_eff &&
-        draft_vocab_small(slot_ids, anchor_positions, sample_params, B);
+        draft_vocab_small(slot_ids, input_tokens, anchor_positions, sample_params, B);
     if (small_vocab) {
         mk_i8_w  = draft_vocab_.mk_w;
         mk_i8_sc = draft_vocab_.mk_sc;

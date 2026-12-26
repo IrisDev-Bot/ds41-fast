@@ -5174,13 +5174,19 @@ private:
     int              dspark_int4_v_local_   = 0;
     int              dspark_int4_hidden_    = 0;
     // DS41_DRAFT_VOCAB: the drafter leaves out the tokens of scripts that the text does not use.
-    void init_draft_vocab();
-    bool draft_vocab_small(const int32_t* slot_ids, const int32_t* anchor_positions,
-                           const ds41::SampleParams* sample_params, int B) const noexcept;
+    bool init_draft_vocab(std::string* err_out);
+    // `token`: the last one of the text, at position `anchor`. It may not have been fed yet.
+    bool draft_vocab_fits(int slot, int token, int anchor) const noexcept {
+        return draft_vocab_.rows > 0 && ds41::draft_vocab::kept(token) &&
+               draft_vocab_follow_.small_ok(slot, anchor, kv_pool_.slot_reset_epoch(slot));
+    }
+    bool draft_vocab_small(const int32_t* slot_ids, const int32_t* tokens, const int32_t* anchor_positions,
+                           const ds41::SampleParams* sample_params, int B) noexcept;
     int  last_draft_vocab_rows_ = 0;
     ds41::draft_vocab::Tables     draft_vocab_{};
     ds41::draft_vocab::Follow     draft_vocab_follow_;
     ds41::draft_vocab::Mode       draft_vocab_mode_ = ds41::draft_vocab::Mode::Off;
+    uint64_t draft_vocab_drafts_ = 0, draft_vocab_small_drafts_ = 0, draft_vocab_choices_ = 0; // DS41_DRAFT_VOCAB=2
     // Pass 20A Opt 1: L2-resident per-row symmetric INT8 Markov-256 head (~8.4 MB/rank)
     int8_t*          d_dspark_mk_i8_w_      = nullptr; // [V_local, D_mk]
     float*           d_dspark_mk_i8_sc_     = nullptr; // [V_local]
