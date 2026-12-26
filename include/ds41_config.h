@@ -57,6 +57,7 @@ inline constexpr int kCandidateBlockSize     = 8;
 inline constexpr int kNumRoutedExperts       = 384;
 inline constexpr int kNumSharedExperts       = 1;
 inline constexpr int kTopK                   = 6;
+inline constexpr int kLongChunkRows          = 18432; // most rows of a prompt pass (DS41_PREFILL_LONG_ROWS), a usual chunk has 16,384
 inline constexpr int kMoeInterSize           = 2304;
 inline constexpr int kMoeInterPerRank        = kMoeInterSize / kWorldSize; // 576
 inline constexpr float kRoutedScalingFactor  = 1.5f;

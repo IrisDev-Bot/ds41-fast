@@ -490,12 +490,12 @@ static void test_even_chunks() {
         const int32_t n = (total + C - 1) / C, rest = total - (n - 1) * C;
         int32_t count = 0, shortest = C;
         for (int32_t left = total; left > 0; ++count) {
-            const int32_t rows = ds41::next_long_chunk(left, C, kEven);
+            const int32_t rows = ds41::next_long_chunk(left, C, {kEven});
             CHECK(rows > 0 && rows <= C && rows <= left);
             CHECK(rows == left || rows % 128 == 0);
-            CHECK(ds41::next_long_chunk(left, C, 0) == std::min(left, C));
+            CHECK(ds41::next_long_chunk(left, C, {}) == std::min(left, C));
             ds41::PrefillQueueItem item{7, left, total};
-            item.even_rows = kEven;
+            item.chunks.even_rows = kEven;
             const auto plan = ds41::plan_interleaved_prefill({item}, C, 512, 4);
             CHECK(plan.size() == 1u && (plan[0].is_short || plan[0].chunk_tokens == rows));
             shortest = std::min(shortest, rows);
@@ -513,6 +513,63 @@ static void test_even_chunks() {
     }
     CHECK(ds41::prefill_even_rows("0", 2) == 0 && ds41::prefill_even_rows("9000", 2) == 9000);
     CHECK(ds41::prefill_even_rows("9000", 4) == 0);
+    // DS41_PREFIX_RESUME=1 ends the first chunk behind a cached prefix where a full one ends: no even chunks with it.
+    CHECK(ds41::prefill_even_rows(nullptr, 2, /*full_only=*/true) == 0 && ds41::prefill_even_rows("10240", 2, true) == 0);
+}
+
+// DS41_PREFILL_LONG_ROWS: a longer chunk is only taken if that makes one chunk less, all others stay as they are.
+static void test_long_chunks() {
+    constexpr int32_t C = 16384, L = ds41::kLongChunkRows, kEven = ds41::kPrefillEvenRowsTp2;
+    const ds41::ChunkRule today{kEven}, rule{kEven, L};
+    int64_t saved = 0;
+    for (int32_t total = 1; total <= 327680; total += total < 70000 ? 1 : 37) {
+        const int32_t n = (total + C - 1) / C, fewer = (total + L - 1) / L;
+        int32_t count = 0;
+        for (int32_t left = total; left > 0; ++count) {
+            const int32_t rows = ds41::next_long_chunk(left, C, rule);
+            CHECK(rows > 0 && rows <= L && rows <= left && (rows == left || rows % 128 == 0));
+            if (fewer == n) {
+                CHECK(rows == ds41::next_long_chunk(left, C, today));
+            } else {
+                CHECK(count > 0 || rows > C); // the first one is longer than a full one
+            }
+            ds41::PrefillQueueItem item{7, left, total};
+            item.chunks = rule;
+            const auto plan = ds41::plan_interleaved_prefill({item}, C, 512, 4);
+            CHECK(plan.size() == 1u && (plan[0].is_short || plan[0].chunk_tokens == rows));
+            left -= rows;
+        }
+        CHECK(count == fewer);
+        saved += n - fewer;
+    }
+    CHECK(saved > 0);
+    CHECK(ds41::next_long_chunk(17000, C, rule) == 17000 && ds41::next_long_chunk(34000, C, rule) == 17024);
+    for (const char* unset : {static_cast<const char*>(nullptr), ""}) CHECK(ds41::prefill_long_rows(unset, 2, C) == L && ds41::prefill_long_rows(unset, 2, 8192) == 0);
+    for (const char* off : {"0", "16384", "-1", "9000"}) CHECK(ds41::prefill_long_rows(off, 2, C) == 0);
+    CHECK(ds41::prefill_long_rows("1", 2, C) == L && ds41::prefill_long_rows("99999", 2, C) == L);
+    CHECK(ds41::prefill_long_rows("17500", 2, C) == 17408 && ds41::prefill_long_rows("1", 2, 8192) == 0);
+    for (const int world : {1, 3, 4}) CHECK(ds41::prefill_long_rows("1", world, C) == 0 && ds41::prefill_long_rows(nullptr, world, C) == 0);
+}
+
+// Longer chunks need the shipped value of the settings that they rest on.
+static void test_long_chunk_settings() {
+    for (const auto& s : ds41::kLongChunkSettings) unsetenv(s.name);
+    CHECK(ds41::long_chunk_blocker() != nullptr && std::strcmp(ds41::long_chunk_blocker(), "DS41_TP2_AVG_CAP") == 0); // unset = a fixed number
+    setenv("DS41_TP2_AVG_CAP", "auto", 1); // as the launcher does
+    CHECK(ds41::long_chunk_blocker() == nullptr);
+    for (const auto& s : ds41::kLongChunkSettings) {
+        setenv(s.name, "", 1);
+        CHECK(ds41::long_chunk_blocker() == (s.unset_ok ? nullptr : s.name));
+        setenv(s.name, s.shipped, 1);
+        CHECK(ds41::long_chunk_blocker() == nullptr);
+        for (const char* other : {"-1", "272", "2048", "yes", std::strcmp(s.shipped, "0") == 0 ? "1" : "0"}) {
+            setenv(s.name, other, 1);
+            CHECK(ds41::long_chunk_blocker() == s.name);
+        }
+        if (s.unset_ok) unsetenv(s.name);
+        else setenv(s.name, s.shipped, 1);
+    }
+    unsetenv("DS41_TP2_AVG_CAP");
 }
 
 // Short prompts keep coming next to an answer that has little in reserve. Returns the steps in which the long prompt ran, with
@@ -610,8 +667,10 @@ static void test_held_long_prompt() {
 
 int main() {
     test_env();
+    test_long_chunk_settings();
     test_held_long_prompt();
     test_even_chunks();
+    test_long_chunks();
     test_order();
     test_leader_priority();
     test_flag_off_is_legacy();

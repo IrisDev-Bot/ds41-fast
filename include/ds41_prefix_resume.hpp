@@ -145,6 +145,11 @@ inline constexpr uint32_t dispatch_class(int64_t m, const DispatchThresholds& th
            (m >= th.kernel_min_m ? 8u : 0u);
 }
 
+// Do all text chunks of kDefaultClassMinRows rows and more run one class of kernels, however long they are?
+inline constexpr bool one_class(const DispatchThresholds& th) noexcept {
+    return std::max({th.sp_min_m, th.pp_min_m, th.kernel_min_m}) <= kDefaultClassMinRows;
+}
+
 // Smallest chunk in the class of a full chunk of `chunk` rows (for the startup log).
 inline constexpr int32_t class_min_rows(int32_t chunk, const DispatchThresholds& th) noexcept {
     int32_t lo = kBinvSmallMaxM + 1;

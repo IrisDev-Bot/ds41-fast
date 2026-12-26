@@ -274,6 +274,7 @@ std::vector<Row> table() {
         {"DS41_KV_VMM", "1", kOn, [] { return b(ds41::kv_vmm::Config::from_env().enabled); }},
         {"DS41_PREFILL_SRTF", "1", kOn, [] { return b(ds41::PrefillOrder::from_env().srtf); }},
         {"DS41_PREFILL_EVEN_ROWS", "10240", kValue, [] { return n(ds41::prefill_even_rows(std::getenv("DS41_PREFILL_EVEN_ROWS"), 2)); }},
+        {"DS41_PREFILL_LONG_ROWS", "18432", kValue, [] { return n(ds41::prefill_long_rows(std::getenv("DS41_PREFILL_LONG_ROWS"), 2, 16384)); }},
         {"DS41_PREFILL_SRTF_TIE_ROWS", "0", kOptIn, [] { return n(ds41::PrefillOrder::from_env().tie_rows); }},
         {"DS41_SP_MIN_M", "640", kValue, [] { return n(ds41::prefix_resume::sp_min_rows_from_env(/*binv=*/true, 4)); }},
         {"DS41_TP3_AG_CHUNK_KB", "4096", kValue, [] {
@@ -685,6 +686,18 @@ void check_recipe(const std::vector<Row>& rows) {
 
 } // namespace
 
+// Longer chunks are off with another value than the shipped one, so the two lists must not drift apart. The table has the
+// value of DS41_PREFILL_SHARED for one node.
+void check_long_chunk_settings(const std::vector<Row>& rows) {
+    for (const auto& s : ds41::kLongChunkSettings) {
+        for (const Row& r : rows) {
+            if (std::string(r.name) != s.name || std::string(s.name) == "DS41_PREFILL_SHARED") continue;
+            if (std::string(r.value) != s.shipped) fail(std::string(s.name) + ": kLongChunkSettings has " + s.shipped);
+        }
+    }
+    if (ds41::shared_prefill::max_parts(2, nullptr) != 0) fail("DS41_PREFILL_SHARED: kLongChunkSettings has 0 for two nodes");
+}
+
 extern char** environ;
 
 // Step times that the draft planner of one stream starts with. A change at one number of nodes must not reach the others.
@@ -708,6 +721,7 @@ static void check_step_times() {
 
 int main() {
     const auto rows = table();
+    check_long_chunk_settings(rows);
     check_defaults(rows); // clears the environment
     check_step_times();
     check_docs(rows);

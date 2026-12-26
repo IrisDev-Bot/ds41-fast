@@ -66,7 +66,7 @@
 
 // Two limits that the protocol header reads from the GPU runtime.
 namespace ds41::runtime {
-inline constexpr int kMaxPrefillBatch = 16384;
+inline constexpr int kMaxPrefillBatch = 18432;
 struct Ds41KvPool { static constexpr int kMaxForkBranches = kv_layout::kMaxForkBranches; };
 } // namespace ds41::runtime
 
