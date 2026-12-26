@@ -3111,6 +3111,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         bool any_block_verify_draft = false;
         bool any_grammar_verify = false;
 
+        // Every error from here on is final, on one node too. The loop advances the draws of the requests, and then the GPU
+        // and the Engram reader work for this step: a second try would draw other tokens and prepare the draft mailbox under them.
+        engine->step_committed_mutation = true;
         for (size_t idx = 0; idx < elig_ids.size(); ++idx) {
             const uint64_t id = elig_ids[idx];
             auto& r = engine->reqs.at(id);
