@@ -461,8 +461,8 @@ ds41_status_t ds41_engine_prefix_stats(const ds41_engine_t* engine, ds41_prefix_
 ds41_status_t ds41_engine_set_stream_slack(ds41_engine_t* engine, int64_t slack_us);
 
 // Rank 0, optional. The tokenizer of the server. The engine drafts from text with it (DS41_EDIT_COPY); output never
-// depends on it. Both functions run inside ds41_engine_step() and must not call the engine. `ctx` and the text of the
-// tokens have to live as long as the engine.
+// depends on it. Both functions run inside this call and ds41_engine_step() and must not call the engine. `ctx` and the
+// text of the tokens have to live as long as the engine.
 typedef struct ds41_tokenizer_t {
     const void* ctx;
     // Bytes of a token. Returns their number, 0 for a token without text (special tokens).

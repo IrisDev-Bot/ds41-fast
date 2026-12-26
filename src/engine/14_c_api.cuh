@@ -2131,7 +2131,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     eng->tp4_runtime.tp2_min_layer_cap(),
                     eng->tp4_runtime.tp2_split_decode_row_limit(),
                     eng->tp2_dynamic_k_active ? 1 : 0,
-                    eng->tp2_dynamic_k.c1_planner_depth() ? 1 : 0,
+                    static_cast<int>(eng->tp2_dynamic_k.c1_planner_depth()),
                     eng->tp2_dynamic_k.knapsack_enabled() ? 1 : 0,
                     eng->tp2_dynamic_k.dead_rows_cfg().tau,
                     eng->tp2_dynamic_k.dead_rows_cfg().nvme_slope_boost,
@@ -5355,6 +5355,8 @@ ds41_status_t ds41_engine_set_tokenizer(ds41_engine_t* engine, const ds41_tokeni
     try {
         std::lock_guard<std::mutex> lk(engine->mu);
         engine->tokenizer = *tokenizer;
+        const uint8_t* text = nullptr; // the first call builds the table of the texts: now, not in the middle of an answer
+        if (engine->edit_copy_cfg.max_k > 0) (void)tokenizer->token_text(tokenizer->ctx, 0, &text);
         return DS41_OK;
     } catch (...) {
         return DS41_ERR_INTERNAL;
