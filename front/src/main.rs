@@ -5652,14 +5652,14 @@ fn submit_error_anthropic(submit_rc: i32) -> String {
     http_json_error("500 Internal Server Error", &msg)
 }
 
+/// The count comes at once, so nobody looks whether the client hung up: one that only closed its sending half gets it, too.
 fn handle_parsed_anthropic_count_tokens(
     tokenizer: &tokenizer1214::BpeTokenizer1214,
     root: JsonVal,
     vision_enabled: bool,
-    disconnected: &dyn Fn() -> bool,
 ) -> String {
     let (thinking_on, effort) = anthropic_thinking_config(&root);
-    let (msgs, images) = match parse_chat_messages_until(&root, vision_enabled, disconnected) {
+    let (msgs, images) = match parse_chat_messages_until(&root, vision_enabled, &|| false) {
         Ok(m) => m,
         Err(err) => return image_error_anthropic(&err),
     };
@@ -5689,13 +5689,12 @@ fn handle_anthropic_count_tokens(
     tokenizer: &tokenizer1214::BpeTokenizer1214,
     body: &str,
     vision_enabled: bool,
-    disconnected: &dyn Fn() -> bool,
 ) -> String {
     let root = match parse_json(body) {
         Ok(v) => v,
         Err(err) => return anthropic_invalid_error(&format!("invalid JSON: {err}")),
     };
-    handle_parsed_anthropic_count_tokens(tokenizer, root, vision_enabled, disconnected)
+    handle_parsed_anthropic_count_tokens(tokenizer, root, vision_enabled)
 }
 
 /// The answer to a messages request that was not submitted, or nothing if the client is gone.
@@ -7889,7 +7888,7 @@ fn serve_owned_http_request(
             };
             drop(req);
             let resp = match parsed {
-                Ok(root) => handle_parsed_anthropic_count_tokens(tokenizer, root, driver.vision_enabled, disconnected),
+                Ok(root) => handle_parsed_anthropic_count_tokens(tokenizer, root, driver.vision_enabled),
                 Err(err) => anthropic_invalid_error(&format!("invalid JSON: {err}")),
             };
             let _ = writer.write_all(resp.as_bytes());
@@ -8094,7 +8093,7 @@ fn handle_http_with_backend<B: EngineBackend>(
         }
         ("POST", "/v1/messages/count_tokens") => {
             let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
-            handle_anthropic_count_tokens(tokenizer, body, backend.vision_enabled(), disconnected)
+            handle_anthropic_count_tokens(tokenizer, body, backend.vision_enabled())
         }
         _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found".to_string(),
     }
@@ -8974,7 +8973,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         assert!(p.text.contains(r#"{"name": "lookup", "description": "Find", "parameters": {"type": "object"}}"#));
         assert!(!p.text.contains("input_schema"));
         let tok = default_fallback_tokenizer();
-        let response = handle_anthropic_count_tokens(tok, body, false, &|| false);
+        let response = handle_anthropic_count_tokens(tok, body, false);
         assert!(response.ends_with(&format!(r#"{{"input_tokens":{}}}"#, tok.encode_prompt(&p).len())));
     }
 
@@ -10052,8 +10051,8 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         // 4. /v1/messages/count_tokens respects thinking mode and returns 400 on encoding error
         let body_no_think = r#"{"messages":[{"role":"user","content":"Hello"}]}"#;
         let body_think = r#"{"thinking":{"type":"enabled"},"messages":[{"role":"user","content":"Hello"}]}"#;
-        let r_no = handle_anthropic_count_tokens(fb, body_no_think, false, &|| false);
-        let r_th = handle_anthropic_count_tokens(fb, body_think, false, &|| false);
+        let r_no = handle_anthropic_count_tokens(fb, body_no_think, false);
+        let r_th = handle_anthropic_count_tokens(fb, body_think, false);
         assert!(r_no.starts_with("HTTP/1.1 200 OK"));
         assert!(r_th.starts_with("HTTP/1.1 200 OK"));
         let n_no: usize = parse_json(r_no.split_once("\r\n\r\n").unwrap().1)
@@ -10063,7 +10062,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         assert!(n_th > n_no, "thinking mode must increase token count ({n_th} vs {n_no})");
 
         let bad_role = r#"{"messages":[{"role":"bogus_role","content":"Hi"}]}"#;
-        let r_bad = handle_anthropic_count_tokens(fb, bad_role, false, &|| false);
+        let r_bad = handle_anthropic_count_tokens(fb, bad_role, false);
         assert!(r_bad.starts_with("HTTP/1.1 400 Bad Request"), "r_bad={r_bad}");
 
         // 5. step_and_drain_for_req removes drained entries from global_token_queues (no stale empty Vec)
@@ -11554,7 +11553,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         );
         let enc_think = encode_messages_1214(&anth_msgs, true, 75).unwrap();
         assert!(enc_think.text.contains("First thought.\n\nSecond thought."), "enc={}", enc_think.text);
-        let count_with_think = handle_parsed_anthropic_count_tokens(default_fallback_tokenizer(), anth_think_root, false, &|| false);
+        let count_with_think = handle_parsed_anthropic_count_tokens(default_fallback_tokenizer(), anth_think_root, false);
         assert!(count_with_think.starts_with("HTTP/1.1 200 OK"), "{count_with_think}");
         assert!(count_with_think.contains("Connection: close\r\n"), "{count_with_think}");
 
@@ -12512,7 +12511,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             let mut out = Vec::new();
             assert!(responses::serve(&driver, tok, &store, false, responses(image), &mut out, &|| false).is_none());
             [handle_chat_completions(&driver, tok, &body, &|| false), handle_anthropic_messages(&driver, tok, &body, &|| false),
-             handle_anthropic_count_tokens(tok, &body, true, &|| false), String::from_utf8(out).unwrap()]
+             handle_anthropic_count_tokens(tok, &body, true), String::from_utf8(out).unwrap()]
         };
         let others: Vec<_> = (0..32).map(|_| known(1).unwrap()).collect();
         for (r, code) in all().iter().zip(["503", "529", "529", "503"]) {
@@ -12542,13 +12541,20 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         cache.admit(cache.source_id(&raw), grid, None);
         let known = format!(r#"{{"messages":[{{"role":"user","content":[{}]}}]}}"#, image("known"));
         assert!(parse_chat_messages_until(&parse_json(&known).unwrap(), true, &|| true).is_err());
-        // Every endpoint that takes images hands the check over.
+        // Every endpoint that generates hands the check over.
         let cfg = ffi::EngineLoadConfig { max_slots: 4, enable_vision: true, ..Default::default() };
         let (engine, tok) = (ffi::LoadedEngine::load_with_cfg(default_lib_path(), &cfg).unwrap(), default_fallback_tokenizer());
-        for r in [handle_chat_completions(&engine, tok, &body, &|| true), handle_anthropic_messages(&engine, tok, &body, &|| true),
-                  handle_anthropic_count_tokens(tok, &body, true, &|| true)] {
+        for r in [handle_chat_completions(&engine, tok, &body, &|| true), handle_anthropic_messages(&engine, tok, &body, &|| true)] {
             assert!(r.contains("client disconnected"), "{r}");
         }
+        // Only the count of the tokens comes at once. A client that has closed its sending half looks the same and gets it.
+        let driver = EngineDriver::with_coalesce_us(Arc::new(engine), 0);
+        let req = format!("POST /v1/messages/count_tokens HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{known}", known.len());
+        let mut out = Vec::new();
+        serve_owned_http_request(&driver, tok, false, req, &mut out, &|| true);
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.starts_with("HTTP/1.1 200 ") && out.contains("input_tokens"), "{out}");
+        driver.shutdown();
     }
 
     /// /health_generate waits ten seconds at most, also for its place behind a prompt that waits for its log probabilities.
@@ -12816,7 +12822,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
                 && resp_off_anth.contains("vision is disabled"),
             "{resp_off_anth}"
         );
-        let resp_off_cnt = handle_anthropic_count_tokens(tok, &anth_body, false, &|| false);
+        let resp_off_cnt = handle_anthropic_count_tokens(tok, &anth_body, false);
         assert!(
             resp_off_cnt.starts_with("HTTP/1.1 400 Bad Request")
                 && resp_off_cnt.contains("vision is disabled"),
@@ -12838,7 +12844,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         let resp_anth = handle_anthropic_messages(&engine, tok, &anth_body, &|| false);
         assert!(resp_anth.starts_with("HTTP/1.1 200 OK"), "Anthropic VL failed: {resp_anth}");
 
-        let cnt_resp = handle_anthropic_count_tokens(tok, &anth_body, true, &|| false);
+        let cnt_resp = handle_anthropic_count_tokens(tok, &anth_body, true);
         assert!(cnt_resp.starts_with("HTTP/1.1 200 OK"), "{cnt_resp}");
         let cnt_json = parse_json(cnt_resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
         let in_toks = cnt_json.get("input_tokens").and_then(JsonVal::as_f64).unwrap() as usize;
