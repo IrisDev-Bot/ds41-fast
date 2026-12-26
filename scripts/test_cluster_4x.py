@@ -70,6 +70,8 @@ import hashlib, os, sys
 for name in sys.argv[1:]:
     with open(os.environ["SHA_LOG"], "a") as log:
         log.write(name + "\\n")
+        try: os.fstat(9), log.write("locked\\n")
+        except OSError: pass
     print(hashlib.sha256(open(name, "rb").read()).hexdigest() + "  " + name)
 """,
 }
@@ -169,6 +171,8 @@ class EngramShaTests(unittest.TestCase):
                 self.make_pack(world, indent)
                 every = sorted(self.table(layer, rank).name for layer in (1, 14) for rank in range(world))
                 self.assertEqual(self.start(), ({}, every))
+                # Reading takes minutes. An interrupted start must not keep the lock of the node (descriptor 9) for so long.
+                self.assertNotIn("locked", (self.work / "sha.log").read_text())
                 self.assertEqual(self.start(), ({}, []))
                 table = self.table(14, 1)
                 os.utime(table, ns=(1, 1))

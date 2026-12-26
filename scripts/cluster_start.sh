@@ -823,6 +823,9 @@ check_engram() {
   ENGRAM_DIGEST="$(json_value "$ENGRAM_OBJECTS" engram_digest_u64)"
   ENGRAM_DIGEST="${ENGRAM_DIGEST:--}"
 }
+# Nothing below changes what the lock protects, and the launch takes it again and looks for a running rank again. Reading new
+# Engram files takes minutes: an interrupted start would block every start and stop on this node for so long.
+exec 9>&-
 check_engram
 COMPACT_STATUS="disabled"
 if [ "$PREBOOT_COMPACT" = "1" ]; then
