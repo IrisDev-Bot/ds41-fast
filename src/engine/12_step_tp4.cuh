@@ -1341,7 +1341,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             p32k_in.mode4_allowed         = p32k_mode4_allowed;
             p32k_in.batch_prefill_multi   = false;
             p32k_in.other_prefill_queued  = ds41::prefill_must_yield_after_chunk(
-                pf_q, sl.request_id, pf_short_thresh, pf_order, chunk);
+                pf_q, sl.request_id, eff_pf_short_thresh, pf_order, chunk);
             const ds41::paired_32k::Paired32kPlan p32k_plan = ds41::paired_32k::plan_paired_32k(p32k_in);
             const int pf_pp_ma1 = (p32k_plan.eligible && chunk == p32k_plan.chunk0_tokens)
                 ? ExternalEngramStore::prefetch_split(
@@ -1732,12 +1732,13 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         la_hdr.slot_id, la_hdr.pos0, la_tok_ptr, la_hdr.next_m,
                         next_pp_ab, next_pp_ma);
                 }
-            } else if (is_final_prefill_chunk && engine->engram_queue_lookahead && engine->engram_store.any_active() &&
+            } else if (is_final_prefill_chunk && &grp == &pf_groups.back() && engine->engram_queue_lookahead && engine->engram_store.any_active() &&
                        ds41::engram::engram_lookahead_enabled_from_env()) {
                 // DS41_ENGRAM_QUEUE_LOOKAHEAD: no next chunk here, so read for the prompt that runs next. A request has
-                // its slot from admission on, and one that is held for a prefix is not in the queue.
+                // its slot from admission on, and one that is held for a prefix is not in the queue. Behind a group that is not
+                // the last one of this turn comes the next group, not the next turn.
                 namespace qla = ds41::engram_queue_lookahead;
-                qla::Turn now{r.slot_id, chunk, engine->max_prefill_chunk, pf_short_thresh, pf_max_short,
+                qla::Turn now{r.slot_id, chunk, engine->max_prefill_chunk, eff_pf_short_thresh, pf_max_short,
                               /*others_decode=*/false, engine->engram_store.hot_cache_enabled()};
                 std::vector<qla::Prompt> waiting;
                 for (const auto& [id, q] : engine->reqs) {
