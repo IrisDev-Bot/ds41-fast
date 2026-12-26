@@ -17,7 +17,9 @@ cold run of a prompt must have the same hashes on every rank.
     python3 tools/check_prefix_parity.py --url http://127.0.0.1:8199
     python3 tools/check_prefix_parity.py --compare-logs rank0.log rank1.log rank2.log
 
-Run it on a fresh start without other traffic, since the logs are matched by prompt length.
+Run it on a fresh start without other traffic, since the logs are matched by prompt length. Give each
+log once. The tool refuses the same file or the same contents twice, but it cannot tell a shortened or
+extended copy of a log from a second run with equal hashes.
 Standard library only. Exit code 0: all equal, 1: a difference or a missing comparison.
 """
 
@@ -28,6 +30,7 @@ import hashlib
 import os
 import random
 import re
+import stat
 import sys
 import uuid
 from collections import Counter
@@ -120,15 +123,14 @@ def compare_logs(paths: List[str]) -> int:
     seen: Dict[Tuple[int, int], List[Tuple[str, ...]]] = {}
     levels: Dict[int, Tuple[int, int, int]] = {}
     silent, nodes = [], 0
-    files: Dict[object, str] = {}
+    files: Dict[Tuple[str, object], str] = {}
     for path in paths:
         before = sum(map(len, seen.values()))
         content = hashlib.sha256()
-        with open(path, "rb") as fh:
+        with open(path, encoding="utf-8", errors="replace") as fh:
             info = os.fstat(fh.fileno())
-            for raw in fh:
-                content.update(raw)
-                line = raw.decode("utf-8", "replace")
+            for line in fh:
+                content.update(line.encode("utf-8", "replace"))
                 m = DIGEST.search(line)
                 if m:
                     seen.setdefault((int(m[1]), int(m[2])), []).append(m.groups()[2:])
@@ -138,14 +140,17 @@ def compare_logs(paths: List[str]) -> int:
                 m = RESUME.search(line)
                 if m:
                     levels[int(m[2])] = (int(m[1]), int(m[3]), int(m[4]))
-        # Hashes compared with themselves are always equal. A link and a copy are the same log, too.
-        for key in ((info.st_dev, info.st_ino), content.digest()):
-            if key in files:
-                print(f"FAIL: {path} is the same log as {files[key]}. Give the log of each rank once.")
-                return 1
-            files[key] = path
         if sum(map(len, seen.values())) == before:
             silent.append(path)
+            continue
+        # Hashes compared with themselves are always equal, so no log may count twice. A pipe can be used again.
+        keys = [("contents", content.digest())] + [("file", (info.st_dev, info.st_ino))] * stat.S_ISREG(info.st_mode)
+        for key in keys:
+            if key in files:
+                how = "has the same contents as" if key[0] == "contents" else "is the same file as"
+                print(f"FAIL: {path} {how} {files[key]}, so its hashes would be compared with themselves.")
+                return 1
+            files[key] = path
     compared, bad = 0, 0
     for (rank, seq), rows in sorted(seen.items()):
         if len(rows) < 2:

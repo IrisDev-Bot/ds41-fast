@@ -614,6 +614,7 @@ def test_prefix_parity(srv: MockServerContext, tmpdir: str) -> None:
         ("drafts", [pairs(0, tail="aa,bb,cd")], 0, "equal, drafter state differs"),
         ("unread", [digest(0, 900, ok=0) * 2], 1, "DIFFERENT: read"),
         ("alone", [digest(0, 900)], 1, "Nothing to compare"),
+        ("bare_cr", [pairs(0) + digest(0, 5000).strip() + "\r" + digest(0, 5000, rings="01,ff,03")], 1, "DIFFERENT: rings at layer 1"),
     ):
         paths = [os.path.join(tmpdir, f"parity_{name}{i}.log") for i in range(len(logs))]
         for path, text in zip(paths, logs):
@@ -626,12 +627,27 @@ def test_prefix_parity(srv: MockServerContext, tmpdir: str) -> None:
     once = os.path.join(tmpdir, "parity_once.log")
     with open(once, "w", encoding="utf-8") as fh:
         fh.write("".join(digest(0, 900 + i) for i in range(n)))
-    link, copy = os.path.join(tmpdir, "parity_link.log"), os.path.join(tmpdir, "parity_copy.log")
+    link, copy, crlf = (os.path.join(tmpdir, f"parity_{k}.log") for k in ("link", "copy", "crlf"))
     os.symlink(once, link)
     shutil.copyfile(once, copy)
-    for name, paths in (("path", [once, once]), ("link", [once, link]), ("copy", [copy, once])):
+    with open(once, "rb") as src, open(crlf, "wb") as dst:
+        dst.write(src.read().replace(b"\n", b"\r\n"))
+    for name, paths in (("path", [once, once]), ("link", [once, link]), ("copy", [copy, once]), ("crlf", [once, crlf])):
         proc = srv.run_cmd([sys.executable, PARITY_SCRIPT, "--compare-logs", *paths], expect_rc=1)
-        assert f"FAIL: {paths[1]} is the same log as {paths[0]}" in proc.stdout, (name, proc.stdout)
+        assert f"FAIL: {paths[1]} has the same contents as {paths[0]}" in proc.stdout, (name, proc.stdout)
+    # A log that grows between the two reads has other contents, but it is still the same file.
+    with patch.object(sys, "path", [TOOLS_DIR] + sys.path):
+        compare_logs = runpy.run_path(PARITY_SCRIPT)["compare_logs"]
+
+    def grow_and_open(path: str, *args: Any, **kwargs: Any) -> Any:
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write("another line\n")
+        return open(path, *args, **kwargs)
+
+    out = io.StringIO()
+    with patch.dict(compare_logs.__globals__, {"open": grow_and_open}), redirect_stdout(out):
+        assert compare_logs([once, once]) == 1
+    assert "is the same file as" in out.getvalue(), out.getvalue()
     print("[PASS] test_prefix_parity (reused against cold answers, and the prefix_digest log comparison)")
 
 
