@@ -1340,12 +1340,12 @@ struct CertInt8HeadView {
 struct LmHeadG16View {
     const uint8_t* coarse   = nullptr; // [vocab_local / 8] tiles of 23,040 B
     const uint8_t* residual = nullptr; // [vocab_local] rows of 2,880 B
-    const float*   bound1   = nullptr; // [vocab_local] certified error of the coarse plane / |x|, in the order of the plane
+    const float*   bound1   = nullptr; // [vocab_local] certified error of the coarse plane / |x|
     const float*   bound2   = nullptr; // [vocab_local] the same for both planes
     int            vocab_local  = 0;       // 32,320 on four ranks; 43,104, 43,104, 43,072 on three
     int            vocab_offset = 0;
-    // DS41_DRAFT_VOCAB: row p of the coarse plane is row row_ids[p] of the shard, the rows of the smaller draft vocabulary
-    // come first. nullptr: rows in their own order.
+    // DS41_DRAFT_VOCAB: row p of all four is row row_ids[p] of the shard, the rows of the smaller draft vocabulary come
+    // first. nullptr: rows in their own order.
     const int32_t* row_ids    = nullptr;   // [vocab_local]
     int            draft_rows = 0;
 

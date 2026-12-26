@@ -379,7 +379,8 @@ struct Target {
                 CUDA(g16rt::launch(p, m, topk, nullptr)); sync();
                 v[a] = down(b.out_s, static_cast<size_t>(kRows) * kTop); id[a] = down(b.out_id, static_cast<size_t>(kRows) * kTop);
             }
-            for (size_t i = 0; i < y[0].size(); ++i) scans += !same(y[0][i], y[1][i]);
+            const size_t V = static_cast<size_t>(s.V);
+            for (size_t i = 0; i < y[0].size(); ++i) scans += !same(y[0][i / V * V + static_cast<size_t>(s.order[i % V])], y[1][i]);
             for (int r = 0; r < m; ++r) for (int k = 0; k < topk; ++k) {
                 const size_t i = static_cast<size_t>(r * kTop + k);
                 ++compared;
