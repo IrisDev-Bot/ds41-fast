@@ -196,7 +196,7 @@ bool Ds41Tp4Runtime::ensure_cqsp64_phys_cache(int need_m_sp, std::string* err_ou
     // declined the cache, use the existing logical page-table fallback.
     if (!startup && prefill_cqsp64::env_cqsp64_all_chunks()) return false;
     // The usual 4096 SP rows require 8 MiB at M=16384 (three ranks: 5462 rows, 10.7 MiB).
-    const int cap = std::max(need_m_sp, sp_stride(std::min(16384, cfg_.max_batch_tokens)));
+    const int cap = std::max(need_m_sp, sp_stride(std::min(kMaxPrefillBatch, cfg_.max_batch_tokens)));
     const size_t bytes = static_cast<size_t>(cap) * kIndexTopK * sizeof(int32_t);
     if (d_cqsp64_topk_phys_ != nullptr) {
         cudaFree(d_cqsp64_topk_phys_);

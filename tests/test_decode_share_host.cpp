@@ -431,10 +431,10 @@ private:
 
     void start_prefill() {
         std::vector<ds41::PrefillQueueItem> queue;
-        const int even = ds41::prefill_even_rows(nullptr, sc_.ranks);
+        const ds41::ChunkRule even{ds41::prefill_even_rows(nullptr, sc_.ranks)};
         for (Req& r : live_) {
             if (r.done >= r.prompt || cancelled(r)) continue;
-            queue.push_back({r.id, r.prompt - r.done, r.prompt, r.wait_turns, 0, r.id, r.whole ? 0 : even});
+            queue.push_back({r.id, r.prompt - r.done, r.prompt, r.wait_turns, 0, r.id, r.whole ? ds41::ChunkRule{} : even});
             ++r.wait_turns;
         }
         constexpr int kShort = 2048; // with NVMe offload (ds41_packed_short_prefill.hpp)
@@ -642,7 +642,7 @@ static void test_queue(bool one_group) {
     order.one_group = one_group;
     std::vector<ds41::PrefillQueueItem> queue;
     uint64_t arrival = 0, id = 1000000;
-    const auto add = [&](int tokens) { queue.push_back({--id, tokens, tokens, 0, 0, ++arrival, 0}); };
+    const auto add = [&](int tokens) { queue.push_back({--id, tokens, tokens, 0, 0, ++arrival, {}}); };
     add(40000), add(2000), add(2000);
     const uint64_t oldest_long = queue[0].request_id, first = queue[1].request_id, second = queue[2].request_id;
     int long_turns = 0, first_at = -1, second_at = -1;

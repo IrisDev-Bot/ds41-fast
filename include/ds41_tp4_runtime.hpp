@@ -1034,7 +1034,9 @@ using kv_layout::kKvPageTokens;
 using kv_layout::kMaxSpecK;
 using kv_layout::kMaxSpecSnapRing;
 using kv_layout::kMaxSpecEvenSlots;
-inline constexpr int   kMaxPrefillBatch        = 16384; // Pass 15E: 16K Layer-Major MoE Superbatch ready!
+inline constexpr int   kMaxPrefillChunk        = 16384; // Pass 15E: 16K Layer-Major MoE Superbatch ready! Most of DS41_PREFILL_CHUNK
+inline constexpr int   kMaxPrefillBatch        = ds41::kLongChunkRows; // most rows of a pass (DS41_PREFILL_LONG_ROWS)
+static_assert(kMaxPrefillBatch >= kMaxPrefillChunk);
 inline constexpr int   kMaxDecodeBatch         = 64;
 inline constexpr float kRopeThetaWin           = 10000.0f;
 inline constexpr float kRopeThetaCompress      = 160000.0f;

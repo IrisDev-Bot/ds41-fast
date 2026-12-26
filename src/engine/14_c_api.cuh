@@ -146,7 +146,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
         }
         if (const char* amr = std::getenv("DS41_ADAPTIVE_MAX_ROWS")) {
             int parsed = std::atoi(amr);
-            if (parsed >= 8 && parsed <= ds41::runtime::kMaxPrefillBatch) eng->adaptive_max_rows = std::min(parsed, eng->decode_max_m);
+            if (parsed >= 8 && parsed <= ds41::runtime::kMaxPrefillChunk) eng->adaptive_max_rows = std::min(parsed, eng->decode_max_m);
         }
         eng->prop_cal_cfg = parse_proposal_calibrator_config_from_env();
         eng->proposal_scale_ctrl = ds41::spec_fork::OnlineProposalScaleController(eng->prop_cal_cfg);
@@ -284,9 +284,10 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
         }
         if (cfg->rank == 0) {
             std::fprintf(stderr, "[ds41_engine] rank=0 DS41_PREFILL_SRTF=%d\n", eng->prefill_order.srtf ? 1 : 0);
-            eng->prefill_even_rows = ds41::prefill_even_rows(std::getenv("DS41_PREFILL_EVEN_ROWS"), static_cast<int>(cfg->world_size));
-            if (eng->prefill_even_rows > 0) {
-                std::fprintf(stderr, "[ds41_engine] rank=0 DS41_PREFILL_EVEN_ROWS=%d\n", eng->prefill_even_rows);
+            const int32_t even_rows = ds41::prefill_even_rows(std::getenv("DS41_PREFILL_EVEN_ROWS"), static_cast<int>(cfg->world_size));
+            eng->prefill_chunks.even_rows = even_rows;
+            if (even_rows > 0) {
+                std::fprintf(stderr, "[ds41_engine] rank=0 DS41_PREFILL_EVEN_ROWS=%d\n", even_rows);
             }
             if (eng->prefill_order.tie_rows > 0) {
                 std::fprintf(stderr, "[ds41_engine] rank=0 DS41_PREFILL_SRTF_TIE_ROWS=%d%s\n", eng->prefill_order.tie_rows,
@@ -672,45 +673,56 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             }
             if (const char* ec = std::getenv("DS41_PREFILL_CHUNK"); ec && ec[0] != '\0') {
                 int parsed = std::atoi(ec);
-                if (parsed >= 64 && parsed <= ds41::runtime::kMaxPrefillBatch) env_chunk = parsed;
+                if (parsed >= 64 && parsed <= ds41::runtime::kMaxPrefillChunk) env_chunk = parsed;
             }
+            // The scratch buffers get room for the chunks of the long rule.
+            int32_t long_rows = ds41::prefill_long_rows(std::getenv("DS41_PREFILL_LONG_ROWS"), static_cast<int>(cfg->world_size), env_chunk);
+            if (long_rows > fcfg.max_model_len) long_rows = 0;
             // Enforce configured free-RAM floor when > 8192 superbatch is requested
             if (env_chunk > 8192) {
                 size_t avail_mib = 0u;
                 if (read_proc_memavailable_mib(avail_mib)) {
                     // One node has all 64 heads: its Q, O and mHC buffers take more RAM per row.
                     const double mib_per_row = tp_topo.uses_rdma ? 0.215 : 0.28;
+                    if (long_rows > 0 && avail_mib < eff_min_free_mib + static_cast<size_t>(long_rows * mib_per_row + 64.0)) long_rows = 0;
                     const size_t est_16k_mib = static_cast<size_t>(static_cast<double>(env_chunk) * mib_per_row + 64.0);
                     if (avail_mib < eff_min_free_mib + est_16k_mib) {
                         std::fprintf(stderr,
                             "[ds41_engine] rank=%u WARNING: MemAvailable=%zu MiB < hard_floor(%zu)+scratch(%zu) MiB for DS41_PREFILL_CHUNK=%d; clamping to 8192\n",
                             cfg->rank, avail_mib, static_cast<size_t>(eff_min_free_mib), est_16k_mib, env_chunk);
                         env_chunk = 8192;
+                        long_rows = 0;
                     }
                 }
             }
             // Each rank looked at its own memory. A chunk needs the same rows on every rank.
-            int32_t agreed_chunk = env_chunk;
+            int32_t agreed_chunk = std::max(env_chunk, long_rows);
             int chunk_rank = 0;
             if (!eng->cluster.agree_on_smallest(agreed_chunk, chunk_rank, "prefill chunk")) {
                 return DS41_ERR_INTERNAL;
             }
+            long_rows = agreed_chunk > ds41::runtime::kMaxPrefillChunk ? agreed_chunk : 0;
+            agreed_chunk = std::min(agreed_chunk, ds41::runtime::kMaxPrefillChunk);
             if (agreed_chunk != env_chunk) {
                 std::fprintf(stderr, "[ds41_engine] rank=%u NOTICE: prefill chunk %d instead of %d, as on rank %d\n",
                              cfg->rank, agreed_chunk, env_chunk, chunk_rank);
                 env_chunk = agreed_chunk;
             }
+            eng->prefill_chunks.long_rows = long_rows;
+            if (long_rows > 0) {
+                std::fprintf(stderr, "[ds41_engine] rank=%u DS41_PREFILL_LONG_ROWS=%d\n", cfg->rank, long_rows);
+            }
             fcfg.min_free_ram_mib = eff_min_free_mib;
             fcfg.decode_max_m = eng->decode_max_m;
-            fcfg.max_batch_tokens = std::min(env_chunk, fcfg.max_model_len);
+            fcfg.max_batch_tokens = std::max(std::min(env_chunk, fcfg.max_model_len), long_rows);
             if (fcfg.max_batch_tokens < ds41::runtime::kMaxDecodeBatch) {
                 fcfg.max_batch_tokens = ds41::runtime::kMaxDecodeBatch;
             }
-            eng->max_prefill_chunk = fcfg.max_batch_tokens;
+            eng->max_prefill_chunk = long_rows > 0 ? env_chunk : fcfg.max_batch_tokens;
             std::fprintf(stderr,
                          "[ds41_engine] rank=%u max_prefill_chunk=%d (DS41_PREFILL_CHUNK max=%d, scratch ~%.0f MiB)\n",
-                         cfg->rank, eng->max_prefill_chunk, ds41::runtime::kMaxPrefillBatch,
-                         static_cast<double>(eng->max_prefill_chunk) * 0.205 + 42.0);
+                         cfg->rank, eng->max_prefill_chunk, ds41::runtime::kMaxPrefillChunk,
+                         static_cast<double>(fcfg.max_batch_tokens) * 0.205 + 42.0);
             fcfg.start_layer = start_layer;
             fcfg.end_layer = end_layer;
             fcfg.run_embed = eng->tp4_weights.embed_bound();
@@ -1826,14 +1838,14 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 try {
                     const auto t_pt = std::chrono::steady_clock::now();
                     const size_t engram_touched_bytes =
-                        eng->engram_store.pretouch_for_max_batch(eng->max_prefill_chunk);
+                        eng->engram_store.pretouch_for_max_batch(std::max(eng->max_prefill_chunk, eng->prefill_chunks.long_rows));
                     eng->cluster.pretouch_host_buffers();
 
                     int kv_touched_pages = 0;
                     auto& kvp = eng->tp4_runtime.kv_pool();
                     cudaStream_t st = eng->tp4_runtime.stream();
                     if (kvp.total_pages() > 0 && st != nullptr) {
-                        const int est_entries = (eng->max_prefill_chunk * 5 + 1) / 2;
+                        const int est_entries = (std::max(eng->max_prefill_chunk, eng->prefill_chunks.long_rows) * 5 + 1) / 2;
                         kv_touched_pages = std::min(
                             kvp.mapped_contiguous_prefix_pages(),
                             ((est_entries + ds41::runtime::kKvPageTokens - 1) / ds41::runtime::kKvPageTokens) + 8);
@@ -3875,7 +3887,7 @@ static uint64_t submit_shared_beginning(
         // With this prompt in the queue the internal requests that have not begun may cost more than they save.
         ps::Line line = split_line_locked(engine, drop);
         ps::Line::Prompt mine;
-        mine.cold.item = {params->request_id, P - reuse, P, 0, 0, UINT64_MAX, text_even_rows(engine)};
+        mine.cold.item = {params->request_id, P - reuse, P, 0, 0, UINT64_MAX, text_chunks(engine)};
         mine.cold.alone = reuse > 0 || grammar;
         if (lead >= 0) {
             const auto& l = leaders[static_cast<size_t>(lead)];
@@ -4200,7 +4212,7 @@ ds41_status_t ds41_engine_prompt_logprobs_ex(
             if (budget.tokens > kv_pool_tokens) return DS41_ERR_ADMISSION;
 
             // Match plan_interleaved_prefill() short/long chunk geometry (0-ULP alignment).
-            const int32_t raw_chunk = std::clamp<int32_t>(engine->max_prefill_chunk, 1, ds41::runtime::kMaxPrefillBatch);
+            const int32_t raw_chunk = std::clamp<int32_t>(engine->max_prefill_chunk, 1, ds41::runtime::kMaxPrefillChunk);
             const bool prompt_is_short =
                 (prompt_len <= static_cast<size_t>(ds41::prefill_short_prompt_threshold(engine->batch_prefill_enabled)));
             const int32_t max_chunk = ds41::effective_prefill_chunk_cap(raw_chunk, prompt_is_short);

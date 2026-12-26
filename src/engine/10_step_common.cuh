@@ -1724,9 +1724,13 @@ inline ds41::PrefillOrder prefill_order_of(const ds41_engine_t* engine) {
     return order;
 }
 
-// DS41_PREFILL_EVEN_ROWS for a prompt without images.
-inline int32_t text_even_rows(const ds41_engine_t* engine) {
-    return nvme_offload_active_locked(engine) ? engine->prefill_even_rows : 0;
+// The chunks of a prompt without images. Longer ones than usual only while no other request is here: a pass that is
+// shared or cut beside an answer keeps to the usual size.
+inline ds41::ChunkRule text_chunks(const ds41_engine_t* engine) {
+    if (!nvme_offload_active_locked(engine)) return {};
+    ds41::ChunkRule rule = engine->prefill_chunks;
+    if (engine->reqs.size() > 1u) rule.long_rows = 0;
+    return rule;
 }
 
 // Do the rows [lo, hi) of this prompt run as a vision chunk? After a reused prefix (DS41_PREFIX_XMODAL) also if the cold
@@ -1764,7 +1768,7 @@ inline ds41::reuse_cost::Passes prefill_passes_locked(const ds41_engine_t* engin
     p.chunk = engine->max_prefill_chunk;
     p.prompts = prompts_share_passes(engine) ? engine->tp4_runtime.shared_prefill_max_parts() : 0;
     p.short_rows = short_prompt_rows(engine);
-    p.even_rows = text_even_rows(engine);
+    p.chunks = text_chunks(engine);
     p.own_tail = engine->tp4_runtime.tp1_layer_major_tail();
     const bool groups = engine->slice.digest != 1 && !engine->profile_ops_enabled;
     p.own = groups ? engine->tp4_runtime.tp1_layer_major_subchunks(p.chunk) : 0;
@@ -2003,7 +2007,7 @@ inline ds41::prefix_split::Line split_line_locked(const ds41_engine_t* engine, s
         if (q.split_key != 0ULL || (!holds && (!waits_for_prefill(q) || engine->slice.suspended_part(id) != nullptr))) continue;
         const int32_t P = static_cast<int32_t>(q.prompt.size());
         ds41::prefix_split::Line::Prompt p;
-        p.cold.item = {id, P - q.prefill_done, P, q.prefill_wait_turns, 0, q.admit_serial, q.has_vision ? 0 : text_even_rows(engine)};
+        p.cold.item = {id, P - q.prefill_done, P, q.prefill_wait_turns, 0, q.admit_serial, q.has_vision ? ds41::ChunkRule{} : text_chunks(engine)};
         p.cold.alone = holds ? q.grammar.active() : !can_share_pass(engine, q);
         if (holds) {
             const auto at = std::find(serials.begin(), serials.end(), leader);

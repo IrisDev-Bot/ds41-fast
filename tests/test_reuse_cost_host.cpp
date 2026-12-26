@@ -131,8 +131,8 @@ static void test_review_cases() {
     rc::Passes two{C, 4, false, 0, 2048};
     const auto a = plan(20886, 20866, 20886);
     REQUIRE(!pays(a, two));
-    two.even_rows = ds41::prefill_even_rows(nullptr, 2);
-    REQUIRE(ds41::next_long_chunk(20886, C, two.even_rows) == 10496);
+    two.chunks.even_rows = ds41::prefill_even_rows(nullptr, 2);
+    REQUIRE(ds41::next_long_chunk(20886, C, two.chunks) == 10496);
     REQUIRE(rc::encoder_passes(20886, two) == 2 && pays(a, two));
     REQUIRE(rc::encoder_passes(2 * C, two) == 1 && rc::encoder_passes(30000, two) == 1); // the rest is long enough
     REQUIRE(ds41::prefill_even_rows(nullptr, 1) == 0);

@@ -659,13 +659,13 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     auto prefill_waiting = [](const ActiveReq& r) noexcept { return waits_for_prefill(r); };
     // Queue entry of a waiting prompt, with the rows until the nearest request held for it can resume.
     // The kernels of an image chunk depend on its borders, so a prompt with images keeps full chunks.
-    auto even_rows_of = [&](const ActiveReq& r) noexcept -> int32_t {
-        return r.has_vision ? 0 : text_even_rows(engine);
+    auto chunks_of = [&](const ActiveReq& r) noexcept -> ds41::ChunkRule {
+        return r.has_vision ? ds41::ChunkRule{} : text_chunks(engine);
     };
     auto prefill_queue_item = [&](uint64_t id, const ActiveReq& r) -> ds41::PrefillQueueItem {
         const int32_t total = static_cast<int32_t>(r.prompt.size());
         ds41::PrefillQueueItem item{id, total - r.prefill_done, total, r.prefill_wait_turns, 0, r.admit_serial,
-                                    even_rows_of(r)};
+                                    chunks_of(r)};
         if (!engine->prefix_inflight_share_enabled && !engine->prefix_split_enabled) return item;
         for (const auto& [_, held] : engine->reqs) {
             const auto& h = held.inflight_hold;
@@ -1145,7 +1145,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 (engine->tp4_runtime.glp_loaded_active() && !req_step_glp) ? kFwdFlagGlpDisable : 0u;
             ds41::runtime::Ds41Tp4Runtime::StepGlpGuard pf_glp_guard(&engine->tp4_runtime, req_step_glp);
             const bool was_resume_first = (r.resume_first_chunk > 0);
-            int chunk_sel = std::min(sl.chunk_tokens, engine->max_prefill_chunk);
+            // A chunk of the long rule (next_long_chunk) has more rows than a full one.
+            int chunk_sel = std::min(sl.chunk_tokens, std::max(engine->max_prefill_chunk, sl.is_short ? 0 : chunks_of(r).long_rows));
             // Decoders that are counted for DS41_DECODE_SHARE only must not change the chunks.
             if (policy_counts && slice.cfg.dual_regime.enabled && resident_decoders > 0 && !was_resume_first && !sl.is_short) {
                 const auto dr_chunk = psl::plan_dual_regime_prefill(
@@ -1666,7 +1667,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 const int32_t rem_after = static_cast<int32_t>(r.prompt.size()) - next_pos0;
                 const int32_t next_max_chunk =
                     ds41::effective_prefill_chunk_cap(engine->max_prefill_chunk, sl.is_short);
-                const int next_chunk = ds41::next_long_chunk(rem_after, next_max_chunk, sl.is_short ? 0 : even_rows_of(r));
+                const int next_chunk = ds41::next_long_chunk(rem_after, next_max_chunk, sl.is_short ? ds41::ChunkRule{} : chunks_of(r));
                 if (next_chunk >= 128) {
                     const bool next_vis_class = vis_class(next_pos0, next_pos0 + next_chunk);
                     const int next_pp_ma = (engine->tp4_runtime.split_prefill_ok() && engine->cluster.is_active() &&

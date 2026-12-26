@@ -87,7 +87,7 @@ using Clock = std::chrono::steady_clock;
 
 // What the cut-out code needs from headers that require CUDA.
 namespace ds41::runtime {
-inline constexpr int kMaxPrefillBatch = 16384;
+inline constexpr int kMaxPrefillBatch = 18432;
 inline constexpr int kMaxDecodeBatch = 64;
 using kv_layout::kMaxSpecK;
 struct Ds41KvPool { static constexpr int kMaxForkBranches = kv_layout::kMaxForkBranches; };
@@ -702,7 +702,7 @@ void test_rows_uniform() {
 
 void test_command_matrix() {
     int commands = 0, bursts = 0;
-    for (int m : {1, 2, 128, 4096, 16384, 32768, 58000, 131072}) {
+    for (int m : {1, 2, 128, 4096, 16384, 18432, 32768, 58000, 131072}) {
         for (bool has_sp : {false, true}) {
             std::vector<Fwd> cases;
             const Fwd base = prefill(m, has_sp, uint32_t(m) + (has_sp ? 1u : 0u));
