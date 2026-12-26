@@ -90,7 +90,8 @@ struct DirectSlabMrInfo {
 };
 static_assert(sizeof(DirectSlabMrInfo) == 32, "DirectSlabMrInfo must be 32 bytes");
 
-// How long setting up one link may take (DS41_RDMA_SETUP_TIMEOUT_MS), from the first connection to the last answer.
+// How long setting up one link may take (DS41_RDMA_SETUP_TIMEOUT_MS), from the first connection to the last answer, with all
+// attempts of the client together (DualRailConfig::setup_until).
 inline int rdma_setup_timeout_ms() noexcept {
     int timeout_ms = 180000; // 180s default setup budget across accept + QP exchange + ready barrier
     if (const char* env = std::getenv("DS41_RDMA_SETUP_TIMEOUT_MS")) {
@@ -120,6 +121,7 @@ struct DualRailConfig {
     void  (*free_fn)(void* ptr)     = nullptr;
     std::string local_ip; // TCP listener address. Standalone benchmarks may omit it.
     int world_size = 0;   // Selects how the QPs post (roce_verbs_policy). Standalone benchmarks: 0, as on three and four nodes.
+    std::chrono::steady_clock::time_point setup_until = std::chrono::steady_clock::time_point::max(); // no attempt lasts longer
 };
 
 // Per-hop rank skew diagnostics (populated ONLY when profile_skew_ is enabled; zero overhead when off).

@@ -551,18 +551,8 @@ public:
                 rcfg.world_size = world_size;
 
                 auto link = std::make_unique<ds41::comm::DualRailRoceLink>();
-                bool linked = false;
-                const int max_attempts = is_srv ? 1 : 20;
-                for (int att = 0; att < max_attempts; ++att) {
-                    if (link->connect(rcfg)) {
-                        linked = true;
-                        break;
-                    }
-                    if (!is_srv && att + 1 < max_attempts) {
-                        usleep(100000);
-                    }
-                }
-                if (!linked) {
+                rcfg.setup_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ds41::comm::rdma_setup_timeout_ms());
+                if (!connect_link(is_srv, rank0_ctrl_fd_, rcfg.setup_until, [&] { return link->connect(rcfg); })) {
                     std::fprintf(stderr,
                         "[ds41_engine] rank=%d DualRailRoceLink pair (%d,%d) port=%d (%s:%d, devs=%s,%s gid=%d) FAILED\n",
                         rank, a, b, port, rcfg.peer_ip.c_str(), port, rail0_dev.c_str(), rail1_dev.c_str(), gid_idx);
@@ -625,15 +615,9 @@ public:
             acfg.free_fn = cuda_pinned_free;
             acfg.world_size = world_size;
             auto alink = std::make_unique<ds41::comm::DualRailRoceLink>();
-            bool alinked = false;
-            const int max_attempts = is_srv ? 1 : 20;
             // Rank 0 is up, its first link works. Every attempt has a timeout of its own (180 s), so they must not add up.
             const auto retry_until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-            for (int att = 0; att < max_attempts && (att == 0 || std::chrono::steady_clock::now() < retry_until); ++att) {
-                if (alink->connect(acfg)) { alinked = true; break; }
-                if (!is_srv && att + 1 < max_attempts) usleep(100000);
-            }
-            if (!alinked) {
+            if (!connect_link(is_srv, rank0_ctrl_fd_, retry_until, [&] { return alink->connect(acfg); })) {
                 std::fprintf(stderr,
                     "[ds41_engine] rank=%d quad-rail aux DualRailRoceLink port=%d (%s:%d, devs=%s,%s gid=%d) FAILED\n",
                     rank, aux_port, acfg.peer_ip.c_str(), aux_port,
