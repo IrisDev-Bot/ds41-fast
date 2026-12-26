@@ -192,26 +192,29 @@ int main() {
         CHECK(pk::give_back_rest());
         unsigned long long none = 0u;
         CHECK(!pk::take(0, none));
-        CUdeviceptr     at = 0u;
-        CUmemAccessDesc access{};
-        access.location = {CU_MEM_LOCATION_TYPE_DEVICE, 0};
-        access.flags    = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-        bool readable = got == 256 && cuMemAddressReserve(&at, 256u * pk::kPageBytes, pk::kPageBytes, 0u, 0u) == CUDA_SUCCESS;
-        for (int i = 0; readable && i < got; ++i) readable = cuMemMap(at + static_cast<size_t>(i) * pk::kPageBytes, pk::kPageBytes, 0u, h[i], 0u) == CUDA_SUCCESS;
-        readable = readable && cuMemSetAccess(at, 256u * pk::kPageBytes, &access, 1u) == CUDA_SUCCESS;
-        if (!readable) { std::fprintf(stderr, "FAIL: the pages of the stock could not be mapped\n"); std::_Exit(2); }
-        const void* const q0 = reinterpret_cast<const void*>(at);
-        const double same = set_speed(both(pages_of(q0, 0u, 128u), pages_of(p, 0u, 128u))), other = set_speed(both(pages_of(q0, 128u, 128u), pages_of(p, 0u, 128u)));
-        std::printf("stock, GB/s: pages for layer 0 with the first layers %.1f, pages for layer 39 with the first layers %.1f\n", same, other);
-        const size_t half = 128u * pk::kPageBytes, from = static_cast<size_t>(at);
-        pk::log_speed({{from, half, 0}}, 0, "stock, layer 0");
-        pk::log_speed({{from + half, half, 39}}, 0, "stock, layer 39");
-        pk::log_speed({{from + half / 2u, half, 0}}, 0, "stock, half of each");
+        // At whole pages, as the engine maps them, and at the addresses that the driver picks if nobody asks for an alignment.
+        double same = 0.0, other = 0.0;
+        for (const size_t alignment : {size_t{0}, pk::kPageBytes}) {
+            constexpr size_t all = 256u * pk::kPageBytes, half = all / 2u;
+            CUdeviceptr      at = 0u;
+            CUmemAccessDesc  access{};
+            access.location = {CU_MEM_LOCATION_TYPE_DEVICE, 0};
+            access.flags    = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+            bool readable = got == 256 && cuMemAddressReserve(&at, all, alignment, 0u, 0u) == CUDA_SUCCESS;
+            for (int i = 0; readable && i < got; ++i) readable = cuMemMap(at + static_cast<size_t>(i) * pk::kPageBytes, pk::kPageBytes, 0u, h[i], 0u) == CUDA_SUCCESS;
+            readable = readable && cuMemSetAccess(at, all, &access, 1u) == CUDA_SUCCESS;
+            if (!readable) { std::fprintf(stderr, "FAIL: the pages of the stock could not be mapped\n"); std::_Exit(2); }
+            const void* const q = reinterpret_cast<const void*>(at);
+            same  = set_speed(both(pages_of(q, 0u, 128u), pages_of(p, 0u, 128u)));
+            other = set_speed(both(pages_of(q, 128u, 128u), pages_of(p, 0u, 128u)));
+            std::printf("stock, range starts %zu KiB behind a whole page, GB/s: layer 0 alone %.1f, with the first layers %.1f, pages for layer 39 with the first layers %.1f\n",
+                        static_cast<size_t>(at) % pk::kPageBytes >> 10, set_speed(pages_of(q, 0u, 128u)), same, other);
+            if (at % pk::kPageBytes == 0u) pk::log_speed({{static_cast<size_t>(at), half, 0}, {static_cast<size_t>(at) + half, half, 39}}, 0, "stock");
+            CK(cudaDeviceSynchronize());
+            if (cuMemUnmap(at, all) != CUDA_SUCCESS || cuMemAddressFree(at, all) != CUDA_SUCCESS) { std::fprintf(stderr, "cuMemUnmap failed\n"); std::_Exit(2); }
+        }
         CHECK(same > 1.04 * other);
-        CK(cudaDeviceSynchronize());
-        if (cuMemUnmap(at, 256u * pk::kPageBytes) != CUDA_SUCCESS) { std::fprintf(stderr, "cuMemUnmap failed\n"); std::_Exit(2); }
         for (int i = 0; i < got; ++i) if (cuMemRelease(h[i]) != CUDA_SUCCESS) { std::fprintf(stderr, "cuMemRelease failed\n"); std::_Exit(2); }
-        CHECK(cuMemAddressFree(at, 256u * pk::kPageBytes) == CUDA_SUCCESS);
     }
 
     pk::release(p);
