@@ -280,11 +280,11 @@ void Ds41Tp4Runtime::destroy_prefill_slice_events(bool preserve_gpu_bufs) noexce
 }
 
 bool Ds41Tp4Runtime::ensure_prefill_slice_events(std::string* err_out) {
+    cudaError_t created = cudaSuccess;
     auto ensure_ev = [&](cudaEvent_t& ev, unsigned int flags, const char* tag) -> bool {
         if (ev != nullptr) return true;
-        return check_cuda(
-            flags == 0u ? cudaEventCreate(&ev) : cudaEventCreateWithFlags(&ev, flags),
-            tag, err_out);
+        created = flags == 0u ? cudaEventCreate(&ev) : cudaEventCreateWithFlags(&ev, flags);
+        return check_cuda(created, tag, err_out);
     };
     if (ensure_ev(ev_slice_join_comm_,     cudaEventDisableTiming, "ev_slice_join_comm") &&
         ensure_ev(ev_slice_join_mhc_,      cudaEventDisableTiming, "ev_slice_join_mhc") &&
@@ -295,6 +295,9 @@ bool Ds41Tp4Runtime::ensure_prefill_slice_events(std::string* err_out) {
         return true;
     }
     destroy_prefill_slice_events();
+    // A shared pass goes on without stops then. CUDA keeps the error, and the check behind the next launch would take it for
+    // its own. Every other error stays.
+    if (created == cudaErrorMemoryAllocation) (void)cudaGetLastError();
     return false;
 }
 

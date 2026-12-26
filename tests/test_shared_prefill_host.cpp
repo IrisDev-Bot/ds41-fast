@@ -422,10 +422,10 @@ static void test_one_by_one() {
                 uint32_t        of_pass = mask;
                 const uint32_t* cuts = &of_pass;
                 int ran = 0;
-                bool ok = false, thrown = false;
+                bool ok = false, thrown = false, dropped = false;
                 try {
-                    ok = sp::one_by_one(cuts, 3, [] {}, [&](int s) {
-                        CHECK(s == ran++);
+                    ok = sp::one_by_one(cuts, 3, [&] { CHECK(!dropped && ran == 0); dropped = true; }, [&](int s) {
+                        CHECK(dropped && s == ran++); // the events are gone before the first chunk
                         CHECK(cuts != nullptr); // still a chunk that could be suspended: the runtime chooses its paths by that
                         for (int l = 0; l < ds41::kNumLayers; ++l) CHECK(!ps::cut_before(*cuts, l));
                         if (s == ends_at && throws) throw 1;
@@ -451,7 +451,7 @@ static void test_one_by_one() {
     Rank ranks[2] = {{true}, {false}};
     for (Rank& r : ranks) {
         const uint32_t* cuts = &stop;
-        CHECK(sp::one_by_one(cuts, 2, [&] { r.events = false; }, [&](int) { return chunk(r, cuts); }));
+        CHECK(sp::one_by_one(cuts, 2, [&] { r.events = false; }, [&](int) { return !r.events && chunk(r, cuts); }));
         CHECK(r.asked == 0 && chunk(r, cuts));
     }
     CHECK(ranks[0].asked == ranks[1].asked && ranks[0].events && ranks[1].events);
