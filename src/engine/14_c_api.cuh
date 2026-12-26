@@ -678,6 +678,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             // The scratch buffers get room for the chunks of the long rule. DS41_PREFIX_RESUME=1 needs full chunks, and so do
             // the pairs of DS41_TP2_PREFILL_LAYER_MAJOR.
             int32_t long_rows = ds41::prefill_long_rows(std::getenv("DS41_PREFILL_LONG_ROWS"), static_cast<int>(cfg->world_size), env_chunk);
+            const bool long_asked = long_rows > 0;
             if (long_rows > fcfg.max_model_len || eng->tp4_weights.tp2_experts_bin_path().empty() ||
                 eng->prefix_resume_level == ds41::prefix_resume::kLevelStrict || ds41::runtime::Ds41Tp4Runtime::tp2_layer_major_asked()) {
                 long_rows = 0;
@@ -739,12 +740,12 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 return DS41_ERR_INTERNAL;
             }
             // One long chunk instead of a full and a shorter one: only if a row gets the same bits in both, as a reused prefix needs too.
-            if (long_rows > 0) {
-                const bool same_bits = eng->tp4_runtime.micro_cont_runtime_ready() &&
-                    ds41::prefix_resume::class_min_rows(env_chunk, prefix_dispatch_thresholds(eng.get())) <= ds41::prefix_resume::kDefaultClassMinRows;
+            if (long_asked) {
+                const bool same_bits = eng->tp4_runtime.micro_cont_runtime_ready() && ds41::prefix_resume::one_class(prefix_dispatch_thresholds(eng.get()));
                 eng->prefill_chunks.long_rows = same_bits ? long_rows : 0;
                 std::fprintf(stderr, "[ds41_engine] rank=%u DS41_PREFILL_LONG_ROWS=%d%s\n", cfg->rank, eng->prefill_chunks.long_rows,
-                             same_bits ? "" : " (off: chunks of other sizes would round differently with these settings)");
+                             eng->prefill_chunks.long_rows > 0 ? "" : !same_bits ? " (off: chunks of other sizes would round differently with these settings)"
+                             : " (off on one of the ranks: too little free memory, no expert file, DS41_PREFIX_RESUME=1 or DS41_TP2_PREFILL_LAYER_MAJOR=1)");
             }
             if (eng->glp_file.enabled) {
                 std::string glp_rt_err;
