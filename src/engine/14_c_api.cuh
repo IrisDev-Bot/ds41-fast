@@ -709,19 +709,18 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 long_rows = 0;
             }
             // Enforce configured free-RAM floor when > 8192 superbatch is requested
+            size_t avail_mib = 0u;
+            const bool avail_known = read_proc_memavailable_mib(avail_mib);
             if (env_chunk > 8192) {
-                size_t avail_mib = 0u;
-                if (read_proc_memavailable_mib(avail_mib)) {
-                    // One node has all 64 heads: its Q, O and mHC buffers take more RAM per row.
-                    const double mib_per_row = tp_topo.uses_rdma ? 0.215 : 0.28;
+                if (avail_known) {
                     // Measured on two nodes: 3,756 MiB of buffers with 16,384 rows, 4,182 MiB with 18,432, and 0.23 MiB for each
                     // row more with all that comes on top. This asks for 4,672 MiB.
                     if (long_rows > 0 && avail_mib < eff_min_free_mib + static_cast<size_t>(long_rows * 0.25 + 64.0)) long_rows = 0;
-                    const size_t est_16k_mib = static_cast<size_t>(static_cast<double>(env_chunk) * mib_per_row + 64.0);
-                    if (avail_mib < eff_min_free_mib + est_16k_mib) {
+                    const size_t need_mib = ds41::chunk_start_mib(static_cast<int>(cfg->world_size), env_chunk);
+                    if (avail_mib < eff_min_free_mib + need_mib) {
                         std::fprintf(stderr,
-                            "[ds41_engine] rank=%u WARNING: MemAvailable=%zu MiB < hard_floor(%zu)+scratch(%zu) MiB for DS41_PREFILL_CHUNK=%d; clamping to 8192\n",
-                            cfg->rank, avail_mib, static_cast<size_t>(eff_min_free_mib), est_16k_mib, env_chunk);
+                            "[ds41_engine] rank=%u WARNING: MemAvailable=%zu MiB < hard_floor(%zu)+buffers(%zu) MiB for DS41_PREFILL_CHUNK=%d; clamping to 8192\n",
+                            cfg->rank, avail_mib, static_cast<size_t>(eff_min_free_mib), need_mib, env_chunk);
                         env_chunk = 8192;
                         long_rows = 0;
                     }
@@ -750,9 +749,9 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             }
             eng->max_prefill_chunk = long_rows > 0 ? env_chunk : fcfg.max_batch_tokens;
             std::fprintf(stderr,
-                         "[ds41_engine] rank=%u max_prefill_chunk=%d (DS41_PREFILL_CHUNK max=%d, scratch ~%.0f MiB)\n",
+                         "[ds41_engine] rank=%u max_prefill_chunk=%d (DS41_PREFILL_CHUNK max=%d, scratch ~%.0f MiB, MemAvailable=%zu MiB)\n",
                          cfg->rank, eng->max_prefill_chunk, ds41::runtime::kMaxPrefillChunk,
-                         static_cast<double>(fcfg.max_batch_tokens) * 0.205 + 42.0);
+                         static_cast<double>(fcfg.max_batch_tokens) * 0.205 + 42.0, avail_mib);
             fcfg.start_layer = start_layer;
             fcfg.end_layer = end_layer;
             fcfg.run_embed = eng->tp4_weights.embed_bound();
