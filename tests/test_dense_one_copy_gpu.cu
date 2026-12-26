@@ -263,9 +263,20 @@ void order(const Four& a, const Four& b, const Four& b0, const Four& b1) {
     GPU(cudaStreamEndCapture(s, &g));
     GPU(cudaGraphInstantiate(&e, g, 0));
     std::mt19937 rng(2027);
-    for (int round = 0; round < 40; ++round) {
+    int early = 0;
+    for (int round = 0; round < 80; ++round) {
         const int before = int(rng() % 4u);
         for (int i = 0; i < before; ++i) use(int(rng() % 3u), int(rng() % 2u), rng() % 2u ? side : s);
+        // From round 40 on, as dense_ahead(): the main stream unpacks a layer before anybody asks for it. What comes next: a
+        // reader of this or another layer on either stream, a decode pass without a graph, or the graph.
+        if (round >= 40 && rng() % 4u) {
+            spin<<<1, 1, 0, s>>>(700);
+            GPU(cudaGetLastError());
+            GPU(u.need(int(rng() % 3u), one::kAttn, s));
+            ++early;
+            if (rng() % 3u == 0u) u.graph_ran(s); // also called if no graph takes the pass
+            if (rng() % 2u) use(int(rng() % 3u), one::kAttn, rng() % 2u ? side : s);
+        }
         GPU(cudaEventRecord(join, side)); // the runtime joins its side stream before every graph
         GPU(cudaStreamWaitEvent(s, join, 0));
         GPU(cudaGraphLaunch(e, s));
@@ -278,7 +289,7 @@ void order(const Four& a, const Four& b, const Four& b0, const Four& b1) {
     uint32_t n = 0;
     GPU(cudaMemcpy(&n, wrong.p, 4, cudaMemcpyDeviceToHost));
     if (n) { ++bad; std::printf("[FAIL] order: %u words of 16 bytes differ\n", n); }
-    std::printf("order: 40 replays of a graph with 6 unpackings, %d reads in between, %u wrong words\n", reads - 6, n);
+    std::printf("order: 80 replays of a graph with 6 unpackings, %d reads in between, %d layers unpacked early, %u wrong words\n", reads - 6, early, n);
     GPU(cudaGraphExecDestroy(e));
     GPU(cudaGraphDestroy(g));
     GPU(cudaEventDestroy(join));

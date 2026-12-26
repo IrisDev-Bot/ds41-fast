@@ -731,7 +731,7 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
     const auto resident = tp2_resident_mask(layer);
     std::array<bool, kNumRoutedExperts> active{};
     bool any_tma = false, any_scalar = false;
-    int rows = 0;
+    int rows = 0, most_rows = 0;
     tp2_pf_pipe_ = true; // one table serves all chunks
     for (int s = 0; s < n_chunks; ++s) {
         Tp2PrefillChunk& c = chunks[s];
@@ -741,6 +741,7 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
         if (c.M <= 0 || c.M > tp2_sweep_max_rows() - rows) return fail("TP=2 wave sweep: too many rows");
         c.first_row = rows;
         rows += c.M;
+        most_rows = std::max(most_rows, c.M);
         if (!wl::find_wave_csr_slice(c.active_exp.data(), c.n_act, 0, kNumRoutedExperts).valid) {
             return fail("TP=2 wave sweep: active experts are not ascending");
         }
@@ -750,6 +751,8 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
     if (one_w2 && (n_chunks != 1 || any_scalar || !tp2_pf_stream_.ready() || tp2_ws_owner_.lent)) { // lent: the stash holds experts
         return fail("TP=2 wave sweep: no single W2 pass");
     }
+    // The caller has waited for the CSR, so the GPU is idle until the first wave: this host work, often a read from the drive.
+    if (!dense_ahead(layer + 1, most_rows, err_out)) return false;
     const auto plan = wl::plan_ascending_eid_waves(resident, active, static_cast<int>(tp2_prefill_bank_slots_), bulk_cold);
     if (!plan.valid) return fail("TP=2 wave sweep: no plan");
     // A single wave of resident experts adds up in the L2 cache instead, one chunk after the other.

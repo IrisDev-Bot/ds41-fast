@@ -69,6 +69,17 @@ private:
     cudaStream_t    stream_ = nullptr;
 };
 
+// A prefill of `rows` rows reads the attention of `layer` next. Unpacks it now, on `stream_`, for a moment in which the GPU has
+// nothing else to do. A layer that nobody reads in the end costs time, not bits.
+bool Ds41Tp4Runtime::dense_ahead(int layer, int rows, std::string* err_out) {
+    const bool prefill = forward_is_prefill_ || rows > kDecodeGraphMaxM; // as DenseRaw
+    if (!dense_one_ || dense_one_->gpu.bytes() == 0u || !prefill || rows <= ds41::dense_one::kPackedPrefillRows ||
+        layer >= tp2_pf_end_layer_) {
+        return true;
+    }
+    return check_cuda(dense_one_->gpu.need(layer, ds41::dense_one::kAttn, stream_), "unpack the next attention", err_out);
+}
+
 void Ds41Tp4Runtime::dense_graph_ran() noexcept {
     if (dense_one_) dense_one_->gpu.graph_ran(stream_);
 }
