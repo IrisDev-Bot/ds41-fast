@@ -23,7 +23,7 @@
 //   DS41_OFFLOAD_ROUTER_PRED_FIRST 0 = the guess is two kernels on the side stream. The scores are there 31 us after the
 //                                  request, but the pick then finds the GPU full of resident experts and waits until they
 //                                  are done, about 0.8 ms. 1 = both kernels in front of the resident experts. 2 = the
-//                                  last block of the score kernel picks, so nothing waits. Default: 0
+//                                  last block of the score kernel picks, so nothing waits. Default: 2 at W=1, 0 at W=2
 //   DS41_OFFLOAD_ROUTER_PRED_GATE4 1 = guess with a 4-bit copy of the routers (ds41_guess_gate.hpp), about 39 MB for all of them,
 //                                  one kernel that picks itself. Default: 0
 //   DS41_OFFLOAD_ROUTER_PRED_LEARN 1 = one node: add to a guess how far the last guesses of this layer were off, see Correction.
@@ -145,7 +145,8 @@ inline Config resolve_config(int world_size, const char* on, const char* k, cons
     c.layers     = ((1ULL << (kLastLayer + 1)) - 1ULL) & ~skipped;
     c.two_layers = reach != nullptr && reach[0] == '2' && reach[1] == '\0';
     c.whole      = (w2 != nullptr && w2[0] != '\0') ? w2[0] == '1' && w2[1] == '\0' : world_size == 1;
-    if (c.enabled && first != nullptr && (first[0] == '1' || first[0] == '2') && first[1] == '\0') {
+    if (c.enabled && world_size == 1) c.start = Start::Fused;
+    if (c.enabled && first != nullptr && first[0] >= '0' && first[0] <= '2' && first[1] == '\0') {
         c.start = static_cast<Start>(first[0] - '0');
     }
     c.gate4 = c.enabled && is_one(gate4);
