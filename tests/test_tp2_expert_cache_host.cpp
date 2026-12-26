@@ -552,7 +552,7 @@ void test_new_chat_rule_against_mirror() {
                     active[e]  = now.count(id) != 0u;
                     missing += active[e] && !mirror->has(id);
                     wave_of[e] = static_cast<int16_t>(std::max(missing, 1u) - 1u) / 8;
-                    between += active[e] && mirror->has(id) && missing > 0u && missing % 8u == 0u;
+                    between += waves && active[e] && mirror->has(id) && missing > 0u && missing % 8u == 0u;
                     if (waves && active[e]) wave[id] = wave_of[e];
                 }
                 const PrefillSweepOrder  order{active.data(), wave_of.data()};
