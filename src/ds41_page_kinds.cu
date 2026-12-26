@@ -225,11 +225,13 @@ void build(Pages& slab, const std::vector<int>& layer, const LayerBytes& later, 
     }
     take_cold(slab, layer, keep_free_mib, at);
     need(slab.map(at), "no mapping");
+    uint64_t   after = 0u;
+    const bool known = ds41::kv_vmm::read_proc_memavailable_mib_noalloc(after); // only for the log
     std::fprintf(stderr, "[ds41_memory] rank=%d weights: %zu MiB, %zu MiB of it sorted by the kind of the memory page, layers below %d have the first "
-                 "kind, %d have both | %d and %d pages were found, %d unclear, %zu wait for the packed weights | %lld MiB for %zu handles | %.2f s\n", rank,
+                 "kind, %d have both | %d and %d pages were found, %d unclear, %zu wait for the packed weights | about %lld MiB for %zu handles | %.2f s\n", rank,
                  layer.size() * kPageBytes >> 20, hot * kPageBytes >> 20, piles.border, static_cast<int>(std::count(seen.begin(), seen.end(), 3u)),
                  r.pages[1], r.pages[2], r.pages[0], stock,
-                 static_cast<long long>(before) - static_cast<long long>(free_now()) - static_cast<long long>((layer.size() + stock) * kPageBytes >> 20),
+                 known ? static_cast<long long>(before - after) - static_cast<long long>((layer.size() + stock) * kPageBytes >> 20) : 0,
                  at.size() + stock, seconds_since(start));
     if (stock == 0u) return;
     s.stock = std::move(pool);
