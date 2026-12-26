@@ -1944,8 +1944,9 @@ public:
         uint64_t w2_bytes  = 0ULL;
         for (const auto& op : sorted_ops_scratch_) {
             auto* base_ptr = static_cast<uint8_t*>(op.dst);
-            // An aligned read of W13 goes on to the end of the block it shares with W2.
-            const uint32_t w13_read  = std::min<uint32_t>(
+            // An aligned read of W13 goes on to the end of the block it shares with W2. If the read ahead has brought all
+            // of W13, the signal must not wait for that rest.
+            const uint32_t w13_read  = op.ready_bytes >= w13_block_bytes ? w13_block_bytes : std::min<uint32_t>(
                 total_role_bytes, w13_block_bytes + bytes_to_block(op.file_offset + w13_block_bytes, cfg_.align_bytes));
             const uint32_t ready_w13 = std::min<uint32_t>(op.ready_bytes, w13_read);
             const uint32_t ready_w2  = op.ready_bytes - ready_w13;
