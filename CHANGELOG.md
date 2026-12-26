@@ -8,6 +8,10 @@ Faster answers on one, two and three Sparks, no more long pauses on three, and m
 
 Measured at 2,200&nbsp;MHz, each change alone, so do not add them up. All are on by default unless noted. [Every setting](docs/tuning.md).
 
+**Every number of Sparks**
+
+- **Start:** the checksums of the weights are computed with the instructions that the processor has for them. The same files are checked, and old checksums stay valid.
+
 **One Spark**
 
 - **Large matrices kept once, packed (`DS41_DENSE_ONE_COPY`):** a step takes 2.2% less time on prose and about 1.5% on code. Two Sparks: 1.1 to 1.6% on prose, and the first token of prompts from 32K comes about 1% later.

@@ -312,6 +312,10 @@ $(BUILD)/test_prefix_cancel_park_host: tests/test_prefix_cancel_park_host.cpp in
 $(BUILD)/test_spec_fork_exact: tests/test_spec_fork_exact.cpp include/ds41_spec_fork_exact.hpp include/ds41_block_verify.hpp include/ds41_sampler.hpp include/ds41_spec.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_spec_fork_exact.cpp -o $@
 
+$(BUILD)/test_sha256_host: tests/test_sha256_host.cpp include/ds41_sha256.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
+test-host: $(BUILD)/test_sha256_host
+
 $(BUILD)/test_kv_nvme_l2_host: tests/test_kv_nvme_l2_host.cpp include/ds41_kv_nvme_l2.hpp include/ds41_kv_state.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread tests/test_kv_nvme_l2_host.cpp -o $@
 
@@ -1235,6 +1239,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_dspark_adapt_blk_host $(BUILD)/test_
 	./$(BUILD)/test_prefill_thresholds_host
 	./$(BUILD)/test_prefix_image_host
 	./$(BUILD)/test_spec_fork_exact
+	./$(BUILD)/test_sha256_host
 	./$(BUILD)/test_kv_nvme_l2_host
 	./$(BUILD)/test_nvme_kv_host
 	./$(BUILD)/test_kv_vmm_host
@@ -1428,6 +1433,9 @@ $(ASAN_BUILD)/host/%.o: %.cpp
 
 $(ASAN_BUILD)/test_kv_database_host: tests/test_kv_database_host.cpp include/ds41_kv_database.hpp include/ds41_kv_state.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_kv_database_host.cpp -o $@
+
+$(ASAN_BUILD)/test_sha256_host: tests/test_sha256_host.cpp include/ds41_sha256.hpp | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) $< -o $@
 
 $(ASAN_BUILD)/test_kv_nvme_l2_host: tests/test_kv_nvme_l2_host.cpp include/ds41_kv_nvme_l2.hpp include/ds41_kv_state.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) -pthread tests/test_kv_nvme_l2_host.cpp -o $@
@@ -1764,6 +1772,7 @@ ASAN_BINS := \
 	$(ASAN_BUILD)/test_dspark_head_g16_host \
 	$(ASAN_BUILD)/test_draft_vocab_host \
 	$(ASAN_BUILD)/test_kv_database_host \
+	$(ASAN_BUILD)/test_sha256_host \
 	$(ASAN_BUILD)/test_kv_nvme_l2_host \
 	$(ASAN_BUILD)/test_glp_and_embed_host \
 	$(ASAN_BUILD)/test_dual_glp_host \
