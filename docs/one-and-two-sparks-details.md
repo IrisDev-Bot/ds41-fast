@@ -314,13 +314,13 @@ Every chunk of a prompt reads the experts again. If chunks of up to 18,432 inste
 
 | New tokens | `0` | `18432` | |
 | ---: | ---: | ---: | ---: |
-| 17,004 | 3.73 | 2.91 | -22% |
-| 34,002 | 5.95 | 5.20 | -13% |
-| 36,507 | 6.22 | 5.56 | -11% |
+| 17,000 | 4.34 | 3.25 | -25% |
+| 32,000 | 5.36 | 5.37 | same |
+| 36,500 | 6.35 | 5.79 | -9% |
 
-Lengths that need as many chunks as before do not change, for example 13K, 32K, 65K and 130K. Longer prompts gain less, because one chunk is a smaller part of them.
+Two starts each, new prompts. Lengths that need as many chunks as before do not change, for example 13K, 32K, 65K and 130K. Longer prompts gain less, because one chunk is a smaller part of them.
 
-The cost: a request that arrives while such a chunk runs waits for its end, on average over all moments up to 0.3&nbsp;s longer than before. As soon as another request is there, the next chunk has the usual size again.
+The cost: a request that arrives while such a chunk runs waits for its end, on average over all moments up to 0.3&nbsp;s longer than before. As soon as another request is there, the next chunk has the usual size again. The larger buffers take the place of about 50 of 10,965 experts per Spark. Answers did not get measurably slower: prose +0.2%, code +0.1%, and two starts with the same setting differ by up to 0.4%.
 
 ## Prompts on one Spark
 
