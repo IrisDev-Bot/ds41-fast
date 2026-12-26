@@ -1008,9 +1008,9 @@ while [ -n "$WSTART" ]; do
 done
 if [ "$ok" != 1 ] || ! write_pidfile "$WD_FILE" "$WPID" "$WSTART" "$GEN_ID" "$WD_TAG"; then
   [ "$ok" = 1 ] && same_proc "$WPID" "$WSTART" "$WD_TAG" && kill -KILL "$WPID" 2>/dev/null
+  # The pid file stays: with it the rollback waits until the server has ended, and removes it then.
   same_proc "$PID" "$START" "$BIN" && kill -TERM "$PID" 2>/dev/null || true
-  unlink_owned_pidfile "$PID_FILE" "$PID" "$START" "$GEN_ID" "$BIN"
-  fail "rank $RANK watchdog failed to start; ds41-serve stopped"
+  fail "rank $RANK watchdog failed to start; ds41-serve is being stopped"
 fi
 echo "LAUNCHED rank=$RANK gen=$GEN_ID pid=$PID watchdog=$WPID log=$LOG"
 '
