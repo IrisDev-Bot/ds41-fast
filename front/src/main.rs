@@ -12631,11 +12631,14 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         assert_eq!((run(76, Some(&mut encode), [75, 75, 75], "b"), jobs.take()), (Ok(()), 1));
         // The job of image 75 makes room for the last one, so the others are still there when the engine wants them all.
         assert_eq!((run(76, Some(&mut encode), [74, 0, 0], "e"), jobs.take()), (Ok(()), 76));
+        // The prefix shrinks by one image after another one gave its pixels: that was the first one, so nothing is missing.
+        assert_eq!(run(76, None, [75, 74, 74], "f"), Ok(()));
+        assert_eq!((run(76, Some(&mut encode), [75, 74, 74], "g"), jobs.take()), (Ok(()), 2));
         // Three images: the engine asks for the third, which waits as a file, and then for all. They are there while there is room.
         let raw = vision::parse_data_image_url(&tagged_png_url("c-2")).unwrap();
         cache.admit(cache.source_id(&raw), vision_cache::Grid { n_vit_h: 39, n_vit_w: 39, n_llm_h: 13, n_llm_w: 13, span_tokens: 184 }, None);
         assert_eq!(run(3, None, [2, 0, 0], "c"), Ok(()));
-        // The same with other requests that leave room for two images only: the first two are given back for the third.
+        // The same with other requests that leave room for two images only: the first one is given back for the third.
         let raw = vision::parse_data_image_url(&tagged_png_url("d-2")).unwrap();
         cache.admit(cache.source_id(&raw), vision_cache::Grid { n_vit_h: 39, n_vit_w: 39, n_llm_h: 13, n_llm_w: 13, span_tokens: 184 }, None);
         let others = vision::VisionHostReservation::try_reserve(vision::MAX_OUTSTANDING_VISION_HOST_BYTES - 2 * 39 * 39 * 588 * 4).unwrap();

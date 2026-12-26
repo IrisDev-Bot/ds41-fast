@@ -717,9 +717,20 @@ pub fn submit_resolving_with<T>(
                 cache.counters.late_decodes.fetch_add(1, Ordering::Relaxed);
                 let mut got = img.materialize_until(deadline, disconnected);
                 if got == Err(SubmitResolveError::Engine(ffi::DS41_ERR_OOM_FLOOR)) {
-                    // No room: the images that the reused prefix holds give theirs. Not earlier, the engine can still refuse the prefix.
-                    rest.iter_mut().filter(|i| i.result == ffi::DS41_IMAGE_SKIPPED).for_each(|i| i.release_pixels());
-                    got = img.materialize_until(deadline, disconnected);
+                    // No room: images that the reused prefix holds give theirs, only as many as it takes and the first ones
+                    // first. The engine can still reuse less, and a shorter prefix holds those too.
+                    let need = img.n_vit_h as usize * img.n_vit_w as usize * VISION_PATCH_DIM * 4;
+                    let mut freed = 0;
+                    for i in rest.iter_mut().filter(|i| i.result == ffi::DS41_IMAGE_SKIPPED) {
+                        if freed >= need {
+                            break;
+                        }
+                        freed += i._host_reservation.bytes;
+                        i.release_pixels();
+                    }
+                    if freed > 0 {
+                        got = img.materialize_until(deadline, disconnected);
+                    }
                 }
                 got?;
             }
