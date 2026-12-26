@@ -982,7 +982,8 @@ inline constexpr uint32_t nvme_commands(uint32_t bytes, uint32_t mdts_bytes) noe
 struct DriveCommandMap {
     uint32_t              command_bytes = kMdtsBytes;
     std::vector<uint64_t> borders;
-    bool                  one_nvme   = false; // the file system is on one NVMe drive: no RAID, share or other kind of drive
+    bool                  one_nvme   = false; // the file system is on one NVMe drive in this machine: no RAID, share or other kind of drive
+    bool                  known      = false; // command size and start of the partition were found, not assumed
     bool                  blocks_fit = false; // 128 KiB blocks of the file are 128 KiB blocks of the drive, see file_blocks_fit()
 
     uint32_t commands(uint64_t file_offset, uint32_t bytes) const noexcept {
@@ -1005,11 +1006,12 @@ struct FileExtent {
     bool     known         = true; // false: the file system does not say where, or the bytes there are encoded
 };
 
-// Whether more than half of the file has its 128 KiB blocks on 128 KiB blocks of the drive. ext4 on a Spark: 427 of 432
-// extents. The device starts at byte `device_start` of the drive (a partition).
-bool file_blocks_fit(const std::vector<FileExtent>& extents, uint64_t device_start) noexcept;
+// Whether more than half of a file of `file_bytes` is whole 128 KiB blocks that lie on whole 128 KiB blocks of the drive.
+// Holes do not lie anywhere. Extents that follow each other on the drive count as one. ext4 on a Spark: 427 of 432 extents fit. The device starts at byte
+// `device_start` of the drive (a partition). `extents` ascend.
+bool file_blocks_fit(const std::vector<FileExtent>& extents, uint64_t device_start, uint64_t file_bytes) noexcept;
 
-// Fills `command_bytes` and `one_nvme` from <sys>/dev/block/<major>:<minor>, a drive or a partition of it. Returns the
+// Fills `command_bytes`, `one_nvme` and `known` from <sys>/dev/block/<major>:<minor>, a drive or a partition of it. Returns the
 // first byte of the partition. No entry there, as for a network share: nothing changes.
 uint64_t read_block_device(const std::string& sys, unsigned dev_major, unsigned dev_minor, DriveCommandMap& map);
 
@@ -1060,18 +1062,20 @@ inline constexpr uint32_t kReadTailLeast    = 10u;
 // Why this file gets plain reads by default; nullptr if it lies on a drive like the measured one.
 inline const char* plain_reads_reason(const DriveCommandMap& drive) noexcept {
     if (!drive.one_nvme) return "the file is not on one local NVMe drive";
+    if (!drive.known) return "the system does not say how the drive is cut";
     if (drive.command_bytes != kAlignedReadBytes) return "the drive does not take commands of 128 KiB";
     if (!drive.blocks_fit) return "the file does not lie on whole 128 KiB of the drive, or the file system does not say";
     return nullptr;
 }
 
-// Block size of aligned reads, 0 for plain reads. A value in the environment decides alone, also on another drive.
+// Block size of aligned reads, 0 for plain reads. A value in the environment decides alone, also on another drive: `1` is
+// on, anything else off.
 // `why_plain` is set if they would be on by default and the drive or the file speaks against it.
 inline uint32_t resolve_aligned_reads(
     int world_size, const char* env, const DriveCommandMap& drive, const char** why_plain = nullptr
 ) noexcept {
     if (why_plain != nullptr) *why_plain = nullptr;
-    if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0 ? kAlignedReadBytes : 0u;
+    if (env != nullptr && env[0] != '\0') return env[0] == '1' && env[1] == '\0' ? kAlignedReadBytes : 0u;
     if (world_size != 1) return 0u;
     const char* const why = plain_reads_reason(drive);
     if (why_plain != nullptr) *why_plain = why;
