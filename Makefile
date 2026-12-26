@@ -969,6 +969,7 @@ TP2_HOST_BINS := \
 	$(BUILD)/test_tp2_w3_sched_spec_host \
 	$(BUILD)/test_tp2_w4_kernels_roce_host \
 	$(BUILD)/test_tp2_nvme_uring_host \
+	$(BUILD)/test_tp2_uring_close_host \
 	$(BUILD)/test_tp2_nvme_proxy_host \
 	$(BUILD)/test_tp2_ws_loan_host \
 	$(BUILD)/test_tp2_split_moe_host \
@@ -1027,6 +1028,9 @@ $(BUILD)/test_tp2_w4_kernels_roce_host: tests/test_tp2_w4_kernels_roce_host.cpp 
 
 $(BUILD)/test_tp2_nvme_uring_host: tests/test_tp2_nvme_uring_host.cpp $(BUILD)/host/src/tp2_expert_offload.o include/ds41_tp2_nvme_uring.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread $< $(BUILD)/host/src/tp2_expert_offload.o -o $@
+
+$(BUILD)/test_tp2_uring_close_host: tests/test_tp2_uring_close_host.cpp src/tp2_expert_offload.cpp include/ds41_tp2_nvme_uring.hpp include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) -pthread $< -o $@
 
 $(BUILD)/test_tp2_nvme_proxy_host: tests/test_tp2_nvme_proxy_host.cpp $(BUILD)/host/src/tp2_expert_offload.o include/ds41_tp2_nvme_proxy.hpp include/ds41_tp2_nvme_uring.hpp include/ds41_tp2_expert_cache.hpp include/ds41_tp2_prefill_wave_lm.cuh include/ds41_tp2_doorbell_abi.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread $< $(BUILD)/host/src/tp2_expert_offload.o -o $@
