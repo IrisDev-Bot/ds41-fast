@@ -10395,9 +10395,8 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     fn test_16_concurrent_requests_batched_lockstep() {
         let lib = default_lib_path();
         let eng = Arc::new(ffi::LoadedEngine::load(lib, 32).expect("load mock lib"));
-        // Use a small 5ms idle-to-active coalesce window so all 16 threads released from the
-        // barrier land together even against the ~10us CPU mock engine.
-        let driver = Arc::new(EngineDriver::with_coalesce_us(Arc::clone(&eng), 5_000));
+        let driver = Arc::new(EngineDriver::with_coalesce_us(Arc::clone(&eng), 0));
+        eng.mock_steps(0); // no step works until all 16 requests are there
         let barrier = Arc::new(std::sync::Barrier::new(16));
 
         let mut handles = Vec::with_capacity(16);
@@ -10449,6 +10448,8 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             }));
         }
 
+        wait_for("all 16 are there", || eng.metrics().active_slots == 16);
+        eng.mock_steps(u32::MAX);
         for h in handles {
             h.join().expect("worker thread must not panic");
         }
@@ -10459,11 +10460,8 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             m.emitted_tokens_total, 64,
             "16 requests * 4 tokens = 64 emitted tokens"
         );
-        assert!(
-            m.steps_total <= 12,
-            "expected lockstep batching (<= 12 steps vs 64 sequential), got ds41_steps_total={}",
-            m.steps_total
-        );
+        // Four prompts are read per step, so the last four requests get their first token in step 4 and the fourth in step 7.
+        assert_eq!(m.steps_total, 7, "lockstep batching, not 64 sequential steps");
 
         let tok = default_fallback_tokenizer();
         let metrics_resp = handle_http_with_driver(&driver, tok, "GET /metrics HTTP/1.1\r\n\r\n");
