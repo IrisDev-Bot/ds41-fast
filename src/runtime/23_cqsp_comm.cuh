@@ -786,6 +786,18 @@ l2pf_windows::Span Ds41Tp4Runtime::engram_wkv_head_span(const LayerWeights& lw, 
                                    kEngramFlatDim, l2pf_windows::kSpanCapBytes);
 }
 
+// The bf16 gate, or with the certified INT8 router (opt-in) the matrix of its screen. Empty where only rank 2 routes,
+// always with the bf16 gate, and this is another rank.
+l2pf_windows::Span Ds41Tp4Runtime::router_gate_span(const LayerWeights& lw, int M, bool rank2_routes) const {
+    const DenseTensorView& gate = lw.ffn_gate_weight;
+    if (!gate.valid() || gate.dtype != ds41::pack::DTYPE_BF16) return {};
+    if (rank2_routes && weights_->rank() != ds41::tp3_rank2::kRouterRank) return {};
+    if (!rank2_routes && ds41::p20bd::env_cert_int8_router() && M <= ds41::p20bd::env_cert_int8_router_max_m() && lw.cert_router.valid()) {
+        return {lw.cert_router.w_int8, static_cast<size_t>(lw.cert_router.rows) * static_cast<size_t>(lw.cert_router.cols)};
+    }
+    return {gate.data, static_cast<size_t>(gate.rows) * static_cast<size_t>(gate.cols) * sizeof(__nv_bfloat16)};
+}
+
 // DS41_GAP_L2PF: what the next kernels read comes into L2 on s_aux_ while the mHC steps and the collectives leave DRAM
 // idle. These are only hints, and nothing on stream_ waits for them before the next join of s_aux_.
 bool Ds41Tp4Runtime::launch_gap_l2pf(unsigned bit, int layer_id, int M, std::string* err_out, cudaEvent_t behind) {
@@ -799,10 +811,9 @@ bool Ds41Tp4Runtime::launch_gap_l2pf(unsigned bit, int layer_id, int M, std::str
     };
     lw_pf::Span s[3];
     if (bit == lw_pf::kGapAttn) {
-        const DenseTensorView& gate = weights_->layer(layer_id).ffn_gate_weight;
-        if (gate.valid() && gate.dtype == ds41::pack::DTYPE_BF16) {
-            s[0] = {gate.data, static_cast<size_t>(kNumRoutedExperts) * kHiddenSize * sizeof(__nv_bfloat16)};
-        }
+        // Neither chunks spread over the nodes nor prefill kernels come here.
+        s[0] = router_gate_span(weights_->layer(layer_id), M,
+                                ds41::tp3_rank2::router_pass(tp3_router_rank2_rows_, M, false, false, vis_chunk_active_));
     } else if (const int next = layer_id + 1; next >= cfg_.end_layer) {
         s[0] = l2pf_head_span_;
     } else if (weights_->has_layer(next) && !is_engram_layer(next)) {

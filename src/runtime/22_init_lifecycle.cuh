@@ -1671,13 +1671,12 @@ bool Ds41Tp4Runtime::init(
                 std::fprintf(stderr, "[ds41_tp4] rank=%d WARNING: DS41_C1_RDMA_STRIPE=1 takes the same AllReduce and "
                              "ignores the third span (no wq_b tail)\n", weights_->rank());
         }
-        // DS41_GAP_L2PF: one and two nodes, silent when off.
-        if (const unsigned gap = ds41::l2pf_windows::gap_mask(tp_policy_.gap_l2pf_default); gap != 0u) {
+        // DS41_GAP_L2PF: silent when off.
+        gap_l2pf_ = ds41::l2pf_windows::gap_mask(tp_policy_.gap_l2pf);
+        if (gap_l2pf_ != 0u) {
             using namespace ds41::l2pf_windows;
-            gap_l2pf_ = tp_policy_.gap_l2pf ? gap : 0u;
-            std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_GAP_L2PF=%u: %s (behind the experts %d, behind the attention %d, up to %d rows)\n",
-                         weights_->rank(), gap, gap_l2pf_ ? "on" : "INACTIVE, one or two nodes only",
-                         (gap & kGapExperts) ? 1 : 0, (gap & kGapAttn) ? 1 : 0, kGapMaxM);
+            std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_GAP_L2PF=%u: behind the experts %d, behind the attention %d, up to %d rows\n",
+                         weights_->rank(), gap_l2pf_, (gap_l2pf_ & kGapExperts) ? 1 : 0, (gap_l2pf_ & kGapAttn) ? 1 : 0, kGapMaxM);
         }
         // DS41_TP3_WQB_FULL_L2PF (default 1): three ranks only, silent with four.
         if (ds41::l2pf_windows::wqb_full_on(true, weights_->world_size(), ds41::l2pf_windows::kWqbFullMinM)) {

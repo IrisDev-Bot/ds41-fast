@@ -219,7 +219,7 @@ void test_post_cursor() {
     }
 }
 
-// DS41_GAP_L2PF: on with two nodes, off with one unless asked for, never with more, small passes only.
+// DS41_GAP_L2PF: on with two nodes, elsewhere only if asked for, small passes only.
 void test_gap() {
     for (int M = 0; M <= 64; ++M) {
         for (unsigned bit : {kGapExperts, kGapAttn}) {
@@ -227,10 +227,7 @@ void test_gap() {
             CHECK(gap_on(3u, bit, M) == (M >= 1 && M <= 16));
         }
     }
-    for (int w = 1; w <= 4; ++w) {
-        const auto p = ds41::tp::tp_feature_policy(w);
-        CHECK(p.gap_l2pf == (w <= 2) && p.gap_l2pf_default == (w == 2));
-    }
+    for (int w = 1; w <= 4; ++w) CHECK(ds41::tp::tp_feature_policy(w).gap_l2pf == (w == 2));
     for (bool two : {false, true}) {
         CHECK(parse_gap(nullptr, two) == (two ? 3u : 0u) && parse_gap("", two) == (two ? 3u : 0u));
         for (unsigned n = 0; n <= 3; ++n) {
