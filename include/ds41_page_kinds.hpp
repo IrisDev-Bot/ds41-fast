@@ -32,16 +32,18 @@ inline constexpr size_t kPoolPages = 20480u;
 // With the experts in the slab all free memory is sorted, but this much less, 1 GiB.
 inline constexpr size_t kSparePages = 512u;
 
-// DS41_PAGE_KINDS. 2, with one and two nodes on by default: the dense weights and the matrices of the draft model. 1: the experts
-// of each layer, too, which are slots with one and two nodes and in the slab of the weights with more. 0: off, but the log tells
-// how fast the memory of the weights and experts reads. Unset with more nodes: off, without that.
+// DS41_PAGE_KINDS. 2, the default with one node: the dense weights and the matrices of the draft model. 1, the default with two
+// nodes: the experts of each layer, too, which are slots with one and two nodes and in the slab of the weights with more. 0: off,
+// but the log tells how fast the memory of the weights and experts reads. Unset with more nodes: off, without that.
 struct Switch {
     int value = -1;
     bool weights() const noexcept { return value == 1 || value == 2; }
     bool experts() const noexcept { return value == 1; }
     bool speeds() const noexcept { return value >= 0; }
 };
-inline Switch switch_of(const char* env, int world_size) noexcept { return {env ? std::atoi(env) : world_size <= 2 ? 2 : -1}; }
+inline Switch switch_of(const char* env, int world_size) noexcept {
+    return {env ? std::atoi(env) : world_size == 2 ? 1 : world_size < 2 ? 2 : -1};
+}
 inline Switch switch_from_env(int world_size) noexcept { return switch_of(std::getenv("DS41_PAGE_KINDS"), world_size); }
 
 // A part of a slab that decode steps read together.
