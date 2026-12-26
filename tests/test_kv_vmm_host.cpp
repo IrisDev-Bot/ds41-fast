@@ -1,6 +1,7 @@
 // tests/test_kv_vmm_host.cpp — Host unit & fault-injection tests for Elastic CUDA VMM KV Pool (`DS41_KV_VMM`)
 // Uses unconditional REQ_CHECK (never assert) so release builds (-DNDEBUG -Werror) exercise every invariant.
 #include "ds41_ctrl_fastpath.hpp"
+#include "ds41_engram_prewarm.hpp"
 #include "ds41_kv_grow.hpp"
 #include "ds41_kv_make_room.hpp"
 #include "ds41_kv_vmm.hpp"
@@ -8,6 +9,7 @@
 #include "ds41_prefix_resume.hpp"
 #include "ds41_spec.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -17,11 +19,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <fstream>
+#include <iterator>
 #include <new>
 #include <poll.h>
 #include <sys/socket.h>
 #include <functional>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -760,6 +765,78 @@ static void test_vmm_env_defaults_and_rollback() {
         REQ_CHECK(st.physical_mapped_bytes() == 0u);
     }
     for (const char* k : keys) ::unsetenv(k);
+}
+
+// What EngramStore::init_hot_cache() grants: the engine's own rule for the setting, its fresh cap, and the 4-way cache's rule.
+static size_t hot_cache_grant_mib(const char* setting, size_t avail_mib, uint64_t floor_mib, size_t behind_mib, bool readable = true) {
+    const auto r = ds41::engram_pw::parse_engram_cache_mib_spec(setting, avail_mib, readable, behind_mib, 3072u,
+                                                               static_cast<size_t>(floor_mib));
+    const size_t mib = std::min(r.cache_mib, compute_vmm_engram_hard_cap_mib(avail_mib, readable, floor_mib, behind_mib));
+    const size_t rc4 = ds41::engram_pw::rowcache_4way_mib(mib, r.used_auto_mode);
+    return rc4 > 0u ? rc4 : mib;
+}
+
+static void test_hot_cache_leaves_the_startup_buffers() {
+    // Static KV: the Engram buffers of the pre-touch (one node, two nodes with 16,384 and 18,432 rows, none) come behind the cache.
+    for (const size_t later : {624u, 217u, 244u, 0u}) {
+        for (const uint64_t floor : {3072ULL, 3584ULL, 8192ULL}) {
+            for (const char* setting : {"0", "384", "4096", "auto"}) {
+                for (size_t avail = 0u; avail < 24000u; avail += 13u) {
+                    const size_t got = hot_cache_grant_mib(setting, avail, floor, later);
+                    REQ_CHECK(got == 0u || avail >= floor + later + got);
+                    // An explicit size that fits together with them is granted in full, as before.
+                    const size_t before = hot_cache_grant_mib(setting, avail, floor, 0u);
+                    if (std::strcmp(setting, "auto") != 0 && avail >= floor + later + before) REQ_CHECK(got == before);
+                }
+            }
+        }
+    }
+    // 800 MiB above the floor: 384 and 624 would end 208 MiB below it.
+    REQ_CHECK(hot_cache_grant_mib("384", 3584u + 800u, 3584ULL, 0u) == 384u);
+    REQ_CHECK(hot_cache_grant_mib("384", 3584u + 800u, 3584ULL, 624u) == 176u);
+    // Nobody knows the free RAM: no cache.
+    for (const char* setting : {"384", "4096", "auto"}) REQ_CHECK(hot_cache_grant_mib(setting, 0u, 3584ULL, 624u, false) == 0u);
+
+    // Elastic KV, the default: only the floor and the KV reserve count. Free RAM and reserve of v0.19.0 on one and two nodes.
+    REQ_CHECK(compute_vmm_engram_hard_cap_mib(7457u, true, 3584ULL, 3208u) == 665u);
+    REQ_CHECK(hot_cache_grant_mib("384", 7457u, 3584ULL, 3208u) == 384u);
+    REQ_CHECK(compute_vmm_engram_hard_cap_mib(8172u, true, 3584ULL, 3208u) == 1380u);
+    REQ_CHECK(hot_cache_grant_mib("384", 8172u, 3584ULL, 3208u) == 384u);
+
+    // The last check: one rank below the floor (0 = the coordinator) or one that does not answer, and every rank stops.
+    const auto sent = [](const WireVmmMsg&) noexcept { return true; };
+    for (int bad = 0; bad <= 3; ++bad) {
+        WireVmmMsg fin[3]{};
+        REQ_CHECK(!run_coord_ack_barrier(7u, 3, bad != 0, 0u,
+            [&](int w, const WireVmmMsg& m) noexcept { fin[w] = m; return true; },
+            [&](int w, WireVmmMsg& m) noexcept {
+                m = WireVmmMsg{kVmmMsgMagic, 7u, 1u, w + 1 != bad ? uint8_t{1} : uint8_t{0}, 0u, 0u};
+                return true;
+            }));
+        for (int w = 0; w < 3; ++w) {
+            REQ_CHECK(fin[w].magic == kVmmMsgMagic && fin[w].phase == 2u && fin[w].ok == 0u);
+            REQ_CHECK(!run_worker_ack_barrier(7u, w + 1 != bad, 0u, sent,
+                                              [&](WireVmmMsg& m) noexcept { m = fin[w]; return true; }));
+        }
+    }
+    REQ_CHECK(!run_coord_ack_barrier(7u, 1, true, 0u, [](int, const WireVmmMsg&) noexcept { return true; },
+                                     [](int, WireVmmMsg&) noexcept { return false; }));
+    REQ_CHECK(!run_worker_ack_barrier(7u, true, 0u, sent, [](WireVmmMsg&) noexcept { return false; }));
+
+    // The rest reads the engine's source only: each kind of KV has its own reserve, static KV the one of the pre-touch, that
+    // reserve reaches the cache with the fresh cap on, and the last check has no condition.
+    std::ifstream in("src/engine/14_c_api.cuh");
+    std::string api((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    api.erase(std::remove_if(api.begin(), api.end(), [](char c) { return c == ' ' || c == '\n'; }), api.end());
+    const std::string rows = "(std::max(eng->max_prefill_chunk,eng->prefill_chunks.long_rows))";
+    const auto has = [&](const std::string& text) { return api.find(text) != std::string::npos; };
+    REQ_CHECK(has("kv_pending_reserve_mib=std::min<size_t>(unmapped_mib,vcfg.engram_reserve_mib);"));
+    REQ_CHECK(has("compute_vmm_engram_hard_cap_mib(boot_avail_mib,has_boot_avail,eff_min_free_mib,kv_pending_reserve_mib);"));
+    REQ_CHECK(has("behindthecache.kv_pending_reserve_mib=(eng->engram_store.startup_bytes" + rows + "+1048575u)/1048576u;}"));
+    REQ_CHECK(has("init_hot_cache(/*kv_budget_mib=*/kv_pending_reserve_mib,"));
+    REQ_CHECK(has("engram_hard_cap_mib,/*vmm_enforce_floor=*/true,/*vmm_hard_floor_mib=*/eff_min_free_mib);"));
+    REQ_CHECK(has("eng->engram_store.pretouch_for_max_batch" + rows + ";"));
+    REQ_CHECK(has("beforeemittingREADY!{size_tready_avail_mib=0u;"));
 }
 
 static void test_meminfo_engram_floor_and_startup_digest() {
@@ -1870,6 +1947,7 @@ int main() {
     test_slow_growth_ends_and_keeps_nothing();
     test_vmm_env_defaults_and_rollback();
     test_meminfo_engram_floor_and_startup_digest();
+    test_hot_cache_leaves_the_startup_buffers();
     test_ring_grow_and_shrink();
     test_ring_pressure_after_the_change();
     test_ring_fault_between_two_messages();

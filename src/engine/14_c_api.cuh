@@ -1038,6 +1038,10 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     vst.mapped_slabs(), vst.num_slabs(), vcfg.slab_pages,
                     vcfg.headroom_slabs, vcfg.min_slabs,
                     static_cast<unsigned long long>(eff_min_free_mib), engram_hard_cap_mib, boot_avail_mib);
+            } else {
+                // Static KV maps nothing later, but the pre-touch still takes its Engram buffers behind the cache.
+                kv_pending_reserve_mib = (eng->engram_store.startup_bytes(
+                    std::max(eng->max_prefill_chunk, eng->prefill_chunks.long_rows)) + 1048575u) / 1048576u;
             }
             if (eng->engram_store.any_active()) {
                 (void)eng->engram_store.init_hot_cache(
@@ -1046,7 +1050,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     kv_mib,
                     static_cast<size_t>(eff_min_free_mib),
                     engram_hard_cap_mib,
-                    /*vmm_enforce_floor=*/eng->kv_vmm_enabled,
+                    /*vmm_enforce_floor=*/true,
                     /*vmm_hard_floor_mib=*/eff_min_free_mib);
             }
 
@@ -2019,18 +2023,20 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 }
             }
 
-            // DS41_KV_VMM: Final all-rank MemAvailable floor verification after EVERY boot allocation
-            // (KV init slabs, runtime scratch, Engram cache, vision, pre-touch, CQSP-64 prewarm,
+            // Final all-rank MemAvailable floor verification, with elastic and with static KV, after EVERY boot
+            // allocation (KV init slabs, runtime scratch, Engram cache, vision, pre-touch, CQSP-64 prewarm,
             // NVMe KV staging) using the fail-stop Rank-0 coordinated TCP barrier before emitting READY!
-            if (eng->kv_vmm_enabled) {
+            {
                 size_t ready_avail_mib = 0u;
                 const bool has_ready_avail = read_proc_memavailable_mib(ready_avail_mib);
                 const bool local_floor_ok = has_ready_avail &&
                     (static_cast<uint64_t>(ready_avail_mib) >= eff_min_free_mib);
                 const uint8_t local_press = kv_vmm_local_pressure_flag(eng.get(), eff_min_free_mib);
                 const uint32_t boot_tx_id = 0xB0070001u;
+                // With static KV no vote brought the ranks together just before, so a slow one gets more time.
                 const auto boot_dl = std::chrono::steady_clock::now() +
-                                     std::chrono::milliseconds(ds41::kv_vmm::kDefaultTxTimeoutMs);
+                                     (eng->kv_vmm_enabled ? std::chrono::milliseconds(ds41::kv_vmm::kDefaultTxTimeoutMs)
+                                                          : std::chrono::milliseconds(kStartupExchangeSec * 1000));
                 bool worker_press = false;
                 bool all_floor_ok = false;
                 if (cfg->rank == 0) {
