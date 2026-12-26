@@ -1648,6 +1648,46 @@ bool Ds41Tp4Runtime::ensure_dspark_mk_int8_head(
     return true;
 }
 
+// DS41_DRAFT_VOCAB. Local to a rank: without it the drafter reads all rows, and the other ranks do not notice.
+void Ds41Tp4Runtime::init_draft_vocab() {
+    namespace dv = ds41::draft_vocab;
+    const dv::Mode mode = dv::env_mode(weights_->world_size());
+    if (mode == dv::Mode::Off) return;
+    const auto& g16_view = weights_->lmhead_g16();
+    const int shard = weights_->head_weight().rows, D_mk = dspark_mk_i8_d_mk_;
+    const char* why = !dspark_head_g16_ || !dspark_head_bf16_refine_ ? "it needs DS41_DSPARK_HEAD_G16 and DS41_DSPARK_HEAD_BF16_REFINE"
+        : !dspark_mk_int8_ready_ || dspark_mk_i8_v_local_ != shard ? "it needs the INT8 Markov table"
+        : gumbel_top8_cfg_.hybrid_toprace ? "it does not work with DS41_HYBRID_TOPRACE" : nullptr;
+    cudaError_t st = cudaSuccess;
+    if (why == nullptr) {
+        st = dvoc::build(draft_vocab_, dv::shard_rows(weights_->head_vocab_offset(), shard), g16_view.coarse,
+                         d_dspark_mk_i8_w_, d_dspark_mk_i8_sc_, owned_dspark_int8_head_.row_scale, D_mk, stream_);
+        if (st != cudaSuccess) { why = cudaGetErrorString(st); (void)cudaGetLastError(); }
+    }
+    if (why != nullptr) {
+        std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_DRAFT_VOCAB: not active, %s\n", weights_->rank(), why);
+        return;
+    }
+    draft_vocab_mode_ = mode;
+    draft_vocab_follow_.reset(cfg_.max_slots);
+    std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_DRAFT_VOCAB=%d: drafts read %d of %d rows (%zu MiB of copies)\n",
+                 weights_->rank(), static_cast<int>(mode), draft_vocab_.rows, shard,
+                 dv::Tables::bytes(draft_vocab_.rows, ds41::lmhead_g16::kRowBytes, D_mk) >> 20);
+}
+
+// True if no request of the batch has fed a token of another script lately.
+bool Ds41Tp4Runtime::draft_vocab_small(const int32_t* slot_ids, const int32_t* anchor_positions,
+                                       const ds41::SampleParams* sample_params, int B) const noexcept {
+    if (draft_vocab_.rows == 0) return false;
+    for (int b = 0; b < B; ++b) {
+        if (!draft_vocab_follow_.small_ok(slot_ids[b], anchor_positions[b])) return false;
+        if (draft_vocab_mode_ == ds41::draft_vocab::Mode::EvenSeeds && (!sample_params || (sample_params[b].seed & 1u) != 0u)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool Ds41Tp4Runtime::ensure_dspark_shortlist_scratch(int min_k, std::string* err_out) {
     if (!initialized_ || min_k <= 0) return false;
     const int alloc_k = std::max(min_k, kMaxSpecK);

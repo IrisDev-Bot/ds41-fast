@@ -1032,14 +1032,14 @@ bool Ds41Tp4Runtime::forward_tokens(
                 "attn_mhc=%.2f attn_qkv=%.2f attn_kv_idx_flash=%.2f attn_wo_ar=%.2f "
                 "ffn_mhc=%.2f router_shared=%.2f routed_moe=%.2f moe_ar=%.2f lm_head=%.2f "
                 "dspark_body=%.2f dspark_head=%.2f dspark_prep=%.2f dspark_rollout=%.2f "
-                "dspark_attn=%.2f dspark_moe=%.2f dspark_ar=%.2f dspark_host_steps=%u\n",
+                "dspark_attn=%.2f dspark_moe=%.2f dspark_ar=%.2f dspark_host_steps=%u dspark_vocab=%d\n",
                 weights_->rank(), M, graph_segments, int(t.valid), t.us(p36a::AttnMhc), t.us(p36a::AttnQkv),
                 t.us(p36a::AttnKvIdxFlash), t.us(p36a::AttnWoAr), t.us(p36a::FfnMhc),
                 t.us(p36a::RouterShared), t.us(p36a::RoutedMoe), t.us(p36a::MoeAr),
                 t.head_ns * 0.001, draft ? d.body_ms * 1000 : 0, draft ? d.head_ms * 1000 : 0,
                 draft ? d.prep_ms * 1000 : 0, draft ? d.roll_ms * 1000 : 0,
                 draft ? d.attn_ms * 1000 : 0, draft ? d.moe_ms * 1000 : 0,
-                draft ? d.ar_ms * 1000 : 0, draft ? d.host_steps : 0u);
+                draft ? d.ar_ms * 1000 : 0, draft ? d.host_steps : 0u, draft ? d.vocab_rows : 0);
             if (p38a::detail() && t.valid) {
                 p38a::Trace trace;
                 for (int l = cfg_.start_layer; l < cfg_.end_layer; ++l) trace.add(h_stage_stamps_, l);
@@ -1337,6 +1337,7 @@ bool Ds41Tp4Runtime::forward_tokens(
     last_draft_sparse_valid_ = false;
     last_draft_sparse_K_     = 0;
     last_dspark_cont_ctx_.valid = false;
+    draft_vocab_follow_.note(slot_ids, token_ids, positions, M);
     // Classify batch for official 128-token DSpark SWA KV cache auto-seeding:
     //   - `is_prefill_chunk`: prefill chunk (never speculative verify where rejected rows must not write!)
     //   - `all_slots_unique`: single-row decode or multi-slot non-spec decode (every row is committed!)

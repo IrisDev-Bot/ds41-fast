@@ -226,8 +226,10 @@ __global__ __launch_bounds__(512) void g16d_select_kernel(
 // head.weight and the row scales. Both give the same bytes. One warp reads a token in ten tiles of 512 columns:
 // token_meta() once, from kMetaLanes lanes, tile_meta() per tile on every lane, tile_lane() the 16 weights of a lane.
 using HeadBf16 = const uint4*; // [V_local, kXRow]
+struct HeadBf16Rows { HeadBf16 head; const int32_t* row_ids; }; // row i of a smaller draft vocabulary is row_ids[i] of head
 template <class Weights> constexpr int kMetaLanes = 10;
 template <> constexpr int kMetaLanes<HeadBf16> = 32;
+template <> constexpr int kMetaLanes<HeadBf16Rows> = 32;
 
 __device__ __forceinline__ p37d::Tile token_meta(const p37d::HeadView& packed, const float*, int id, int lane) {
     return packed.tiles[static_cast<uint32_t>(id) * 10u + lane];
@@ -249,6 +251,15 @@ __device__ __forceinline__ uint4 tile_lane(HeadBf16 head, int id, int tile, int 
     const uint4 a = __ldg(w), b = __ldg(w + 1);
     return make_uint4(dg::int8x4_from_bf16(a.x, a.y, inv_scale), dg::int8x4_from_bf16(a.z, a.w, inv_scale),
                       dg::int8x4_from_bf16(b.x, b.y, inv_scale), dg::int8x4_from_bf16(b.z, b.w, inv_scale));
+}
+
+struct MappedRow { float inv_scale; int row; };
+__device__ __forceinline__ MappedRow token_meta(const HeadBf16Rows& w, const float* row_scale, int id, int) {
+    return {dg::int8_inv_scale(row_scale[id]), w.row_ids[id]};
+}
+__device__ __forceinline__ MappedRow tile_meta(const MappedRow& meta, int) { return meta; }
+__device__ __forceinline__ uint4 tile_lane(const HeadBf16Rows& w, int, int tile, int lane, const MappedRow& at) {
+    return tile_lane(w.head, at.row, tile, lane, at.inv_scale);
 }
 
 // Up to 8 draft rows. One warp per token: loads, order of additions and shuffle tree of the stock
@@ -376,6 +387,7 @@ struct Head {
     const float* row_scale = nullptr;  // scale of the INT8 weights per vocabulary row
     int32_t* cand = nullptr;           // [kCandBytes]
     int vocab_local = 0;               // 0: use packed.rows (32,320 on W=4; 43,104/43,072 on W=3; 64,640 on W=2)
+    const int32_t* row_ids = nullptr;  // smaller draft vocabulary: coarse and row_scale hold only these rows of bf16
     int sms = 48;
 
     int effective_vocab() const noexcept {
@@ -384,7 +396,11 @@ struct Head {
 
     bool valid() const noexcept {
         const int vl = effective_vocab();
-        if (coarse == nullptr || row_scale == nullptr || cand == nullptr || !g16::shard_supported(vl)) return false;
+        if (coarse == nullptr || row_scale == nullptr || cand == nullptr) return false;
+        if (row_ids != nullptr) {
+            return bf16 != nullptr && (reinterpret_cast<uintptr_t>(bf16) & 15u) == 0u && vl > 0 && vl % g16::kTileRows == 0;
+        }
+        if (!g16::shard_supported(vl)) return false;
         if (bf16 != nullptr) return (reinterpret_cast<uintptr_t>(bf16) & 15u) == 0u;
         return packed.bits == 7 && static_cast<int>(packed.rows) == vl &&
                packed.cols == K && packed.tiles != nullptr && packed.low != nullptr && packed.seventh != nullptr &&
@@ -420,6 +436,11 @@ inline cudaError_t launch_shard(
     st = launch_pdl_kernel<true>(dim3(rows), dim3(512), 0, stream, g16d_select_kernel<N...>,
                                  static_cast<const float*>(Y), h.cand, cap, vocab_rows...);
     if (st != cudaSuccess) return st;
+    if constexpr (sizeof...(N) != 0) {
+        if (h.row_ids != nullptr) {
+            return launch_refine(h, HeadBf16Rows{reinterpret_cast<HeadBf16>(h.bf16), h.row_ids}, x, Y, rows, stream, cap, vocab_rows...);
+        }
+    }
     return h.bf16 != nullptr
         ? launch_refine(h, reinterpret_cast<HeadBf16>(h.bf16), x, Y, rows, stream, cap, vocab_rows...)
         : launch_refine(h, h.packed, x, Y, rows, stream, cap, vocab_rows...);
@@ -430,9 +451,10 @@ inline cudaError_t launch_shard(
 inline cudaError_t launch(const Head& h, const __nv_bfloat16* x, float* Y, int rows, cudaStream_t stream, int cap = -1) {
     if (cap < 0) cap = dg::refine_cap(rows);
     const int vl = h.effective_vocab();
-    if (!h.valid() || x == nullptr || Y == nullptr || !dg::can_launch(rows, vl, K) || cap > dg::kMaxCap || cap % 8 != 0 ||
-        (reinterpret_cast<uintptr_t>(x) & 15u) != 0u) return cudaErrorInvalidValue;
-    return vl == V ? launch_shard(h, x, Y, rows, stream, cap) : launch_shard(h, x, Y, rows, stream, cap, vl);
+    const bool all_rows = h.row_ids == nullptr;
+    if (!h.valid() || x == nullptr || Y == nullptr || !dg::can_launch(rows, all_rows ? vl : V, K) || cap > dg::kMaxCap ||
+        cap % 8 != 0 || (reinterpret_cast<uintptr_t>(x) & 15u) != 0u) return cudaErrorInvalidValue;
+    return vl == V && all_rows ? launch_shard(h, x, Y, rows, stream, cap) : launch_shard(h, x, Y, rows, stream, cap, vl);
 }
 
 } // namespace g16d

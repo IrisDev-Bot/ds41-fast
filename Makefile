@@ -708,6 +708,11 @@ $(BUILD)/test_dspark_head_g16_host: tests/test_dspark_head_g16_host.cpp include/
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 test-host: $(BUILD)/test_dspark_head_g16_host
+DRAFT_VOCAB_HEADERS := include/ds41_draft_vocab.hpp include/ds41_draft_vocab_ids.hpp $(LMHEAD_G16_HEADERS)
+$(BUILD)/test_draft_vocab_host: tests/test_draft_vocab_host.cpp $(DRAFT_VOCAB_HEADERS) | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+test-host: $(BUILD)/test_draft_vocab_host
 P41F_HEADERS := include/ds41_decode_attn_swa.hpp include/ds41_router_l2_prefetch.hpp include/ds41_decode_moe_lpt.cuh include/ds41_inline_w2_scales.hpp include/ds41_c1_decode.hpp include/ds41_decode_graph.hpp include/ds41_tp_layout.hpp include/ds41_config.h
 
 $(BUILD)/test_p41f_attn_router_host: tests/test_p41f_attn_router_host.cpp $(P41F_HEADERS) | $(BUILD)
@@ -1324,6 +1329,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_dspark_adapt_blk_host $(BUILD)/test_
 	./$(BUILD)/test_p41e_dspark_lmhead_host
 	./$(BUILD)/test_lmhead_g16_host
 	./$(BUILD)/test_dspark_head_g16_host
+	./$(BUILD)/test_draft_vocab_host
 	./$(BUILD)/test_p41f_attn_router_host
 	./$(BUILD)/test_p41a_ring_wait_host
 	./$(BUILD)/test_l2pf_windows_host
@@ -1612,6 +1618,9 @@ $(ASAN_BUILD)/test_lmhead_g16_host: tests/test_lmhead_g16_host.cpp $(LMHEAD_G16_
 $(ASAN_BUILD)/test_dspark_head_g16_host: tests/test_dspark_head_g16_host.cpp include/ds41_dspark_head_g16.hpp $(LMHEAD_G16_HEADERS) | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) $< -o $@
 
+$(ASAN_BUILD)/test_draft_vocab_host: tests/test_draft_vocab_host.cpp $(DRAFT_VOCAB_HEADERS) | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) $< -o $@
+
 $(ASAN_BUILD)/test_tp3_routing_host: $(TP3_ROUTING_HOST_DEPS) | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) $< -o $@
 
@@ -1720,6 +1729,7 @@ ASAN_BINS := \
 	$(ASAN_BUILD)/test_tp3_cyclic3_ced_host \
 	$(ASAN_BUILD)/test_lmhead_g16_host \
 	$(ASAN_BUILD)/test_dspark_head_g16_host \
+	$(ASAN_BUILD)/test_draft_vocab_host \
 	$(ASAN_BUILD)/test_kv_database_host \
 	$(ASAN_BUILD)/test_kv_nvme_l2_host \
 	$(ASAN_BUILD)/test_glp_and_embed_host \
@@ -2346,6 +2356,13 @@ $(BUILD)/test_dspark_mk_l2_gpu: tests/test_dspark_mk_l2_gpu.cu $(LIB_CUDA_HDRS) 
 	$(NVCC) $(NVCC_FLAGS) $< -o $@
 test-dspark-mk-l2-gpu: $(BUILD)/test_dspark_mk_l2_gpu
 	./$< $(DSPARK_MK_L2_ARGS)
+
+# DS41_DRAFT_VOCAB: draft head and rollout over the kept rows against all rows, bytes and time. No model needed.
+.PHONY: test-draft-vocab-gpu
+$(BUILD)/test_draft_vocab_gpu: tests/test_draft_vocab_gpu.cu $(wildcard src/runtime/*.cuh) $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $< -o $@
+test-draft-vocab-gpu: $(BUILD)/test_draft_vocab_gpu
+	./$< $(DRAFT_VOCAB_ARGS)
 
 # One node: the experts of a draft layer, old path against DS41_TP1_DSPARK_FAST_MOE, bytes and time. Then the M3 chain
 # with hybrid scales, NaN and ties at expert width 2304. No model needed, about 5 GB.

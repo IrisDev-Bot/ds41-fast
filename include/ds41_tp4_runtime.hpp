@@ -961,6 +961,7 @@ inline bool preload_mode_b_residency_from_expb(
 #include "ds41_l2pf_windows.hpp"
 #include "ds41_lmhead_g16_rt.hpp"
 #include "ds41_dspark_head_g16.hpp"
+#include "ds41_draft_vocab.hpp"
 #include "ds41_mhc_sharded.hpp"
 #include "ds41_multislot_sync.hpp"
 #include "ds41_moe_tetris.hpp"
@@ -5160,6 +5161,13 @@ private:
     const float*     d_dspark_int4_rscale_  = nullptr; // aliased from active_dspark_int8_head()->row_scale
     int              dspark_int4_v_local_   = 0;
     int              dspark_int4_hidden_    = 0;
+    // DS41_DRAFT_VOCAB: the drafter leaves out the tokens of scripts that the text does not use.
+    void init_draft_vocab();
+    bool draft_vocab_small(const int32_t* slot_ids, const int32_t* anchor_positions,
+                           const ds41::SampleParams* sample_params, int B) const noexcept;
+    ds41::draft_vocab::Tables     draft_vocab_{};
+    ds41::draft_vocab::Follow     draft_vocab_follow_;
+    ds41::draft_vocab::Mode       draft_vocab_mode_ = ds41::draft_vocab::Mode::Off;
     // Pass 20A Opt 1: L2-resident per-row symmetric INT8 Markov-256 head (~8.4 MB/rank)
     int8_t*          d_dspark_mk_i8_w_      = nullptr; // [V_local, D_mk]
     float*           d_dspark_mk_i8_sc_     = nullptr; // [V_local]
@@ -5328,6 +5336,7 @@ private:
         float         dspark_mk_scale     = 1.0f;
         const int8_t* mk_i8_w             = nullptr;
         const float*  mk_i8_sc            = nullptr;
+        bool          small_vocab         = false; // DS41_DRAFT_VOCAB: the base logits and mk_i8_* have its rows
     };
     DsparkForkContCtx last_dspark_cont_ctx_{};
 

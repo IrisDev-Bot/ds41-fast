@@ -503,6 +503,7 @@ struct DsparkStepProfile {
     double attn_ms = 0, moe_ms = 0, ar_ms = 0;
     unsigned hits = 0, captures = 0, eager = 0, chunks = 0, host_steps = 0;
     unsigned batch = 0, blk = 0, depth = 0, failures = 0;
+    int vocab_rows = 0; // rows the last draft read per scan of its head and Markov table
     // Keep the five outer stamps. Each layer adds three interior boundaries
     // and shares its end with the next layer or the existing head start.
     enum BodyMark { AttnAr, MoeStart, MoeAr, LayerEnd };
