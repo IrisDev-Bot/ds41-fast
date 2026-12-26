@@ -693,6 +693,11 @@ pub fn submit_resolving_with<T>(
             (encode.is_none() || i.features.is_some()) && (!i.patches_f32.is_empty() || i.result == ffi::DS41_IMAGE_NEEDED)
         });
         pixels_can_fit(carried).map_err(SubmitResolveError::Engine)?;
+        // An image gave its pixels to another one (`make_room` below), and now the engine does not use the prefix after all.
+        // Nothing can bring them back, so no decode or encoder job starts any more. The client can try again.
+        if images.iter().any(|i| i.result == ffi::DS41_IMAGE_NEEDED && i.patches_f32.is_empty() && i.raw.bytes.is_empty()) {
+            return Err(SubmitResolveError::Engine(ffi::DS41_ERR_OOM_FLOOR));
+        }
         // Another ask means that the reusable prefix shrank in between (the donor was evicted). Then an encoder job may need
         // the room of the images that were decoded for the last attempt, to compare them.
         if encode.is_some() && images.iter().any(|i| i.result == ffi::DS41_IMAGE_NEEDED && i.features.is_none()) {
@@ -712,13 +717,10 @@ pub fn submit_resolving_with<T>(
                 }
             }
             if img.patches_f32.is_empty() {
-                if img.raw.bytes.is_empty() {
-                    // Released above, and now the engine does not use the prefix after all: the client has to try again.
-                    return Err(SubmitResolveError::Engine(ffi::DS41_ERR_ADMISSION));
-                }
                 cache.counters.late_decodes.fetch_add(1, Ordering::Relaxed);
                 // While there is no room, images that the reused prefix holds give theirs, one at a time and the first ones
-                // first. The engine can still reuse less, and a shorter prefix holds those too.
+                // first. The engine can still reuse less, and a shorter prefix holds those too. This request then holds memory where
+                // it used to fail, so another one that needs memory meanwhile can be told to try again.
                 let mut make_room = || {
                     let next = rest.iter_mut().find(|i| i.result == ffi::DS41_IMAGE_SKIPPED && !i.patches_f32.is_empty());
                     next.map(|i| i.release_pixels()).is_some()

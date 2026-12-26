@@ -12645,7 +12645,16 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         let raw = vision::parse_data_image_url(&tagged_png_url("d-2")).unwrap();
         cache.admit(cache.source_id(&raw), vision_cache::Grid { n_vit_h: 39, n_vit_w: 39, n_llm_h: 13, n_llm_w: 13, span_tokens: 184 }, None);
         let others = vision::VisionHostReservation::try_reserve(vision::MAX_OUTSTANDING_VISION_HOST_BYTES - 2 * 39 * 39 * 588 * 4).unwrap();
-        assert_eq!(run(3, None, [2, 0, 0], "d"), Err(vision::SubmitResolveError::Engine(ffi::DS41_ERR_ADMISSION)));
+        let gone = run(3, None, [2, 0, 0], "d");
+        // With encoder jobs only the one of the third image runs: the second one still has its pixels, but the first can not come back.
+        let raw = vision::parse_data_image_url(&tagged_png_url("j-2")).unwrap();
+        cache.admit(cache.source_id(&raw), vision_cache::Grid { n_vit_h: 39, n_vit_w: 39, n_llm_h: 13, n_llm_w: 13, span_tokens: 184 }, None);
+        assert_eq!((run(3, Some(&mut encode), [2, 0, 0], "j"), jobs.take()), (gone, 1));
+        let Err(vision::SubmitResolveError::Engine(rc)) = gone else { panic!("{gone:?}") };
+        let chat = submit_error_openai(rc, &parse_anthropic_req_params(&parse_json("{}").unwrap(), 503).unwrap(), 1);
+        assert!(chat.starts_with("HTTP/1.1 503 Service Unavailable") && chat.contains("try again in a minute"), "{chat}");
+        let messages = submit_error_anthropic(rc);
+        assert!(messages.starts_with("HTTP/1.1 529 Overloaded") && messages.contains("try again in a minute"), "{messages}");
         drop(others);
         // Only as many as needed: the third one is larger than each of the others, but with the free memory one of them is enough.
         let p = vision::prepare_image_from_bytes(&tall).unwrap();
