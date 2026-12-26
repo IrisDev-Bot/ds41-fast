@@ -507,7 +507,7 @@ std::vector<Row> table() {
         {"DS41_SAMPLED_STREAM_PLAN", "1", kOn, {}, "include/ds41_c1_tree_cost_v2.hpp",
          "parse_bool(\"DS41_SAMPLED_STREAM_PLAN\", true)"},
         {"DS41_SAMPLED_SIBLING", "1", kOn, {}, "include/ds41_c1_tree_cost_v2.hpp",
-         "parse_bool(\"DS41_SAMPLED_SIBLING\", world == 1)"}, // off at two nodes
+         "parse_bool(\"DS41_SAMPLED_SIBLING\", true)"},
         {"DS41_TP2_C1_PLANNER_DEPTH", "1", kOn, [] {
              // On at two nodes only.
              return b(ds41::tp2::c1_planner_depth_from_env(2) && !ds41::tp2::c1_planner_depth_from_env(1)); }},
@@ -752,7 +752,7 @@ static void check_step_times() {
     const auto digest = [](int world) {
         return Tree::from_env(world <= 2 ? price::offload_scale_from_env(world) : price::from_env(world), world).digest_u64();
     };
-    const uint64_t want[] = {0xd285745671d13800ULL, 0x16fcda41d40ab98cULL, 0x6db4e0e01c3631aaULL, 0xa7e8257f75ec951fULL};
+    const uint64_t want[] = {0xd285745671d13800ULL, 0xb6393dee96f676c0ULL, 0x6db4e0e01c3631aaULL, 0xa7e8257f75ec951fULL};
     for (int world = 1; world <= 4; ++world) {
         if (digest(world) != want[world - 1]) fail("other step times of one stream at " + std::to_string(world) + " nodes");
     }
