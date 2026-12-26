@@ -129,7 +129,7 @@ public:
             size_t more = (end - mapped_ + page_ - 1u) / page_ * page_;
             CUmemGenericAllocationHandle h = 0u;
             if (pages_.size() == pages_.capacity() || !take_pages(layer, more, h)) return nullptr;
-            pages_.push_back({h, more, from_stock_});
+            pages_.push_back({h, more, from_stock_, layer});
             const bool on = cuMemMap(base_ + mapped_, more, 0u, h, 0u) == CUDA_SUCCESS;
             if (!on || cuMemSetAccess(base_ + mapped_, more, &access_, 1u) != CUDA_SUCCESS) {
                 if ((!on || cuMemUnmap(base_ + mapped_, more) == CUDA_SUCCESS) && cuMemRelease(h) == CUDA_SUCCESS) pages_.pop_back();
@@ -147,7 +147,17 @@ public:
         const CUdeviceptr at = reinterpret_cast<CUdeviceptr>(p);
         if (at >= base_ && at < base_ + used_) used_ = end_ = at - base_;
     }
-    const void* data() const noexcept { return reinterpret_cast<const void*>(base_); }
+    // Where the pages of each four layers are, for log_speed(). DS41_PAGE_KINDS changes the kind of the pages between two layers.
+    std::vector<page_kinds::Span> four_layers() const {
+        std::vector<page_kinds::Span> out;
+        size_t                        at = base_;
+        for (const Pages& p : pages_) {
+            if (out.empty() || out.back().layer != p.layer / 4) out.push_back({at, 0u, p.layer / 4});
+            out.back().bytes += p.bytes;
+            at += p.bytes;
+        }
+        return out;
+    }
     size_t bytes() const noexcept { return mapped_; } // memory, whole pages
     size_t used() const noexcept { return used_; }
     size_t sorted() const noexcept { // DS41_PAGE_KINDS: of used() in pages of the kind of the layer
@@ -162,7 +172,7 @@ public:
 
 private:
     static constexpr size_t kAlign = 4096u;
-    struct Pages { CUmemGenericAllocationHandle handle; size_t bytes; bool from_stock; };
+    struct Pages { CUmemGenericAllocationHandle handle; size_t bytes; bool from_stock; int layer; };
 
     // Whole pages for `bytes` bytes that a blob of `layer` is the first to reach. With DS41_PAGE_KINDS it is one page of the
     // kind of this layer, and `bytes` tells so. The handle goes back with cuMemRelease().
