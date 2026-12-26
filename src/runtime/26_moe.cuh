@@ -228,20 +228,24 @@ bool Ds41Tp4Runtime::launch_offload_router_pred(
                ds41::decode_fused::compute_binv_cosched_grid(M, w.shared_w1.rows, kHiddenSize).valid;
     };
     if (!usable(weights_->layer(next))) return true;
-    if (!check_cuda(cudaEventRecord(tp2_promo_ev_[0], stream_), "router pred fork record", err_out) ||
-        !check_cuda(cudaStreamWaitEvent(s_aux_, tp2_promo_ev_[0], 0), "router pred fork wait", err_out)) {
-        return false;
+    // In front of the resident experts the order of `stream_` joins the guess: `launched` stays false.
+    const cudaStream_t on = tp2_router_pred_.start == ds41::router_pred::Start::Front ? stream_ : s_aux_;
+    if (on == s_aux_) {
+        if (!check_cuda(cudaEventRecord(tp2_promo_ev_[0], stream_), "router pred fork record", err_out) ||
+            !check_cuda(cudaStreamWaitEvent(s_aux_, tp2_promo_ev_[0], 0), "router pred fork wait", err_out)) {
+            return false;
+        }
+        aux_stream_used_ = true;
+        launched         = true;
     }
-    aux_stream_used_ = true;
-    launched         = true;
     const auto guess = [&](int target, bool second) {
         const LayerWeights& w = weights_->layer(target);
         return check_cuda(ds41::router_pred::launch_nvme_predict_next_layer_cold(
                               d_x_norm, static_cast<const __nv_bfloat16*>(w.ffn_gate_weight.data),
                               w.ffn_gate_bias.data, w.ffn_gate_bias.dtype,
                               &tp2_slot_table_dev_->hot_slot_ptrs[target][0], d_tp2_req_seq_, tp2_doorbell_dev_,
-                              d_tp2_pred_raw_, target, M, w.shared_w1.rows, tp2_router_pred_.max_candidates, s_aux_,
-                              d_cold_shield_, second),
+                              d_tp2_pred_raw_, target, M, w.shared_w1.rows, tp2_router_pred_.max_candidates, on,
+                              d_cold_shield_, second, tp2_router_pred_.start == ds41::router_pred::Start::Fused),
                           "next-layer router pred", err_out);
     };
     if (!guess(next, false)) return false;

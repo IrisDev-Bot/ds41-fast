@@ -5985,7 +5985,7 @@ private:
     uint64_t*      d_tp2_step_id_dev_     = nullptr; // [1] cudaMalloc monotonic step_id (CUDA Graph safe!)
     uint8_t*       d_tp2_tok_cold_mask_   = nullptr; // [aligned(max_M, 4)]
     float*         d_tp2_partials_        = nullptr; // [tp2_partials_max_m_ * 6 * kHiddenSize]
-    float*         d_tp2_pred_raw_        = nullptr; // [router_pred::kMaxRows, 384] next layer's router scores
+    float*         d_tp2_pred_raw_        = nullptr; // [router_pred::kRawBytes] next layer's router scores
     int32_t*       h_tp2_pf_num_active_   = nullptr; // pinned [1]
     int32_t*       h_tp2_pf_active_exp_   = nullptr; // pinned [384]
     int32_t*       h_tp2_pf_expert_offs_  = nullptr; // pinned [385]
