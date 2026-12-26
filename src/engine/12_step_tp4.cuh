@@ -692,6 +692,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         return ds41::prefill_slice::decoder_window(slice_ced_active, slice_ced_exact_trim);
     };
     const int32_t pf_short_thresh = ds41::prefill_short_prompt_threshold(engine->batch_prefill_enabled);
+    const int32_t eff_pf_short_thresh = short_prompt_rows(engine); // up to here a prompt runs in the queue of the short ones
     const int32_t pf_max_short = max_short_prompts(engine);
     auto prefill_unfinished = [](const ActiveReq& r) noexcept {
         return !r.cancelled && !r.faulted() && !r.exact_prefix_hit_pending_sample &&
@@ -738,7 +739,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             }
             ds41::PrefillFairness fairness = engine->prefill_fairness; // a look ahead, not a turn
             const auto plan = ds41::plan_interleaved_prefill(
-                q, engine->max_prefill_chunk, pf_short_thresh, pf_max_short, &fairness, pf_order);
+                q, engine->max_prefill_chunk, eff_pf_short_thresh, pf_max_short, &fairness, pf_order);
             if (plan.empty() || plan[0].is_short) return {};
             ensure_slice_ced();
             const auto& r = engine->reqs.at(plan[0].request_id);
@@ -814,7 +815,6 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     // Credits: NVIDIA/Flare (`packed-prefill-design.md`, PR #153) & Robert Hattala (`TF_DS_PACK_PREFILL`).
     const ds41::packed_prefill::PackedShortPrefillPlanner tp2_packed_planner(slice.cfg.packed_short);
     const bool tp2_packed_short_active = packed_short_prefill(engine);
-    const int32_t eff_pf_short_thresh = short_prompt_rows(engine);
     auto pf_plan = ds41::plan_interleaved_prefill(
         pf_q, engine->max_prefill_chunk, eff_pf_short_thresh, pf_max_short, &engine->prefill_fairness,
         pf_order);
