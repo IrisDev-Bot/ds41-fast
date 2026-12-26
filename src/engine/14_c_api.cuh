@@ -3655,8 +3655,6 @@ static ds41_status_t ds41_engine_submit_internal(
                     const auto* tk = static_cast<const ds41_tokenizer_t*>(t);
                     return static_cast<int>(tk->encode(tk->ctx, text, static_cast<size_t>(len), out, static_cast<size_t>(cap)));
                 }});
-            for (const int32_t tok : r.prompt) r.edit_copy->append(tok);
-            r.edit_copy->begin_answer();
         }
         r.c1_adapt_state.reset(engine->spec_k > 0 ? engine->spec_k : 5);
         r.margin_irls.reset(static_cast<uint32_t>(r.prompt.size()), /*warm_start=*/true);

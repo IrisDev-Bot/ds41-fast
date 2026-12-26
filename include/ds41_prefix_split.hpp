@@ -32,7 +32,7 @@
 
 namespace ds41::prefix_split {
 
-inline constexpr int32_t kUserTurnToken = 128803; // starts a user turn in the prompt format of the model
+inline constexpr int32_t kUserTurnToken = kUserTokenId; // starts a user turn
 
 // DS41_PREFIX_SPLIT: only "1" turns it on, and only on one or two ranks.
 inline bool enabled_from_env(int world) noexcept {

@@ -37,6 +37,7 @@ struct Tokenizer {
     void* ctx = nullptr;
     std::string_view (*text)(void* ctx, int32_t id) = nullptr;
     int (*encode)(void* ctx, const uint8_t* s, int n, int32_t* out, int cap) = nullptr; // ids written, -1: does not fit
+    int32_t eos = kEosTokenId, user = kUserTokenId, assistant = kAssistantTokenId;
 };
 
 inline bool is_digit(uint8_t c) noexcept { return c >= '0' && c <= '9'; }
@@ -136,24 +137,22 @@ class EditCopy {
 public:
     explicit EditCopy(Tokenizer tk, Params p = {}) : tk_(tk), par_(p) {}
 
-    // The answer starts here: what stands before may be a source of values.
-    void begin_answer() { answer_ = size(); index_words(); }
-
-    void append(int32_t id) {
-        observe(id);
-        const uint32_t from = size();
-        const std::string s = bytes_of(id);
-        if (static_cast<uint8_t>(s[0]) == kEsc && std::find(special_.begin(), special_.end(), id) == special_.end()) special_.push_back(id);
-        text_.insert(text_.end(), s.begin(), s.end());
-        toks_.push_back(id);
-        begs_.push_back(from);
-        if (answer_ != UINT32_MAX) {
-            View v{*this, nullptr};
-            for (uint32_t p = from; p < size(); ++p) feed(cur_, v, p, true);
-            maybe_set_cursor();
+    // The prompt, then the tokens of the answer. They wait for catch_up(): only a request that runs alone drafts from
+    // here, and a long prompt takes a while.
+    void store_prompt(const int32_t* ids, size_t n) { toks_.assign(ids, ids + n); prompt_ = n; }
+    void store(int32_t id) { toks_.push_back(id); }
+    bool has_prompt() const noexcept { return prompt_ != SIZE_MAX; }
+    // Until it has run, propose() gives nothing.
+    void catch_up() {
+        while (true) {
+            if (begs_.size() == prompt_ && answer_ == UINT32_MAX) { answer_ = size(); index_words(); }
+            if (begs_.size() == toks_.size()) return;
+            learn(toks_[begs_.size()]);
         }
-        index_tail();
     }
+    void append(int32_t id) { store(id); catch_up(); }
+    // The answer starts here: what stands before may be a source of values.
+    void begin_answer() { prompt_ = toks_.size(); catch_up(); }
 
     const Cursor& cursor() const noexcept { return cur_; }
     uint32_t size() const noexcept { return static_cast<uint32_t>(text_.size()); }
@@ -166,11 +165,12 @@ public:
     Draft propose(int cap, const int32_t* ahead = nullptr, int n_ahead = 0) const {
         Draft d{};
         cap = std::min(cap, Draft::kMax);
-        if (cap <= 0 || !cur_.on) return d;
+        if (cap <= 0 || !cur_.on || (begs_.size() != toks_.size() && !observing_)) return d;
         Overlay ov;
         View v{*this, &ov};
         Cursor c = cur_;
         for (int i = 0; i < n_ahead; ++i) {
+            if (ahead[i] == tk_.eos) return d;
             for (const char b : bytes_of(ahead[i])) {
                 ov.text.push_back(static_cast<uint8_t>(b)); ov.why.push_back(kSure); ov.kind.push_back(kSure);
                 feed(c, v, v.size() - 1, false);
@@ -185,6 +185,21 @@ public:
     }
 
 private:
+    void learn(int32_t id) { // the next token that waits
+        observe(id);
+        const uint32_t from = size();
+        const std::string s = bytes_of(id);
+        if (static_cast<uint8_t>(s[0]) == kEsc && std::find(special_.begin(), special_.end(), id) == special_.end()) special_.push_back(id);
+        text_.insert(text_.end(), s.begin(), s.end());
+        begs_.push_back(from);
+        if (answer_ != UINT32_MAX) {
+            View v{*this, nullptr};
+            for (uint32_t p = from; p < size(); ++p) feed(cur_, v, p, true);
+            maybe_set_cursor();
+        }
+        index_tail();
+    }
+
     // A token without text (a special token of the chat format) is kEsc and three bytes with its number.
     static constexpr uint8_t kEsc = 0xFF;
     static constexpr size_t kEscLen = 4;
@@ -712,7 +727,7 @@ private:
         if (head_.empty()) head_.assign(kBuckets, -1);
         const uint32_t b = hash8(text_.data() + size() - 8);
         prev_.back() = head_[b];
-        head_[b] = static_cast<int32_t>(toks_.size()) - 1;
+        head_[b] = static_cast<int32_t>(begs_.size()) - 1;
     }
     void maybe_set_cursor() {
         if (cur_.on && cur_.lost < 24) return;
@@ -914,7 +929,7 @@ private:
     }
     void tokenize(const Overlay& ov, size_t given, const int32_t* ahead, int n_ahead, int cap, Draft& d) const {
         // Start at a token of the answer in front of which the tokenizer always splits.
-        size_t t = toks_.size();
+        size_t t = begs_.size();
         uint32_t cut = size();
         bool found = false;
         for (int back = 0; back < 24 && t > 0; ++back) {
@@ -927,11 +942,12 @@ private:
         s.insert(s.end(), ov.text.begin(), ov.text.end());
         std::vector<int32_t> ids;
         if (!encode(s, ids)) return;
-        const size_t own = toks_.size() - t, skip = own + static_cast<size_t>(n_ahead);
+        const size_t own = begs_.size() - t, skip = own + static_cast<size_t>(n_ahead);
         if (ids.size() <= skip) return;
         for (size_t i = 0; i < skip; ++i) if (ids[i] != (i < own ? toks_[t + i] : ahead[i - own])) return;
         size_t pos = head + given;
         for (size_t i = skip; i < ids.size() && d.n < cap; ++i) {
+            if (ids[i] == tk_.user || ids[i] == tk_.assistant) break; // the next message
             const bool special = s[pos] == kEsc;
             const size_t e = pos + (special ? kEscLen : tk_.text(tk_.ctx, ids[i]).size());
             if (e == pos) break;
@@ -947,6 +963,7 @@ private:
                 p = w == kInside ? par_.inside : chance(w);
             }
             d.token[d.n] = ids[i]; d.p[d.n] = p; d.why[d.n] = w; ++d.n;
+            if (ids[i] == tk_.eos) break;
             pos = e;
         }
     }
@@ -963,7 +980,7 @@ private:
     Params    par_;
     std::vector<uint8_t>  text_;
     std::vector<int32_t>  toks_;
-    std::vector<uint32_t> begs_;
+    std::vector<uint32_t> begs_; // where the tokens start in `text_`; shorter than `toks_` while some wait
     std::vector<int32_t>  special_; // the tokens without text that occurred
     std::vector<int32_t>  head_, prev_;
     std::vector<int32_t>  word_head_;
@@ -972,6 +989,7 @@ private:
     std::vector<Edit>     edits_;
     std::unordered_map<std::string, Subst> subst_;
     float    hits_[kWhys]{}, seen_[kWhys]{};
+    size_t   prompt_ = SIZE_MAX; // its tokens
     uint32_t answer_ = UINT32_MAX;
     Cursor   cur_{};
     bool     observing_ = false;
