@@ -1,17 +1,19 @@
 // tests/bench_memory_order_gpu.cu: does cudaMalloc hand out memory in the order in which it was given back? One GB10.
 //
 // Allocates like the server, one cudaMalloc after the other, and finds the kind of every page and the speed of every large
-// allocation. --sort: puts the free memory in order first, in the same process (include/ds41_sort_memory.cuh), as a server would.
+// allocation. --sort: sorts the free memory first, in the same process (include/ds41_sort_memory.cuh), as a server would.
+// each: the pages stay held and every allocation of 512 MiB or more comes from SortedMemory::malloc. ab, ba, turns: all of it is
+// given back in this order, then allocated.
 // Without it: what the processes before have left, for example tools/ds41_sort_memory.
 //
-//   bench_memory_order_gpu [--before MiB] [--between "wait:1000,read:20,pin:2,touch:2" --files DIR] [--slabs "1x9000,9x1830+4+1,..."] [--sort ab|ba|turns] [--leave GiB] [--seed N] [--csv file]
+//   bench_memory_order_gpu [--before MiB] [--between "wait:1000,read:20,pin:2,touch:2" --files DIR] [--again "..."] [--slabs "1x9000,9x1830+4+1,..."] [--sort ab|ba|turns|each] [--leave GiB] [--settle ms] [--seed N] [--csv file]
 //
 // --slabs in MiB: 1 times 9000, then ... 9 times the group 1830, 4 and 1 and so on. The default is made up after a server on one
 // Spark: weights, draft experts, scratch, held pages, then one slab of experts a layer (106 to 216 slots), all with cudaMalloc.
 // The small allocations in between are not in the server, they are there to see what they do. Leaves --leave GiB (6).
 // --before: MiB that are allocated before the sorting, like the weights of a server. Not looked at.
 // --between: what a server may do between the sorting and its large allocations, one after the other. wait: ms. read: GiB of the
-// files in DIR through the file cache. pin: GiB of pinned host memory, touch: GiB of plain host memory, both kept until the end.
+// files in DIR through the file cache. --again: the same actions at the end, the speed is measured once more after each. pin: GiB of pinned host memory, touch: GiB of plain host memory, both kept until the end.
 // Exit code: 0 measured, 1 not measured or cannot tell the kinds, 2 error, 3 one kind everywhere (no list is written then).
 
 #include "ds41_sort_memory.cuh"
@@ -38,10 +40,11 @@ static size_t read_files(const std::string& dir, size_t bytes) {
     return done;
 }
 
+constexpr size_t kLarge = size_t{512} << 20;
 struct Slab { const uint8_t* p; size_t bytes, first, pages; double gbps; };
 
 int main(int argc, char** argv) {
-    std::string slabs = "1x9000,1x3242,1x1588,6x450,1x3000,9x1830+4+1,18x2210+4+1,9x2500+4+1,3x3730+4+1", sort, csv, between, files; double leave = 6.0; int seed = 1; long before = 0;
+    std::string slabs = "1x9000,1x3242,1x1588,6x450,1x3000,9x1830+4+1,18x2210+4+1,9x2500+4+1,3x3730+4+1", sort, csv, between, files, again; double leave = 6.0; int seed = 1; long before = 0, settle = 3000;
     for (int i = 1; i + 1 < argc; i += 2) {
         if (!std::strcmp(argv[i], "--slabs")) slabs = argv[i + 1];
         else if (!std::strcmp(argv[i], "--sort")) sort = argv[i + 1];
@@ -49,11 +52,13 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--seed")) seed = std::atoi(argv[i + 1]);
         else if (!std::strcmp(argv[i], "--csv")) csv = argv[i + 1];
         else if (!std::strcmp(argv[i], "--between")) between = argv[i + 1];
+        else if (!std::strcmp(argv[i], "--again")) again = argv[i + 1];
         else if (!std::strcmp(argv[i], "--files")) files = argv[i + 1];
+        else if (!std::strcmp(argv[i], "--settle")) settle = std::atol(argv[i + 1]);
         else if (!std::strcmp(argv[i], "--before")) before = std::atol(argv[i + 1]);
         else { std::fprintf(stderr, "unknown argument %s\n", argv[i]); return 2; }
     }
-    if (!(leave >= 4.0) || (!sort.empty() && sort != "ab" && sort != "ba" && sort != "turns")) { std::fprintf(stderr, "--leave from 4, --sort ab, ba or turns\n"); return 2; }
+    if (!(leave >= 4.0) || (!sort.empty() && sort != "ab" && sort != "ba" && sort != "turns" && sort != "each")) { std::fprintf(stderr, "--leave from 4, --sort ab, ba, turns or each\n"); return 2; }
     const size_t floor_bytes = static_cast<size_t>(leave * 1073741824.0);
     std::vector<size_t> want;
     for (size_t at = 0; at < slabs.size();) {
@@ -63,57 +68,73 @@ int main(int argc, char** argv) {
         for (size_t k = x == std::string::npos ? 0 : x + 1; k < group.size();) { const size_t e = std::min(group.find('+', k), group.size()); const long mib = std::atol(group.substr(k, e - k).c_str()); if (mib < 1) { std::fprintf(stderr, "--slabs: %s\n", group.c_str()); return 2; } one.push_back(static_cast<size_t>(mib) << 20); k = e + 1; }
         for (long k = 0; k < times; ++k) want.insert(want.end(), one.begin(), one.end());
     }
+    using ds41::sort_memory::available_bytes;
     CK(cudaSetDevice(0));
-    std::printf("%zu MiB available\n", ds41::sort_memory::available_bytes() >> 20);
+    std::printf("%zu MiB available\n", available_bytes() >> 20);
     if (before > 0) {
-        if (ds41::sort_memory::available_bytes() < floor_bytes + (static_cast<size_t>(before) << 20)) { std::printf("RESULT not measured, too little memory\n"); return 1; }
+        if (available_bytes() < floor_bytes + (static_cast<size_t>(before) << 20)) { std::printf("RESULT not measured, too little memory\n"); return 1; }
         void* p = nullptr; CK(cudaMalloc(&p, static_cast<size_t>(before) << 20));
     }
+    using namespace ds41::sort_memory;
+    SortedMemory memory;
     if (!sort.empty()) {
-        using namespace ds41::sort_memory;
-        const Result r = sort_free_memory(floor_bytes, 3500.0, sort == "ab" ? Order::kOneThenTwo : sort == "ba" ? Order::kTwoThenOne : Order::kTurns);
+        const Order order = sort == "ba" ? Order::kTwoThenOne : sort == "turns" ? Order::kTurns : Order::kOneThenTwo;
+        const Result r = sort == "each" ? memory.take(floor_bytes, 3500.0) : sort_free_memory(floor_bytes, 3500.0, order);
         if (r.state != State::kSorted) { std::printf("RESULT not measured, the memory was not put in order: %s\n", r.why); return 1; }
         std::printf("sorted in this process (%s): %zu pages, %d of kind 1, %d of kind 2, taken in %.2f s, sorted in %.2f s, given back in %.2f s\n", sort.c_str(),
                     r.pages, r.sort.pages[1], r.sort.pages[2], r.take_ms * 1e-3, r.sort.ms * 1e-3, r.give_ms * 1e-3);
     }
     std::vector<std::vector<char>> touched;
-    for (size_t at = 0; at < between.size();) {
-        const size_t end = std::min(between.find(',', at), between.size()), colon = between.find(':', at);
-        if (colon == std::string::npos || colon >= end) { std::fprintf(stderr, "--between: %s\n", between.c_str()); return 2; }
-        const std::string what = between.substr(at, colon - at); const long much = std::atol(between.substr(colon + 1, end - colon - 1).c_str()); at = end + 1;
-        const auto t = std::chrono::steady_clock::now(); const size_t gib = size_t{1} << 30, bytes = static_cast<size_t>(std::max(0L, much)) * gib;
-        if ((what == "pin" || what == "touch") && ds41::sort_memory::available_bytes() < floor_bytes + bytes) { std::printf("RESULT not measured, too little memory for %s\n", what.c_str()); return 1; }
+    const auto act = [&](const std::string& item) { // "wait:1000" and so on. false: not done
+        const size_t colon = item.find(':'), gib = size_t{1} << 30;
+        const std::string what = item.substr(0, colon); const long much = colon == std::string::npos ? 0 : std::atol(item.c_str() + colon + 1);
+        const auto t = std::chrono::steady_clock::now(); const size_t bytes = static_cast<size_t>(std::max(0L, much)) * gib;
+        if ((what == "pin" || what == "touch") && available_bytes() < 4 * gib + bytes) { std::printf("RESULT not measured, too little memory for %s\n", what.c_str()); return false; }
         if (what == "wait") std::this_thread::sleep_for(std::chrono::milliseconds(much));
-        else if (what == "read") { const size_t b = read_files(files, bytes); if (b != bytes) { std::printf("RESULT not measured, only %zu MiB of files read\n", b >> 20); return 1; } }
+        else if (what == "read") { const size_t b = read_files(files, bytes); if (b != bytes) { std::printf("RESULT not measured, only %zu MiB of files read\n", b >> 20); return false; } }
         else if (what == "pin") for (long k = 0; k < much; ++k) { void* p = nullptr; CK(cudaMallocHost(&p, gib)); std::memset(p, 1, gib); }
         else if (what == "touch") for (long k = 0; k < much; ++k) touched.emplace_back(gib, char(1));
-        else { std::fprintf(stderr, "--between: %s\n", what.c_str()); return 2; }
-        std::printf("in between: %s %ld in %.2f s, %zu MiB available\n", what.c_str(), much, since(t), ds41::sort_memory::available_bytes() >> 20);
-    }
+        else { std::printf("RESULT not measured, unknown action %s\n", item.c_str()); return false; }
+        std::printf("%s in %.2f s, %zu MiB available\n", item.c_str(), since(t), available_bytes() >> 20);
+        std::fflush(stdout);
+        return true;
+    };
+    const auto split = [](const std::string& list) { std::vector<std::string> v; for (size_t at = 0; at < list.size();) { const size_t e = std::min(list.find(',', at), list.size()); v.push_back(list.substr(at, e - at)); at = e + 1; } return v; };
+    for (const std::string& item : split(between)) if (!act(item)) return 1;
     std::vector<Slab> got;
     std::vector<const uint8_t*> page;
     std::vector<int> owner;
     for (const size_t bytes : want) {
-        if (ds41::sort_memory::available_bytes() < floor_bytes + bytes) { std::printf("RESULT not measured, the memory was at its floor after %zu of %zu allocations\n", got.size(), want.size()); return 1; }
+        if (available_bytes() + memory.held_bytes() < floor_bytes + bytes) { std::printf("RESULT not measured, the memory was at its floor after %zu of %zu allocations\n", got.size(), want.size()); return 1; }
         void* p = nullptr;
-        CK(cudaMalloc(&p, bytes));
+        if (bytes >= kLarge) CK(memory.malloc(&p, bytes)); else CK(cudaMalloc(&p, bytes));
         // Whole 2 MiB pieces of the address range. Small allocations share pages and are not looked at.
         const size_t a = (reinterpret_cast<size_t>(p) + ps::kPageBytes - 1) / ps::kPageBytes, b = (reinterpret_cast<size_t>(p) + bytes) / ps::kPageBytes;
         got.push_back({static_cast<const uint8_t*>(p), bytes, page.size(), b > a ? b - a : 0, 0.0});
         for (size_t q = a; q < b; ++q) { page.push_back(reinterpret_cast<const uint8_t*>(q * ps::kPageBytes)); owner.push_back(static_cast<int>(got.size()) - 1); }
     }
+    if (memory.result().state == State::kSorted) std::printf("%zu MiB of sorted pages were left\n", memory.held_bytes() >> 20);
+    if (memory.end().state == State::kBroken) return 2;
     const size_t n = page.size();
-    std::printf("%zu allocations, %zu pages, %zu MiB available left\n", got.size(), n, ds41::sort_memory::available_bytes() >> 20);
+    std::printf("%zu allocations, %zu pages, %zu MiB available left\n", got.size(), n, available_bytes() >> 20);
+    std::this_thread::sleep_for(std::chrono::milliseconds(settle)); // the driver still cleans what was given back
     // Speed: random sets of 128 pages inside every allocation of 512 MiB or more.
     SetSpeed speed;
     std::mt19937 rng(static_cast<unsigned>(seed));
-    for (Slab& s : got) {
-        if (s.bytes < (512ull << 20)) continue;
-        std::vector<uint32_t> all(s.pages), list;
-        for (size_t i = 0; i < s.pages; ++i) all[i] = static_cast<uint32_t>(reinterpret_cast<size_t>(page[s.first + i]) / ps::kPageBytes);
-        for (int k = 0; k < 6; ++k) { std::shuffle(all.begin(), all.end(), rng); list.insert(list.end(), all.begin(), all.begin() + kSet); }
-        s.gbps = quant(speed(list), .5);
-    }
+    const auto measure = [&](const char* when) {
+        double time = 0.0, bytes = 0.0; std::vector<double> gbps;
+        for (Slab& s : got) {
+            if (s.bytes < kLarge) continue;
+            std::vector<uint32_t> all(s.pages), list;
+            for (size_t i = 0; i < s.pages; ++i) all[i] = static_cast<uint32_t>(reinterpret_cast<size_t>(page[s.first + i]) / ps::kPageBytes);
+            for (int k = 0; k < 6; ++k) { std::shuffle(all.begin(), all.end(), rng); list.insert(list.end(), all.begin(), all.begin() + kSet); }
+            s.gbps = quant(speed(list), .5);
+            gbps.push_back(s.gbps); bytes += static_cast<double>(s.bytes); time += static_cast<double>(s.bytes) / s.gbps;
+        }
+        std::printf("RESULT speed of the %zu large allocations%s: %.1f GB/s over all bytes (%.1f to %.1f)\n", gbps.size(), when, bytes / std::max(1e-9, time), quant(gbps, 0.0), quant(gbps, 1.0));
+        std::fflush(stdout);
+    };
+    measure("");
     // Kinds of all pages, wherever they lie.
     const auto start = std::chrono::steady_clock::now();
     auto elapsed = [start]() { return 1e3 * since(start); };
@@ -128,11 +149,10 @@ int main(int argc, char** argv) {
     finish(reader);
     const bool known = ok && !r.one_kind;
     std::printf("large allocations in their order, share of kind 1 in %% and GB/s:\n   ");
-    int large = 0, seen = 0, pure95 = 0, changes = 0, last = 0; double lowest = 1.0, sum = 0.0, time = 0.0, bytes = 0.0;
-    std::vector<double> gbps;
+    int large = 0, seen = 0, pure95 = 0, changes = 0, last = 0; double lowest = 1.0, sum = 0.0;
     for (const Slab& s : got) {
         if (s.gbps == 0.0) continue;
-        ++large; bytes += static_cast<double>(s.bytes); time += static_cast<double>(s.bytes) / s.gbps; gbps.push_back(s.gbps);
+        ++large;
         size_t one = 0, all = 0; for (size_t i = s.first; i < s.first + s.pages; ++i) if (kinds[i]) { ++all; one += kinds[i] == 1; }
         if (!known || all * 10 < s.pages * 9) { std::printf(" ?:%.0f", s.gbps); continue; } // kinds of less than 90 % of the pages say nothing
         const double share = static_cast<double>(one) / static_cast<double>(all), pure = std::max(share, 1.0 - share);
@@ -141,7 +161,7 @@ int main(int argc, char** argv) {
         changes += last && last != main_kind; last = main_kind;
         std::printf(" %.0f:%.0f", 100.0 * share, s.gbps);
     }
-    std::printf("\nRESULT speed of the %d large allocations: %.1f GB/s over all bytes (%.1f to %.1f)\n", large, bytes / std::max(1e-9, time), quant(gbps, 0.0), quant(gbps, 1.0));
+    std::printf("\n");
     if (!known) { std::printf("RESULT %s\n", r.one_kind ? "practically one kind everywhere" : "KINDS NOT KNOWN"); return ok ? 3 : 1; }
     size_t small = 0, main_small = 0; // smaller allocations: 512 pages in a row at a time, if 90 % of them are known
     std::vector<uint8_t> rest; for (const Slab& s : got) if (s.gbps == 0.0) rest.insert(rest.end(), kinds.begin() + static_cast<std::ptrdiff_t>(s.first), kinds.begin() + static_cast<std::ptrdiff_t>(s.first + s.pages));
@@ -166,5 +186,6 @@ int main(int argc, char** argv) {
         if (f && std::fclose(f) != 0) written = false;
         if (!written) { std::printf("%s not written\n", csv.c_str()); return 2; }
     }
+    for (const std::string& item : split(again)) { if (!act(item)) return 1; measure((" after " + item).c_str()); }
     return seen == large ? 0 : 1;
 }
