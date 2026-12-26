@@ -2206,6 +2206,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
 
 void ds41_engine_destroy(ds41_engine_t* engine) {
     if (!engine) return;
+    ds41::DownLine down(engine->cfg.rank);
     // Stop and join lazy vision idle-unload watcher FIRST (before any teardown or quarantine return).
     try {
         {
@@ -2341,6 +2342,7 @@ void ds41_engine_destroy(ds41_engine_t* engine) {
         engine->tp4_weights.release();
         engine->gpu.destroy();
         delete engine;
+        down.engine_deleted();
     } catch (...) {
         // Never allow an exception to escape the extern "C" destructor ABI.
     }
