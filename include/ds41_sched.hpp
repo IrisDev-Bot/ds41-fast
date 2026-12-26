@@ -404,7 +404,7 @@ inline int32_t next_long_chunk(int32_t remaining, int32_t chunk, const ChunkRule
     if (rule.long_rows > chunk) {
         const int32_t fewer = (remaining + rule.long_rows - 1) / rule.long_rows;
         if (fewer == 1) return remaining;
-        if (fewer < n) return std::min(rule.long_rows, (remaining / fewer + kGranule - 1) / kGranule * kGranule);
+        if (fewer < n) return std::min(rule.long_rows, ((remaining + fewer - 1) / fewer + kGranule - 1) / kGranule * kGranule);
     }
     const int32_t rest = remaining - (n - 1) * chunk;
     const int32_t even = std::min(chunk, (remaining / n + kGranule - 1) / kGranule * kGranule);

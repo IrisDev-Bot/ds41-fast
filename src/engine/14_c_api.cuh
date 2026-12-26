@@ -675,9 +675,13 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 int parsed = std::atoi(ec);
                 if (parsed >= 64 && parsed <= ds41::runtime::kMaxPrefillChunk) env_chunk = parsed;
             }
-            // The scratch buffers get room for the chunks of the long rule.
+            // The scratch buffers get room for the chunks of the long rule. DS41_PREFIX_RESUME=1 needs full chunks, and so do
+            // the pairs of DS41_TP2_PREFILL_LAYER_MAJOR.
             int32_t long_rows = ds41::prefill_long_rows(std::getenv("DS41_PREFILL_LONG_ROWS"), static_cast<int>(cfg->world_size), env_chunk);
-            if (long_rows > fcfg.max_model_len) long_rows = 0;
+            if (long_rows > fcfg.max_model_len || !eng->tp4_weights.nvme_offload_active() ||
+                eng->prefix_resume_level == ds41::prefix_resume::kLevelStrict || ds41::parse_bool_with_default(std::getenv("DS41_TP2_PREFILL_LAYER_MAJOR"), false)) {
+                long_rows = 0;
+            }
             // Enforce configured free-RAM floor when > 8192 superbatch is requested
             if (env_chunk > 8192) {
                 size_t avail_mib = 0u;
@@ -3887,7 +3891,7 @@ static uint64_t submit_shared_beginning(
         // With this prompt in the queue the internal requests that have not begun may cost more than they save.
         ps::Line line = split_line_locked(engine, drop);
         ps::Line::Prompt mine;
-        mine.cold.item = {params->request_id, P - reuse, P, 0, 0, UINT64_MAX, text_chunks(engine)};
+        mine.cold.item = {params->request_id, P - reuse, P, 0, 0, UINT64_MAX, text_chunks(engine, 1u)};
         mine.cold.alone = reuse > 0 || grammar;
         if (lead >= 0) {
             const auto& l = leaders[static_cast<size_t>(lead)];

@@ -1,6 +1,5 @@
 #pragma once
 
-#include "ds41_config.h"
 #include "ds41_prefill_w2_reuse_policy.hpp"
 #include <climits>
 #include <cstdlib>
@@ -35,7 +34,7 @@ constexpr int sized_main_blocks(int m, int n, int limit) noexcept {
 }
 
 constexpr bool split_scan(int m, bool hybrid, bool packed_p24d, bool joint_w2) noexcept {
-    return hybrid && packed_p24d && !joint_w2 && m > 0 && m <= ds41::kLongChunkRows;
+    return hybrid && packed_p24d && !joint_w2 && m > 0 && m <= 16384;
 }
 
 } // namespace ds41::p41h

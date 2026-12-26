@@ -526,7 +526,7 @@ static void test_long_chunks() {
             if (fewer == n) {
                 CHECK(rows == ds41::next_long_chunk(left, C, today));
             } else {
-                CHECK(count > 0 || rows >= C); // 32,769 rows go as 16,384 + 16,385
+                CHECK(count > 0 || rows > C); // the first one is longer than a full one
             }
             ds41::PrefillQueueItem item{7, left, total};
             item.chunks = rule;
