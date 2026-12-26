@@ -500,6 +500,7 @@ std::vector<Row> table() {
         {"DS41_TP2_PREFILL_BANK_SLOTS", "48", kValue, {}, "include/ds41_tp4_runtime.hpp", // two nodes; one node: 8
          "inline constexpr uint32_t kTwoNodePrefillBankSlots      = 48u;"},
         {"DS41_TP2_DECODE_STREAM", "1", kOn, {}, "include/ds41_tp2_split_moe.cuh", "inline constexpr bool kTp2DecodeStreamDefault = true;"},
+        {"DS41_TP2_STREAM_L2PF", "1", kOn, {}, "include/ds41_tp2_split_moe.cuh", "inline constexpr bool kTp2StreamL2pfDefault = true;"},
         {"DS41_TP2_PREFILL_LAYER_MAJOR", "0", kOptIn, {}, "include/ds41_tp2_prefill_wave_lm.cuh",
          "std::getenv(\"DS41_TP2_PREFILL_LAYER_MAJOR\"), false)"},
         {"DS41_SAMPLED_STREAM_PLAN", "1", kOn, {}, "include/ds41_c1_tree_cost_v2.hpp",
@@ -529,7 +530,6 @@ std::vector<Row> table() {
         {"DS41_TP2_EARLY_PROMOTE", "1", kOn, {}, "include/ds41_tp2_split_moe.cuh", ": world_size == 1;"}, // off at two nodes
         {"DS41_TP2_PROMO_STREAM", "1", kOn, [] { return up_to_two_nodes([](int w) { return ds41::tp2_split_moe::promo_stream_on(true, w, std::getenv("DS41_TP2_PROMO_STREAM")); }); }},
         {"DS41_TP2_COLD_BESIDE", "1", kOn, [] { return up_to_two_nodes([](int w) { return ds41::tp2_split_moe::cold_beside_on(true, w, std::getenv("DS41_TP2_COLD_BESIDE")); }); }},
-        {"DS41_TP2_PROMO_IN_WAIT", "0", kOptIn, [] { return n(ds41::tp2_split_moe::promo_in_wait_level(true, true, std::getenv("DS41_TP2_PROMO_IN_WAIT"))); }},
         {"DS41_TP2_ENGRAM_IN_WAIT", "2", kOn, [] {
              // On at one node only.
              const auto level = [](int w) { return ds41::early_work::engram_in_wait_level(w, ds41::early_work::kAll, std::getenv("DS41_TP2_ENGRAM_IN_WAIT")); };

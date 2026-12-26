@@ -735,6 +735,8 @@ static void test_wave_b2_source_wiring_invariants() {
     // DS41_TP2_DECODE_STREAM: phase A and the pipelined phase B read from registers under the same condition.
     CHECK(sp::parse_tp2_decode_stream_env(nullptr) == sp::kTp2DecodeStreamDefault && sp::parse_tp2_decode_stream_env("") == sp::kTp2DecodeStreamDefault);
     CHECK(!sp::parse_tp2_decode_stream_env("0") && sp::parse_tp2_decode_stream_env("1"));
+    CHECK(sp::parse_tp2_stream_l2pf_env(nullptr) == sp::kTp2StreamL2pfDefault && sp::parse_tp2_stream_l2pf_env("") == sp::kTp2StreamL2pfDefault);
+    CHECK(!sp::parse_tp2_stream_l2pf_env("0") && sp::parse_tp2_stream_l2pf_env("1"));
     CHECK(s26_src.find("cold_shield_cfg_.tau_at(layer_id), d_tp2_strip_ctrs_)") != std::string::npos); // the CSR step clears the words
     CHECK(s26_src.find("env_tp2_decode_stream(), d_tp2_strip_ctrs_)") != std::string::npos);
     CHECK(sp_src.find("ds41::split_strips::supports(inter_rank, M, H)", pa_pos) < pb_pos);
@@ -894,6 +896,8 @@ void test_promotion_stream_joins() {
     for (const char* reset : {"tp2_promo_in_wait_           = 0;", "tp2_engram_in_wait_          = 0;"}) {
         CHECK(init.find(reset, offload) < init.find("return ", offload));
     }
+    // This version of the held copies can lose one, so no setting turns them on.
+    CHECK(init.find("    tp2_promo_in_wait_ = 0;") != std::string::npos && init.find("getenv(\"DS41_TP2_PROMO_IN_WAIT") == std::string::npos);
     const size_t quiesce = moe.find("bool Ds41Tp4Runtime::tp2_quiesce_decode(");
     CHECK(moe.find("if (!tp2_finish_broken_pass(err_out)) return false;", quiesce) < moe.find("load_req_seq_acquire()", quiesce));
     CHECK(init.find("(tp2_promo_late_ || tp2_cold_beside_) &&") != std::string::npos);
