@@ -786,7 +786,7 @@ public:
     bool has_pending_dspark_seed() const { return false; }
     bool flush_pending_dspark_seed(std::string*) { return true; }
     void log_new_faults() {}
-    bool tp2_seeds_from(int) const { return false; }
+    void tp2_begin_seed_chunk(const int32_t*, const int32_t*, int) noexcept {}
     uint32_t lends(int l) const { return tp2_cache_dir_.layer(uint32_t(l)).lent_cap(); }
 
     struct { int max_batch_tokens = kChunk, max_slots = 4, max_model_len = kTotalMax, start_layer = 0, end_layer = kNumLayers;

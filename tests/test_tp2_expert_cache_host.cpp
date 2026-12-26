@@ -467,13 +467,14 @@ public:
     void new_chat() { recent_.fill(0u); }
 
     struct Seed { uint16_t in; int64_t worst; std::set<uint16_t> may_go; };
-    // What one seed may replace, given the experts that this plan has moved already.
+    // What one seed may replace, given the experts that this plan has moved already. `wave`: when the sweep computes an expert.
     Seed next(uint16_t in, uint32_t count, const std::map<uint16_t, uint32_t>& rows, const std::set<uint16_t>& context,
-              const std::set<uint16_t>& gone) const {
+              const std::set<uint16_t>& gone, const std::map<uint16_t, int>& wave) const {
         Seed s{in, INT64_MAX, {}};
         for (const uint16_t e : resident_) {
             const auto r = rows.find(e);
             if (gone.count(e) != 0u || (r != rows.end() && r->second >= count) || (last_[e] != 0u && last_[e] + 4u > steps_)) continue;
+            if (wave.count(e) != 0u && wave.at(e) > wave.at(in)) continue;
             const int64_t v = score(e, context);
             if (v < s.worst) { s.worst = v; s.may_go.clear(); }
             if (v == s.worst) s.may_go.insert(e);
@@ -504,7 +505,8 @@ private:
 void test_new_chat_rule_against_mirror() {
     std::printf("[Test 11] DS41_TP2_NEW_CHAT: every victim equals the mirror's...\n");
     constexpr uint32_t kAdmit = 16u;
-    for (const uint32_t cap : {129u, 228u}) {
+    uint32_t all_refused = 0u;
+    for (const uint32_t cap : {40u, 129u, 228u}) { // with 40 places the last steps protect most of them
         auto dir = std::make_unique<Tp2LayerDirectory>();
         dir->init(3u, cap, 0u, EvictionPolicy::CoRoutedNext);
         for (uint32_t s = 0u; s < cap; ++s) CHECK(dir->assign_initial(s, static_cast<uint16_t>(s), 257u + cap - s));
@@ -512,7 +514,7 @@ void test_new_chat_rule_against_mirror() {
         auto hist   = std::make_unique<PrefillRoutingHistogram>();
         TopicTraffic traffic(12u);
         LayerReservation res{};
-        uint32_t seeds = 0u, other_victims = 0u, prompts = 0u;
+        uint32_t seeds = 0u, other_victims = 0u, prompts = 0u, refused = 0u;
         bool same = true;
         for (uint32_t t = 1u; same && t <= 6000u; ++t) {
             const auto eids = traffic.next();
@@ -534,16 +536,30 @@ void test_new_chat_rule_against_mirror() {
                     if (!mirror->has(e)) want.push_back({~rows[e], e});
                 }
                 std::sort(want.begin(), want.end());
-                (void)dir->plan_post_prefill_admit(*hist, kAdmit, before);
+                // Every other prompt with the waves of a sweep: ascending ids, eight missing experts in each.
+                std::array<bool, kNumExperts>    active{};
+                std::array<int16_t, kNumExperts> wave_of{};
+                std::map<uint16_t, int>          wave;
+                for (uint32_t e = 0u, missing = 0u; e < kNumExperts; ++e) {
+                    const auto id = static_cast<uint16_t>(e);
+                    active[e]  = rows.count(id) != 0u;
+                    wave_of[e] = static_cast<int16_t>(missing / 8u);
+                    missing += active[e] && !mirror->has(id);
+                    if (prompts % 2u == 0u || !active[e]) continue;
+                    wave[id] = wave_of[e];
+                }
+                const PrefillSweepOrder  order{active.data(), wave_of.data()};
+                const PrefillSweepOrder* sweep = wave.empty() ? nullptr : &order;
+                (void)dir->plan_post_prefill_admit(*hist, kAdmit, before, sweep);
                 if (new_chat && chunk == 0u) { dir->begin_new_chat(); mirror->new_chat(); }
-                same = dir->plan_post_prefill_admit(*hist, kAdmit, plan, nullptr, new_chat);
+                same = dir->plan_post_prefill_admit(*hist, kAdmit, plan, sweep, new_chat);
                 std::set<uint16_t> context, gone;
                 for (size_t i = 0u; new_chat && i < want.size() && i < kAdmit; ++i) context.insert(want[i].second);
                 size_t at = 0u;
                 for (const auto& [neg, e] : want) {
                     if (at == kAdmit) break;
-                    const auto m = mirror->next(e, ~neg, rows, context, gone);
-                    if (m.may_go.empty()) continue;
+                    const auto m = mirror->next(e, ~neg, rows, context, gone, wave);
+                    if (m.may_go.empty()) { refused += new_chat; continue; }
                     same = same && at < plan.size() && plan[at].expert_id == e && plan[at].victim_eid >= 0 &&
                            m.may_go.count(static_cast<uint16_t>(plan[at].victim_eid)) != 0u;
                     if (!same) break;
@@ -558,11 +574,13 @@ void test_new_chat_rule_against_mirror() {
                 seeds += static_cast<uint32_t>(plan.size());
             }
         }
-        std::printf("  cap %u: %u prompts, %u experts kept, %u of them for another victim\n", cap, prompts, seeds, other_victims);
+        std::printf("  cap %u: %u prompts, %u experts kept, %u of them for another victim, %u refused\n", cap, prompts, seeds, other_victims, refused);
         CHECK(same);
         CHECK(dir->verify_invariants());
         CHECK(seeds > 100u && other_victims > 20u);
+        all_refused += refused;
     }
+    CHECK(all_refused > 100u);
 
     // The LFU has no such counts: the call changes nothing.
     auto lfu = std::make_unique<Tp2LayerDirectory>();

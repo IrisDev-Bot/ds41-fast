@@ -407,7 +407,7 @@ void Ds41Tp4Runtime::tp2_begin_seed_chunk(const int32_t* slot_ids, const int32_t
     if (!tp2_seeds_from(rows)) return;
     const bool fresh = tp2_prefill_hist_.begin_chunk(slot_ids[0], positions[0], slot_ids[rows - 1], positions[rows - 1],
                                                      static_cast<uint64_t>(rows));
-    tp2_new_chat_.begin_chunk(fresh, positions[0], tp2_alone_);
+    tp2_new_chat_.begin_chunk(fresh, positions[0], tp2_alone_, tp2_lone_id_);
 }
 
 // Makes a planned expert resident, from the slot `src` that a wave has just used. Runs behind the compute of that wave

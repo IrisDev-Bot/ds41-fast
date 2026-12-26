@@ -990,28 +990,31 @@ void test_suite_7_prefill_seed() {
         PROXY_CHECK(!ds41::tp2::parse_tp2_new_chat_env("0", 1) && !ds41::tp2::parse_tp2_new_chat_env("11", 1) && !ds41::tp2::parse_tp2_new_chat_env("on", 1));
         for (const int world : {2, 3, 4}) PROXY_CHECK(!ds41::tp2::parse_tp2_new_chat_env("1", world));
         ds41::tp2::NewChatRule r;
-        r.begin_chunk(true, 0, true);
+        r.begin_chunk(true, 0, true, 1u);
         PROXY_CHECK(!r.on() && !r.active() && !r.take_first(0u)); // off
         r.init(true);
-        r.begin_chunk(true, 0, true);
+        r.begin_chunk(true, 0, true, 2u);
         PROXY_CHECK(r.active() && r.take_first(0u) && !r.take_first(0u) && r.take_first(39u));
-        r.begin_chunk(false, 500, true); // the next chunk of the prompt: layer 7 had no sweep before
+        r.begin_chunk(false, 500, true, 2u); // the next chunk of the prompt: layer 7 had no sweep before
         PROXY_CHECK(r.active() && !r.take_first(0u) && r.take_first(7u));
         r.end(); // its answer. The next question can go on where the prompt ended
-        r.begin_chunk(false, 700, true);
+        r.begin_chunk(false, 700, true, 3u);
         PROXY_CHECK(!r.active() && !r.take_first(8u));
-        r.begin_chunk(true, 900, true); // a cached beginning
+        r.begin_chunk(true, 0, true, 4u);
+        r.begin_chunk(false, 300, true, 5u); // the same after an answer of one token or a cancelled one, without a decode pass
+        PROXY_CHECK(!r.active() && !r.take_first(9u));
+        r.begin_chunk(true, 900, true, 6u); // a cached beginning
         PROXY_CHECK(!r.active() && !r.take_first(1u));
-        r.begin_chunk(true, 0, false); // beside another request
+        r.begin_chunk(true, 0, false, 0u); // beside another request
         PROXY_CHECK(!r.active() && !r.take_first(1u));
-        r.begin_chunk(true, 0, true);
+        r.begin_chunk(true, 0, true, 7u);
         PROXY_CHECK(r.active() && r.take_first(1u));
-        r.begin_chunk(false, 500, false); // another request has come
+        r.begin_chunk(false, 500, false, 0u); // another request has come
         PROXY_CHECK(!r.active() && !r.take_first(2u));
-        r.begin_chunk(false, 900, true); // and is gone: this prompt stays with today's rule
+        r.begin_chunk(false, 900, true, 7u); // and is gone: this prompt stays with the rule of 0
         PROXY_CHECK(!r.active() && !r.take_first(2u));
         r.init(false);
-        r.begin_chunk(true, 0, true);
+        r.begin_chunk(true, 0, true, 8u);
         PROXY_CHECK(!r.active());
     }
 

@@ -583,9 +583,9 @@ struct PrefillSweepOrder {
 
 // DS41_TP2_NEW_CHAT (0, one node only): which experts leave RAM for those that the prompt of a new conversation brings.
 // The scores still hold what the last answer used, and that belongs to another text. With 1 the rule forgets these recent
-// uses, once per layer, and scores the residents by how often they were used next to the experts that come in. A prompt
-// that continues a cached one, or that runs beside another request, keeps today's rule. Residency decides where the bytes
-// of an expert are read from, never what they are.
+// uses, once per layer, and scores the residents by how often they were used next to the missing experts that the prompt
+// uses most. A prompt that continues a cached one, or that runs beside another request, keeps the rule of 0. Residency
+// decides where the bytes of an expert are read from, never what they are.
 inline bool parse_tp2_new_chat_env(const char* raw, int world_size) noexcept {
     return world_size == 1 && raw && raw[0] == '1' && raw[1] == '\0';
 }
@@ -595,15 +595,17 @@ public:
     void init(bool on) noexcept { on_ = on; end(); }
     bool on() const noexcept { return on_; }
 
-    // Before every prefill chunk. `fresh`: the chunk does not continue the last one. `alone`: no other request exists.
-    void begin_chunk(bool fresh, int32_t first_pos, bool alone) noexcept {
-        if (fresh) {
+    // Before every prefill chunk. `fresh`: the chunk does not continue the last one. `alone`: no other request exists,
+    // and `id` is this one. A second question can go on exactly where the first prompt ended, so the id counts too.
+    void begin_chunk(bool fresh, int32_t first_pos, bool alone, uint64_t id) noexcept {
+        if (fresh || id != id_) {
             active_ = on_ && first_pos == 0;
             first_  = ~0ULL;
+            id_     = id;
         }
         active_ = active_ && alone;
     }
-    // Before every decode pass: the next prompt can continue this one at the very next position.
+    // Before every decode pass.
     void end() noexcept { active_ = false; }
 
     bool active() const noexcept { return active_; }
@@ -618,6 +620,7 @@ public:
 private:
     bool     on_     = false;
     bool     active_ = false;
+    uint64_t id_     = 0ULL;
     uint64_t first_  = 0ULL; // layers without a plan for this prompt
 };
 
@@ -1301,8 +1304,8 @@ public:
     // With `sweep` the experts come from the scratch banks of that sweep while it runs, so only experts that
     // it reads qualify, and a resident that a later wave still computes with cannot be replaced.
     //
-    // With `new_chat` (DS41_TP2_NEW_CHAT) the first `max_admit` of those experts count as active when CoRouted scores the
-    // residents: the ones that are often used next to them stay longer.
+    // With `new_chat` (DS41_TP2_NEW_CHAT) the first `max_admit` of those experts, whether or not each finds a place, count
+    // as active when CoRouted scores the residents: the ones that are often used next to them stay longer.
     bool plan_post_prefill_admit(
         const PrefillRoutingHistogram& hist,
         uint32_t max_admit,

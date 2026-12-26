@@ -2790,8 +2790,8 @@ public:
     uint32_t tp2_resolved_avg_cap() const noexcept {
         return nvme_offload_active_ ? tp2_cache_dir_.residency_agreement().avg_cap : 0u;
     }
-    // Before every engine step: whether the engine holds a single request (DS41_TP2_NEW_CHAT).
-    void tp2_set_alone(bool alone) noexcept { tp2_alone_ = alone; }
+    // Before the prefill of every engine step: whether a single request is left, and which (DS41_TP2_NEW_CHAT).
+    void tp2_set_lone_request(bool alone, uint64_t id) noexcept { tp2_alone_ = alone; tp2_lone_id_ = id; }
     void tp2_set_decode_active(bool active) noexcept {
         if (!nvme_offload_active_ || active == tp2_decode_active_flag_) return;
         tp2_decode_active_flag_ = active;
@@ -5893,7 +5893,8 @@ private:
     uint64_t tp2_prefill_seed_tag_       = 0ULL;
     ds41::tp2::PrefillRoutingHistogram tp2_prefill_hist_{};
     ds41::tp2::NewChatRule tp2_new_chat_{}; // DS41_TP2_NEW_CHAT
-    bool     tp2_alone_                  = false;
+    bool     tp2_alone_                  = false; // no other request, and the id of this one
+    uint64_t tp2_lone_id_                = 0ULL;
     int      tp2_experts_fd_          = -1;
     uint64_t tp2_residency_digest_u64_ = 0ULL;
     uint64_t tp2_step_id_             = 1ULL;

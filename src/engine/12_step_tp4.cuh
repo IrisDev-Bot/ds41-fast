@@ -642,6 +642,15 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         if (!req.ignore_eos && req.last_token == ds41::kEosTokenId) return true;
         return std::find(finished_ids.begin(), finished_ids.end(), id) != finished_ids.end();
     };
+    // DS41_TP2_NEW_CHAT
+    uint64_t lone_id = 0u;
+    int live = 0;
+    for (const auto& [id, req] : engine->reqs) {
+        if (req_is_terminal(id, req)) continue;
+        lone_id = id;
+        ++live;
+    }
+    engine->tp4_runtime.tp2_set_lone_request(live == 1, live == 1 ? lone_id : 0u);
     const bool slice_policy = slice.cfg.enabled && engine->cluster.is_active();
     const bool slice_bookkeeping = slice_policy || slice.cfg.force_mask != 0u || slice.active();
     // DS41_DECODE_SHARE: on one rank the only reason to look at the running answers here.
