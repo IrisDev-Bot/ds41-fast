@@ -381,11 +381,11 @@ inline int32_t prefill_even_rows(const char* v, int world_size) noexcept {
     return rows == 1 ? kPrefillEvenRowsTp2 : std::clamp(rows, 0, 16384);
 }
 
-// DS41_PREFILL_LONG_ROWS=<rows>, unset or 0 = off, 1 takes the longest: see next_long_chunk(). Two nodes only, and only
-// with full chunks of the usual size.
+// DS41_PREFILL_LONG_ROWS=<rows>, 0 = off, unset or 1 = the longest: see next_long_chunk(). Two nodes only, and only with full
+// chunks of the usual size.
 inline int32_t prefill_long_rows(const char* v, int world_size, int32_t chunk) noexcept {
     if (world_size != 2 || chunk != 16384) return 0;
-    const int rows = v && v[0] != '\0' ? std::atoi(v) : 0;
+    const int rows = v && v[0] != '\0' ? std::atoi(v) : 1;
     const int32_t most = (rows == 1 ? kLongChunkRows : std::clamp(rows, 0, kLongChunkRows)) / 128 * 128;
     return most > chunk ? most : 0;
 }

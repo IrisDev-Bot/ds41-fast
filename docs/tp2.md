@@ -219,7 +219,7 @@ The next ones make the engine faster. None of them changes the output, and `0` t
 | :--- | :--- | :--- |
 | `DS41_TP2_CAP_PROFILE` | `routed` | Gives each place in RAM to the layer where it saves the most reads; `entropy` is the older split |
 | `DS41_TP2_EVICTION` | `corouted-next` | Keeps the experts that usually come next; `corouted` and `lfu` are the older rules |
-| `DS41_TP2_WS_LOAN` | `1` | Experts use the prompt buffers while no prompt is read, about 389 more places |
+| `DS41_TP2_WS_LOAN` | `1` | Experts use the prompt buffers while no prompt is read, about 446 more places |
 | `DS41_TP2_LOOKAHEAD_MAX` | `4` | Most experts to read ahead per layer, guessed from past requests |
 | `DS41_TP2_PREFILL_BANK_SLOTS` | `48` | Places for missing experts when several chats decode together; `8` leaves more memory for other experts |
 | `DS41_TP2_PROMO_STREAM` | `1` | Missing experts are copied to RAM while the model already runs on |
@@ -232,7 +232,7 @@ The next ones make the engine faster. None of them changes the output, and `0` t
 | `DS41_DSPARK_HEAD_G16`, `DS41_DSPARK_HEAD_BF16_REFINE` | `1` | The draft model shares the last matrix of the main model, which saves 281&nbsp;MiB per Spark |
 | `DS41_GB10_DISPLAY_CARVEOUT` | `1` | Uses the display memory of Sparks without a desktop session |
 | `DS41_PREFILL_STREAM` | `1` | The SSD keeps reading while the GPU computes a prompt |
-| `DS41_TP2_PREFILL_ONE_W2`, `DS41_ENC_CQSP64`, `DS41_CED_TAIL_ROWS`, `DS41_PREFILL_EVEN_ROWS` | on | Long prompts with fewer passes, less work and less data on the cable |
+| `DS41_TP2_PREFILL_ONE_W2`, `DS41_ENC_CQSP64`, `DS41_CED_TAIL_ROWS`, `DS41_PREFILL_EVEN_ROWS`, `DS41_PREFILL_LONG_ROWS` | on | Long prompts with fewer passes, less work and less data on the cable |
 | `DS41_TP2_PREFILL_SEED` | `1` | The most used experts of a prompt stay in RAM for its answer |
 
 [Tuning](tuning.md) has the other settings, also those that are off by default. [One and two Sparks: details](one-and-two-sparks-details.md) explains how each change works, with measurements.

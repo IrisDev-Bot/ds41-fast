@@ -539,10 +539,11 @@ static void test_long_chunks() {
     }
     CHECK(saved > 0);
     CHECK(ds41::next_long_chunk(17000, C, rule) == 17000 && ds41::next_long_chunk(34000, C, rule) == 17024);
-    for (const char* off : {static_cast<const char*>(nullptr), "", "0", "16384", "-1", "9000"}) CHECK(ds41::prefill_long_rows(off, 2, C) == 0);
+    for (const char* unset : {static_cast<const char*>(nullptr), ""}) CHECK(ds41::prefill_long_rows(unset, 2, C) == L && ds41::prefill_long_rows(unset, 2, 8192) == 0);
+    for (const char* off : {"0", "16384", "-1", "9000"}) CHECK(ds41::prefill_long_rows(off, 2, C) == 0);
     CHECK(ds41::prefill_long_rows("1", 2, C) == L && ds41::prefill_long_rows("99999", 2, C) == L);
     CHECK(ds41::prefill_long_rows("17500", 2, C) == 17408 && ds41::prefill_long_rows("1", 2, 8192) == 0);
-    for (const int world : {1, 3, 4}) CHECK(ds41::prefill_long_rows("1", world, C) == 0);
+    for (const int world : {1, 3, 4}) CHECK(ds41::prefill_long_rows("1", world, C) == 0 && ds41::prefill_long_rows(nullptr, world, C) == 0);
 }
 
 int main() {

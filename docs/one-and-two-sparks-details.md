@@ -215,7 +215,7 @@ One and two Sparks
 
 One and two Sparks · `DS41_TP2_WS_LOAN=1` · on
 
-The buffers of a 16K prefill chunk are idle while the server decodes, so they hold more experts then: about 215 on one Spark and 389 per Spark on two, with no more memory. A pass with more than 640 new tokens takes them back first, in about 50&nbsp;ms, and the most used experts stay. Same output bits.
+The buffers of a 16K prefill chunk are idle while the server decodes, so they hold more experts then: about 215 on one Spark and 446 per Spark on two, with no more memory. A pass with more than 640 new tokens takes them back first, in about 50&nbsp;ms, and the most used experts stay. Same output bits.
 
 ### Memory pages for later
 
@@ -305,6 +305,22 @@ In the second half of the model, each layer needs fewer tokens of a prompt than 
 Two Sparks · `DS41_PREFILL_EVEN_ROWS=10240` · on
 
 A prompt that would end in a short chunk is cut into even ones, for example 24K tokens into 12K + 12K instead of 16K + 8K, with the same output bits; with a last chunk of 2K to 7K tokens the time to the first token fell by 4 to 6 %, for example from 6.45 to 6.09&nbsp;s at 34,817 tokens and from 4.81 to 4.59&nbsp;s at 23,599.
+
+### One chunk less
+
+Two Sparks · `DS41_PREFILL_LONG_ROWS=18432` · on
+
+Every chunk of a prompt reads the experts again. If chunks of up to 18,432 instead of 16,384 tokens save one chunk, the prompt takes them, for example 17K + 17K for 34K tokens instead of three chunks. Same output bits. Measured at 2,200&nbsp;MHz, seconds to the first token:
+
+| New tokens | `0` | `18432` | |
+| ---: | ---: | ---: | ---: |
+| 17,004 | 3.73 | 2.91 | -22% |
+| 34,002 | 5.95 | 5.20 | -13% |
+| 36,507 | 6.22 | 5.56 | -11% |
+
+Lengths that need as many chunks as before do not change, for example 13K, 32K, 65K and 130K. Longer prompts gain less, because one chunk is a smaller part of them.
+
+The cost: a request that arrives while such a chunk runs waits for its end, on average over all moments up to 0.3&nbsp;s longer than before. As soon as another request is there, the next chunk has the usual size again.
 
 ## Prompts on one Spark
 

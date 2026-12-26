@@ -21,6 +21,7 @@ Measured at 2,200&nbsp;MHz, each change alone, so do not add them up. All are on
 - **Longer and copied drafts (`DS41_GREEDY_LONG_DRAFTS`, `DS41_EDIT_COPY`):** structured text, edits and agents +5.0% at temperature 0, code +4.6%. Prose does not change.
 - **Weights loaded while the Sparks exchange data (`DS41_GAP_L2PF`):** 1.3% less time per step on prose.
 - **First token** 5% sooner with prompts of 1.5K to 11K tokens.
+- **One chunk less for some long prompts (`DS41_PREFILL_LONG_ROWS`):** the first token of 17K, 34K and 36.5K new tokens comes 22, 13 and 11% sooner. A request that arrives while such a chunk runs waits up to 0.3&nbsp;s longer on average. [More](docs/one-and-two-sparks-details.md#one-chunk-less).
 - **Pictures over the cable (`DS41_TP2_VISION_ROCE`):** running answers wait less for a new picture when `DS41_PEERS` is a slow network.
 - **No work behind the end of an answer:** 25&nbsp;ms less per answer, 3% of a short tool call.
 
