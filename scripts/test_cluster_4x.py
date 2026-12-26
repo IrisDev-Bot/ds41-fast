@@ -149,7 +149,7 @@ class EngramShaTests(unittest.TestCase):
         """Three and four nodes load the whole pack. A node without room for it says so before anything starts."""
         (self.work / "proc").mkdir()
         (self.work / "proc/meminfo").write_text(f"MemAvailable: {102400 * 1024} kB\n")
-        for world, rest in ((3, 6000), (4, 2500)):
+        for world, rest in ((3, 6000), (4, 3000)):
             with self.subTest(world=world):
                 self.make_pack(world)
                 fits = 102400 - rest - 3072
@@ -762,7 +762,11 @@ class LauncherTests(unittest.TestCase):
         start_src = START.read_text()
         self.assertIn('\'"$REMOTE_LIB"\'', start_src)
         self.assertNotIn("/tmp/ds41_cluster_rank", start_src)
-        self.assertEqual(start_src.count("make_run_dir\nacquire_rank_lock"), 2)
+        self.assertEqual(start_src.count("make_run_dir\nacquire_rank_lock"), 1)
+        self.assertEqual(start_src.count("make_run_dir\nlock_idle_rank"), 1)
+        # The pre-flight gives the lock back while it reads the Engram files. It takes it and looks again before it compacts memory.
+        self.assertIn("lock_idle_rank() {\n  acquire_rank_lock\n  for f in \"$PID_FILE\" \"$WD_FILE\"; do\n", start_src)
+        self.assertIn("\nexec 9>&-\ncheck_engram\nlock_idle_rank\nCOMPACT_STATUS=", start_src)
 
         stop_src = STOP.read_text()
         self.assertIn('\'"$REMOTE_LIB"\'', stop_src)
