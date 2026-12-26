@@ -551,8 +551,10 @@ public:
                 rcfg.world_size = world_size;
 
                 auto link = std::make_unique<ds41::comm::DualRailRoceLink>();
-                rcfg.setup_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ds41::comm::rdma_setup_timeout_ms());
-                if (!connect_link(is_srv, rank0_ctrl_fd_, rcfg.setup_until, [&] { return link->connect(rcfg); })) {
+                // A server takes its clients one after the other, each for at most the timeout of one attempt.
+                const auto retry_until = std::chrono::steady_clock::now() +
+                    std::chrono::milliseconds(ds41::comm::rdma_setup_timeout_ms()) * (world_size - 1);
+                if (!connect_link(is_srv, rank0_ctrl_fd_, retry_until, [&] { return link->connect(rcfg); })) {
                     std::fprintf(stderr,
                         "[ds41_engine] rank=%d DualRailRoceLink pair (%d,%d) port=%d (%s:%d, devs=%s,%s gid=%d) FAILED\n",
                         rank, a, b, port, rcfg.peer_ip.c_str(), port, rail0_dev.c_str(), rail1_dev.c_str(), gid_idx);

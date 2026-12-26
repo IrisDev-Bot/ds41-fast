@@ -1,7 +1,6 @@
 #include "ds41_rdma.hpp"
 #include "ds41_ctrl_fastpath.hpp"
 
-#include <algorithm>
 #include <infiniband/verbs.h>
 #define DS41_ROCE_WITH_IBVERBS 1
 #include "ds41_roce_td_verbs.hpp"
@@ -1069,7 +1068,7 @@ bool DualRailRoceLink::connect(const DualRailConfig& cfg) {
     }
 
     const auto setup_deadline =
-        std::min(cfg.setup_until, std::chrono::steady_clock::now() + std::chrono::milliseconds(rdma_setup_timeout_ms()));
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(rdma_setup_timeout_ms());
     int sock = tcp_open(cfg, setup_deadline);
     if (sock < 0) {
         disconnect();

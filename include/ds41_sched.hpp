@@ -394,10 +394,11 @@ inline int32_t prefill_even_rows(const char* v, int world_size, bool full_only =
 
 // MiB that a start still takes after it has picked chunks of `rows`: buffers for each row, and with three and four nodes also
 // all that comes later whatever the free memory is (one and two nodes check that part themselves): first pages of the
-// context memory, drafter, packed copies, images. The Engram cache is not in it, it takes what is left.
+// context memory, drafter, packed copies, images. The Engram cache is not in it, it takes what is left. The rest is what a
+// whole start takes besides the pack (at most 10,771 and 6,454 MiB with 16,384 rows), so it is rather too high.
 inline constexpr size_t chunk_start_mib(int world_size, int32_t rows) noexcept {
     const double per_row = world_size == 1 ? 0.28 : 0.215; // one node has all 64 heads: larger Q, O and mHC buffers
-    const size_t rest    = world_size == 3 ? 5400u : world_size == 4 ? 1800u : 0u;
+    const size_t rest    = world_size == 3 ? 7200u : world_size == 4 ? 2900u : 0u;
     return static_cast<size_t>(static_cast<double>(rows) * per_row + 64.0) + rest;
 }
 

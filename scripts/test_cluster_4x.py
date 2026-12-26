@@ -42,7 +42,8 @@ case "$script" in
 esac
 """
 
-# Linux tools that the pre-flight needs, so that it also runs on macOS. sha256sum records what it reads.
+# Linux tools that the pre-flight needs, so that it also runs on macOS. sha256sum records what it reads,
+# and with LAUNCHED it writes that file for rank 1 meanwhile.
 # With FAKE_PROC, awk reads the files of that directory instead of those in /proc.
 STUBS = {
     "awk": """#!/bin/bash
@@ -72,6 +73,8 @@ for name in sys.argv[1:]:
         log.write(name + "\\n")
         try: os.fstat(9), log.write("locked\\n")
         except OSError: pass
+    if os.environ.get("LAUNCHED") and name.endswith("rank1.bin"):
+        with open(os.environ["LAUNCHED"], "w") as pid_file: pid_file.write("x\\n")
     print(hashlib.sha256(open(name, "rb").read()).hexdigest() + "  " + name)
 """,
 }
@@ -146,7 +149,7 @@ class EngramShaTests(unittest.TestCase):
         """Three and four nodes load the whole pack. A node without room for it says so before anything starts."""
         (self.work / "proc").mkdir()
         (self.work / "proc/meminfo").write_text(f"MemAvailable: {102400 * 1024} kB\n")
-        for world, rest in ((3, 8000), (4, 4000)):
+        for world, rest in ((3, 6000), (4, 2500)):
             with self.subTest(world=world):
                 self.make_pack(world)
                 fits = 102400 - rest - 3072
@@ -205,6 +208,13 @@ class EngramShaTests(unittest.TestCase):
                     errors, read = self.start()
                     self.assertEqual((list(errors), read), ([1], [table.name]))
                     self.assertIn("does not match", errors[1])
+
+    def test_launch_while_tables_are_read(self):
+        """Another start may launch in these minutes. The pre-flight then ends before it compacts the memory of a running server."""
+        self.make_pack(3)
+        errors, _ = self.start(LAUNCHED=str(self.work / "run" / "rank1.pid"))
+        self.assertEqual(list(errors), [1])
+        self.assertIn("malformed pid file", errors[1])  # as good as a running rank, which needs /proc
 
     def test_swapped_tables_are_named(self):
         for world in (4, 3):
