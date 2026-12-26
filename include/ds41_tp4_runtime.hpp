@@ -5513,6 +5513,7 @@ private:
     bool        init_dense_one_copy(std::string* err_out);
     cudaError_t dense_unpack(int layer, int group, cudaStream_t stream);
     void        dense_graph_ran() noexcept;
+    uintptr_t   dense_address(const Fp8WeightView& w, int kind) const noexcept;
     // v0.7 Native Vision: opt-in gate + one-shot embedding injection descriptor & lazy device staging buffers
     // (0 bytes allocated and 0 kernels launched on text-only servers!)
     bool                           vision_enabled_ = false;

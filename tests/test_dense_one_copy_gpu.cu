@@ -7,12 +7,16 @@
 //   rows     the packed kernels of a decode step against the kernels that a prompt of up to 48 rows takes. They must give
 //            the same bytes, or such a prompt may not use them.
 //
+// Both with the whole matrices of one node and with the half that each of two nodes reads.
 // dense8.bin holds, layer after layer, wq_b, wo_a, wo_b and shared W2, weights then scales, in the shape of one node.
-// The runtime TU is compiled into the test, so the launchers are the shipped ones.
+// The launchers are the shipped ones: the test compiles the part of the runtime that has them.
 // Exit code: 0 all bytes equal, 1 a difference, 2 a CUDA error, 3 no weights.
+#define DS41_TP4_RUNTIME_LINEAR_ONLY
 #include "../src/ds41_tp4_runtime.cu"
 
+#include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -57,6 +61,14 @@ struct Matrix {
         if (std::fread(hw.data(), 1, hw.size(), f) != hw.size() || std::fread(hs.data(), 1, hs.size(), f) != hs.size()) {
             std::fprintf(stderr, "short weights file\n"); std::exit(3);
         }
+        place();
+    }
+    void cut(const Matrix& from, int row, int col) {
+        for (int r = 0; r < rows; ++r) std::memcpy(&hw[size_t(r) * cols], &from.hw[size_t(row + r) * from.cols + col], cols);
+        for (int r = 0; r < rows / 32; ++r) std::memcpy(&hs[size_t(r) * cols / 32], &from.hs[size_t(row / 32 + r) * from.cols / 32 + col / 32], cols / 32);
+        place();
+    }
+    void place() {
         GPU(cudaMemcpy(w.p, hw.data(), hw.size(), cudaMemcpyHostToDevice));
         GPU(cudaMemcpy(sw.p, hs.data(), hs.size(), cudaMemcpyHostToDevice));
         z2b::free_z2b_tensor(z);
@@ -105,6 +117,63 @@ Bytes read(const std::vector<Out>& outs, int m) {
     return all;
 }
 
+struct Four { Matrix qb, oa, ob, w2; };
+
+int compared = 0, refused = 0;
+
+// `heads`: 64 on one node, 32 on each of two.
+void rows(int layer, int heads, const Four& f) {
+    static Buf<uint8_t> aq(size_t(MaxM) * Q), saq(aq.n / 32), ao(size_t(MaxM) * 8 * GK), sao(ao.n / 32), ab(size_t(MaxM) * 8 * OR), sab(ab.n / 32),
+                        a2(size_t(MaxM) * kMoeInterSize), sa2(a2.n / 32), om(size_t(MaxM) * 8 * OR), som(om.n / 32);
+    static Buf<BF> oq(size_t(MaxM) * 64 * kHeadDim), scratch(size_t(MaxM) * 8 * OR);
+    static Buf<uint32_t> ctr(8 * OR / 32);
+    static Buf<float> fo(size_t(MaxM) * H), freq(32);
+    static Buf<int32_t> pos(MaxM);
+    std::vector<int32_t> hp(MaxM);
+    std::vector<float> hf(32);
+    for (int i = 0; i < MaxM; ++i) hp[i] = 4711 + i;
+    for (int i = 0; i < 32; ++i) hf[i] = float(std::pow(10000., -i / 32.));
+    GPU(cudaMemcpy(pos.p, hp.data(), pos.n * 4, cudaMemcpyHostToDevice));
+    GPU(cudaMemcpy(freq.p, hf.data(), freq.n * 4, cudaMemcpyHostToDevice));
+    GPU(cudaMemsetAsync(ctr.p, 0, ctr.n * 4, s));
+    unsigned seed = 41u + 100u * unsigned(layer);
+    for (auto* b : {&aq, &ao, &ab, &a2}) fill<<<256, 256, 0, s>>>(b->p, b->n, seed += 12, false);
+    for (auto* b : {&saq, &sao, &sab, &sa2}) fill<<<256, 256, 0, s>>>(b->p, b->n, seed += 12, true);
+    const int groups = heads / 8;
+    for (const int m : kRows) {
+        const auto compare = [&](const char* name, const std::vector<Out>& outs, auto prefill, auto packed) {
+            for (const auto& o : outs) GPU(cudaMemsetAsync(o.p, 0x5a, o.row * m, s));
+            GPU(prefill());
+            const Bytes ref = read(outs, m);
+            for (const auto& o : outs) GPU(cudaMemsetAsync(o.p, 0xa5, o.row * m, s));
+            if (const cudaError_t e = packed(); e != cudaSuccess) {
+                if (e != cudaErrorNotSupported) GPU(e);
+                (void)cudaGetLastError();
+                ++refused;
+                return;
+            }
+            const Bytes got = read(outs, m);
+            size_t d = 0;
+            for (size_t i = 0; i < got.size(); ++i) d += got[i] != ref[i];
+            ++compared;
+            if (d) { ++bad; std::printf("[FAIL] %s, %d heads, layer %d, %d rows: %zu of %zu bytes differ from prefill\n", name, heads, layer, m, d, got.size()); }
+        };
+        const bool pdl = m <= 16;
+        compare("wq_b", {{oq.p, size_t(heads) * kHeadDim * 2}},
+            [&] { return ds41::prefill_attn_opt::launch_prefill_wq_b_rope_fused(aq.p, saq.p, f.qb.w.p, f.qb.sw.p, oq.p, pos.p, freq.p, m, heads * kHeadDim, Q, 0, s); },
+            [&] { return z2b::launch_z2b_rope_bf16_decode<kHeadDim>(aq.p, saq.p, f.qb.z.view, oq.p, m, pos.p, freq.p, pdl, true, s); });
+        compare("wo_a", {{om.p, size_t(groups) * OR}, {som.p, size_t(groups) * OR / 32}},
+            [&] { return ds41::prefill_attn_opt::launch_prefill_wo_a_quant(ao.p, sao.p, f.oa.w.p, f.oa.sw.p, om.p, som.p, m, OR, GK, groups, groups * GK, GK, groups * OR, OR, 0, OR, s); },
+            [&] { return z2b::launch_z2b_wo_a_fp8_decode(ao.p, sao.p, f.oa.z.view, scratch.p, ctr.p, om.p, som.p, m, OR, groups, pdl, s); });
+        compare("wo_b", {{fo.p, size_t(H) * 4}},
+            [&] { return launch_linear_fp8_prequant(ab.p, sab.p, f.ob.raw(), fo.p, false, m, H, groups * OR, 0, 0, s, 1, 0, 0, 0, 0, 0, nullptr, nullptr, false, true); },
+            [&] { z2b::Z2bDecodeLaunchConfig cfg{}; cfg.enable_pdl = pdl; return z2b::launch_linear_z2b_mxfp8_decode(ab.p, sab.p, f.ob.z.view, fo.p, m, cfg, s); });
+        compare("shared W2", {{fo.p, size_t(H) * 4}},
+            [&] { return launch_linear_fp8_prequant(a2.p, sa2.p, f.w2.raw(), fo.p, false, m, H, f.w2.cols, 0, 0, s, 1, 0, 0, 0, 0, 0, nullptr, nullptr, false, true); },
+            [&] { return z2b::launch_z2b_shared_w2_decode(a2.p, sa2.p, f.w2.z.view, fo.p, m, pdl, true, nullptr, nullptr, {}, s); });
+    }
+}
+
 int run(int argc, char** argv) {
     const char* file = nullptr;
     int copies = 8;
@@ -116,64 +185,25 @@ int run(int argc, char** argv) {
     FILE* f = file ? std::fopen(file, "rb") : nullptr;
     if (!f) { std::fprintf(stderr, "--weights <dense8.bin>\n"); return 3; }
     GPU(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
-    Matrix qb(64 * kHeadDim, Q), oa(8 * OR, GK), ob(H, 8 * OR), w2(H, kMoeInterSize);
-    Buf<uint8_t> aq(size_t(MaxM) * Q), saq(aq.n / 32), ao(size_t(MaxM) * 8 * GK), sao(ao.n / 32), ab(size_t(MaxM) * 8 * OR), sab(ab.n / 32),
-                 a2(size_t(MaxM) * kMoeInterSize), sa2(a2.n / 32), om(size_t(MaxM) * 8 * OR), som(om.n / 32);
-    Buf<BF> oq(size_t(MaxM) * 64 * kHeadDim), scratch(size_t(MaxM) * 8 * OR);
-    Buf<uint32_t> ctr(8 * OR / 32);
-    Buf<float> fo(size_t(MaxM) * H), freq(32);
-    Buf<int32_t> pos(MaxM);
-    GPU(cudaMemsetAsync(ctr.p, 0, ctr.n * 4, s));
-    std::vector<int32_t> hp(MaxM);
-    std::vector<float> hf(32);
-    for (int i = 0; i < MaxM; ++i) hp[i] = 4711 + i;
-    for (int i = 0; i < 32; ++i) hf[i] = float(std::pow(10000., -i / 32.));
-    GPU(cudaMemcpy(pos.p, hp.data(), pos.n * 4, cudaMemcpyHostToDevice));
-    GPU(cudaMemcpy(freq.p, hf.data(), freq.n * 4, cudaMemcpyHostToDevice));
-    int compared = 0, refused = 0;
+    Four whole{{64 * kHeadDim, Q}, {8 * OR, GK}, {H, 8 * OR}, {H, kMoeInterSize}};
+    Four half{{32 * kHeadDim, Q}, {4 * OR, GK}, {H, 4 * OR}, {H, kMoeInterSize / 2}};
     for (int c = 0; c < copies; ++c) {
-        for (Matrix* m : {&qb, &oa, &ob, &w2}) m->read(f);
-        unpack("wq_b", c, qb); unpack("wo_a", c, oa); unpack("wo_b", c, ob); unpack("shared W2", c, w2);
-        unsigned seed = 41u + 100u * unsigned(c);
-        for (auto* b : {&aq, &ao, &ab, &a2}) fill<<<256, 256, 0, s>>>(b->p, b->n, seed += 12, false);
-        for (auto* b : {&saq, &sao, &sab, &sa2}) fill<<<256, 256, 0, s>>>(b->p, b->n, seed += 12, true);
-        for (const int m : kRows) {
-            const auto compare = [&](const char* name, const std::vector<Out>& outs, auto prefill, auto packed) {
-                for (const auto& o : outs) GPU(cudaMemsetAsync(o.p, 0x5a, o.row * m, s));
-                GPU(prefill());
-                const Bytes ref = read(outs, m);
-                for (const auto& o : outs) GPU(cudaMemsetAsync(o.p, 0xa5, o.row * m, s));
-                if (const cudaError_t e = packed(); e != cudaSuccess) {
-                    if (e != cudaErrorNotSupported) GPU(e);
-                    (void)cudaGetLastError();
-                    ++refused;
-                    return;
-                }
-                const Bytes got = read(outs, m);
-                size_t d = 0;
-                for (size_t i = 0; i < got.size(); ++i) d += got[i] != ref[i];
-                ++compared;
-                if (d) { ++bad; std::printf("[FAIL] %s copy %d, %d rows: %zu of %zu bytes differ from prefill\n", name, c, m, d, got.size()); }
-            };
-            const bool pdl = m <= 16;
-            compare("wq_b", {{oq.p, size_t(64) * kHeadDim * 2}},
-                [&] { return ds41::prefill_attn_opt::launch_prefill_wq_b_rope_fused(aq.p, saq.p, qb.w.p, qb.sw.p, oq.p, pos.p, freq.p, m, 64 * kHeadDim, Q, 0, s); },
-                [&] { return z2b::launch_z2b_rope_bf16_decode<kHeadDim>(aq.p, saq.p, qb.z.view, oq.p, m, pos.p, freq.p, pdl, true, s); });
-            compare("wo_a", {{om.p, size_t(8) * OR}, {som.p, size_t(8) * OR / 32}},
-                [&] { return ds41::prefill_attn_opt::launch_prefill_wo_a_quant(ao.p, sao.p, oa.w.p, oa.sw.p, om.p, som.p, m, OR, GK, 8, 8 * GK, GK, 8 * OR, OR, 0, OR, s); },
-                [&] { return z2b::launch_z2b_wo_a_fp8_decode(ao.p, sao.p, oa.z.view, scratch.p, ctr.p, om.p, som.p, m, OR, 8, pdl, s); });
-            compare("wo_b", {{fo.p, size_t(H) * 4}},
-                [&] { return launch_linear_fp8_prequant(ab.p, sab.p, ob.raw(), fo.p, false, m, H, 8 * OR, 0, 0, s, 1, 0, 0, 0, 0, 0, nullptr, nullptr, false, true); },
-                [&] { z2b::Z2bDecodeLaunchConfig cfg{}; cfg.enable_pdl = pdl; return z2b::launch_linear_z2b_mxfp8_decode(ab.p, sab.p, ob.z.view, fo.p, m, cfg, s); });
-            compare("shared W2", {{fo.p, size_t(H) * 4}},
-                [&] { return launch_linear_fp8_prequant(a2.p, sa2.p, w2.raw(), fo.p, false, m, H, kMoeInterSize, 0, 0, s, 1, 0, 0, 0, 0, 0, nullptr, nullptr, false, true); },
-                [&] { return z2b::launch_z2b_shared_w2_decode(a2.p, sa2.p, w2.z.view, fo.p, m, pdl, true, nullptr, nullptr, {}, s); });
+        for (Matrix* m : {&whole.qb, &whole.oa, &whole.ob, &whole.w2}) m->read(f);
+        const int n = c & 1; // the half of node n
+        half.qb.cut(whole.qb, n * half.qb.rows, 0);
+        half.oa.cut(whole.oa, n * half.oa.rows, 0);
+        half.ob.cut(whole.ob, 0, n * half.ob.cols);
+        half.w2.cut(whole.w2, 0, n * half.w2.cols);
+        for (const Four* x : {&whole, &half}) {
+            unpack("wq_b", c, x->qb); unpack("wo_a", c, x->oa); unpack("wo_b", c, x->ob); unpack("shared W2", c, x->w2);
         }
+        rows(c, 64, whole);
+        rows(c, 32, half);
         std::printf("layer %d of %d done, %d differences so far\n", c + 1, copies, bad);
         std::fflush(stdout);
     }
     std::fclose(f);
-    std::printf("%s: %d matrices unpacked in 3 ways, %d comparisons with the prefill kernels, %d refused\n", bad ? "FAIL" : "PASS", copies * 4, compared, refused);
+    std::printf("%s: %d matrices unpacked in 3 ways, %d comparisons with the prefill kernels, %d refused\n", bad ? "FAIL" : "PASS", copies * 8, compared, refused);
     return bad ? 1 : 0;
 }
 } // namespace ds41::runtime::one_copy_test

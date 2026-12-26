@@ -113,6 +113,9 @@ namespace {
 #include "runtime/05b_glp_fused.cuh"
 #include "runtime/06_norm_rope_quant.cuh"
 #include "runtime/07_linear_mxfp8.cuh"
+#if defined(DS41_TP4_RUNTIME_LINEAR_ONLY) // tests/test_dense_one_copy_gpu.cu ends here, the whole file compiles for 20 minutes
+} // namespace
+#else
 #include "runtime/08_linear_bf16.cuh"
 #include "runtime/09_engram_csa2_kv.cuh"
 #include "runtime/10_csa2_indexer.cuh"
@@ -155,5 +158,6 @@ namespace {
 #include "runtime/35b_l20_ckpt.cuh"
 #include "runtime/36_debug.cuh"
 #include "runtime/37_early_work.cuh"
+#endif
 #undef DS41_TP4_RUNTIME_TU
 } // namespace ds41::runtime

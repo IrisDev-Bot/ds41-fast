@@ -439,7 +439,7 @@ bool Ds41Tp4Runtime::agree_tp2_one_w2(std::string* err_out) {
                     true, ds41::prefill_p24a::env_w2_p24a_fused_shared(), !w.shared_replicated,
                     ds41::prefill_p16b::env_prefill_inband_shared_w2(), false, 0, max_rows, kHiddenSize, w.shared_w1.rows,
                     w.shared_w2.rows, w.shared_w2.cols, reinterpret_cast<uintptr_t>(d_shared_act_fp8_),
-                    reinterpret_cast<uintptr_t>(d_shared_act_sc_), reinterpret_cast<uintptr_t>(w.shared_w2.weight),
+                    reinterpret_cast<uintptr_t>(d_shared_act_sc_), dense_address(w.shared_w2, ds41::dense_one::kSharedW2),
                     reinterpret_cast<uintptr_t>(w.shared_w2.scale), nvme_spec().inter_per_rank) ||
                 ((reinterpret_cast<uintptr_t>(w.shared_w1.weight) | reinterpret_cast<uintptr_t>(w.shared_w3.weight)) & 15u) != 0u) {
                 return false;

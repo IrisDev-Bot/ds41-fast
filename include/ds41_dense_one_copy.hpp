@@ -12,7 +12,8 @@
 //            (Ds41Tp4Runtime::DenseRaw). That unpacks the layer if the buffer holds another one, and sets the pointers
 //            until the kernels are launched. Who forgets to ask reads address 0 and stops, never another layer.
 //   order    BufferOwner says who has to wait for whom. Attention and shared expert have a part of the buffer each.
-//
+//   halves   With two nodes decode reads the half of its own heads. In the encoder layers prefill needs both halves, so each
+//            half is packed on its own.
 //   short    A prompt of up to 48 rows uses the packed kernels of decode for these four matrices and unpacks nothing. They
 //            give the same bytes as its own kernels (tests/test_dense_one_copy_gpu.cu).
 //
@@ -58,7 +59,7 @@ struct Decision {
 // NVMe expert offload, and one buffer would not be enough for it.
 inline constexpr Decision decide(int world_size, bool nvme_offload, const char* env) noexcept {
     if (!parse_bool_with_default(env, kDefaultOn)) return {};
-    if (world_size != 1) return {false, "applies to one node only"};
+    if (world_size < 1 || world_size > 2) return {false, "applies to one and two nodes only"};
     if (!nvme_offload) return {false, "needs the experts on the drive"};
     return {true, nullptr};
 }

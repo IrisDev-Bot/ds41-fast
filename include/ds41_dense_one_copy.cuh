@@ -11,7 +11,7 @@ namespace ds41::dense_one {
 
 // The decoder of the check at the start (z2b_verify_roundtrip_gpu_kernel) with a store in place of the comparison. One
 // block writes 8 rows, warp g one of the four groups of panels. `stride`: bytes from one row of `out` to the next.
-inline __global__ __launch_bounds__(128) void unpack_kernel(z2b::Z2bView W, uint8_t* __restrict__ out, uint32_t stride) {
+__global__ __launch_bounds__(128) void unpack_kernel(z2b::Z2bView W, uint8_t* __restrict__ out, uint32_t stride) {
     using namespace z2b;
     __shared__ uint32_t sm_ring[kGroupsPerRowTile][kRingWords];
     const uint32_t warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u, r = lane >> 2u, t = lane & 3u;
@@ -50,12 +50,13 @@ inline cudaError_t launch_unpack(const z2b::Z2bView& w, uint8_t* out, uint32_t s
     return cudaPeekAtLastError();
 }
 
-// Adds the number of 16-byte words of `a` and `b` that differ.
-inline __global__ void count_differences_kernel(const uint4* a, const uint4* b, uint64_t words, uint32_t* count) {
+// Adds the number of 16-byte words that differ. `b` has no gaps, `a` has `stride` words from one row to the next.
+__global__ void count_differences_kernel(const uint4* a, uint32_t stride, const uint4* b, uint32_t row_words, uint32_t rows, uint32_t* count) {
+    const uint64_t words = static_cast<uint64_t>(rows) * row_words;
     uint32_t n = 0u;
     for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < words;
          i += static_cast<uint64_t>(gridDim.x) * blockDim.x) {
-        const uint4 x = a[i], y = b[i];
+        const uint4 x = a[i / row_words * stride + i % row_words], y = b[i];
         n += ((x.x ^ y.x) | (x.y ^ y.y) | (x.z ^ y.z) | (x.w ^ y.w)) != 0u;
     }
     if (n != 0u) atomicAdd(count, n);

@@ -7,7 +7,15 @@ struct Ds41Tp4Runtime::DenseOneCopy {
     ds41::dense_one::HostStore* store = nullptr;
     ds41::dense_one::Layout     layout{};
     uint8_t*                    buffer = nullptr;
-    std::array<std::array<ds41::z2b::Z2bView, ds41::dense_one::kKinds>, kNumLayers> packed{}; // N == 0: raw on the GPU
+    // One node packs a matrix as one block. Two nodes pack the halves of an encoder layer on their own, so that decode
+    // reads the blob of its half. Prefill needs both.
+    struct Packed {
+        struct Block { ds41::z2b::Z2bView view{}; uint64_t at = 0u; };
+        std::array<Block, 2> block{};
+        int                  n = 0;          // 0: raw on the GPU
+        uint32_t             row_bytes = 0u; // of the raw matrix
+    };
+    std::array<std::array<Packed, ds41::dense_one::kKinds>, kNumLayers> packed{};
     std::vector<void*>          raw; // matrices that no packed kernel reads
     struct Part {
         ds41::dense_one::BufferOwner owner;
@@ -27,12 +35,12 @@ struct Ds41Tp4Runtime::DenseOneCopy {
         if (buffer) (void)cudaFree(buffer);
     }
     uint8_t* place(int kind) const noexcept { return buffer + layout.at[static_cast<size_t>(kind)]; }
-    const ds41::z2b::Z2bView& view(int layer, int kind) const noexcept {
+    const Packed& matrix(int layer, int kind) const noexcept {
         return packed[static_cast<size_t>(layer)][static_cast<size_t>(kind)];
     }
     void show(int layer, int group, bool on) noexcept {
         for (int k = 0; k < ds41::dense_one::kKinds; ++k) {
-            if (ds41::dense_one::group_of(k) == group && view(layer, k).N != 0u) store->point(layer, k, on ? place(k) : nullptr);
+            if (ds41::dense_one::group_of(k) == group && matrix(layer, k).n != 0) store->point(layer, k, on ? place(k) : nullptr);
         }
     }
     // For the warm-up at the start, which reads addresses of all layers at once and whatever bytes are there.
@@ -55,15 +63,23 @@ cudaError_t Ds41Tp4Runtime::dense_unpack(int layer, int group, cudaStream_t stre
     if (s.wait_readers) st = cudaStreamWaitEvent(stream, p.read, 0);
     if (st == cudaSuccess && s.wait_unpack) st = cudaStreamWaitEvent(stream, p.unpacked, 0);
     if (st == cudaSuccess && s.unpack) {
-        for (int k = 0; k < ds41::dense_one::kKinds && st == cudaSuccess; ++k) {
-            const auto& w = d.view(layer, k);
-            if (ds41::dense_one::group_of(k) == group && w.N != 0u) st = ds41::dense_one::launch_unpack(w, d.place(k), w.K, stream);
+        for (int k = 0; k < ds41::dense_one::kKinds; ++k) {
+            if (ds41::dense_one::group_of(k) != group) continue;
+            const auto& w = d.matrix(layer, k);
+            for (int i = 0; i < w.n && st == cudaSuccess; ++i) {
+                st = ds41::dense_one::launch_unpack(w.block[static_cast<size_t>(i)].view, d.place(k) + w.block[static_cast<size_t>(i)].at, w.row_bytes, stream);
+            }
         }
         ++d.unpacks;
         if (st == cudaSuccess && !recording) st = cudaEventRecord(p.unpacked, stream);
     }
     if (st != cudaSuccess) p.owner.forget(stream);
     return st;
+}
+
+// The address that a pass will read the matrix at, for a choice that is made before.
+uintptr_t Ds41Tp4Runtime::dense_address(const Fp8WeightView& w, int kind) const noexcept {
+    return w.packed_only ? reinterpret_cast<uintptr_t>(dense_one_->place(kind)) : reinterpret_cast<uintptr_t>(static_cast<const uint8_t*>(w.weight));
 }
 
 // The raw weights of one sublayer, from need() until the end of the scope. The scope ends when the kernels are launched.
@@ -145,25 +161,32 @@ bool Ds41Tp4Runtime::init_dense_one_copy(std::string* err_out) {
             return k == Z2bMatrixKind::WqB ? one::kWqB : k == Z2bMatrixKind::WoA ? one::kWoA :
                    k == Z2bMatrixKind::WoB ? one::kWoB : k == Z2bMatrixKind::SharedW2 ? one::kSharedW2 : -1;
         }
-        const uint8_t* raw(int layer, Z2bMatrixKind kind) const noexcept override {
+        Raw raw(int layer, Z2bMatrixKind kind) const noexcept override {
             const auto* m = d.store->find(layer, kind_of(kind));
-            return m ? m->raw : nullptr;
+            return m ? Raw{m->raw, static_cast<uint32_t>(m->block.rows), static_cast<uint32_t>(m->block.cols)} : Raw{};
         }
-        bool packed(int layer, Z2bMatrixKind kind, const ds41::z2b::Z2bView& view, const uint8_t* d_raw, cudaStream_t stream) noexcept override {
-            const int      k     = kind_of(kind);
-            const auto*    m     = d.store->find(layer, k);
-            const uint64_t bytes = static_cast<uint64_t>(view.N) * view.K;
+        bool packed(int layer, Z2bMatrixKind kind, uint64_t at, const ds41::z2b::Z2bView& view, const uint8_t* d_raw, cudaStream_t stream) noexcept override {
+            const int   k = kind_of(kind);
+            const auto* m = d.store->find(layer, k);
+            if (!m) return false;
+            auto&          p     = d.packed[static_cast<size_t>(layer)][static_cast<size_t>(k)];
+            const uint32_t row   = static_cast<uint32_t>(m->block.cols);
+            uint8_t* const out   = d.place(k) + at;
             uint32_t       bad   = 1u;
-            if (!m || m->bytes() != bytes || m->block.cols != view.K ||
-                one::launch_unpack(view, d.place(k), view.K, stream) != cudaSuccess ||
+            if (p.n == 2 || at + static_cast<uint64_t>(view.N - 1u) * row + view.K > m->bytes() ||
+                one::launch_unpack(view, out, row, stream) != cudaSuccess ||
                 cudaMemsetAsync(count, 0, sizeof(uint32_t), stream) != cudaSuccess) return false;
-            one::count_differences_kernel<<<1024, 256, 0, stream>>>(reinterpret_cast<const uint4*>(d_raw),
-                reinterpret_cast<const uint4*>(d.place(k)), bytes / sizeof(uint4), count);
+            one::count_differences_kernel<<<1024, 256, 0, stream>>>(reinterpret_cast<const uint4*>(out), row / 16u,
+                reinterpret_cast<const uint4*>(d_raw), view.K / 16u, view.N, count);
             if (cudaGetLastError() != cudaSuccess || cudaMemcpyAsync(&bad, count, sizeof(bad), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
                 cudaStreamSynchronize(stream) != cudaSuccess || bad != 0u) return false;
-            d.packed[static_cast<size_t>(layer)][static_cast<size_t>(k)] = view;
+            p.block[static_cast<size_t>(p.n++)] = {view, at};
+            p.row_bytes = row;
+            uint64_t have = 0u;
+            for (const auto& b : p.block) have += static_cast<uint64_t>(b.view.N) * b.view.K;
+            if (have < m->bytes()) return true; // the other half comes next
             d.store->free_raw(layer, k);
-            raw_bytes += bytes;
+            raw_bytes += have;
             ++matrices;
             return true;
         }
@@ -190,6 +213,7 @@ bool Ds41Tp4Runtime::init_dense_one_copy(std::string* err_out) {
         for (int k = 0; k < one::kKinds; ++k) {
             const auto* m = d.store->find(L, k);
             if (!m || !m->raw) continue;
+            d.packed[static_cast<size_t>(L)][static_cast<size_t>(k)] = {}; // also if only one half is packed
             void* p = nullptr;
             if (!check_cuda(cudaMalloc(&p, m->bytes()), "dense raw", err_out)) return false;
             d.raw.push_back(p);
