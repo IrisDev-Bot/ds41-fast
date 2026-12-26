@@ -11,6 +11,7 @@ Offline verification, benchmarking, calibration, and training utilities for `ds4
 | `tools/build_corpus_suffix_p28b.py` | Builds and cross-validates read-only corpus suffix trees (`DS41CSUF` v1) from `.trc2` traces or `.jsonl` token streams. |
 | `tools/calibrate_dspark_proposal.py` | Stdlib-only sweep and live-evaluation harness for DSpark block-verify proposal parameters. |
 | `tools/check_prefix_parity.py` | Compares answers after prefix reuse (edited tails for `DS41_L20_CKPT`, short follow-up turns for `DS41_PREFIX_MICRO_CONT`) with cold prefills on a running server, and with `--compare-logs` the `DS41_PREFIX_DIGEST=1` hashes of every rank. |
+| `tools/fit_draft_sibling.py` | Fits the four numbers of `DS41_SAMPLED_SIBLING` from `DS41_SPEC_TRACE` recordings or a table, and shows how well they predict. Needs `numpy`. |
 | `tools/fit_layer_budgets.cpp` | Derives the table of `DS41_TP2_CAP_PROFILE=routed` again from `tools/layer_budgets/miss_curves.csv`: missing experts per decode step and layer for each number of places in RAM, from recorded decode steps of 14 own prompts. Counts only, no text. |
 | `tools/golden_teacher_1214.py` | Single-Spark out-of-core PyTorch 40-layer reference forward pass, router `U(M)` profiler, and trace exporter against the official checkpoint. |
 | `tools/make_encoding_golden.py` | Generates `front/testdata/encoding1214_golden.jsonl` from the official DeepSeek-V4.1 checkpoint encoder and tokenizer. |

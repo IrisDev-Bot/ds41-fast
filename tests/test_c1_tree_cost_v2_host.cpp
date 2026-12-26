@@ -713,10 +713,13 @@ void test_three_rank_stream_prices() {
     for (const bool greedy : {false, true}) {
         for (const int live : {1, 5}) assert(c.for_step(-1.0, live, 1, greedy).digest_u64() == c.digest_u64());
     }
-    // Fingerprints from before the change: one and two ranks with offload, and four.
+    // Fingerprints from before the change: one and two ranks with offload, and four. Without DS41_SAMPLED_SIBLING, which is
+    // newer and on by default at one rank.
+    setenv("DS41_SAMPLED_SIBLING", "0", 1);
     assert(TreeCostV2Config::from_env(tp3::offload_scale_from_env(1), 1).digest_u64() == 0x3b6e60031dad9eccULL);
     assert(TreeCostV2Config::from_env(tp3::offload_scale_from_env(2), 2).digest_u64() == 0x16fcda41d40ab98cULL);
     assert(TreeCostV2Config::from_env(tp3::from_env(4), 4).digest_u64() == 0xa7e8257f75ec951fULL);
+    unsetenv("DS41_SAMPLED_SIBLING");
 
     setenv("DS41_C1_TREE_COST_V2_MS", "24,27,30,33,36,39,42,45,48", 1);
     setenv("DS41_C1_TREE_V2_SIBLING_MS", "2.1", 1);
