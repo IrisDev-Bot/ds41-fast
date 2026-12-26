@@ -762,6 +762,7 @@ test-host: $(BUILD)/test_first_token_host
 
 PREFILL_SLICE_HOST_DEPS := \
 	tests/test_prefill_slice_host.cpp \
+	$(BUILD)/gen/next_chunk_host.inc \
 	include/ds41_prefill_slice.hpp \
 	include/ds41_config.h \
 	include/ds41_prefill_pingpong.hpp \
@@ -778,8 +779,13 @@ PREFILL_SLICE_HOST_DEPS := \
 	include/ds41_c1_decode.hpp \
 	include/ds41_startup_agree.hpp
 
+# The look ahead of the scheduler, compiled against a stand-in for the engine.
+$(BUILD)/gen/next_chunk_host.inc: src/engine/12_step_tp4.cuh
+	@mkdir -p $(BUILD)/gen
+	awk '/^    auto next_chunk = \[&\]\(\) -> psl::Chunk \{/ { on = 1 } on { print } on && /^    \};/ { exit }' $< > $@.tmp && grep -q 'plan_interleaved_prefill' $@.tmp && mv $@.tmp $@
+
 $(BUILD)/test_prefill_slice_host: $(PREFILL_SLICE_HOST_DEPS) | $(BUILD)
-	$(CXX) $(CXXFLAGS) $< -o $@
+	$(CXX) $(CXXFLAGS) -I$(BUILD)/gen $< -o $@
 
 test-host: $(BUILD)/test_prefill_slice_host
 
@@ -1539,7 +1545,7 @@ $(ASAN_BUILD)/test_numeric_guard_host: $(NUMERIC_GUARD_DEPS) | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) $< -o $@
 
 $(ASAN_BUILD)/test_prefill_slice_host: $(PREFILL_SLICE_HOST_DEPS) | $(ASAN_BUILD)
-	$(CXX) $(ASAN_FLAGS) tests/test_prefill_slice_host.cpp -o $@
+	$(CXX) $(ASAN_FLAGS) -I$(BUILD)/gen tests/test_prefill_slice_host.cpp -o $@
 
 $(ASAN_BUILD)/test_prefill_srtf_host: $(PREFILL_SRTF_HOST_DEPS) | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) $< -o $@
