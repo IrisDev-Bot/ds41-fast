@@ -15,6 +15,11 @@
 namespace ps = ds41::page_sort;
 constexpr int kSet = 128;
 
+// The GPU failed or does not answer: end at once, nothing may be unmapped or freed any more, not even by a destructor.
+[[noreturn]] inline void give_up(const char* why) { std::printf("%s\nFAIL\n", why); std::fflush(nullptr); std::_Exit(2); }
+// Ends the use of a reader before its results count.
+inline void finish(ps::GpuReader& reader) { reader.close(); if (reader.error() != cudaSuccess || reader.broken()) give_up(cudaGetErrorString(reader.error())); }
+
 // Reads `units` (a power of two) pages, 4 KiB rows in mixed order over all of them. at: address / 2 MiB. After agent `scales`,
 // tests/bench_memory_units_gpu.cu: not the kernel of the sorting, so it can judge it.
 __global__ void read_units(const uint32_t* at, uint32_t units, uint32_t* sink) {

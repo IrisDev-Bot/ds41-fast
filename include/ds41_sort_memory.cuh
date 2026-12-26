@@ -63,6 +63,7 @@ public:
     const char* take(size_t most, size_t floor, double limit_ms) {
         const char* const no = "the driver did not give the pages";
         const auto start = std::chrono::steady_clock::now();
+        const auto late = [&]() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() > limit_ms; };
         CUdevice dev = 0;
         CUmemAllocationProp prop{};
         prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
@@ -77,7 +78,7 @@ public:
         while (handles_.size() < most) {
             if (handles_.size() % kLookEvery == 0) {
                 if (available_bytes() < floor + kLookEvery * page_sort::kPageBytes) break;
-                if (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() > limit_ms) return "taking the pages took too long"; // memory in pieces
+                if (late()) return kLate;
             }
             CUmemGenericAllocationHandle h = 0;
             const CUresult e = cuMemCreate(&h, page_sort::kPageBytes, &prop, 0);
@@ -90,7 +91,9 @@ public:
         CUmemAccessDesc access{};
         access.location = prop.location;
         access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-        return mapped_ == 0 || cuMemSetAccess(base_, mapped_, &access, 1) == CUDA_SUCCESS ? "" : no;
+        if (mapped_ && cuMemSetAccess(base_, mapped_, &access, 1) != CUDA_SUCCESS) return no;
+        if (late()) return kLate;
+        return handles_.size() * 10 >= most * 9 ? "" : "only a part of the free memory could be taken"; // sorting a part leaves the rest as it was
     }
 
     // Back to the driver in this order (every page once). false: something is still there, and stays until the process ends.
@@ -105,6 +108,7 @@ public:
     size_t size() const noexcept { return handles_.size(); }
 
 private:
+    static constexpr const char* kLate = "taking the pages took too long"; // the memory is in small pieces
     CUdeviceptr base_ = 0;
     size_t      mapped_ = 0, reserved_ = 0;
     std::vector<CUmemGenericAllocationHandle> handles_;
@@ -114,7 +118,7 @@ private:
 // memory meanwhile: if the free memory falls below `leave_bytes` anyway, everything goes back at once. About 2 s to take
 // 100 GiB, 3 s to sort and 1 s to give back.
 // `go_on` is asked once, when the memory is taken. kSorted: there are long stretches of one kind now.
-inline Result sort_free_memory(size_t leave_bytes, double limit_ms, Order order, bool (*go_on)() = nullptr) {
+inline Result sort_free_memory(size_t leave_bytes, double limit_ms, Order order, bool (*go_on)() noexcept = nullptr) {
     Result r;
     const auto now = []() { return std::chrono::steady_clock::now(); };
     const auto ms  = [&now](std::chrono::steady_clock::time_point t) { return std::chrono::duration<double, std::milli>(now() - t).count(); };

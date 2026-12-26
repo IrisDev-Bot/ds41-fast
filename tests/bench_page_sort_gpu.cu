@@ -131,7 +131,7 @@ int main(int argc, char** argv) {
             q.list.push_back(q.page[static_cast<size_t>(a)]); q.list.push_back(q.page[static_cast<size_t>(24 + b)]);
         }
         std::vector<std::vector<float>> us(8, std::vector<float>(1536));
-        for (auto& v : us) if (!reader(q.list.data(), 1536, 2, v.data())) { std::printf("error %s\n", cudaGetErrorString(reader.error())); std::exit(2); }
+        for (auto& v : us) if (!reader(q.list.data(), 1536, 2, v.data())) give_up(cudaGetErrorString(reader.error()));
         double m[24][64], x[24], y[64];
         for (size_t i = 0; i < 1536; ++i) { std::vector<double> v; for (auto& u : us) v.push_back(u[i]); m[q.row[i]][q.col[i]] = quant(v, .5); }
         for (int turn = 0; turn < 2; ++turn) {
@@ -161,7 +161,7 @@ int main(int argc, char** argv) {
         table.push_back({4, 512, 511, 0}); table.push_back({4, 512, 255, 0}); table.push_back({4, 1024, 511, 0});
         for (const auto [warps, rows, mul, shift] : table) {
             reader.shape = {warps, rows, mul, shift};
-            if (!reader(q.list.data(), 1536, 2, t.data())) { std::printf("error %s\n", cudaGetErrorString(reader.error())); return 2; }
+            if (!reader(q.list.data(), 1536, 2, t.data())) give_up(cudaGetErrorString(reader.error()));
             std::vector<double> of[2], off;
             const auto different = [&q](size_t i) { return q.side[static_cast<size_t>(q.row[i])] != q.side[static_cast<size_t>(24 + q.col[i])]; };
             for (size_t i = 0; i < t.size(); ++i) of[different(i)].push_back(t[i]);
@@ -171,6 +171,7 @@ int main(int argc, char** argv) {
             std::printf("  warps %2u, rows %4u, order %4u, shift %3u: %6.2f %6.2f us (%4.1f %%), sd %.2f, apart %.2f, per sqrt(us) %.2f\n", warps, rows, mul, shift, s[0], s[1], 100 * (s[1] / s[0] - 1), sd, (s[1] - s[0]) / sd, (s[1] - s[0]) / sd / std::sqrt(0.5 * (s[0] + s[1])));
             std::fflush(stdout);
         }
+        finish(reader);
     }
 
     std::vector<uint8_t> first(n), kinds(n);
@@ -181,7 +182,7 @@ int main(int argc, char** argv) {
         Recorder rec{{base, n}, f}; rec.reader.shape = shape; ps::Report r;
         ps::PageSorter<Recorder, decltype(elapsed)> sorter(rec, elapsed, n, limit);
         const bool fine = sorter.run(kinds.data(), r);
-        if (rec.reader.broken()) { std::printf("the GPU does not answer\n"); std::fflush(stdout); std::_Exit(2); }
+        finish(rec.reader);
         ps::print_line(line, sizeof line, r, fine);
         std::printf("raw times written | %s\n", line);
         std::fclose(f);
@@ -192,7 +193,7 @@ int main(int argc, char** argv) {
         const bool fine = ps::sort_pages(base + from * ps::kPageBytes, count, limit, kinds.data() + from, &r, known, shape);
         ps::print_line(line, sizeof line, r, fine);
         std::printf("%s: %s | %d tests, %d of them again\n", name, line, r.tests, r.again);
-        if (r.broken) { std::fflush(stdout); std::_Exit(2); } // nothing may touch the pages or the GPU any more
+        if (r.broken) give_up("the GPU does not answer");
         std::vector<uint32_t> all(count); for (size_t i = 0; i < count; ++i) all[i] = static_cast<uint32_t>(from + i);
         const double gbps = quant(sets(all, 60), .5);
         std::printf("    random sets of all pages of this call: %.1f GB/s\n", gbps);
@@ -256,7 +257,7 @@ int main(int argc, char** argv) {
             auto& q = ref[turn & 1]; std::shuffle(q.begin(), q.end(), rng);
             size_t cursor = 0;
             for (size_t i = 0; i < n; ++i) { if (q[cursor % q.size()] == order[i]) ++cursor; list[2 * i] = order[i]; list[2 * i + 1] = q[cursor++ % q.size()]; }
-            if (!reader(list.data(), static_cast<int>(n), 2, us.data())) { std::printf("error %s\n", cudaGetErrorString(reader.error())); return 2; }
+            if (!reader(list.data(), static_cast<int>(n), 2, us.data())) give_up(cudaGetErrorString(reader.error()));
             for (size_t i = 0; i < n; i += 512) { // each value against the mean of the undisturbed tests among 512 in random order
                 const size_t e = std::min(n, i + 512) ; const size_t b = e - std::min<size_t>(512, e);
                 part.assign(us.begin() + static_cast<std::ptrdiff_t>(b), us.begin() + static_cast<std::ptrdiff_t>(e));
@@ -294,6 +295,7 @@ int main(int argc, char** argv) {
         if (std::FILE* f = csv.empty() ? nullptr : std::fopen(csv.c_str(), "w")) { for (size_t i = 0; i < n; ++i) std::fprintf(f, "%zu,%d,%d,%d,%.3f,%.3f\n", i, first[i], kinds[i], truth[i], half[0][i], half[1][i]); std::fclose(f); }
     }
     else std::printf("    it has too few references of one kind\n");
+    finish(reader);
     // Whatever was sorted has to be judged. If all answers are "one kind", their speed is the proof.
     const bool sorted = whole == 1 || one == 1 || two == 1, pass = whole && one && two && (!sorted || (judged && gain > 1.05 && gain < 1e8 && equal > 0.99 && right > 0.99));
     CK(cudaStreamDestroy(st)); CK(cudaFree(sink));

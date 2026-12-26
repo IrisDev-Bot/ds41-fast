@@ -20,7 +20,7 @@
 #include <unistd.h>
 
 // Is this the only process on the GPU? Prints the others.
-static bool alone() {
+static bool alone() noexcept {
     std::FILE* p = popen("timeout -k 1 3 nvidia-smi --query-compute-apps=pid,name --format=csv,noheader 2>/dev/null", "r");
     if (!p) return false;
     char line[256];

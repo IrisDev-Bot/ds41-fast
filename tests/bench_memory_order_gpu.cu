@@ -12,7 +12,7 @@
 // --before: MiB that are allocated before the sorting, like the weights of a server. Not looked at.
 // --between: what a server may do between the sorting and its large allocations, one after the other. wait: ms. read: GiB of the
 // files in DIR through the file cache. pin: GiB of pinned host memory, touch: GiB of plain host memory, both kept until the end.
-// Exit code: 0 measured, 1 not measured or cannot tell the kinds, 2 error.
+// Exit code: 0 measured, 1 not measured or cannot tell the kinds, 2 error, 3 one kind everywhere (no list is written then).
 
 #include "ds41_sort_memory.cuh"
 #include "page_sort_bench.cuh"
@@ -125,8 +125,7 @@ int main(int argc, char** argv) {
     const bool ok = sorter.run(kinds.data(), r);
     char line[512]; ps::print_line(line, sizeof line, r, ok);
     std::printf("%s\n", line);
-    if (reader.broken()) { std::printf("the GPU does not answer\n"); std::fflush(stdout); std::_Exit(2); }
-    if (reader.error() != cudaSuccess) { std::printf("CUDA error %s\n", cudaGetErrorString(reader.error())); return 2; }
+    finish(reader);
     const bool known = ok && !r.one_kind;
     std::printf("large allocations in their order, share of kind 1 in %% and GB/s:\n   ");
     int large = 0, seen = 0, pure95 = 0, changes = 0, last = 0; double lowest = 1.0, sum = 0.0, time = 0.0, bytes = 0.0;
@@ -143,7 +142,7 @@ int main(int argc, char** argv) {
         std::printf(" %.0f:%.0f", 100.0 * share, s.gbps);
     }
     std::printf("\nRESULT speed of the %d large allocations: %.1f GB/s over all bytes (%.1f to %.1f)\n", large, bytes / std::max(1e-9, time), quant(gbps, 0.0), quant(gbps, 1.0));
-    if (!known) { std::printf("RESULT %s\n", r.one_kind ? "practically one kind everywhere" : "KINDS NOT KNOWN"); return ok ? 0 : 1; }
+    if (!known) { std::printf("RESULT %s\n", r.one_kind ? "practically one kind everywhere" : "KINDS NOT KNOWN"); return ok ? 3 : 1; }
     size_t small = 0, main_small = 0; // smaller allocations: 512 pages in a row at a time, if 90 % of them are known
     std::vector<uint8_t> rest; for (const Slab& s : got) if (s.gbps == 0.0) rest.insert(rest.end(), kinds.begin() + static_cast<std::ptrdiff_t>(s.first), kinds.begin() + static_cast<std::ptrdiff_t>(s.first + s.pages));
     for (size_t i = 0; i < rest.size(); i += 512) { size_t c[3] = {0, 0, 0}; for (size_t k = i; k < std::min(rest.size(), i + 512); ++k) ++c[rest[k]]; if (c[0] * 10 <= c[1] + c[2] + c[0]) { small += c[1] + c[2]; main_small += std::max(c[1], c[2]); } }
