@@ -2570,6 +2570,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     tp2_resident_cuda_ptrs_.fill(nullptr);
     tp2_resident_from_carveout_.fill(false);
     tp2_ewma_.reset();
+    tp2_step_decoded_ = false;
 
     if (!weights_ || !tp_policy_.nvme_offload) {
         return true;
@@ -2825,6 +2826,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         weights_->world_size(), std::getenv("DS41_OFFLOAD_DOORBELL_FIRST"));
     auto read_ahead  = tp2_stage_a::plan_read_ahead(
         tp2_router_pred_, std::getenv("DS41_TP2_LOOKAHEAD_MAX"), is_mode_a, weights_->world_size());
+    if (read_ahead.history_max == 0u) tp2_router_pred_.by_misses = false; // one way to guess is left: the router
     const uint64_t ahead_bytes = static_cast<uint64_t>(read_ahead.slots()) * slot_bytes;
     if (ahead_bytes > 0ULL &&
         !tp2_stage_a::check_tp2_mem_budget(
@@ -3254,7 +3256,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     ds41::tp2::Tp2NvmeProxyConfig pcfg{};
     pcfg.rank          = static_cast<uint32_t>(weights_->rank());
     pcfg.lookahead_max      = read_ahead.max_guesses;
-    pcfg.guess_from_history = read_ahead.from_history;
+    pcfg.history_max        = read_ahead.history_max;
     pcfg.lookahead_whole    = tp2_router_pred_.enabled && tp2_router_pred_.whole;
     pcfg.lookahead_tail     = ahead_tail;
     pcfg.enable_role_major_pipeline =
@@ -3333,7 +3335,8 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
                      weights_->rank(), read_ahead.max_guesses, static_cast<unsigned long long>(ahead_bytes >> 20),
                      tp2_router_pred_.whole ? 1 : 0, tp2_router_pred_.two_layers ? 2 : 1, static_cast<int>(tp2_router_pred_.start),
                      pcfg.lookahead_tail ? 1 : 0, d_tp2_pred_gate4_ != nullptr ? 1 : 0, d_tp2_pred_correction_ != nullptr ? 1 : 0,
-                     read_ahead.from_history ? "from past requests (DS41_TP2_LOOKAHEAD_MAX=0 turns it off)"
+                     tp2_router_pred_.by_misses    ? "by the router of the next layer while experts are missing, else from past requests (DS41_OFFLOAD_ROUTER_PRED=0: only those)"
+                     : read_ahead.history_max > 0u ? "from past requests (DS41_TP2_LOOKAHEAD_MAX=0 turns it off)"
                                              : "by the router of the next layer (DS41_OFFLOAD_ROUTER_PRED=0 turns it off)");
     }
     if (cold_shield_cfg_.enabled) {
@@ -3417,6 +3420,13 @@ void Ds41Tp4Runtime::destroy_nvme_offload(bool preserve_gpu_bufs) noexcept {
     }
     release_slab(tp2_probation_slab_);
     release_slab(tp2_pad_slab_);
+    if (tp2_router_pred_.by_misses) {
+        const ds41::router_pred::GuessSwitch& g = tp2_guess_switch_;
+        std::fprintf(stderr, "[ds41_tp2] rank=%d guesses by the router in %llu of %llu decode passes, %llu changes\n", weights_ ? weights_->rank() : -1,
+                     static_cast<unsigned long long>(g.by_router), static_cast<unsigned long long>(g.passes), static_cast<unsigned long long>(g.changes));
+    }
+    tp2_guess_switch_   = {};
+    tp2_router_guesses_ = true;
     tp2_router_pred_ = ds41::router_pred::Config{};
     offload_doorbell_first_ = offload_doorbell_first_ran_ = false;
     cold_shield_cfg_ = ds41::cold_shield::Config{};

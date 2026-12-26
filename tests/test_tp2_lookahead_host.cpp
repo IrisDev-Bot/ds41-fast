@@ -59,12 +59,16 @@ void test_one_source() {
                                    mode_a, world);
     };
     const auto is = [](const sa::ReadAheadPlan& p, uint32_t guesses, bool history) {
-        return p.max_guesses == guesses && p.from_history == history && p.slots() == 2u * guesses;
+        return p.max_guesses == guesses && (p.history_max > 0u) == history && p.slots() == 2u * guesses;
     };
     CHECK(is(plan(1, nullptr), 5u, false) && is(plan(2, nullptr), 4u, true)); // Defaults
     CHECK(is(plan(1, "0"), 0u, false) && is(plan(2, "0"), 4u, true));
     CHECK(is(plan(2, "1"), 3u, false) && is(plan(2, "1", "4"), 3u, false)); // The router wins
     CHECK(is(plan(1, "0", "2"), 2u, true) && is(plan(2, nullptr, "0"), 0u, false));
+    // Both sources, one per decode pass: room for the longer list. One node has only the router.
+    CHECK(is(plan(2, "2"), 4u, true) && is(plan(2, "2", "1"), 3u, true) && is(plan(2, "2", "0"), 3u, false));
+    CHECK(is(plan(2, "2", nullptr, false), 3u, false) && is(plan(1, "2"), 5u, false));
+    CHECK(plan(2, "2").history_max == 4u && plan(2, "2", "1").history_max == 1u); // its own limit stays
     CHECK(is(plan(2, nullptr, nullptr, false), 0u, false) && is(plan(2, "1", nullptr, false), 3u, false)); // Mode B
     CHECK(probation_slots_for(ds41::router_pred::kMaxCandidates) == kProbationSlots);
 }
@@ -215,7 +219,8 @@ struct ProxyRank {
     Tp2NvmeProxy                       proxy;
     uint32_t                           gen = 0u;
 
-    ProxyRank(bool compact, SimPool::Options opt, const char* lookahead_env, uint32_t* ring_fault = nullptr)
+    ProxyRank(bool compact, SimPool::Options opt, const char* lookahead_env, uint32_t* ring_fault = nullptr,
+              uint32_t history_max = kLookaheadMaxK)
         : pool(compact, with_lookahead(opt, lookahead_env)) {
         uint64_t digest = 0u;
         std::string err;
@@ -229,7 +234,7 @@ struct ProxyRank {
         Tp2NvmeProxyConfig cfg{};
         cfg.pin_cpu            = -1;
         cfg.lookahead_max      = resolve_lookahead_max(lookahead_env, true, /*world_size=*/2);
-        cfg.guess_from_history = cfg.lookahead_max > 0u;
+        cfg.history_max        = std::min(cfg.lookahead_max, history_max);
         CHECK(proxy.init(cfg, &cache, &pool.engine, &pool.arbiter, &db, nullptr, pool.backing, table.get(),
                          ring_fault));
         CHECK(proxy.lookahead_enabled() == (cfg.lookahead_max > 0u));
@@ -339,6 +344,44 @@ void test_proxy(bool compact, bool compact_file) {
     std::printf("  proxy (%s residents): prob_hits=%llu of %llu read ahead, %llu cold experts\n",
                 compact_file ? "compact file and" : compact ? "compact" : "raw", static_cast<unsigned long long>(st.probation_hits),
                 static_cast<unsigned long long>(st.lookahead_issued), static_cast<unsigned long long>(cold));
+}
+
+// With `use_history(false)` the proxy reads only what a hint names. The predictor learns on, and the cache decides alike.
+void test_history_pauses() {
+    constexpr uint32_t kLayers = 4u, kCycle = 6u, kSteps = 144u;
+    SimPool::Options opt{};
+    opt.num_layers = kLayers;
+    ProxyRank sw(/*compact=*/true, opt, nullptr), on(/*compact=*/true, opt, nullptr);
+    uint64_t in_pause = 0u, behind = 0u;
+    for (uint32_t step = 0u; step < kSteps; ++step) {
+        const bool pause = step >= 48u && step < 96u;
+        const uint64_t before = sw.proxy.stats().lookahead_issued;
+        for (uint32_t k = 0u; k < kLayers; ++k) {
+            const std::vector<uint16_t> eids = {static_cast<uint16_t>(40u + 50u * k + step % kCycle)};
+            sw.serve(SimPool::kLayer + k, eids);
+            on.serve(SimPool::kLayer + k, eids);
+            check_same_decisions(sw, on);
+            if (k == 2u && (step == 47u || step == 95u)) sw.proxy.use_history(step == 95u); // its plan is open, a read may be on its way
+            sw.idle();
+        }
+        const uint64_t issued = sw.proxy.stats().lookahead_issued - before;
+        if (pause && step > 48u) in_pause += issued;
+        if (step >= 96u) behind += issued;
+    }
+    CHECK(in_pause == 0u && behind > 0u);
+    const LookaheadPredictorStats a = sw.proxy.predictor_stats(), b = on.proxy.predictor_stats();
+    CHECK(a.guesses == b.guesses && a.guesses_right == b.guesses_right && a.planned == b.planned && a.planned_right == b.planned_right);
+    sw.proxy.use_history(false);
+    sw.read_ahead(SimPool::kLayer, 160u); // a hint is still served
+    sw.proxy.stop();
+    ProxyRank few(/*compact=*/true, opt, nullptr, nullptr, /*history_max=*/0u); // room for guesses, but none from history
+    for (uint32_t step = 0u; step < 24u; ++step) {
+        for (uint32_t k = 0u; k < kLayers; ++k) few.serve(SimPool::kLayer + k, {static_cast<uint16_t>(40u + 50u * k + step % kCycle)}), few.idle();
+    }
+    CHECK(few.proxy.stats().lookahead_issued == 0u);
+    few.proxy.stop();
+    on.proxy.stop();
+    CHECK(!sw.proxy.is_faulted() && !on.proxy.is_faulted());
 }
 
 void test_zero_copy_and_hold(bool compact_file) {
@@ -737,6 +780,7 @@ int main() {
     test_proxy(false, false);
     test_proxy(true, false);
     test_proxy(true, true);
+    test_history_pauses();
     for (const bool compact_file : {false, true}) test_zero_copy_and_hold(compact_file);
     test_overflow_ignores_hits();
     test_request_meets_read_in_flight();

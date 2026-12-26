@@ -58,6 +58,7 @@
 #include <limits>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace ds41::runtime::tp2_stage_a {
@@ -582,7 +583,14 @@ inline bool validate_expb_for_tp2_runtime(
 }
 
 struct Tp2EwmaTracker {
-    float    ewma         = 0.0f;
+    // `missing` takes the steps with a decode pass, and one per layer at most. It does not look at the lookups: the drive
+    // thread may count the hits of the last layers later, but never a miss, because the GPU waits for that one. So both
+    // nodes take the same samples.
+    static constexpr uint64_t kMostMissing = ds41::tp2::kNumLayers;
+
+    float    ewma         = 0.0f; // share of the lookups that miss
+    float    missing      = 0.0f; // experts per step that miss
+    bool     missing_known = false; // has seen a step with a decode pass
     bool     initialized  = false;
     uint64_t prev_lookups = 0ULL;
     uint64_t prev_misses  = 0ULL;
@@ -590,6 +598,8 @@ struct Tp2EwmaTracker {
 
     void reset() noexcept {
         ewma         = 0.0f;
+        missing      = 0.0f;
+        missing_known = false;
         initialized  = false;
         prev_lookups = 0ULL;
         prev_misses  = 0ULL;
@@ -600,6 +610,7 @@ struct Tp2EwmaTracker {
         uint64_t step_id,
         uint64_t total_lookups,
         uint64_t total_misses,
+        bool decoded = false,
         float alpha = 0.2f
     ) noexcept {
         const uint64_t dl = (total_lookups >= prev_lookups) ? (total_lookups - prev_lookups) : 0ULL;
@@ -609,6 +620,11 @@ struct Tp2EwmaTracker {
                 static_cast<float>(dm) / static_cast<float>(dl), 0.0f, 1.0f);
             ewma = initialized ? ((1.0f - alpha) * ewma + alpha * step_rate) : step_rate;
             initialized = true;
+        }
+        if (decoded) {
+            const float now = static_cast<float>(std::min(dm, kMostMissing));
+            missing       = missing_known ? (1.0f - alpha) * missing + alpha * now : now;
+            missing_known = true;
         }
         prev_lookups = total_lookups;
         prev_misses  = total_misses;
@@ -665,17 +681,18 @@ inline bool build_mode_a_registered_buffers(
 // Next-layer read-ahead has one source of guesses at a time: the router of the next layer on the GPU
 // (`DS41_OFFLOAD_ROUTER_PRED`, on by default on one node), else the requests the proxy has served
 // (`DS41_TP2_LOOKAHEAD_MAX`, Mode A, on by default on two nodes). The reads and their memory are the same for both.
+// With `by_misses` both are there and every decode pass has one of them (ds41::router_pred::GuessSwitch).
 struct ReadAheadPlan {
-    uint32_t max_guesses  = 0u; // Experts per layer, 0 = off
-    bool     from_history = false;
+    uint32_t max_guesses = 0u; // Experts per layer, 0 = off
+    uint32_t history_max = 0u; // ... of a guess from past requests, 0 = the router guesses
     constexpr uint32_t slots() const noexcept { return ds41::tp2::probation_slots_for(max_guesses); }
 };
 
 inline ReadAheadPlan plan_read_ahead(const ds41::router_pred::Config& router, const char* env_lookahead_max,
                                      bool is_mode_a, int world_size) noexcept {
-    if (router.enabled) return {router.max_candidates, false};
+    if (router.enabled && !router.by_misses) return {router.max_candidates, 0u};
     const uint32_t n = ds41::tp2::resolve_lookahead_max(env_lookahead_max, is_mode_a, world_size);
-    return {n, n > 0u};
+    return {router.by_misses ? std::max(n, router.max_candidates) : n, n};
 }
 
 // Read-ahead memory: registers the slab with the decode ring and hands its slots to the proxy.
@@ -2802,7 +2819,7 @@ public:
     void nvme_offload_on_step_complete(uint64_t step_id) noexcept {
         if (!nvme_offload_active_) return;
         const auto st = tp2_proxy_.stats();
-        tp2_ewma_.update(step_id, st.total_lookups, st.total_cold_misses);
+        tp2_ewma_.update(step_id, st.total_lookups, st.total_cold_misses, std::exchange(tp2_step_decoded_, false));
         if (step_id >= tp2_step_id_) tp2_step_id_ = step_id + 1ULL;
     }
     ds41::tp2::NvmeArbiter* tp2_nvme_arbiter() noexcept {
@@ -5914,6 +5931,9 @@ private:
     ds41::tp2::Tp2HostNumaSlab tp2_pad_slab_{};
     ds41::router_pred::Config  tp2_router_pred_{};    // DS41_OFFLOAD_ROUTER_PRED*
     ds41::router_pred::RunKey  tp2_run_key_{};
+    ds41::router_pred::GuessSwitch tp2_guess_switch_{};  // only with `by_misses`
+    bool                       tp2_router_guesses_ = true; // in this decode pass
+    bool                       tp2_step_decoded_   = false; // this step had a pass whose experts the directory looks up
     bool                       offload_doorbell_first_ = false; // DS41_OFFLOAD_DOORBELL_FIRST
     bool                       offload_doorbell_first_ran_ = false; // a pass has taken it, and the log says so
     ds41::cold_shield::Config  cold_shield_cfg_{};    // DS41_TP2_COLD_SHIELD*, off without the offload

@@ -489,6 +489,18 @@ public:
 };
 
 // ---------------------------------------------------------------------------
+void test_guess_switch() {
+    std::printf("[0] Who guesses, by the experts that are missing\n");
+    rp::GuessSwitch s{};
+    CHECK(s.next(0.0f, false)); // a new server: the router
+    CHECK(s.next(rp::kRouterFrom, true) && s.next(rp::kRouterUntil + 0.1f, true)); // on until the lower bound
+    CHECK(!s.next(rp::kRouterUntil, true) && !s.next(rp::kRouterFrom, true));      // off until the upper one is passed
+    CHECK(s.next(rp::kRouterFrom + 0.1f, true));
+    CHECK(s.passes == 0u);
+    for (const bool now : {false, true, true, false}) s.count(now); // what the passes had, whatever was decided
+    CHECK(s.passes == 4u && s.by_router == 2u && s.changes == 2u);
+}
+
 void test_config() {
     std::printf("[1] Flags and layer list\n");
     const auto cfg = [](int world, const char* on, const char* k = nullptr, const char* skip = nullptr) {
@@ -506,6 +518,12 @@ void test_config() {
     CHECK(!cfg(2, nullptr).enabled && !cfg(2, "").enabled && !cfg(2, "0").enabled && cfg(2, "1").enabled);
     CHECK(!cfg(2, nullptr).predicts(5, 1));
     CHECK(!cfg(3, "1").enabled && !cfg(4, "1").enabled); // all experts in RAM
+
+    // 2 on two nodes: the small gates and one kernel by default. One node knows only on and off.
+    const rp::Config sw = cfg(2, "2");
+    CHECK(sw.enabled && sw.by_misses && sw.gate4 && sw.start == rp::Start::Fused && sw.max_candidates == 3u && !sw.whole);
+    CHECK(!cfg(2, "1").by_misses && !cfg(2, "1").gate4 && !cfg(1, "2").by_misses && cfg(1, "2").enabled && !cfg(3, "2").enabled);
+    CHECK(!rp::resolve_config(2, "2", nullptr, nullptr, nullptr, nullptr, nullptr, "0").gate4);
 
     for (uint32_t k = 1u; k <= rp::kMaxCandidates; ++k) {
         for (const int w : {1, 2}) CHECK(cfg(w, "1", std::to_string(k).c_str()).max_candidates == k);
@@ -1481,6 +1499,7 @@ void test_correction() {
 int main(int argc, char** argv) {
     const uint32_t steps = argc > 1 ? static_cast<uint32_t>(std::atoi(argv[1])) : 5000u;
     std::printf("test_waveD_router_pred_host\n");
+    test_guess_switch();
     test_config();
     test_router_math();
     test_hint_line();

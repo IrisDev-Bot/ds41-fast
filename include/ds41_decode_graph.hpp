@@ -412,6 +412,7 @@ struct DecodeGraphKey {
     uint8_t  mixed_slots        = 0; // 1 => ungrouped long-context tiles, one query per CTA
     uint8_t  short_idx_skip     = 0; // Pass 12B: bit0=ratio2(<=1024), bit1=ratio1(<=511) 0-ULP indexer skip
     uint8_t  glp_active         = 0; // Per-step GLP active bit (0 = unsteered stock, 1 = steered GLP)
+    uint8_t  router_guesses     = 0; // 1 => with the kernels that guess the next experts (ds41::router_pred::GuessSwitch)
     uint64_t generation         = 0;
 
     bool operator==(const DecodeGraphKey& o) const noexcept {
@@ -429,6 +430,7 @@ struct DecodeGraphKey {
                short_idx_skip == o.short_idx_skip &&
                mixed_slots == o.mixed_slots &&
                glp_active == o.glp_active &&
+               router_guesses == o.router_guesses &&
                generation == o.generation;
     }
 };
@@ -454,7 +456,8 @@ struct DecodeGraphKeyHash {
             (static_cast<uint64_t>(k.short_idx_skip)     << 24) |
             (static_cast<uint64_t>(k.longctx_flags)      << 40) |
             (static_cast<uint64_t>(k.mixed_slots)        << 48) |
-            (static_cast<uint64_t>(k.glp_active)         << 56);
+            (static_cast<uint64_t>(k.glp_active)         << 56) |
+            (static_cast<uint64_t>(k.router_guesses)     << 57);
         mix(bits);
         mix(k.generation);
         return static_cast<size_t>(h);

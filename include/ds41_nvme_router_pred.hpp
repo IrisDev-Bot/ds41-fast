@@ -74,6 +74,7 @@ struct Config {
     Start    start          = Start::Beside;
     bool     gate4          = false; // DS41_OFFLOAD_ROUTER_PRED_GATE4
     bool     learn          = false; // DS41_OFFLOAD_ROUTER_PRED_LEARN
+    bool     by_misses      = false; // DS41_OFFLOAD_ROUTER_PRED=2 on two nodes: only while experts are missing, see GuessSwitch
 
     constexpr bool one_kernel() const noexcept { return gate4 || start == Start::Fused; }
 
@@ -136,6 +137,7 @@ inline Config resolve_config(int world_size, const char* on, const char* k, cons
     Config c{};
     if (!ds41::tp::uses_nvme_offload(world_size)) return c;
     c.enabled = (on != nullptr && on[0] != '\0') ? std::atoi(on) != 0 : world_size == 1;
+    c.by_misses = c.enabled && world_size == 2 && std::atoi(on) == 2;
     c.max_candidates = default_candidates(world_size);
     if (k != nullptr && k[0] >= '1' && k[0] <= static_cast<char>('0' + kMaxCandidates) && k[1] == '\0') {
         c.max_candidates = static_cast<uint32_t>(k[0] - '0');
@@ -145,11 +147,12 @@ inline Config resolve_config(int world_size, const char* on, const char* k, cons
     c.layers     = ((1ULL << (kLastLayer + 1)) - 1ULL) & ~skipped;
     c.two_layers = reach != nullptr && reach[0] == '2' && reach[1] == '\0';
     c.whole      = (w2 != nullptr && w2[0] != '\0') ? w2[0] == '1' && w2[1] == '\0' : world_size == 1;
-    if (c.enabled && world_size == 1) c.start = Start::Fused;
+    if (c.enabled && (world_size == 1 || c.by_misses)) c.start = Start::Fused;
     if (c.enabled && first != nullptr && first[0] >= '0' && first[0] <= '2' && first[1] == '\0') {
         c.start = static_cast<Start>(first[0] - '0');
     }
-    c.gate4 = c.enabled && c.layers != 0ULL && is_one(gate4); // no layer guesses: no small gates to allocate
+    // No layer guesses: no small gates to allocate. GuessSwitch was measured with them.
+    c.gate4 = c.enabled && c.layers != 0ULL && ((gate4 != nullptr && gate4[0] != '\0') ? is_one(gate4) : c.by_misses);
     c.learn = c.enabled && world_size == 1 && is_one(learn); // one node: all 384 real scores are in one buffer
     return c;
 }
@@ -173,6 +176,37 @@ inline Config config_from_env(int world_size) noexcept {
                           std::getenv("DS41_OFFLOAD_ROUTER_PRED_FIRST"), std::getenv("DS41_OFFLOAD_ROUTER_PRED_GATE4"),
                           std::getenv("DS41_OFFLOAD_ROUTER_PRED_LEARN"));
 }
+
+// ---------------------------------------------------------------------------
+// DS41_OFFLOAD_ROUTER_PRED=2, two nodes: who guesses in the next decode pass
+//
+// The router of the next layer finds experts that no earlier request has read, the guess from past requests does not. But
+// it costs a kernel per layer, also in a step that finds all its experts in RAM. So the router guesses only while steps
+// miss experts. `missing` is the mean over the last passes by the count of the cache directory, which no guess changes and
+// which is the same on both nodes. If they ever decide differently, only the reads ahead of one node are other ones. Two
+// bounds, because every change needs graphs of its own.
+// ---------------------------------------------------------------------------
+inline constexpr float kRouterFrom  = 3.0f; // missing experts per step
+inline constexpr float kRouterUntil = 1.5f;
+
+struct GuessSwitch {
+    bool     router  = true; // a new server has seen no request to guess from
+    uint64_t passes  = 0ULL, by_router = 0ULL, changes = 0ULL;
+
+    bool next(float missing, bool known) noexcept {
+        if (known) router = missing > (router ? kRouterUntil : kRouterFrom);
+        return router;
+    }
+    void count(bool now) noexcept { // what the pass really had
+        changes += passes > 0ULL && now != last_ ? 1ULL : 0ULL;
+        last_ = now;
+        ++passes;
+        by_router += now ? 1ULL : 0ULL;
+    }
+
+private:
+    bool last_ = true;
+};
 
 // ---------------------------------------------------------------------------
 // DS41_OFFLOAD_ROUTER_PRED_LEARN: what the last guesses of this request missed

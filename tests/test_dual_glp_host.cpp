@@ -361,6 +361,15 @@ static void test_decode_graph_key_separation() {
 
     REQUIRE(!(stock_base == glp_base));
     DecodeGraphKeyHash hasher;
+    { // The guess of the next experts is part of a graph, in every segment.
+        DecodeGraphKey with{}, without{};
+        with.M = without.M = 3;
+        with.router_guesses = 1u;
+        REQUIRE(!(with == without) && hasher(with) != hasher(without));
+        for (const uint8_t seg : {uint8_t{0}, uint8_t{1}, uint8_t{2}, uint8_t{3}}) {
+            REQUIRE(!(make_decode_graph_segment_key(with, seg, 0u) == make_decode_graph_segment_key(without, seg, 0u)));
+        }
+    }
     REQUIRE(hasher(stock_base) != hasher(glp_base));
 
     // Segment normalization MUST preserve glp_active across Full, SegA, SegB, SegC
