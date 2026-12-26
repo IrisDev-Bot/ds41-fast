@@ -110,6 +110,8 @@ inline constexpr int kImageTokenId           = 129264;
 inline constexpr int kBosTokenId             = 0;
 inline constexpr int kEosTokenId             = 1;
 inline constexpr int kPadTokenId             = 2;
+inline constexpr int kUserTokenId            = 128803; // starts a message of the user in the prompt format of the model
+inline constexpr int kAssistantTokenId       = 128804; // starts an answer
 
 // GB10 hardware constants & hard safety floors
 inline constexpr double kGb10ClockCapMhz     = 2200.0;

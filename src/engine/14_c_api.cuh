@@ -213,11 +213,12 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
         }
         eng->c1_tree_plant_id.seed(eng->c1_tree_cost_v2);
         eng->c1_adapt_cfg = ds41::c1::C1AdaptConfig::from_env(static_cast<int>(cfg->world_size));
+        if (cfg->rank == 0) eng->edit_copy_cfg = ds41::edit_copy::Config::from_env();
         const double conf_max_temp = ds41::tp3_cost::draft_conf_max_temp(
             static_cast<int>(cfg->world_size), ds41::routing::DualConfCutoffConfig::kDefaultMaxTemp);
         eng->c1_dual_conf_cfg = ds41::routing::DualConfCutoffConfig::from_env(conf_max_temp);
         eng->c1_c2t_calib_cfg = ds41::routing::C2TCalibratorConfig::from_env(conf_max_temp);
-        eng->c1_opt_tree_cfg = ds41::c1::OptTreeConfig::from_env();
+        eng->c1_opt_tree_cfg = ds41::c1::OptTreeConfig::from_env(static_cast<int>(cfg->world_size));
         eng->tree_policy = ds41::p36c::TreePolicy::from_env(eng->tp3_cost);
         eng->static_spec_cost  = ds41::StaticSpecCostTable::from_env(eng->tp3_cost);
         eng->c1_bayes_tree_ctrl.configure_priors(
@@ -2072,8 +2073,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     eng->w4_prune_stats ? 1 : 0);
             }
             if (eng->c1_opt_tree_cfg.enabled) {
-                std::fprintf(stderr, "[ds41_engine] rank=%u/%u c1_opt_tree=1 (T=0 joint depth + sibling plan)\n",
-                    cfg->rank, cfg->world_size);
+                std::fprintf(stderr, "[ds41_engine] rank=%u/%u c1_opt_tree=1 (T=0 joint depth + sibling plan) greedy_long_drafts=%d\n",
+                    cfg->rank, cfg->world_size, eng->c1_opt_tree_cfg.long_drafts ? 1 : 0);
             }
             if (eng->tp4_runtime.gumbel_1ag_ready() || eng->tp4_runtime.dspark_k7_protect_mask_enabled()) {
                 std::fprintf(stderr, "[ds41_engine] rank=%u/%u dspark_draft gumbel_1ag=%d k7_protect_mask=%d\n",
@@ -3641,6 +3642,20 @@ static ds41_status_t ds41_engine_submit_internal(
                 r.copy_drafter.add_source_tokens(&bos, 1);
             }
         }
+        if (engine->edit_copy_cfg.max_k > 0 && engine->tokenizer.encode != nullptr) {
+            r.edit_copy = std::make_unique<ds41::edit_copy::EditCopy>(ds41::edit_copy::Tokenizer{
+                &engine->tokenizer,
+                [](void* t, int32_t id) {
+                    const auto* tk = static_cast<const ds41_tokenizer_t*>(t);
+                    const uint8_t* text = nullptr;
+                    const size_t n = tk->token_text(tk->ctx, id, &text);
+                    return std::string_view(reinterpret_cast<const char*>(text), n);
+                },
+                [](void* t, const uint8_t* text, int len, int32_t* out, int cap) {
+                    const auto* tk = static_cast<const ds41_tokenizer_t*>(t);
+                    return static_cast<int>(tk->encode(tk->ctx, text, static_cast<size_t>(len), out, static_cast<size_t>(cap)));
+                }});
+        }
         r.c1_adapt_state.reset(engine->spec_k > 0 ? engine->spec_k : 5);
         r.margin_irls.reset(static_cast<uint32_t>(r.prompt.size()), /*warm_start=*/true);
         r.spec_state.reset(
@@ -4616,6 +4631,7 @@ ds41_status_t ds41_engine_cancel(ds41_engine_t* engine, uint64_t request_id) {
         if (it == engine->reqs.end()) return DS41_ERR_NOT_FOUND;
         it->second.cancelled = true;
         it->second.pld_index.reset();
+        it->second.edit_copy.reset();
         // Pass 27D: Fail-closed explicit flush of any pending coalesced truncate on cancel!
         if (engine->cluster.is_active() && engine->cfg.rank == 0 && engine->cluster.has_pending_truncate()) {
             if (!engine->cluster.flush_pending_truncate()) {
@@ -5249,6 +5265,17 @@ ds41_status_t ds41_engine_set_stream_slack(ds41_engine_t* engine, int64_t slack_
         engine->slice.slack_set = slack_us >= 0;
         engine->slice.deadline = std::chrono::steady_clock::now() +
             std::chrono::microseconds(std::clamp<int64_t>(slack_us, 0, 60000000));
+        return DS41_OK;
+    } catch (...) {
+        return DS41_ERR_INTERNAL;
+    }
+}
+
+ds41_status_t ds41_engine_set_tokenizer(ds41_engine_t* engine, const ds41_tokenizer_t* tokenizer) {
+    if (!engine || !tokenizer || !tokenizer->token_text || !tokenizer->encode) return DS41_ERR_INVALID_ARG;
+    try {
+        std::lock_guard<std::mutex> lk(engine->mu);
+        engine->tokenizer = *tokenizer;
         return DS41_OK;
     } catch (...) {
         return DS41_ERR_INTERNAL;

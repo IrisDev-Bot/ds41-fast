@@ -37,6 +37,7 @@
 #include "ds41_dspark_head_g16.hpp"
 #include "ds41_dspark_moe_m3_pdl.hpp"
 #include "ds41_early_publish.hpp"
+#include "ds41_edit_copy.hpp"
 #include "ds41_embed_nvme_cache.hpp"
 #include "ds41_first_token.hpp"
 #include "ds41_early_work.hpp"
@@ -328,6 +329,7 @@ std::vector<Row> table() {
             return std::fabs(ds41::routing::DualConfCutoffConfig::from_env().max_temp - 0.70) < 1e-9 ? std::string("0.70") : std::string("other"); }},
         {"DS41_C1_C2T_CALIB", "0", kOptIn, [] { return b(ds41::routing::C2TCalibratorConfig::from_env().enabled); }},
         {"DS41_C1_OPT_TREE", "1", kOn, [] { return b(ds41::c1::OptTreeConfig::from_env().enabled); }},
+        {"DS41_GREEDY_LONG_DRAFTS", "0", kOptIn, [] { return b(ds41::c1::OptTreeConfig::from_env(2).long_drafts); }},
         {"DS41_C1_C2T_MAX_TEMP", "0.70", kValue, [] {
             return std::fabs(ds41::routing::C2TCalibratorConfig::from_env().max_temp - 0.70) < 1e-9 ? std::string("0.70") : std::string("other"); }},
         {"DS41_PREFILL_SWA_BOUNDARY_AG", "1", kOn, [] {
@@ -351,6 +353,7 @@ std::vector<Row> table() {
         {"DS41_C1_ADAPT_DEPTH", "1", kOn, [] { return b(ds41::c1::C1AdaptConfig::from_env().adapt_depth); }},
         {"DS41_C1_ADAPT_MAX_K", "8", kValue, [] { return n(ds41::c1::C1AdaptConfig::from_env().adapt_max_k); }},
         {"DS41_C1_PLD", "1", kOn, [] { return b(ds41::c1::C1AdaptConfig::from_env().pld_enabled); }},
+        {"DS41_EDIT_COPY", "0", kOptIn, [] { return n(ds41::edit_copy::Config::from_env().max_k); }},
         {"DS41_C1_PLD_MAX_K", "8", kValue, [] {
              using ds41::c1::C1AdaptConfig; // at two nodes only; one, three and four keep the depth of the drafter
              return C1AdaptConfig::from_env(1).pld_max_k == 0 && C1AdaptConfig::from_env(3).pld_max_k == 0 &&
@@ -458,6 +461,7 @@ std::vector<Row> table() {
         {"DS41_TP2_DECODE_STREAM", "1", kOn, {}, "include/ds41_tp2_split_moe.cuh", "inline constexpr bool kTp2DecodeStreamDefault = true;"},
         {"DS41_TP2_PREFILL_LAYER_MAJOR", "0", kOptIn, {}, "include/ds41_tp2_prefill_wave_lm.cuh",
          "std::getenv(\"DS41_TP2_PREFILL_LAYER_MAJOR\"), false)"},
+        {"DS41_SAMPLED_STREAM_PLAN", "0", kOptIn, {}, "include/ds41_c1_tree_cost_v2.hpp", "parse_bool(\"DS41_SAMPLED_STREAM_PLAN\", false)"},
         {"DS41_TP2_C1_PLANNER_DEPTH", "1", kOn, [] {
              // On at two nodes only.
              return b(ds41::tp2::c1_planner_depth_from_env(2) && !ds41::tp2::c1_planner_depth_from_env(1)); }},

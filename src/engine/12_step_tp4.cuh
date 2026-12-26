@@ -2579,6 +2579,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 r.next_pos++;
                 r.last_token = tok;
                 r.last_accepted_drafts = 0;
+                r.last_prefix_hits = 0;
                 r.generated++;
                 r.emit_rate.observe(1);
                 if (!engine->use_tp4_runtime) {
@@ -2698,8 +2699,12 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             engine->c1_adapt_cfg.pld_enabled &&
             (pre_partition_elig_count == 1) &&
             ds41::c1::is_c1_controller_eligible(c1_elig_in);
+        const bool c1_edit_copy_step =
+            engine->edit_copy_cfg.max_k > 0 &&
+            (pre_partition_elig_count == 1) &&
+            ds41::c1::is_c1_controller_eligible(c1_elig_in);
         double c1_kv_delta_ms = 0.0;
-        if ((c1_adapt_depth_step || c1_pld_step) && elig_ids.size() == 1u) {
+        if ((c1_adapt_depth_step || c1_pld_step || c1_edit_copy_step) && elig_ids.size() == 1u) {
             const auto& r0_c1 = engine->reqs.at(elig_ids[0]);
             const int64_t f0 = r0_c1.spec_state.static_cost.floor_us(0);
             const int64_t fp = r0_c1.spec_state.static_cost.floor_us(r0_c1.next_pos);
@@ -3133,15 +3138,33 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 k_slot = 0; // no other drafter in this step
             }
 
+            const bool copy_sampler_ok = ds41::c1::is_pld_sampler_eligible(
+                binv_exact, engine->spec_verify_policy, engine->c1_adapt_cfg.pld_stochastic,
+                r.params.temperature, r.params.top_p, r.params.top_k);
+            // DS41_EDIT_COPY: earlier text with the changes the answer makes to it. Longer than what the drafter gives.
+            auto* const edit_copy = c1_edit_copy_step ? r.edit_copy_ready() : nullptr;
+            if (edit_copy && k_slot > 0 && copy_sampler_ok && !is_tp2_probe(sds)) {
+                const auto draft = edit_copy->propose(std::min({
+                    engine->edit_copy_cfg.max_k, max_k_pos, max_k_gen, verify_limit - total_verify_rows - root_rows}));
+                const double other_ms = c1_kv_delta_ms - ds41::edit_copy::drafter_ms(static_cast<int>(engine->cfg.world_size), k_slot);
+                const int k = ds41::edit_copy::best_length(
+                    draft, r.c1_adapt_state.neural_rate(k_slot, step_tree_cost_v2, c1_kv_delta_ms), 1.0,
+                    1.0 - ds41::edit_copy::kFrontMargin, 0.0,
+                    [&](int n) { return step_tree_cost_v2.primary_ms(n) + other_ms; });
+                if (k > 0) {
+                    sds.draft_source    = ds41::c1::DraftSource::EditCopy;
+                    sds.used_copy_draft = true;
+                    sds.k_slot          = k;
+                    sds.copy_tokens.assign(draft.token, draft.token + k);
+                }
+            }
+
             // v0.11.0 Pillar 1: Request-local allocation-free indexed PLD (DS41_C1_PLD=1, strictly C=1).
             // Preserves Shared-Gumbel verification (TVD=0, BINV=1) at T=0 and qualified T>0 without
             // advancing exact-BV RNG counters. Full/partial hits skip DSpark entirely.
             bool pld_c1_attempted = false;
-            if (c1_pld_step && idx == 0u && k_slot > 0 && r.pld_index) {
-                const bool pld_sampler_ok = ds41::c1::is_pld_sampler_eligible(
-                    binv_exact, engine->spec_verify_policy, engine->c1_adapt_cfg.pld_stochastic,
-                    r.params.temperature, r.params.top_p, r.params.top_k);
-                if (pld_sampler_ok) {
+            if (c1_pld_step && idx == 0u && k_slot > 0 && r.pld_index && !sds.used_copy_draft) {
+                if (copy_sampler_ok) {
                     pld_c1_attempted = true;
                     const int pld_room = std::min<int>({
                         max_k_pos,
@@ -3183,7 +3206,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             }
 
             // Task C1 + Pass 15B/15M/19A AdaptiveWideCopyPolicy: Query zero-cost CopyPredictionDrafter BEFORE neural drafter!
-            if (!pld_c1_attempted && k_slot > 0 && engine->copy_draft_enabled && allow_copy_slot) {
+            if (!pld_c1_attempted && !sds.used_copy_draft && k_slot > 0 && engine->copy_draft_enabled && allow_copy_slot) {
                 const int wide_query_cap = is_tp2_probe(sds) ? k_slot
                     : (active_decode == 1 || (active_decode <= 16 && binv_exact && can_exact_bv_slot))
                     ? std::min(std::min(max_k_pos, max_k_gen),
@@ -3392,6 +3415,15 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     neural_anchor_pos.push_back(r.next_pos - 1);
                     neural_sps.push_back(sp_req);
                     if (sds.k_slot > max_k_neural) max_k_neural = sds.k_slot;
+                    // DS41_GREEDY_LONG_DRAFTS: draft past a whole block, only when the last step was nearly all right.
+                    // The plan still covers `k_slot` drafts; extend_full_draft() decides about the rest.
+                    if (engine->c1_opt_tree_cfg.long_drafts && tp2_gov_step && c1_adapt_depth_step &&
+                        elig_ids.size() == 1u && r.params.temperature <= 0.0f && trace_root == 0 &&
+                        sds.k_slot >= ds41::kDsparkBlockSize &&
+                        r.last_prefix_hits >= ds41::kDsparkBlockSize - 1) {
+                        max_k_neural = std::max(max_k_neural, std::min({engine->c1_adapt_cfg.adapt_max_k,
+                            ds41::runtime::kMaxSpecK, max_k_pos, max_k_gen, verify_limit - 1}));
+                    }
                 } else {
                     sds.k_slot = 0; // copy-only mode missed -> single target token
                 }
@@ -3501,6 +3533,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             double tree_v2_pred_emit = 1.0;
             double tree_v2_planned_ms = 0.0;
             int64_t tree_v2_kv_delta_us = 0;
+            ds41::c1::LongDraft long_draft{}; // DS41_GREEDY_LONG_DRAFTS: rows to add behind a full plan
 
             // Match the requested C1 fork budget so MAX_FORKS=1 does not evict a second parked prefix.
             const int32_t scratch_limit = c1_bayes_tree_active && use_gumbel_top8_step
@@ -4004,7 +4037,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 const auto& s0 = dec_slots[0];
                 const bool neural = s0.neural_idx >= 0;
                 trace.source = neural ? 'n'
-                    : !s0.used_copy_draft ? '-' : s0.draft_source == ds41::c1::DraftSource::PLD ? 'p' : 'c';
+                    : !s0.used_copy_draft ? '-' : ds41::c1::copy_letter(s0.draft_source);
                 trace.drafted = std::min(neural ? max_k_neural : s0.k_slot, ds41::spec_trace::kMaxK);
                 for (int j = 0; j < trace.drafted; ++j) {
                     // `draft_token_at` needs `k_neural`, which is set further down.
@@ -4241,7 +4274,13 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 const auto prices = static_cost.renewal_cost_us(dec_slots[0].base_pos, fork_cont_row_ms_eff);
                 const auto* ratio_cost = engine->c1_tree_ratio_plan ? &prices : nullptr;
                 const int32_t m_max = std::min<int32_t>(8, engine->max_prefill_chunk);
-                const int32_t k_min_eff = std::min<int32_t>(dec_slots[0].k_slot, engine->c1_tree_min_k);
+                // DS41_SAMPLED_STREAM_PLAN: one sampled stream plans from the better estimate below at the prices of one
+                // stream. These weigh every row, so neither a least depth nor the cuts by confidence apply. The probe of
+                // the depth governor still checks its draft.
+                const bool sampled_plan = routing_step && step_tree_cost_v2.enabled && step_tree_cost_v2.stream_prices &&
+                                          r0_mut.params.temperature > 0.0f;
+                const int32_t k_min_eff = std::min<int32_t>(dec_slots[0].k_slot,
+                    !sampled_plan ? engine->c1_tree_min_k : is_tp2_probe(dec_slots[0]) ? 1 : 0);
                 // Pass 25B: Feed frozen per-request OCO calibrated survival probabilities into renewal tree!
                 double oco_p1[ds41::runtime::kMaxSpecK]{};
                 double oco_p2[ds41::runtime::kMaxSpecK]{};
@@ -4264,7 +4303,10 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         ? (draft_confs.data() + conf_off)
                         : nullptr;
                 int32_t k_dual_conf_limit = k_neural_c1;
-                if (engine->c1_dual_conf_cfg.temp_eligible(r0_mut.params.temperature) && k_neural_c1 >= 2) {
+                if (sampled_plan) {
+                    ds41::profiled_budget::blend_tree_probs(k_neural_c1, r0_mut.params.temperature, c1_confs,
+                                                            oco_p1, oco_p2, use_third ? oco_p3 : nullptr);
+                } else if (engine->c1_dual_conf_cfg.temp_eligible(r0_mut.params.temperature) && k_neural_c1 >= 2) {
                     bool dcc_invalid = false;
                     k_dual_conf_limit = ds41::routing::dual_conf_prefix_limit(
                         k_neural_c1, c1_confs, oco_p1, engine->c1_dual_conf_cfg,
@@ -4291,7 +4333,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 // feature it was trained on when calibrating the first continuation (c == 0).
                 double c2t_pre_p1[ds41::runtime::kMaxSpecK]{};
                 bool c2t_applied_step = false;
-                if (engine->c1_c2t_calib_cfg.temp_eligible(r0_mut.params.temperature) && k_neural_c1 >= 1) {
+                if (!sampled_plan && engine->c1_c2t_calib_cfg.temp_eligible(r0_mut.params.temperature) && k_neural_c1 >= 1) {
                     const int k_save = std::min<int>(k_neural_c1, ds41::runtime::kMaxSpecK);
                     for (int j = 0; j < k_save; ++j) c2t_pre_p1[j] = oco_p1[j];
                     c2t_applied_step = ds41::routing::c2t_calibrate_chain(
@@ -4371,8 +4413,13 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         if (step_tree_cost_v2.plant_id && !binv_exact) {
                             routing.plant_t_ms = engine->c1_tree_plant_id.t_ms;
                         }
-                        routing.hurdle = r0_mut.spec_state.tree_v2_state.effective_hurdle(
-                            step_tree_cost_v2, routing.hurdle);
+                        // A sampled request starts with the prices of one stream. Next to other requests it plans without them.
+                        auto& renewal = r0_mut.spec_state.tree_v2_state;
+                        if (step_tree_cost_v2.sampled_stream && !step_tree_cost_v2.stream_prices && renewal.steps == 0u &&
+                            r0_mut.params.temperature > 0.0f) {
+                            renewal.reset(step_tree_cost_v2);
+                        }
+                        routing.hurdle = renewal.effective_hurdle(step_tree_cost_v2, routing.hurdle);
                     }
                     if (history) routing.chain[0] = history->find(r0_mut.last_token);
                     for (int j = 0; j < routing.available; ++j) {
@@ -4734,6 +4781,14 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     }
                     if (is_tp2_probe(dec_slots[0])) k_star = std::max(k_star, 1);
                     dec_slots[0].k_slot = std::min(k_orig, k_star);
+                    if (max_k_neural > k_orig && k_star == k_orig && planned_num_forks == 0) {
+                        double reach = 1.0; // 0 when the tree planner did not run
+                        for (int j = 0; j < k_orig; ++j) reach *= opt_tree.q[j];
+                        long_draft = ds41::c1::extend_full_draft(
+                            k_orig, max_k_neural, verify_limit - 1 - k_orig, draft_confs.data() + base_off, reach,
+                            engine->reqs.at(dec_slots[0].req_id).spec_state.tree_v2_state.current_hurdle_tps(step_tree_cost_v2),
+                            step_tree_cost_v2, (step_tree_cost_v2.plant_id && !binv_exact) ? engine->c1_tree_plant_id.t_ms : nullptr);
+                    }
                     if (k_star < k_orig) {
                         b2_k_limit = std::min(b2_k_limit, k_star);
                     }
@@ -5194,6 +5249,32 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     if (!is_greedy && !is_stoch_sam && !is_gumbel_sam) continue;
 
                     if (is_tp2_probe(sds)) continue; // no suffix after the token of the K=0 probe
+                    // DS41_EDIT_COPY: the cursor goes on behind the drafter's tokens, as far as the cold shield reaches.
+                    auto* const edit_copy = c1_edit_copy_step && planned_num_forks == 0
+                        ? engine->reqs.at(sds.req_id).edit_copy_ready() : nullptr;
+                    if (edit_copy) {
+                        const int most = engine->tp4_runtime.cold_shield_enabled()
+                            ? std::min(engine->edit_copy_cfg.max_k, ds41::cold_shield::kMaxRows - 1)
+                            : engine->edit_copy_cfg.max_k;
+                        const size_t off = static_cast<size_t>(sds.neural_idx) * static_cast<size_t>(max_k_neural);
+                        const auto draft = edit_copy->propose(std::min({
+                            most - sds.k_neural, (max_model_len - 1) - r.next_pos - sds.k_neural,
+                            r.params.max_tokens - r.generated - 1 - sds.k_neural, verify_limit - cur_batch_rows}),
+                            draft_toks.data() + off, sds.k_neural);
+                        double holds = 1.0;
+                        for (int j = 0; j < sds.k_neural; ++j)
+                            holds *= std::clamp(static_cast<double>(draft_confs[off + static_cast<size_t>(j)]), 0.0, 1.0);
+                        const int n = ds41::edit_copy::best_length(
+                            draft, r.c1_adapt_state.neural_rate(sds.k_neural, step_tree_cost_v2, c1_kv_delta_ms), holds, 0.0,
+                            step_tree_cost_v2.primary_ms(sds.k_neural),
+                            [&](int added) { return step_tree_cost_v2.primary_ms(sds.k_neural + added); });
+                        if (n > 0) {
+                            sds.sam_chain_tokens.assign(draft.token, draft.token + n);
+                            sds.k_slot = sds.k_neural + n;
+                            cur_batch_rows += n;
+                            continue;
+                        }
+                    }
                     // (2) Post-DSpark SAM Chaining (j = k_neural .. K-1): greedy (T<=0) AND exact PointMass (T>0)!
                     // Keep calibration sweep verify M exact by skipping post-budget SAM expansion during sweep.
                     if (profiled_budget_step && engine->profiled_budget_cfg.sweep) continue;
@@ -5313,6 +5394,12 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                             }
                         }
                     }
+                    // A copy that starts with another token than the drafter's next one is wrong more often than that one.
+                    if (long_draft.add > 0 && !chain_toks.empty() &&
+                        chain_toks[0] != draft_toks[static_cast<size_t>(sds.neural_idx) * static_cast<size_t>(max_k_neural) +
+                                                    static_cast<size_t>(sds.k_neural)]) {
+                        continue;
+                    }
                     const int req_min_len = used_corpus_tail ? 1 : engine->copy_draft_min_len;
                     if (static_cast<int>(chain_toks.size()) >= req_min_len) {
                         if (static_cast<int>(chain_toks.size()) > room) {
@@ -5333,6 +5420,12 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 }
             }
 
+            if (long_draft.add > 0 && dec_slots[0].sam_chain_tokens.empty() &&
+                dec_slots[0].k_neural == tree_v2_planned_k && dec_slots[0].k_slot == tree_v2_planned_k) {
+                dec_slots[0].k_slot = dec_slots[0].k_neural = tree_v2_planned_k += long_draft.add;
+                tree_v2_pred_emit  += long_draft.emit;
+                tree_v2_planned_ms += long_draft.ms;
+            }
             if (trace_root > 0) {
                 dec_slots[0].k_slot = dec_slots[0].k_neural = 0;
                 dec_slots[0].sam_chain_tokens.clear();
@@ -6114,7 +6207,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
 
                 const bool used_bv = (!used_fork_exact_fp64 && sds.bv_idx >= 0 &&
                                       static_cast<size_t>(sds.bv_idx) < bv_outs.size());
-                int32_t step_emit_toks[ds41::spec_fork::kMaxEmittedTokens]{};
+                int32_t step_emit_toks[std::max(ds41::spec_fork::kMaxEmittedTokens, ds41::kv_layout::kMaxCopyK + 1)]{};
                 int step_emit_n = 0;
                 int accepted_primary = 0;
                 bool took_sibling = false;
@@ -6406,6 +6499,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 // The draft of the cut row counts only if the request got as far as its token.
                 if (emitted <= accepted_primary) cut_hit = 0;
                 const int32_t hits = accepted_primary + cut_hit;
+                r.last_prefix_hits = hits;
                 // Audit #3 P1-06 + Pass 28A: Commit exact number of consumed fork KV rows
                 // `win_fork_kv_len = emitted - (accepted_primary + 1)` (0 if EOS/max_tokens hit on or before alt_0!).
                 int32_t win_fork_kv_len = 0;
@@ -6511,7 +6605,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     ds41::spec_trace::BatchStep::Request q{};
                     q.req      = sds.req_id;
                     q.source   = sds.used_copy_draft
-                        ? (sds.draft_source == ds41::c1::DraftSource::PLD ? 'p' : 'c') : sds.neural_idx >= 0 ? 'n' : '-';
+                        ? ds41::c1::copy_letter(sds.draft_source) : sds.neural_idx >= 0 ? 'n' : '-';
                     q.drafted  = std::min<int>(sds.draft_survival_n, ds41::spec_trace::kMaxK);
                     std::copy_n(sds.draft_survival, q.drafted, q.survival);
                     q.verified = sds.k_slot;
@@ -6628,7 +6722,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                             if (s_i == 0u && (c1_adapt_depth_step || c1_pld_step)) {
                                 r.c1_adapt_state.observe_pld_step(sds.k_slot, accepted_drafts);
                             }
-                        } else if (!sds.used_spec_mem && !sds.used_tage_ras) {
+                        } else if (!sds.used_spec_mem && !sds.used_tage_ras &&
+                                   sds.draft_source != ds41::c1::DraftSource::EditCopy) {
                             r.copy_drafter.record_outcome(sds.k_slot, accepted_drafts);
                             r.wide_copy_policy.observe_wide(sds.k_slot, accepted_drafts);
                         }
@@ -6713,8 +6808,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         sds.draft_source != ds41::c1::DraftSource::PLD && !sds.used_copy_draft) {
                         const int n_prop = (sds.k_neural > 0) ? k_neural_checked : k_checked;
                         const int n_acc  = std::min<int>(hits, n_prop);
+                        // `emitted` holds the tokens of a copied tail as well, so its rows count too.
                         const double mod_ms = ds41::c1::C1AdaptiveDepthState::modeled_primary_ms(
-                            step_tree_cost_v2, n_prop, c1_kv_delta_ms);
+                            step_tree_cost_v2, c1_edit_copy_step ? sds.k_slot : n_prop, c1_kv_delta_ms);
                         r.c1_adapt_state.observe_neural_step(
                             n_prop, n_acc, emitted, mod_ms, base_spec_k_cap, engine->c1_adapt_cfg);
                     }

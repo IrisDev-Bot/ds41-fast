@@ -1647,6 +1647,10 @@ public:
     bool prepare_fork_slots(int src_slot, int num_forks, const int* fork_slots, int base_pos, const int* j_stars, cudaStream_t stream, const int* fork_lens = nullptr);
     bool finish_fork_slots(int src_slot, int winner_idx, cudaStream_t stream, int win_fork_kv_len = 1, bool device_committed = false);
     bool has_active_fork() const noexcept { return num_active_forks_ > 0; }
+    // Rows from `pos` on are drafts that may be taken back.
+    bool spec_armed(int slot, int pos) const noexcept {
+        return slot_snap_valid_[static_cast<size_t>(slot)] != 0u && slot_snap_base_pos_[static_cast<size_t>(slot)] == pos;
+    }
     int  num_active_forks() const noexcept { return num_active_forks_; }
     int  fork_src_slot(int idx = 0) const noexcept {
         return (idx >= 0 && idx < num_active_forks_) ? forks_[static_cast<size_t>(idx)].src_slot : -1;

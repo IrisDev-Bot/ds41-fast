@@ -461,6 +461,18 @@ ds41_status_t ds41_engine_prefix_stats(const ds41_engine_t* engine, ds41_prefix_
 // applies to that step only. A negative value clears it. Scheduling only: output never depends on it.
 ds41_status_t ds41_engine_set_stream_slack(ds41_engine_t* engine, int64_t slack_us);
 
+// Rank 0, optional. The tokenizer of the server. The engine drafts from text with it (DS41_EDIT_COPY); output never
+// depends on it. Both functions run inside ds41_engine_step() and must not call the engine. `ctx` and the text of the
+// tokens have to live as long as the engine.
+typedef struct ds41_tokenizer_t {
+    const void* ctx;
+    // Bytes of a token. Returns their number, 0 for a token without text (special tokens).
+    size_t (*token_text)(const void* ctx, int32_t token, const uint8_t** out_text);
+    // Tokens of a piece of text. Returns their number, or -1 if they do not fit into `cap`.
+    int32_t (*encode)(const void* ctx, const uint8_t* text, size_t len, int32_t* out_tokens, size_t cap);
+} ds41_tokenizer_t;
+ds41_status_t ds41_engine_set_tokenizer(ds41_engine_t* engine, const ds41_tokenizer_t* tokenizer);
+
 // Per-request constrained grammar decoding hooks (optional symbol, zero ABI break).
 //
 // `build_verify_masks` builds per-row allowed-token bitmasks `[num_rows * vocab_words]` for
@@ -532,6 +544,7 @@ static_assert(offsetof(ds41_submit_opts_t, ignore_eos) == 8, "submit_opts ignore
 static_assert(offsetof(ds41_submit_opts_t, flags) == 9, "submit_opts flags offset");
 static_assert(offsetof(ds41_submit_opts_t, reserved) == 10, "submit_opts reserved offset");
 static_assert(sizeof(ds41_grammar_hooks_t) == 32, "ds41_grammar_hooks_t size");
+static_assert(sizeof(ds41_tokenizer_t) == 24, "ds41_tokenizer_t size");
 #endif
 
 #ifdef __cplusplus
