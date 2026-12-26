@@ -397,7 +397,7 @@ struct Target {
         draw(rng, true);
         cudaEvent_t e0, e1;
         CUDA(cudaEventCreate(&e0)); CUDA(cudaEventCreate(&e1));
-        for (const int m : {1, 3, 5, 12}) {
+        for (const int m : {1, 3, 5, 8, 12, 16, 24, 32, 48, 64}) {
             std::vector<double> t[2];
             for (int r = -2; r < reps; ++r) for (const int a : {0, 1, 1, 0}) {
                 flush_l2_kernel<<<g_sms * 4, 256, 0, S>>>(flush);
@@ -529,13 +529,14 @@ void timing(const Shard& s, const __nv_bfloat16* x, uint4* flush, int reps) {
     std::mt19937_64 rng(7);
     c.draw(rng);
     for (float& t : c.h_in.temp) t = 1.0f;
-    for (const int paired : {0, 2}) {
+    const int shapes[][2] = {{1, 0}, {1, 2}, {2, 0}, {4, 0}, {8, 0}};
+    for (const auto& [chats, paired] : shapes) {
         std::vector<double> t[2][3]; // [arm][head, rollout, both]
         for (int r = -2; r < reps; ++r) for (const Arm arm : {kAll, kSmall, kSmall, kAll}) {
             c.upload();
             flush_l2_kernel<<<g_sms * 4, 256, 0, S>>>(flush);
-            CUDA(cudaEventRecord(ev[0], S)); s.scan(arm == kSmall, x, s.y[arm], kDepth);
-            CUDA(cudaEventRecord(ev[1], S)); c.run(&arm, 1, paired);
+            CUDA(cudaEventRecord(ev[0], S)); s.scan(arm == kSmall, x, s.y[arm], kDepth * chats);
+            CUDA(cudaEventRecord(ev[1], S)); c.run(&arm, chats, paired);
             CUDA(cudaEventRecord(ev[2], S)); sync();
             for (int i = 0; i < 3; ++i) {
                 float ms = 0.0f;
@@ -545,8 +546,8 @@ void timing(const Shard& s, const __nv_bfloat16* x, uint4* flush, int reps) {
         }
         double med[2][3];
         for (int a = 0; a < 2; ++a) for (int i = 0; i < 3; ++i) { std::sort(t[a][i].begin(), t[a][i].end()); med[a][i] = t[a][i][t[a][i].size() / 2]; }
-        std::printf("time, us: rows of node %d of %d, reducer of one node, 5 draft rows, %d paired: head %7.1f -> %7.1f, rollout %6.1f -> %6.1f, both %7.1f -> %7.1f (%.1f)\n", s.rank,
-                    s.world, paired, med[0][0], med[1][0], med[0][1], med[1][1], med[0][2], med[1][2], med[1][2] - med[0][2]);
+        std::printf("time, us: rows of node %d of %d, reducer of one node, %d draft rows, %d paired: head %7.1f -> %7.1f, rollout %6.1f -> %6.1f, both %7.1f -> %7.1f (%.1f)\n", s.rank,
+                    s.world, kDepth * chats, paired, med[0][0], med[1][0], med[0][1], med[1][1], med[0][2], med[1][2], med[1][2] - med[0][2]);
     }
 }
 
