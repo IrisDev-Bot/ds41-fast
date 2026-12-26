@@ -203,7 +203,7 @@ New images also need memory for their pixels: 256 MiB for all requests together.
 
 If one request needs more, the answer is a `400` with the numbers: send the images over several turns. If other requests hold the memory, the answer is a `503`, or a `529` on `/v1/messages`: try again.
 
-While a request waits, the server also keeps the files of its images that it has seen before. All requests together may keep 256 MiB of them, and up to 1 GiB if enough RAM is free. Above that the answer is the same `503` or `529`.
+While a request waits, the server also keeps the files of its images that it has seen before. `/v1/responses` keeps the new input as well if it is going to store the response; up to 256 KiB of it is not counted. All requests together may keep 256 MiB, and up to 1 GiB if enough RAM is free. Above that the answer is the same `503` or `529`.
 
 With `DS41_VISION_ASYNC=1` the images are encoded one after another and give their memory back. So one request can bring more new images than the last column.
 

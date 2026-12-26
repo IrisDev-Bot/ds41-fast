@@ -480,6 +480,7 @@ void test_dual_regime_packed_prefill_and_wiring() {
         CHECK(e12.find("plan_dual_regime_prefill(") != std::string::npos);
         CHECK(e12.find("PackedShortPrefillPlanner") != std::string::npos);
         CHECK(e12.find("plan_decode_suffix_replay(") != std::string::npos);
+        CHECK(e12.find("force_prefill_class || engine->tp4_runtime.hfd_enabled(),") != std::string::npos);
         // P0-5 & P1-2 source contract checks
         CHECK(e12.find("engine->batch_invariant_exact && !tp2_packed_short_active") == std::string::npos);
         CHECK(e12.find("&pf_solo, engine->batch_invariant_exact, &pf_glp_class)") != std::string::npos);

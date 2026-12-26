@@ -338,6 +338,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                     return DS41_ERR_INTERNAL;
                 }
                 engine->worker_vis_positions = vpos;
+                // One buffer for all requests. The copy waits for the default stream_; if that ever becomes a non-blocking stream, wait for it here.
                 if (!engine->worker_vis_slab.alloc(nbytes) ||
                     cudaMemcpy(engine->worker_vis_slab.ptr, vemb.data(), nbytes, cudaMemcpyHostToDevice) != cudaSuccess) {
                     std::fprintf(stderr, "[ds41_engine] worker rank=%u CmdVisionChunk H2D failed\n", engine->cfg.rank);
