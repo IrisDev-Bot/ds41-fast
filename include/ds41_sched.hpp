@@ -236,6 +236,7 @@ struct PrefillOrder {
     // One and two ranks with the experts on the drive: a step may run only the first group of its plan, because the prompt in
     // it is suspended between two layers or because of DS41_DECODE_SHARE, and some steps run none.
     bool     one_group      = false;
+    bool     no_turn        = false; // this step encodes images, so its queue is empty on purpose (DS41_VISION_ASYNC)
 
     bool aged(const PrefillQueueItem& q) const noexcept { return srtf && q.wait_turns >= max_wait_turns; }
 
@@ -432,7 +433,7 @@ inline std::vector<PrefillSlicePlan> plan_interleaved_prefill(
     // At least one fixed-size long slice every four contested turns.
     // Which long prompt gets it is PrefillOrder's decision; newer requests may have smaller IDs.
     // With one_group an empty queue is no turn: a step that only decodes, or goes on with a suspended chunk, leaves it empty.
-    if (fairness && longs.empty() && !(order.one_group && shorts.empty())) fairness->consecutive_short = 0;
+    if (fairness && longs.empty() && !((order.one_group || order.no_turn) && shorts.empty())) fairness->consecutive_short = 0;
     if (!shorts.empty() && max_short_per_step > 0 &&
         (!fairness || fairness->consecutive_short < PrefillFairness::kMaxShortTurns)) {
         if (fairness && !longs.empty()) ++fairness->consecutive_short;
