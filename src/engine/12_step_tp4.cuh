@@ -480,7 +480,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             } else {
                 produced.push_back({id, ds41::kEosTokenId, 1, 3, 0, 0});
             }
-            if (engine->end_early_enabled) {
+            // A numerical fault ends now, also with DS41_END_EARLY=0: until its donor has left the cache nobody may
+            // reuse anything, and a request that waits for another one stays held (fault_cleanup_pending_locked).
+            if (engine->end_early_enabled || has_numerical_fault(it->second)) {
                 if (finish_request_tp4_locked(engine, id) != DS41_OK) return DS41_ERR_INTERNAL;
                 refresh_slot_metrics_locked(engine);
             } else {
