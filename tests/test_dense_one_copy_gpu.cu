@@ -275,7 +275,11 @@ void order(const Four& a, const Four& b, const Four& b0, const Four& b1) {
         const int layer = i & 1; // other bytes than the layer before
         use(1 - layer, one::kAttn, s);
         unpack_early(layer, i % 4 < 2 ? 3000 : 300);
-        use(i % 4 < 2 ? layer : 1 - layer, one::kAttn, side);
+        const int next = i % 4 < 2 ? layer : 1 - layer;
+        use(next, one::kAttn, side);
+        GPU(cudaEventRecord(join, s)); // once more when the early unpacking is over: it must not have come later
+        GPU(cudaStreamWaitEvent(side, join, 0));
+        use(next, one::kAttn, side);
     }
     std::mt19937 rng(2027);
     for (int round = 0; round < 80; ++round) {
