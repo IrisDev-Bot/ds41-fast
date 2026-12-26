@@ -91,9 +91,12 @@ struct Rank {
         CHECK(cache.reserve_decode_bitmap(layer, bm.data(), res, true));
         CHECK(cache.commit_reservation(res));
         if (!predict) return LookaheadPlan{};
-        const uint64_t before = cache.state_digest_u64();
+        const uint64_t before = cache.state_digest_u64(), right = predictor.stats().planned_right;
+        const uint32_t named = predictor.planned_among(layer, res.cold_eids.data(), static_cast<uint32_t>(res.cold_eids.size()));
+        CHECK(predictor.stats().planned_right == right); // asking changes nothing
         const LookaheadPlan plan = predictor.on_request(layer, bm.data(), res.cold_eids.data(),
                                                         static_cast<uint32_t>(res.cold_eids.size()), cache, 4u);
+        CHECK(predictor.stats().planned_right == right + named);
         CHECK(cache.state_digest_u64() == before);
         CHECK(plan.count <= 4u && (plan.count == 0u || plan.layer == layer + 1u));
         for (uint32_t i = 0u; i < plan.count; ++i) CHECK(!cache.is_expert_resident(plan.layer, plan.eids[i]));
@@ -220,7 +223,7 @@ struct ProxyRank {
     uint32_t                           gen = 0u;
 
     ProxyRank(bool compact, SimPool::Options opt, const char* lookahead_env, uint32_t* ring_fault = nullptr,
-              uint32_t history_max = kLookaheadMaxK, bool tail = false)
+              uint32_t history_max = kLookaheadMaxK)
         : pool(compact, with_lookahead(opt, lookahead_env)) {
         uint64_t digest = 0u;
         std::string err;
@@ -235,7 +238,6 @@ struct ProxyRank {
         cfg.pin_cpu            = -1;
         cfg.lookahead_max      = resolve_lookahead_max(lookahead_env, true, /*world_size=*/2);
         cfg.history_max        = std::min(cfg.lookahead_max, history_max);
-        cfg.lookahead_tail     = tail;
         CHECK(proxy.init(cfg, &cache, &pool.engine, &pool.arbiter, &db, nullptr, pool.backing, table.get(),
                          ring_fault));
         CHECK(proxy.lookahead_enabled() == (cfg.lookahead_max > 0u));
@@ -386,13 +388,13 @@ void test_history_pauses() {
     CHECK(!sw.proxy.is_faulted() && !on.proxy.is_faulted());
 }
 
-// The count that the switch goes by is there when a request is served, not a request later, also for a layer that comes
-// twice, behind a layer that is left out, and in a layer without a miss.
-void test_named_is_there(bool tail) {
+// The count that the switch goes by is what the predictor scores, request by request, also for a layer that comes twice,
+// behind a layer that is left out, and in a layer without a miss.
+void test_named_is_scored() {
     constexpr uint32_t kCycle = 6u, kSteps = 96u;
     SimPool::Options opt{};
     opt.num_layers = 4u;
-    ProxyRank r(/*compact=*/true, opt, nullptr, nullptr, kLookaheadMaxK, tail);
+    ProxyRank r(/*compact=*/true, opt, nullptr);
     uint64_t right = 0u, hot = 0u;
     for (uint32_t step = 0u; step < kSteps; ++step) {
         for (const uint32_t k : {0u, 1u, 1u, 2u, 3u, 3u}) {
@@ -810,8 +812,7 @@ int main() {
     test_proxy(true, false);
     test_proxy(true, true);
     test_history_pauses();
-    test_named_is_there(false);
-    test_named_is_there(true);
+    test_named_is_scored();
     for (const bool compact_file : {false, true}) test_zero_copy_and_hold(compact_file);
     test_overflow_ignores_hits();
     test_request_meets_read_in_flight();

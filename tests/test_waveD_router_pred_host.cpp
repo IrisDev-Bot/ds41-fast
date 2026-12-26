@@ -528,6 +528,7 @@ void test_config() {
         CHECK(sw.enabled && sw.by_misses && sw.gate4 && sw.start == rp::Start::Fused && sw.max_candidates == 3u && !sw.whole);
     }
     CHECK(!cfg(1, nullptr).by_misses && !cfg(1, nullptr).gate4);
+    CHECK(!cfg(2, nullptr, nullptr, "0-38").by_misses && !cfg(2, nullptr, nullptr, "0-38").enabled); // no layer left: past requests alone
     CHECK(!cfg(2, "1").by_misses && !cfg(2, "1").gate4 && !cfg(1, "2").by_misses && cfg(1, "2").enabled && !cfg(3, "2").enabled);
     CHECK(!rp::resolve_config(2, "2", nullptr, nullptr, nullptr, nullptr, nullptr, "0").gate4);
 

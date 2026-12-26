@@ -760,7 +760,8 @@ bool Ds41Tp4Runtime::forward_tokens(
             const bool router = tp2_guess_switch_.next(tp2_ewma_.missing, tp2_ewma_.named, tp2_ewma_.missing_known);
             const bool split = tp2_decode_split_eligible(M); // else nobody guesses
             tp2_step_decoded_ |= split;
-            tp2_router_guesses_ = router && split && M <= ds41::router_pred::kMaxRows; // more rows than its kernel takes
+            const bool fits = split && M <= ds41::router_pred::kMaxRows; // its kernel takes no more rows
+            tp2_router_guesses_ = router && fits;
             tp2_proxy_.use_history(!tp2_router_guesses_);
             tp2_guess_switch_.count(tp2_router_guesses_);
         }

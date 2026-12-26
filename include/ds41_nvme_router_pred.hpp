@@ -148,6 +148,7 @@ inline Config resolve_config(int world_size, const char* on, const char* k, cons
     uint64_t skipped = kDefaultSkip;
     if (skip != nullptr) (void)parse_layer_list(skip, skipped); // "" = skip none
     c.layers     = ((1ULL << (kLastLayer + 1)) - 1ULL) & ~skipped;
+    if (c.by_misses && c.layers == 0ULL) c.enabled = c.by_misses = false; // no router may guess: past requests do it all
     c.two_layers = reach != nullptr && reach[0] == '2' && reach[1] == '\0';
     c.whole      = (w2 != nullptr && w2[0] != '\0') ? w2[0] == '1' && w2[1] == '\0' : world_size == 1;
     if (c.enabled && (world_size == 1 || c.by_misses)) c.start = Start::Fused;
