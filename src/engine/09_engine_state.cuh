@@ -291,7 +291,7 @@ struct ds41_engine_t {
     // is meant for single-tenant deployments; set DS41_PREFIX_PARK=0 for multi-tenant serving.
     bool prefix_park_enabled = ds41::default_on_unless_zero("DS41_PREFIX_PARK");
     bool terminal_fault = false;     // latched on fatal cluster teardown to block subsequent graph/step execution
-    bool step_committed_mutation = false; // set once a step irreversibly mutates request/output state
+    bool step_committed_mutation = false; // set once a step irreversibly mutates request/output state or starts to draft
     bool end_early_enabled = true;   // Pass 6A: DS41_END_EARLY (default 1) — immediate DONE flush & slot release!
     // Pass 19E: Opt-in live W=128 <think> trace collector (`DS41_TRACE_DUMP_PATH`, strictly OFF by default!)
     bool trace_dump_enabled = false;
