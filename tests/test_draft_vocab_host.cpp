@@ -1,6 +1,7 @@
 // Host checks of include/ds41_draft_vocab.hpp: the switch, the kept ids, the rows of each shard and the rule that goes
 // back to the whole vocabulary. The kernels run in tests/test_draft_vocab_gpu.cu.
 #include "ds41_draft_vocab.hpp"
+#include "ds41_tp_layout.hpp"
 #include "ds41_lmhead_g16_rt.hpp"
 
 #include <cstdio>
@@ -16,8 +17,8 @@ namespace {
 void test_switch() {
     for (int w = 1; w <= 4; ++w) {
         for (const char* v : {static_cast<const char*>(nullptr), "", "0", "3", "11", "on", " 1"}) CHECK(dv::parse_mode(v, w) == dv::Mode::Off);
-        CHECK(dv::parse_mode("1", w) == (w <= 2 ? dv::Mode::On : dv::Mode::Off));
-        CHECK(dv::parse_mode("2", w) == (w <= 2 ? dv::Mode::Pick : dv::Mode::Off));
+        CHECK(dv::parse_mode("1", w) == (w <= 3 ? dv::Mode::On : dv::Mode::Off));
+        CHECK(dv::parse_mode("2", w) == (w <= 3 ? dv::Mode::Pick : dv::Mode::Off));
     }
     for (int p : {0, 63, 64, 127, 128, 1 << 20}) {
         for (uint64_t seed : {uint64_t{0}, uint64_t{7}, ~uint64_t{0}}) {
@@ -43,11 +44,12 @@ void test_ids() {
 void test_rows() {
     static_assert(dv::kTile == g16::kTileRows && dv::kIds == g16::kVocabRows1);
     int total = 0;
-    for (int world : {1, 2, 4}) {
-        const int rows = dv::kIds / world;
+    for (int world : {1, 2, 3, 4}) {
         for (int r = 0; r < world; ++r) {
             int n = 0;
-            const auto s = dv::shard_order(r * rows, rows, n);
+            const auto range = ds41::tp::vocab_range(r, world);
+            const int first = static_cast<int>(range.first), rows = static_cast<int>(range.size());
+            const auto s = dv::shard_order(first, rows, n);
             CHECK(static_cast<int>(s.size()) == rows && n > 0 && n % dv::kTile == 0 && n < rows);
             std::vector<uint8_t> seen(static_cast<size_t>(rows));
             int fill = 0;
@@ -55,14 +57,14 @@ void test_rows() {
                 const int v = s[static_cast<size_t>(i)];
                 CHECK(v >= 0 && v < rows && !seen[static_cast<size_t>(v)] && (i == 0 || i == n || v > s[static_cast<size_t>(i) - 1]));
                 seen[static_cast<size_t>(v)] = 1;
-                if (dv::kept(r * rows + v)) CHECK(i < n);
+                if (dv::kept(first + v)) CHECK(i < n);
                 else fill += i < n;
             }
             CHECK(fill < dv::kTile);
-            if (world == 2) total += n - fill;
+            total += n - fill;
         }
     }
-    CHECK(total == dv::kKeptIds);
+    CHECK(total == 4 * dv::kKeptIds);
     int n = 1;
     for (const auto& [first, rows] : {std::pair{0, 0}, {0, 12}, {-8, 8}, {8, dv::kIds}, {1 << 30, 8}, {128000, 64}}) { // the last one has nothing to drop
         CHECK(dv::shard_order(first, rows, n).empty() && n == 0);

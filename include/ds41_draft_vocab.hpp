@@ -1,7 +1,7 @@
 #pragma once
 
 // ============================================================================
-// include/ds41_draft_vocab.hpp - smaller vocabulary for the DSpark drafter (DS41_DRAFT_VOCAB). One and two nodes.
+// include/ds41_draft_vocab.hpp - smaller vocabulary for the DSpark drafter (DS41_DRAFT_VOCAB). Up to three nodes.
 //
 // The drafter reads the 4-bit plane of the LM head once per draft and the INT8 Markov table once per draft token. 38 %
 // of these rows are tokens of scripts that a text in Latin letters never uses. Each rank builds its plane with the other
@@ -21,7 +21,6 @@
 // ============================================================================
 
 #include "ds41_draft_vocab_ids.hpp"
-#include "ds41_nvme_offload_spec.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -47,7 +46,7 @@ enum class Mode : uint8_t { Off, On, Pick };
 inline constexpr int kBlockLog2 = 6;
 
 inline constexpr Mode parse_mode(const char* v, int world_size) noexcept {
-    if (!tp::uses_nvme_offload(world_size) || v == nullptr || v[0] == '\0' || v[1] != '\0') return Mode::Off;
+    if (world_size < 1 || world_size > 3 || v == nullptr || v[0] == '\0' || v[1] != '\0') return Mode::Off;
     return v[0] == '1' ? Mode::On : v[0] == '2' ? Mode::Pick : Mode::Off;
 }
 inline Mode env_mode(int world_size) noexcept { return parse_mode(std::getenv("DS41_DRAFT_VOCAB"), world_size); }

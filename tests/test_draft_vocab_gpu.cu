@@ -1,5 +1,5 @@
-// make test-draft-vocab-gpu on one GB10. The smaller draft vocabulary (DS41_DRAFT_VOCAB) at the shard sizes of one and
-// two nodes, with the shipped kernels: LM head over a plane in another order (src/runtime/16b_lm_head_g16.cuh), draft head
+// make test-draft-vocab-gpu on one GB10. The smaller draft vocabulary (DS41_DRAFT_VOCAB) at the shard sizes of one,
+// two and three nodes, with the shipped kernels: LM head over a plane in another order (src/runtime/16b_lm_head_g16.cuh), draft head
 // (16c_dspark_head_g16.cuh), copy of the Markov rows (16d_draft_vocab.cuh) and rollout (include/ds41_dspark_fast_body.cuh).
 // Synthetic weights, no model needed, about 4 GB.
 //
@@ -8,8 +8,8 @@
 //   target    the eight best tokens of the LM head and all logits of its first scan have the same bits and ids
 //   head      the same for the logits of the draft head, all rows and kept rows, before and after the refinement
 //   rollout   the best candidates of every step have the same ids and the same bits, the drafted tokens are the same, and
-//             the mass of the rest differs by rounding only (another split of the sum over the CTAs). With two nodes both
-//             shards run here and the reducer merges their packets, with the kept rows on one of them and on both
+//             the mass of the rest differs by rounding only (another split of the sum over the CTAs). With more nodes all
+//             shards run here and the reducer merges their packets, with the kept rows on some of them and on all
 //   control   with the ids left in the order of the plane the comparison must fail
 // Then times with a cold L2, order a b b a: LM head by the order of the plane, draft head and rollout by the rows.
 #include "ds41_tp4_runtime.hpp"
@@ -183,7 +183,7 @@ struct Shard {
     float* y[3]; // logits, see Arm
 
     Shard(int r, int w, const __nv_bfloat16* all_head, const __nv_bfloat16* all_embed, const __nv_bfloat16* all_mk)
-        : rank(r), world(w), V(kVocab / w), first(r * V), ctas(std::min(64, g_sms)), order(dv::shard_order(first, V, kept_rows)),
+        : rank(r), world(w), V(static_cast<int>(tp::vocab_range(r, w).size())), first(static_cast<int>(tp::vocab_range(r, w).first)), ctas(std::min(64, g_sms)), order(dv::shard_order(first, V, kept_rows)),
           head(all_head + static_cast<size_t>(first) * H), embed(all_embed) {
         for (float*& p : y) p = dev<float>(static_cast<size_t>(g16d::dg::kMaxRows) * V);
         ids = dev<int32_t>(V);
@@ -257,14 +257,14 @@ struct Shard {
     }
 };
 
-// The chain of the engine over the shards of one or two nodes: each token is drafted from the one before.
+// The chain of the engine over the shards of all nodes: each token is drafted from the one before.
 struct Chain {
     std::vector<const Shard*> nodes;
-    Cand* packets = dev<Cand>(static_cast<size_t>(2) * kDepth * kMaxRows); // [draft position][node][history]
+    Cand* packets = dev<Cand>(static_cast<size_t>(3) * kDepth * kMaxRows); // [draft position][node][history]
     Out* out = dev<Out>((kDepth + 1) * kMaxRows);
     Inputs *in = dev<Inputs>(1), h_in{};
 
-    Cand* at(int j, int node, int rows) const { return packets + j * 2 * kMaxRows + node * rows; }
+    Cand* at(int j, int node, int rows) const { return packets + j * 3 * kMaxRows + node * rows; }
     void draw(std::mt19937_64& rng) {
         const float temps[] = {0.0f, 0.3f, 0.6f, 1.0f, 1.0f, 1.3f}, top_ps[] = {1.0f, 0.95f, 0.8f};
         for (int b = 0; b < kMaxRows; ++b) {
@@ -408,7 +408,7 @@ struct Target {
                 if (r >= 0) t[a].push_back(ms * 1e3);
             }
             for (auto& v : t) std::sort(v.begin(), v.end());
-            std::printf("time, us: node %d of %d, scan of the LM head at %d rows: %7.1f -> %7.1f with the kept rows in front\n", s.rank, s.world, m,
+            std::printf("time, us: node %d of %d, norms and scan of the LM head at %d rows: %7.1f -> %7.1f with the kept rows in front\n", s.rank, s.world, m,
                         t[0][t[0].size() / 2], t[1][t[1].size() / 2]);
         }
     }
@@ -484,13 +484,13 @@ void check_rollout(Chain& c, const __nv_bfloat16* x, int rounds) {
         for (const Shard* s : c.nodes) s->heads(x, sh[0] * kDepth);
         for (int round = 0; round < rounds; ++round) for (int copies = 1; copies < 1 << world; ++copies) { // bit w: node w reads the kept rows only
             c.draw(rng);
-            Arm test[2], ref[2];
+            Arm test[3], ref[3];
             for (int w = 0; w < world; ++w) { test[w] = copies >> w & 1 ? kSmall : kAll; ref[w] = copies >> w & 1 ? kReference : kAll; }
             std::vector<Cand> t[3]; std::vector<Out> o[3];
             for (int a = 0; a < 3; ++a) { // reference, kept rows, the same with rows of the plane instead of ids
-                CUDA(cudaMemsetAsync(c.packets, 0, sizeof(Cand) * 2 * kDepth * kMaxRows, S)); CUDA(cudaMemsetAsync(c.out, 0, sizeof(Out) * (kDepth + 1) * kMaxRows, S));
+                CUDA(cudaMemsetAsync(c.packets, 0, sizeof(Cand) * 3 * kDepth * kMaxRows, S)); CUDA(cudaMemsetAsync(c.out, 0, sizeof(Out) * (kDepth + 1) * kMaxRows, S));
                 c.upload(); c.run(a ? test : ref, sh[0], sh[1], a != 2); sync();
-                t[a] = down(c.packets, 2 * kDepth * kMaxRows); o[a] = down(c.out, (kDepth + 1) * kMaxRows);
+                t[a] = down(c.packets, 3 * kDepth * kMaxRows); o[a] = down(c.out, (kDepth + 1) * kMaxRows);
             }
             bool wrong = false;
             for (int j = 0; j < kDepth; ++j) for (int w = 0; w < world; ++w) {
@@ -569,7 +569,7 @@ int run(int argc, char** argv) { // [rounds of comparisons] [repetitions of a ti
     const Ties ties;
     ties.plant(head, x);
     sync();
-    for (const int world : {1, 2}) {
+    for (const int world : {1, 2, 3}) {
         std::vector<std::unique_ptr<Shard>> shards;
         Chain c;
         for (int r = 0; r < world; ++r) { shards.push_back(std::make_unique<Shard>(r, world, head, embed, mk)); c.nodes.push_back(shards.back().get()); }
