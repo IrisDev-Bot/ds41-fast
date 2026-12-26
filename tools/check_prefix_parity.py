@@ -24,6 +24,7 @@ Standard library only. Exit code 0: all equal, 1: a difference or a missing comp
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import random
 import re
@@ -119,10 +120,15 @@ def compare_logs(paths: List[str]) -> int:
     seen: Dict[Tuple[int, int], List[Tuple[str, ...]]] = {}
     levels: Dict[int, Tuple[int, int, int]] = {}
     silent, nodes = [], 0
+    files: Dict[object, str] = {}
     for path in paths:
         before = sum(map(len, seen.values()))
-        with open(path, encoding="utf-8", errors="replace") as fh:
-            for line in fh:
+        content = hashlib.sha256()
+        with open(path, "rb") as fh:
+            info = os.fstat(fh.fileno())
+            for raw in fh:
+                content.update(raw)
+                line = raw.decode("utf-8", "replace")
                 m = DIGEST.search(line)
                 if m:
                     seen.setdefault((int(m[1]), int(m[2])), []).append(m.groups()[2:])
@@ -132,6 +138,12 @@ def compare_logs(paths: List[str]) -> int:
                 m = RESUME.search(line)
                 if m:
                     levels[int(m[2])] = (int(m[1]), int(m[3]), int(m[4]))
+        # Hashes compared with themselves are always equal. A link and a copy are the same log, too.
+        for key in ((info.st_dev, info.st_ino), content.digest()):
+            if key in files:
+                print(f"FAIL: {path} is the same log as {files[key]}. Give the log of each rank once.")
+                return 1
+            files[key] = path
         if sum(map(len, seen.values())) == before:
             silent.append(path)
     compared, bad = 0, 0

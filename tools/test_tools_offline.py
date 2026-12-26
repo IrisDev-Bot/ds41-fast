@@ -19,6 +19,7 @@ import io
 import json
 import os
 import runpy
+import shutil
 import socket
 import subprocess
 import sys
@@ -621,6 +622,16 @@ def test_prefix_parity(srv: MockServerContext, tmpdir: str) -> None:
         proc = srv.run_cmd([sys.executable, PARITY_SCRIPT, "--compare-logs", *paths], expect_rc=rc)
         assert expect in proc.stdout, (name, proc.stdout)
         assert ("No layer-20 resume" in proc.stdout) == ("level=3" not in logs[0] and name != "alone"), (name, proc.stdout)
+    # One run without a second, cold one has nothing to compare. The same log given twice must not make up for it.
+    once = os.path.join(tmpdir, "parity_once.log")
+    with open(once, "w", encoding="utf-8") as fh:
+        fh.write("".join(digest(0, 900 + i) for i in range(n)))
+    link, copy = os.path.join(tmpdir, "parity_link.log"), os.path.join(tmpdir, "parity_copy.log")
+    os.symlink(once, link)
+    shutil.copyfile(once, copy)
+    for name, paths in (("path", [once, once]), ("link", [once, link]), ("copy", [copy, once])):
+        proc = srv.run_cmd([sys.executable, PARITY_SCRIPT, "--compare-logs", *paths], expect_rc=1)
+        assert f"FAIL: {paths[1]} is the same log as {paths[0]}" in proc.stdout, (name, proc.stdout)
     print("[PASS] test_prefix_parity (reused against cold answers, and the prefix_digest log comparison)")
 
 
