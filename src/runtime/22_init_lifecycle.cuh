@@ -2734,11 +2734,12 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
 
     const char* env_avg_cap = std::getenv("DS41_TP2_AVG_CAP");
     uint32_t total_slots = 0u;
+    const uint64_t auto_headroom_mib = tp2_stage_a::auto_headroom_mib(weights_->world_size()) -
+        (engram_.startup_spare_bytes ? uint64_t{engram_.startup_spare_bytes(cfg_.max_batch_tokens)} >> 20 : 0ULL);
+    const uint64_t engram_later_bytes = engram_.startup_bytes ? uint64_t{engram_.startup_bytes(cfg_.max_batch_tokens)} : 0ULL;
     if (tp2_stage_a::is_tp2_avg_cap_auto(env_avg_cap)) {
-        const uint64_t auto_headroom_mib = tp2_stage_a::auto_headroom_mib(weights_->world_size()) -
-            (engram_.startup_spare_bytes ? uint64_t{engram_.startup_spare_bytes(cfg_.max_batch_tokens)} >> 20 : 0ULL);
         // Not more than the checks below, which see MemAvailable alone, let pass. The headroom was measured with whole pages.
-        const uint64_t floor_mib  = min_free_ram_mib_ + (whole_pages >> 20);
+        const uint64_t floor_mib  = min_free_ram_mib_ + ((whole_pages + engram_later_bytes + (1ULL << 20) - 1ULL) >> 20);
         const uint64_t unseen_mib = std::min<uint64_t>(dense_free_mib(avail_mib), auto_headroom_mib > floor_mib ? auto_headroom_mib - floor_mib : 0ULL);
         const tp2_stage_a::AutoSlotBudget own_budget{
             avail_mib + unseen_mib, floor_mib, aux_tp2_bytes,
@@ -2815,7 +2816,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     uint32_t rec_avg_cap = avg_cap;
     if (!tp2_stage_a::check_tp2_mem_budget(
             avail_mib, min_free_ram_mib_, total_resident_bytes, aux_tp2_bytes + whole_pages,
-            resident_slot_bytes, avg_cap, &rec_avg_cap, err_out, planned_carveout_resident_bytes)) {
+            resident_slot_bytes, avg_cap, &rec_avg_cap, err_out, planned_carveout_resident_bytes, engram_later_bytes, auto_headroom_mib)) {
         return false;
     }
 
@@ -2832,7 +2833,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     if (ahead_bytes > 0ULL &&
         !tp2_stage_a::check_tp2_mem_budget(
             avail_mib, min_free_ram_mib_, total_resident_bytes, aux_tp2_bytes + whole_pages + ahead_bytes,
-            resident_slot_bytes, avg_cap, nullptr, nullptr, planned_carveout_resident_bytes)) {
+            resident_slot_bytes, avg_cap, nullptr, nullptr, planned_carveout_resident_bytes, engram_later_bytes)) {
         read_ahead       = tp2_stage_a::ReadAheadPlan{};
         tp2_router_pred_ = ds41::router_pred::Config{};
         std::fprintf(stderr, "[ds41_tp2] rank=%d next-layer read-ahead off: no room for its %llu MiB\n",
