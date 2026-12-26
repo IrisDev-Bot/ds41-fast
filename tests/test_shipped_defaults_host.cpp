@@ -35,6 +35,7 @@
 #include "ds41_decode_fused.cuh"
 #include "ds41_decode_evict_first.hpp"
 #include "ds41_dspark_head_g16.hpp"
+#include "ds41_draft_vocab.hpp"
 #include "ds41_dspark_moe_m3_pdl.hpp"
 #include "ds41_early_publish.hpp"
 #include "ds41_attn_shard_load.hpp"
@@ -310,6 +311,7 @@ std::vector<Row> table() {
         {"DS41_VISION_ROCE_BCAST", "0", kOptIn, [] { return b(ds41::vision_roce::env_vision_roce_bcast()); }},
         {"DS41_RING4_VISION_ROCE", "1", kOn, [] { return b(ds41::vision_roce::env_ring4_vision_roce()); }},
         {"DS41_TP3_VISION_ROCE", "1", kOn, [] { return b(ds41::vision_roce::env_tp3_vision_roce()); }},
+        {"DS41_TP2_VISION_ROCE", "1", kOn, [] { return b(ds41::vision_roce::env_tp2_vision_roce()); }},
         {"DS41_OFFLOAD_EMBED", "1", kOn, [] {
              return b(ds41::embed_offload::decide(2, std::getenv("DS41_OFFLOAD_EMBED"), false).offload);
          }},
@@ -427,12 +429,12 @@ std::vector<Row> table() {
         {"DS41_OFFLOAD_READ_AHEAD_TAIL", "0", kOptIn, [] { return b(ds41::tp2::resolve_read_ahead_tail(std::getenv("DS41_OFFLOAD_READ_AHEAD_TAIL"))); }},
         {"DS41_OFFLOAD_READ_WINDOW", "0", kOptIn, [] { return b(ds41::tp2::resolve_read_window(std::getenv("DS41_OFFLOAD_READ_WINDOW"))); }},
         {"DS41_OFFLOAD_ALIGNED_READS", "1", kOn, [] {
-            // On at one node only, and only on a drive like the measured one.
+            // On at one and two nodes, and only on a drive like the measured one.
             ds41::tp2::DriveCommandMap spark{};
             spark.one_nvme = spark.known = spark.blocks_fit = true;
             const auto on = [](int w, const ds41::tp2::DriveCommandMap& d) {
                 return ds41::tp2::resolve_aligned_reads(w, std::getenv("DS41_OFFLOAD_ALIGNED_READS"), d) > 0u; };
-            return on(2, spark) || on(3, spark) || on(4, spark) || on(1, {}) ? std::string("other") : b(on(1, spark)); }},
+            return on(1, spark) != on(2, spark) || on(3, spark) || on(4, spark) || on(1, {}) || on(2, {}) ? std::string("other") : b(on(1, spark)); }},
         {"DS41_TP2_COLD_SHIELD", "0", kOptIn, [] {
             using ds41::cold_shield::config_from_env;
             return b(config_from_env(1).enabled || config_from_env(2).enabled); }},
@@ -456,6 +458,9 @@ std::vector<Row> table() {
         {"DS41_TP1_DSPARK_FAST_MOE", "1", kOn, [] { return b(ds41::dspark_moe_m3::env_tp1_dspark_fast_moe()); }},
         {"DS41_TP1_DSPARK_EXPERT_CACHE", "50", kOn, {}, "include/ds41_dspark_expert_store.hpp", "inline constexpr int kDefaultPercent = 50;"},
         {"DS41_DSPARK_MK_L2_KEEP_MIB", "20", kOn, {}, "include/ds41_dspark_fast_body.cuh", "inline constexpr int kDefaultMkL2KeepMib = 20;"},
+        {"DS41_DRAFT_VOCAB", "1", kOn, [] {
+            using ds41::draft_vocab::env_mode; using ds41::draft_vocab::Mode;
+            return env_mode(3) != Mode::Off || env_mode(4) != Mode::Off ? std::string("other") : b(env_mode(1) == Mode::On && env_mode(2) == Mode::On); }},
         {"DS41_TP2_COMPACT_SLOTS", "1", kOn, {}, "src/runtime/22_init_lifecycle.cuh", "!env_flag_default_on(\"DS41_TP2_COMPACT_SLOTS\")"},
         {"DS41_TP2_PREFILL_TMA", "1", kOn, [] {
              return b(ds41::tp2_prefill_tma::enabled_for(1152) && ds41::tp2_prefill_tma::enabled_for(2304));

@@ -1081,7 +1081,7 @@ struct Prepared {
     history: History,
     prompt: Vec<i32>,
     images: Vec<vision::PreparedImage>,
-    /// For `request.input`, which waits for the store.
+    /// For `request.input`, which waits for the store, and for `history`.
     kept: vision::VisionHostReservation,
 }
 
@@ -1096,6 +1096,12 @@ fn prepare(
     let mut request = parse_request(root, store.enabled())?;
     let req_id = crate::NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
     let mut params = crate::parse_chat_req_params(&request.chat, req_id)?;
+    request.input.shrink_to_fit(); // the parser leaves room for more items
+    let new = if request.store { waiting_bytes(&request.input) } else { 0 };
+    // An earlier conversation needs a byte: it may leave the store meanwhile and counts in full then (`History::release`),
+    // so none is taken while the waiting requests already hold more than the limit.
+    let kept = vision::reserve_kept(new.max(usize::from(request.previous.is_some())))
+        .map_err(|e| error("503 Service Unavailable", "server_error", Some("input"), None, &e))?;
     let history = match &request.previous {
         None => History::default(),
         Some(id) => store.history(id).ok_or_else(|| {
@@ -1108,8 +1114,6 @@ fn prepare(
             )
         })?,
     };
-    let kept = vision::reserve_kept(if request.store { waiting_bytes(&request.input) } else { 0 })
-        .map_err(|e| error("503 Service Unavailable", "server_error", Some("input"), None, &e))?;
     let mut items = history.items();
     let known = items.len();
     items.extend(request.input.iter());
@@ -1381,7 +1385,7 @@ fn create<B: EngineBackend>(
             body = envelope.render(status.clone(), &out.items, Some(&usage));
         }
     }
-    drop(kept); // the store has the input now, or nobody: a client that reads slowly holds no room
+    drop((kept, history)); // the store has the input now, or nobody: a client that reads slowly holds no room
     let reply = if request.stream {
         out.event(&format!("response.{}", status.name()), format_args!("\"response\":{body}"));
         out.frames

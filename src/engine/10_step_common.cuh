@@ -283,6 +283,7 @@ inline void record_slot_history_locked(
         }
         hist[static_cast<size_t>(p)] = token_ids[m];
     }
+    if (engine->use_tp4_runtime) engine->tp4_runtime.note_draft_vocab(slot_ids, token_ids, positions, M);
     // Pass 15G / Pass 16N: When F <= 4 forks are active, mirror the in-batch primary prefix
     // `[base_pos .. base_pos + j_star[f]]` into `slot_history[fork_slot[f]]` so Engram
     // 3-gram hashing at `pos_s` sees the exact committed + primary-prefix context on ALL ranks!
@@ -436,6 +437,7 @@ inline bool exec_finish_fork_locked(ds41_engine_t* engine, const WireForkCmd& fc
                     sh[static_cast<size_t>(pos_s + fj)] = fc.cont_tok[fj - 1];
                 }
             }
+            engine->tp4_runtime.follow_draft_vocab(fc.src_slot, sh); // these tokens were fed in the slot of the fork
         }
     }
     for (int f = 0; f < fc.num_forks; ++f) {
@@ -1233,6 +1235,7 @@ inline bool apply_consuming_adopt_locked(
     if (new_len >= 0 && hist.size() > static_cast<size_t>(new_len)) {
         hist.resize(static_cast<size_t>(new_len));
     }
+    engine->tp4_runtime.follow_draft_vocab(slot_id, hist);
     if (engine->tp4_runtime.hfd_enabled()) {
         (void)engine->tp4_runtime.reset_hfd_slot(slot_id);
         if (hist.size() >= 2u) {
@@ -1488,6 +1491,7 @@ inline bool apply_prefix_resume_locked(
     }
     auto& hist = engine->slot_history[static_cast<size_t>(child_slot)];
     hist.assign(dhist.begin(), dhist.begin() + replay_start);
+    engine->tp4_runtime.follow_draft_vocab(child_slot, hist);
     if (engine->tp4_runtime.hfd_enabled()) {
         (void)engine->tp4_runtime.reset_hfd_slot(child_slot);
         if (hist.size() >= 2u) {
@@ -2284,6 +2288,7 @@ inline bool apply_prefix_share_locked(
     }
     auto& hist = engine->slot_history[static_cast<size_t>(child_slot)];
     hist.assign(dhist.begin(), dhist.begin() + hit_len);
+    engine->tp4_runtime.follow_draft_vocab(child_slot, hist);
     if (engine->tp4_runtime.hfd_enabled()) {
         (void)engine->tp4_runtime.reset_hfd_slot(child_slot);
         if (hist.size() >= 2u) {

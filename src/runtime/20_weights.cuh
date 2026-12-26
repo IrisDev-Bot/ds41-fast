@@ -368,6 +368,18 @@ bool Ds41ModelWeights::build_lmhead_g16_from_bf16(std::string* err_out) {
     owned_gpu_allocs_.insert(owned_gpu_allocs_.end(), p, p + 4);
 
     LmHeadG16View h;
+    std::vector<int32_t> order;
+    if (ds41::draft_vocab::env_mode(world_size_) != ds41::draft_vocab::Mode::Off) {
+        order = ds41::draft_vocab::shard_order(head_vocab_offset_, head_w_.rows, h.draft_rows);
+    }
+    if (!order.empty()) {
+        int32_t* ids = nullptr;
+        if (!check_cuda(cudaMalloc(&ids, order.size() * sizeof(int32_t)), "cudaMalloc order of the g16 LM head", err_out)) return false;
+        owned_gpu_allocs_.push_back(ids);
+        if (!check_cuda(cudaMemcpy(ids, order.data(), order.size() * sizeof(int32_t), cudaMemcpyHostToDevice),
+                        "order of the g16 LM head", err_out)) return false;
+        h.row_ids = ids;
+    }
     h.coarse       = static_cast<const uint8_t*>(p[0]);
     h.residual     = static_cast<const uint8_t*>(p[1]);
     h.bound1       = static_cast<const float*>(p[2]);
@@ -376,7 +388,7 @@ bool Ds41ModelWeights::build_lmhead_g16_from_bf16(std::string* err_out) {
     h.vocab_offset = head_vocab_offset_;
     g16rt::g16_build_kernel<<<h.vocab_local, g16::kBlocks>>>(
         static_cast<const __nv_bfloat16*>(head_w_.data), static_cast<uint8_t*>(p[0]), static_cast<uint8_t*>(p[1]),
-        static_cast<float*>(p[2]), static_cast<float*>(p[3]));
+        static_cast<float*>(p[2]), static_cast<float*>(p[3]), h.row_ids);
     if (!check_cuda(cudaPeekAtLastError(), "build g16 LM head", err_out) ||
         !check_cuda(cudaDeviceSynchronize(), "sync g16 LM head", err_out)) {
         return false;

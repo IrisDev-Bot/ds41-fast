@@ -12334,11 +12334,16 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             format!("POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{input}", input.len())
         };
         let kept = response_store::ResponseStore::new(response_store::StoreLimits { max_responses: 64, max_bytes: 1 << 30, ttl: None });
-        let item = parse_json(responses(&urls[0]).split_once("\r\n\r\n").unwrap().1).unwrap();
-        let need = response_store::waiting_bytes(item.get("input").and_then(JsonVal::as_arr).unwrap());
+        let JsonVal::Obj(fields) = parse_json(responses(&urls[0]).split_once("\r\n\r\n").unwrap().1).unwrap() else { panic!() };
+        // Not a copy: that has no spare room.
+        let Some((_, JsonVal::Arr(mut items))) = fields.into_iter().find(|(key, _)| key == "input") else { panic!() };
+        items.shrink_to_fit();
+        let need = response_store::waiting_bytes(&items);
         assert!(need > urls[0].len() && need < urls[0].len() + 2000, "{need}");
         let escaped = parse_json(&format!(r#""{}\n""#, urls[0])).unwrap(); // a line break at the end does not double it
-        assert!(response_store::waiting_bytes(&[escaped]) < urls[0].len() + 2000);
+        assert!(response_store::waiting_bytes(&vec![escaped]) < urls[0].len() + 2000);
+        items.reserve_exact(1 << 20); // room without items is memory, too
+        assert!(response_store::waiting_bytes(&items) > need + (16 << 20));
         let (request, fit) = (responses(&urls[0]), 256 * MIB / need);
         let refused = Mutex::new(Vec::new());
         gone.store(0, Ordering::Release);
@@ -12357,12 +12362,66 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             let left = (20..40).filter(|i| !refused.lock().unwrap().contains(i)).count();
             wait_for("the inputs of those who hang up are given back", || vision::kept_file_bytes() == left * need);
             open();
+            let mut stored = 0;
             for (i, r) in requests.into_iter().enumerate() {
                 let (out, no) = (r.join().unwrap(), refused.lock().unwrap().contains(&i));
+                stored += usize::from(out.contains("\"store\":true"));
                 if no { assert!(out.starts_with("HTTP/1.1 503 "), "{out}"); }
                 else if i < 20 { assert!(out.is_empty() || out.contains("client disconnected"), "{out}"); }
                 else { assert!(out.contains("\"store\":true") || out.contains("server_is_overloaded"), "{out}"); }
             }
+            assert!(stored > 0);
+        }));
+        assert_eq!(vision::kept_file_bytes(), 0);
+        assert!(vision::reserve_kept(256 * MIB + 1).unwrap_err().ends_with("the input is too large, send less"));
+
+        // The time is over while a large input waits.
+        waiting_room(&|open| {
+            let (mut out, held) = (Vec::new(), std::cell::Cell::new(0));
+            TEST_TIMEOUT_OVERRIDE.with(|c| c.set(Some(Duration::from_millis(300))));
+            let look = || { held.set(held.get().max(vision::kept_file_bytes())); false };
+            assert!(responses::serve(&driver, tok, &kept, false, request.clone(), &mut out, &look).is_none());
+            TEST_TIMEOUT_OVERRIDE.with(|c| c.set(None));
+            let out = String::from_utf8(out).unwrap();
+            assert!(out.starts_with("HTTP/1.1 504 ") && out.contains("timed out"), "{out}");
+            assert_eq!((held.get(), vision::kept_file_bytes()), (need, 0));
+            open();
+        });
+
+        // A request goes on with a stored conversation that is deleted while it waits: the conversation counts until the
+        // request ends or the store has it again. If that is more than the limit, long conversations have to wait.
+        let http = |method: &str, path: &str, body: &str, gone: &dyn Fn() -> bool| {
+            let mut out = Vec::new();
+            let req = format!("{method} /v1/responses{path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            assert!(responses::serve(&driver, tok, &kept, false, req, &mut out, gone).is_none());
+            String::from_utf8(out).unwrap()
+        };
+        let id_of = |out: &str| { let at = out.find("\"resp_").unwrap_or_else(|| panic!("{out}")) + 1; out[at..].split('"').next().unwrap().to_string() };
+        let first = |_: usize| id_of(&http("POST", "", request.split_once("\r\n\r\n").unwrap().1, &|| false));
+        let next = |id: &str| format!(r#"{{"model":"deepseek-v4.1-flash-1214","max_output_tokens":2,"input":"go on","previous_response_id":"{id}"}}"#);
+        let long = [0, 1, 2].map(first);
+        assert_eq!(vision::kept_file_bytes(), 0);
+        // A request has its conversation when it looks at its connection for the first time.
+        let (hang_up, has_it) = (AtomicBool::new(false), [false, false].map(AtomicBool::new));
+        waiting_room(&|open| std::thread::scope(|s| {
+            let (http, next, long, hang_up, has_it) = (&http, &next, &long, &hang_up, &has_it);
+            let ends = s.spawn(move || http("POST", "", &next(&long[0]), &|| { has_it[0].store(true, Ordering::Release); hang_up.load(Ordering::Acquire) }));
+            let stays = s.spawn(move || http("POST", "", &next(&long[1]), &|| { has_it[1].store(true, Ordering::Release); false }));
+            wait_for("both have their conversation", || has_it.iter().all(|b| b.load(Ordering::Acquire)));
+            assert_eq!(vision::kept_file_bytes(), 2);
+            for id in &long[..2] { assert!(http("DELETE", &format!("/{id}"), "", &|| false).contains("\"deleted\":true")); }
+            assert!(vision::kept_file_bytes() > 2 * need);
+            let others = vision::reserve_kept(256 * MIB - vision::kept_file_bytes()).unwrap();
+            let r = http("POST", "", &next(&long[2]), &|| false);
+            assert!(r.starts_with("HTTP/1.1 503 ") && r.contains("waiting requests hold 256 MiB"), "{r}");
+            drop(others);
+            hang_up.store(true, Ordering::Release);
+            let out = ends.join().unwrap();
+            assert!(out.is_empty() || out.contains("client disconnected"), "{out}");
+            wait_for("one conversation is given back", || (need..2 * need).contains(&vision::kept_file_bytes()));
+            open();
+            let out = stays.join().unwrap();
+            assert!(out.contains("\"store\":true"), "{out}");
         }));
         assert_eq!(vision::kept_file_bytes(), 0);
 

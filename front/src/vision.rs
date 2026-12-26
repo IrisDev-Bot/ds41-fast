@@ -237,6 +237,7 @@ pub fn outstanding_vision_host_bytes() -> usize {
 
 /// Bounds for what all waiting requests keep together: image files (`KeptFile`) and the input that /v1/responses is
 /// going to store. With the default settings its longest conversation fits into the lower one (216 MiB of files, 32 MiB of input).
+/// Conversations that leave its store while a request uses them come on top (`count_kept`), at most as much as the store holds.
 const MIN_KEPT_FILE_BYTES: usize = 256 << 20;
 const MAX_KEPT_FILE_BYTES: usize = 1 << 30;
 static KEPT_FILE_BYTES: AtomicUsize = AtomicUsize::new(0);
@@ -267,12 +268,18 @@ pub fn reserve_kept(need: usize) -> Result<VisionHostReservation, String> {
             Ok(_) => {
                 let mib = |b: usize| b.div_ceil(1 << 20);
                 return Err(format!(
-                    "{BUDGET_EXCEEDED}: waiting requests hold {} MiB of images and long inputs, this one needs {} MiB, the limit is {} MiB now; try again later or send less",
-                    mib(held), mib(need), mib(limit)
+                    "{BUDGET_EXCEEDED}: waiting requests hold {} MiB of images and long inputs, this one needs {} MiB, the limit is {} MiB now; {}",
+                    mib(held), mib(need), mib(limit), if need > limit { "the input is too large, send less" } else { "try again later or send less" }
                 ));
             }
         }
     }
+}
+
+/// Counts bytes that a waiting request holds already, also above the limit. New ones are refused until there is room again.
+pub fn count_kept(bytes: usize) -> VisionHostReservation {
+    KEPT_FILE_BYTES.fetch_add(bytes, Ordering::AcqRel);
+    VisionHostGuard { counter: &KEPT_FILE_BYTES, bytes }
 }
 
 /// Bytes of a PNG or JPEG whose pixels the engine may ask for later. They count until they are dropped.

@@ -44,6 +44,7 @@ struct Step {
     int      pos = 0;            // position of the first token of this step
     char     source = '-';       // n: drafter, p: prompt lookup, c: other copies, -: none
     int      drafted = 0;        // drafts before any pruning
+    int      vocab = 0;          // rows of the vocabulary that the draft model read on this rank
     int32_t  draft[kMaxK]{};
     float    conf[kMaxK]{};
     bool     has_top = false;    // the three best candidates of each depth and their probabilities
@@ -124,8 +125,8 @@ public:
     void write(const Step& s, uint64_t lookups, uint64_t misses, uint64_t wait_ns) {
         if (!f_) return;
         const auto now = Step::Clock::now();
-        std::fprintf(f_, "{\"r\":%llu,\"p\":%d,\"src\":\"%c\",\"kd\":%d,\"d\":", static_cast<unsigned long long>(s.req), s.pos,
-                     s.source, s.drafted);
+        std::fprintf(f_, "{\"r\":%llu,\"p\":%d,\"src\":\"%c\",\"kd\":%d,\"v\":%d,\"d\":", static_cast<unsigned long long>(s.req), s.pos,
+                     s.source, s.drafted, s.vocab);
         list(s.draft, s.drafted);
         std::fputs(",\"c\":", f_);
         list(s.conf, s.drafted);
