@@ -465,11 +465,12 @@ void waves_cover_every_expert() {
 
 // Larger banks read further ahead, in waves of the same size.
 static void large_banks_keep_the_wave_sizes() {
-    const auto is = [](int bank_slots, uint32_t full, uint32_t idle) {
-        const StreamWaveRule r = wl::stream_wave_rule(bank_slots);
+    const auto is = [](int bank_slots, uint32_t full, uint32_t idle, int world = 2) {
+        const StreamWaveRule r = wl::stream_wave_rule(bank_slots, world);
         return r.full == full && r.idle == idle;
     };
     CHECK(is(1, 1u, 1u) && is(24, 18u, 4u) && is(40, 30u, 8u) && is(80, 30u, 8u) && is(112, 30u, 8u));
+    CHECK(is(1, 1u, 1u, 1) && is(24, 18u, 4u, 1) && is(36, 18u, 4u, 1) && is(112, 18u, 4u, 1));
 }
 
 int main() {

@@ -2483,7 +2483,7 @@ bool Ds41Tp4Runtime::init_tp2_display_carveout(int cuda_device) noexcept {
 // Chooses the resident slot layout. A compact experts file has compact slots, always. With a raw file, compact slots
 // (`DS41_TP2_COMPACT_SLOTS`, default on) need Mode A and scales that fit for every expert. Two ranks must choose the
 // same one: the slot size sets the layer caps, and the two residency directories run in lockstep. The same vote gives the
-// number of loan slots of every rank (DS41_TP2_WS_LOAN) and says whether two nodes start with large prefill banks.
+// number of loan slots of every rank (DS41_TP2_WS_LOAN) and says whether one or two nodes start with large prefill banks.
 bool Ds41Tp4Runtime::resolve_tp2_compact_slots(bool is_mode_a, bool& out_compact, uint32_t& out_loan, bool& out_large_banks,
                                                std::string* err_out) {
     const auto  t0 = std::chrono::steady_clock::now();
@@ -2527,7 +2527,7 @@ bool Ds41Tp4Runtime::resolve_tp2_compact_slots(bool is_mode_a, bool& out_compact
     }
     out_compact = tp2_stage_a::compact_slots_agreed(local_ok != 0ULL, weights_->world_size(), all);
     out_loan    = ds41::tp2_ws::loan_slots_agreed(out_compact, own_vote, weights_->world_size(), all);
-    out_large_banks = ds41::tp2_ws::large_banks_agreed(weights_->world_size(), all);
+    out_large_banks = ds41::tp2_ws::large_banks_agreed(weights_->world_size(), own_vote, all);
     if (local_ok != 0ULL && !out_compact) {
         why = can_vote ? "the peer rank needs raw slots" : "no collective to agree with the peer rank";
     }
@@ -2662,7 +2662,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         tp2_pool_mode_, std::getenv("DS41_TP2_STAGING_SLOTS"), weights_->world_size());
     tp2_prefill_own_slots_ = tp2_stage_a::resolve_tp2_prefill_bank_slots(
         std::getenv("DS41_TP2_PREFILL_BANK_SLOTS"),
-        large_banks ? tp2_stage_a::kTwoNodePrefillBankSlots : tp2_stage_a::kDefaultModeBPrefillBankSlots,
+        large_banks ? tp2_stage_a::large_prefill_bank_slots(weights_->world_size()) : tp2_stage_a::kDefaultModeBPrefillBankSlots,
         tp2_expb_index_.hdr.blob_stride_bytes);
     // Only mode A has a staging ring worth sharing. Mode B reads misses into their resident slots.
     const auto pf_banks = ds41::tp2::plan_prefill_banks(

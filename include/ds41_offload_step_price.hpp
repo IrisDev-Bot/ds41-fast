@@ -55,7 +55,8 @@ inline constexpr StepPrice kOneRankGroup{1.05, 0.02, 6.0, 0.25, 0.05, 0.6, 0.0, 
 //   1 = the prices of kOneRankGroup for the governor and the knapsack (one rank only)
 //   2 = the row budget uses the prices of the knapsack instead of the table of four ranks
 //   4 = when the plan drafts at all, every request drafts to its full depth and the row budget picks the rows
-//   8 = above kWideRequests requests, no more rows than kNarrowRows or the requests themselves (one rank only)
+//   8 = above kWideRequests requests, more rows than kNarrowRows or the requests themselves cost as much as past the split
+//       path (one rank only)
 inline constexpr unsigned kGroupPrices  = 1u;
 inline constexpr unsigned kBudgetPrices = 2u;
 inline constexpr unsigned kDraftDeep    = 4u;
@@ -72,7 +73,7 @@ inline uint32_t planned_row_limit(int world_size, unsigned row_plan, uint32_t re
 }
 
 inline unsigned row_plan_from_env(int world_size) noexcept {
-    const unsigned def = 0u;
+    const unsigned def = world_size == 1 ? kNarrowMany : 0u;
     const char* v = std::getenv("DS41_OFFLOAD_ROW_PLAN");
     if (!ds41::tp::uses_nvme_offload(world_size)) return 0u;
     if (!v || !*v) return def;

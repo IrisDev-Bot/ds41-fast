@@ -1218,10 +1218,10 @@ void test_row_plan() {
     namespace price = ds41::offload_price;
     const char* kEnv = "DS41_OFFLOAD_ROW_PLAN";
     unsetenv(kEnv);
-    CHECK(price::row_plan_from_env(1) == 0u && price::row_plan_from_env(2) == 0u);
+    CHECK(price::row_plan_from_env(1) == price::kNarrowMany && price::row_plan_from_env(2) == 0u);
     for (const char* bad : {"", "x", "-1", "16", "3x"}) {
         setenv(kEnv, bad, 1);
-        CHECK(price::row_plan_from_env(1) == 0u && price::row_plan_from_env(2) == 0u);
+        CHECK(price::row_plan_from_env(1) == price::kNarrowMany && price::row_plan_from_env(2) == 0u);
     }
     setenv(kEnv, "6", 1);
     CHECK(price::row_plan_from_env(1) == 6u && price::row_plan_from_env(2) == 6u);
