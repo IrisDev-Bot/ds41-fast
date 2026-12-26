@@ -81,7 +81,7 @@ pub fn pixels_can_fit<'a>(images: impl Iterator<Item = &'a PreparedImage>) -> Re
 
 pub fn never_fit_text(rc: i32) -> Option<String> {
     let (need, cap) = (IMAGES_NEVER_FIT.saturating_sub(rc), MAX_OUTSTANDING_VISION_HOST_BYTES >> 20);
-    (need > 0).then(|| format!("the images of this request that are not cached need {need} MiB, the server takes {cap} MiB at a time: send fewer or smaller ones"))
+    (need > 0).then(|| format!("the pixels of the images in this request need {need} MiB, the server takes {cap} MiB at a time: send fewer or smaller ones"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,8 +235,8 @@ pub fn outstanding_vision_host_bytes() -> usize {
     OUTSTANDING_HOST_PATCH_BYTES.load(Ordering::Acquire)
 }
 
-/// Bounds for the image files that all waiting requests keep together (`KeptFile`). With the default settings the longest
-/// conversation of /v1/responses fits into the lower one.
+/// Bounds for what all waiting requests keep together: image files (`KeptFile`) and the input that /v1/responses is
+/// going to store. With the default settings its longest conversation fits into the lower one (216 MiB of files, 32 MiB of input).
 const MIN_KEPT_FILE_BYTES: usize = 256 << 20;
 const MAX_KEPT_FILE_BYTES: usize = 1 << 30;
 static KEPT_FILE_BYTES: AtomicUsize = AtomicUsize::new(0);
@@ -245,6 +245,34 @@ static KEPT_FILE_BYTES: AtomicUsize = AtomicUsize::new(0);
 fn kept_file_limit(held: usize, available: Option<u64>, floor: u64) -> usize {
     let bytes = available.map_or(0, |a| (held as u64).saturating_add(a).saturating_sub(floor));
     (bytes as usize).clamp(MIN_KEPT_FILE_BYTES, MAX_KEPT_FILE_BYTES)
+}
+
+/// Room for `need` bytes that a request keeps while it waits. The room is given back when the guard is dropped.
+pub fn reserve_kept(need: usize) -> Result<VisionHostReservation, String> {
+    let mut held = KEPT_FILE_BYTES.load(Ordering::Acquire);
+    loop {
+        let all = held.saturating_add(need);
+        // These bytes are in memory already, so MemAvailable does not count them any more.
+        let limit = if all <= MIN_KEPT_FILE_BYTES {
+            MIN_KEPT_FILE_BYTES
+        } else {
+            kept_file_limit(all, crate::vision_cache::mem_available(), crate::vision_cache::min_free_bytes())
+        };
+        // Nothing needs no room, also while less than `held` is allowed.
+        let fits = need == 0 || all <= limit;
+        // The limit belongs to this `held`: if that has changed meanwhile, look again.
+        match KEPT_FILE_BYTES.compare_exchange(held, if fits { all } else { held }, Ordering::AcqRel, Ordering::Acquire) {
+            Err(now) => held = now,
+            Ok(_) if fits => return Ok(VisionHostGuard { counter: &KEPT_FILE_BYTES, bytes: need }),
+            Ok(_) => {
+                let mib = |b: usize| b.div_ceil(1 << 20);
+                return Err(format!(
+                    "{BUDGET_EXCEEDED}: waiting requests hold {} MiB of images and long inputs, this one needs {} MiB, the limit is {} MiB now; try again later or send less",
+                    mib(held), mib(need), mib(limit)
+                ));
+            }
+        }
+    }
 }
 
 /// Bytes of a PNG or JPEG whose pixels the engine may ask for later. They count until they are dropped.
@@ -256,33 +284,8 @@ struct KeptFile {
 
 impl KeptFile {
     fn new(bytes: Vec<u8>) -> Result<Self, String> {
-        let need = bytes.len();
-        if need == 0 {
-            return Ok(Self::none()); // also while less than `held` is allowed
-        }
-        let mut held = KEPT_FILE_BYTES.load(Ordering::Acquire);
-        loop {
-            let all = held.saturating_add(need);
-            // These bytes are in memory already, so MemAvailable does not count them any more.
-            let limit = if all <= MIN_KEPT_FILE_BYTES {
-                MIN_KEPT_FILE_BYTES
-            } else {
-                kept_file_limit(all, crate::vision_cache::mem_available(), crate::vision_cache::min_free_bytes())
-            };
-            // The limit belongs to this `held`: if that has changed meanwhile, look again.
-            let fits = all <= limit;
-            match KEPT_FILE_BYTES.compare_exchange(held, if fits { all } else { held }, Ordering::AcqRel, Ordering::Acquire) {
-                Err(now) => held = now,
-                Ok(_) if fits => return Ok(Self { bytes, _reservation: VisionHostGuard { counter: &KEPT_FILE_BYTES, bytes: need } }),
-                Ok(_) => {
-                    let mib = |b: usize| b.div_ceil(1 << 20);
-                    return Err(format!(
-                        "{BUDGET_EXCEEDED}: the images of waiting requests hold {} MiB, this one needs {} MiB, the limit is {} MiB now; try again later or send smaller ones",
-                        mib(held), mib(need), mib(limit)
-                    ));
-                }
-            }
-        }
+        let _reservation = reserve_kept(bytes.len())?;
+        Ok(Self { bytes, _reservation })
     }
 
     fn none() -> Self {
@@ -404,8 +407,19 @@ impl PreparedImage {
         }
         self.patches_f32 = p.patches_f32;
         self._host_reservation = p._host_reservation;
-        self.raw = KeptFile::none();
+        if self.features.is_none() {
+            self.raw = KeptFile::none();
+        }
         Ok(())
+    }
+
+    /// Gives the pixels back that the engine was to compare with the features. The next `materialize_until` decodes them again.
+    fn release_comparison(&mut self) {
+        if self.features.is_some() && !self.patches_f32.is_empty() {
+            self.patches_f32 = Vec::new();
+            self._host_reservation = VisionHostGuard { counter: &OUTSTANDING_HOST_PATCH_BYTES, bytes: 0 };
+            self.result = ffi::DS41_IMAGE_NEEDED;
+        }
     }
 
     pub fn ffi_ref(&mut self, verify: bool) -> ffi::Ds41ImageRef {
@@ -416,7 +430,7 @@ impl PreparedImage {
                 self.patches_f32.as_ptr()
             },
             // Left out while `raw` waits: so the engine asks for the pixels, unless the prefix holds the image.
-            features_bf16: self.features.as_ref().filter(|_| self.raw.bytes.is_empty()).map_or(std::ptr::null(), |f| f.as_ptr()),
+            features_bf16: self.features.as_ref().filter(|_| self.raw.bytes.is_empty() || !self.patches_f32.is_empty()).map_or(std::ptr::null(), |f| f.as_ptr()),
             features_out: self.features_out.as_mut().map_or(std::ptr::null_mut(), FeatureBuf::as_mut_ptr),
             source_id: self.source_id,
             n_vit_h: self.n_vit_h,
@@ -665,7 +679,11 @@ pub fn submit_resolving_with<T>(
             (encode.is_none() || i.features.is_some()) && (!i.patches_f32.is_empty() || i.result == ffi::DS41_IMAGE_NEEDED)
         });
         pixels_can_fit(carried).map_err(SubmitResolveError::Engine)?;
-        // Another ask means that the reusable prefix shrank in between (the donor was evicted).
+        // Another ask means that the reusable prefix shrank in between (the donor was evicted). Then an encoder job may need
+        // the room of the images that were decoded for the last attempt, to compare them.
+        if encode.is_some() && images.iter().any(|i| i.result == ffi::DS41_IMAGE_NEEDED && i.features.is_none()) {
+            images.iter_mut().for_each(PreparedImage::release_comparison);
+        }
         let mut needed: Vec<_> = images.iter_mut().filter(|i| i.result == ffi::DS41_IMAGE_NEEDED).collect();
         // An encoder job gives the memory of its image back, so images that hold some go before those that need it,
         // and those to compare, which keep it, go last.
