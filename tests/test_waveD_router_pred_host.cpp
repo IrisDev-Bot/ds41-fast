@@ -490,12 +490,14 @@ public:
 
 // ---------------------------------------------------------------------------
 void test_guess_switch() {
-    std::printf("[0] Who guesses, by the experts that are missing\n");
+    std::printf("[0] Who guesses, by the experts that are missing and those that past requests name\n");
     rp::GuessSwitch s{};
-    CHECK(s.next(0.0f, false)); // a new server: the router
-    CHECK(s.next(rp::kRouterFrom, true) && s.next(rp::kRouterUntil + 0.1f, true)); // on until the lower bound
-    CHECK(!s.next(rp::kRouterUntil, true) && !s.next(rp::kRouterFrom, true));      // off until the upper one is passed
-    CHECK(s.next(rp::kRouterFrom + 0.1f, true));
+    CHECK(s.next(0.0f, 0.0f, false)); // a new server: the router
+    CHECK(s.next(rp::kRouterFrom, 0.0f, true) && s.next(rp::kRouterUntil + 0.1f, 0.0f, true)); // on until the lower bound
+    CHECK(!s.next(rp::kRouterUntil, 0.0f, true) && !s.next(rp::kRouterFrom, 0.0f, true));      // off until the upper one is passed
+    CHECK(s.next(rp::kRouterFrom + 0.1f, 0.0f, true));
+    CHECK(s.next(20.0f, 1.5f, true) && !s.next(20.0f, 1.7f, true)); // past requests name 7.5 %, then 8.5 % of 20
+    CHECK(!s.next(20.0f, 1.5f, true) && !s.next(20.0f, 0.9f, true) && s.next(20.0f, 0.7f, true)); // the router again below 4 %
     CHECK(s.passes == 0u);
     for (const bool now : {false, true, true, false}) s.count(now); // what the passes had, whatever was decided
     CHECK(s.passes == 4u && s.by_router == 2u && s.changes == 2u);

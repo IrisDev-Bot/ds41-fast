@@ -997,8 +997,17 @@ static void test_ewma_fault_propagation_and_arbiter() {
         REQ_CHECK(early.missing == late.missing);
         --step;
     }
+    REQ_CHECK(late.named == 0.0f);
     late.reset();
     REQ_CHECK(late.missing == 0.0f && !late.missing_known && !late.is_initialized());
+    // `named` goes the same way: only steps with a decode pass, the same weight.
+    late.update(1ULL, 440ULL, 10ULL, true, 4ULL);
+    REQ_CHECK(late.missing == 10.0f && late.named == 4.0f);
+    late.update(2ULL, 880ULL, 30ULL, false, 9ULL);
+    late.update(3ULL, 1320ULL, 40ULL, true, 9ULL);
+    REQ_CHECK(std::fabs(late.missing - 10.0f) < 1e-5f && std::fabs(late.named - 3.2f) < 1e-5f);
+    late.reset();
+    REQ_CHECK(late.named == 0.0f && late.prev_named == 0ULL);
 
     // 2. check_tp2_faulted covers proxy, decode uring, prefill uring, pinned doorbell, AND mapped GPU fault latch
     tp2::Tp2DoorbellAbi db{};

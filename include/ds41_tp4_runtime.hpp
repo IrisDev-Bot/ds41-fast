@@ -585,24 +585,28 @@ inline bool validate_expb_for_tp2_runtime(
 struct Tp2EwmaTracker {
     // `missing` takes the steps with a decode pass, and one per layer at most. It does not look at the lookups: the drive
     // thread may count the hits of the last layers later, but never a miss, because the GPU waits for that one. So both
-    // nodes take the same samples.
+    // nodes take the same samples. `named` are those of them that the guess from past requests had named.
     static constexpr uint64_t kMostMissing = ds41::tp2::kNumLayers;
 
     float    ewma         = 0.0f; // share of the lookups that miss
     float    missing      = 0.0f; // experts per step that miss
+    float    named        = 0.0f;
     bool     missing_known = false; // has seen a step with a decode pass
     bool     initialized  = false;
     uint64_t prev_lookups = 0ULL;
     uint64_t prev_misses  = 0ULL;
+    uint64_t prev_named   = 0ULL;
     uint64_t last_step_id = 0ULL;
 
     void reset() noexcept {
         ewma         = 0.0f;
         missing      = 0.0f;
+        named        = 0.0f;
         missing_known = false;
         initialized  = false;
         prev_lookups = 0ULL;
         prev_misses  = 0ULL;
+        prev_named   = 0ULL;
         last_step_id = 0ULL;
     }
 
@@ -611,6 +615,7 @@ struct Tp2EwmaTracker {
         uint64_t total_lookups,
         uint64_t total_misses,
         bool decoded = false,
+        uint64_t total_named = 0ULL,
         float alpha = 0.2f
     ) noexcept {
         const uint64_t dl = (total_lookups >= prev_lookups) ? (total_lookups - prev_lookups) : 0ULL;
@@ -622,12 +627,17 @@ struct Tp2EwmaTracker {
             initialized = true;
         }
         if (decoded) {
-            const float now = static_cast<float>(std::min(dm, kMostMissing));
-            missing       = missing_known ? (1.0f - alpha) * missing + alpha * now : now;
+            const auto mean = [&](float old, uint64_t now) noexcept {
+                const float v = static_cast<float>(std::min(now, kMostMissing));
+                return missing_known ? (1.0f - alpha) * old + alpha * v : v;
+            };
+            missing       = mean(missing, dm);
+            named         = mean(named, total_named >= prev_named ? total_named - prev_named : 0ULL);
             missing_known = true;
         }
         prev_lookups = total_lookups;
         prev_misses  = total_misses;
+        prev_named   = total_named;
         last_step_id = step_id;
     }
 
@@ -2819,7 +2829,7 @@ public:
     void nvme_offload_on_step_complete(uint64_t step_id) noexcept {
         if (!nvme_offload_active_) return;
         const auto st = tp2_proxy_.stats();
-        tp2_ewma_.update(step_id, st.total_lookups, st.total_cold_misses, std::exchange(tp2_step_decoded_, false));
+        tp2_ewma_.update(step_id, st.total_lookups, st.total_cold_misses, std::exchange(tp2_step_decoded_, false), st.history_named);
         if (step_id >= tp2_step_id_) tp2_step_id_ = step_id + 1ULL;
     }
     ds41::tp2::NvmeArbiter* tp2_nvme_arbiter() noexcept {

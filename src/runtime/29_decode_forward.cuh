@@ -757,7 +757,7 @@ bool Ds41Tp4Runtime::forward_tokens(
     if (nvme_offload_active_ && !gin.is_prefill) {
         ++tp2_step_id_;
         if (tp2_router_pred_.by_misses && !is_prefill_for_win) { // the scoring of a long prompt is no decode pass
-            const bool router = tp2_guess_switch_.next(tp2_ewma_.missing, tp2_ewma_.missing_known);
+            const bool router = tp2_guess_switch_.next(tp2_ewma_.missing, tp2_ewma_.named, tp2_ewma_.missing_known);
             const bool split = tp2_decode_split_eligible(M); // else nobody guesses
             tp2_step_decoded_ |= split;
             tp2_router_guesses_ = router && split && M <= ds41::router_pred::kMaxRows; // more rows than its kernel takes

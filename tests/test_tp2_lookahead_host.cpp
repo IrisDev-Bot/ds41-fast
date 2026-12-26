@@ -371,6 +371,8 @@ void test_history_pauses() {
     CHECK(in_pause == 0u && behind > 0u);
     const LookaheadPredictorStats a = sw.proxy.predictor_stats(), b = on.proxy.predictor_stats();
     CHECK(a.guesses == b.guesses && a.guesses_right == b.guesses_right && a.planned == b.planned && a.planned_right == b.planned_right);
+    // The count that the switch goes by is the same with and without the pause, and there as soon as the request is served.
+    CHECK(sw.proxy.stats().history_named == b.planned_right && on.proxy.stats().history_named == b.planned_right && b.planned_right > 0u);
     sw.proxy.use_history(false);
     sw.read_ahead(SimPool::kLayer, 160u); // a hint is still served
     sw.proxy.stop();
@@ -378,7 +380,7 @@ void test_history_pauses() {
     for (uint32_t step = 0u; step < 24u; ++step) {
         for (uint32_t k = 0u; k < kLayers; ++k) few.serve(SimPool::kLayer + k, {static_cast<uint16_t>(40u + 50u * k + step % kCycle)}), few.idle();
     }
-    CHECK(few.proxy.stats().lookahead_issued == 0u);
+    CHECK(few.proxy.stats().lookahead_issued == 0u && few.proxy.stats().history_named == 0u);
     few.proxy.stop();
     on.proxy.stop();
     CHECK(!sw.proxy.is_faulted() && !on.proxy.is_faulted());

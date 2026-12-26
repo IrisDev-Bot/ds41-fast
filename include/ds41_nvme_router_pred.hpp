@@ -184,20 +184,23 @@ inline Config config_from_env(int world_size) noexcept {
 // DS41_OFFLOAD_ROUTER_PRED=2, the default on two nodes: who guesses in the next decode pass
 //
 // The router of the next layer finds experts that no earlier request has read, the guess from past requests does not. But
-// it costs a kernel per layer, also in a step that finds all its experts in RAM. So the router guesses only while steps
-// miss experts. `missing` is the mean over the last passes by the count of the cache directory, which no guess changes and
-// which is the same on both nodes. If they ever decide differently, only the reads ahead of one node are other ones. Two
-// bounds, because every change needs graphs of its own.
+// it costs a kernel per layer. So the router guesses only while steps miss experts and past requests do not name them: a
+// prompt that comes again, or goes on like the last one, misses experts too, but there the free guess finds enough.
+// `missing` and `named` are means over the last passes by the count of the cache directory and of the predictor, which runs
+// all the time. No guess changes them, and they are the same on both nodes. If the nodes ever decide differently, only the
+// reads ahead of one of them are other ones. Two bounds each, because every change needs graphs of its own.
 // ---------------------------------------------------------------------------
 inline constexpr float kRouterFrom  = 3.0f; // missing experts per step
 inline constexpr float kRouterUntil = 1.5f;
+inline constexpr float kNamedFrom   = 0.04f; // share of the missing experts that past requests name
+inline constexpr float kNamedUntil  = 0.08f;
 
 struct GuessSwitch {
     bool     router  = true; // a new server has seen no request to guess from
     uint64_t passes  = 0ULL, by_router = 0ULL, changes = 0ULL;
 
-    bool next(float missing, bool known) noexcept {
-        if (known) router = missing > (router ? kRouterUntil : kRouterFrom);
+    bool next(float missing, float named, bool known) noexcept {
+        if (known) router = missing > (router ? kRouterUntil : kRouterFrom) && named <= (router ? kNamedUntil : kNamedFrom) * missing;
         return router;
     }
     void count(bool now) noexcept { // what the pass really had
