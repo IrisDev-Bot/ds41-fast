@@ -9,6 +9,7 @@
 //     checks that no holder ever sees another holder's writes, with random fuzz;
 //   - finish_request_tp4_locked and resolve_inflight_holds_locked as they ship, on that pool: what a numerical fault takes
 //     out of the cache, and who waits for that.
+#include "ds41_fast.h"
 #include "ds41_numeric_guard.hpp"
 #include "ds41_prefix_cancel_park.hpp"
 #include "ds41_prefix_limits.hpp"
@@ -385,7 +386,6 @@ struct ResidentSlotCheckpointMeta {
     static bool should_copy_prompt_ckpt0(int32_t, int32_t) { return true; }
 };
 } // namespace ds41::runtime
-enum ds41_status_t { DS41_OK, DS41_ERR_INTERNAL };
 struct StepProfileStats {
     bool enabled = false;
     double finish_req_ms = 0;
@@ -429,7 +429,11 @@ struct ds41_engine_t {
         bool resident_in_place = false;
         bool valid() const { return seq_len > 0; }
     };
-    struct { bool is_active() const { return true; } } cluster;
+    struct {
+        bool is_active() const { return true; }
+        bool has_pending_truncate() const { return false; }
+        bool flush_pending_truncate() { return true; }
+    } cluster;
     struct { uint32_t rank = 1; } cfg; // not 0: no log lines
     struct { int cancel_parks = 0, cancel_parks_resume_only = 0; } prefix_stats;
     StepProfileStats decode_prof;
@@ -438,6 +442,7 @@ struct ds41_engine_t {
     std::vector<std::vector<int32_t>> slot_history = std::vector<std::vector<int32_t>>(kSlots);
     std::vector<std::array<Checkpoint, 2>> slot_checkpoints = std::vector<std::array<Checkpoint, 2>>(kSlots);
     std::vector<pr::Provenance> slot_resume_prov = std::vector<pr::Provenance>(kSlots);
+    bool end_early_enabled = true;
     bool prefix_park_enabled = true, prefix_cancel_park_enabled = true, prefix_split_enabled = false, batch_invariant_exact = true;
     int prefix_resume_level = 2, end_early_releases = 0;
     bool prefix_inflight_share_enabled = true, kv_vmm_enabled = false, step_committed_mutation = false;
@@ -480,10 +485,11 @@ static bool reset_slot_lockstep_locked(ds41_engine_t* e, int32_t slot) {
     e->slot_resume_prov[slot].reset();
     return true;
 }
+static bool g_evict_fails = false;
 static bool evict_parked_slot_lockstep_locked(ds41_engine_t* e, int32_t slot) {
+    if (g_evict_fails) throw std::bad_alloc();
     return e->parked_mgr.evict_slot(slot) && reset_slot_lockstep_locked(e, slot);
 }
-constexpr uint32_t DS41_PREFIX_KIND_RESUME = 2u;
 static void latch_kv_vmm_fatal_locked(ds41_engine_t*, const char*) {}
 static bool finish_split_hold_locked(ds41_engine_t*, uint64_t, ActiveReq&) { return true; }
 static void drop_stuck_holds_locked(ds41_engine_t*, const std::vector<std::pair<uint64_t, uint64_t>>&) {}
@@ -508,6 +514,14 @@ static bool resume_child_from_parked_lockstep_locked(ds41_engine_t* e, int32_t c
 }
 #include "inflight_holds.inc"
 #include "finish_request.inc"
+static void refresh_slot_metrics_locked(ds41_engine_t*) {}
+// What the first loop of a step does with one request. Those in `finished_ids` end with the step.
+static ds41_status_t reap_ended(ds41_engine_t* engine, uint64_t id, std::vector<ds41_step_token_t>& produced,
+                                std::vector<uint64_t>& finished_ids) {
+    const auto it = engine->reqs.find(id);
+#include "reap_ended.inc"
+    return DS41_OK;
+}
 
 // Two requests continue one parked prompt and the first one ends with a numerical fault while the second one still runs. The
 // donor goes at once. The second one holds the same pages, so it must not park them again, however it ends.
@@ -600,6 +614,54 @@ static void test_fault_before_a_held_request_attaches() {
         REQUIRE(finish_request_tp4_locked(&e, 3) == DS41_OK && !e.parked_mgr.is_parked(0) && e.reqs.at(2).resume_no_park);
         REQUIRE(resolve_inflight_holds_locked(&e, ids));
         REQUIRE(!held.inflight_hold.active() && held.prefill_done == 0 && !e.tp4_runtime.pool.slots_share_pages(1, 3));
+    }
+}
+
+// DS41_END_EARLY=0: an ended request keeps its slot until the end of the step. A numerical fault must not, or a request
+// that waits for another one waits a step longer, and longer still if each step brings a new fault. If the cleanup runs out
+// of memory, the donor is still parked and the fault is forgotten: the step must count as changed, which ends the engine.
+static void test_fault_ends_at_once_without_end_early() {
+    using numeric_guard::Fault;
+    const auto prompt = seq(8192, 0);
+    auto longer = prompt;
+    longer.resize(16384, 9);
+    for (const bool end_early : {true, false}) for (const bool out_of_memory : {false, true})
+    for (const Fault fault : {Fault::kNone, Fault::kGrammar, Fault::kNonFinite, Fault::kUncertified}) {
+        ds41_engine_t e;
+        e.end_early_enabled = end_early;
+        e.run(1, 0, prompt, 40);
+        REQUIRE(finish_request_tp4_locked(&e, 1) == DS41_OK && e.parked_mgr.is_parked(0));
+        e.run(2, 1, prompt, 16, 0, 8192);
+        e.run(3, 2, longer, 0, 0, 8192);    // another one with the same donor, at the end of its prompt
+        ActiveReq& held = e.reqs[4];        // and one that waits for it
+        held.admit_serial = 4;
+        held.slot_id = 3;
+        held.prompt = longer;
+        held.inflight_hold = {3, 3, 8192, 16384, false};
+        e.reqs.at(2).cancelled = fault == Fault::kNone;
+        e.reqs.at(2).fault = fault;
+        const bool suspect = fault == Fault::kNonFinite || fault == Fault::kUncertified, at_once = end_early || suspect;
+        std::vector<ds41_step_token_t> produced;
+        std::vector<uint64_t> finished_ids;
+        e.step_committed_mutation = false;
+        if (out_of_memory) {
+            if (!suspect) continue;
+            g_evict_fails = true;
+            bool thrown = false;
+            try { (void)reap_ended(&e, 2, produced, finished_ids); } catch (const std::bad_alloc&) { thrown = true; }
+            g_evict_fails = false;
+            REQUIRE(thrown && e.parked_mgr.is_parked(0) && !fault_cleanup_pending_locked(&e) && e.step_committed_mutation);
+            continue;
+        }
+        REQUIRE(reap_ended(&e, 2, produced, finished_ids) == DS41_OK && produced.size() == 1u);
+        const ds41_step_token_t& t = produced[0];
+        REQUIRE(t.request_id == 2u && t.token_id == kEosTokenId && t.is_finished == 1u && t.reserved == static_cast<uint8_t>(fault));
+        REQUIRE(t.finish_reason == (fault == Fault::kNone ? 3u : numeric_guard::kFinishReasonFault));
+        REQUIRE(e.reqs.count(2) == !at_once && finished_ids == (at_once ? std::vector<uint64_t>{} : std::vector<uint64_t>{2}));
+        REQUIRE(!fault_cleanup_pending_locked(&e) && e.parked_mgr.is_parked(0) == !suspect);
+        // The waiting one goes on in this very step: it attaches, or starts cold if its leader read suspect pages, too.
+        REQUIRE(resolve_inflight_holds_locked(&e, {2, 3, 4}) && !held.inflight_hold.active());
+        REQUIRE(e.tp4_runtime.pool.slots_share_pages(2, 3) == !suspect);
     }
 }
 
@@ -729,6 +791,7 @@ int main() {
     test_slots_that_share_a_page();
     test_fault_beside_a_running_sibling();
     test_fault_before_a_held_request_attaches();
+    test_fault_ends_at_once_without_end_early();
     test_budget_without_adopted_donor();
     test_share_plan_recomputed_after_abandon();
     test_lineage_lru_and_cap();

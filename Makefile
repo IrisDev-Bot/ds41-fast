@@ -297,12 +297,16 @@ $(BUILD)/gen/finish_request.inc: src/engine/12_step_tp4.cuh tests/extract_method
 	@mkdir -p $(@D)
 	python3 -B tests/extract_methods.py $< $@ 'ds41_status_t finish_request_tp4_locked('
 
+$(BUILD)/gen/reap_ended.inc: src/engine/12_step_tp4.cuh tests/extract_methods.py | $(BUILD)
+	@mkdir -p $(@D)
+	python3 -B tests/extract_methods.py $< $@ 'if (it->second.cancelled || it->second.faulted()) {'
+
 $(BUILD)/gen/inflight_holds.inc: src/engine/10_step_common.cuh tests/extract_methods.py | $(BUILD)
 	@mkdir -p $(@D)
 	python3 -B tests/extract_methods.py $< $@ 'inline bool has_numerical_fault(' 'inline bool fault_cleanup_pending_locked(' \
 		'inline bool resolve_inflight_holds_locked('
 
-PREFIX_SHARE_DEPS := tests/test_prefix_share_host.cpp $(BUILD)/gen/finish_request.inc $(BUILD)/gen/inflight_holds.inc include/ds41_prefix_cancel_park.hpp include/ds41_prefix_limits.hpp include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_numeric_guard.hpp include/ds41_spec.hpp include/ds41_config.h
+PREFIX_SHARE_DEPS := tests/test_prefix_share_host.cpp $(BUILD)/gen/finish_request.inc $(BUILD)/gen/inflight_holds.inc $(BUILD)/gen/reap_ended.inc include/ds41_fast.h include/ds41_prefix_cancel_park.hpp include/ds41_prefix_limits.hpp include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_numeric_guard.hpp include/ds41_spec.hpp include/ds41_config.h
 
 $(BUILD)/test_prefix_share_host: $(PREFIX_SHARE_DEPS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) -I$(BUILD)/gen $< -o $@
