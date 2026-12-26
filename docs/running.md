@@ -293,6 +293,8 @@ A follow-up turn reuses the KV state of the conversation so far instead of prefi
 
 **Tool lists.** If the same tools are available on the next turn, send their definitions in the same order. Swapping two definitions can change the start of the rendered prompt, so even a long, unchanged message after them has to be processed again. Check `usage.prompt_tokens_details.cached_tokens` on the follow-up. Keep intentional priority order and apply permission changes immediately. Leave tool calls and results in conversation order.
 
+If your client treats the tools as an unordered set, the [Python example](../tools/stable_tool_order.py) shows how to sort ordinary function definitions by name. Call `stable_tool_order(tools)` on the current authorized list on **every** turn, including the first. Skip this step if you use position to indicate priority or set cache boundaries.
+
 Cached state is shared across requests, so turn caching off for multi-tenant serving: the time to the first token and `cached_tokens` show whether someone else has sent the same beginning. `DS41_PREFIX_SPLIT=1` extends this to beginnings from 512 tokens on. To measure cold prefill, add `DS41_PREFIX_PARK=0` to the `DS41_ENV` array of your `cluster.conf` and relaunch:
 
 ```bash
