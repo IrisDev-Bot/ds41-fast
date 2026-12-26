@@ -5,8 +5,9 @@ For each case the tool sends a long prompt, then the same prompt with another en
 tail"), and then that second prompt again under a fresh cache_salt, which shares nothing and is
 prefilled cold. The two answers to the edited prompt must be equal, the first one must have reused
 cached tokens and the second one none. The last cases are follow-up turns of a chat instead of edited
-tails: two short ones (DS41_PREFIX_MICRO_CONT) and three long ones in a row. Requests run one at a time
-at temperature 0.
+tails: two short ones (DS41_PREFIX_MICRO_CONT), three long ones in a row, and two short ones with
+thinking on, where the server goes on from before the old thinking. Requests run one at a time at
+temperature 0.
 
 Equal answers are weak evidence, because greedy text hides small differences. Start the server with
 DS41_PREFIX_DIGEST=1 on all ranks for the strong check: every rank then logs hashes of the slot state
@@ -39,6 +40,7 @@ WORDS = ("amber basin cedar delta ember fjord grove harbor island jasper kernel 
 CASES = ((9000, 30, 40), (9000, 500, 25), (24000, 45, 420), (24000, 900, 60), (24000, 60, 700))
 # (words of the first message, words of the next ones): each prompt extends the one before
 TURNS = ((9000, 20), (24000, 300), (9000, 9100, 9200, 9300))
+THINKING = ((24000, 400), (40000, 400))
 
 DIGEST = re.compile(r"prefix_digest rank=(\d+) seq=(\d+) ok=(\d) last,taps,dspark=(\S+) (dwin=\S+) "
                     r"carry_pos=(\S+) rings=(\S+) comp=(\S+) idx=(\S*)")
@@ -58,7 +60,7 @@ def prompts(case: int) -> Tuple[str, str]:
 
 
 def pairs() -> int:
-    return len(CASES) + sum(len(turns) - 1 for turns in TURNS)
+    return len(CASES) + sum(len(turns) - 1 for turns in TURNS + THINKING)
 
 
 def run(args: argparse.Namespace) -> int:
@@ -67,17 +69,17 @@ def run(args: argparse.Namespace) -> int:
     tag = uuid.uuid4().hex[:12]
     bad = 0
 
-    def send(messages: List[Dict[str, str]], salt: str) -> RequestResult:
+    def send(messages: List[Dict[str, str]], salt: str, think: bool = False) -> RequestResult:
         # Without thinking, the next turn repeats the end of this prompt token by token.
-        return client.chat_completion_stream(model, "", args.max_tokens, temperature=0.0, seed=1, extra_fields={
-            "messages": messages, "cache_salt": f"{tag}-{salt}", "chat_template_kwargs": {"thinking": False}})
+        return client.chat_completion_stream(model, "", args.max_tokens * (3 if think else 1), temperature=0.0, seed=1, extra_fields={
+            "messages": messages, "cache_salt": f"{tag}-{salt}", "chat_template_kwargs": {"thinking": think}})
 
     def user(text: str) -> Dict[str, str]:
         return {"role": "user", "content": text}
 
     def compare(case: int, kind: str, first: RequestResult, messages: List[Dict[str, str]], cold_salt: str) -> RequestResult:
         nonlocal bad
-        reused, cold = send(messages, f"{case}-a"), send(messages, f"{case}-{cold_salt}")
+        reused, cold = (send(messages, f"{case}-{salt}", kind == "think") for salt in ("a", cold_salt))
         errors = [r.error for r in (first, reused, cold) if not r.ok]
         if errors:
             result = f"FAIL: {errors[0]}"
@@ -99,13 +101,14 @@ def run(args: argparse.Namespace) -> int:
     for i in range(len(CASES)):
         old, new = prompts(i)
         compare(i, "edit", send([user(old)], f"{i}-a"), [user(new)], "b")
-    for i, (size, *more) in enumerate(TURNS, len(CASES)):
+    for i, (size, *more) in enumerate(TURNS + THINKING, len(CASES)):
+        kind = "turn" if i < len(CASES) + len(TURNS) else "think"
         rng = random.Random(1000 + i)
         chat = [user(f"Field notes, volume {i}.\n" + words(rng, size) + "\nDescribe these notes in three sentences.")]
-        last = send(chat, f"{i}-a")
+        last = send(chat, f"{i}-a", kind == "think")
         for turn, n in enumerate(more):
             chat += [{"role": "assistant", "content": last.content}, user("More notes: " + words(rng, n) + "\nWhat changed?")]
-            last = compare(i, "turn", last, chat, f"b{turn}")
+            last = compare(i, kind, last, chat, f"b{turn}")
     print(f"{total - bad} of {total} cases equal")
     return 1 if bad else 0
 
