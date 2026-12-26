@@ -2,7 +2,7 @@
 
 **Status: qualified in v0.16.0 on a live switchless ring (SparkIndex 2.3 = 85.2).** Three Sparks run the full GPU-Direct RoCE ring, split prefill (16,384-token chunks), paired 32K, Vision ON and an 8.4M-token elastic KV pool. The engine refuses three ranks unless `DS41_ENABLE_TP3=1` is set on every rank; the launcher sets it.
 
-**v0.19.0 on three Sparks (2026-12-25)**, right after v0.18.0 on the same machines: the same hashes and 16 of 16 equal answers, and a load test of five minutes passed. `speedbench` quick gave 87.1&nbsp;tok/s instead of 79.6, because the pauses with a Wi-Fi management network are gone; without pauses both are equally fast. Cold prefill of 128K took 9.1&nbsp;s. The results [below](#benchmarks) are from v0.16.0.
+**v0.19.0 on three Sparks (2026-12-25)**, right after v0.18.0 on the same machines: the same hashes and 16 of 16 equal answers, and a load test of five minutes passed. `speedbench` quick gave 87.1&nbsp;tok/s instead of 79.6, because the pauses with a Wi-Fi management network are gone; without pauses both are equally fast. Cold prefill of 128K took 9.1&nbsp;s. The results [below](#benchmarks) are from v0.16.0, except where a heading says v0.19.0.
 
 | Setup | Status | Benchmarks |
 | :--- | :--- | :--- |
@@ -120,9 +120,9 @@ After the start, every rank logs `EXPERIMENTAL world_size=3`, `split prefill (pi
 
 ## How prefill is split
 
-- **Rows:** each rank keeps a third of the rows of a chunk: 5462, 5462 and 5460 of 16,384. The first two counts are equal and even, so that a pair of compressed KV rows never spans two ranks. All layers that run split use CQSP-64, which needs a pack without attention shards (the default). In a chunk of several prompts the last three layers do not, and above 7,167 rows the decoder layers of such a chunk do not either.
+- **Rows:** each rank keeps a third of the rows of a chunk: 5462, 5462 and 5460 of 16,384. The first two counts are equal and even, so that a pair of compressed KV rows never spans two ranks. All layers that run split use CQSP-64, which needs a pack without attention shards (the default). In a chunk of several prompts the last three layers do not.
 - **Halves:** a chunk of 7,168 rows or more is cut in two, so that one half computes while the other is on the wire: 4224 + 3968 rows of 8,192, and 9216 + 7168 of 16,384. Two chunks of 16,384 can run as a pair (paired 32K). If the log says `off`, a chunk runs as one batch.
-- **Shorter chunks and the decoder tail:** they run as one batch. Above 384 rows they take the tiled MoE kernels, and four ranks do so above 768. The lower limit is for chunks such as the 593 rows of four short prompts; it is an estimate, not a measurement on three Sparks. If the log says `p13c`, they keep the kernel for few rows, which is exact but slower on long chunks. `DS41_PREFILL_MOE_P13C_MAX_M`, equal on every rank, moves the limit. The tail drops rows it no longer needs at layers 20, 24, 28 and 32, or at every layer with `DS41_TP3_CYCLIC3_CED=1`.
+- **Shorter chunks and the decoder tail:** they run as one batch. Above 384 rows they take the tiled MoE kernels, and four ranks do so above 768. The lower limit is for chunks such as the 593 rows of four short prompts; it is an estimate, not a measurement on three Sparks. If the log says `p13c`, they keep the kernel for few rows, which is exact but slower on long chunks. `DS41_PREFILL_MOE_P13C_MAX_M`, equal on every rank, moves the limit. The tail drops rows it no longer needs at every layer ([exceptions](tuning.md#ds41_tp3_cyclic3_ced)). With `DS41_TP3_CYCLIC3_CED=0` it does so only at layers 20, 24, 28, 32 and 36 while it runs split.
 - **Engram:** each rank gets only the rows of its own third, about 11 MiB per peer and layer for 16,384 rows instead of 192 MiB. They travel over the host links, so `DS41_ENGRAM_ASYNC_ROCE_PREFILL` has no effect. `DS41_ENGRAM_SPARSE_A2A=0` on every rank returns to the full rows.
 
 ### Compare the prefill switches

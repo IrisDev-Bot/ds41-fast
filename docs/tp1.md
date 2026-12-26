@@ -124,7 +124,7 @@ Low reasoning effort, suite `19827fe1b246`. The SparkIndex was calculated with t
 - **Long follow-up messages start slowly.** Behind a message of more than 1,024 new tokens, or in a conversation with images, about 5,000 tokens may be computed again.
 - **Several prompts of 11K to 16K tokens at once** are slow if each continues from a cached beginning, because they run one after the other.
 - **Memory is tight.** Below 3,072&nbsp;MiB of free memory the engine is stopped, so that the machine does not hang (`WATCHDOG_KILL` in the log). A long prompt or an image that does not fit gets HTTP 503; send it again when others are done.
-- **Not available:** `DS41_VISION_TP` and `--shard-vision` (four Sparks), `DS41_L20_CKPT` (three or four), and `DS41_C1_GPU_PIPELINE` together with `DS41_OFFLOAD_EMBED=1`.
+- **Not available:** `DS41_VISION_TP` and `--shard-vision` (four Sparks), and `DS41_C1_GPU_PIPELINE` together with `DS41_OFFLOAD_EMBED=1`. `DS41_L20_CKPT=1` can be switched on, but it has not been tested on one Spark.
 
 More: [known limits of v0.19.0](one-and-two-sparks-details.md#known-limits).
 
@@ -167,7 +167,7 @@ The next ones make the engine faster. None of them changes the output, and `0` t
 | `DS41_TP2_PROMO_STREAM` | `1` | Missing experts are copied to RAM while the model already runs on |
 | `DS41_TP2_COLD_BESIDE` | `1` | Experts from the SSD are computed beside the ones in RAM |
 | `DS41_TP2_DECODE_STREAM` | `1` | Faster kernels for the experts of a decode step |
-| `DS41_STREAM_PRICES` | `1` | One request at temperature 0: draft length from measured step times |
+| `DS41_STREAM_PRICES` | `1` | One request: draft length from measured step times |
 | `DS41_TP2_DYNAMIC_K` | `1` | Shorter drafts when many experts are missing |
 | `DS41_TP2_DEAD_ROWS_TAU` | adaptive | Drops drafts that are unlikely to be used; a number from `0` to `0.99` fixes the limit |
 | `DS41_TP1_DSPARK_EXPERT_CACHE` | `50` | Percent of the draft model's experts that stay in RAM; `0` keeps all |

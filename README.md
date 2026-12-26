@@ -60,7 +60,7 @@ Each topology also has a full run of [SparkModelBench](https://github.com/enntit
 
 **More for TP=3 (v0.16.0, like its SparkIndex):** SparkModelBench quality 11/12 and fidelity 20.0/20.0, RealMark quick 1,641.3 · 98.5% (A).
 
-**TP=2 and TP=1** take up to 16 streams at once.
+**TP=2 and TP=1:** the launcher starts them with 16 streams at once (`DS41_MAX_SLOTS`, up to 64).
 
 All results: [TP=4 Switched](docs/tp4.md#results) · [TP=4 Ring](docs/switchless-ring.md#benchmarks) · [TP=3](docs/tp3.md#benchmarks) · [TP=2](docs/tp2.md#results) · [TP=1](docs/tp1.md#results) · [benchmarks and methods](docs/benchmarks.md) · [what "lossless" covers](docs/quality.md)
 
