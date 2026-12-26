@@ -115,7 +115,7 @@ public:
         if (cuMemGetAllocationGranularity(&page_, &prop_, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED) != CUDA_SUCCESS || page_ == 0u) return false;
         pages_.reserve(blobs);
         size_ = (most + blobs * kAlign + page_ - 1u) / page_ * page_;
-        if (cuMemAddressReserve(&base_, size_, 0u, 0u, 0u) == CUDA_SUCCESS) return true;
+        if (cuMemAddressReserve(&base_, size_, page_, 0u, 0u) == CUDA_SUCCESS) return true;
         base_ = 0u;
         return false;
     }
