@@ -396,7 +396,7 @@ inline int32_t prefill_long_rows(const char* v, int world_size, int32_t chunk) n
 // those would be shorter than that as well.
 // That leaves the bits alone: from DS41_PREFIX_CLASS_MIN_M rows on the kernels give a row the same bits in every chunk,
 // which prefix resume rests on as well (ds41_prefix_resume.hpp). A shorter rest stays as it is.
-// The result depends on the prompt alone, never on other requests.
+// The result depends on the prompt and the rule alone.
 inline int32_t next_long_chunk(int32_t remaining, int32_t chunk, const ChunkRule& rule) noexcept {
     constexpr int32_t kGranule = 128, kMinRest = 1025;
     if (remaining <= chunk) return remaining;

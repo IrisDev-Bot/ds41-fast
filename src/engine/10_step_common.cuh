@@ -1761,14 +1761,14 @@ inline bool can_share_pass(const ds41_engine_t* engine, const ActiveReq& q) noex
 }
 
 // Which prefill chunks a new request could share a pass over the experts with right now. A chunk behind a reused prefix
-// shares with nothing, so such requests do not count.
-inline ds41::reuse_cost::Passes prefill_passes_locked(const ds41_engine_t* engine) {
+// shares with nothing, so such requests do not count. `arriving` = 0 if the request that asks is in reqs already.
+inline ds41::reuse_cost::Passes prefill_passes_locked(const ds41_engine_t* engine, size_t arriving = 1u) {
     ds41::reuse_cost::Passes p{};
     if (!engine->use_tp4_runtime || engine->tp4_runtime.glp_loaded_active()) return p;
     p.chunk = engine->max_prefill_chunk;
     p.prompts = prompts_share_passes(engine) ? engine->tp4_runtime.shared_prefill_max_parts() : 0;
     p.short_rows = short_prompt_rows(engine);
-    p.chunks = text_chunks(engine, 1u);
+    p.chunks = text_chunks(engine, arriving);
     p.own_tail = engine->tp4_runtime.tp1_layer_major_tail();
     const bool groups = engine->slice.digest != 1 && !engine->profile_ops_enabled;
     p.own = groups ? engine->tp4_runtime.tp1_layer_major_subchunks(p.chunk) : 0;
@@ -1785,13 +1785,13 @@ inline ds41::reuse_cost::Passes prefill_passes_locked(const ds41_engine_t* engin
 }
 
 // The same for the rule of DS41_PREFIX_PASS_COST. Without it every reuse pays.
-inline ds41::reuse_cost::Passes expert_passes_locked(const ds41_engine_t* engine) {
-    return engine->prefix_pass_cost_enabled ? prefill_passes_locked(engine) : ds41::reuse_cost::Passes{};
+inline ds41::reuse_cost::Passes expert_passes_locked(const ds41_engine_t* engine, size_t arriving = 1u) {
+    return engine->prefix_pass_cost_enabled ? prefill_passes_locked(engine, arriving) : ds41::reuse_cost::Passes{};
 }
 
 // The same as the request itself sees it.
 inline ds41::reuse_cost::Passes expert_passes_for_locked(const ds41_engine_t* engine, const ActiveReq& r) {
-    return ds41::reuse_cost::for_request(expert_passes_locked(engine), r.grammar.active());
+    return ds41::reuse_cost::for_request(expert_passes_locked(engine, 0u), r.grammar.active());
 }
 
 // Is a prompt of P tokens faster if it starts at the cached token `start` than cold?
