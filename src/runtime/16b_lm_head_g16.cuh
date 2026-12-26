@@ -840,7 +840,7 @@ struct Pass { // everything one pass reads and writes, all on the device
 
     float* x_norms = nullptr;             // [M]
     unsigned long long *best_lb = nullptr, *seed_v = nullptr; // [M]
-    int32_t* n_surv = nullptr;            // [3]
+    int32_t* n_surv = nullptr;            // [M], at least 3
     float *y1 = nullptr, *ub1 = nullptr;  // [M, V]
     uint64_t* cand = nullptr;             // [M, scan warps]
     double* scores = nullptr;             // [V, kScoreRow]

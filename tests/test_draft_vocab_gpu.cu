@@ -330,7 +330,7 @@ struct Target {
         float *x_norms = dev<float>(kRows), *temps = dev<float>(kRows), *wire = dev<float>(kRows), *gathered = dev<float>(4 * kRows);
         uint64_t *seeds = dev<uint64_t>(kRows), *pos = dev<uint64_t>(kRows);
         unsigned long long *best_lb = dev<unsigned long long>(kRows), *seed_v = dev<unsigned long long>(kRows);
-        int32_t *n_surv = dev<int32_t>(16), *out_id = dev<int32_t>(kRows * kTop);
+        int32_t *n_surv = dev<int32_t>(kRows), *out_id = dev<int32_t>(kRows * kTop);
         double* out_s = dev<double>(kRows * kTop);
         Buffers() {
             const g16::WideLayout w = g16::wide_layout(kVocab, g_sms);
@@ -348,9 +348,10 @@ struct Target {
         p.x = x; p.seeds = b.seeds; p.pos = b.pos; p.temps = b.temps; p.head = s.head;
         p.planes = ordered ? s.plane : s.natural; p.ranks = s.world;
         p.x_norms = b.x_norms; p.best_lb = b.best_lb; p.seed_v = b.seed_v; p.n_surv = b.n_surv;
+        p.sms = g_sms; // the places in the scratch depend on it
         p.bind_scratch(b.scratch, b.survivors, m);
         p.wire = b.wire; p.gathered = b.gathered; p.out_s = b.out_s; p.out_id = b.out_id; p.out_stride = kTop;
-        p.sms = g_sms; p.scan_warps = 16; p.stream = S;
+        p.scan_warps = 16; p.stream = S;
         return p;
     }
     void draw(std::mt19937_64& rng, bool sampled) const {
@@ -373,8 +374,10 @@ struct Target {
             for (const int a : {0, 1}) {
                 g16rt::Pass p = pass(a, x, m);
                 CUDA(cudaMemsetAsync(b.out_s, 0, sizeof(double) * kRows * kTop, S)); CUDA(cudaMemsetAsync(b.out_id, 0xFF, sizeof(int32_t) * kRows * kTop, S));
+                CUDA(g16rt::launch(p, m, topk, nullptr, g16rt::Upto::kScan)); sync();
+                y[a] = down(p.y1, static_cast<size_t>(m) * s.V); // the exact scores of a wide pass take its place later
                 CUDA(g16rt::launch(p, m, topk, nullptr)); sync();
-                y[a] = down(p.y1, static_cast<size_t>(m) * s.V); v[a] = down(b.out_s, static_cast<size_t>(kRows) * kTop); id[a] = down(b.out_id, static_cast<size_t>(kRows) * kTop);
+                v[a] = down(b.out_s, static_cast<size_t>(kRows) * kTop); id[a] = down(b.out_id, static_cast<size_t>(kRows) * kTop);
             }
             for (size_t i = 0; i < y[0].size(); ++i) scans += !same(y[0][i], y[1][i]);
             for (int r = 0; r < m; ++r) for (int k = 0; k < topk; ++k) {
@@ -398,7 +401,7 @@ struct Target {
             std::vector<double> t[2];
             for (int r = -2; r < reps; ++r) for (const int a : {0, 1, 1, 0}) {
                 flush_l2_kernel<<<g_sms * 4, 256, 0, S>>>(flush);
-                CUDA(cudaEventRecord(e0, S)); CUDA(g16rt::launch(pass(a, x, m), m, 1, nullptr, g16rt::Upto::kSeeds)); CUDA(cudaEventRecord(e1, S)); sync();
+                CUDA(cudaEventRecord(e0, S)); CUDA(g16rt::launch(pass(a, x, m), m, 1, nullptr, g16rt::Upto::kScan)); CUDA(cudaEventRecord(e1, S)); sync();
                 float ms = 0.0f;
                 CUDA(cudaEventElapsedTime(&ms, e0, e1));
                 if (r >= 0) t[a].push_back(ms * 1e3);
@@ -409,6 +412,66 @@ struct Target {
         }
     }
 };
+
+// Rows of the head with the same weights: the smaller id must win a tie, across the nodes and against the order of the plane.
+struct Ties {
+    int id[2][2]; // [row of x][two equal rows of the head]
+    static int first(int from, bool kept) { while (dv::kept(from) != kept) ++from; return from; }
+    Ties() : id{{first(1000, true), first(70000, false)}, {first(20000, false), first(30000, true)}} {}
+    void plant(__nv_bfloat16* head, __nv_bfloat16* x) const {
+        for (int r = 0; r < 2; ++r) for (__nv_bfloat16* to : {head + static_cast<size_t>(id[r][1]) * H, x + static_cast<size_t>(r) * H}) {
+            CUDA(cudaMemcpyAsync(to, head + static_cast<size_t>(id[r][0]) * H, H * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, S));
+        }
+    }
+};
+
+// Both nodes with the thresholds of each other, as in the engine: the best tokens of the cluster must not depend on the order.
+void check_cluster(const std::vector<std::unique_ptr<Shard>>& shards, const Ties& ties, const __nv_bfloat16* x) {
+    constexpr int kTop = Target::kTop, kRows = Target::kRows;
+    using Best = std::pair<double, int32_t>;
+    std::mt19937_64 rng(13);
+    Target::Buffers& b = Target::buffers();
+    const size_t world = shards.size();
+    long compared = 0, other = 0, wrong_tie = 0, empty = 0;
+    for (const int m : {1, 2, 3, 5, 8, 11, 16, 17, 32, 48, 64}) for (const bool sampled : {false, true}) for (const int topk : {1, kTop}) {
+        Target{*shards[0]}.draw(rng, sampled);
+        const size_t rows = static_cast<size_t>(m), top = static_cast<size_t>(topk);
+        std::vector<std::vector<Best>> best[2];
+        for (const int a : {0, 1}) {
+            best[a].resize(rows);
+            std::vector<float> wires;
+            for (const auto& s : shards) {
+                CUDA(g16rt::launch(Target{*s}.pass(a, x, m), m, topk, nullptr, g16rt::Upto::kSeeds)); sync();
+                const auto one = down(b.wire, rows);
+                wires.insert(wires.end(), one.begin(), one.end());
+            }
+            const auto exchange = [&](const float*, float* gathered, size_t bytes) {
+                return bytes == rows * sizeof(float) && cudaMemcpyAsync(gathered, wires.data(), world * bytes, cudaMemcpyHostToDevice, S) == cudaSuccess;
+            };
+            for (const auto& s : shards) {
+                g16rt::Pass p = Target{*s}.pass(a, x, m);
+                if (world == 1) CUDA(g16rt::launch(p, m, topk, nullptr)); else CUDA(g16rt::launch(p, m, topk, exchange));
+                sync();
+                const auto v = down(b.out_s, static_cast<size_t>(kRows) * kTop); const auto id = down(b.out_id, static_cast<size_t>(kRows) * kTop);
+                for (size_t r = 0; r < rows; ++r) for (size_t k = 0; k < top; ++k) {
+                    if (v[r * kTop + k] > g16rt::kNone) best[a][r].push_back({v[r * kTop + k], id[r * kTop + k]});
+                    else empty += k == 0;
+                }
+            }
+            for (auto& q : best[a]) {
+                std::sort(q.begin(), q.end(), [](const Best& i, const Best& j) { return i.first != j.first ? i.first > j.first : i.second < j.second; });
+                need(q.size() >= top, "the cluster lost candidates");
+                q.resize(top);
+            }
+        }
+        for (size_t r = 0; r < rows; ++r) for (size_t k = 0; k < top; ++k) { ++compared; other += best[0][r][k] != best[1][r][k]; }
+        if (!sampled) for (size_t r = 0; r < std::min<size_t>(rows, 2); ++r) wrong_tie += best[1][r][0].second != std::min(ties.id[r][0], ties.id[r][1]);
+    }
+    std::printf("target, %zu nodes together: %ld best tokens compared, %ld other, %ld ties lost, %ld times a node had no candidate\n", world, compared, other, wrong_tie, empty);
+    need(other == 0, "the order of the plane changes the output of the cluster");
+    need(wrong_tie == 0, "a tie does not go to the smaller id");
+    need(world == 1 || empty > 0, "no node was ever without a candidate: that case is not tested");
+}
 
 void check_rollout(Chain& c, const __nv_bfloat16* x, int rounds) {
     const int world = static_cast<int>(c.nodes.size());
@@ -501,12 +564,15 @@ int run(int argc, char** argv) { // [rounds of comparisons] [repetitions of a ti
     synth_kernel<<<kVocab, 256, 0, S>>>(embed, D, 0.3f, 2u);
     synth_kernel<<<kVocab, 256, 0, S>>>(mk, D, 0.3f, 3u);
     synth_kernel<<<Target::kRows, 256, 0, S>>>(x, H, 3.0f, 4u);
+    const Ties ties;
+    ties.plant(head, x);
     sync();
     for (const int world : {1, 2}) {
         std::vector<std::unique_ptr<Shard>> shards;
         Chain c;
         for (int r = 0; r < world; ++r) { shards.push_back(std::make_unique<Shard>(r, world, head, embed, mk)); c.nodes.push_back(shards.back().get()); }
         for (const auto& s : shards) { Target{*s}.check(x); check_head(*s, x); }
+        check_cluster(shards, ties, x);
         check_rollout(c, x, rounds);
         for (const auto& s : shards) { Target{*s}.time(x, flush, reps); timing(*s, x, flush, reps); }
         for (const auto& s : shards) s->release();
