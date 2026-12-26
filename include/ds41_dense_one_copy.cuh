@@ -122,6 +122,8 @@ public:
     }
     // The place for the next piece, which belongs to `layer`. A second call without keep() gives the same place again.
     void* next(int layer, size_t bytes) noexcept {
+        end_ = used_;
+        give_back_rest(); // no page stays behind a smaller piece, and only a piece that gets its place can be kept
         const size_t end = used_ + bytes;
         if (base_ == 0u || bytes == 0u || end > size_ || lost_) return nullptr;
         while (end > mapped_) {
@@ -146,7 +148,7 @@ public:
         const CUdeviceptr at = reinterpret_cast<CUdeviceptr>(p);
         if (at >= base_ && at < base_ + used_) used_ = end_ = at - base_;
     }
-    // Behind the last piece: gives back the pages that only pieces before back_to() have reached.
+    // Gives back the pages behind the last piece that was kept.
     void   give_back_rest() noexcept {
         if (base_ == 0u || lost_ || pages_.empty() || mapped_ - pages_.back().bytes < used_) return;
         lost_ = cudaDeviceSynchronize() != cudaSuccess; // cudaFree waits for the kernels, cuMemUnmap does not
@@ -204,8 +206,7 @@ private:
             back = cuMemUnmap(base_ + at, pages_[i].bytes) == CUDA_SUCCESS && cuMemRelease(pages_[i].handle) == CUDA_SUCCESS;
             at += pages_[i].bytes;
         }
-        if (back) (void)cuMemAddressFree(base_, size_);
-        else page_kinds::not_given_back();
+        if (!back || cuMemAddressFree(base_, size_) != CUDA_SUCCESS) page_kinds::not_given_back();
         base_ = 0u;
     }
     CUmemAllocationProp prop_{};

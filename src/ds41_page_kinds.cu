@@ -130,8 +130,8 @@ Store& store() noexcept {
     return *s;
 }
 
-struct Failed { const char* why; };
-void need(bool ok, const char* why) { if (!ok) throw Failed{why}; }
+struct Failed { const char* why; bool declined; }; // declined: nothing went wrong, but the pages stay unsorted
+void need(bool ok, const char* why, bool declined = false) { if (!ok) throw Failed{why, declined}; }
 
 uint64_t free_now() {
     uint64_t mib = 0u;
@@ -141,7 +141,7 @@ uint64_t free_now() {
 
 // cuMemCreate does not refuse memory that is not there: Linux would end processes instead.
 void room_for(size_t pages, size_t handles, uint64_t keep_free_mib) {
-    need(free_now() >= keep_free_mib + ((pages * kPageBytes + handles * kHandleBytes) >> 20), "not enough free memory");
+    need(free_now() >= keep_free_mib + ((pages * kPageBytes + handles * kHandleBytes) >> 20), "not enough free memory", true);
 }
 
 CUmemAllocationProp on_this_gpu() {
@@ -166,7 +166,7 @@ bool too_many_unclear(const page_sort::Report& r, size_t n) noexcept { return st
 
 // Takes n pages with a handle each and finds their kinds. `later`: pages that the caller takes afterwards.
 std::vector<uint8_t> sorted_pages(Pages& mem, size_t n, size_t later, uint64_t keep_free_mib, page_sort::Report& r) {
-    need(n >= static_cast<size_t>(page_sort::kMinPages), "too few pages to sort");
+    need(n >= static_cast<size_t>(page_sort::kMinPages), "too few pages to sort", true);
     for (size_t i = 0; i < n; ++i) {
         if (i % 256u == 0u) room_for(n - i + later, n - i, keep_free_mib);
         need(mem.take(kPageBytes), "no memory");
@@ -178,8 +178,8 @@ std::vector<uint8_t> sorted_pages(Pages& mem, size_t n, size_t later, uint64_t k
     const bool ok = page_sort::sort_pages(mem.base(), n, kSortMs, kind.data(), &r);
     if (r.broken) mem.abandon(); // the GPU may still read
     need(mem.unmap(), "no way back");
-    need(ok, r.why && *r.why ? r.why : "two kinds could not be shown");
-    need(!too_many_unclear(r, n), kUnclear);
+    need(ok, r.why && *r.why ? r.why : "two kinds could not be shown", true);
+    need(!too_many_unclear(r, n), kUnclear, true);
     return kind;
 }
 
@@ -276,7 +276,7 @@ void build(Pages& slab, const std::vector<int>& layer, const LayerBytes& later, 
 
 // Runs `make` on new pages. Null if anything failed.
 template <class Make>
-std::unique_ptr<Pages> made(Store& s, int rank, const Make& make) {
+std::unique_ptr<Pages> made(Store& s, int rank, bool& declined, const Make& make) {
     const char*            why = "no host memory";
     std::unique_ptr<Pages> mem;
     try {
@@ -285,7 +285,8 @@ std::unique_ptr<Pages> made(Store& s, int rank, const Make& make) {
         make(*mem);
         return mem;
     } catch (const Failed& f) {
-        why = f.why;
+        why      = f.why;
+        declined = f.declined;
     } catch (const std::exception&) {
     }
     mem.reset();
@@ -300,8 +301,9 @@ Slab alloc(size_t bytes, const std::vector<Span>& spans, const LayerBytes& later
     Store& s = store();
     const std::lock_guard<std::mutex> hold(s.lock);
     Slab out;
-    if (g_lost.load()) return {nullptr, true, false};
-    if (auto slab = made(s, rank, [&](Pages& mem) { build(mem, layers_of(bytes, spans), later, keep_free_mib, rank, s); })) {
+    if (g_lost.load()) return {nullptr, true, false, false};
+    const uint64_t keep = keep_free_mib + (sum(later) != 0u ? kStartMiB : 0u);
+    if (auto slab = made(s, rank, out.declined, [&](Pages& mem) { build(mem, layers_of(bytes, spans), later, keep, rank, s); })) {
         out.p = slab->base();
         s.slabs.push_back(std::move(slab)); // made() has reserved the room
     }

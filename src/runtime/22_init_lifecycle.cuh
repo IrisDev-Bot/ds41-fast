@@ -2806,9 +2806,11 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     // Fail-closed RAM pre-check against live MemAvailable + hard OS floor (>= 3072 MiB)
     // BEFORE cudaMalloc / cuMemCreate so tight-RAM boots never OOM and emit exact DS41_TP2_AVG_CAP guidance.
     // Any resident bytes backed by GB10 Display Carve-Out sit outside Linux MemTotal and are subtracted!
+    // cudaMalloc takes whole pages for the slab of each layer. The automatic count has that in its headroom.
+    const uint64_t whole_pages = is_mode_a ? ds41::tp2::kNumLayers * uint64_t{ds41::page_kinds::kPageBytes} : 0ULL;
     uint32_t rec_avg_cap = avg_cap;
     if (!tp2_stage_a::check_tp2_mem_budget(
-            avail_mib, min_free_ram_mib_, total_resident_bytes, aux_tp2_bytes,
+            avail_mib, min_free_ram_mib_, total_resident_bytes, aux_tp2_bytes + whole_pages,
             resident_slot_bytes, avg_cap, &rec_avg_cap, err_out, planned_carveout_resident_bytes)) {
         return false;
     }
@@ -2825,7 +2827,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     const uint64_t ahead_bytes = static_cast<uint64_t>(read_ahead.slots()) * slot_bytes;
     if (ahead_bytes > 0ULL &&
         !tp2_stage_a::check_tp2_mem_budget(
-            avail_mib, min_free_ram_mib_, total_resident_bytes, aux_tp2_bytes + ahead_bytes,
+            avail_mib, min_free_ram_mib_, total_resident_bytes, aux_tp2_bytes + whole_pages + ahead_bytes,
             resident_slot_bytes, avg_cap, nullptr, nullptr, planned_carveout_resident_bytes)) {
         read_ahead       = tp2_stage_a::ReadAheadPlan{};
         tp2_router_pred_ = ds41::router_pred::Config{};
@@ -2845,9 +2847,9 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         const auto     t0     = std::chrono::steady_clock::now();
         const uint64_t kv     = kv_pool_.vmm_state().reserved_va_bytes() - kv_pool_.vmm_state().physical_mapped_bytes();
         const uint64_t wanted = kv + aux_slots * slot_bytes + ahead_bytes + (first_use_mib << 20);
-        // cudaMalloc takes whole pages for each slab below. Every page with a handle of its own needs a table, those held here
-        // and those that device_malloc() sorts: a page more for each slab pays for the latter.
-        const uint64_t extra  = 2ULL * ds41::tp2::kNumLayers * ds41::page_kinds::kPageBytes + wanted / ds41::page_kinds::kPageBytes * ds41::page_kinds::kHandleBytes;
+        // Every page with a handle of its own needs a table, those held here and those that device_malloc() sorts: as much as
+        // the whole pages again pays for the latter.
+        const uint64_t extra  = 2ULL * whole_pages + wanted / ds41::page_kinds::kPageBytes * ds41::page_kinds::kHandleBytes;
         const size_t   held   = kv_pool_.vmm_hold_pages(static_cast<size_t>(tp2_stage_a::hold_bytes_above_floor(
             avail_mib, min_free_ram_mib_, total_resident_bytes + extra, planned_carveout_resident_bytes, wanted)));
         std::fprintf(stderr, "[ds41_tp2] rank=%d holds %zu of %llu MiB for later requests while the experts get their memory (%.0f ms)\n",

@@ -227,9 +227,12 @@ int main(int argc, char** argv) {
     }
     const int two = call(one == 1 ? "second, with known pages" : "second, without known pages", cut_at, n - cut_at, one == 1 ? &known : nullptr);
     const bool together = one == 1 && two == 1; // the numbers of both calls mean the same
-    if (together) { // the engine sorts twice too, but without pages it knows
+    int    own = 1; // the engine sorts twice too, but without pages it knows
+    double own_equal = 1.0;
+    if (one == 1) {
         const std::vector<uint8_t> with = kinds;
-        if (call("second, without known pages", cut_at, n - cut_at, nullptr) == 1) compare("without against with them", kinds, with, cut_at, n, swapped(kinds, with, cut_at, n));
+        own = call("second, without known pages", cut_at, n - cut_at, nullptr);
+        if (own == 1 && two == 1) own_equal = compare("without against with them", kinds, with, cut_at, n, swapped(kinds, with, cut_at, n));
         kinds = with;
     }
     if (one == 1) judge("first part", kinds, 0, cut_at, together);
@@ -302,10 +305,10 @@ int main(int argc, char** argv) {
     else std::printf("    it has too few references of one kind\n");
     finish(reader);
     // Whatever was sorted has to be judged. If all answers are "one kind", their speed is the proof.
-    const bool sorted = whole == 1 || one == 1 || two == 1, pass = whole && one && two && (!sorted || (judged && gain > 1.05 && gain < 1e8 && equal > 0.99 && right > 0.99));
+    const bool sorted = whole == 1 || one == 1 || two == 1, pass = whole && one && two && own && own_equal > 0.99 && (!sorted || (judged && gain > 1.05 && gain < 1e8 && equal > 0.99 && right > 0.99));
     CK(cudaStreamDestroy(st)); CK(cudaFree(sink));
     CU(cuMemUnmap(va, total)); CU(cuMemAddressFree(va, total)); if (held) CK(cudaFree(held));
-    std::printf("%s: answers %d %d %d (0 cannot tell, 1 sorted, 2 one kind)", pass ? "PASS" : "FAIL", whole, one, two);
+    std::printf("%s: answers %d %d %d %d (0 cannot tell, 1 sorted, 2 one kind)", pass ? "PASS" : "FAIL", whole, one, two, own);
     if (gain < 1e8) std::printf(", a kind is faster than both in turn by %.1f %% at least", 100.0 * (gain - 1.0));
     if (whole == 1 && (one == 1 || two == 1)) std::printf(", two calls equal to one %.2f %%", 100.0 * equal);
     if (judged) std::printf(", equal to the slow judge %.2f %%", 100.0 * right); else std::printf(", the slow judge has no answer");

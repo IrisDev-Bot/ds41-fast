@@ -82,7 +82,7 @@ static double set_speed(std::vector<const uint8_t*> pages) {
     CK(cudaFree(d_sink));
     return 40.0 * kSet * static_cast<double>(pk::kPageBytes) / ms * 1e-6;
 }
-static bool declined(const pk::Slab& s) { const bool no = s.p == nullptr && !s.lost && !s.full; g_declined += no; return no; }
+static bool declined(const pk::Slab& s) { const bool no = s.p == nullptr && s.declined && !s.lost && !s.full; g_declined += no; return no; }
 // Memory may be held or read after such a failure: no step after it.
 static void go(bool ok, const char* what) { if (!ok) { std::fprintf(stderr, "FAIL: %s\n", what); std::_Exit(2); } }
 static uint64_t free_mib() { uint64_t m = 0u; CHECK(ds41::kv_vmm::read_proc_memavailable_mib_noalloc(m)); return m; }
@@ -162,8 +162,9 @@ int main() {
         const int             enough = 2 * pool + hot + 6;
         for (const int steps : {0, 1, 700, pool, pool + 1, pool + 500, 2 * pool + 1, 2 * pool + 2, 2 * pool + 3, 2 * pool + 4, 2 * pool + 500, enough - 2, enough - 1}) {
             pk::fail_after(steps);
-            CHECK(refused(pk::alloc(small, two, later, kKeepMiB, 0)));
-            g_declined += !pk::failed(); // the sorting has said no before this step
+            const pk::Slab none = pk::alloc(small, two, later, kKeepMiB, 0);
+            CHECK(refused(none));
+            CHECK(pk::failed() ? !none.declined : declined(none)); // the sorting may say no before this step
             unsigned long long h = 0u;
             CHECK(!pk::take(0, h));
         }

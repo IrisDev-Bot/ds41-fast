@@ -31,6 +31,9 @@ inline constexpr size_t kHandleBytes = size_t{64} << 10; // kernel memory for on
 inline constexpr size_t kPoolPages = 20480u;
 // With the experts in the slab all free memory is sorted, but this much less, 1 GiB.
 inline constexpr size_t kSparePages = 512u;
+// Pages that wait for take() are held while the start takes the head, the first context memory and its buffers, about 6.5 GiB.
+// So they are taken only if this much more is free. The expert slots behind them need far more anyway.
+inline constexpr uint64_t kStartMiB = 8192u;
 
 // DS41_PAGE_KINDS. 2, the default with one node: the dense weights and the matrices of the draft model. 1, the default with two
 // nodes: the experts of each layer, too, which are slots with one and two nodes and in the slab of the weights with more. 0: off,
@@ -133,6 +136,7 @@ struct Slab {
     void* p    = nullptr; // null: take cudaMalloc
     bool  lost = false;   // memory could not be given back, now or before: do not start
     bool  full = false;   // and there is too little free memory for cudaMalloc: do not start
+    bool  declined = false; // no call failed: the kinds could not be shown, or sorting needs more free memory
 };
 
 // `bytes` of device memory at one address range, mapped so that each layer of `spans` has pages of one kind. Leaves at least
