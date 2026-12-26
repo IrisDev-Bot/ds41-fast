@@ -10395,8 +10395,8 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     fn test_16_concurrent_requests_batched_lockstep() {
         let lib = default_lib_path();
         let eng = Arc::new(ffi::LoadedEngine::load(lib, 32).expect("load mock lib"));
-        let driver = Arc::new(EngineDriver::with_coalesce_us(Arc::clone(&eng), 0));
-        eng.mock_steps(0); // no step works until all 16 requests are there
+        let driver = Arc::new(EngineDriver::with_coalesce_us(Arc::clone(&eng), 5_000));
+        eng.mock_steps(0); // no step works until all 16 requests are there, also those that miss the 5 ms
         let barrier = Arc::new(std::sync::Barrier::new(16));
 
         let mut handles = Vec::with_capacity(16);
@@ -11904,8 +11904,8 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
 
     #[test]
     fn vision_async_decode_goes_on_during_an_encode_and_rows_are_exact() {
-        // One unit per step: the encode takes over 100 steps. It stands still after the first one.
-        let (engine, driver) = vision_async_driver(ffi::MockVision { unit_us: 40_000, ..Default::default() });
+        // One unit per step, whatever the slice is set to: the encode takes over 100 steps. It stands still after the first one.
+        let (engine, driver) = vision_async_driver(ffi::MockVision { unit_us: 200_000, ..Default::default() });
         engine.mock_steps(1);
         std::thread::scope(|s| {
             let image = s.spawn(|| image_request(&driver, 1, "async-exact", LONG, &|| false));
@@ -11946,7 +11946,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
 
     #[test]
     fn vision_async_disconnect_and_timeout_end_the_job() {
-        let (engine, driver) = vision_async_driver(ffi::MockVision { unit_us: 40_000, ..Default::default() });
+        let (engine, driver) = vision_async_driver(ffi::MockVision { unit_us: 200_000, ..Default::default() });
         let units = |job: u64| engine.vision_poll(job, &mut []).map(|st| st.units_done);
         engine.mock_steps(3);
         let gone = image_request(&driver, 1, "async-gone", LONG, &|| units(1) == Ok(3));
@@ -12013,7 +12013,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
 
     #[test]
     fn vision_async_shutdown_answers_waiting_images() {
-        let (engine, driver) = vision_async_driver(ffi::MockVision { unit_us: 40_000, ..Default::default() });
+        let (engine, driver) = vision_async_driver(ffi::MockVision { unit_us: 200_000, ..Default::default() });
         engine.mock_steps(1);
         std::thread::scope(|s| {
             let image = s.spawn(|| image_request(&driver, 1, "async-shutdown", LONG, &|| false));
