@@ -79,9 +79,14 @@ public:
         if (note(cudaGetDevice(&dev)) && note(cudaGetDeviceProperties(&prop, dev)) &&
             note(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking))) blocks_ = prop.multiProcessorCount;
     }
-    ~GpuReader() {
-        for (void* p : {static_cast<void*>(pages_), static_cast<void*>(sum_)}) if (p) (void)cudaFree(p);
-        if (stream_) (void)cudaStreamDestroy(stream_);
+    ~GpuReader() { close(); }
+    // Gives everything back. An error of it counts like one of a kernel, so call it before error().
+    void close() noexcept {
+        if (stream_) note(cudaStreamSynchronize(stream_));
+        if (pages_) note(cudaFree(pages_));
+        if (sum_) note(cudaFree(sum_));
+        if (stream_) note(cudaStreamDestroy(stream_));
+        pages_ = nullptr; sum_ = nullptr; stream_ = nullptr; room_ = 0; blocks_ = 0;
     }
     GpuReader(const GpuReader&) = delete;
     GpuReader& operator=(const GpuReader&) = delete;
@@ -125,8 +130,9 @@ private:
             }
         }
         const size_t sums = static_cast<size_t>(kPassTests + kWarmUp + 1), need = host_.size();
+        clocks_.resize(sums + 2); // before the launch: it can throw
         if (need > room_) {
-            if (pages_) (void)cudaFree(pages_);
+            if (pages_ && !note(cudaFree(pages_))) { pages_ = nullptr; return false; }
             pages_ = nullptr; room_ = 0;
             if (!note(cudaMalloc(&pages_, need * sizeof(uint32_t)))) return false;
             room_ = need;
@@ -140,7 +146,6 @@ private:
             !note(cudaMemcpyAsync(pages_, host_.data(), need * sizeof(uint32_t), cudaMemcpyHostToDevice, stream_))) return false;
         read_tests_kernel<<<blocks_, 32 * shape.warps, 0, stream_>>>(pages_, static_cast<uint32_t>(all), log2_of(static_cast<uint32_t>(per_test)),
                                                                     log2_of(per_test == 2 ? shape.rows : 1024u), shape.mul, shape.shift, next, sum_, span, sink);
-        clocks_.resize(sums + 2);
         if (!note(cudaGetLastError()) ||
             !note(cudaMemcpyAsync(clocks_.data(), sum_, clocks_.size() * sizeof(unsigned long long), cudaMemcpyDeviceToHost, stream_)) ||
             !note(cudaStreamSynchronize(stream_))) return false;
@@ -186,7 +191,9 @@ inline bool sort_pages(const void* base, size_t n_pages, double limit_ms, uint8_
         PageSorter<GpuReader, decltype(elapsed)> sorter(reader, elapsed, n_pages, limit_ms, known ? numbers : nullptr,
                                                        static_cast<uint64_t>(start.time_since_epoch().count()));
         ok = sorter.run(kinds, r);
-        error = reader.error();
+        reader.close();
+        error = reader.error(); // a GPU fault stays on the device, the next CUDA call of the caller reports it too
+        if (error != cudaSuccess) { ok = false; r.why = "a CUDA error"; }
     } catch (const std::bad_alloc&) { ok = false; r.why = "no host memory"; }
     if (!ok) {
         std::fill(kinds, kinds + n_pages, kUnknown);

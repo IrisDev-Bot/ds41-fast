@@ -14,6 +14,7 @@
 //   bench_page_sort_gpu [--gib N] [--first N] [--slow N] [--shapes 1] [--limit ms] [--seed N] [--csv file] [--raw file]
 //                       [--warps N] [--mul N] [--shift N]
 //
+// On an error the process ends at once and the driver takes the memory back.
 // Exit code: 0 all judges agree, 1 they do not, 2 error.
 
 #include "ds41_page_sort.cuh"
@@ -241,7 +242,8 @@ int main(int argc, char** argv) {
         for (size_t turn = 0; turn < passes; ++turn) { // even turns beside kind 1, odd ones beside kind 2
             std::shuffle(order.begin(), order.end(), rng);
             auto& q = ref[turn & 1]; std::shuffle(q.begin(), q.end(), rng);
-            for (size_t i = 0; i < n; ++i) { const size_t k = i % q.size(); list[2 * i] = order[i]; list[2 * i + 1] = q[q[k] == order[i] ? (k + 1) % q.size() : k]; }
+            size_t cursor = 0;
+            for (size_t i = 0; i < n; ++i) { if (q[cursor % q.size()] == order[i]) ++cursor; list[2 * i] = order[i]; list[2 * i + 1] = q[cursor++ % q.size()]; }
             if (!reader(list.data(), static_cast<int>(n), 2, us.data())) { std::printf("error %s\n", cudaGetErrorString(reader.error())); return 2; }
             for (size_t i = 0; i < n; i += 512) { // each value against the mean of the undisturbed tests among 512 in random order
                 const size_t e = std::min(n, i + 512) ; const size_t b = e - std::min<size_t>(512, e);

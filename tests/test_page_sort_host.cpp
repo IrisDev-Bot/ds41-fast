@@ -66,8 +66,8 @@ static Result run(Memory& m, double limit) {
 }
 
 int main() {
-    { Memory m(51200, 0.5, 0.15); const auto x = run(m, 3000); REQUIRE(x.ok && x.right > 0.99 && x.known > 0.99 && x.r.ms < 2500); }
-    { Memory m(36864, 0.5, 0.0); m.noise = 0.35; const auto x = run(m, 3000); REQUIRE(x.ok && x.right > 0.985 && x.known > 0.98 && x.r.ms < 3200); }
+    { Memory m(51200, 0.5, 0.15); const auto x = run(m, 3000); REQUIRE(x.ok && x.right > 0.99 && x.known > 0.99 && x.r.ms < 3200); }
+    { Memory m(36864, 0.5, 0.0); m.noise = 0.35; const auto x = run(m, 3000); REQUIRE(x.ok && x.right > 0.99 && x.known > 0.95 && x.r.ms < 3200); }
     { Memory m(51200, 0.8, 0.0); const auto x = run(m, 3000); REQUIRE(x.ok && x.right > 0.985); }
     { Memory m(51200, 0.25, 0.5); const auto x = run(m, 3000); REQUIRE(x.ok && x.right > 0.99); }
     { Memory m(51200, 0.08, 0.5); const auto x = run(m, 3000); REQUIRE(!x.ok || x.right > 0.99); } // too few of one kind: no answer is right
@@ -106,12 +106,32 @@ int main() {
     }
     // Too much noise: no answer is right, a wrong one with a good conscience is not.
     { Memory m(51200, 0.5, 0.0); m.noise = 3.0; const auto x = run(m, 3000); REQUIRE(!x.ok || x.right > 0.9); }
-    // Short of time, one reading for less than half of the pages: about 3 % of them are wrong, the rest is unknown.
-    { Memory m(51200, 0.5, 0.0); const auto x = run(m, 480); REQUIRE(x.ok && x.right > 0.96 && x.known > 0.3 && x.known < 0.6 && x.r.ms < 600); }
+    // Short of time, one reading for less than half of the pages: no answer is right, a wrong one is not.
+    { Memory m(51200, 0.5, 0.0); const auto x = run(m, 480); REQUIRE((!x.ok || x.right > 0.99) && x.r.ms < 600); }
     { Memory m(51200, 0.5, 0.0); const auto x = run(m, 0); REQUIRE(!x.ok); }
     // An error of the reader, few pages.
     { Memory m(51200, 0.5, 0.0); m.fail_after = 300; const auto x = run(m, 3000); REQUIRE(!x.ok); }
     { Memory m(500, 0.5, 0.0); const auto x = run(m, 3000); REQUIRE(!x.ok && x.r.tests == 0); }
+    // Later readings are delayed (found by a review): 12 of 100 by 3 us, and 30 of 100 by one gap.
+    for (const double delay : {3.0, 1.0}) {
+        Memory m(5120, 0.5, 0.0);
+        int calls = 0;
+        std::uniform_real_distribution<double> u(0.0, 1.0);
+        auto busy = [&](const uint32_t* pages, int tests, int per, float* us) {
+            const bool ok = m(pages, tests, per, us);
+            if (per == 2 && ++calls > 3) for (int t = 0; t < tests; ++t) if (u(m.rng) < (delay > 2.0 ? 0.12 : 0.30)) us[t] += static_cast<float>(delay);
+            return ok;
+        };
+        auto elapsed = [&]() { return m.now_ms; };
+        std::vector<uint8_t> k(5120); pk::Report r;
+        pk::PageSorter<decltype(busy), decltype(elapsed)> s(busy, elapsed, k.size(), 1500);
+        const bool ok = s.run(k.data(), r);
+        size_t known = 0, same = 0;
+        for (size_t i = 0; i < k.size(); ++i) if (k[i]) { ++known; same += (k[i] == 1) == (m.kind[i] == 1); }
+        same = std::max(same, known - same);
+        std::printf("delayed by %.0f us: %d, %zu of %zu known pages wrong, %d unknown, %.0f ms\n", delay, ok, known - same, known, r.pages[0], r.ms);
+        REQUIRE(ok ? known - same <= known / 100 : known == 0);
+    }
     { // Pages that are all alike, but the times jump in step with the order of the tests (found by a review).
       for (int first = 0; first < 4; ++first) { // which set of a round is slow, 3: only one in all
         int reads = 0, sets = 0;
