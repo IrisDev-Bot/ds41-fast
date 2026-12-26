@@ -190,6 +190,15 @@ int main() {
         CHECK(one_kind || std::min(a, b) > 1.05 * mixed);
         go(pk::log_speed(p, w.bytes, 0, "weights"), "log_speed");
 
+        // What is allocated next comes from the pages that went back last, all of one kind: the 4-bit LM head, the draft vocabulary.
+        void* next = nullptr;
+        CK(cudaMalloc(&next, size_t{514} << 20));
+        const size_t whole = (reinterpret_cast<size_t>(next) + pk::kPageBytes - 1u) / pk::kPageBytes * pk::kPageBytes;
+        const double after = set_speed(pages_of(reinterpret_cast<const void*>(whole), 0u, 256u));
+        std::printf("the next cudaMalloc: %.1f GB/s\n", after);
+        CHECK(one_kind || after > 1.05 * mixed);
+        CK(cudaFree(next));
+
         // Pages from the stock: 128 for layer 0 and 128 for layer 39.
         CUmemGenericAllocationHandle h[256] = {};
         int                          got    = 0;
