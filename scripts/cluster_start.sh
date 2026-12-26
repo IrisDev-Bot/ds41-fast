@@ -871,6 +871,12 @@ elif [ "$BOOST_FACTOR" -gt 0 ]; then
 fi
 A="$(avail_mib)"
 [ -n "$A" ] && [ "$A" -ge "$MIN_FREE_MIB" ] || fail "MemAvailable ${A:-0} MiB < hard floor ${MIN_FREE_MIB} MiB"
+if [ "$WORLD_SIZE" -ge 3 ]; then # the whole pack goes into memory. Too little would only show when the watchdog ends the server while it loads.
+  PACK_MIB=$(($(stat -L -c %s "$PACK_DIR/rank$RANK.ds41") / 1048576))
+  if [ "$WORLD_SIZE" = 3 ]; then REST_MIB=8000; else REST_MIB=4000; fi # what a start with prefill chunks of 8192 rows takes besides, at least
+  [ "$A" -ge $((PACK_MIB + REST_MIB + MIN_FREE_MIB)) ] \
+    || fail "MemAvailable $A MiB is too little: the pack takes $PACK_MIB MiB, the rest of the start $REST_MIB MiB, and $MIN_FREE_MIB MiB stay free (DS41_MIN_FREE_MIB)"
+fi
 SHA_BIN="$(sha256sum "$BIN" | awk "{print \$1}")" || fail "sha256sum failed on $BIN"
 SHA_LIB="$(sha256sum "$LIB" | awk "{print \$1}")" || fail "sha256sum failed on $LIB"
 SHA_MAN="$(sha256sum "$MANIFEST" | awk "{print \$1}")" || fail "sha256sum failed on $MANIFEST"

@@ -117,8 +117,8 @@ class EngramShaTests(unittest.TestCase):
     def table(self, layer, rank):
         return self.pack / f"engram_L{layer}_rank{rank}.bin"
 
-    def start(self, **settings):
-        """Runs the pre-flight. Returns {rank: error} and the Engram tables that were read."""
+    def preflight(self, **settings):
+        """Runs the pre-flight. Returns {rank: error}."""
         log = self.work / "sha.log"
         log.write_text("")
         env = {k: v for k, v in os.environ.items() if not k.startswith("DS41_")}
@@ -126,16 +126,35 @@ class EngramShaTests(unittest.TestCase):
                    DS41_HOSTS=" ".join(f"node{rank}" for rank in range(self.world)),
                    DS41_PEERS=",".join(f"10.0.0.{rank + 1}:29610" for rank in range(self.world)),
                    DS41_PACK_DIR=str(self.pack), DS41_RUN_DIR=str(self.work / "run"), DS41_PREBOOT_COMPACT="0",
-                   DS41_SERVE_BIN="/bin/bash", DS41_LIB="/bin/bash", DS41_MIN_FREE_MIB="9999999999", **settings)
+                   DS41_SERVE_BIN="/bin/bash", DS41_LIB="/bin/bash", **{"DS41_MIN_FREE_MIB": "9999999999", **settings})
         result = subprocess.run(["bash", START], cwd=self.work, env=env, capture_output=True, text=True, timeout=60)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("nothing started", result.stderr)
         self.warnings = re.findall(r"^rank \d .*?: WARN (.*)$", result.stderr, re.M)
-        errors = {int(rank): text for rank, text in re.findall(r"^rank (\d) .*?: FAIL \S+: (.*)$", result.stderr, re.M)}
-        self.assertEqual(sorted(errors), list(range(self.world)), result.stderr)
+        return {int(rank): text for rank, text in re.findall(r"^rank (\d) .*?: FAIL \S+: (.*)$", result.stderr, re.M)}
+
+    def start(self, **settings):
+        """Returns {rank: error} and the Engram tables that were read."""
+        errors = self.preflight(**settings)
+        self.assertEqual(sorted(errors), list(range(self.world)))
+        log = self.work / "sha.log"
         # The memory floor comes after the Engram check: whoever reaches it has passed.
         return ({rank: text for rank, text in errors.items() if "hard floor" not in text},
                 sorted(name for name in log.read_text().split() if name.startswith("engram_")))
+
+    def test_the_pack_has_to_fit(self):
+        """Three and four nodes load the whole pack. A node without room for it says so before anything starts."""
+        (self.work / "proc").mkdir()
+        (self.work / "proc/meminfo").write_text(f"MemAvailable: {102400 * 1024} kB\n")
+        for world, rest in ((3, 8000), (4, 4000)):
+            with self.subTest(world=world):
+                self.make_pack(world)
+                fits = 102400 - rest - 3072
+                for rank in range(world):  # sparse files: the last node has 1 MiB too much, the first ones just fit
+                    os.truncate(self.pack / f"rank{rank}.ds41", (fits + (rank == world - 1)) << 20)
+                errors = self.preflight(FAKE_PROC=str(self.work / "proc"), DS41_MIN_FREE_MIB="3072", DS41_VERIFY_ENGRAM="0")
+                self.assertEqual(list(errors), [world - 1])
+                self.assertIn(f"the pack takes {fits + 1} MiB", errors[world - 1])
 
     def test_watermark_boost_only_warns(self):
         """Linux hides memory while a zone has a watermark boost. The pre-flight says so and goes on, whatever /proc holds."""
