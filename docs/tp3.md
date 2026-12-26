@@ -97,7 +97,7 @@ This matters most when the management network is Wi-Fi. Up to v0.19.0, new promp
 | v0.19.0 | 7 of 8 | 2.0 / 2.6&nbsp;s | 18.4&nbsp;s |
 | v0.20.0 | 0 of 8 | 1.4 / 1.5&nbsp;s | 17.0&nbsp;s |
 
-What still goes over `DS41_PEERS`: a few KB for each picture, log probabilities of a prompt and, with `DS41_JSON_SCHEMA=1`, the steps of a JSON schema. With `DS41_VISION_DP=1`, or if RDMA for pictures is not available, it is up to about 20 MiB for each picture.
+What still goes over `DS41_PEERS`: a few KB for each picture, log probabilities of a prompt and, with `DS41_JSON_SCHEMA=1`, the steps of a JSON schema. `DS41_VISION_DP=1` adds up to about 20 MiB for each picture. If RDMA for pictures is not available, another 20 MiB go this way.
 
 ### Behind a switch
 

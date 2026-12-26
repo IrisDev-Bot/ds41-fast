@@ -254,8 +254,8 @@ pub struct PreparedImage {
     pub features: Option<Arc<FeatureBuf>>,
     /// Where the engine copies the encoder output for the cache.
     features_out: Option<FeatureBuf>,
-    /// Source bytes of an image seen before whose features are not cached: decoded only if the
-    /// engine asks for it (it may lie inside the reused prefix).
+    /// Source bytes of an image seen before whose features are not cached or are to be compared
+    /// (DS41_VISION_CACHE_VERIFY): decoded only if the engine asks for it (it may lie inside the reused prefix).
     raw: Vec<u8>,
     /// Submit without the patches: the engine must not run the ViT inside the call (`submit_resolving_with`).
     withhold_patches: bool,
@@ -347,7 +347,8 @@ impl PreparedImage {
             } else {
                 self.patches_f32.as_ptr()
             },
-            features_bf16: self.features.as_ref().map_or(std::ptr::null(), |f| f.as_ptr()),
+            // Left out while `raw` waits: so the engine asks for the pixels, unless the prefix holds the image.
+            features_bf16: self.features.as_ref().filter(|_| self.raw.is_empty()).map_or(std::ptr::null(), |f| f.as_ptr()),
             features_out: self.features_out.as_mut().map_or(std::ptr::null_mut(), FeatureBuf::as_mut_ptr),
             source_id: self.source_id,
             n_vit_h: self.n_vit_h,
@@ -376,7 +377,7 @@ pub fn resolve_image_until(raw: Vec<u8>, cache: &FeatureCache, disconnected: &dy
     match cache.lookup(&id) {
         Lookup::Hit(grid, f) => {
             debug_assert_eq!(f.bytes(), grid.span_tokens as u64 * FEATURE_DIM as u64 * 2);
-            // submit_resolving_with decodes the image as well if the engine is to compare the features.
+            // To compare the features, the engine needs the pixels, too.
             let keep = if cache.verify() { raw } else { Vec::new() };
             PreparedImage::from_grid(grid, id, Some(f), keep)
         }
@@ -460,7 +461,9 @@ impl EncodeQueue {
                 }
             };
             let _ = engine.vision_cancel(job); // the engine frees a job only when its owner lets go
-            let _ = req.reply.send(done.map(|()| req.input.rows));
+            let EncodeInput { rows, _host_reservation, .. } = req.input;
+            drop(_host_reservation); // before the answer: the thread that waits may need this memory for its next image
+            let _ = req.reply.send(done.map(|()| rows));
         }
         while let Some(req) = self.waiting.pop_front() {
             if req.cancelled.load(Ordering::Acquire) {
@@ -556,14 +559,6 @@ pub fn submit_resolving_with<T>(
     mut encode: Option<&mut EncodeFn>,
     mut submit: impl FnMut(Vec<i32>, Vec<PreparedImage>) -> (i32, T, Vec<i32>, Vec<PreparedImage>),
 ) -> Result<T, SubmitResolveError> {
-    // DS41_VISION_CACHE_VERIFY: a cached image brings its pixels, too.
-    let compared = |i: &PreparedImage| i.features.is_some() && !i.raw.is_empty();
-    if images.iter().any(compared) {
-        pixels_can_fit(images.iter().filter(|i| !i.patches_f32.is_empty() || compared(i))).map_err(SubmitResolveError::Engine)?;
-        for img in images.iter_mut().filter(|i| compared(i)) {
-            img.materialize_until(deadline, disconnected)?;
-        }
-    }
     // Every failed attempt gets pixels for at least one more image.
     for _ in 0..=images.len() {
         for img in &mut images {
@@ -597,14 +592,16 @@ pub fn submit_resolving_with<T>(
         if rc != ffi::DS41_ERR_IMAGE_DATA {
             return Err(SubmitResolveError::Engine(rc));
         }
-        if encode.is_none() {
-            let held = images.iter().filter(|i| !i.patches_f32.is_empty() || i.result == ffi::DS41_IMAGE_NEEDED);
-            pixels_can_fit(held).map_err(SubmitResolveError::Engine)?;
-        }
+        // The pixels that the next submit carries: with encoder jobs only those of cached images to compare.
+        let carried = images.iter().filter(|i| {
+            (encode.is_none() || i.features.is_some()) && (!i.patches_f32.is_empty() || i.result == ffi::DS41_IMAGE_NEEDED)
+        });
+        pixels_can_fit(carried).map_err(SubmitResolveError::Engine)?;
         // Another ask means that the reusable prefix shrank in between (the donor was evicted).
         let mut needed: Vec<_> = images.iter_mut().filter(|i| i.result == ffi::DS41_IMAGE_NEEDED).collect();
-        // An encoder job gives the memory of its image back, so images that hold some go before those that need it.
-        needed.sort_by_key(|i| i.patches_f32.is_empty());
+        // An encoder job gives the memory of its image back, so images that hold some go before those that need it,
+        // and those to compare, which keep it, go last.
+        needed.sort_by_key(|i| (i.features.is_some(), i.patches_f32.is_empty()));
         for img in needed {
             if disconnected() {
                 return Err(SubmitResolveError::Disconnected);
@@ -617,6 +614,9 @@ pub fn submit_resolving_with<T>(
             if img.patches_f32.is_empty() {
                 cache.counters.late_decodes.fetch_add(1, Ordering::Relaxed);
                 img.materialize_until(deadline, disconnected)?;
+            }
+            if img.features.is_some() {
+                continue; // the engine encodes it again and compares
             }
             if let Some(encode) = encode.as_deref_mut() {
                 let rows = Arc::new(encode(img.take_encode_input()?)?);

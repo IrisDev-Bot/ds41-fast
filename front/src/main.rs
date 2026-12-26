@@ -910,6 +910,9 @@ fn parse_json(body: &str) -> Result<JsonVal, String> {
 }
 
 fn parse_image_block_to_prepared(item: &JsonVal, disconnected: &dyn Fn() -> bool) -> Result<vision::PreparedImage, String> {
+    if disconnected() {
+        return Err("client disconnected".to_string());
+    }
     let kind = item.get("type").and_then(JsonVal::as_str).unwrap_or("");
     let raw_bytes = match kind {
         "image_url" => {
@@ -12192,37 +12195,65 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         assert!(vision::never_fit_text(rc).unwrap().contains("need 260 MiB"));
         drop(images);
 
-        // DS41_VISION_CACHE_VERIFY=1: cached images bring their pixels, 75 of them at most.
+        // DS41_VISION_CACHE_VERIFY=1: cached images bring their pixels, 75 of them at most. Without the ones in the prefix.
         let verify = vision_cache::FeatureCache::new(1 << 30, 0, true, Box::new(|| None));
         verify.activate(b"w");
-        for i in 0..76 {
+        for i in 0..77 {
             let raw = vision::parse_data_image_url(&tagged_png_url(&format!("many-{i}"))).unwrap();
             let grid = vision_cache::Grid { n_vit_h: 39, n_vit_w: 39, n_llm_h: 13, n_llm_w: 13, span_tokens: 184 };
-            verify.admit(verify.source_id(&raw), grid, vision_cache::FeatureBuf::zeroed(184 * 5120));
+            // The last one is known, but no longer cached.
+            verify.admit(verify.source_id(&raw), grid, if i < 76 { vision_cache::FeatureBuf::zeroed(184 * 5120) } else { None });
         }
-        let compare = |n: usize| {
-            let images = (0..n).map(|i| image(&verify, i)).collect();
-            vision::submit_resolving(&verify, vec![0], images, |p, imgs| {
-                assert!(imgs.iter().all(|i| i.features.is_some() && !i.patches_f32.is_empty()));
-                (ffi::DS41_OK, (), p, imgs)
+        // `submit` as the engine does it, with the first `prefix` images in the prefix.
+        let compare = |ids: std::ops::Range<usize>, prefix: usize, encode: Option<&mut vision::EncodeFn>| {
+            let images: Vec<_> = ids.map(|i| image(&verify, i)).collect();
+            let cached = images.iter().filter(|i| i.features.is_some()).count();
+            vision::submit_resolving_with(&verify, vec![0], images, None, &|| false, encode, |p, mut imgs| {
+                let mut rc = ffi::DS41_OK;
+                for (i, img) in imgs.iter_mut().enumerate() {
+                    let r = img.ffi_ref(true);
+                    img.result = ffi::DS41_IMAGE_SKIPPED;
+                    if i >= prefix && r.patches_f32.is_null() && r.features_bf16.is_null() {
+                        img.result = ffi::DS41_IMAGE_NEEDED;
+                        rc = ffi::DS41_ERR_IMAGE_DATA;
+                    }
+                    let both = !r.patches_f32.is_null() && !r.features_bf16.is_null() && r.flags & ffi::DS41_IMAGE_FLAG_VERIFY != 0;
+                    assert!(rc != ffi::DS41_OK || both == (prefix..cached).contains(&i), "image {i} is compared");
+                }
+                (rc, (), p, imgs)
             })
         };
-        assert_eq!(compare(75), Ok(()));
-        assert!(vision::never_fit_text(compare(76).unwrap_err()).unwrap().contains("need 260 MiB"));
+        assert_eq!((compare(0..75, 0, None), compare(0..76, 1, None)), (Ok(()), Ok(())));
+        assert!(vision::never_fit_text(compare(0..76, 0, None).unwrap_err().rc()).unwrap().contains("need 260 MiB"));
         let others = vision::VisionHostReservation::try_reserve(vision::MAX_OUTSTANDING_VISION_HOST_BYTES).unwrap();
-        assert_eq!(compare(1), Err(ffi::DS41_ERR_OOM_FLOOR));
+        assert_eq!(compare(0..1, 0, None), Err(vision::SubmitResolveError::Engine(ffi::DS41_ERR_OOM_FLOOR)));
         drop(others);
+        // No job runs for a request that can never fit, and none for an image in the prefix.
+        let mut never = |_: vision::EncodeInput| -> Result<vision_cache::FeatureBuf, _> { panic!("no job") };
+        assert!(vision::never_fit_text(compare(0..77, 0, Some(&mut never)).unwrap_err().rc()).is_some());
+        assert_eq!(compare(75..77, 2, Some(&mut never)), Ok(()));
+        // Encoder jobs run first and give the memory back: one next to 75 cached images, then 75 next to a cached one.
+        assert_eq!(compare(1..77, 0, Some(&mut encode)), Ok(()));
+        assert_eq!(compare(76..152, 0, Some(&mut encode)), Ok(()));
     }
 
     /// Nobody waits for the answer any more: the images that are left are not decoded.
     #[test]
     fn a_client_that_hangs_up_stops_the_decoding() {
-        let image = |i: usize| format!(r#"{{"type":"image_url","image_url":{{"url":"{}"}}}}"#, tagged_png_url(&format!("gone-{i}")));
-        let body = format!(r#"{{"max_tokens":1,"messages":[{{"role":"user","content":[{}]}}]}}"#, (0..128).map(image).collect::<Vec<_>>().join(","));
+        let image = |tag: &str| format!(r#"{{"type":"image_url","image_url":{{"url":"{}"}}}}"#, tagged_png_url(&format!("gone-{tag}")));
+        let images: Vec<_> = (0..128).map(|i| image(&i.to_string())).collect();
+        let body = format!(r#"{{"max_tokens":1,"messages":[{{"role":"user","content":[{}]}}]}}"#, images.join(","));
         let looks = std::cell::Cell::new(0);
         let gone = || { looks.set(looks.get() + 1); looks.get() > 6 };
         let err = parse_chat_messages_until(&parse_json(&body).unwrap(), true, &gone).unwrap_err();
         assert_eq!((err.as_str(), looks.get()), ("client disconnected", 7));
+        // Also before an image that the server knows and does not decode.
+        let (cache, raw) = (vision_cache::global(), vision::parse_data_image_url(&tagged_png_url("gone-known")).unwrap());
+        cache.activate(b"test-weights");
+        let grid = vision_cache::Grid { n_vit_h: 39, n_vit_w: 39, n_llm_h: 13, n_llm_w: 13, span_tokens: 184 };
+        cache.admit(cache.source_id(&raw), grid, None);
+        let known = format!(r#"{{"messages":[{{"role":"user","content":[{}]}}]}}"#, image("known"));
+        assert!(parse_chat_messages_until(&parse_json(&known).unwrap(), true, &|| true).is_err());
         // Every endpoint that takes images hands the check over.
         let cfg = ffi::EngineLoadConfig { max_slots: 4, enable_vision: true, ..Default::default() };
         let (engine, tok) = (ffi::LoadedEngine::load_with_cfg(default_lib_path(), &cfg).unwrap(), default_fallback_tokenizer());
@@ -12247,14 +12278,31 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             wait_for("scoring waits", || !driver.inbox.inbox.lock().unwrap().prompt_logprobs.is_empty());
             let t0 = Instant::now();
             assert!(!generates_a_token(&driver, Duration::from_millis(300), &|| false));
-            assert!(!generates_a_token(&driver, LONG, &|| true), "client gone");
-            assert!(t0.elapsed() >= Duration::from_millis(300) && !scoring.is_finished() && !image.is_finished());
+            assert!((Duration::from_millis(300)..Duration::from_secs(10)).contains(&t0.elapsed()), "{:?}", t0.elapsed());
+            assert!(!generates_a_token(&driver, LONG, &|| true) && t0.elapsed() < Duration::from_secs(20), "client gone");
+            assert!(!scoring.is_finished() && !image.is_finished());
             stop.store(true, Ordering::Release);
             drop(answer);
             assert!(scoring.join().unwrap() && image.join().unwrap().is_err());
             assert!(generates_a_token(&driver, LONG, &|| false));
         });
         driver.shutdown();
+
+        // A place that comes late leaves less time for the token. This one never comes.
+        struct Late(Mutex<Option<mpsc::SyncSender<StepResult>>>);
+        impl EngineBackend for Late {
+            fn max_model_len(&self) -> usize { 1024 }
+            fn metrics_snapshot(&self) -> ffi::Ds41Metrics { ffi::Ds41Metrics::default() }
+            fn submit_request<'a>(&'a self, _: &ffi::Ds41ReqParams, _: Vec<i32>) -> Result<StepRecv<'a>, i32> {
+                std::thread::sleep(Duration::from_millis(1500));
+                let (tx, rx) = mpsc::sync_channel(1);
+                *self.0.lock().unwrap() = Some(tx);
+                Ok(StepRecv::Scripted { rx, finished: false, prefix: None })
+            }
+        }
+        let t0 = Instant::now();
+        assert!(!generates_a_token(&Late(Mutex::new(None)), Duration::from_secs(2), &|| false));
+        assert!((Duration::from_secs(2)..Duration::from_millis(3400)).contains(&t0.elapsed()), "{:?}", t0.elapsed());
     }
 
     /// The reusable prefix gets shorter between the attempts: only the images that it no longer holds are decoded.
