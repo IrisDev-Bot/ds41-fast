@@ -285,8 +285,13 @@ static void test_toggle_and_images() {
     REQUIRE(pr::micro_cont_supported(true, true, true));
     REQUIRE(!pr::micro_cont_supported(false, true, true) && !pr::micro_cont_supported(true, false, true));
     REQUIRE(!pr::micro_cont_supported(true, true, false));
-    // Four ranks follow DS41_CED_CYCLIC4_SP. Two and three have no Cyclic-4 and need nothing here.
-    REQUIRE(pr::micro_cont_tail_ok(true, true) && !pr::micro_cont_tail_ok(true, false) && pr::micro_cont_tail_ok(false, false));
+    // Four ranks need their cyclic tail, also when asked. One and two have none. Three need theirs, or a setting by hand: their
+    // block tail (DS41_TP3_CYCLIC3_CED=0, or batches too small for the cyclic one) was never compared with a cold prefill.
+    for (const bool cyclic : {false, true}) for (const bool asked : {false, true}) {
+        REQUIRE(pr::micro_cont_tail_ok(1, cyclic, asked) && pr::micro_cont_tail_ok(2, cyclic, asked));
+        REQUIRE(pr::micro_cont_tail_ok(3, cyclic, asked) == (cyclic || asked));
+        REQUIRE(pr::micro_cont_tail_ok(4, cyclic, asked) == cyclic);
+    }
     // One rank needs neither sequence-parallel prefill nor a tail rule. Several need both.
     for (const bool sp : {false, true}) for (const bool tail : {false, true}) {
         REQUIRE(pr::micro_cont_ranks_ok(1, sp, tail));
