@@ -69,6 +69,13 @@ impl EncodedPrompt {
         self.special_spans.last().is_some_and(|&(s, e)| e == self.text.len() && &self.text[s..e] == THINK_START)
     }
 
+    /// The prompt ends where a new answer starts: in an open `<think>` or right after `</think>`. False after a task token and
+    /// after text that the model is to continue (`wo_eos`).
+    pub fn starts_answer(&self) -> bool {
+        self.opens_thinking()
+            || self.special_spans.last().is_some_and(|&(s, e)| e == self.text.len() && &self.text[s..e] == THINK_END)
+    }
+
     pub fn segments(&self) -> Vec<(bool, &str)> {
         let mut out = Vec::new();
         let mut cur = 0usize;

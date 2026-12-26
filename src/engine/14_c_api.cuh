@@ -1670,7 +1670,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 local_agree.settings = ds41::attn_shard_load::startup_settings(
                     static_cast<int>(cfg->world_size), std::getenv("DS41_SHARD_ATTN_DECODER"), !slice_caps.dec_cqsp64,
                     ds41::attn_shard_load::dec_cqsp64_requested()) |
-                    ds41::dense_one::startup_settings(static_cast<int>(cfg->world_size), eng->tp4_weights.dense_store() != nullptr);
+                    ds41::dense_one::startup_settings(static_cast<int>(cfg->world_size), eng->tp4_weights.dense_store() != nullptr) |
+                    ds41::grammar::startup_settings(eng->tp4_runtime.masked_draws_ready());
                 local_agree.binary_digest_u64 = ds41::prefill_slice::fold_startup_digest(
                     local_agree.binary_digest_u64, slice_caps);
                 if (eng->tp4_runtime.paired_32k_enabled()) {

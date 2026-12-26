@@ -5,6 +5,7 @@
 #include "ds41_numeric_guard.hpp"
 #include "ds41_sampler.hpp"
 #include "ds41_spec_oracle.hpp"
+#include "ds41_startup_agree.hpp"
 #include "ds41_tp_layout.hpp"
 
 #include <algorithm>
@@ -36,6 +37,9 @@ inline bool env_masked_draws() noexcept {
     const char* v = std::getenv("DS41_JSON_SCHEMA");
     return (v && std::strcmp(v, "1") == 0) || env_redraw_test();
 }
+
+// StartupAgreement::settings: every rank draws such rows again, so all of them or none must be able to (masked_draws_ready).
+inline constexpr uint32_t startup_settings(bool ready) noexcept { return ready ? STARTUP_SETTING_MASKED_DRAWS : 0u; }
 
 // Number of uint32_t bitmask words required for `vocab_size` tokens.
 DS41_GM_HD constexpr uint32_t vocab_words(int32_t vocab_size) noexcept {
