@@ -12078,10 +12078,10 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     /// More pixels than the server takes at a time: 400 with the numbers if this request alone needs them, 503 if others hold them.
     #[test]
     fn new_images_that_never_fit() {
-        if std::env::var_os("DS41_TEST_OWN_PROCESS").is_none() {
+        if std::env::var_os("OWN_TEST_PROCESS").is_none() {
             // The budget belongs to the process, and other tests decode images too.
             let out = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "tests::new_images_that_never_fit"]).env("DS41_TEST_OWN_PROCESS", "1").output().unwrap();
+                .args(["--exact", "tests::new_images_that_never_fit"]).env("OWN_TEST_PROCESS", "1").output().unwrap();
             assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
             return;
         }
