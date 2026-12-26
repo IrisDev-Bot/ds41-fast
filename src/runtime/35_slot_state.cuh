@@ -461,6 +461,7 @@ bool Ds41Tp4Runtime::restore_slot_state(
         if (err_out) *err_out = "Invalid runtime/slot_id/snapshot in restore_slot_state";
         return false;
     }
+    tp2_run_key_.slot_changes_owner(slot_id); // the next request takes over no corrected guesses of the last one
     auto_seed_overlapped_pending_ = false;
     if (async_ckpt_faulted_ || async_ckpt_fsm_.active) {
         if (!finish_pending_async_checkpoint(err_out)) return false;
