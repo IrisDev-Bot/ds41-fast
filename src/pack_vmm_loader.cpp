@@ -524,6 +524,8 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
             }
             if (blocks.empty()) blocks.resize(tmp_entries.size());
             blocks[i] = b;
+            blocks[i].of_rows = e.shape[0];
+            blocks[i].of_cols = cols;
         }
 
         // ====================================================================

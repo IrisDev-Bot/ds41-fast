@@ -183,6 +183,8 @@ public:
             pack::TensorBlock       b = block_of_ ? block_of_(e, rank_, world_) : pack::TensorBlock{};
             const bool              cut = b.set();
             if (!cut) b = whole;
+            b.of_rows = whole.rows;
+            b.of_cols = whole.cols;
             if (((b.row | b.rows | b.col | b.cols) % 32u) != 0u || b.row + b.rows > whole.rows || b.col + b.cols > whole.cols) return false;
             void* const p = ::mmap(nullptr, static_cast<size_t>(b.rows * b.cols), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
             if (p == MAP_FAILED) return false;
