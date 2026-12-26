@@ -370,11 +370,12 @@ fn effort_changes_rerender_the_whole_history() {
 
 #[test]
 fn unknown_expired_and_uncancellable_ids_return_errors() {
-    let b = Backend::new(&[("x</think>y", 1)]);
-    let st = ResponseStore::new(StoreLimits { max_responses: 16, max_bytes: 1 << 20, ttl: Some(Duration::from_millis(200)) });
+    let b = Backend::new(&[("x</think>y", 1), ("x</think>y", 1)]);
+    let store = |ttl| ResponseStore::new(StoreLimits { max_responses: 16, max_bytes: 1 << 20, ttl });
+    let (st, short) = (store(None), store(Some(Duration::from_millis(1))));
     let code = |v: &JsonVal| text(v.get("error").unwrap(), "code").to_string();
-    let chain = |id: &str| call(&b, &st, "POST", ROUTE, &format!(r#"{{"input":"x","previous_response_id":"{id}"}}"#));
-    let (status, v) = chain("resp_nope");
+    let chain = |st: &ResponseStore, id: &str| call(&b, st, "POST", ROUTE, &format!(r#"{{"input":"x","previous_response_id":"{id}"}}"#));
+    let (status, v) = chain(&st, "resp_nope");
     assert!(status.contains("400"));
     assert_eq!(code(&v), "previous_response_not_found");
     for (method, path) in [("GET", "resp_nope"), ("DELETE", "resp_nope"), ("POST", "resp_nope/cancel")] {
@@ -385,8 +386,9 @@ fn unknown_expired_and_uncancellable_ids_return_errors() {
     let id = text(&post(&b, &st, r#"{"input":"x"}"#), "id").to_string();
     assert!(call(&b, &st, "POST", &format!("{ROUTE}/{id}/cancel"), "").0.contains("400"));
     assert!(call(&b, &st, "GET", &format!("{ROUTE}/{id}?stream=true"), "").0.contains("400"));
-    std::thread::sleep(Duration::from_millis(250));
-    assert_eq!(code(&chain(&id).1), "previous_response_not_found");
+    let expired = text(&post(&b, &short, r#"{"input":"x"}"#), "id").to_string();
+    std::thread::sleep(Duration::from_millis(5));
+    assert_eq!(code(&chain(&short, &expired).1), "previous_response_not_found");
 
     // Reading by ID needs a local Host header, like POST.
     let req = format!("GET {ROUTE}/{id} HTTP/1.1\r\nHost: evil.example\r\n\r\n");
