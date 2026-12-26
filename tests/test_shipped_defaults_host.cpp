@@ -683,12 +683,18 @@ void check_recipe(const std::vector<Row>& rows) {
 
 } // namespace
 
+extern char** environ;
+
 // Step times that the draft planner of one stream starts with. A change at one number of nodes must not reach the others.
 static void check_step_times() {
     namespace price = ds41::tp3_cost;
     using Tree = ds41::c1::TreeCostV2Config;
-    for (const char* name : {"DS41_C1_TREE_COST_V2_MS", "DS41_C1_TREE_V2_STEP_MS", "DS41_C1_TREE_V2_SIBLING_MS", "DS41_C1_TREE_V2_CONT_MS", "DS41_C1_TREE_V2_INIT_TPS",
-                             "DS41_C1_TREE_V2_MIN_TPS", "DS41_C1_TREE_V2_MAX_TPS"}) ::unsetenv(name);
+    std::vector<std::string> names;
+    for (char** e = environ; *e; ++e) {
+        const std::string s = *e;
+        if (s.rfind("DS41_", 0) == 0) names.push_back(s.substr(0, s.find('=')));
+    }
+    for (const auto& name : names) ::unsetenv(name.c_str());
     const auto digest = [](int world) {
         return Tree::from_env(world <= 2 ? price::offload_scale_from_env(world) : price::from_env(world), world).digest_u64();
     };

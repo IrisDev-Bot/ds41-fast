@@ -27,7 +27,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
@@ -332,11 +331,11 @@ struct TreeCostV2Config {
         cfg.min_tps         = parse_double("DS41_C1_TREE_V2_MIN_TPS", cfg.default_min_tps(), 5.0, 150.0);
         cfg.max_tps         = parse_double("DS41_C1_TREE_V2_MAX_TPS", kDefaultMaxTps, cfg.min_tps, 400.0);
         cfg.plant_alpha     = parse_double("DS41_C1_TREE_V2_PLANT_ALPHA", kDefaultPlantAlpha, 0.01, 0.50);
-        for (const char* name : {"DS41_C1_TREE_COST_V2_MS", "DS41_C1_TREE_V2_STEP_MS"}) {
-            const char* spec = std::getenv(name);
-            if (!spec || !*spec) continue;
+        if (const char* spec = std::getenv("DS41_C1_TREE_COST_V2_MS"); spec && *spec) {
             if (cfg.apply_step_ms_spec(spec)) cfg.has_explicit_step_ms = true;
-            else std::fprintf(stderr, "[ds41_engine] %s=%s is ignored: 8 or 9 values or rows:ms, and no row may cost less than the one before it\n", name, spec);
+        }
+        if (const char* spec = std::getenv("DS41_C1_TREE_V2_STEP_MS"); spec && *spec) {
+            if (cfg.apply_step_ms_spec(spec)) cfg.has_explicit_step_ms = true;
         }
         cfg.canonicalize();
         return cfg;

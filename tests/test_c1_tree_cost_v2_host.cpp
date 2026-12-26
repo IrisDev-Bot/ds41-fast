@@ -703,7 +703,8 @@ void test_three_rank_prices() {
 void test_three_rank_stream_prices() {
     namespace tp3 = ds41::tp3_cost;
     clear_v2_env();
-    for (const char* name : {"DS41_TP3_COST_SCALE", "DS41_TP2_COST_SCALE", "DS41_STREAM_PRICES", "DS41_C1_K8_UNLOCK_TP3"}) unsetenv(name);
+    for (const char* name : {"DS41_TP3_COST_SCALE", "DS41_TP2_COST_SCALE", "DS41_STREAM_PRICES", "DS41_SAMPLED_STREAM_PLAN",
+                             "DS41_C1_K8_UNLOCK_TP3"}) unsetenv(name);
     const auto c = TreeCostV2Config::from_env(tp3::from_env(3), 3);
     const double ms[] = {23.6, 27.0, 30.4, 33.6, 36.9, 40.4, 43.8, 47.1, 50.4};
     for (int m = 1; m <= TreeCostV2Config::kMaxM; ++m) assert(c.step_ms[m] == ms[m - 1]);

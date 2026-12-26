@@ -148,9 +148,9 @@ inline Scale from_env(int world) noexcept {
 //
 // K=8 has to beat K=7 by 5% until one K=8 step has run, and only a K=8 step counts as that trial. The
 // built-in M=9 price is a cautious guess that caps the gain near 1-2%, so the trial never comes. At two
-// or three ranks K=8 competes with K=7 on equal terms. Three have their own M=9 price for one stream
-// (kThreeRankStream), otherwise M=9 costs 3.5% more than M=8. Four ranks keep the guess and the 5%. A
-// price in DS41_C1_TREE_COST_V2_MS wins.
+// or three ranks K=8 competes with K=7 on equal terms. M=9 then costs 3.5% more than M=8, unless the
+// step times of one stream are known: kThreeRankStream, and stream_scale() with NVMe offload on two ranks.
+// Four ranks keep the guess and the 5%. A price in DS41_C1_TREE_COST_V2_MS wins.
 inline constexpr double kM9OverM8 = 36.10 / 34.87;
 
 inline bool k8_unlock_from_env(int world) noexcept {

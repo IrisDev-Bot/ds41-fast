@@ -170,7 +170,7 @@ Ten of the 24 prompts that are not prose gain 3 to 37%, and some lose up to 2.7%
 
 ## Step times of one request
 
-How many drafts are checked depends on what a step costs. Since v0.20.0 one request plans with step times from measurements on three Sparks (within 2% of the medians), before with those of four Sparks:
+How many drafts are checked depends on what a step costs. Since v0.20.0 one request plans with step times from measurements on three Sparks (within 2% of the medians), before with those of four Sparks and an estimate for nine rows:
 
 | Rows in a step | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
