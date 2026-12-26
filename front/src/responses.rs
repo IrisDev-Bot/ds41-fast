@@ -1454,7 +1454,12 @@ pub fn serve<B: EngineBackend>(
         ("GET", [_]) if has_query => {
             Some(unsupported("query", "Query parameters (stream, include, starting_after) are not supported; the stored object is returned"))
         }
-        ("GET", [id]) => Some(store.get(id).map_or_else(|| not_found(id), |body| http_json_error("200 OK", &body))),
+        ("GET", [id]) => store.get(id).map_or_else(|| Some(not_found(id)), |body| {
+            // The head alone, then the body from the store: no copy for a client that reads slowly.
+            let head = http_json_error("200 OK", "").replace("Content-Length: 0", &format!("Content-Length: {}", body.len()));
+            let _ = crate::write_sse_frame(writer, &head).and_then(|()| crate::write_sse_frame(writer, &body));
+            None
+        }),
         ("DELETE", [id]) => Some(if store.delete(id) {
             http_json_error("200 OK", &format!("{{\"id\":{},\"object\":\"response\",\"deleted\":true}}", js(id)))
         } else {

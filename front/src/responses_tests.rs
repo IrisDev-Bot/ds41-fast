@@ -906,5 +906,16 @@ fn a_waiting_request_holds_its_tools_once() {
         let id = answer.split("\"resp_").nth(1).and_then(|s| s.split('"').next()).unwrap();
         let items = st.history(&format!("resp_{id}")).map(|h| h.items().len());
         assert_eq!(items, stored.then_some(3)); // the input, the reasoning, the message
+        if stored {
+            // A client that reads the stored response gets it from the store, not from a copy.
+            let mut out = Writes(Vec::with_capacity(16 * MIB), Vec::with_capacity(10));
+            let before = held();
+            let req = format!("GET {ROUTE}/resp_{id} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+            assert!(serve(&b, tokenizer(), &st, false, req, &mut out, &|| false).is_none());
+            assert!(out.1.iter().all(|w| w.1 - before < MIB as isize / 2), "{:?}", out.1);
+            let (head, body) = std::str::from_utf8(&out.0).unwrap().split_once("\r\n\r\n").unwrap();
+            assert!(head.starts_with("HTTP/1.1 200 OK\r\n") && head.contains(&format!("\r\nContent-Length: {}\r\n", body.len())), "{head}");
+            assert!(body.len() > 8 * MIB && parse_json(body).is_ok());
+        }
     }
 }
