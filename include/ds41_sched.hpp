@@ -425,7 +425,7 @@ inline constexpr LongChunkSetting kLongChunkSettings[] = {
     {"DS41_PREFIX_CLASS_MIN_M", "1025"},
     {"DS41_CED_PREFILL", "1"}, {"DS41_CED_EXACT_TRIM", "1"},
     {"DS41_PF_SCRATCH", "1"}, {"DS41_SCRATCH_FIT", "1"}, {"DS41_PREFILL_SHARED", "0"},
-    {"DS41_PREFIX_RESUME", "2"}, {"DS41_TP2_PREFILL_LAYER_MAJOR", "0"},
+    {"DS41_PREFIX_RESUME", "2"}, {"DS41_TP2_PREFILL_LAYER_MAJOR", "0"}, {"DS41_TP2_LAYER_MAJOR", "0"},
     {"DS41_TP2_AVG_CAP", "auto", false},
 };
 // The first setting with another value, null if there is none.

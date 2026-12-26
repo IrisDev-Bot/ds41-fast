@@ -11,6 +11,7 @@
 #endif
 #include "ds41_prefill_paired_32k.hpp"
 #include "ds41_prefill_slice.hpp"
+#include "ds41_prefix_resume.hpp"
 #include "ds41_sched.hpp"
 
 #include <algorithm>
@@ -562,6 +563,16 @@ static void test_long_chunks() {
     CHECK(cut(70000 - 32768, rule) == cut(37232, today) && cut(70000 - 33000, rule) == cut(37000, today));
     CHECK(cut(70000 - 33280, rule) == (Rows{18432, 18288}) && cut(131092 - 16384, rule) == full_then(6, {16404}));
     CHECK(cut(131092 - 20000, rule) == cut(111092, today)); // 6 x 16,384 + 12,788: nothing to save
+    // Behind a checkpoint the server cuts the first chunk to what checkpoint_gate() allows, and the rule sees the rest.
+    ds41::prefix_resume::Provenance made;
+    made.relaxed_end = 33280;
+    const auto gate = ds41::prefix_resume::checkpoint_gate(0, 33280, 70000, C, made);
+    CHECK(gate.allowed() && gate.first_chunk > 0 && gate.first_chunk < C);
+    for (const int32_t first : {gate.first_chunk, 3952}) { // the second one with settings that allow it
+        CHECK(std::min(first, ds41::next_long_chunk(70000 - 33280, C, rule)) == first);
+        const auto rows = cut(70000 - 33280 - first, rule);
+        CHECK(rows == (first == 3952 ? full_then(2, {}) : cut(70000 - 33280 - first, today)));
+    }
     for (const char* unset : {static_cast<const char*>(nullptr), ""}) CHECK(ds41::prefill_long_rows(unset, 2, C) == L && ds41::prefill_long_rows(unset, 2, 8192) == 0);
     for (const char* off : {"0", "16384", "-1", "9000"}) CHECK(ds41::prefill_long_rows(off, 2, C) == 0);
     CHECK(ds41::prefill_long_rows("1", 2, C) == L && ds41::prefill_long_rows("99999", 2, C) == L);
