@@ -726,10 +726,6 @@ $(BUILD)/test_page_kinds_host: tests/test_page_kinds_host.cpp include/ds41_page_
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 test-host: $(BUILD)/test_page_kinds_host
-$(BUILD)/test_page_sort_host: tests/test_page_sort_host.cpp include/ds41_page_sort.hpp | $(BUILD)
-	$(CXX) $(CXXFLAGS) $< -o $@
-
-test-host: $(BUILD)/test_page_sort_host
 $(BUILD)/test_m32_fast_host: tests/test_m32_fast_host.cpp include/ds41_decode_m32_fast.hpp include/ds41_c1_decode.hpp include/ds41_decode_fused.cuh include/ds41_decode_evict_first.hpp include/ds41_decode_moe_lpt.cuh include/ds41_moe_w2_geom.hpp include/ds41_sharded_reads.cuh include/ds41_config.h include/ds41_tp_layout.hpp src/runtime/25_attention.cuh | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
@@ -1976,6 +1972,27 @@ test-tp2-combine-tx-gpu: $(BUILD)/test_tp2_combine_tx_gpu
 # Routed experts of one decode step at the widths of one and two ranks, from a pool larger than the L2: the bytes of every
 # variant and the time of 40 layers. No model needed. SPLIT_MOE_ARGS="--width 2304 --rows 3 --experts 13".
 .PHONY: bench-split-moe-decode-gpu
+$(BUILD)/test_page_sort_host: tests/test_page_sort_host.cpp include/ds41_page_sort.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+.PHONY: test-page-sort-host bench-page-sort-gpu
+test-page-sort-host: $(BUILD)/test_page_sort_host
+	./$(BUILD)/test_page_sort_host
+test-host: test-page-sort-host
+
+PAGE_SORT_HDRS := include/ds41_page_sort.hpp include/ds41_page_sort.cuh include/ds41_sort_memory.cuh
+$(BUILD)/bench_page_sort_gpu: tests/bench_page_sort_gpu.cu tests/page_sort_bench.cuh $(PAGE_SORT_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $< -lcuda -o $@
+
+# Puts the free memory in order before a server starts, and what the next cudaMalloc calls get.
+$(BUILD)/bench_memory_order_gpu: tests/bench_memory_order_gpu.cu tests/page_sort_bench.cuh $(PAGE_SORT_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $< -lcuda -o $@
+$(BUILD)/ds41_sort_memory: tools/ds41_sort_memory.cu $(PAGE_SORT_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $< -lcuda -o $@
+
+bench-page-sort-gpu: $(BUILD)/bench_page_sort_gpu
+	./$(BUILD)/bench_page_sort_gpu --gib 16 --slow 8
+
 $(BUILD)/bench_packed_dense_gpu: tests/bench_packed_dense_gpu.cu include/ds41_z2b_mxfp8.cuh include/ds41_z2b_mxfp8.hpp include/ds41_z2b_mxfp8_cuda.cuh include/ds41_decode_fused.cuh | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) -Xptxas=-v,--warn-on-spills $< -lcuda -lpthread -ldl -o $@
 

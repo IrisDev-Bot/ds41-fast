@@ -29,9 +29,10 @@ inline constexpr size_t kHandleBytes = size_t{64} << 10; // kernel memory for on
 // So many pages are sorted for the weights, 40 GiB. Linux may hand out long stretches of one kind, few pages can all be equal.
 inline constexpr size_t kPoolPages = 20480u;
 
-// DS41_PAGE_KINDS=1: the dense weights and the matrices of the draft model. 0: off, but the log tells how fast the memory of
-// the weights and experts reads, to compare. Unset: off.
-inline bool enabled(const char* env) noexcept { return env != nullptr && std::atoi(env) == 1; }
+// DS41_PAGE_KINDS=1: the dense weights, the matrices of the draft model and the expert slots of each layer. 2, only to compare:
+// not the slots. 0: off, but the log tells how fast the memory of the weights and experts reads. Unset: off.
+inline bool enabled(const char* env) noexcept { return env != nullptr && (std::atoi(env) == 1 || std::atoi(env) == 2); }
+inline bool slots_too(const char* env) noexcept { return env != nullptr && std::atoi(env) == 1; }
 
 // A part of a slab that decode steps read together.
 struct Span {
@@ -132,6 +133,14 @@ void release(void* p);
 bool take(int layer, unsigned long long& handle) noexcept;
 // Gives back what nobody took, as release() does. False: some memory could not be given back, do not start.
 bool give_back_rest() noexcept;
+
+// For the large slabs of the expert slots, which one handle for each page would cost 3 % of their memory. hold_free() takes the
+// free memory but keep_free_mib, sorts it and holds it until give_back_rest(). Meanwhile each device_malloc() gives back just as
+// many pages of one kind and calls cudaMalloc at once, which gets them again (ds41_sort_memory.cuh). If the memory is not
+// sorted, device_malloc() is a plain cudaMalloc. The GPU has to be idle, and no other thread may take device memory. False: do
+// not start.
+bool hold_free(uint64_t keep_free_mib, int rank) noexcept;
+bool device_malloc(void** p, size_t bytes) noexcept; // false: no memory, or do not start
 
 // Logs how fast random pages of each part read together: Span::at is an address here. 258 GB/s: one kind, 235: both.
 void log_speed(const std::vector<Span>& parts, int rank, const char* what);

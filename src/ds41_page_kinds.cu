@@ -2,6 +2,7 @@
 #include "ds41_kv_vmm.hpp"
 #include "ds41_page_kinds.hpp"
 #include "ds41_page_sort.cuh"
+#include "ds41_sort_memory.cuh"
 
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -85,6 +86,7 @@ public:
         while (!handles_.empty() && give_back(handles_.size() - 1u)) handles_.pop_back();
         return handles_.empty();
     }
+    void abandon() noexcept { (void)leave(); }
     void adopt(Pages& from, size_t i) {
         handles_.push_back(from.handles_[i]);
         (void)from.hand_over(i);
@@ -116,6 +118,7 @@ struct Store {
     std::vector<std::unique_ptr<Pages>> slabs;
     std::unique_ptr<Pages>              stock; // sorted pages for take()
     Piles                               piles; // of the stock
+    std::unique_ptr<sort_memory::SortedMemory> held; // from hold_free() to give_back_rest()
 };
 // Never destroyed: at the end of the process the GPU may still read. In static memory, because take() must not throw.
 Store& store() noexcept {
@@ -167,6 +170,7 @@ std::vector<uint8_t> sorted_pages(Pages& mem, size_t n, size_t later, uint64_t k
     need(mem.map(at), "no mapping");
     std::vector<uint8_t> kind(n);
     const bool ok = page_sort::sort_pages(mem.base(), n, kSortMs, kind.data(), &r);
+    if (r.broken) mem.abandon(); // the GPU may still read
     need(mem.unmap(), "no way back");
     need(ok, r.why && *r.why ? r.why : "two kinds could not be shown");
     need(static_cast<size_t>(r.pages[0]) * 50u <= n, "more than 2 % of the pages are unclear");
@@ -286,11 +290,41 @@ bool take(int layer, unsigned long long& handle) noexcept {
     return true;
 }
 
+// The driver did not take memory back or the GPU did not answer: what is held stays until the process ends.
+bool held_well(Store& s) noexcept {
+    if (s.held && s.held->result().state == sort_memory::State::kBroken) {
+        (void)s.held.release();
+        g_lost.store(true);
+    }
+    return !g_lost.load();
+}
+
 bool give_back_rest() noexcept {
     Store& s = store();
     const std::lock_guard<std::mutex> hold(s.lock);
     s.stock.reset();
+    if (s.held) (void)s.held->end();
+    if (held_well(s)) s.held.reset();
     return !g_lost.load();
+}
+
+bool hold_free(uint64_t keep_free_mib, int rank) noexcept {
+    Store& s = store();
+    const std::lock_guard<std::mutex> hold(s.lock);
+    if (g_lost.load()) return false;
+    s.held.reset(new (std::nothrow) sort_memory::SortedMemory);
+    if (!s.held) return true;
+    const sort_memory::Result r = s.held->take(static_cast<size_t>(keep_free_mib) << 20, kSortMs);
+    std::fprintf(stderr, "[ds41_memory] rank=%d expert slots: %zu MiB of pages %s%s\n", rank, r.pages * kPageBytes >> 20,
+                 r.state == sort_memory::State::kSorted ? "sorted by kind" : r.state == sort_memory::State::kNotNeeded ? "are of one kind" : "not sorted by kind: ", r.why);
+    return held_well(s);
+}
+
+bool device_malloc(void** p, size_t bytes) noexcept {
+    Store& s = store();
+    const std::lock_guard<std::mutex> hold(s.lock);
+    const cudaError_t e = s.held ? s.held->malloc(p, bytes) : cudaMalloc(p, bytes);
+    return held_well(s) && e == cudaSuccess;
 }
 
 void release(void* p) {

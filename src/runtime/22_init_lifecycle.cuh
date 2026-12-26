@@ -2845,6 +2845,13 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         // Mode A (`HybridCudaMallocHostNuma`): allocate one contiguous GPU resident slab per layer
         // (`caps[l] * resident_slot_bytes`), suballocating from GB10 Display Carve-Out FIRST when a layer
         // fits in remaining carve-out capacity, and falling back to standard `cudaMalloc` otherwise.
+        struct SortedPages {
+            ~SortedPages() { (void)ds41::page_kinds::give_back_rest(); }
+        } sorted_pages;
+        if (ds41::page_kinds::slots_too(std::getenv("DS41_PAGE_KINDS")) && !ds41::page_kinds::hold_free(min_free_ram_mib_, weights_->rank())) {
+            if (err_out) *err_out = "DS41_PAGE_KINDS: memory could not be given back";
+            return false;
+        }
         for (uint32_t l = 0u; l < ds41::tp2::kNumLayers; ++l) {
             const uint64_t layer_bytes = static_cast<uint64_t>(caps[l]) * resident_slot_bytes;
             if (layer_bytes == 0ULL) continue;
@@ -2861,16 +2868,16 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
                 continue;
             }
             void* dev_ptr = nullptr;
-            if (!check_cuda(cudaMalloc(&dev_ptr, static_cast<size_t>(layer_bytes)),
-                            "Mode A resident cudaMalloc slab", err_out) ||
-                !dev_ptr) {
-                if (err_out && err_out->empty()) {
-                    *err_out = "Failed allocating Mode A cudaMalloc resident slab for layer " + std::to_string(l);
-                }
+            if (!ds41::page_kinds::device_malloc(&dev_ptr, static_cast<size_t>(layer_bytes)) || !dev_ptr) {
+                if (err_out) *err_out = "Failed allocating Mode A cudaMalloc resident slab for layer " + std::to_string(l);
                 return false;
             }
             tp2_resident_cuda_ptrs_[l]     = static_cast<uint8_t*>(dev_ptr);
             tp2_resident_from_carveout_[l] = false;
+        }
+        if (!ds41::page_kinds::give_back_rest()) {
+            if (err_out) *err_out = "DS41_PAGE_KINDS: memory could not be given back";
+            return false;
         }
         if (std::getenv("DS41_PAGE_KINDS")) {
             std::vector<ds41::page_kinds::Span> layers;

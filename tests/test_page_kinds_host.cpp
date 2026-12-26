@@ -22,7 +22,7 @@ void test_switch() {
     CHECK(!enabled(""));
     CHECK(!enabled("0"));
     CHECK(enabled("1"));
-    CHECK(!enabled("2"));
+    CHECK(enabled("2") && !slots_too("2") && slots_too("1") && !slots_too("0") && !slots_too(nullptr) && !enabled("3"));
 }
 
 void test_layers_of() {

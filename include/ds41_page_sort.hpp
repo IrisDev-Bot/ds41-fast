@@ -21,6 +21,9 @@
 //      or the time is up. A page that was never fast stays unknown.
 //   5. Proof without knowing the truth: sets of 128 pages of one kind have to be faster than mixed ones.
 //
+// If the pages hold practically one kind only, there is nothing to sort: random sets of them read at full speed. That is an answer
+// of its own (one_kind, all pages are kind 1), and safe, because a disturbance only makes sets slower.
+//
 // A wrong answer costs speed, never correctness: the kinds only decide where weights lie. If two kinds
 // cannot be shown, every page is kUnknown and sort_pages returns false. The numbers 1 and 2 mean nothing
 // outside one call: they can swap from start to start and differ between nodes, so every node sorts for
@@ -52,7 +55,8 @@ inline constexpr uint8_t kUnknown   = 0;
 inline constexpr int kSeedA      = 32;    // 32 x 64 pairs, about 35 ms
 inline constexpr int kSeedB      = 64;
 inline constexpr int kMinPages   = 1024;  // below that sorting is not worth it
-inline constexpr int kMinRefs    = 16;    // 16 pairs of pages are 64 MiB, more than the L2 holds
+inline constexpr int kMinRefs    = 8;     // of a kind. 8 pairs of pages are 32 MiB, more than the L2 holds
+inline constexpr int kMinKnown   = 16;    // of a kind, known pages of an earlier call
 inline constexpr int kPassTests  = 4096;  // tests per launch, the clock is looked at in between
 inline constexpr int kSetPages   = 128;
 inline constexpr int kRounds     = 12;    // of the final check, three sets each
@@ -61,6 +65,7 @@ inline constexpr double kCheckMs = 80.0;  // of the limit are kept for that chec
 inline constexpr int kMaxPasses  = 24;
 inline constexpr double kMinHumps  = 1.8;   // distance of the humps in standard deviations
 inline constexpr double kUsable    = 0.12;  // a test further away from the median was disturbed, kinds make 3 %
+inline constexpr double kOneKind   = 248.0; // GB/s of random sets: one kind reads at 254 to 259, with 7 % of the other kind at 248, a mix at 235
 inline constexpr double kMinGain   = 1.03;  // one kind against a mix, 1.10 measured
 inline constexpr double kSure      = 0.9998; // a page above this and with kFastReads fast readings is not read again
 inline constexpr int kFastReads    = 2;
@@ -69,7 +74,7 @@ inline constexpr double kAccept    = 0.95;  // below this it stays kUnknown
 inline constexpr int kControls     = 128;   // pages of each kind that are certain, read again with every later pass
 
 // Pages of kind 1 and of kind 2 from an earlier call, mapped anywhere on a 2 MiB border, 64 of each are good. At least
-// 2 * kMinRefs of kind 1 and kMinRefs of kind 2, all different.
+// kMinKnown of each, all different.
 struct Known { std::vector<const uint8_t*> page[2]; };
 
 struct Report {
@@ -81,12 +86,16 @@ struct Report {
     double      ms        = 0.0;
     int         tests     = 0;
     int         again     = 0;            // tests after the first pass
+    bool        one_kind  = false;        // practically all pages are of one kind, nothing to sort
+    bool        broken    = false;        // the GPU did not say that it is done with the pages, or did not take memory back: end the process, do not unmap or free the pages
     const char* why       = "";           // why there are no kinds, empty if there are
 };
 
 // One line for the log, so that it shows on every machine whether the sorting worked.
 inline int print_line(char* out, size_t size, const Report& r, bool ok) {
     const int n = r.pages[0] + r.pages[1] + r.pages[2];
+    if (ok && r.one_kind) return std::snprintf(out, size, "%d pages of 2 MiB looked at in %.2f s: practically one kind, nothing to sort | random sets %.0f GB/s",
+                                               n, r.ms * 1e-3, r.gbps[0]);
     return ok ? std::snprintf(out, size, "%d pages of 2 MiB sorted in %.2f s: %d of kind 1, %d of kind 2, %d unknown, about %.1f %% wrong | "
                                          "humps %.1f sd apart (%.2f and %.2f us) | one kind %.0f and %.0f GB/s, mixed %.0f",
                               n, r.ms * 1e-3, r.pages[1], r.pages[2], r.pages[0], 100.0 * r.wrong, r.humps, r.us[0], r.us[1],
@@ -181,8 +190,11 @@ public:
     }
 
     bool run(uint8_t* kinds, Report& r) {
-        const bool ok = sort(kinds, r);
-        if (!ok) std::fill(kinds, kinds + n_, kUnknown);
+        bool ok = sort(kinds, r);
+        if (!ok) {
+            std::fill(kinds, kinds + n_, kUnknown);
+            if (!error_ && !known_ && elapsed_() < limit_ + kCheckMs && one_kind(r)) { std::fill(kinds, kinds + n_, uint8_t(1)); ok = true; }
+        }
         r.pages[0] = r.pages[1] = r.pages[2] = 0;
         for (size_t i = 0; i < n_; ++i) ++r.pages[kinds[i]];
         r.ms = elapsed_();
@@ -201,7 +213,8 @@ private:
         const int tests = static_cast<int>(pages.size()) / per_test;
         us.resize(static_cast<size_t>(tests));
         r.tests += tests;
-        return measure_(pages.data(), tests, per_test, us.data());
+        error_ = !measure_(pages.data(), tests, per_test, us.data());
+        return !error_;
     }
 
     // References of kind 1 and 2, or a reason why there are none.
@@ -303,7 +316,7 @@ private:
         std::vector<double> sign;
         for (int k = 0; k < 2; ++k) for (const uint32_t p : ref_[k]) { all.push_back(p); sign.push_back(k ? -1.0 : 1.0); }
         const char* const few = "too few known pages";
-        if (ref_[0].size() < static_cast<size_t>(2 * kMinRefs) || ref_[1].size() < static_cast<size_t>(kMinRefs)) return few;
+        if (ref_[0].size() < static_cast<size_t>(kMinKnown) || ref_[1].size() < static_cast<size_t>(kMinKnown) || all.size() < 48) return few;
         constexpr size_t kFar = 7; // tests, 28 MiB: more than the L2
         const size_t n = all.size();
         std::vector<size_t> order(n);
@@ -473,7 +486,7 @@ private:
             if (const char* why = check_known(r)) return fail(r, why);
         } else {
             const char* why = find_references(r);
-            if (why && elapsed_() < limit_) why = find_references(r); // once more with other pages, the first ones may have been read at a bad moment
+            if (why && !error_ && elapsed_() < limit_) why = find_references(r); // once more with other pages, the first ones may have been read at a bad moment
             if (why) return fail(r, why);
             if (ref_[0].size() < ref_[1].size()) std::swap(ref_[0], ref_[1]); // kind 1 is the one with more references
         }
@@ -493,12 +506,12 @@ private:
             }
             // Controls: pages of known kind, so that a pass has both humps even if all others are equal tests by now, and a
             // disturbed pass is noticed.
-            if (turn > 0) {
+            if (turn > 0 || known_) {
                 std::vector<uint32_t> sample[2];
                 for (size_t p = 0; p < n_; ++p) if (certain(p)) sample[odds[p] < 0.0].push_back(static_cast<uint32_t>(p));
                 for (int k = 0; k < 2; ++k) if (sample[k].size() < static_cast<size_t>(kControls)) sample[k] = ref_[k];
                 for (const char what : {char(1), char(2)})
-                    for (size_t i = 0; i < (what == 2 ? todo.size() / 8 : 0) + kControls; ++i) {
+                    for (size_t i = 0; i < (turn == 0 ? todo.size() / 5 : what == 2 ? todo.size() / 8 : 0) + kControls; ++i) {
                         const int k = static_cast<int>(i & 1);
                         list.push_back({sample[k][random(static_cast<uint32_t>(sample[k].size()))], static_cast<char>(what == 1 ? k : 1 - k), what, what == 1 ? sure : -sure});
                     }
@@ -512,8 +525,9 @@ private:
                 r.humps = h.apart();
                 r.us[0] = middle_ + h.mean[0]; r.us[1] = middle_ + h.mean[1];
                 if (!(r.humps >= kMinHumps)) return fail(r, "no two humps");
-            } else {
-                r.again += static_cast<int>(done);
+            }
+            if (turn > 0 || known_) {
+                if (turn > 0) r.again += static_cast<int>(done);
                 int seen[2] = {0, 0}, as_expected[2] = {0, 0};
                 for (size_t i = 0; i < done; ++i) {
                     if (!list[i].control || !h.usable(x[i])) continue;
@@ -537,6 +551,8 @@ private:
             for (const uint32_t p : todo) if (!certain(p)) again.push_back(p);
             todo.swap(again);
         }
+        size_t clear = 0; for (size_t i = 0; i < n_; ++i) clear += certain(i);
+        if (clear * 2 < n_) return fail(r, "too few pages are certain"); // known pages from outside must not make the proof alone
         const double accept = std::log(kAccept / (1.0 - kAccept));
         double wrong = 0.0; size_t known = 0;
         for (size_t i = 0; i < n_; ++i) {
@@ -549,14 +565,39 @@ private:
         return check(kinds, r);
     }
 
-    // Rounds of three sets of kSetPages pages: kind 1, kind 2, half and half. The mixed one comes first, second and third equally
-    // often and the rounds are in random order, so that a disturbance of the machine cannot follow them. The mixed set has to be the slowest of its round nearly always, by 3 % in the median. If
-    // all pages are alike, the first condition alone holds once in 1,800 times.
+    // Do random sets of all pages read as fast as pages of one kind do?
+    bool one_kind(Report& r) {
+        if (n_ < static_cast<size_t>(kMinPages)) return false;
+        std::vector<uint32_t> list;
+        for (size_t i = 0; i < static_cast<size_t>(kRounds * kSetPages); ++i) { // one page of every 128th part, so that none comes twice in a set
+            const size_t k = i % kSetPages, from = k * n_ / kSetPages, to = (k + 1) * n_ / kSetPages;
+            list.push_back(static_cast<uint32_t>(from + random(static_cast<uint32_t>(to - from))));
+        }
+        std::vector<float> us;
+        if (!read(list, kSetPages, us, r)) return false;
+        double all = 0.0; // the whole launch, not a median: a warp that was held up misses borders and makes single sets look shorter
+        for (const float f : us) all += f;
+        const double gbps = static_cast<double>(kSetPages * kPageBytes) * kRounds / std::max(1e-9, all) * 1e-3;
+        if (!(gbps >= kOneKind)) return false;
+        r.one_kind = true; r.why = ""; r.wrong = 0.0;
+        r.gbps[0] = gbps; r.gbps[1] = r.gbps[2] = 0.0;
+        return true;
+    }
+
+    // Rounds of three sets of kSetPages pages: kind 1, kind 2, mixed. The mixed one comes first, second and third equally
+    // often and the rounds are in random order, so that a disturbance of the machine cannot follow them. The mixed set has to
+    // be the slowest of its round nearly always, by 3 % in the median. If all pages are alike, the first condition alone holds
+    // once in 1,800 times.
     bool check(const uint8_t* kinds, Report& r) {
         std::vector<uint32_t> of[2];
         for (size_t i = 0; i < n_; ++i) if (kinds[i] != kUnknown) of[kinds[i] - 1].push_back(static_cast<uint32_t>(i));
+        for (int k = 0; k < 2; ++k) for (const uint32_t p : ref_[k]) if (p >= n_) of[k].push_back(p); // known pages from outside
+        // A quarter of a set is enough for the mixed sets, 25 % of the other kind already cost most of the speed. A kind with
+        // less than a whole set has none of its own.
+        if (std::min(of[0].size(), of[1].size()) < static_cast<size_t>(kSetPages / 4) || std::max(of[0].size(), of[1].size()) < static_cast<size_t>(kSetPages)) return fail(r, "too few pages of one kind");
+        const int minor = of[0].size() < of[1].size() ? 0 : 1, few = static_cast<int>(std::min(of[minor].size(), static_cast<size_t>(kSetPages / 2)));
+        const int pure[2] = {of[0].size() < static_cast<size_t>(kSetPages) ? 1 : 0, of[1].size() < static_cast<size_t>(kSetPages) ? 0 : 1};
         for (auto& v : of) {
-            if (v.size() < static_cast<size_t>(kSetPages)) return fail(r, "too few pages of one kind");
             for (size_t i = v.size() - 1; i > 0; --i) std::swap(v[i], v[random(static_cast<uint32_t>(i + 1))]);
         }
         size_t at[2] = {0, 0};
@@ -572,7 +613,7 @@ private:
             for (const int o : order) {
                 sort_of.push_back(o);
                 for (int k = 0; k < kSetPages; ++k) {
-                    const int kind = o < 2 ? o : (k & 1);
+                    const int kind = o < 2 ? pure[o] : (k + 1) * few / kSetPages > k * few / kSetPages ? minor : 1 - minor;
                     list.push_back(of[kind][at[kind]++ % of[kind].size()]);
                 }
             }
@@ -599,6 +640,7 @@ private:
     size_t   n_;
     double   limit_;
     bool     known_;
+    bool     error_    = false;
     uint64_t state_    = 0x9E3779B97F4A7C15ull;
     size_t   next_ref_[2] = {0, 0};
     double   middle_   = 0.0; // us of a median test of the last pass

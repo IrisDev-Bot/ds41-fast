@@ -221,6 +221,29 @@ int main() {
     CHECK(pk::slabs_held() == 0u);
     std::printf("free memory: %llu MiB before, %llu after\n", static_cast<unsigned long long>(before), static_cast<unsigned long long>(free_mib()));
     CHECK(free_mib() + 512u > before);
+
+    // The expert slots: plain cudaMalloc slabs on pages that went back right before.
+    {
+        constexpr size_t kSlab = size_t{2300} << 20;
+        const uint64_t   was   = free_mib();
+        CHECK(pk::hold_free(std::max<uint64_t>(kKeepMiB, was - (uint64_t{50} << 10)), 0)); // 50 GiB, the test needs 60 free
+        void* slab[8] = {};
+        for (void*& q : slab) CHECK(pk::device_malloc(&q, kSlab));
+        CHECK(pk::give_back_rest());
+        CHECK(free_mib() + 8u * (kSlab >> 20) + 512u > was);
+        for (int i = 0; i < 8 && slab[i] != nullptr; ++i) {
+            const size_t whole = (reinterpret_cast<size_t>(slab[i]) + pk::kPageBytes - 1u) / pk::kPageBytes * pk::kPageBytes;
+            const double v     = set_speed(pages_of(reinterpret_cast<const void*>(whole), 0u, kSlab / pk::kPageBytes - 1u));
+            std::printf("expert slab %d: %.1f GB/s\n", i, v);
+            CHECK(i == 0 || v > 245.0); // other free memory may get into the first one
+        }
+        if (slab[0] != nullptr) check_bytes(slab[0], kSlab, d_wrong);
+        for (void* q : slab) CK(cudaFree(q));
+        CHECK(free_mib() + 512u > was);
+        void* plain = nullptr; // nothing is held any more
+        CHECK(pk::device_malloc(&plain, size_t{64} << 20));
+        CK(cudaFree(plain));
+    }
     CK(cudaFree(d_wrong));
     // At the end, because nothing comes from here any more after it: one call that gives memory back fails after the sorting.
     const uint64_t free_now = free_mib();
