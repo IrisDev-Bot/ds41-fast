@@ -1027,9 +1027,17 @@ int open_experts_file_direct(
 
 bool file_blocks_fit(const std::vector<FileExtent>& extents, uint64_t device_start) noexcept {
     uint64_t all = 0ULL, fit = 0ULL;
-    for (const FileExtent& e : extents) {
-        all += e.bytes;
-        if (e.known && (device_start + e.device_offset) % kAlignedReadBytes == e.file_offset % kAlignedReadBytes) fit += e.bytes;
+    for (size_t i = 0u; i < extents.size();) {
+        const FileExtent& first = extents[i];
+        uint64_t bytes = 0ULL;
+        do {
+            bytes += extents[i++].bytes;
+        } while (i < extents.size() && extents[i].known == first.known && extents[i].file_offset == first.file_offset + bytes &&
+                 extents[i].device_offset == first.device_offset + bytes);
+        all += bytes;
+        if (!first.known || (device_start + first.device_offset) % kAlignedReadBytes != first.file_offset % kAlignedReadBytes) continue;
+        const uint64_t head = bytes_to_block(first.file_offset, kAlignedReadBytes);
+        if (bytes > head) fit += (bytes - head) / kAlignedReadBytes * kAlignedReadBytes;
     }
     return fit > all / 2u;
 }
@@ -1048,13 +1056,22 @@ uint64_t read_block_device(const std::string& sys, unsigned dev_major, unsigned 
     std::string disk = real;
     std::free(real);
     unsigned long long value = 0ULL, start_sectors = 0ULL;
+    bool start_known = true;
     if (number(disk + "/partition", value)) {
-        if (!number(disk + "/start", start_sectors)) start_sectors = 0ULL;
+        start_known = number(disk + "/start", start_sectors);
+        if (!start_known) start_sectors = 0ULL;
         disk.resize(disk.rfind('/'));
     }
-    map.one_nvme = disk.compare(disk.rfind('/') + 1u, 4u, "nvme") == 0;
+    // An NVMe drive behind a network has another transport.
+    char transport[8] = {};
+    if (std::FILE* const f = std::fopen((disk + "/device/transport").c_str(), "r"); f != nullptr) {
+        if (std::fscanf(f, "%7s", transport) != 1) transport[0] = '\0';
+        std::fclose(f);
+    }
+    map.one_nvme = disk.compare(disk.rfind('/') + 1u, 4u, "nvme") == 0 && std::strcmp(transport, "pcie") == 0;
     if (number(disk + "/queue/max_sectors_kb", value) && value >= kPageBytes / 1024u && value <= kMaxSqeBytes / 1024u) {
         map.command_bytes = static_cast<uint32_t>(value) * 1024u;
+        map.known         = start_known;
     }
     return start_sectors * 512ULL;
 }

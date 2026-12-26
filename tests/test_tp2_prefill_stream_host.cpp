@@ -31,7 +31,7 @@ namespace wl = ds41::tp2_wave_lm;
 constexpr uint64_t kRaw     = kExpbTp2Geometry.slot_bytes;
 constexpr uint64_t kCompact = compact_slot_layout(kExpbTp2Geometry).stride_bytes;
 uint64_t           g_slot   = kRaw; // one expert in the file
-constexpr uint64_t kWord = 64u * 1024u;              // one word per 64 KiB says which byte of the file this is
+constexpr uint64_t kWord = kPageBytes;               // one word per page says which byte of the file this is
 
 uint64_t offset_of(uint32_t layer, uint16_t eid) {
     return kTmaAlignBytes + (static_cast<uint64_t>(layer) * 384u + (eid * 7u) % 384u) * g_slot;
@@ -126,6 +126,7 @@ struct Rig {
         c.read_ahead_chunk_bytes = kStreamChunkBytes;
         c.read_ahead_chunks      = window;
         c.read_ahead_budget      = false;
+        c.align_bytes            = (seed & 1u) != 0u ? kAlignedReadBytes : 0u;
         c.backend_cfg.enter_timeout_ms = timeout_ms;
         CHECK(engine.init(c, std::move(d), {{slab.data(), slab.alloc_bytes()}, {pad.data(), pad.alloc_bytes()}}, 1u, pad.data()));
         PrefillStream::Config s{};

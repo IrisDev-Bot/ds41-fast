@@ -338,14 +338,18 @@ void test_aligned_reads_choice() {
     const fs::path sys = name;
     fs::create_directories(sys / "dev/block");
     unsigned next = 0u;
-    const auto drive = [&](const std::string& disk, const std::string& partition, const std::string& max_kib, const std::string& start) {
+    const auto drive = [&](const std::string& disk, const std::string& partition, const std::string& max_kib, const std::string& start,
+                           const std::string& transport = "pcie") { // an empty text: the system has no such file
         const fs::path dir = sys / "devices" / disk;
+        const auto put = [](const fs::path& file, const std::string& text) { if (!text.empty()) std::ofstream(file) << text << "\n"; };
         fs::create_directories(dir / "queue");
-        std::ofstream(dir / "queue/max_sectors_kb") << max_kib << "\n";
+        fs::create_directories(dir / "device");
+        put(dir / "queue/max_sectors_kb", max_kib);
+        put(dir / "device/transport", transport);
         if (!partition.empty()) {
             fs::create_directories(dir / partition);
-            std::ofstream(dir / partition / "partition") << "2\n";
-            std::ofstream(dir / partition / "start") << start << "\n";
+            put(dir / partition / "partition", "2");
+            put(dir / partition / "start", start);
         }
         fs::create_directory_symlink(fs::path("../../devices") / disk / partition, sys / "dev/block" / ("259:" + std::to_string(next)));
         DriveCommandMap map{};
@@ -359,7 +363,8 @@ void test_aligned_reads_choice() {
         URING_CHECK(align == (why == nullptr ? kAlignedReadBytes : 0u));
         URING_CHECK(resolve_aligned_reads(1, "", map) == align);
         for (const int world : {1, 2}) { // a value decides alone; without one, only one node is on
-            URING_CHECK(resolve_aligned_reads(world, "1", map) == kAlignedReadBytes && resolve_aligned_reads(world, "0", map) == 0u);
+            URING_CHECK(resolve_aligned_reads(world, "1", map) == kAlignedReadBytes);
+            for (const char* off : {"0", "10", "-1", "1x", "on"}) URING_CHECK(resolve_aligned_reads(world, off, map) == 0u);
         }
         const char* two = "";
         URING_CHECK(resolve_aligned_reads(2, nullptr, map, &two) == 0u && two == nullptr);
@@ -377,6 +382,14 @@ void test_aligned_reads_choice() {
     URING_CHECK(large.command_bytes == 512u * 1024u && has(reason(large), "commands of 128 KiB"));
     const DriveCommandMap small = drive("nvme4n1", "nvme4n1p1", "64", "2048");
     URING_CHECK(small.command_bytes == 64u * 1024u && has(reason(small), "commands of 128 KiB"));
+    // The system does not say how large a command is, or where the partition starts: nothing is assumed.
+    URING_CHECK(has(reason(drive("nvme5n1", "nvme5n1p1", "", "2048")), "does not say how"));
+    URING_CHECK(has(reason(drive("nvme6n1", "nvme6n1p1", "128", "")), "does not say how"));
+    URING_CHECK(has(reason(drive("nvme7n1", "", "0", "")), "does not say how"));
+    // NVMe over a network, or a kernel that does not name the transport.
+    for (const char* transport : {"tcp", "rdma", "fc", "loop", ""}) {
+        URING_CHECK(has(reason(drive(std::string("nvme8") + transport, "", "128", "", transport)), "local NVMe"));
+    }
     // RAID, LVM or encryption, SATA or USB, a file system in a file.
     for (const char* disk : {"md0", "dm-0", "sda", "loop0"}) URING_CHECK(has(reason(drive(disk, "", "128", "")), "local NVMe"));
     // A network share, FUSE or btrfs: the device number of the file has no entry.
@@ -392,6 +405,20 @@ void test_aligned_reads_choice() {
     URING_CHECK(!file_blocks_fit({{0u, 0u, 1u << 20}, {1u << 20, (9u << 20) + kPageBytes, 3u << 20}}, 0u));
     URING_CHECK(file_blocks_fit({{kPageBytes, 7u * 131072u, 1u << 20}}, kPageBytes)); // the partition makes up for it
     URING_CHECK(!file_blocks_fit({{0u, 0u, 1u << 20, false}}, 0u));
+    // Extents smaller than a block: each half lies right, but no whole block of the file is a block of the drive ...
+    std::vector<FileExtent> halves, joined;
+    for (uint64_t i = 0u; i < 16u; ++i) {
+        halves.push_back({i * 65536u, i * 65536u + (i % 2u) * 131072u, 65536u});
+        joined.push_back({i * 65536u, (1u << 20) + i * 65536u, 65536u});
+    }
+    URING_CHECK(!file_blocks_fit(halves, 0u));
+    URING_CHECK(file_blocks_fit(joined, 0u)); // ... unless they follow each other on the drive
+    joined[8].known = false; // seven of eight blocks are still whole: 4 before it, 3 behind it
+    URING_CHECK(file_blocks_fit(joined, 0u));
+    // A hole in the file ends a run.
+    URING_CHECK(!file_blocks_fit({{0u, 0u, 65536u}, {131072u, 65536u, 65536u}}, 0u));
+    // The parts of a run in front of its first and behind its last whole block do not count.
+    URING_CHECK(!file_blocks_fit({{65536u, 65536u, 3u * 65536u}, {1u << 20, 65536u, 65536u}}, 0u));
 }
 
 void test_suite_1_large_role_and_env_override() {
@@ -952,42 +979,47 @@ void test_suite_4_lba_sqe_coalescing() {
     }
 
     // End-to-end submit_experts_async: 6 contiguous 9 MiB ops -> 1 single 54 MiB SQE!
-    auto sim = std::make_unique<SimUringBackend>(
-        [](uint64_t off, void* dst, uint32_t len) -> bool {
-            fill_pattern(off, dst, len);
-            return true;
-        });
-    SimUringBackend* sim_raw = sim.get();
+    // With aligned reads one more: the piece up to the first whole block of the drive.
+    for (const uint32_t align : {0u, kAlignedReadBytes}) {
+        auto sim = std::make_unique<SimUringBackend>(
+            [](uint64_t off, void* dst, uint32_t len) -> bool {
+                fill_pattern(off, dst, len);
+                return true;
+            });
+        SimUringBackend* sim_raw = sim.get();
 
-    Tp2NvmeEngineConfig cfg{};
-    cfg.stripe_policy = StripePolicy::LargeRole;
-    cfg.enable_apst_keepalive = false;
-    std::vector<RegisteredBufDesc> bufs = {
-        {slab.data(), slab.requested_bytes()},
-        {pad.data(),  pad.requested_bytes()},
-    };
-    Tp2NvmeUringEngine eng;
-    URING_CHECK(eng.init(cfg, std::move(sim), bufs, 1u, pad.data(), /*data_fd=*/10));
-
-    std::vector<ExpertReadOp> run(6);
-    for (uint32_t i = 0u; i < 6u; ++i) {
-        run[i] = {
-            kTmaAlignBytes + static_cast<uint64_t>(i) * kSlotBytes,
-            slab.bytes_ptr() + static_cast<size_t>(i) * kSlotBytes,
-            kSlotBytes, 0u, i
+        Tp2NvmeEngineConfig cfg{};
+        cfg.stripe_policy = StripePolicy::LargeRole;
+        cfg.enable_apst_keepalive = false;
+        cfg.align_bytes = align;
+        std::memset(slab.data(), 0, 6u * kSlotBytes);
+        std::vector<RegisteredBufDesc> bufs = {
+            {slab.data(), slab.requested_bytes()},
+            {pad.data(),  pad.requested_bytes()},
         };
+        Tp2NvmeUringEngine eng;
+        URING_CHECK(eng.init(cfg, std::move(sim), bufs, 1u, pad.data(), /*data_fd=*/10));
+
+        std::vector<ExpertReadOp> run(6);
+        for (uint32_t i = 0u; i < 6u; ++i) {
+            run[i] = {
+                kTmaAlignBytes + kPageBytes + static_cast<uint64_t>(i) * kSlotBytes,
+                slab.bytes_ptr() + static_cast<size_t>(i) * kSlotBytes,
+                kSlotBytes, 0u, i
+            };
+        }
+        URING_CHECK(eng.submit_experts_async(run.data(), 6u, IoPriority::PrefillSweep));
+        bool completed = false;
+        URING_CHECK(eng.poll_or_wait_async(/*blocking=*/true, &completed));
+        URING_CHECK(completed && !eng.is_faulted());
+        URING_CHECK(sim_raw->total_sqes_submitted() - eng.stats().pad_sqes_submitted == (align == 0u ? 1ULL : 2ULL));
+        URING_CHECK(eng.stats().experts_read == 6ULL);
+        URING_CHECK(eng.stats().bytes_read == 6ULL * kSlotBytes);
+        for (uint32_t i = 0u; i < 6u; ++i) {
+            URING_CHECK(verify_pattern(run[i].file_offset, run[i].dst, kSlotBytes));
+        }
+        eng.shutdown();
     }
-    URING_CHECK(eng.submit_experts_async(run.data(), 6u, IoPriority::PrefillSweep));
-    bool completed = false;
-    URING_CHECK(eng.poll_or_wait_async(/*blocking=*/true, &completed));
-    URING_CHECK(completed && !eng.is_faulted());
-    URING_CHECK(sim_raw->total_sqes_submitted() == 1ULL);
-    URING_CHECK(eng.stats().experts_read == 6ULL);
-    URING_CHECK(eng.stats().bytes_read == 6ULL * kSlotBytes);
-    for (uint32_t i = 0u; i < 6u; ++i) {
-        URING_CHECK(verify_pattern(run[i].file_offset, run[i].dst, kSlotBytes));
-    }
-    eng.shutdown();
 
     std::printf("  PASS Suite 4\n");
 }
