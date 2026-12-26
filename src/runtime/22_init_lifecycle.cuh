@@ -727,6 +727,7 @@ bool Ds41Tp4Runtime::init(
             !alloc_fwd_pinned(&h_fwd_temps_, static_cast<size_t>(max_M) * sizeof(float), "h_fwd_temps") ||
             !alloc_fwd_pinned(&h_lm_arg_out_, static_cast<size_t>(max_M) * sizeof(DistributedArgmaxCandidate), "h_lm_arg_out") ||
             !alloc_fwd_pinned(&h_row_fault_, static_cast<size_t>(max_M) * sizeof(uint32_t), "h_row_fault") ||
+            (ds41::grammar::env_masked_draws() && !alloc_fwd_pinned(&h_masked_, sizeof(MaskedDrawHost), "h_masked")) ||
             !alloc_fwd_pinned(&h_fault_sink_, sizeof(ds41::router_guard::FaultSink), "h_fault_sink") ||
             !alloc_fwd_pinned(&h_tetris_eids_, tap_bytes, "h_tetris_eids") ||
             !alloc_fwd_pinned(&h_dec_meta_slab_, sizeof(ds41::p17g::DecodeMetaSlab), "h_dec_meta_slab") ||
@@ -1130,7 +1131,10 @@ bool Ds41Tp4Runtime::init(
         !alloc_rest_z(&d_logits_local_, static_cast<size_t>(logits_buf_rows_) * head_rows * sizeof(float), "d_logits_local") ||
         !alloc_rest_z(&d_cert_coarse_, std::max<size_t>(static_cast<size_t>(cert_int8_max_m_) * head_rows, static_cast<size_t>(cert_int8_max_m_) * 48u * 2u) * sizeof(double), "d_cert_coarse") ||
         !alloc_rest_z(&d_cert_surv_ids_, static_cast<size_t>(16) * head_rows * sizeof(int32_t), "d_cert_surv_ids") ||
-        !alloc_rest_z(&d_batch_last_hidden_, static_cast<size_t>(dspark_max_tap_rows_) * H * sizeof(__nv_bfloat16), "d_batch_last_hidden")) {
+        !alloc_rest_z(&d_batch_last_hidden_, static_cast<size_t>(dspark_max_tap_rows_) * H * sizeof(__nv_bfloat16), "d_batch_last_hidden") ||
+        (ds41::grammar::env_masked_draws() &&
+         (!alloc_rest_z(&d_masked_, sizeof(MaskedDrawDevice), "d_masked") ||
+          !alloc_rest_z(&d_masked_logits_, static_cast<size_t>(MaskedDrawInput::kRows) * head_rows * sizeof(float), "d_masked_logits")))) {
         destroy();
         return false;
     }
@@ -4502,11 +4506,8 @@ void Ds41Tp4Runtime::destroy() {
     sharded_max_m_ = 0;
     freep(d_comp_pair_even_); freep(d_comp_save_even_);
     freep(d_logits_local_);
-    freep(d_grammar_masks_);
-    freep(d_grammar_row_active_);
-    grammar_mask_rows_cap_ = 0;
-    grammar_mask_words_cap_ = 0u;
-    clear_pending_grammar_masks();
+    freep(d_masked_);
+    freep(d_masked_logits_);
     freep(d_draft_logits_local_);
     bv_draft_rows_cap_ = 0;
     bv_draft_v_local_ = 0;
@@ -4559,6 +4560,7 @@ void Ds41Tp4Runtime::destroy() {
         freeh(h_fwd_temps_);
         freeh(h_lm_arg_out_);
         freeh(h_row_fault_);
+        freeh(h_masked_);
         if (h_fault_sink_) { // no kernel may see the freed pointer
             if (!preserve_gpu_bufs) {
                 log_new_faults();

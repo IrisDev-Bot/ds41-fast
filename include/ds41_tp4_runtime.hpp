@@ -2650,6 +2650,11 @@ public:
 
     bool is_initialized() const noexcept { return initialized_; }
     bool has_dspark() const noexcept { return initialized_ && weights_ && weights_->has_dspark(); }
+    // Can sample_rows_masked() repeat a draw? Its buffers are allocated at the start, only with grammar::env_masked_draws(). With both
+    // of these switches off the dense head adds in another order than the 4-bit head, and a repeated draw could have another winner.
+    bool masked_draws_ready() const noexcept {
+        return d_masked_ && d_masked_logits_ && h_masked_ && (batch_invariant_exact_ > 0 || tc_decode_gemv_);
+    }
     bool hfd_enabled() const noexcept { return hfd_bank_ != nullptr && hfd_cfg_.enabled; }
     bool pb_cert_ready() const noexcept { return pb_cert_ready_; }
     bool pf_scratch_enabled() const noexcept { return pf_scratch_enabled_; }
@@ -2887,74 +2892,6 @@ public:
         } else {
             pending_vision_inject_ = ds41::vision::VisionInjectDesc{};
         }
-    }
-
-    // Constrained JSON-schema decoding: allocate/upload/confirm one-shot per-row vocabulary
-    // bitmasks synchronously BEFORE vote_all_ranks so every TP4 rank agrees on both allocation
-    // and GPU upload completion prior to entering any subsequent forward/sample collective.
-    // Non-throwing (`noexcept`) and zero host copies so OOM can never bypass the lockstep vote.
-    void clear_pending_grammar_masks() noexcept {
-        pending_grammar_active_ = false;
-        staged_grammar_rows_    = 0;
-        staged_grammar_words_   = 0u;
-    }
-
-    bool stage_and_upload_grammar_masks(
-        const ds41::grammar::StagedGrammarMasks* staged
-    ) noexcept {
-        clear_pending_grammar_masks();
-        if (!staged || staged->num_rows <= 0 || staged->v_words == 0u || !staged->any_active()) {
-            return true;
-        }
-        if (!initialized_ || teardown_quarantined()) {
-            return false;
-        }
-        const size_t need_masks =
-            static_cast<size_t>(staged->num_rows) * static_cast<size_t>(staged->v_words);
-        if (staged->masks.size() < need_masks ||
-            staged->row_active.size() < static_cast<size_t>(staged->num_rows)) {
-            return false;
-        }
-        if (!ensure_grammar_mask_scratch(staged->num_rows, staged->v_words)) {
-            return false;
-        }
-        const size_t mask_bytes = need_masks * sizeof(uint32_t);
-        const size_t flag_bytes = static_cast<size_t>(staged->num_rows) * sizeof(uint8_t);
-        std::memcpy(h_grammar_masks_stage_.get(), staged->masks.data(), mask_bytes);
-        std::memcpy(h_grammar_row_active_stage_.get(), staged->row_active.data(), flag_bytes);
-        bool any_submitted = false;
-        bool ok = true;
-        if (cudaMemcpyAsync(d_grammar_masks_, h_grammar_masks_stage_.get(),
-                            mask_bytes, cudaMemcpyHostToDevice, stream_) == cudaSuccess) {
-            any_submitted = true;
-        } else {
-            ok = false;
-        }
-        if (ok) {
-            if (cudaMemcpyAsync(d_grammar_row_active_, h_grammar_row_active_stage_.get(),
-                                flag_bytes, cudaMemcpyHostToDevice, stream_) == cudaSuccess) {
-                any_submitted = true;
-            } else {
-                ok = false;
-            }
-        }
-        if (any_submitted && cudaStreamSynchronize(stream_) != cudaSuccess) {
-            ok = false;
-            mark_teardown_quarantined();
-            // Retain participating host DMA staging buffers in process quarantine when GPU fence is lost.
-            (void)h_grammar_masks_stage_.release();
-            (void)h_grammar_row_active_stage_.release();
-            h_grammar_masks_stage_cap_ = 0u;
-            h_grammar_flags_stage_cap_ = 0u;
-        }
-        if (!ok) {
-            clear_pending_grammar_masks();
-            return false;
-        }
-        staged_grammar_rows_    = staged->num_rows;
-        staged_grammar_words_   = staged->v_words;
-        pending_grammar_active_ = true;
-        return true;
     }
 
     // Full 40-layer forward pass for both prefill (M = 1..4096) and decode (M = 1..64).
@@ -3811,6 +3748,16 @@ public:
         const ds41::SampleParams* sample_params,
         int count,
         TokenSampleOutput* out_toks,
+        std::string* err_out = nullptr
+    );
+    // Draws rows of the last pass, or the last token of a slot, again under a grammar mask. Every rank calls it with the same
+    // rows. Norm, dense head, noise and tie rule are those of a masked draw inside the pass, so the token and its score are too.
+    // Changes no state of the slots, the drafter or the pass. `masks`: vocab_words(kVocabSize) words per row.
+    bool sample_rows_masked(
+        const ds41::grammar::MaskedRow* rows,
+        int n,
+        const uint32_t* masks,
+        TokenSampleOutput* out,
         std::string* err_out = nullptr
     );
 
@@ -5654,74 +5601,30 @@ private:
     int32_t*                             h_pbc_any_uncert_      = nullptr; // pinned [1]
     PbCertStepTelemetry                  last_pb_cert_tel_{};
 
-    // Lazy device buffers for one-shot per-row grammar bitmasks (allocated only when first used).
-    bool                                 pending_grammar_active_ = false;
-    int                                  staged_grammar_rows_    = 0;
-    uint32_t                             staged_grammar_words_   = 0u;
-    uint32_t*                            d_grammar_masks_            = nullptr;
-    uint8_t*                             d_grammar_row_active_       = nullptr;
-    int                                  grammar_mask_rows_cap_      = 0;
-    uint32_t                             grammar_mask_words_cap_     = 0u;
-    std::unique_ptr<uint32_t[]>          h_grammar_masks_stage_;
-    std::unique_ptr<uint8_t[]>           h_grammar_row_active_stage_;
-    size_t                               h_grammar_masks_stage_cap_  = 0u;
-    size_t                               h_grammar_flags_stage_cap_  = 0u;
-
-    bool ensure_grammar_mask_scratch(int need_rows, uint32_t need_words) noexcept {
-        if (need_rows <= 0 || need_words == 0u) return true;
-        if (teardown_quarantined()) return false;
-        const size_t need_mask_elems = static_cast<size_t>(need_rows) * static_cast<size_t>(need_words);
-        const size_t need_flag_elems = static_cast<size_t>(need_rows);
-        if (d_grammar_masks_ && d_grammar_row_active_ &&
-            need_rows <= grammar_mask_rows_cap_ && need_words <= grammar_mask_words_cap_ &&
-            h_grammar_masks_stage_ && h_grammar_masks_stage_cap_ >= need_mask_elems &&
-            h_grammar_row_active_stage_ && h_grammar_flags_stage_cap_ >= need_flag_elems) {
-            return true;
-        }
-        const int rcap = std::max(need_rows, std::max(grammar_mask_rows_cap_, 16));
-        const uint32_t wcap = std::max(need_words, grammar_mask_words_cap_);
-        const size_t h_mask_elems = static_cast<size_t>(rcap) * static_cast<size_t>(wcap);
-        const size_t h_flag_elems = static_cast<size_t>(rcap);
-        std::unique_ptr<uint32_t[]> nh_masks(new (std::nothrow) uint32_t[h_mask_elems]);
-        std::unique_ptr<uint8_t[]>  nh_flags(new (std::nothrow) uint8_t[h_flag_elems]);
-        if (!nh_masks || !nh_flags) {
-            return false;
-        }
-        const bool need_dev_alloc =
-            !(d_grammar_masks_ && d_grammar_row_active_ &&
-              need_rows <= grammar_mask_rows_cap_ && need_words <= grammar_mask_words_cap_);
-        uint32_t* n_masks = nullptr;
-        uint8_t*  n_flags = nullptr;
-        if (need_dev_alloc) {
-            const size_t mask_bytes = h_mask_elems * sizeof(uint32_t);
-            const size_t flag_bytes = h_flag_elems * sizeof(uint8_t);
-            if (cudaMalloc(reinterpret_cast<void**>(&n_masks), mask_bytes) != cudaSuccess ||
-                cudaMalloc(reinterpret_cast<void**>(&n_flags), flag_bytes) != cudaSuccess) {
-                if (n_masks) (void)cudaFree(n_masks);
-                if (n_flags) (void)cudaFree(n_flags);
-                return false;
-            }
-        }
-        if (stream_ && cudaStreamSynchronize(stream_) != cudaSuccess) {
-            mark_teardown_quarantined();
-            if (n_masks) (void)cudaFree(n_masks);
-            if (n_flags) (void)cudaFree(n_flags);
-            return false;
-        }
-        if (need_dev_alloc) {
-            if (d_grammar_masks_) (void)cudaFree(d_grammar_masks_);
-            if (d_grammar_row_active_) (void)cudaFree(d_grammar_row_active_);
-            d_grammar_masks_        = n_masks;
-            d_grammar_row_active_   = n_flags;
-            grammar_mask_rows_cap_  = rcap;
-            grammar_mask_words_cap_ = wcap;
-        }
-        h_grammar_masks_stage_      = std::move(nh_masks);
-        h_grammar_row_active_stage_ = std::move(nh_flags);
-        h_grammar_masks_stage_cap_  = h_mask_elems;
-        h_grammar_flags_stage_cap_  = h_flag_elems;
-        return true;
-    }
+    // Scratch of sample_rows_masked(), apart from everything a pass or a drafter uses: their logits stay readable after a redraw.
+    struct MaskedDrawInput {
+        static constexpr int kRows = ds41::grammar::kMaxMaskedRows;
+        uint64_t seeds[kRows];
+        uint64_t pos[kRows];
+        float    temps[kRows];
+        float    pre_mix[kRows][kHcMult];
+        uint8_t  active[kRows];
+        uint32_t masks[kRows * ds41::grammar::vocab_words(kVocabSize)];
+    };
+    struct MaskedDrawDevice {
+        MaskedDrawInput in;
+        alignas(256) __nv_bfloat16 h4[MaskedDrawInput::kRows][kHcMult][kHiddenSize]; // only stream 0 is ever written
+        alignas(256) __nv_bfloat16 x_norm[MaskedDrawInput::kRows][kHiddenSize];
+        double  scores[MaskedDrawInput::kRows];
+        int32_t ids[MaskedDrawInput::kRows];
+    };
+    struct MaskedDrawHost {
+        MaskedDrawInput            in;
+        DistributedArgmaxCandidate best[MaskedDrawInput::kRows];
+    };
+    MaskedDrawDevice* d_masked_        = nullptr;
+    float*            d_masked_logits_ = nullptr; // [kRows, head_rows]
+    MaskedDrawHost*   h_masked_        = nullptr; // pinned
 
     // NVMe Expert Offload of W <= 2 (Mode A Hybrid cudaMalloc+HOST_NUMA default; Mode B Direct-VMM fallback)
     bool init_nvme_offload(std::string* err_out);

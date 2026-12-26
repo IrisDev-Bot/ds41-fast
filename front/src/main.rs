@@ -1471,6 +1471,15 @@ fn thinking_allowed(root: &JsonVal) -> bool {
         })
 }
 
+/// The other ways to turn thinking off in chat completions: `thinking: {"type": "disabled"}`, at the top level or
+/// in `chat_template_kwargs`, and `thinking_mode: "chat"` in the latter.
+fn thinking_disabled(root: &JsonVal) -> bool {
+    let is = |v: Option<&JsonVal>, text: &str| v.and_then(JsonVal::as_str) == Some(text);
+    let disabled = |fields: &JsonVal| is(fields.get("thinking").and_then(|t| t.get("type")), "disabled");
+    disabled(root)
+        || root.get("chat_template_kwargs").is_some_and(|k| disabled(k) || is(k.get("thinking_mode"), "chat"))
+}
+
 fn parse_seed(value: &str) -> Option<u64> {
     value.parse::<u64>().ok().or_else(|| value.parse::<i64>().ok().map(|n| n as u64))
 }
@@ -1588,7 +1597,7 @@ fn parse_chat_req_params(root: &JsonVal, req_id: u64) -> Result<ffi::Ds41ReqPara
         Some("max") => 100,
         _ => integer("reasoning_effort", 75, 0, 100)?,
     };
-    let reasoning_effort = if thinking_allowed(root) { reasoning_effort } else { 0 };
+    let reasoning_effort = if thinking_allowed(root) && !thinking_disabled(root) { reasoning_effort } else { 0 };
     Ok(ffi::Ds41ReqParams {
         request_id: req_id,
         seed,
@@ -1966,9 +1975,7 @@ fn engine_submit_with_grammar(
     opts: &ffi::Ds41SubmitOpts,
     grammar: Option<&Arc<json_schema::SchemaMask>>,
 ) -> (i32, Option<u32>, Option<i32>) {
-    // The engine compares a cached prefix with a cold prefill at submit, before it sees the grammar.
-    let opts = if grammar.is_some() { opts.with_grammar(engine.info().capabilities) } else { *opts };
-    let (rc, ex_cached) = engine_submit(engine, params, prompt_ids, images, &opts);
+    let (rc, ex_cached) = engine_submit(engine, params, prompt_ids, images, opts);
     if rc != ffi::DS41_OK {
         return (rc, None, None);
     }
@@ -11584,6 +11591,36 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             assert_eq!((p.reasoning_effort, p.thinking_mode), (exp_effort, exp_think), "val={val}");
         }
 
+        // Every way to turn thinking off, and fields that look like one but leave it on
+        for (fields, on) in [
+            (r#""enable_thinking":false"#, false),
+            (r#""thinking":false"#, false),
+            (r#""thinking":{"type":"disabled"}"#, false),
+            (r#""chat_template_kwargs":{"enable_thinking":false}"#, false),
+            (r#""chat_template_kwargs":{"thinking":false}"#, false),
+            (r#""chat_template_kwargs":{"thinking":{"type":"disabled"}}"#, false),
+            (r#""chat_template_kwargs":{"thinking_mode":"chat"}"#, false),
+            (r#""thinking":{"type":"disabled"},"reasoning_effort":"max""#, false),
+            (r#""thinking":{"type":"enabled"}"#, true),
+            (r#""thinking":{}"#, true),
+            (r#""thinking":null"#, true),
+            (r#""chat_template_kwargs":{"thinking_mode":"thinking"}"#, true),
+            (r#""chat_template_kwargs":null"#, true),
+        ] {
+            let p = parse_chat_req_params(&parse_json(&format!("{{{fields}}}")).unwrap(), 611).unwrap();
+            assert_eq!(p.thinking_mode != 0, on, "{fields}");
+            assert_eq!(p.reasoning_effort > 0, on, "{fields}");
+        }
+        // /v1/messages goes by its own `thinking` field; of the others only the booleans count there, as before
+        for (kwargs, expected) in [
+            (r#"{"thinking_mode":"chat"}"#, (true, 100)),
+            (r#"{"thinking":{"type":"disabled"}}"#, (true, 100)),
+            (r#"{"enable_thinking":false}"#, (false, 0)),
+        ] {
+            let body = format!(r#"{{"thinking":{{"type":"adaptive"}},"output_config":{{"effort":"max"}},"chat_template_kwargs":{kwargs}}}"#);
+            assert_eq!(anthropic_thinking_config(&parse_json(&body).unwrap()), expected, "{kwargs}");
+        }
+
         // 6. Literal <｜deepseek_image｜> in text no longer errors, and empty billing-header block dropped cleanly
         let img_msgs = vec![ChatMessage {
             role: "user".to_string(),
@@ -15977,30 +16014,6 @@ sys.stdout.buffer.write(out.tobytes())
         assert!(matches!(res, Err(GenerationError::Disconnected)), "disconnected submit must abort cleanly");
         assert!(drv.is_healthy());
         assert_eq!(drv.metrics_snapshot().active_slots, 0, "aborted queued submit must not leak a slot");
-    }
-
-    #[test]
-    fn a_submit_with_a_grammar_says_so_if_the_library_knows_the_flag() {
-        let glp = ffi::Ds41SubmitOpts { cache_salt_hash: 7, flags: ffi::DS41_REQ_FLAG_GLP_DISABLE, ..Default::default() };
-        for opts in [ffi::Ds41SubmitOpts::default(), glp] {
-            // An older library, with every other capability: the bit would make it refuse the request.
-            assert_eq!(opts.with_grammar(!ffi::DS41_CAP_REQ_FLAG_GRAMMAR), opts);
-            let new = opts.with_grammar(ffi::DS41_CAP_REQ_FLAG_GRAMMAR);
-            assert_eq!(new, ffi::Ds41SubmitOpts { flags: opts.flags | ffi::DS41_REQ_FLAG_GRAMMAR, ..opts });
-            assert_eq!(new.flags & !ffi::DS41_REQ_FLAG_KNOWN_MASK, 0);
-        }
-
-        let eng = ffi::LoadedEngine::load(default_lib_path(), 4).unwrap();
-        assert_ne!(eng.info().capabilities & ffi::DS41_CAP_REQ_FLAG_GRAMMAR, 0);
-        let params = |request_id| ffi::Ds41ReqParams {
-            request_id, seed: 1, temperature: 0.0, top_p: 1.0, top_k: 0, max_tokens: 4, reasoning_effort: 0, thinking_mode: 0,
-        };
-        let opts = ffi::Ds41SubmitOpts::default().with_grammar(eng.info().capabilities);
-        assert_eq!(engine_submit(&eng, &params(1), &[0, 10, 20], &mut [], &opts).0, ffi::DS41_OK);
-        // What a library does with a bit that it does not know.
-        let unknown = ffi::Ds41SubmitOpts { flags: 1 << 7, ..Default::default() };
-        assert_eq!(engine_submit(&eng, &params(2), &[0, 10, 20], &mut [], &unknown).0, ffi::DS41_ERR_INVALID_ARG);
-        assert_eq!(eng.cancel(1), ffi::DS41_OK);
     }
 
     #[test]
