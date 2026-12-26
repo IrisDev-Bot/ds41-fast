@@ -45,6 +45,9 @@ static void test_parking() {
     CHECK(ps::parking_fits(2048, 16384));
     CHECK(!ps::parking_fits(4096, 4096)); // falls back to an unsliced chunk
     CHECK(!ps::parking_fits(1024, 1024) && !ps::parking_fits(0, 16384) && !ps::parking_fits(16385, 16384));
+    // DS41_PREFILL_CHUNK goes down to 64, and a buffer with fewer rows than the reserved ones has no parking area.
+    for (int rows = 64; rows <= ps::kReservedRows; ++rows) CHECK(ps::parking_bytes(rows) == 0u);
+    for (const int more : {1, 2, 14336}) CHECK(ps::parking_bytes(ps::kReservedRows + more) == size_t(more) * ps::kH4RowBytes);
 }
 
 static void test_overlap() {

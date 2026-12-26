@@ -367,7 +367,7 @@ bool Ds41Tp4Runtime::poison_prefill_dead_scratch(int M, std::string* err_out) no
         return check_cuda(cudaMemsetAsync(p, 0, bytes, stream_), "zero prefill scratch", err_out);
     };
     return junk(d_h4_a_, m * kHcMult * h * 2u) &&
-           junk(d_h4_b_, static_cast<size_t>(ds41::prefill_slice::kReservedRows) * kHcMult * h * 2u) &&
+           junk(d_h4_b_, static_cast<size_t>(std::min(ds41::prefill_slice::kReservedRows, cfg_.max_batch_tokens)) * kHcMult * h * 2u) &&
            junk(d_pre_mix_a_, m * kHcMult * 4u) &&
            junk(d_pre_mix_b_, m * kHcMult * 4u) &&
            junk(d_hc_mixes_, m * 24u * 4u) &&
@@ -445,7 +445,7 @@ bool Ds41Tp4Runtime::prefill_slice_point(
     const bool verify = (prefill_slice_test_ & ps::kTestChecksum) != 0;
     const bool poison = (prefill_slice_test_ & ps::kTestPoison) != 0;
     uint8_t* const park = reinterpret_cast<uint8_t*>(d_h4_b_) + static_cast<size_t>(ps::kReservedRows) * ps::kH4RowBytes;
-    const size_t cap = static_cast<size_t>(cfg_.max_batch_tokens - ps::kReservedRows) * ps::kH4RowBytes;
+    const size_t cap = ps::parking_bytes(cfg_.max_batch_tokens);
     auto overlap = [&](const PrefillLiveRegion& r) -> size_t {
         if (poison) return r.bytes;
         return ps::overlap_bytes(static_cast<size_t>(static_cast<const uint8_t*>(r.ptr) - static_cast<const uint8_t*>(r.base)),

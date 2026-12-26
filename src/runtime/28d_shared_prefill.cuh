@@ -474,14 +474,11 @@ bool Ds41Tp4Runtime::forward_tokens_shared(const std::vector<SharedPrefillPart>&
             std::fprintf(stderr, "[ds41_share] %zu chunks run one after the other: %s (count=%llu)\n",
                          in.size(), reason, static_cast<unsigned long long>(n));
         }
-        for (size_t s = 0u; s < in.size(); ++s) {
-            const auto& p = in[s];
-            if (!forward_tokens(p.slot_ids, p.token_ids, p.positions, p.M, p.sample_params, p.out, nullptr, nullptr,
-                                err_out, p.prompt_total_len)) {
-                return s == 0u ? false : fail();
-            }
-        }
-        return true;
+        return ds41::shared_prefill::one_by_one(prefill_slice_cuts_, static_cast<int>(in.size()), [&](int s) {
+            const auto& p = in[static_cast<size_t>(s)];
+            return forward_tokens(p.slot_ids, p.token_ids, p.positions, p.M, p.sample_params, p.out, nullptr, nullptr,
+                                  err_out, p.prompt_total_len) || (s == 0 ? false : fail());
+        });
     };
 
     // The checks of forward_tokens() before the first launch.
