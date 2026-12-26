@@ -200,7 +200,7 @@ struct GuessSwitch {
     uint64_t passes  = 0ULL, by_router = 0ULL, changes = 0ULL;
 
     bool next(float missing, float named, bool known) noexcept {
-        if (known) router = missing > (router ? kRouterUntil : kRouterFrom) && named <= (router ? kNamedUntil : kNamedFrom) * missing;
+        if (known) router = missing > (router ? kRouterUntil : kRouterFrom) && named < (router ? kNamedUntil : kNamedFrom) * missing;
         return router;
     }
     void count(bool now) noexcept { // what the pass really had

@@ -498,6 +498,7 @@ void test_guess_switch() {
     CHECK(s.next(rp::kRouterFrom + 0.1f, 0.0f, true));
     CHECK(s.next(20.0f, 1.5f, true) && !s.next(20.0f, 1.7f, true)); // past requests name 7.5 %, then 8.5 % of 20
     CHECK(!s.next(20.0f, 1.5f, true) && !s.next(20.0f, 0.9f, true) && s.next(20.0f, 0.7f, true)); // the router again below 4 %
+    CHECK(!s.next(25.0f, 2.0f, true) && !s.next(25.0f, 1.0f, true)); // exactly 8 % ends it, exactly 4 % does not begin it
     CHECK(s.passes == 0u);
     for (const bool now : {false, true, true, false}) s.count(now); // what the passes had, whatever was decided
     CHECK(s.passes == 4u && s.by_router == 2u && s.changes == 2u);

@@ -220,7 +220,7 @@ struct ProxyRank {
     uint32_t                           gen = 0u;
 
     ProxyRank(bool compact, SimPool::Options opt, const char* lookahead_env, uint32_t* ring_fault = nullptr,
-              uint32_t history_max = kLookaheadMaxK)
+              uint32_t history_max = kLookaheadMaxK, bool tail = false)
         : pool(compact, with_lookahead(opt, lookahead_env)) {
         uint64_t digest = 0u;
         std::string err;
@@ -235,6 +235,7 @@ struct ProxyRank {
         cfg.pin_cpu            = -1;
         cfg.lookahead_max      = resolve_lookahead_max(lookahead_env, true, /*world_size=*/2);
         cfg.history_max        = std::min(cfg.lookahead_max, history_max);
+        cfg.lookahead_tail     = tail;
         CHECK(proxy.init(cfg, &cache, &pool.engine, &pool.arbiter, &db, nullptr, pool.backing, table.get(),
                          ring_fault));
         CHECK(proxy.lookahead_enabled() == (cfg.lookahead_max > 0u));
@@ -371,7 +372,6 @@ void test_history_pauses() {
     CHECK(in_pause == 0u && behind > 0u);
     const LookaheadPredictorStats a = sw.proxy.predictor_stats(), b = on.proxy.predictor_stats();
     CHECK(a.guesses == b.guesses && a.guesses_right == b.guesses_right && a.planned == b.planned && a.planned_right == b.planned_right);
-    // The count that the switch goes by is the same with and without the pause, and there as soon as the request is served.
     CHECK(sw.proxy.stats().history_named == b.planned_right && on.proxy.stats().history_named == b.planned_right && b.planned_right > 0u);
     sw.proxy.use_history(false);
     sw.read_ahead(SimPool::kLayer, 160u); // a hint is still served
@@ -384,6 +384,33 @@ void test_history_pauses() {
     few.proxy.stop();
     on.proxy.stop();
     CHECK(!sw.proxy.is_faulted() && !on.proxy.is_faulted());
+}
+
+// The count that the switch goes by is there when a request is served, not a request later, also for a layer that comes
+// twice, behind a layer that is left out, and in a layer without a miss.
+void test_named_is_there(bool tail) {
+    constexpr uint32_t kCycle = 6u, kSteps = 96u;
+    SimPool::Options opt{};
+    opt.num_layers = 4u;
+    ProxyRank r(/*compact=*/true, opt, nullptr, nullptr, kLookaheadMaxK, tail);
+    uint64_t right = 0u, hot = 0u;
+    for (uint32_t step = 0u; step < kSteps; ++step) {
+        for (const uint32_t k : {0u, 1u, 1u, 2u, 3u, 3u}) {
+            if (k == 2u && step % 5u == 4u) continue;
+            const uint64_t missed = r.proxy.stats().total_cold_misses;
+            r.serve(SimPool::kLayer + k, {static_cast<uint16_t>(40u + 50u * k + step % kCycle)});
+            const Tp2NvmeProxyStats now = r.proxy.stats();
+            r.idle();
+            const uint64_t scored = r.proxy.predictor_stats().planned_right;
+            CHECK(now.history_named == scored && now.history_named - right <= now.total_cold_misses - missed);
+            CHECK(r.proxy.stats().history_named == scored);
+            hot += now.total_cold_misses == missed ? 1u : 0u;
+            right = scored;
+        }
+    }
+    CHECK(right > 0u && hot > 0u);
+    r.proxy.stop();
+    CHECK(!r.proxy.is_faulted());
 }
 
 void test_zero_copy_and_hold(bool compact_file) {
@@ -783,6 +810,8 @@ int main() {
     test_proxy(true, false);
     test_proxy(true, true);
     test_history_pauses();
+    test_named_is_there(false);
+    test_named_is_there(true);
     for (const bool compact_file : {false, true}) test_zero_copy_and_hold(compact_file);
     test_overflow_ignores_hits();
     test_request_meets_read_in_flight();

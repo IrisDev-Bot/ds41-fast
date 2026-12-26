@@ -627,12 +627,11 @@ struct Tp2EwmaTracker {
             initialized = true;
         }
         if (decoded) {
-            const auto mean = [&](float old, uint64_t now) noexcept {
-                const float v = static_cast<float>(std::min(now, kMostMissing));
-                return missing_known ? (1.0f - alpha) * old + alpha * v : v;
-            };
-            missing       = mean(missing, dm);
-            named         = mean(named, total_named >= prev_named ? total_named - prev_named : 0ULL);
+            const uint64_t dn    = (total_named >= prev_named) ? (total_named - prev_named) : 0ULL;
+            const float    now   = static_cast<float>(std::min(dm, kMostMissing));
+            const float    known = dm > 0ULL ? now * (static_cast<float>(std::min(dn, dm)) / static_cast<float>(dm)) : 0.0f; // the limit keeps the share
+            missing       = missing_known ? (1.0f - alpha) * missing + alpha * now : now;
+            named         = missing_known ? (1.0f - alpha) * named + alpha * known : known;
             missing_known = true;
         }
         prev_lookups = total_lookups;

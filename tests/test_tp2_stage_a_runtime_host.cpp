@@ -1007,6 +1007,9 @@ static void test_ewma_fault_propagation_and_arbiter() {
     late.update(3ULL, 1320ULL, 40ULL, true, 9ULL);
     REQ_CHECK(std::fabs(late.missing - 10.0f) < 1e-5f && std::fabs(late.named - 3.2f) < 1e-5f);
     late.reset();
+    late.update(1ULL, 440ULL, 80ULL, true, 4ULL); // the limit of 40 per step does not change the share: 4 of 80
+    REQ_CHECK(late.missing == 40.0f && late.named == 2.0f);
+    late.reset();
     REQ_CHECK(late.named == 0.0f && late.prev_named == 0ULL);
 
     // 2. check_tp2_faulted covers proxy, decode uring, prefill uring, pinned doorbell, AND mapped GPU fault latch
