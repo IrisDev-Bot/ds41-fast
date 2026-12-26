@@ -13,7 +13,7 @@
 // Opt-in via `DS41_VISION_ROCE_BCAST=1` (default `0` for clean A/B). A switchless 4-ring has its own
 // switch, `DS41_RING4_VISION_ROCE=1` (default `1` on ring4; set `0` for TCP): there the bytes go around
 // the ring in both directions (`kRingFlagRing4Split`). Without it a ring keeps TCP, also when DS41_VISION_ROCE_BCAST=1.
-// Three ranks (TP=3) have DS41_TP3_VISION_ROCE=1 (default `0`): rank 0 writes the bytes straight to ranks 1 and
+// Three ranks (TP=3) have DS41_TP3_VISION_ROCE (default `1`; set `0` for TCP): rank 0 writes the bytes straight to ranks 1 and
 // 2, one hop each. The other two switches do nothing there, and this one does nothing with four ranks.
 // Transport state separates availability from health:
 //   - Disabled / Unavailable / Over chunk budget -> Legacy TCP fallback
@@ -46,6 +46,7 @@ namespace ds41::vision_roce {
 
 inline constexpr bool     kDefaultVisionRoceBcast        = false;
 inline constexpr bool     kDefaultRing4VisionRoce        = true;
+inline constexpr bool     kDefaultTp3VisionRoce          = true;
 inline constexpr uint32_t kVisionRoceWireMagic           = 0x56524331u; // "VRC1"
 inline constexpr uint32_t kVisionRoceMaxRows             = 16384u;      // Matches CMD_VISION_CHUNK wire cap
 inline constexpr uint32_t kVisionRoceMaxChunks                 = 64u;
@@ -69,9 +70,9 @@ inline bool env_ring4_vision_roce() noexcept {
     return ds41::parse_bool_with_default(std::getenv("DS41_RING4_VISION_ROCE"), kDefaultRing4VisionRoce);
 }
 
-// Three ranks. Same strict parser: only literal "1" enables.
+// Default ON with three ranks: DS41_PEERS may be a Wi-Fi network, and rank 0 sends the bytes while it holds the engine.
 inline bool env_tp3_vision_roce() noexcept {
-    return vision_roce_bcast_enabled_from_str(std::getenv("DS41_TP3_VISION_ROCE"));
+    return ds41::parse_bool_with_default(std::getenv("DS41_TP3_VISION_ROCE"), kDefaultTp3VisionRoce);
 }
 inline constexpr bool tp3_vision_roce_applies(int world_size) noexcept { return world_size == 3; }
 
