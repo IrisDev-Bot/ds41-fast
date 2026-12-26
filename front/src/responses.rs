@@ -1131,6 +1131,9 @@ fn prepare(
 }
 
 fn submit_error(rc: i32) -> String {
+    if let Some(text) = crate::vision::never_fit_text(rc) {
+        return error("400 Bad Request", "invalid_request_error", None, None, &text);
+    }
     match rc {
         ffi::DS41_ERR_INVALID_ARG => {
             error("400 Bad Request", "invalid_request_error", None, None, "The engine rejected the request parameters")

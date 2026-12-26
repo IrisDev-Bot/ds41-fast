@@ -5212,6 +5212,9 @@ fn submit_error_openai(rc: i32, params: &ffi::Ds41ReqParams, prompt_len: usize) 
             "{\"error\":\"invalid request parameters (check prompt_len + max_tokens <= max_model_len, temperature >= 0, top_p in (0,1], top_k >= 0)\"}",
         );
     }
+    if let Some(text) = vision::never_fit_text(rc) {
+        return http_json_error("400 Bad Request", &format!(r#"{{"error":"{text}"}}"#));
+    }
     if rc == ffi::DS41_ERR_NOT_FOUND {
         return http_json_error(
             "501 Not Implemented",
@@ -5584,6 +5587,9 @@ fn refused_text(rc: i32, busy: &'static str) -> &'static str {
 }
 
 fn submit_error_anthropic(submit_rc: i32) -> String {
+    if let Some(text) = vision::never_fit_text(submit_rc) {
+        return anthropic_invalid_error(&text);
+    }
     if submit_rc == ffi::DS41_ERR_INVALID_ARG {
         let msg = r#"{"type":"error","error":{"type":"invalid_request_error","message":"invalid request or unsupported top_p/top_k with temperature > 0"}}"#;
         return http_json_error("400 Bad Request", msg);
@@ -12067,6 +12073,57 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             assert_eq!([30, 60, 90, 120, 127, 128].map(|n| ask(&engine, cache, n)), [30, 30, 30, 30, 7, 1]);
         }
         assert_eq!(ask(&load(), &kept, 128), 0, "without the prefix");
+    }
+
+    /// More pixels than the server takes at a time: 400 with the numbers if this request alone needs them, 503 if others hold them.
+    #[test]
+    fn new_images_that_never_fit() {
+        if std::env::var_os("DS41_TEST_OWN_PROCESS").is_none() {
+            // The budget belongs to the process, and other tests decode images too.
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::new_images_that_never_fit"]).env("DS41_TEST_OWN_PROCESS", "1").output().unwrap();
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let cfg = ffi::EngineLoadConfig { max_slots: 4, enable_vision: true, ..Default::default() };
+        let engine = ffi::LoadedEngine::load_with_cfg(default_lib_path(), &cfg).unwrap();
+        vision_cache::global().activate(b"test-weights");
+        let body = |tag: &str, n: usize| {
+            let urls = (0..n).map(|i| tagged_png_url(&format!("{tag}-{i}")));
+            let blocks: Vec<String> = urls.map(|u| format!(r#"{{"type":"image_url","image_url":{{"url":"{u}"}}}}"#)).collect();
+            format!(r#"{{"model":"deepseek-v4.1-flash-1214","max_tokens":1,"messages":[{{"role":"user","content":[{}]}}]}}"#, blocks.join(","))
+        };
+        let tok = default_fallback_tokenizer();
+        let chat = |b: &str| handle_chat_completions(&engine, tok, b, &|| false);
+        let text = "the images of this request that are not cached need 260 MiB, the server takes 256 MiB at a time";
+        let (many, one) = (body("never", 76), body("later", 1)); // 3.41 MiB each
+        for _ in 0..2 {
+            let r = chat(&many);
+            assert!(r.starts_with("HTTP/1.1 400 ") && r.contains(text), "{r}");
+            let r = handle_anthropic_messages(&engine, tok, &many, &|| false);
+            assert!(r.starts_with("HTTP/1.1 400 ") && r.contains(text) && r.contains("invalid_request_error"), "{r}");
+        }
+        assert_eq!(vision::outstanding_vision_host_bytes(), 0);
+        let others = vision::VisionHostReservation::try_reserve(vision::MAX_OUTSTANDING_VISION_HOST_BYTES).unwrap();
+        let r = chat(&one);
+        assert!(r.starts_with("HTTP/1.1 503 ") && r.contains("try again"), "{r}");
+        drop(others);
+        assert!(chat(&one).starts_with("HTTP/1.1 200 "));
+        assert!(chat(&body("never", 75)).starts_with("HTTP/1.1 200 "));
+        // Images of the conversation that nobody holds any more count as well: 74 known ones and two new ones.
+        let bare = vision_cache::FeatureCache::new(0, 0, false, Box::new(|| None));
+        bare.activate(b"w");
+        let images = (0..76).map(|i| {
+            let raw = vision::parse_data_image_url(&tagged_png_url(&format!("known-{i}"))).unwrap();
+            let grid = vision_cache::Grid { n_vit_h: 39, n_vit_w: 39, n_llm_h: 13, n_llm_w: 13, span_tokens: 184 };
+            if i < 74 { bare.admit(bare.source_id(&raw), grid, None); }
+            let mut img = vision::resolve_image(raw, &bare).unwrap();
+            img.result = ffi::DS41_IMAGE_NEEDED;
+            img
+        }).collect();
+        let rc = vision::submit_resolving(&bare, vec![0], images, |p, imgs| (ffi::DS41_ERR_IMAGE_DATA, (), p, imgs)).unwrap_err();
+        assert!(vision::never_fit_text(rc).unwrap().contains("need 260 MiB"));
+        assert!([ffi::DS41_ERR_OOM_FLOOR, ffi::DS41_ERR_INTERNAL, 0].iter().all(|&rc| vision::never_fit_text(rc).is_none()));
     }
 
     #[test]
