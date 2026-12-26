@@ -8,6 +8,7 @@
 //! renders and tokenizes the whole conversation again, and the engine alone decides KV reuse by
 //! comparing token IDs.
 
+use crate::vision::{count_kept, VisionHostReservation};
 use crate::JsonVal;
 use std::collections::HashMap;
 use std::mem::size_of;
@@ -43,6 +44,15 @@ struct Segment {
     chain_bytes: usize,
     /// Stored responses ending here plus stored child segments. Changed only under the store lock.
     store_refs: AtomicUsize,
+    /// Set while no stored response reaches the segment and a waiting request still does. The bytes are given back when it
+    /// is dropped (last field: after the items).
+    kept: Mutex<Option<VisionHostReservation>>,
+}
+
+impl Segment {
+    fn set_kept(&self, kept: Option<VisionHostReservation>) -> Option<VisionHostReservation> {
+        std::mem::replace(&mut *self.kept.lock().unwrap_or_else(|e| e.into_inner()), kept)
+    }
 }
 
 impl Drop for Segment {
@@ -73,6 +83,7 @@ impl History {
             own_bytes,
             chain_bytes: own_bytes + self.bytes(),
             store_refs: AtomicUsize::new(0),
+            kept: Mutex::new(None),
         })))
     }
 
@@ -91,20 +102,27 @@ impl History {
         self.0.as_ref().map_or(0, |s| s.chain_bytes)
     }
 
-    /// Count the chain as stored; returns the bytes that were not stored before.
-    fn retain(&self) -> usize {
-        self.segments()
-            .take_while(|s| s.store_refs.fetch_add(1, Ordering::Relaxed) == 0)
-            .map(|s| s.own_bytes)
-            .sum()
+    /// Count the chain as stored; returns the bytes that were not stored before, and what waiting requests no longer keep.
+    fn retain(&self) -> (usize, Vec<VisionHostReservation>) {
+        let new: Vec<_> = self.segments().take_while(|s| s.store_refs.fetch_add(1, Ordering::Relaxed) == 0).collect();
+        (new.iter().map(|s| s.own_bytes).sum(), new.iter().filter_map(|s| s.set_kept(None)).collect())
     }
 
-    /// Undo `retain`; returns the bytes no stored response reaches any more.
+    /// Undo `retain`; returns the bytes no stored response reaches any more. Those that a waiting request still uses
+    /// count for the limit of waiting requests from here on, also above it.
     fn release(&self) -> usize {
-        self.segments()
-            .take_while(|s| s.store_refs.fetch_sub(1, Ordering::Relaxed) == 1)
-            .map(|s| s.own_bytes)
-            .sum()
+        let (mut next, mut bytes, mut used) = (self.0.as_ref(), 0, false);
+        while let Some(s) = next.filter(|s| s.store_refs.fetch_sub(1, Ordering::Relaxed) == 1) {
+            // One owner is the response or the later segment that goes now. A used segment keeps all before it. Responses
+            // removed in the same step may still be owners: that is over when the caller drops them.
+            used |= Arc::strong_count(s) > 1;
+            if used {
+                s.set_kept(Some(count_kept(s.own_bytes)));
+            }
+            bytes += s.own_bytes;
+            next = s.parent.as_ref();
+        }
+        bytes
     }
 }
 
@@ -123,8 +141,8 @@ fn heap_bytes(v: &JsonVal) -> usize {
 
 /// The room that new items need while they wait for the store. Up to 256 KiB is free: ordinary text is never refused, and
 /// the 256 connections together hold about 64 MiB that way.
-pub fn waiting_bytes(items: &[JsonVal]) -> usize {
-    let bytes = size_of_val(items) + items.iter().map(heap_bytes).sum::<usize>();
+pub fn waiting_bytes(items: &Vec<JsonVal>) -> usize {
+    let bytes = items.capacity() * size_of::<JsonVal>() + items.iter().map(heap_bytes).sum::<usize>();
     if bytes > 256 << 10 { bytes } else { 0 }
 }
 
@@ -210,7 +228,8 @@ impl ResponseStore {
         let mut dropped = self.expire(&mut g, now);
         dropped.extend(g.remove(id));
         g.tick += 1;
-        g.bytes += body.len() + history.retain();
+        let (new, kept) = history.retain();
+        g.bytes += body.len() + new;
         let tick = g.tick;
         g.entries.insert(id.to_string(), Entry { body, history, last_used: now, tick });
         // The new response is the most recent one and fits on its own, so it is never the victim.
@@ -220,6 +239,7 @@ impl ResponseStore {
             };
             dropped.extend(g.remove(&oldest));
         }
+        drop(kept); // not before the others have gone, or a new request could take the room in between
         drop(g);
     }
 
@@ -318,6 +338,40 @@ mod tests {
         assert!(st.delete("a") && st.usage().1 > 1000);
         assert!(st.delete("b"));
         assert_eq!(st.usage(), (0, 0));
+    }
+
+    /// The segments, newest first: does each count for the waiting requests?
+    fn kept(h: &History) -> Vec<bool> {
+        h.segments().map(|s| s.kept.lock().unwrap().is_some()).collect()
+    }
+
+    #[test]
+    fn a_conversation_that_leaves_the_store_counts_for_the_request_that_uses_it() {
+        let st = store(8, 1 << 20, 0);
+        let root = History::default().append(turn(&"r".repeat(1000)));
+        st.insert("root", body("R"), root.clone());
+        st.insert("a", body("A"), root.append(turn("a")));
+        st.insert("b", body("B"), root.append(turn("b")));
+        drop(root);
+        let (a, b) = (st.history("a").unwrap(), st.history("b").unwrap());
+        // Other responses still reach the root.
+        assert!(st.delete("root") && st.delete("a"));
+        assert_eq!((kept(&a), kept(&b)), (vec![true, false], vec![false, false]));
+        assert!(st.delete("b"));
+        assert_eq!((kept(&a), kept(&b), st.usage()), (vec![true, true], vec![true, true], (0, 0)));
+        // Stored again with a new turn: the store counts the shared part, nobody counts it twice.
+        let a2 = a.append(turn("a2"));
+        let all = a2.bytes();
+        st.insert("a2", body("A"), a2);
+        assert_eq!((kept(&a), kept(&b), st.usage()), (vec![false, false], vec![true, false], (1, all + 1)));
+        // The new response is deleted and the request with "b" ends: the other one still uses "a" and the root.
+        drop(b);
+        assert!(st.delete("a2"));
+        assert_eq!((kept(&a), st.usage()), (vec![true, true], (0, 0)));
+        // Nobody uses it: nothing is kept.
+        st.insert("c", body("C"), a);
+        let weak = Arc::downgrade(st.lock().entries["c"].history.0.as_ref().unwrap());
+        assert!(st.delete("c") && weak.upgrade().is_none());
     }
 
     #[test]
