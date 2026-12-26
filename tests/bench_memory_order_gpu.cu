@@ -4,11 +4,11 @@
 // allocation. --sort: puts the free memory in order first, in the same process (include/ds41_sort_memory.cuh), as a server would.
 // Without it: what the processes before have left, for example tools/ds41_sort_memory.
 //
-//   bench_memory_order_gpu [--slabs "43x330,43x2080+4+1"] [--sort ab|ba|turns] [--leave GiB] [--seed N] [--csv file]
+//   bench_memory_order_gpu [--slabs "43x420,10x1830+4+1,..."] [--sort ab|ba|turns] [--leave GiB] [--seed N] [--csv file]
 //
-// --slabs in MiB: 43 times 330, then 43 times the group 2080, 4 and 1. That is about one Spark: weights, then one slab of
-// experts a layer, with small allocations in between. Stops taking at --leave GiB (6).
-// Exit code: 0 measured, 1 cannot tell the kinds, 2 error.
+// --slabs in MiB: 43 times 420, then 10 times the group 1830, 4 and 1 and so on. That is about one Spark: weights, then one slab
+// of experts a layer (40 of 106 to 216 slots, 90 GiB), with small allocations in between. Leaves --leave GiB (6).
+// Exit code: 0 measured, 1 not measured or cannot tell the kinds, 2 error.
 
 #include "ds41_sort_memory.cuh"
 #include "page_sort_bench.cuh"
@@ -16,7 +16,7 @@
 struct Slab { const uint8_t* p; size_t bytes, first, pages; double gbps; };
 
 int main(int argc, char** argv) {
-    std::string slabs = "43x330,43x2080+4+1", sort, csv; double leave = 6.0; int seed = 1;
+    std::string slabs = "43x420,10x1830+4+1,18x2210+4+1,9x2500+4+1,3x3730+4+1", sort, csv; double leave = 6.0; int seed = 1;
     for (int i = 1; i + 1 < argc; i += 2) {
         if (!std::strcmp(argv[i], "--slabs")) slabs = argv[i + 1];
         else if (!std::strcmp(argv[i], "--sort")) sort = argv[i + 1];
@@ -38,17 +38,17 @@ int main(int argc, char** argv) {
     CK(cudaSetDevice(0));
     std::printf("%zu MiB available\n", ds41::sort_memory::available_bytes() >> 20);
     if (!sort.empty()) {
-        using ds41::sort_memory::Order;
-        ds41::sort_memory::Result r;
-        const bool ok = ds41::sort_memory::sort_free_memory(floor_bytes, 3500.0, sort == "ab" ? Order::kOneThenTwo : sort == "ba" ? Order::kTwoThenOne : Order::kTurns, &r);
-        std::printf("sorted in this process (%s): %s%s, %zu pages, %d of kind 1, %d of kind 2, taken in %.2f s, sorted in %.2f s, given back in %.2f s\n", sort.c_str(), ok ? "yes" : "no: ", r.why,
+        using namespace ds41::sort_memory;
+        const Result r = sort_free_memory(floor_bytes, 3500.0, sort == "ab" ? Order::kOneThenTwo : sort == "ba" ? Order::kTwoThenOne : Order::kTurns);
+        if (r.state != State::kSorted) { std::printf("RESULT not measured, the memory was not put in order: %s\n", r.why); return 1; }
+        std::printf("sorted in this process (%s): %zu pages, %d of kind 1, %d of kind 2, taken in %.2f s, sorted in %.2f s, given back in %.2f s\n", sort.c_str(),
                     r.pages, r.sort.pages[1], r.sort.pages[2], r.take_ms * 1e-3, r.sort.ms * 1e-3, r.give_ms * 1e-3);
     }
     std::vector<Slab> got;
     std::vector<const uint8_t*> page;
     std::vector<int> owner;
     for (const size_t bytes : want) {
-        if (ds41::sort_memory::available_bytes() < floor_bytes + bytes) { std::printf("%zu of %zu allocations taken, then the memory was at its floor\n", got.size(), want.size()); break; }
+        if (ds41::sort_memory::available_bytes() < floor_bytes + bytes) { std::printf("RESULT not measured, the memory was at its floor after %zu of %zu allocations\n", got.size(), want.size()); return 1; }
         void* p = nullptr;
         CK(cudaMalloc(&p, bytes));
         // Whole 2 MiB pieces of the address range. Small allocations share pages and are not looked at.
@@ -82,17 +82,21 @@ int main(int argc, char** argv) {
     if (reader.error() != cudaSuccess) { std::printf("CUDA error %s\n", cudaGetErrorString(reader.error())); return 2; }
     const bool known = ok && !r.one_kind;
     std::printf("large allocations in their order, share of kind 1 in %% and GB/s:\n   ");
-    int large = 0, pure95 = 0, changes = 0, before = 0; double lowest = 1.0, sum = 0.0, time = 0.0;
+    int large = 0, seen = 0, pure95 = 0, changes = 0, before = 0; double lowest = 1.0, sum = 0.0, time = 0.0, bytes = 0.0;
     std::vector<double> gbps;
     for (const Slab& s : got) {
         if (s.gbps == 0.0) continue;
+        ++large; bytes += static_cast<double>(s.bytes); time += static_cast<double>(s.bytes) / s.gbps; gbps.push_back(s.gbps);
         size_t one = 0, all = 0; for (size_t i = s.first; i < s.first + s.pages; ++i) if (kinds[i]) { ++all; one += kinds[i] == 1; }
-        const double share = all ? static_cast<double>(one) / static_cast<double>(all) : 0.0, pure = std::max(share, 1.0 - share);
+        if (!known || all * 10 < s.pages * 9) { std::printf(" ?:%.0f", s.gbps); continue; } // kinds of less than 90 % of the pages say nothing
+        const double share = static_cast<double>(one) / static_cast<double>(all), pure = std::max(share, 1.0 - share);
         const int main_kind = share >= 0.5 ? 1 : 2;
-        ++large; pure95 += pure >= 0.95; lowest = std::min(lowest, pure); sum += pure; time += 1.0 / s.gbps; gbps.push_back(s.gbps);
+        ++seen; pure95 += pure >= 0.95; lowest = std::min(lowest, pure); sum += pure;
         changes += before && before != main_kind; before = main_kind;
         std::printf(" %.0f:%.0f", 100.0 * share, s.gbps);
     }
+    std::printf("\nRESULT speed of the %d large allocations: %.1f GB/s over all bytes (%.1f to %.1f)\n", large, bytes / std::max(1e-9, time), quant(gbps, 0.0), quant(gbps, 1.0));
+    if (!known) { std::printf("RESULT %s\n", r.one_kind ? "practically one kind everywhere" : "KINDS NOT KNOWN"); return ok ? 0 : 1; }
     size_t small = 0, main_small = 0; // smaller allocations: 512 pages in a row at a time
     std::vector<uint8_t> rest; for (const Slab& s : got) if (s.gbps == 0.0) rest.insert(rest.end(), kinds.begin() + static_cast<std::ptrdiff_t>(s.first), kinds.begin() + static_cast<std::ptrdiff_t>(s.first + s.pages));
     for (size_t i = 0; i < rest.size(); i += 512) { size_t c[3] = {0, 0, 0}; for (size_t k = i; k < std::min(rest.size(), i + 512); ++k) ++c[rest[k]]; small += c[1] + c[2]; main_small += std::max(c[1], c[2]); }
@@ -103,11 +107,11 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i + far[d] < n; ++i) if (kinds[i] && kinds[i + far[d]]) { ++pairs[d]; equal[d] += kinds[i] == kinds[i + far[d]]; corr[d] += ((kinds[i] == 1) - mean) * ((kinds[i + far[d]] == 1) - mean); }
         corr[d] /= std::max(1e-9, mean * (1.0 - mean)) * static_cast<double>(std::max<size_t>(1, pairs[d]));
     }
-    std::printf("\nRESULT %s | large: %d, %d of them 95 %% or more of one kind, mean purity %.1f %%, lowest %.1f %%, main kind changes %d times, %.1f GB/s over all (%.1f to %.1f)"
-                " | smaller: %zu pages, purity in pieces of 1 GiB %.1f %% | neighbours equal %.1f %%, correlation %.2f at 1 page, %.2f at 1024\n",
-                known ? "kinds known" : r.one_kind ? "one kind" : "KINDS NOT KNOWN", large, pure95, 100.0 * sum / std::max(1, large), 100.0 * lowest, changes,
-                large / std::max(1e-9, time), quant(gbps, 0.0), quant(gbps, 1.0), small, 100.0 * static_cast<double>(main_small) / static_cast<double>(std::max<size_t>(1, small)),
+    std::printf("RESULT kinds of %d large allocations: %d are 95 %% or more of one kind, mean purity %.1f %%, lowest %.1f %%, main kind changes %d times"
+                " | smaller ones: %zu pages, purity in pieces of 1 GiB %.1f %% | neighbours equal %.1f %%, correlation %.2f at 1 page, %.2f at 1024\n",
+                seen, pure95, 100.0 * sum / std::max(1, seen), 100.0 * lowest, changes, small,
+                100.0 * static_cast<double>(main_small) / static_cast<double>(std::max<size_t>(1, small)),
                 100.0 * static_cast<double>(equal[0]) / static_cast<double>(std::max<size_t>(1, pairs[0])), corr[0], corr[1]);
     if (std::FILE* f = csv.empty() ? nullptr : std::fopen(csv.c_str(), "w")) { for (size_t i = 0; i < n; ++i) std::fprintf(f, "%zu,%d,%d\n", i, owner[i], kinds[i]); std::fclose(f); }
-    return ok ? 0 : 1;
+    return seen == large ? 0 : 1;
 }

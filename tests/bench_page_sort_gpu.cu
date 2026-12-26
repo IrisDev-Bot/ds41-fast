@@ -89,18 +89,21 @@ int main(int argc, char** argv) {
         for (uint32_t& p : v) p += static_cast<uint32_t>(reinterpret_cast<size_t>(base) / ps::kPageBytes);
         return speed(v);
     };
-    double gain = 1e9; // the smallest one of all judged kinds: slower kind / sets of both kinds in turn, read right after each other
-    auto judge = [&](const std::vector<uint8_t>& k) {
-        std::vector<uint32_t> of[3], all;
-        for (size_t i = 0; i < n; ++i) { of[k[i]].push_back(static_cast<uint32_t>(i)); all.push_back(static_cast<uint32_t>(i)); }
-        std::vector<uint32_t> turns;
-        for (int o = 1; o <= 2; ++o) std::shuffle(of[o].begin(), of[o].end(), rng);
+    double gain = 1e9; // the smallest one of all judged ranges: slower kind / sets of both kinds in turn, read right after each other
+    // [from, to). A kind with less than a set of pages in it gets pages of the same kind from outside if `all` have common numbers.
+    const auto judge = [&](const char* name, const std::vector<uint8_t>& k, size_t from, size_t to, bool all_common) {
+        std::vector<uint32_t> of[3], turns, all;
+        for (size_t i = from; i < to; ++i) { of[k[i]].push_back(static_cast<uint32_t>(i)); all.push_back(static_cast<uint32_t>(i)); }
+        for (int o = 1; o <= 2; ++o) {
+            if (all_common && of[o].size() < 4 * kSet) for (size_t i = 0; i < n && of[o].size() < 4 * kSet; ++i) if ((i < from || i >= to) && k[i] == o) of[o].push_back(static_cast<uint32_t>(i));
+            std::shuffle(of[o].begin(), of[o].end(), rng);
+        }
         for (size_t i = 0; i < std::min(of[1].size(), of[2].size()); ++i) { turns.push_back(of[1][i]); turns.push_back(of[2][i]); }
         const auto a = sets(of[1], 100), b = sets(of[2], 100), u = sets(of[0], 100), x = sets(turns, 100, false), m = sets(all, 100);
-        std::printf("    random sets of 128 pages, GB/s, median (5 %% to 95 %%): kind 1 %.1f (%.1f to %.1f), kind 2 %.1f (%.1f to %.1f), unknown %.1f, both in turn %.1f, all pages %.1f\n",
-                    quant(a, .5), quant(a, .05), quant(a, .95), quant(b, .5), quant(b, .05), quant(b, .95), quant(u, .5), quant(x, .5), quant(m, .5));
-        std::fflush(stdout);
         const double g = a.empty() || b.empty() || x.empty() ? 0.0 : std::min(quant(a, .5), quant(b, .5)) / quant(x, .5);
+        std::printf("    %s, random sets of 128 pages, GB/s, median (5 %% to 95 %%): kind 1 %.1f (%.1f to %.1f), kind 2 %.1f (%.1f to %.1f), unknown %.1f, both in turn %.1f, all pages %.1f\n",
+                    name, quant(a, .5), quant(a, .05), quant(a, .95), quant(b, .5), quant(b, .05), quant(b, .95), quant(u, .5), quant(x, .5), quant(m, .5));
+        std::fflush(stdout);
         gain = std::min(gain, g);
         return g;
     };
@@ -208,7 +211,7 @@ int main(int argc, char** argv) {
         return both * 100 < (to - from) * 95 ? 0.0 : q;
     };
     const int whole = call("one call", 0, n, nullptr);
-    if (whole == 1) judge(kinds);
+    if (whole == 1) judge("one call", kinds, 0, n, false);
     first = kinds;
     const size_t cut_at = static_cast<size_t>(first_gib) * 512;
     double equal = 1.0, right = 1.0;
@@ -221,7 +224,8 @@ int main(int argc, char** argv) {
     }
     const int two = call(one == 1 ? "second, with known pages" : "second, without known pages", cut_at, n - cut_at, one == 1 ? &known : nullptr);
     const bool together = one == 1 && two == 1; // the numbers of both calls mean the same
-    if (together) judge(kinds);
+    if (one == 1) judge("first part", kinds, 0, cut_at, together);
+    if (two == 1) judge("second part", kinds, cut_at, n, together);
     // Every sorted part against another answer for it. A part of one kind has its own speed as the proof.
     const auto against = [&](const std::vector<uint8_t>& other) {
         double worst = 1.0;
@@ -277,7 +281,7 @@ int main(int argc, char** argv) {
         std::vector<uint8_t> truth(n); size_t split = 0;
         for (size_t i = 0; i < n; ++i) { truth[i] = diff[i] > cut ? 1 : 2; split += (half[0][i] > cut) != (half[1][i] > cut); }
         std::printf("\n    its two halves differ in %.2f %% of the pages\n", 100.0 * static_cast<double>(split) / static_cast<double>(n));
-        const double before = gain, own_gain = judge(truth);
+        const double before = gain, own_gain = judge("slow judge", truth, 0, n, false);
         gain = before; // that of the sortings
         judged = own_gain >= 1.05 && split <= n / 50;
         if (!judged) std::printf("    it is not sure itself\n");
@@ -289,7 +293,7 @@ int main(int argc, char** argv) {
     }
     else std::printf("    it has too few references of one kind\n");
     // Whatever was sorted has to be judged. If all answers are "one kind", their speed is the proof.
-    const bool sorted = whole == 1 || one == 1 || two == 1, pass = whole && one && two && (!sorted || (judged && gain > 1.05 && equal > 0.99 && right > 0.99));
+    const bool sorted = whole == 1 || one == 1 || two == 1, pass = whole && one && two && (!sorted || (judged && gain > 1.05 && gain < 1e8 && equal > 0.99 && right > 0.99));
     CK(cudaStreamDestroy(st)); CK(cudaFree(sink));
     CU(cuMemUnmap(va, total)); CU(cuMemAddressFree(va, total)); if (held) CK(cudaFree(held));
     std::printf("%s: answers %d %d %d (0 cannot tell, 1 sorted, 2 one kind)", pass ? "PASS" : "FAIL", whole, one, two);

@@ -87,6 +87,7 @@ struct Report {
     int         tests     = 0;
     int         again     = 0;            // tests after the first pass
     bool        one_kind  = false;        // practically all pages are of one kind, nothing to sort
+    bool        gpu_lost  = false;        // the GPU did not say that it is done with the pages: never unmap or free them
     const char* why       = "";           // why there are no kinds, empty if there are
 };
 
@@ -550,6 +551,8 @@ private:
             for (const uint32_t p : todo) if (!certain(p)) again.push_back(p);
             todo.swap(again);
         }
+        size_t clear = 0; for (size_t i = 0; i < n_; ++i) clear += certain(i);
+        if (clear * 2 < n_) return fail(r, "too few pages are certain"); // known pages from outside must not make the proof alone
         const double accept = std::log(kAccept / (1.0 - kAccept));
         double wrong = 0.0; size_t known = 0;
         for (size_t i = 0; i < n_; ++i) {
@@ -582,12 +585,12 @@ private:
     }
 
     // Rounds of three sets of kSetPages pages: kind 1, kind 2, mixed. The mixed one comes first, second and third equally
-    // often and the rounds are in random order, so that a disturbance of the machine cannot follow them. The mixed set has to be the slowest of its round nearly always, by 3 % in the median. If
-    // all pages are alike, the first condition alone holds once in 1,800 times.
+    // often and the rounds are in random order, so that a disturbance of the machine cannot follow them. The mixed set has to
+    // be the slowest of its round nearly always, by 3 % in the median. If all pages are alike, the first condition alone holds
+    // once in 1,800 times.
     bool check(const uint8_t* kinds, Report& r) {
         std::vector<uint32_t> of[2];
         for (size_t i = 0; i < n_; ++i) if (kinds[i] != kUnknown) of[kinds[i] - 1].push_back(static_cast<uint32_t>(i));
-        if ((of[0].size() + of[1].size()) * 2 < n_) return fail(r, "too few pages are certain");
         for (int k = 0; k < 2; ++k) for (const uint32_t p : ref_[k]) if (p >= n_) of[k].push_back(p); // known pages from outside
         // A quarter of a set is enough for the mixed sets, 25 % of the other kind already cost most of the speed. A kind with
         // less than a whole set has none of its own.

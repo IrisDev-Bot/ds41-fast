@@ -8,22 +8,33 @@
 // memory page by page, finds the kind of each, gives back all pages of one kind and then all of the other. What is
 // allocated next with a plain cudaMalloc, in this process or the next one, comes in long stretches of one kind.
 //
-// Nothing is written, no root rights, no files. If the process ends in the middle, the driver takes everything back.
+// Nothing is written, no root rights, no files. If the process ends in the middle, the driver takes everything back. Linux
+// gives file cache away for it, as it does for every large allocation.
 // ============================================================================
 
 #include "ds41_page_sort.cuh"
 
 #include <cuda.h>
 
+#include <memory>
+
 namespace ds41::sort_memory {
 
 enum class Order { kOneThenTwo, kTwoThenOne, kTurns }; // kTurns: page by page in turn, only to compare with
 
+enum class State {
+    kSorted,    // done
+    kNotNeeded, // practically all memory is of one kind already
+    kNotDone,   // `why` says the reason. All memory is back with the driver
+    kBroken,    // the GPU or the driver does not answer as it should, and memory may still be in use: end the process
+};
+
 struct Result {
+    State       state = State::kNotDone;
+    const char* why = "";
     size_t      pages = 0;
     double      take_ms = 0.0, give_ms = 0.0;
     page_sort::Report sort;
-    const char* why = ""; // why nothing was put in order, empty if it was
 };
 
 // MemAvailable, 0 if it cannot be read.
@@ -37,16 +48,18 @@ inline size_t available_bytes() {
     return static_cast<size_t>(kib) << 10;
 }
 
-// Pages of 2 MiB, mapped one after the other in one address range. Gives back what it still has at its end.
+inline constexpr size_t kSpareBytes = size_t{512} << 20; // not taken either: tables of the driver, the sorting itself, what others need meanwhile
+inline constexpr size_t kLookEvery  = 64;                // pages between two looks at the free memory
+
+// Pages of 2 MiB, mapped one after the other in one address range. What could not be given back stays noted.
 class Pages {
 public:
     Pages() = default;
     Pages(const Pages&) = delete;
     Pages& operator=(const Pages&) = delete;
-    ~Pages() { (void)unmap(); for (const auto h : handles_) if (h) (void)cuMemRelease(h); }
 
-    // Up to `most` pages, fewer if less than `leave` bytes of memory would stay available. false: a driver error.
-    bool take(size_t most, size_t leave) {
+    // Up to `most` pages, fewer if less than `floor` bytes of memory would stay available. false: a driver error.
+    bool take(size_t most, size_t floor) {
         CUdevice dev = 0;
         CUmemAllocationProp prop{};
         prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
@@ -55,11 +68,11 @@ public:
         if (cuCtxGetDevice(&dev) != CUDA_SUCCESS) return false;
         prop.location.id = dev;
         if (cuMemGetAllocationGranularity(&least, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS || least != page_sort::kPageBytes) return false;
+        handles_.reserve(most);
         if (cuMemAddressReserve(&base_, most * page_sort::kPageBytes, 0, 0, 0) != CUDA_SUCCESS) return false;
         reserved_ = most * page_sort::kPageBytes;
-        handles_.reserve(most);
         while (handles_.size() < most) {
-            if (handles_.size() % 256 == 0 && available_bytes() < leave + 256 * page_sort::kPageBytes) break;
+            if (handles_.size() % kLookEvery == 0 && available_bytes() < floor + kLookEvery * page_sort::kPageBytes) break;
             CUmemGenericAllocationHandle h = 0;
             const CUresult e = cuMemCreate(&h, page_sort::kPageBytes, &prop, 0);
             if (e == CUDA_ERROR_OUT_OF_MEMORY) break;
@@ -74,20 +87,12 @@ public:
         return mapped_ == 0 || cuMemSetAccess(base_, mapped_, &access, 1) == CUDA_SUCCESS;
     }
 
-    bool unmap() {
-        bool ok = true;
-        if (mapped_) ok = cuMemUnmap(base_, mapped_) == CUDA_SUCCESS;
-        mapped_ = 0;
-        if (reserved_) ok = cuMemAddressFree(base_, reserved_) == CUDA_SUCCESS && ok;
-        reserved_ = 0;
-        return ok;
-    }
-
-    // Page i goes back to the driver. After unmap().
-    bool give_back(size_t i) {
-        const CUmemGenericAllocationHandle h = handles_[i];
-        handles_[i] = 0;
-        return h == 0 || cuMemRelease(h) == CUDA_SUCCESS;
+    // Back to the driver in this order (every page once). false: something is still there, and stays until the process ends.
+    bool give_back(const std::vector<size_t>& order) {
+        if (mapped_) { if (cuMemUnmap(base_, mapped_) != CUDA_SUCCESS) return false; mapped_ = 0; }
+        if (reserved_) { if (cuMemAddressFree(base_, reserved_) != CUDA_SUCCESS) return false; reserved_ = 0; }
+        for (const size_t i : order) { if (cuMemRelease(handles_[i]) != CUDA_SUCCESS) return false; }
+        return true;
     }
 
     const void* base() const noexcept { return reinterpret_cast<const void*>(base_); }
@@ -99,48 +104,53 @@ private:
     std::vector<CUmemGenericAllocationHandle> handles_;
 };
 
-// Puts all free memory but `leave_bytes` in order. The GPU has to be idle and a CUDA context current. About 2 s to take
-// 100 GiB, 3 s to sort and 1 s to give back. true: there are long stretches of one kind now. false: nothing was changed on
-// purpose, `why` says the reason, and every page is back with the driver all the same.
-inline bool sort_free_memory(size_t leave_bytes, double limit_ms, Order order, Result* result) {
+// Puts all free memory but `leave_bytes` in order. The GPU has to be idle, a CUDA context current, and nobody else may take
+// memory meanwhile: if the free memory falls below `leave_bytes` anyway, everything goes back at once. About 2 s to take
+// 100 GiB, 3 s to sort and 1 s to give back.
+// `go_on` is asked once, when the memory is taken. kSorted: there are long stretches of one kind now.
+inline Result sort_free_memory(size_t leave_bytes, double limit_ms, Order order, bool (*go_on)() = nullptr) {
     Result r;
     const auto now = []() { return std::chrono::steady_clock::now(); };
     const auto ms  = [&now](std::chrono::steady_clock::time_point t) { return std::chrono::duration<double, std::milli>(now() - t).count(); };
-    bool ok = false;
+    const auto enough = [](const void* leave) { return available_bytes() >= *static_cast<const size_t*>(leave); };
+    std::unique_ptr<Pages> pages;
+    std::vector<size_t> back;
     try {
-        Pages pages;
-        auto t = now();
-        const size_t available = available_bytes(), most = available > leave_bytes ? (available - leave_bytes) / page_sort::kPageBytes : 0;
-        if (most < static_cast<size_t>(page_sort::kMinPages)) r.why = "too little free memory";
-        else if (!pages.take(most, leave_bytes)) r.why = "the driver did not give the pages";
-        r.take_ms = ms(t);
-        r.pages = pages.size();
-        std::vector<uint8_t> kinds(pages.size(), page_sort::kUnknown);
-        if (!*r.why && !page_sort::sort_pages(pages.base(), pages.size(), limit_ms, kinds.data(), &r.sort)) r.why = r.sort.why;
-        else if (!*r.why && r.sort.one_kind) r.why = "practically one kind already";
-        t = now();
+        const size_t floor = leave_bytes + kSpareBytes, available = available_bytes(), most = available > floor ? (available - floor) / page_sort::kPageBytes : 0;
+        std::vector<uint8_t> kinds(most, page_sort::kUnknown);
         std::vector<size_t> list[3];
-        for (size_t i = 0; i < kinds.size(); ++i) list[kinds[i]].push_back(i);
-        const int first = order == Order::kTwoThenOne ? 2 : 1;
-        std::vector<size_t> back;
-        back.reserve(kinds.size());
-        if (order == Order::kTurns) {
+        for (auto& l : list) l.reserve(most);
+        back.reserve(most); // from here to the giving back only the sorting takes host memory, and it catches that itself
+        pages = std::make_unique<Pages>();
+        auto t = now();
+        if (most < static_cast<size_t>(page_sort::kMinPages)) r.why = "too little free memory";
+        else if (!pages->take(most, floor)) r.why = "the driver did not give the pages";
+        else if (go_on && !go_on()) r.why = "somebody else uses the GPU";
+        r.take_ms = ms(t);
+        r.pages = pages->size();
+        if (!*r.why && !page_sort::sort_pages(pages->base(), pages->size(), limit_ms, kinds.data(), &r.sort, nullptr, {}, enough, &leave_bytes)) r.why = r.sort.why;
+        const bool sorted = !*r.why && !r.sort.one_kind;
+        t = now();
+        if (sorted) for (size_t i = 0; i < pages->size(); ++i) list[kinds[i]].push_back(i);
+        if (!sorted) for (size_t i = 0; i < pages->size(); ++i) back.push_back(i);
+        else if (order == Order::kTurns) {
             for (size_t i = 0; i < std::max(list[1].size(), list[2].size()); ++i)
                 for (int k = 1; k <= 2; ++k) if (i < list[k].size()) back.push_back(list[k][i]);
             back.insert(back.end(), list[0].begin(), list[0].end());
         } else {
-            for (const int k : {first, 0, 3 - first}) back.insert(back.end(), list[k].begin(), list[k].end()); // unknown ones at the border
+            const int first = order == Order::kOneThenTwo ? 1 : 2;
+            for (const int k : {first, 0, 3 - first}) back.insert(back.end(), list[k].begin(), list[k].end()); // the unknown ones at the border
         }
-        bool given = pages.unmap();
-        for (const size_t i : back) given = pages.give_back(i) && given;
-        if (!given && !*r.why) r.why = "the driver did not take the pages back in order";
+        if (r.sort.gpu_lost) { r.state = State::kBroken; r.why = "the GPU does not answer"; }
+        else if (!pages->give_back(back)) { r.state = State::kBroken; r.why = "the driver did not take the memory back"; }
+        else r.state = sorted ? State::kSorted : !*r.why ? State::kNotNeeded : State::kNotDone;
         r.give_ms = ms(t);
-        ok = !*r.why;
-    } catch (const std::bad_alloc&) { r.why = "no host memory"; }
-    std::fprintf(stderr, "[ds41_pages] free memory %s: %zu MiB taken in %.2f s, given back in %.2f s%s%s\n", ok ? "put in order" : "not put in order",
-                 r.pages * (page_sort::kPageBytes >> 20), r.take_ms * 1e-3, r.give_ms * 1e-3, ok ? "" : " | ", r.why);
-    if (result) *result = r;
-    return ok;
+    } catch (const std::bad_alloc&) { r.why = "no host memory"; } // only before anything is taken
+    if (r.state == State::kBroken) (void)pages.release(); // the driver takes all of it back when the process ends
+    static const char* const text[] = {"put in order", "left as it is, one kind", "not put in order", "NOT GIVEN BACK"};
+    std::fprintf(stderr, "[ds41_pages] free memory %s: %zu MiB taken in %.2f s, given back in %.2f s%s%s\n", text[static_cast<int>(r.state)],
+                 r.pages * (page_sort::kPageBytes >> 20), r.take_ms * 1e-3, r.give_ms * 1e-3, *r.why ? " | " : "", r.why);
+    return r;
 }
 
 } // namespace ds41::sort_memory
