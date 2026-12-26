@@ -1006,10 +1006,10 @@ struct FileExtent {
     bool     known         = true; // false: the file system does not say where, or the bytes there are encoded
 };
 
-// Whether more than half of the file is whole 128 KiB blocks that lie on whole 128 KiB blocks of the drive. Extents that
-// follow each other on the drive count as one. ext4 on a Spark: 427 of 432 extents fit. The device starts at byte
+// Whether more than half of a file of `file_bytes` is whole 128 KiB blocks that lie on whole 128 KiB blocks of the drive.
+// Holes do not lie anywhere. Extents that follow each other on the drive count as one. ext4 on a Spark: 427 of 432 extents fit. The device starts at byte
 // `device_start` of the drive (a partition). `extents` ascend.
-bool file_blocks_fit(const std::vector<FileExtent>& extents, uint64_t device_start) noexcept;
+bool file_blocks_fit(const std::vector<FileExtent>& extents, uint64_t device_start, uint64_t file_bytes) noexcept;
 
 // Fills `command_bytes`, `one_nvme` and `known` from <sys>/dev/block/<major>:<minor>, a drive or a partition of it. Returns the
 // first byte of the partition. No entry there, as for a network share: nothing changes.

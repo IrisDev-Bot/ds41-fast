@@ -1025,8 +1025,8 @@ int open_experts_file_direct(
     return open_expb_fd_readonly(path, /*use_o_direct=*/true, allow_buffered_fallback, out_o_direct_active);
 }
 
-bool file_blocks_fit(const std::vector<FileExtent>& extents, uint64_t device_start) noexcept {
-    uint64_t all = 0ULL, fit = 0ULL;
+bool file_blocks_fit(const std::vector<FileExtent>& extents, uint64_t device_start, uint64_t file_bytes) noexcept {
+    uint64_t fit = 0ULL;
     for (size_t i = 0u; i < extents.size();) {
         const FileExtent& first = extents[i];
         uint64_t bytes = 0ULL;
@@ -1034,12 +1034,13 @@ bool file_blocks_fit(const std::vector<FileExtent>& extents, uint64_t device_sta
             bytes += extents[i++].bytes;
         } while (i < extents.size() && extents[i].known == first.known && extents[i].file_offset == first.file_offset + bytes &&
                  extents[i].device_offset == first.device_offset + bytes);
-        all += bytes;
+        // The last extent can go on behind the end of the file.
+        bytes = first.file_offset < file_bytes ? std::min(bytes, file_bytes - first.file_offset) : 0ULL;
         if (!first.known || (device_start + first.device_offset) % kAlignedReadBytes != first.file_offset % kAlignedReadBytes) continue;
         const uint64_t head = bytes_to_block(first.file_offset, kAlignedReadBytes);
         if (bytes > head) fit += (bytes - head) / kAlignedReadBytes * kAlignedReadBytes;
     }
-    return fit > all / 2u;
+    return fit > file_bytes / 2u;
 }
 
 uint64_t read_block_device(const std::string& sys, unsigned dev_major, unsigned dev_minor, DriveCommandMap& map) {
@@ -1107,7 +1108,7 @@ DriveCommandMap read_drive_command_map(int fd) {
             last = (e.fe_flags & FIEMAP_EXTENT_LAST) != 0u;
         }
     }
-    map.blocks_fit = file_blocks_fit(extents, device_start);
+    map.blocks_fit = file_blocks_fit(extents, device_start, static_cast<uint64_t>(st.st_size));
 #else
     (void)fd;
 #endif

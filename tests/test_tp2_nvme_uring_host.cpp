@@ -354,7 +354,7 @@ void test_aligned_reads_choice() {
         fs::create_directory_symlink(fs::path("../../devices") / disk / partition, sys / "dev/block" / ("259:" + std::to_string(next)));
         DriveCommandMap map{};
         const uint64_t at = read_block_device(sys.string(), 259u, next++, map);
-        map.blocks_fit = file_blocks_fit({{0u, 131072u * 5u, 1u << 20}}, at);
+        map.blocks_fit = file_blocks_fit({{0u, 131072u * 5u, 1u << 20}}, at, 1u << 20);
         return map;
     };
     const auto reason = [](const DriveCommandMap& map) {
@@ -400,25 +400,33 @@ void test_aligned_reads_choice() {
     fs::remove_all(sys);
 
     // How much of the file has to fit, and a file system that does not say where the file lies.
-    URING_CHECK(!file_blocks_fit({}, 0u));
-    URING_CHECK(file_blocks_fit({{0u, 0u, 3u << 20}, {3u << 20, (9u << 20) + kPageBytes, 1u << 20}}, 0u));
-    URING_CHECK(!file_blocks_fit({{0u, 0u, 1u << 20}, {1u << 20, (9u << 20) + kPageBytes, 3u << 20}}, 0u));
-    URING_CHECK(file_blocks_fit({{kPageBytes, 7u * 131072u, 1u << 20}}, kPageBytes)); // the partition makes up for it
-    URING_CHECK(!file_blocks_fit({{0u, 0u, 1u << 20, false}}, 0u));
+    URING_CHECK(!file_blocks_fit({}, 0u, 0u) && !file_blocks_fit({}, 0u, 1u << 20));
+    URING_CHECK(file_blocks_fit({{0u, 0u, 3u << 20}, {3u << 20, (9u << 20) + kPageBytes, 1u << 20}}, 0u, 4u << 20));
+    URING_CHECK(!file_blocks_fit({{0u, 0u, 1u << 20}, {1u << 20, (9u << 20) + kPageBytes, 3u << 20}}, 0u, 4u << 20));
+    URING_CHECK(file_blocks_fit({{kPageBytes, 7u * 131072u, 1u << 20}}, kPageBytes, 1u << 20)); // the partition makes up for it
+    URING_CHECK(!file_blocks_fit({{0u, 0u, 1u << 20, false}}, 0u, 1u << 20));
     // Extents smaller than a block: each half lies right, but no whole block of the file is a block of the drive ...
     std::vector<FileExtent> halves, joined;
     for (uint64_t i = 0u; i < 16u; ++i) {
         halves.push_back({i * 65536u, i * 65536u + (i % 2u) * 131072u, 65536u});
         joined.push_back({i * 65536u, (1u << 20) + i * 65536u, 65536u});
     }
-    URING_CHECK(!file_blocks_fit(halves, 0u));
-    URING_CHECK(file_blocks_fit(joined, 0u)); // ... unless they follow each other on the drive
+    URING_CHECK(!file_blocks_fit(halves, 0u, 1u << 20));
+    URING_CHECK(file_blocks_fit(joined, 0u, 1u << 20)); // ... unless they follow each other on the drive
     joined[8].known = false; // seven of eight blocks are still whole: 4 before it, 3 behind it
-    URING_CHECK(file_blocks_fit(joined, 0u));
+    URING_CHECK(file_blocks_fit(joined, 0u, 1u << 20));
     // A hole in the file ends a run.
-    URING_CHECK(!file_blocks_fit({{0u, 0u, 65536u}, {131072u, 65536u, 65536u}}, 0u));
+    URING_CHECK(!file_blocks_fit({{0u, 0u, 65536u}, {131072u, 65536u, 65536u}}, 0u, 196608u));
     // The parts of a run in front of its first and behind its last whole block do not count.
-    URING_CHECK(!file_blocks_fit({{65536u, 65536u, 3u * 65536u}, {1u << 20, 65536u, 65536u}}, 0u));
+    URING_CHECK(!file_blocks_fit({{65536u, 65536u, 3u * 65536u}, {1u << 20, 65536u, 65536u}}, 0u, (1u << 20) + 65536u));
+    // Holes count as bytes that do not fit: here half of the file, then a little less.
+    const std::vector<FileExtent> sparse = {{0u, 0u, 131072u}, {3u * 131072u, 5u * 131072u, 131072u}};
+    URING_CHECK(!file_blocks_fit(sparse, 0u, 4u * 131072u));
+    URING_CHECK(file_blocks_fit({sparse[0], {131072u, 7u * 131072u, 131072u}, sparse[1]}, 0u, 4u * 131072u));
+    // Extents reach behind the end of the file; what lies there does not count.
+    URING_CHECK(file_blocks_fit({{0u, 0u, 1u << 20}}, 0u, 131072u));
+    URING_CHECK(!file_blocks_fit({{0u, 0u, 1u << 20}}, 0u, 65536u));
+    URING_CHECK(!file_blocks_fit({{0u, kPageBytes, 131072u}, {131072u, 0u, 1u << 20}}, 0u, 2u * 131072u));
 }
 
 void test_suite_1_large_role_and_env_override() {
@@ -575,11 +583,11 @@ void test_suite_1_large_role_and_env_override() {
         URING_CHECK(std::is_sorted(found.borders.begin(), found.borders.end()));
         for (const uint64_t b : found.borders) URING_CHECK(b > 0ULL && b < data.size());
         const DriveCommandMap none = read_drive_command_map(-1);
-        URING_CHECK(none.command_bytes == kMdtsBytes && none.borders.empty() && !none.one_nvme && !none.blocks_fit);
+        URING_CHECK(none.command_bytes == kMdtsBytes && none.borders.empty() && !none.one_nvme && !none.known && !none.blocks_fit);
         // Whatever drive or share this machine has: a clear answer, and with plain reads a reason.
         const char* why = nullptr;
         const uint32_t align = resolve_aligned_reads(1, nullptr, found, &why);
-        URING_CHECK(align == (found.one_nvme && found.blocks_fit && found.command_bytes == kMdtsBytes ? kMdtsBytes : 0u));
+        URING_CHECK(align == (found.one_nvme && found.known && found.blocks_fit && found.command_bytes == kMdtsBytes ? kMdtsBytes : 0u));
         URING_CHECK((why == nullptr) == (align > 0u));
         ::close(fd);
         ::unlink(name);
