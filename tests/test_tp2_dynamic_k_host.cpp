@@ -790,6 +790,8 @@ void test_sampled_stream_plan() {
     // DS41_GREEDY_LONG_DRAFTS asks for four drafts of the last step that held in a row, so a sibling does not count.
     CHECK(e12.find("r.last_prefix_hits >= ds41::kDsparkBlockSize - 1) {") != std::string::npos);
     CHECK(e12.find("r.last_prefix_hits = hits;") != std::string::npos);
+    // A copy from the text (DS41_EDIT_COPY) goes before them only if it is at least as long.
+    CHECK(e12.find("if (n > 0 && n >= long_draft.add) {") != std::string::npos);
 }
 
 void test_k0_probe() {

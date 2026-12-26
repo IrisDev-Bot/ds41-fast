@@ -5271,7 +5271,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                             draft, r.c1_adapt_state.neural_rate(sds.k_neural, step_tree_cost_v2, c1_kv_delta_ms), holds, 0.0,
                             step_tree_cost_v2.primary_ms(sds.k_neural),
                             [&](int added) { return step_tree_cost_v2.primary_ms(sds.k_neural + added); });
-                        if (n > 0) {
+                        // A shorter copy than the drafter's own further tokens (DS41_GREEDY_LONG_DRAFTS) does not replace them.
+                        if (n > 0 && n >= long_draft.add) {
                             sds.sam_chain_tokens.assign(draft.token, draft.token + n);
                             sds.k_slot = sds.k_neural + n;
                             cur_batch_rows += n;
