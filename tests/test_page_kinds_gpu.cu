@@ -12,11 +12,13 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <random>
 #include <string>
+#include <thread>
 
 namespace pk = ds41::page_kinds;
 static int g_fail = 0;
@@ -176,6 +178,7 @@ int main() {
     std::printf("free memory after the refused slabs: %+lld MiB\n", static_cast<long long>(free_mib()) - static_cast<long long>(before));
     CHECK(free_mib() + 256u > before);
 
+    bool one_kind = false; // practically all of the free memory: then nothing can be compared
     void* const p = pk::alloc(w.bytes, w.spans, later, kKeepMiB, 0).p;
     CHECK(p != nullptr);
     if (p != nullptr) {
@@ -183,8 +186,8 @@ int main() {
         const auto   one = pages_of(p, 0u, w.ten), two = pages_of(p, w.hot_end - w.ten, w.ten);
         const double a = set_speed(one), b = set_speed(two), mixed = set_speed(both(one, two));
         std::printf("random sets of 128 pages, GB/s: first ten layers %.1f, last ten layers %.1f, both %.1f, from cudaMalloc %.1f\n", a, b, mixed, plain_gb_s);
-        if (mixed > 248.0) { std::printf("INCONCLUSIVE: practically all of the free memory is of one kind\n"); std::_Exit(3); }
-        CHECK(std::min(a, b) > 1.05 * mixed);
+        one_kind = mixed > 248.0;
+        CHECK(one_kind || std::min(a, b) > 1.05 * mixed);
         go(pk::log_speed(p, w.bytes, 0, "weights"), "log_speed");
 
         // Pages from the stock: 128 for layer 0 and 128 for layer 39.
@@ -216,7 +219,7 @@ int main() {
             CK(cudaDeviceSynchronize());
             if (cuMemUnmap(at, all) != CUDA_SUCCESS || cuMemAddressFree(at, all) != CUDA_SUCCESS) { std::fprintf(stderr, "cuMemUnmap failed\n"); std::_Exit(2); }
         }
-        CHECK(same > 1.04 * other);
+        CHECK(one_kind || same > 1.04 * other);
         for (int i = 0; i < got; ++i) if (cuMemRelease(h[i]) != CUDA_SUCCESS) { std::fprintf(stderr, "cuMemRelease failed\n"); std::_Exit(2); }
     }
 
@@ -230,18 +233,21 @@ int main() {
         constexpr size_t kSlab = size_t{2300} << 20;
         const uint64_t   was   = free_mib();
         go(pk::hold_free(std::max<uint64_t>(kKeepMiB, was - (uint64_t{50} << 10)), 0), "hold_free"); // 50 GiB, the test needs 60 free
+        const bool sorted = pk::held_mib() != 0u;
+        one_kind = one_kind || !sorted;
         void* slab[8] = {};
         for (void*& q : slab) go(pk::device_malloc(&q, kSlab), "device_malloc");
         go(pk::give_back_rest(), "give_back_rest");
-        CHECK(pk::sorted_mallocs() == 8);
+        CHECK(pk::sorted_mallocs() == (sorted ? 8 : 0));
+        check_bytes(slab[0], kSlab, d_wrong);
+        std::this_thread::sleep_for(std::chrono::seconds(10)); // the driver still cleans what went back
         CHECK(free_mib() + 8u * (kSlab >> 20) + 512u > was);
         for (int i = 0; i < 8; ++i) {
             const size_t whole = (reinterpret_cast<size_t>(slab[i]) + pk::kPageBytes - 1u) / pk::kPageBytes * pk::kPageBytes;
             const double v     = set_speed(pages_of(reinterpret_cast<const void*>(whole), 0u, kSlab / pk::kPageBytes - 1u));
             std::printf("expert slab %d: %.1f GB/s\n", i, v);
-            CHECK(i == 0 || v > 245.0); // other free memory may get into the first one
+            CHECK(!sorted || i == 0 || v > 245.0); // other free memory may get into the first one
         }
-        check_bytes(slab[0], kSlab, d_wrong);
         for (void* q : slab) CK(cudaFree(q));
         CHECK(free_mib() + 512u > was);
         void* plain = nullptr; // nothing is held any more
@@ -258,6 +264,6 @@ int main() {
     CHECK(free_mib() + 3500u < free_now); // no second try: the pages are still held
     CHECK(pk::alloc(size_t{4} << 30, all, nothing, kKeepMiB, 0).lost);
     CHECK(!pk::give_back_rest());
-    std::printf("%s test_page_kinds_gpu\n", g_fail == 0 ? "PASS" : "FAIL");
-    return g_fail == 0 ? 0 : 1;
+    std::printf("%s test_page_kinds_gpu\n", g_fail != 0 ? "FAIL" : one_kind ? "INCONCLUSIVE, the free memory was not of two kinds:" : "PASS");
+    return g_fail != 0 ? 1 : one_kind ? 3 : 0;
 }

@@ -120,7 +120,7 @@ struct Store {
     Piles                               piles; // of the stock
     std::unique_ptr<sort_memory::SortedMemory> held; // from hold_free() to give_back_rest()
     int                                 from_held = 0; // allocations right after enough pages of one kind went back from there
-    uint64_t                            keep_free_mib = 0u; // for hold_free()
+    uint64_t                            keep_free_mib = 0u; // from hold_free() to give_back_rest(), for device_malloc()
 };
 // Never destroyed: at the end of the process the GPU may still read. In static memory, because take() must not throw.
 Store& store() noexcept {
@@ -308,6 +308,7 @@ bool give_back_rest() noexcept {
     Store& s = store();
     const std::lock_guard<std::mutex> hold(s.lock);
     s.stock.reset();
+    s.keep_free_mib = 0u;
     if (s.held) (void)s.held->end();
     if (held_well(s)) s.held.reset();
     return !g_lost.load();
@@ -334,19 +335,24 @@ bool device_malloc(void** p, size_t bytes) noexcept {
     Store& s = store();
     const std::lock_guard<std::mutex> hold(s.lock);
     if (g_lost.load()) return false;
-    if (!s.held) return cudaMalloc(p, bytes) == cudaSuccess;
+    const size_t held_mib = s.held ? s.held->held_bytes() >> 20 : 0u, mib = pages_for(bytes) * (kPageBytes >> 20);
     // The caller has counted the memory before the sorting, and cudaMalloc does not look. Somebody else may have taken some.
     uint64_t free_mib = 0u;
-    if (!ds41::kv_vmm::read_proc_memavailable_mib_noalloc(free_mib) ||
-        free_mib + (s.held->held_bytes() >> 20) < s.keep_free_mib + (bytes >> 20)) {
-        std::fprintf(stderr, "[ds41_memory] %zu MiB do not fit any more, %llu MiB are free and %zu held\n", bytes >> 20, static_cast<unsigned long long>(free_mib), s.held->held_bytes() >> 20);
+    if (s.keep_free_mib != 0u && !(ds41::kv_vmm::read_proc_memavailable_mib_noalloc(free_mib) && free_mib + held_mib >= s.keep_free_mib + mib)) {
+        std::fprintf(stderr, "[ds41_memory] %zu MiB do not fit any more, %llu MiB are free and %zu held\n", mib, static_cast<unsigned long long>(free_mib), held_mib);
         return false;
     }
-    if (s.held->held_bytes() == 0u) return cudaMalloc(p, bytes) == cudaSuccess;
+    if (held_mib == 0u) return cudaMalloc(p, bytes) == cudaSuccess;
     const int         missed = s.held->not_exchanged();
     const cudaError_t e      = s.held->malloc(p, bytes);
     s.from_held += e == cudaSuccess && s.held->not_exchanged() == missed;
     return held_well(s) && e == cudaSuccess;
+}
+
+size_t held_mib() noexcept {
+    Store& s = store();
+    const std::lock_guard<std::mutex> hold(s.lock);
+    return s.held ? s.held->held_bytes() >> 20 : 0u;
 }
 
 int sorted_mallocs() noexcept {

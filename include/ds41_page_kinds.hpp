@@ -143,6 +143,7 @@ bool hold_free(uint64_t keep_free_mib, int rank) noexcept;
 // False: no memory, or do not start. After hold_free() also if less than keep_free_mib would stay free.
 bool device_malloc(void** p, size_t bytes) noexcept;
 int  sorted_mallocs() noexcept; // since hold_free(): how many came right after enough pages of one kind went back
+size_t held_mib() noexcept;     // 0 after hold_free(): the memory is not sorted, or of one kind anyway
 
 // Logs how fast random pages of each part read together: Span::at is an address here. 258 GB/s: one kind, 235: both. False: the
 // GPU does not answer, do not start.
