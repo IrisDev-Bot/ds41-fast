@@ -5445,11 +5445,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             // No row reads a drafted end of the answer (ds41_draft_end.hpp).
             const bool end_rows_cut = binv_exact && engine->spec_verify_policy == ds41::bverify::SpecVerifyPolicy::Gumbel &&
                                       !(profiled_budget_step && engine->profiled_budget_cfg.sweep);
-            const auto stops_at_end = [&](const SpecDecodeSlot& sds) {
-                return end_rows_cut && !sds.use_block_verify && !engine->reqs.at(sds.req_id).ignore_eos;
-            };
             for (auto& sds : dec_slots) {
-                if (!stops_at_end(sds)) continue;
+                if (!end_rows_cut || sds.use_block_verify || engine->reqs.at(sds.req_id).ignore_eos) continue;
                 const int32_t n = ds41::draft_end::before_end(
                     sds.k_slot, [&](int32_t j) { return sds.draft_token_at(j, draft_toks, max_k_neural); });
                 sds.end_draft = n < sds.k_slot;
@@ -5649,7 +5646,6 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     if (fd < 0 || fd >= dec_slots[0].rows() - 1 || fd >= dec_slots[0].k_neural) continue;
                     if (dec_slots[0].sam_specs[fd].kind != ds41::stoch_sam::SamProposalKind::PureNeural) continue;
                     if (alt < 0 || alt == draft_toks[static_cast<size_t>(fd)]) continue;
-                    if (alt == ds41::kEosTokenId && stops_at_end(dec_slots[0])) continue; // nothing follows the end
                     bool dup = false;
                     for (int32_t g = 0; g < fc.num_forks; ++g) {
                         if (fc.j_star[g] == fd && fc.alt_tok[g] == alt) {
@@ -5669,9 +5665,6 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                             rem_rows);
                         if (flen >= 2 && planned_fork0_cont_toks[0] < 0) flen = 1;
                         if (flen >= 3 && planned_fork0_cont_toks[1] < 0) flen = 2;
-                    }
-                    if (stops_at_end(dec_slots[0])) {
-                        flen = 1 + ds41::draft_end::before_end(flen - 1, [&](int32_t j) { return planned_fork0_cont_toks[j]; });
                     }
                     // A continuation can extend past the primary branch.
                     flen = std::min(flen, r0.params.max_tokens - r0.generated - fd - 1);
@@ -6247,6 +6240,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 const int32_t k_checked        = std::min(sds.k_slot, slot_live);
                 const int32_t k_neural_checked = std::min(sds.k_neural, slot_live);
                 int32_t cut_hit = 0; // 1 if the last of them holds as well, but the row behind it is cut
+                int32_t end_hit = 0; // 1 if that is the drafted end: it is emitted in this step
 
                 const auto* packet = pipe_cmd && pipe && pipe->verified ? &pipe->current().packet : nullptr;
                 if (packet) {
@@ -6272,6 +6266,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         });
                         a       = walked.accepted;
                         cut_hit = walked.hits - walked.accepted;
+                        end_hit = ds41::draft_end::end_hit(sds.end_draft, sds.rows(), live_rows, cut_hit);
                     }
                     accepted_primary = a;
                     for (int j = 0; j <= a; ++j) {
@@ -6377,7 +6372,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                             rec.prev_tok       = (j == 0) ? r.last_token : sds.draft_token_at(j - 1, draft_toks, max_k_neural);
                             rec.draft_tok      = sds.draft_token_at(j, draft_toks, max_k_neural);
                             rec.target_tok     = t_queries[static_cast<size_t>(j)].target_tok;
-                            rec.accepted       = (j < accepted_primary) ? 1 : 0;
+                            rec.accepted       = (j < accepted_primary + end_hit) ? 1 : 0;
                             rec.conf_raw       = (sds.neural_idx * max_k_neural + j < static_cast<int>(draft_confs.size()))
                                 ? draft_confs[static_cast<size_t>(sds.neural_idx * max_k_neural + j)]
                                 : 0.0f;
@@ -6488,7 +6483,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     }
                     const int32_t tok = step_emit_toks[j];
                     const bool is_accepted_draft =
-                        (j < accepted_primary + (sds.end_draft ? cut_hit : 0)) || (took_sibling && j < step_emit_n - 1);
+                        (j < accepted_primary + end_hit) || (took_sibling && j < step_emit_n - 1);
                     bool grammar_done = false;
                     if (!quarantined && !advance_req_grammar_locked(r, sds.req_id, tok, grammar_done)) {
                         // Grammar dead-end/violation: quarantine immediately; next step reports fault.
@@ -6626,7 +6621,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     trace.verified = sds.k_slot;
                     trace.neural   = sds.k_neural;
                     trace.rows     = total_verify_rows;
-                    trace.accepted = accepted_primary;
+                    trace.accepted = accepted_primary + end_hit;
                     trace.forks    = fork_active_count;
                     trace.fork_hit = took_sibling;
                     trace.emitted.assign(step_emit_toks, step_emit_toks + emitted);
@@ -6639,7 +6634,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     q.drafted  = std::min<int>(sds.draft_survival_n, ds41::spec_trace::kMaxK);
                     std::copy_n(sds.draft_survival, q.drafted, q.survival);
                     q.verified = sds.k_slot;
-                    q.accepted = accepted_primary;
+                    q.accepted = accepted_primary + end_hit;
                     q.emitted  = emitted;
                     trace_b.requests.push_back(q);
                 }
@@ -6760,7 +6755,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         r.accept_tracker.observe(sds.k_slot, accepted_drafts);
                         (void)r.ew_estimator.observe_accepted(sds.k_slot, accepted_drafts);
                     } else if (!sds.sam_chain_tokens.empty()) {
-                        const int32_t sam_acc = std::max<int32_t>(0, hits - sds.k_neural);
+                        const int32_t sam_acc = std::max<int32_t>(0, accepted_primary + end_hit - sds.k_neural);
                         const int32_t neural_acc = std::min(hits, k_neural_checked);
                         engine->metrics.sam_accepted_total += static_cast<uint64_t>(sam_acc);
                         r.accept_tracker.observe(k_neural_checked, neural_acc);
@@ -6840,7 +6835,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         const int n_acc  = std::min<int>(hits, n_prop);
                         // `emitted` holds the tokens of a copied tail as well, so its rows count too.
                         const double mod_ms = ds41::c1::C1AdaptiveDepthState::modeled_primary_ms(
-                            step_tree_cost_v2, c1_edit_copy_step ? sds.k_slot : n_prop, c1_kv_delta_ms);
+                            step_tree_cost_v2, std::min(c1_edit_copy_step ? sds.k_slot : n_prop, sds.rows() - 1), c1_kv_delta_ms);
                         r.c1_adapt_state.observe_neural_step(
                             n_prop, n_acc, emitted, mod_ms, base_spec_k_cap, engine->c1_adapt_cfg);
                     }

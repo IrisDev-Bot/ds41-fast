@@ -33,9 +33,10 @@ int32_t target(const std::vector<int32_t>& context, uint64_t seed) {
 
 struct Answer { std::vector<int32_t> text; std::vector<int> steps; // tokens of every pass
                 std::vector<std::pair<int32_t, bool>> learnt;              // of every pass: drafts that hold, one was wrong
-                long rows = 0, end_rows = 0; int wrong_end = 0, right_end = 0, one_row = 0; };
+                std::vector<bool> from_draft;
+                               long rows = 0, end_rows = 0; int wrong_end = 0, right_end = 0, one_row = 0; };
 
-struct Request { uint64_t seed; int32_t max_tokens; bool ignore_eos; bool fork; };
+struct Request { uint64_t seed; int32_t max_tokens; bool ignore_eos; bool fork; bool shield; };
 
 // One pass: the last token, the drafts, and at most one runner-up of a draft with a row of its own.
 Answer decode(const Request& q, bool cut) {
@@ -59,7 +60,7 @@ Answer decode(const Request& q, bool cut) {
         const int32_t first_end = ds41::draft_end::before_end(k, [&](int32_t j) { return draft[static_cast<size_t>(j)]; });
         if (cut && !q.ignore_eos) { // as 12_step_tp4.cuh does
             if (first_end < k) { k = first_end + 1; rows = k; }
-            if (fork_at >= rows - 1 || alt == kEnd) fork_at = -1;
+            if (fork_at >= rows - 1) fork_at = -1;
         }
         // Row j reads the context and the first j drafts.
         std::vector<int32_t> sampled;
@@ -70,17 +71,21 @@ Answer decode(const Request& q, bool cut) {
         }
         out.rows += rows + (fork_at >= 0);
         out.end_rows += fork_at >= 0 && alt == kEnd;
-        const auto walked = ds41::cold_shield::walk(k, rows, [&](int32_t j) { return sampled[static_cast<size_t>(j)] == draft[static_cast<size_t>(j)]; });
+        // The cold shield may leave fewer rows, in both arms the same ones.
+        const int32_t live = q.shield ? 1 + static_cast<int32_t>(rng() % 9) : INT32_MAX;
+        const auto walked = ds41::cold_shield::walk(k, std::min(rows, live), [&](int32_t j) { return sampled[static_cast<size_t>(j)] == draft[static_cast<size_t>(j)]; });
         const int a = walked.accepted;
         // What the statistics learn: how many drafts hold up to the end token, and whether one was wrong.
         const int32_t known = std::min(first_end + 1, static_cast<int32_t>(draft.size()));
-        out.learnt.push_back({std::min(walked.hits, known), walked.hits < known && walked.checked > walked.hits});
+        out.learnt.push_back({std::min(walked.hits, known), walked.hits < std::min(known, walked.checked)});
+        const int32_t end_hit = ds41::draft_end::end_hit(rows == k, rows, live, walked.hits - walked.accepted);
         std::vector<int32_t> emit(sampled.begin(), sampled.begin() + a + 1);
-        if (fork_at == a && emit.back() == alt) {
+        if (fork_at == a && live > rows && emit.back() == alt) {
             auto side = context;
             side.insert(side.end(), emit.begin(), emit.end());
             emit.push_back(target(side, q.seed));
         }
+        if (rows == k && end_hit) CHECK(emit.back() == kEnd && a == first_end);
         if (first_end < static_cast<int32_t>(draft.size()) && a >= first_end) {
             ++(emit[static_cast<size_t>(first_end)] == kEnd ? out.right_end : out.wrong_end);
             out.one_row += rows == 1;
@@ -90,6 +95,7 @@ Answer decode(const Request& q, bool cut) {
         for (int32_t t : emit) {
             out.text.push_back(t);
             context.push_back(t);
+            out.from_draft.push_back(n < a + end_hit);
             ++n;
             if ((!q.ignore_eos && t == kEnd) || static_cast<int32_t>(out.text.size()) >= q.max_tokens) { done = true; break; }
         }
@@ -102,14 +108,14 @@ void whole_answers() {
     long saved = 0, wrong = 0, right = 0, one_row = 0, forks_differ = 0;
     std::mt19937_64 rng(20261226);
     for (int i = 0; i < 40000; ++i) {
-        const Request q{rng(), static_cast<int32_t>(1 + rng() % 40), i % 5 == 0, i % 2 == 1};
+        const Request q{rng(), static_cast<int32_t>(1 + rng() % 40), i % 5 == 0, i % 2 == 1, i % 3 == 0};
         const Answer all = decode(q, false), cut = decode(q, true);
         CHECK(all.text == cut.text);
         // A runner-up of the end token itself is not tried any more, so with one the steps may differ, never the text.
-        if (!q.fork) CHECK(all.steps == cut.steps && all.learnt == cut.learnt);
+        if (!q.fork) CHECK(all.steps == cut.steps && all.learnt == cut.learnt && (all.from_draft == cut.from_draft || q.shield));
         else forks_differ += all.steps != cut.steps;
         if (q.ignore_eos) { CHECK(all.rows == cut.rows); continue; }
-        CHECK(cut.end_rows == 0);
+        if (!q.fork) CHECK(cut.end_rows == 0);
         if (!q.fork) CHECK(cut.rows <= all.rows && all.right_end == cut.right_end && all.wrong_end == cut.wrong_end);
         saved += all.rows - cut.rows;
         wrong += cut.wrong_end;
@@ -142,9 +148,9 @@ void place_in_the_engine() {
     std::ifstream f("src/engine/12_step_tp4.cuh");
     const std::string s((std::istreambuf_iterator<char>(f)), {});
     size_t at = 0;
-    for (const char* x : {"sds.sam_chain_tokens = std::move(chain_toks);", "tree_v2_planned_k += long_draft.add;", "if (!stops_at_end(sds)) continue;",
-                          "ds41::draft_end::before_end(", "snap_ks.push_back(sds.rows() - 1);", "total_verify_rows += sds.rows();", "alt == ds41::kEosTokenId && stops_at_end(dec_slots[0])",
-                          "j < sds.rows() - 1; ++j", "v_tokens.push_back(d_tok);", "std::min(sds.rows(), live_rows)", "walk(sds.k_slot, slot_live,"}) {
+    for (const char* x : {"sds.sam_chain_tokens = std::move(chain_toks);", "tree_v2_planned_k += long_draft.add;", "if (!end_rows_cut || sds.use_block_verify",
+                          "ds41::draft_end::before_end(", "snap_ks.push_back(sds.rows() - 1);", "total_verify_rows += sds.rows();", "fd >= dec_slots[0].rows() - 1",
+                          "j < sds.rows() - 1; ++j", "v_tokens.push_back(d_tok);", "std::min(sds.rows(), live_rows)", "walk(sds.k_slot, slot_live,", "ds41::draft_end::end_hit(sds.end_draft, sds.rows(), live_rows, cut_hit)", "(j < accepted_primary + end_hit)"}) {
         at = s.find(x, at);
         CHECK(at != std::string::npos);
     }

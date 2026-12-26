@@ -26,4 +26,10 @@ constexpr int32_t before_end(int32_t drafts, Token&& token) {
     return n;
 }
 
+// 1 if the drafted end holds: `cut_hit` of the acceptance walk, unless the cold shield left fewer rows (`live_rows`) and it
+// belongs to an earlier draft.
+constexpr int32_t end_hit(bool end_draft, int32_t rows, int32_t live_rows, int32_t cut_hit) noexcept {
+    return end_draft && live_rows >= rows ? cut_hit : 0;
+}
+
 } // namespace ds41::draft_end
