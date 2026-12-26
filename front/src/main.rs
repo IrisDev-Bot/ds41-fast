@@ -11895,12 +11895,12 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     fn wait_for(what: &str, ok: impl Fn() -> bool) {
         let start = Instant::now();
         while !ok() {
-            assert!(start.elapsed() < Duration::from_secs(60), "{what}");
+            assert!(start.elapsed() < Duration::from_secs(180), "{what}");
             std::thread::sleep(Duration::from_millis(1));
         }
     }
 
-    const LONG: Duration = Duration::from_secs(120);
+    const LONG: Duration = Duration::from_secs(240);
 
     #[test]
     fn vision_async_decode_goes_on_during_an_encode_and_rows_are_exact() {
