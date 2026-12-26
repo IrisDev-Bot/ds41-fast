@@ -19,7 +19,8 @@ This page has only what is specific to three Sparks. The steps that all topologi
 - **Memory:** each Spark holds a third of the model instead of a quarter, about 22&nbsp;GiB more. The KV pool and the Engram cache are therefore smaller, and less of the pool can be in memory at once.
 - **Pack:** the shards are uneven (24, 24 and 16 attention heads), so a four-rank pack does not work. The engine checks this when it loads.
 - **Output:** not expected to match a four-Spark run bit for bit, because the partial sums are split differently.
-- **Off:** a few fast paths that need four ranks, among them the two- and four-wave sends, layer 20 checkpoints and tensor-parallel vision. Each rank logs the full list at startup (`world_size=3 (TP3) keeps these off`).
+- **Off:** a few fast paths that need four ranks, among them the two- and four-wave sends and tensor-parallel vision. Each rank logs the full list at startup (`world_size=3 (TP3) keeps these off`).
+- **Opt-in and not tested here:** layer 20 checkpoints (`DS41_L20_CKPT=1`).
 
 ## Cables
 

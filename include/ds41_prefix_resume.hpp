@@ -530,9 +530,9 @@ inline bool micro_cont_requested_in_env() noexcept {
 inline constexpr bool micro_cont_supported(bool park, bool binv_exact, bool ced_exact) noexcept {
     return park && binv_exact && ced_exact;
 }
-// The decoder tail of the exact trim. Four ranks need Cyclic-4 (DS41_CED_CYCLIC4_SP=1, the default). Two and three
-// ranks have no Cyclic-4, and a short continuation runs the kernels of their cold tail. Three ranks: 168 of 168 states
-// of 56 continuations equal a cold prefill (DS41_PREFIX_DIGEST=1).
+// The decoder tail of the exact trim. Four ranks need Cyclic-4 (DS41_CED_CYCLIC4_SP=1, the default). Two ranks have a
+// block tail only, three have a cyclic tail of their own (DS41_TP3_CYCLIC3_CED, on by default). Three ranks: 168 of 168
+// states of 56 continuations equal a cold prefill (DS41_PREFIX_DIGEST=1), with that tail on. With 0 it was not compared.
 inline constexpr bool micro_cont_tail_ok(bool has_cyclic4, bool cyclic4_on) noexcept { return !has_cyclic4 || cyclic4_on; }
 
 // The ranks of the cluster. Without sequence-parallel prefill several ranks run other mHC kernels in a cold chunk than

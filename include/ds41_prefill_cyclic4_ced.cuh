@@ -201,8 +201,9 @@ inline constexpr bool cyclic3_banks_fit(int max_batch_tokens) noexcept {
 inline constexpr int kCyclic3MinRows = 500;
 
 // Three ranks: may a chunk of M rows take the cyclic tail, with `behind` tokens of the prompt after it? The block tail
-// crops at L24, L28 and L32 and leaves the split where fewer than `sp_min_m` rows are left. Then its attention sums
-// over the ranks and has other last bits. So the tail is cyclic only if neither layout leaves the split before L36.
+// crops at L24, L28 and L32 and leaves the split where fewer than `sp_min_m` rows are left. The attention has the same
+// sums there, (r0 + r1) + r2 over the same columns, but other kernels run, and a cyclic tail was never compared with a
+// block tail that leaves early. So the tail is cyclic only if neither layout leaves the split before L36.
 inline constexpr bool cyclic3_chunk_ok(int M, int behind, int sp_min_m) noexcept {
     const auto rows = [=](int layer) { return std::min(M, ced_win_tail(layer) - behind); };
     return behind >= 0 && rows(32) >= sp_min_m && rows(35) >= kCyclic3MinRows;
