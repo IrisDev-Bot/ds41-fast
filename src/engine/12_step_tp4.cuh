@@ -797,7 +797,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         // Rank 0 only: the workers wait for the next command, as between any two steps.
         if (!run_vision_quantum_locked(engine)) return DS41_ERR_INTERNAL;
     } else {
-        slice.held = hold_prefill ? slice.held + 1 : 0;
+        ds41::note_prefill_hold(hold_prefill, slice.held, pf_order);
     }
     std::vector<ds41::PrefillQueueItem> pf_q;
     for (uint64_t id : req_ids) {
@@ -5253,9 +5253,10 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     auto* const edit_copy = c1_edit_copy_step && planned_num_forks == 0
                         ? engine->reqs.at(sds.req_id).edit_copy_ready() : nullptr;
                     if (edit_copy) {
-                        const int most = engine->tp4_runtime.cold_shield_enabled()
+                        int most = engine->tp4_runtime.cold_shield_enabled()
                             ? std::min(engine->edit_copy_cfg.max_k, ds41::cold_shield::kMaxRows - 1)
                             : engine->edit_copy_cfg.max_k;
+                        if (budget_step) most = std::min(most, b2_k_limit); // these rows count in b2_budget too
                         const size_t off = static_cast<size_t>(sds.neural_idx) * static_cast<size_t>(max_k_neural);
                         const auto draft = edit_copy->propose(std::min({
                             most - sds.k_neural, (max_model_len - 1) - r.next_pos - sds.k_neural,
@@ -5432,8 +5433,10 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 dec_slots[0].sam_chain_tokens.clear();
             }
 
-            // No row reads a drafted end of the answer (ds41_draft_end.hpp).
-            const bool end_rows_cut = binv_exact && engine->spec_verify_policy == ds41::bverify::SpecVerifyPolicy::Gumbel &&
+            // No row reads a drafted end of the answer (ds41_draft_end.hpp). Only with experts on NVMe: otherwise a row
+            // costs 2 to 3 ms, and with many requests the pass would leave the row counts that have a graph.
+            const bool end_rows_cut = nvme_offload_active_locked(engine) && binv_exact &&
+                                      engine->spec_verify_policy == ds41::bverify::SpecVerifyPolicy::Gumbel &&
                                       !(profiled_budget_step && engine->profiled_budget_cfg.sweep);
             for (auto& sds : dec_slots) {
                 if (!end_rows_cut || sds.use_block_verify || engine->reqs.at(sds.req_id).ignore_eos) continue;

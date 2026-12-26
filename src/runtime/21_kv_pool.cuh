@@ -512,6 +512,11 @@ bool Ds41KvPool::init(int max_slots, int kv_pool_tokens, int num_layers, int max
             return false;
         }
     } else {
+        // Without VMM nothing counts this memory, so no sorted pages wait for the packed weights beside it.
+        if (!ds41::page_kinds::give_back_rest()) {
+            destroy();
+            return false;
+        }
         if (!alloc_z(&d_win_ring_, layout.win) ||
             (layout.comp && !alloc_z(&d_comp_kv_pool_, layout.comp)) ||
             !alloc_z(&d_comp_kv_fp4_pool_, layout.comp_fp4) ||

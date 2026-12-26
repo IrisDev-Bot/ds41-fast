@@ -2,6 +2,8 @@
 // drafter is wrong about it. Text, steps, committed length and what the statistics learn must be the same, and no row may
 // read the end token.
 #include "ds41_draft_end.hpp"
+#include "ds41_profiled_budget.hpp"
+#include "ds41_tp_layout.hpp"
 #include "ds41_tp2_cold_shield.hpp"
 
 #include <algorithm>
@@ -154,6 +156,17 @@ void place_in_the_engine() {
         at = s.find(x, at);
         CHECK(at != std::string::npos);
     }
+    // Only with experts on NVMe, so never on three or four nodes.
+    CHECK(s.find("const bool end_rows_cut = nvme_offload_active_locked(engine) && binv_exact &&") != std::string::npos);
+    for (const int w : {1, 2, 3, 4}) CHECK(ds41::tp::uses_nvme_offload(w) == (w <= 2));
+    // Why: with many requests the budget picks from these row counts, and one row less is never one of them.
+    int left = 0, sizes = 0;
+    for (int m = 25; m <= ds41::profiled_budget::kExtMaxRows; ++m) {
+        if (!ds41::profiled_budget::feasible_rows_ext(m, ds41::profiled_budget::kExtMaxRows)) continue;
+        ++sizes;
+        left += !ds41::profiled_budget::feasible_rows_ext(m - 1, ds41::profiled_budget::kExtMaxRows);
+    }
+    CHECK(sizes == 12 && left == sizes);
 }
 
 } // namespace

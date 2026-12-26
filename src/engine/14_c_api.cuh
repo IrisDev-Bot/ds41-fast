@@ -391,12 +391,26 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             }
             if (attn_plan.on) load_opts.block_of = &ds41::attn_shard_load::block_of;
             eng->dense_store.configure(load_opts.block_of, static_cast<int>(cfg->rank), static_cast<int>(cfg->world_size));
+            const auto page_kinds = ds41::page_kinds::switch_from_env(static_cast<int>(cfg->world_size));
+            if (page_kinds.weights()) {
+                // The loader also fills the host memory of the draft experts while the sorted pages wait.
+                const uint64_t draft_mib = draft_cache ? (eng->draft_experts.pool_bytes() >> 20) + 1u : 0u;
+                load_opts.slab_memory = {&ds41::page_kinds::alloc, &ds41::page_kinds::release, ds41::resolve_min_free_ram_mib(cfg->min_free_ram_mib) + draft_mib,
+                                         page_kinds.experts() && cfg->world_size > 2}; // else they are slots
+            }
             if (!eng->vmm_loader.load_file(cfg->pack_path, load_opts)) {
                 std::fprintf(stderr, "[ds41_engine] rank=%u failed to load pack '%s'\n",
                              cfg->rank, cfg->pack_path);
                 return DS41_ERR_INVALID_ARG;
             }
             eng->dense_store.loaded();
+#if defined(DS41_CUDA_MALLOC_SLAB)
+            if (page_kinds.speeds() && eng->vmm_loader.slab_is_device() &&
+                !ds41::page_kinds::log_speed(eng->vmm_loader.slab_data(), eng->vmm_loader.payload_bytes(), static_cast<int>(cfg->rank), "weights")) {
+                eng->tp4_runtime.mark_teardown_quarantined(); // the GPU may still read the slab, nothing is given back
+                return DS41_ERR_INVALID_ARG;
+            }
+#endif
             const auto& hdr = eng->vmm_loader.header();
             if (hdr.rank != cfg->rank || hdr.world_size != cfg->world_size) {
                 std::fprintf(stderr,

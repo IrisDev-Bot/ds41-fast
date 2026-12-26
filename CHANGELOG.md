@@ -19,6 +19,7 @@ Measured at 2,200&nbsp;MHz, each change alone, so do not add them up. All are on
 **Two Sparks**
 
 - **Longer and copied drafts (`DS41_GREEDY_LONG_DRAFTS`, `DS41_EDIT_COPY`):** structured text, edits and agents +5.0% at temperature 0, code +4.6%. Prose does not change.
+- **Faster memory reads (`DS41_PAGE_KINDS`):** about 3% less time per step on prose and code. The start takes 5 to 9&nbsp;s longer.
 - **Weights loaded while the Sparks exchange data (`DS41_GAP_L2PF`):** 1.3% less time per step on prose.
 - **First token** 5% sooner with prompts of 1.5K to 11K tokens.
 - **One chunk less for some long prompts (`DS41_PREFILL_LONG_ROWS`):** the first token of 17K, 34K and 36.5K new tokens comes 22, 13 and 11% sooner. A request that arrives while such a chunk runs waits up to 0.3&nbsp;s longer on average. [More](docs/one-and-two-sparks-details.md#one-chunk-less).
@@ -34,6 +35,7 @@ Measured at 2,200&nbsp;MHz, each change alone, so do not add them up. All are on
 ### Fixed (v0.20.0)
 
 - **Three Sparks:** running chats no longer pause for the management network when a conversation is evicted, the context memory grows or a picture arrives. With `DS41_PEERS` on Wi-Fi, 7 of 8 rounds of four staggered 15K prompts had a pause above 1.6&nbsp;s with v0.19.0, and none of 8 with v0.20.0. [More](docs/tp3.md).
+- **Three and four Sparks, a long prompt that never started:** while short prompts kept coming next to running answers, a prompt from about 17,000 tokens on (25,000 on three Sparks) could wait without end. Now at most three rounds of short prompts run between two turns of long ones. In v0.12.0 to v0.19.0, on three Sparks since v0.16.0.
 - **A drive that hangs:** a read that never comes back while the server stops can no longer write into memory that was already freed. Very unlikely, and also in v0.19.0.
 - **One Spark, memory runs out while a draft is prepared:** the engine now always stops with a final error, as the server already did. Before, a program that calls the library itself could try the step again and get other tokens.
 - **Turning thinking off:** `"thinking": {"type": "disabled"}` and `chat_template_kwargs: {"thinking_mode": "chat"}` now work in chat completions. Before, they were ignored.
