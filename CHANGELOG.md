@@ -13,6 +13,7 @@ Measured at 2,200&nbsp;MHz, each change alone, so do not add them up. All are on
 - **Large matrices kept once, packed (`DS41_DENSE_ONE_COPY`):** a step takes 2.2% less time on prose and about 1.5% on code. Two Sparks: 1.1 to 1.6% on prose, and the first token of prompts from 32K comes about 1% later.
 - **Better reads from the SSD (`DS41_OFFLOAD_ALIGNED_READS`):** a step takes 1.5% less time on prose, 3% on code and with four chats. Two Sparks: about 0.7% on prose and 0.9% on code.
 - **Better plan for drafts (`DS41_SAMPLED_STREAM_PLAN`):** prose +2.0% with a temperature above 0. Two Sparks: +1.5%.
+- **Better choice of second drafts (`DS41_SAMPLED_SIBLING`):** prose +2.4% at temperature 0.7.
 - **Work that starts earlier (`DS41_ATTN_L2PF_LATE_JOIN`, `DS41_OFFLOAD_ROUTER_PRED_FIRST`):** 1.0% and 0.6% less time per step on prose.
 - **Weights read ahead (`DS41_TP2_STREAM_L2PF`, `DS41_GAP_L2PF`):** 0.7% less time per step on prose. Two Sparks: 0.5% from the first of them.
 - **No work behind the end of an answer:** about 155&nbsp;ms less per answer, 5% of a short tool call. Two Sparks: 25&nbsp;ms, 3%.
