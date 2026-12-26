@@ -4238,7 +4238,7 @@ mod tests {
             let (mut old, mut new, mut one, mut steps) = (0.0f64, 0.0f64, 0.0f64, 0);
             for n in (0..=doc.len()).filter(|&n| std::str::from_utf8(&doc.as_bytes()[..n]).is_ok()) {
                 let st = sm.step_bytes(0, &doc.as_bytes()[..n]).unwrap();
-                let m = sm.mask_state(st).unwrap().0;
+                let (m, cached) = sm.mask_state(st).unwrap();
                 let t = std::time::Instant::now();
                 let any = sm.allows_any(st);
                 let t_any = t.elapsed().as_secs_f64();
@@ -4254,7 +4254,7 @@ mod tests {
                 if sm.can_eos(st) {
                     full[0] |= 2;
                 }
-                if sm.string_room(&m).is_some() {
+                if cached.is_none() && sm.string_room(&m).is_some() {
                     old += t.elapsed().as_secs_f64();
                     new += t_new;
                     one += t_any;
@@ -4263,7 +4263,7 @@ mod tests {
                 assert!(*mask == full && any, "{schema} after {:?}", &doc[..n]);
             }
             if steps > 0 {
-                println!("{schema}: {steps} string states, mask {:.2} ms, over the whole vocabulary {:.2} ms, any token {:.4} ms", 1e3 * new / steps as f64, 1e3 * old / steps as f64, 1e3 * one / steps as f64);
+                println!("{schema}: {steps} string states not seen before, mask {:.2} ms, over the whole vocabulary {:.2} ms, any token {:.4} ms", 1e3 * new / steps as f64, 1e3 * old / steps as f64, 1e3 * one / steps as f64);
             }
         }
     }
