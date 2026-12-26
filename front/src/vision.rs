@@ -227,6 +227,55 @@ pub fn outstanding_vision_host_bytes() -> usize {
     OUTSTANDING_HOST_PATCH_BYTES.load(Ordering::Acquire)
 }
 
+/// Bounds for the image files that all waiting requests keep together (`KeptFile`). With the default settings the longest
+/// conversation of /v1/responses fits into the lower one.
+const MIN_KEPT_FILE_BYTES: usize = 256 << 20;
+const MAX_KEPT_FILE_BYTES: usize = 1 << 30;
+static KEPT_FILE_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// The limit while `held` bytes are kept: with them MemAvailable stays above `floor`.
+fn kept_file_limit(held: usize, available: Option<u64>, floor: u64) -> usize {
+    let bytes = available.map_or(0, |a| (held as u64).saturating_add(a).saturating_sub(floor));
+    (bytes as usize).clamp(MIN_KEPT_FILE_BYTES, MAX_KEPT_FILE_BYTES)
+}
+
+/// Bytes of a PNG or JPEG whose pixels the engine may ask for later. They count until they are dropped.
+#[derive(Debug)]
+struct KeptFile {
+    bytes: Vec<u8>,
+    _reservation: VisionHostReservation,
+}
+
+impl KeptFile {
+    fn new(bytes: Vec<u8>) -> Result<Self, String> {
+        let (held, need) = (KEPT_FILE_BYTES.load(Ordering::Acquire), bytes.len());
+        let all = held.saturating_add(need);
+        // These bytes are in memory already, so MemAvailable does not count them any more.
+        let limit = if all <= MIN_KEPT_FILE_BYTES {
+            MIN_KEPT_FILE_BYTES
+        } else {
+            kept_file_limit(all, crate::vision_cache::mem_available(), crate::vision_cache::min_free_bytes())
+        };
+        let _reservation = VisionHostGuard::try_reserve_in(&KEPT_FILE_BYTES, need, limit).map_err(|_| {
+            let mib = |b: usize| b.div_ceil(1 << 20);
+            format!(
+                "vision host memory budget exceeded: the images of waiting requests hold {} MiB, this one needs {} MiB, the limit is {} MiB now; try again later or send smaller ones",
+                mib(held), mib(need), mib(limit)
+            )
+        })?;
+        Ok(Self { bytes, _reservation })
+    }
+
+    fn none() -> Self {
+        Self { bytes: Vec::new(), _reservation: VisionHostGuard { counter: &KEPT_FILE_BYTES, bytes: 0 } }
+    }
+}
+
+#[cfg(test)]
+pub fn kept_file_bytes() -> usize {
+    KEPT_FILE_BYTES.load(Ordering::Acquire)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImageGridPlan {
     pub n_vit_h: u32,
@@ -256,7 +305,7 @@ pub struct PreparedImage {
     features_out: Option<FeatureBuf>,
     /// Source bytes of an image seen before whose features are not cached or are to be compared
     /// (DS41_VISION_CACHE_VERIFY): decoded only if the engine asks for it (it may lie inside the reused prefix).
-    raw: Vec<u8>,
+    raw: KeptFile,
     /// Submit without the patches: the engine must not run the ViT inside the call (`submit_resolving_with`).
     withhold_patches: bool,
     /// `features` come from an encoder job of this request, not from the cache.
@@ -289,7 +338,7 @@ impl PreparedImage {
             source_id,
             features,
             features_out: None,
-            raw,
+            raw: KeptFile::new(raw)?,
             withhold_patches: false,
             encoded: false,
             result: 0,
@@ -329,14 +378,14 @@ impl PreparedImage {
                 return Err(SubmitResolveError::TimedOut);
             }
         }
-        let p = prepare_image_from_bytes_until(&self.raw, deadline, disconnected)?;
+        let p = prepare_image_from_bytes_until(&self.raw.bytes, deadline, disconnected)?;
         if p.grid() != self.grid() {
             eprintln!("ds41-serve: deferred image decode failed: image grid changed between decodes");
             return Err(SubmitResolveError::Engine(ffi::DS41_ERR_INVALID_ARG));
         }
         self.patches_f32 = p.patches_f32;
         self._host_reservation = p._host_reservation;
-        self.raw = Vec::new();
+        self.raw = KeptFile::none();
         Ok(())
     }
 
@@ -348,7 +397,7 @@ impl PreparedImage {
                 self.patches_f32.as_ptr()
             },
             // Left out while `raw` waits: so the engine asks for the pixels, unless the prefix holds the image.
-            features_bf16: self.features.as_ref().filter(|_| self.raw.is_empty()).map_or(std::ptr::null(), |f| f.as_ptr()),
+            features_bf16: self.features.as_ref().filter(|_| self.raw.bytes.is_empty()).map_or(std::ptr::null(), |f| f.as_ptr()),
             features_out: self.features_out.as_mut().map_or(std::ptr::null_mut(), FeatureBuf::as_mut_ptr),
             source_id: self.source_id,
             n_vit_h: self.n_vit_h,
@@ -1152,7 +1201,7 @@ fn prepare_image_from_bytes_until(
         source_id: [0u8; 32],
         features: None,
         features_out: None,
-        raw: Vec::new(),
+        raw: KeptFile::none(),
         withhold_patches: false,
         encoded: false,
         result: 0,
@@ -1188,7 +1237,7 @@ fn prepare_image_from_bytes_with_permit(raw: &[u8], decode_permit: DecodePermit)
         source_id: [0u8; 32],
         features: None,
         features_out: None,
-        raw: Vec::new(),
+        raw: KeptFile::none(),
         withhold_patches: false,
         encoded: false,
         result: 0,
@@ -1201,6 +1250,14 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn kept_files_get_what_is_free_within_two_bounds() {
+        const MIB: usize = 1 << 20;
+        let limit = |held: usize, available: u64| kept_file_limit(held * MIB, Some(available << 20), 3584 << 20) / MIB;
+        assert_eq!([limit(300, 9000), limit(300, 3684), limit(300, 3584), limit(300, 3583), limit(300, 0)], [1024, 400, 300, 299, 256]);
+        assert_eq!(kept_file_limit(300 * MIB, None, 0), 256 * MIB, "MemAvailable unknown");
+    }
 
     #[test]
     fn decode_semaphore_acquire_until_honours_deadline_and_disconnect() {
@@ -1318,7 +1375,7 @@ mod tests {
             source_id: [1u8; 32],
             features: None,
             features_out: None,
-            raw: vec![0u8; 16], // intentionally invalid image bytes: must NOT be decoded once expired/disconnected!
+            raw: KeptFile::new(vec![0u8; 16]).unwrap(), // intentionally invalid image bytes: must NOT be decoded once expired/disconnected!
             withhold_patches: false,
             encoded: false,
             result: ffi::DS41_IMAGE_NEEDED,

@@ -1515,6 +1515,15 @@ fn anthropic_invalid_error(message: &str) -> String {
     http_json_error("400 Bad Request", &body)
 }
 
+/// The answer when the images of a request cannot be taken: 529 if other requests hold the memory, otherwise 400.
+fn image_error_anthropic(err: &str) -> String {
+    if !err.contains("vision host memory budget exceeded") {
+        return anthropic_invalid_error(err);
+    }
+    let msg = format!(r#"{{"type":"error","error":{{"type":"overloaded_error","message":"{}"}}}}"#, json_escape(err));
+    http_json_error("529 Overloaded", &msg)
+}
+
 // Validate before tokenization and admission, regardless of the response transport.
 fn parse_chat_req_params(root: &JsonVal, req_id: u64) -> Result<ffi::Ds41ReqParams, String> {
     let invalid = |key: &str, message: &str| sampling_error(key, message, "invalid_parameter");
@@ -5642,7 +5651,7 @@ fn handle_parsed_anthropic_count_tokens(
     let (thinking_on, effort) = anthropic_thinking_config(&root);
     let (msgs, images) = match parse_chat_messages_until(&root, vision_enabled, disconnected) {
         Ok(m) => m,
-        Err(err) => return anthropic_invalid_error(&err),
+        Err(err) => return image_error_anthropic(&err),
     };
     drop(root);
     let encoded = match encoding1214::encode_normalized(&msgs, thinking_on, effort) {
@@ -5720,16 +5729,7 @@ fn handle_parsed_anthropic_messages<B: EngineBackend>(
 
     let (msgs, mut images) = match parse_chat_messages_until(&root, backend.vision_enabled(), disconnected) {
         Ok(m) => m,
-        Err(err) => {
-            if err.contains("vision host memory budget exceeded") {
-                let msg = format!(
-                    r#"{{"type":"error","error":{{"type":"overloaded_error","message":"{}"}}}}"#,
-                    json_escape(&err)
-                );
-                return http_json_error("529 Overloaded", &msg);
-            }
-            return anthropic_invalid_error(&err);
-        }
+        Err(err) => return image_error_anthropic(&err),
     };
     drop(root);
     let encoded = match encoding1214::encode_normalized(&msgs, thinking_on, effort) {
@@ -6503,16 +6503,7 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
     let (msgs, mut images) = match parse_chat_messages_until(&root, backend.vision_enabled(), disconnected) {
         Ok(m) => m,
         Err(err) => {
-            let resp = if err.contains("vision host memory budget exceeded") {
-                let msg = format!(
-                    r#"{{"type":"error","error":{{"type":"overloaded_error","message":"{}"}}}}"#,
-                    json_escape(&err)
-                );
-                http_json_error("529 Overloaded", &msg)
-            } else {
-                anthropic_invalid_error(&err)
-            };
-            let _ = tcp.write_all(resp.as_bytes());
+            let _ = tcp.write_all(image_error_anthropic(&err).as_bytes());
             return;
         }
     };
@@ -12235,6 +12226,106 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         // Encoder jobs run first and give the memory back: one next to 75 cached images, then 75 next to a cached one.
         assert_eq!(compare(1..77, 0, Some(&mut encode)), Ok(()));
         assert_eq!(compare(76..152, 0, Some(&mut encode)), Ok(()));
+    }
+
+    /// Many requests that wait, each with the file of an image that the server has seen before: together they stay below the
+    /// limit, the others get a 503 or 529, and every way out gives the memory back.
+    #[test]
+    fn files_of_waiting_requests_share_one_limit() {
+        if std::env::var_os("OWN_TEST_PROCESS").is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::files_of_waiting_requests_share_one_limit"]).env("OWN_TEST_PROCESS", "1").output().unwrap();
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        const MIB: usize = 1 << 20;
+        // An image makes every step take 50 ms, so the answer below runs until it is dropped.
+        let (engine, driver) = vision_async_driver(ffi::MockVision { unit_us: 40_000, sleep_us: 50_000, ..Default::default() });
+        let cache = vision_cache::global();
+        // Two images of 8 MiB each that are known, but not cached.
+        let fill = 8 * MIB - vision::decode_base64(&tiny_valid_png_base64()).unwrap().len();
+        let urls = ["a", "b"].map(|c| tagged_png_url(&c.repeat(fill)));
+        let files = [0, 1].map(|i| vision::parse_data_image_url(&urls[i]).unwrap());
+        for raw in &files {
+            let grid = vision_cache::Grid { n_vit_h: 39, n_vit_w: 39, n_llm_h: 13, n_llm_w: 13, span_tokens: 184 };
+            cache.admit(cache.source_id(raw), grid, None);
+        }
+        let known = |i: usize| vision::resolve_image(files[i].clone(), cache);
+        let ask = |id: u64, prompt: Vec<i32>, mut img: vision::PreparedImage, gone: &dyn Fn() -> bool| {
+            img.span_start = 2;
+            let opts = ffi::Ds41SubmitOpts::default();
+            read_all(&driver.submit_vl_with_prefix_opts_wait(&short_req(id, 3), prompt, vec![img], opts, None, LONG, gone)?.0)
+        };
+        let mut prompt = vec![0, 10];
+        prompt.extend(std::iter::repeat_n(encoding1214::IMAGE_TOKEN_ID, 184));
+        prompt.extend([20, 30]);
+
+        let (stop, gone) = (AtomicBool::new(false), AtomicUsize::new(0));
+        let (waiting, refused) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
+        std::thread::scope(|s| {
+            let image = s.spawn(|| image_request(&driver, 1, "limit", LONG, &|| stop.load(Ordering::Acquire)));
+            wait_for("the image runs", || engine.vision_poll(1, &mut []).is_ok());
+            let endless = ffi::Ds41SubmitOpts { ignore_eos: 1, ..Default::default() };
+            let answer = driver.submit_request_ex(&short_req(2, 100_000), vec![0, 42], endless).unwrap();
+            let scoring = s.spawn(|| driver.eval_prompt_logprobs(vec![10, 20], false, LONG, &|| false).is_ok());
+            wait_for("scoring waits", || !driver.inbox.inbox.lock().unwrap().prompt_logprobs.is_empty());
+            // 40 requests with 8 MiB each: 32 wait for their place, 8 are refused.
+            let requests: Vec<_> = (0..40).map(|i| {
+                let (known, ask, prompt, waiting, refused, gone) = (&known, &ask, prompt.clone(), &waiting, &refused, &gone);
+                s.spawn(move || match known(0) {
+                    Ok(img) => {
+                        let place = waiting.fetch_add(1, Ordering::AcqRel);
+                        Some(ask(10 + i, prompt, img, &|| place < gone.load(Ordering::Acquire)))
+                    }
+                    Err(e) => { refused.lock().unwrap().push(e); None }
+                })
+            }).collect();
+            wait_for("all have asked", || waiting.load(Ordering::Acquire) + refused.lock().unwrap().len() == 40);
+            assert_eq!((vision::kept_file_bytes(), refused.lock().unwrap().len()), (256 * MIB, 8));
+            // Ten clients hang up.
+            gone.store(10, Ordering::Release);
+            wait_for("ten files are given back", || vision::kept_file_bytes() == 176 * MIB);
+            assert!(!scoring.is_finished());
+            // The others get their answer, or the error of a server without a free place.
+            stop.store(true, Ordering::Release);
+            drop(answer);
+            assert!(scoring.join().unwrap() && image.join().unwrap().is_err());
+            engine.mock_vision_async(&ffi::MockVision::default());
+            let ends: Vec<_> = requests.into_iter().filter_map(|r| r.join().unwrap()).collect();
+            let count = |ok: fn(&Result<usize, GenerationError>) -> bool| ends.iter().filter(|r| ok(r)).count();
+            assert_eq!(count(|r| matches!(r, Err(GenerationError::Disconnected))), 10);
+            let (answers, full) = (count(|r| matches!(r, Ok(3))), count(|r| matches!(r, Err(GenerationError::EngineError(ffi::DS41_ERR_ADMISSION)))));
+            assert!(answers > 0 && answers + full == 22, "{answers} {full}");
+        });
+        assert_eq!(vision::kept_file_bytes(), 0);
+        // An error of the engine: no place for the image in the prompt.
+        let img = known(1).unwrap();
+        assert_eq!(vision::kept_file_bytes(), 8 * MIB);
+        assert!(ask(100, vec![0, 10], img, &|| false).is_err());
+        assert_eq!(vision::kept_file_bytes(), 0);
+
+        // The answers over HTTP.
+        let image = &urls[1];
+        let body = format!(r#"{{"model":"deepseek-v4.1-flash-1214","max_tokens":1,"messages":[{{"role":"user","content":[{{"type":"image_url","image_url":{{"url":"{image}"}}}}]}}]}}"#);
+        let input = format!(r#"{{"model":"deepseek-v4.1-flash-1214","max_output_tokens":16,"input":[{{"role":"user","content":[{{"type":"input_image","image_url":"{image}"}}]}}]}}"#);
+        let responses = format!("POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{input}", input.len());
+        let tok = default_fallback_tokenizer();
+        let store = response_store::ResponseStore::new(response_store::StoreLimits { max_responses: 0, max_bytes: 0, ttl: None });
+        let all = || {
+            let mut out = Vec::new();
+            assert!(responses::serve(&driver, tok, &store, false, responses.clone(), &mut out, &|| false).is_none());
+            [handle_chat_completions(&driver, tok, &body, &|| false), handle_anthropic_messages(&driver, tok, &body, &|| false),
+             handle_anthropic_count_tokens(tok, &body, true, &|| false), String::from_utf8(out).unwrap()]
+        };
+        let others: Vec<_> = (0..32).map(|_| known(1).unwrap()).collect();
+        for (r, code) in all().iter().zip(["503", "529", "529", "503"]) {
+            assert!(r.starts_with(&format!("HTTP/1.1 {code} ")), "{code}: {r}");
+            assert!(r.contains("the images of waiting requests hold 256 MiB, this one needs 8 MiB, the limit is 256 MiB now"), "{r}");
+        }
+        drop(others);
+        for r in all() { assert!(r.starts_with("HTTP/1.1 200 "), "{r}"); }
+        assert_eq!(vision::kept_file_bytes(), 0);
+        driver.shutdown();
     }
 
     /// Nobody waits for the answer any more: the images that are left are not decoded.
