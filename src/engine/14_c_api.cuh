@@ -678,7 +678,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             // The scratch buffers get room for the chunks of the long rule. DS41_PREFIX_RESUME=1 needs full chunks, and so do
             // the pairs of DS41_TP2_PREFILL_LAYER_MAJOR.
             int32_t long_rows = ds41::prefill_long_rows(std::getenv("DS41_PREFILL_LONG_ROWS"), static_cast<int>(cfg->world_size), env_chunk);
-            if (long_rows > fcfg.max_model_len || !eng->tp4_weights.nvme_offload_active() ||
+            if (long_rows > fcfg.max_model_len || eng->tp4_weights.tp2_experts_bin_path().empty() ||
                 eng->prefix_resume_level == ds41::prefix_resume::kLevelStrict || ds41::parse_bool_with_default(std::getenv("DS41_TP2_PREFILL_LAYER_MAJOR"), false)) {
                 long_rows = 0;
             }
