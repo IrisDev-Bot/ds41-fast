@@ -756,12 +756,10 @@ bool Ds41Tp4Runtime::forward_tokens(
     gin.cuda_graph_enabled    = cuda_graph_enabled_; // init has applied DS41_TP2_CUDA_GRAPH
     if (nvme_offload_active_ && !gin.is_prefill) {
         ++tp2_step_id_;
+        tp2_new_chat_.end();
     }
     // The second half of a 32K pair was counted with the pair.
-    if (tp2_seeds_from(M) && !tp2_lm_l20_handoff) {
-        tp2_prefill_hist_.begin_chunk(slot_ids[0], positions[0], slot_ids[M - 1], positions[M - 1],
-                                      static_cast<uint64_t>(M));
-    }
+    if (!tp2_lm_l20_handoff) tp2_begin_seed_chunk(slot_ids, positions, M);
     gin.world_size            = weights_->world_size();
     gin.ring_direct_active    = comm_.is_graph_capturable;
     gin.ring_max_elems        = comm_.graph_max_allreduce_elems;
@@ -4611,10 +4609,7 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
                 }
             }
 
-            if (tp2_seeds_from(M_pair)) {
-                tp2_prefill_hist_.begin_chunk(slot_ids[0], positions[0], slot_ids[M_pair - 1], positions[M_pair - 1],
-                                              static_cast<uint64_t>(M_pair));
-            }
+            tp2_begin_seed_chunk(slot_ids, positions, M_pair);
 
             constexpr int kS = 2;
             const int sub_off[kS]       = {0, M1};

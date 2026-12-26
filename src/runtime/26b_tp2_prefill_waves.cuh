@@ -402,6 +402,14 @@ bool Ds41Tp4Runtime::tp2_seeds_from(int rows) const noexcept {
                                           (forward_is_prefill_ && rows >= tp2_prefill_seed_rows_));
 }
 
+// Before a prefill chunk whose sweeps may keep experts: their counts, and whether a new conversation starts.
+void Ds41Tp4Runtime::tp2_begin_seed_chunk(const int32_t* slot_ids, const int32_t* positions, int rows) noexcept {
+    if (!tp2_seeds_from(rows)) return;
+    const bool fresh = tp2_prefill_hist_.begin_chunk(slot_ids[0], positions[0], slot_ids[rows - 1], positions[rows - 1],
+                                                     static_cast<uint64_t>(rows));
+    tp2_new_chat_.begin_chunk(fresh, positions[0], tp2_alone_);
+}
+
 // Makes a planned expert resident, from the slot `src` that a wave has just used. Runs behind the compute of that wave
 // and before the event that frees the slot.
 bool Ds41Tp4Runtime::tp2_admit_seed(const ds41::tp2::PrefillAdmitEntry& seed, const uint8_t* src, int bank,
@@ -757,7 +765,8 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
     tp2_trace('C', layer, static_cast<int>(plan.waves.size()), rows, plan.total_active_cold, false);
     if (tp2_wave_trace_) {
         std::string& t = tp2_wave_trace_->text;
-        t += "{\"k\":\"X\",\"L\":" + std::to_string(layer) + ",\"M\":" + std::to_string(rows) + ",\"res\":\"";
+        t += "{\"k\":\"X\",\"L\":" + std::to_string(layer) + ",\"M\":" + std::to_string(rows) +
+             ",\"new_chat\":" + (tp2_new_chat_.active() ? "1" : "0") + ",\"res\":\"";
         for (int e = 0; e < kNumRoutedExperts; ++e) t += resident[static_cast<size_t>(e)] ? '1' : '0';
         t += "\",\"pairs\":[";
         std::array<int, kNumRoutedExperts> pairs{};
@@ -778,7 +787,8 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
             tp2_prefill_hist_.record_csr(l, chunks[s].active_exp.data(), chunks[s].expert_offs.data(), chunks[s].n_act);
         }
         const ds41::tp2::PrefillSweepOrder order{active.data(), plan.wave_of_eid.data()};
-        tp2_proxy_.plan_prefill_seeds(l, tp2_prefill_hist_, tp2_prefill_seed_max_, order, seeds);
+        tp2_proxy_.plan_prefill_seeds(l, tp2_prefill_hist_, tp2_prefill_seed_max_, order, seeds, tp2_new_chat_.active(),
+                                      tp2_new_chat_.take_first(l));
         // In the order of the planned waves, which is the same on both ranks, whatever waves run in the end.
         std::stable_sort(seeds.begin(), seeds.end(), [&](const auto& a, const auto& b) noexcept {
             return plan.wave_of_eid[a.expert_id] < plan.wave_of_eid[b.expert_id];

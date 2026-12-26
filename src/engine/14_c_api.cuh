@@ -4979,6 +4979,7 @@ ds41_status_t ds41_engine_step_early(
         if (engine->nvme_kv) engine->nvme_kv->writer.note_activity();
         ds41_status_t st = DS41_ERR_INTERNAL;
         try {
+            engine->tp4_runtime.tp2_set_alone(engine->reqs.size() == 1u);
             st = step_locked(engine, produced);
         } catch (const std::bad_alloc&) {
             if (engine_has_terminal_fault(engine) || engine->cluster.is_active() ||

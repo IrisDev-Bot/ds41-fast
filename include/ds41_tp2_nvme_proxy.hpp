@@ -655,12 +655,15 @@ public:
 
     // DS41_TP2_PREFILL_SEED: the experts that a prefill sweep of `layer` should keep. Under the lock, because the
     // proxy counts the last decode step after it has reported that step as done (Tp2LayerDirectory::settle_step).
+    // DS41_TP2_NEW_CHAT: `new_chat` for every sweep of a new conversation's prompt, `first` for the first one of the layer.
     void plan_prefill_seeds(uint32_t layer, const PrefillRoutingHistogram& hist, uint32_t max_admit,
-                            const PrefillSweepOrder& order, std::vector<PrefillAdmitEntry>& out) {
+                            const PrefillSweepOrder& order, std::vector<PrefillAdmitEntry>& out,
+                            bool new_chat = false, bool first = false) {
         std::lock_guard<std::mutex> lk(io_mu_);
         if (!initialized_ || layer >= kNumLayers) return;
         cache_->settle_step(layer);
-        (void)cache_->layer(layer).plan_post_prefill_admit(hist, max_admit, out, &order);
+        if (new_chat && first) cache_->layer_mut(layer).begin_new_chat();
+        (void)cache_->layer(layer).plan_post_prefill_admit(hist, max_admit, out, &order, new_chat);
     }
 
     // DS41_TP2_IDLE_LOAD. The caller has waited for all decode requests.
