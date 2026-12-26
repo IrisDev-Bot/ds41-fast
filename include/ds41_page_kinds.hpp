@@ -35,9 +35,9 @@ inline constexpr size_t kSparePages = 512u;
 // So they are taken only if this much more is free. The expert slots behind them need far more anyway.
 inline constexpr uint64_t kStartMiB = 8192u;
 
-// DS41_PAGE_KINDS. 2: the dense weights and the matrices of the draft model. 1, the default with one and two nodes: the experts
-// of each layer, too, which are slots with one and two nodes and in the slab of the weights with more. 0: off, but the log tells
-// how fast the memory of the weights and experts reads. Unset with more nodes: off, without that.
+// DS41_PAGE_KINDS. 2: the dense weights and the matrices of the draft model. 1, the default with one to three nodes: the
+// experts of each layer, too, which are slots with one and two nodes and in the slab of the weights with more. 0: off, but the
+// log tells how fast the memory of the weights and experts reads. Unset with four nodes: off, without that.
 struct Switch {
     int value = -1;
     bool weights() const noexcept { return value == 1 || value == 2; }
@@ -45,7 +45,7 @@ struct Switch {
     bool speeds() const noexcept { return value >= 0; }
 };
 inline Switch switch_of(const char* env, int world_size) noexcept {
-    return {env ? std::atoi(env) : world_size <= 2 ? 1 : -1};
+    return {env ? std::atoi(env) : world_size <= 3 ? 1 : -1};
 }
 inline Switch switch_from_env(int world_size) noexcept { return switch_of(std::getenv("DS41_PAGE_KINDS"), world_size); }
 
