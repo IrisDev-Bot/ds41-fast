@@ -300,6 +300,7 @@ struct Model {
 // The product's packer, which gets one block with a wrong bit in the last raw byte.
 struct Broken final : one::Packer {
     int left; // so many blocks are good
+    int drops[2][one::kKinds] = {}; // first halves that went back
     Broken(one::HostStore& s_, one::Unpacker& u, int good) : one::Packer(s_, u), left(good) {}
     bool packed(int L, z2b::Z2bMatrixKind k, uint64_t at, const z2b::Z2bView& v, const uint8_t* raw, cudaStream_t st) noexcept override {
         if (left-- == 0) {
@@ -310,6 +311,10 @@ struct Broken final : one::Packer {
             GPU(cudaMemsetAsync(last, x ^ 1u, 1u, st));
         }
         return one::Packer::packed(L, k, at, v, raw, st);
+    }
+    void dropped(int L, z2b::Z2bMatrixKind k, const void* blob) noexcept override {
+        for (int i = 0; i < one::kKinds; ++i) drops[L][i] += one::kMatrixKind[i] == k;
+        one::Packer::dropped(L, k, blob);
     }
 };
 // One start of layers 0 and 1, from the loader's sink to the last raw matrix.
@@ -323,6 +328,7 @@ struct Start {
     uint64_t            raw = 0u;
     uint32_t            packed = 0u;
     bool                ok = false;
+    int                 drops[2][one::kKinds];
     const Four*         of[2];
     static const Matrix& matrix(const Four& f, int k) { return k == one::kWqB ? f.qb : k == one::kWoA ? f.oa : k == one::kWoB ? f.ob : f.w2; }
     static Fp8WeightView& view(LayerWeights& l, int k) { return k == one::kWqB ? l.wq_b : k == one::kWoA ? l.wo_a : k == one::kWoB ? l.wo_b : l.shared_w2; }
@@ -358,6 +364,7 @@ struct Start {
         struct { int start_layer = 0, end_layer = 2; } cfg;
         ok = zb.init_from_runtime_weights(m, cfg, H, kIndexHeads * kIndexHeadDim, Q, [](int) noexcept { return false; }, s, z, &packer);
         packed = packer.matrices;
+        std::memcpy(drops, packer.drops, sizeof(drops));
         if (ok) GPU(one::place_rest(store, u, owned, ids, raw));
     }
     ~Start() { for (void* p : owned) cudaFree(p); }
@@ -412,6 +419,7 @@ void start(const Four& a, const Four& b) {
         check(t.ok, "one half does not pack, and the start fails", k);
         if (!t.ok) continue;
         check(t.kind_of_memory(0, k) == 0, "the matrix with one half that packs is not raw", k);
+        check(t.drops[0][k] == 1, "the half that packed did not go back", t.drops[0][k]);
         uint64_t raw = 0u, small = 0u;
         uint32_t packed = 0u;
         for (int i = 0; i < 8; ++i) {
@@ -441,7 +449,7 @@ int run(int argc, char** argv) {
     }
     FILE* f = file && copies >= 2 ? std::fopen(file, "rb") : nullptr;
     if (!f) { std::fprintf(stderr, "--weights <dense8.bin> [--copies 2..8]\n"); return 3; }
-    GPU(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+    GPU(cudaStreamCreateWithFlags(&s, cudaStreamDefault)); // as the runtime has it: waits for the copies of cudaMemcpy
     Four whole{{64 * kHeadDim, Q}, {8 * OR, GK}, {H, 8 * OR}, {H, kMoeInterSize}};
     Four half{{32 * kHeadDim, Q}, {4 * OR, GK}, {H, 4 * OR}, {H, kMoeInterSize / 2}};
     const auto cut = [](Four& h, const Four& w, int n) { // the half of node n

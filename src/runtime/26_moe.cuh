@@ -1396,7 +1396,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             }
             if ((serr = cudaGetLastError()) != cudaSuccess) return serr;
             tp2_trace_stage(PfStage::SharedW1W3, layer_id);
-            if (dense_one_ && force_prefill_kernels && !sp_active && M <= ds41::dense_one::kPackedPrefillRows &&
+            if (dense_one_ && z2b_bridge_ && force_prefill_kernels && !sp_active && M <= ds41::dense_one::kPackedPrefillRows &&
                 z2b_bridge_->try_launch_shared_w2(layer_id, d_shared_act_fp8_, d_shared_act_sc_, d_shared_out_, M, H, I_shared, sh_stream,
                                                   {}, /*enable_pdl=*/false, ds41::decode_fused::decode_tide_enabled())) {
                 return cudaGetLastError();
