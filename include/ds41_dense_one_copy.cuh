@@ -218,7 +218,7 @@ public:
             if (p.unpacked) (void)cudaEventDestroy(p.unpacked);
             if (p.read) (void)cudaEventDestroy(p.read);
         }
-        if (buffer_) (void)cudaFree(buffer_);
+        close();
     }
     cudaError_t init(const Layout& layout) {
         layout_ = layout;
@@ -228,6 +228,12 @@ public:
             if (st == cudaSuccess) st = cudaEventCreateWithFlags(&p.read, cudaEventDisableTiming);
         }
         return st;
+    }
+    // Nothing is packed, so nothing will be unpacked.
+    void close() noexcept {
+        if (buffer_) (void)cudaFree(buffer_);
+        buffer_ = nullptr;
+        layout_ = {};
     }
     uint8_t*      place(int kind) const noexcept { return buffer_ + layout_.at[static_cast<size_t>(kind)]; }
     uint64_t      bytes() const noexcept { return layout_.bytes; }
@@ -309,6 +315,9 @@ public:
         (void)gpu_.blobs.open(bytes, 2u * kNumLayers * kKinds);
         return cudaMalloc(&count_, sizeof(uint32_t));
     }
+    // May the start go on? `some` is the bridge's answer. Without an error nothing was worth packing, or there is too little
+    // memory for it. Then all matrices stay raw.
+    bool right(bool some, bool error) const noexcept { return some ? matrices != 0u : !error && matrices == 0u; }
     void* room(int layer, size_t bytes) noexcept override { return gpu_.blobs.next(layer, bytes); }
     void  dropped(int layer, z2b::Z2bMatrixKind kind, const void* blob) noexcept override {
         gpu_.packed[static_cast<size_t>(layer)][static_cast<size_t>(kind_of(kind))] = {};

@@ -2553,6 +2553,9 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     tp2_decode_active_flag_      = false;
     tp2_residency_digest_u64_    = 0ULL;
     tp2_step_id_                 = 1ULL;
+    tp2_promo_in_wait_           = 0; // both also for a runtime that starts again with more nodes and returns below
+    tp2_engram_in_wait_          = 0;
+    tp2_pass_open_               = false;
     tp1_lm_subs_                 = 0;
     share_max_parts_             = 0;
     tp2_carveout_resident_bytes_ = 0ULL;
@@ -2722,7 +2725,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         const uint64_t auto_headroom_mib = tp2_stage_a::auto_headroom_mib(weights_->world_size()) -
             (engram_.startup_spare_bytes ? uint64_t{engram_.startup_spare_bytes(cfg_.max_batch_tokens)} >> 20 : 0ULL);
         // Not more than the checks below, which see MemAvailable alone, let pass.
-        const uint64_t unseen_mib = std::min<uint64_t>(dense_free_mib(), auto_headroom_mib > min_free_ram_mib_ ? auto_headroom_mib - min_free_ram_mib_ : 0ULL);
+        const uint64_t unseen_mib = std::min<uint64_t>(dense_free_mib(avail_mib), auto_headroom_mib > min_free_ram_mib_ ? auto_headroom_mib - min_free_ram_mib_ : 0ULL);
         const tp2_stage_a::AutoSlotBudget own_budget{
             avail_mib + unseen_mib, min_free_ram_mib_, aux_tp2_bytes,
             is_mode_a ? tp2_display_carveout_.remaining_bytes() : 0ULL, resident_slot_bytes,

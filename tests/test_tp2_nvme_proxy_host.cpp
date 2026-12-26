@@ -743,11 +743,44 @@ void test_suite_6_start_eids_async_and_overflow_staging() {
         }
         PROXY_CHECK(saw_buf0 && saw_buf2 && saw_buf3);
 
+        // The line for the log after a fault. The nine misses above were news to the cache. Nobody has made the copies of the
+        // four that it took, so the GPU misses them again, and this time the cache has them: nothing is read, the records in
+        // the doorbell stay the old ones, and the line names all four.
+        const auto report = [&](bool inspect, size_t bytes = 512u) {
+            { std::lock_guard<std::mutex> lk(proxy.io_mutex()); } // the proxy has ended the request
+            std::vector<char> line(bytes);
+            proxy.fault_report(6u, inspect, line.data(), line.size());
+            return std::string(line.data());
+        };
+        const auto ends_with = [](const std::string& s, const std::string& end) {
+            return s.size() >= end.size() && s.compare(s.size() - end.size(), end.size(), end) == 0;
+        };
+        const std::string seq1 = std::to_string(db.load_req_seq_acquire());
+        PROXY_CHECK(ends_with(report(true), " lookup: seq=" + seq1 + " layer=16 gpu_missed=9 of_these_in_cache=none"));
+        PROXY_CHECK(report(true).find("offload fault: proxy_word=0 proxy_code=0 gpu_word=6 req_seq=" + seq1 + " w13_done_seq=") == 0u);
+        PROXY_CHECK(proxy.submit_and_wait_layer(16u, misses9, 4u, 2u, DOORBELL_FLAG_NONE, /*execute_mode_a_promotions=*/false));
+        PROXY_CHECK(db.out_num_promotions == kDemandSlots && !proxy.is_faulted());
+        std::string all_four = " lookup: seq=" + std::to_string(db.load_req_seq_acquire()) + " layer=16 gpu_missed=4 of_these_in_cache=";
+        for (uint32_t i = 0u; i < 4u; ++i) all_four += (i ? "," : "") + std::to_string(misses9[i]);
+        PROXY_CHECK(ends_with(report(true), all_four));
+        PROXY_CHECK(ends_with(report(false), " lookup=not read") && report(true, 20u) == report(true).substr(0u, 19u));
+        {
+            std::string busy;
+            std::lock_guard<std::mutex> lk(proxy.io_mutex());
+            std::thread([&] {
+                char line[512];
+                proxy.fault_report(0u, true, line, sizeof(line));
+                busy = line;
+            }).join();
+            PROXY_CHECK(ends_with(busy, " lookup=busy"));
+        }
+
         // Over-capacity (> demand + overflow = 12) must still fail closed with OverCap!
         uint16_t misses13[13]{};
         for (uint32_t i = 0u; i < 13u; ++i) misses13[i] = static_cast<uint16_t>(cold0 + 10u + i);
         PROXY_CHECK(!proxy.submit_and_wait_layer(16u, misses13, 13u, 2u, DOORBELL_FLAG_NONE));
         PROXY_CHECK(proxy.fault_code() == NvmeFaultCode::OverCap);
+        PROXY_CHECK(report(true).find(" proxy_code=" + std::to_string(static_cast<uint32_t>(NvmeFaultCode::OverCap)) + " ") != std::string::npos);
 
         proxy.stop();
     }

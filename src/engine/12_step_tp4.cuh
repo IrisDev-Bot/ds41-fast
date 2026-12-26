@@ -604,7 +604,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     const bool slice_bookkeeping = slice_policy || slice.cfg.force_mask != 0u || slice.active();
     // DS41_DECODE_SHARE: on one rank the only reason to look at the running answers here.
     const bool share_on = slice.share.on() && slice.cfg.force_mask == 0u;
-    const ds41::PrefillOrder pf_order = prefill_order_of(engine);
+    ds41::PrefillOrder pf_order = prefill_order_of(engine);
     const bool policy_counts = (slice_bookkeeping && (slice_policy || !share_on)) ||
         (engine->paired_32k_ready && engine->tp4_runtime.paired_32k_enabled());
     auto count_decoders = [&]() {
@@ -749,6 +749,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     const auto prefill_t0 = SliceClock::now();
     if (vision_step) {
         hold_prefill = true; // and slice.held stays: this is not one of the decode-only steps it counts
+        pf_order.no_turn = true;
         // First tokens of exact prefix hits must not wait for the slice.
         publish_early_locked(engine, produced);
         // Rank 0 only: the workers wait for the next command, as between any two steps.
@@ -1610,7 +1611,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         is_final_prefill_chunk,
                         cur_vis_class_pre,
                         r.grammar.active(),
-                        force_prefill_class,
+                        // A replay has no prefill end on the other nodes, so their draft tables would not be primed.
+                        force_prefill_class || engine->tp4_runtime.hfd_enabled(),
                         slice.active(),
                         engine->batch_invariant_exact
                     },

@@ -134,6 +134,22 @@ inline Id id_of(std::string_view name) noexcept {
 }
 inline Id id_of(const pack::TensorEntry& e) noexcept { return id_of(std::string_view(e.name, strnlen(e.name, sizeof(e.name)))); }
 
+// What the packing has freed and MemAvailable does not show yet, because it is in the lists that the kernel keeps for each CPU.
+// All numbers in MiB, 0: not read. At most what was missing right after the packing, and what is missing now.
+struct Unseen {
+    uint64_t expect = 0u; // MemAvailable after the packing if it showed everything
+    uint64_t lists  = 0u; // in the lists before the packing
+    uint64_t most   = 0u;
+    static constexpr uint64_t over(uint64_t a, uint64_t b) noexcept { return a > b ? a - b : 0u; }
+    void packed(uint64_t before, uint64_t freed, uint64_t taken, uint64_t after, uint64_t lists_after) noexcept {
+        expect = before == 0u || after == 0u ? 0u : over(before + freed, taken);
+        most   = std::min(over(expect, after), over(lists_after, lists));
+    }
+    uint64_t now(uint64_t available, uint64_t lists_now) const noexcept {
+        return available == 0u ? 0u : std::min({most, over(expect, available), over(lists_now, lists)});
+    }
+};
+
 // Free memory in the lists that the kernel keeps for each CPU. The next allocation can have it, but MemAvailable leaves it
 // out. After the packing that is up to 770 MiB, and it takes minutes until the lists are short again.
 inline uint64_t cpu_list_mib(const char* zoneinfo = "/proc/zoneinfo") noexcept {
@@ -183,6 +199,8 @@ public:
             pack::TensorBlock       b = block_of_ ? block_of_(e, rank_, world_) : pack::TensorBlock{};
             const bool              cut = b.set();
             if (!cut) b = whole;
+            b.of_rows = whole.rows;
+            b.of_cols = whole.cols;
             if (((b.row | b.rows | b.col | b.cols) % 32u) != 0u || b.row + b.rows > whole.rows || b.col + b.cols > whole.cols) return false;
             void* const p = ::mmap(nullptr, static_cast<size_t>(b.rows * b.cols), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
             if (p == MAP_FAILED) return false;

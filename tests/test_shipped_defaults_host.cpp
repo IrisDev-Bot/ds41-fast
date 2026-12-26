@@ -310,8 +310,8 @@ std::vector<Row> table() {
         {"DS41_VISION_ROCE_BCAST", "0", kOptIn, [] { return b(ds41::vision_roce::env_vision_roce_bcast()); }},
         {"DS41_RING4_VISION_ROCE", "1", kOn, [] { return b(ds41::vision_roce::env_ring4_vision_roce()); }},
         {"DS41_TP3_VISION_ROCE", "1", kOn, [] { return b(ds41::vision_roce::env_tp3_vision_roce()); }},
-        {"DS41_OFFLOAD_EMBED", "0", kOptIn, [] {
-             return b(ds41::embed_offload::decide(4, std::getenv("DS41_OFFLOAD_EMBED"), false).offload);
+        {"DS41_OFFLOAD_EMBED", "1", kOn, [] {
+             return b(ds41::embed_offload::decide(2, std::getenv("DS41_OFFLOAD_EMBED"), false).offload);
          }},
         {"DS41_DENSE_ONE_COPY", "1", kOn, [] {
             // On at one and two nodes.
@@ -515,7 +515,10 @@ std::vector<Row> table() {
         {"DS41_TP2_PROMO_STREAM", "1", kOn, [] { return up_to_two_nodes([](int w) { return ds41::tp2_split_moe::promo_stream_on(true, w, std::getenv("DS41_TP2_PROMO_STREAM")); }); }},
         {"DS41_TP2_COLD_BESIDE", "1", kOn, [] { return up_to_two_nodes([](int w) { return ds41::tp2_split_moe::cold_beside_on(true, w, std::getenv("DS41_TP2_COLD_BESIDE")); }); }},
         {"DS41_TP2_PROMO_IN_WAIT", "0", kOptIn, [] { return n(ds41::tp2_split_moe::promo_in_wait_level(true, true, std::getenv("DS41_TP2_PROMO_IN_WAIT"))); }},
-        {"DS41_TP2_ENGRAM_IN_WAIT", "0", kOptIn, [] { return n(ds41::early_work::engram_in_wait_level(1, ds41::early_work::kAll, std::getenv("DS41_TP2_ENGRAM_IN_WAIT"))); }},
+        {"DS41_TP2_ENGRAM_IN_WAIT", "2", kOn, [] {
+             // On at one node only.
+             const auto level = [](int w) { return ds41::early_work::engram_in_wait_level(w, ds41::early_work::kAll, std::getenv("DS41_TP2_ENGRAM_IN_WAIT")); };
+             return level(2) == 0 && level(3) == 0 && level(4) == 0 ? n(level(1)) : std::string("on at more than one node"); }},
         {"DS41_TP2_COMBINE_TX", "1", kOn, [] { return only_at_two_nodes([](int w) { return ds41::tp2_split_moe::combine_tx_on(w, std::getenv("DS41_TP2_COMBINE_TX")); }); }},
         {"DS41_TP2_LOOKAHEAD_MAX", "4", kValue, [] { return n(ds41::tp2::resolve_lookahead_max(std::getenv("DS41_TP2_LOOKAHEAD_MAX"), /*is_mode_a=*/true, /*world_size=*/2)); }},
         {"DS41_TP1_LAYER_MAJOR", "1", kOn, [] {

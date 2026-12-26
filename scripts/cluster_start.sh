@@ -984,6 +984,8 @@ RUN_ENV+=(${ENV_WORDS[@]+"${ENV_WORDS[@]}"})
 setsid env -u DS41_CUDA_LIB_DIR -u DS41_VISION_PACK "${RUN_ENV[@]}" "$BIN" --lib "$LIB" --rank "$RANK" --world-size "$WORLD_SIZE" --pack "$PACK_DIR/rank$RANK.ds41" --max-slots "$MAX_SLOTS" ${NET_ARGS[@]+"${NET_ARGS[@]}"} ${EXTRA_TOK[@]+"${EXTRA_TOK[@]}"} ${EXTRA_VIS[@]+"${EXTRA_VIS[@]}"} ${EXTRA_GLP[@]+"${EXTRA_GLP[@]}"} "$@" >>"$LOG" 2>&1 </dev/null 9>&- &
 PID=$!
 START="$(proc_start "$PID")" || fail "rank $RANK exited immediately: $(tail -n 5 "$LOG" | tr "\n" "|")"
+# Before anything can wait or fail: without this file the stop script would not find the server.
+write_pidfile "$PID_FILE" "$PID" "$START" "$GEN_ID" "$BIN" || { [ "$(proc_start "$PID" || true)" = "$START" ] && kill -KILL "$PID" 2>/dev/null; fail "cannot write $PID_FILE"; }
 end=$((SECONDS + 10)); ok=0
 while [ "$(proc_start "$PID" || true)" = "$START" ]; do
   if [ "$(proc_arg0 "$PID")" = "$BIN" ]; then ok=1; break; fi
@@ -992,9 +994,9 @@ while [ "$(proc_start "$PID" || true)" = "$START" ]; do
 done
 if [ "$ok" != 1 ]; then
   [ "$(proc_start "$PID" || true)" = "$START" ] && kill -KILL "$PID" 2>/dev/null
+  unlink_owned_pidfile "$PID_FILE" "$PID" "$START" "$GEN_ID" "$BIN"
   fail "rank $RANK did not start (pid $PID): $(tail -n 5 "$LOG" | tr "\n" "|")"
 fi
-write_pidfile "$PID_FILE" "$PID" "$START" "$GEN_ID" "$BIN" || { same_proc "$PID" "$START" "$BIN" && kill -KILL "$PID" 2>/dev/null; fail "cannot write $PID_FILE"; }
 setsid bash -c "$WD_BODY" "$WD_TAG" "$PID" "$START" "$FLOOR_MIB" "$LOG" >/dev/null 2>&1 </dev/null 9>&- &
 WPID=$!
 WSTART="$(proc_start "$WPID" || true)"

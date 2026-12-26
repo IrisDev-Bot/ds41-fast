@@ -100,6 +100,7 @@ private:
 // One block of a raw row-major tensor, in elements. A vector has one column. rows == 0: the whole tensor.
 struct TensorBlock {
     uint64_t row = 0u, rows = 0u, col = 0u, cols = 0u;
+    uint64_t of_rows = 0u, of_cols = 0u; // the whole tensor, 0: not known
     constexpr bool set() const noexcept { return rows != 0u; }
 };
 
@@ -123,11 +124,12 @@ inline PackedRange copy_block_part(const TensorBlock& b, uint64_t cols, uint64_t
 }
 
 // The scales (one byte per 32 x 32 block, s_rows x s_cols) of block `b` of an FP8 weight. False if `b` does not lie on
-// the grid or outside of `scales`.
+// the grid or outside of `scales`, or if `scales` does not belong to a tensor of this size.
 inline bool cut_block32_scales(const TensorBlock& b, uint64_t s_rows, uint64_t s_cols, std::vector<uint8_t>& scales) {
     const TensorBlock s{b.row / 32u, b.rows / 32u, b.col / 32u, b.cols / 32u};
     if (((b.row | b.rows | b.col | b.cols) % 32u) != 0u || scales.size() != s_rows * s_cols || !s.set() ||
-        s.row + s.rows > s_rows || s.col + s.cols > s_cols) {
+        s.row + s.rows > s_rows || s.col + s.cols > s_cols ||
+        (b.of_cols != 0u && (s_rows * 32u != b.of_rows || s_cols * 32u != b.of_cols))) {
         return false;
     }
     std::vector<uint8_t> out(scales.size());

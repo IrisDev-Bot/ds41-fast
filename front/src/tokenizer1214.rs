@@ -979,6 +979,10 @@ impl BpeTokenizer1214 {
         if vocab.is_empty() {
             return Err("tokenizer.json contained empty vocab".to_string());
         }
+        // Tables with a place for every ID up to the highest one would take any amount of memory.
+        if let Some(id) = vocab.values().chain(special.values()).find(|&id| !(0..crate::VOCAB_SIZE).contains(id)) {
+            return Err(format!("tokenizer.json has token ID {id}, the model has 0 to {}", crate::VOCAB_SIZE - 1));
+        }
         Ok(Self::from_parts(vocab, special, merges))
     }
 

@@ -845,13 +845,59 @@ void test_promotion_stream_joins() {
     }
     // DS41_TP2_PROMO_IN_WAIT: what a layer has held back runs behind the fork, before anything waits for the drive. A buffer
     // that the proxy needs for this very request may hang on it. The last layer leaves nothing.
-    const size_t held = moe.find("if (!tp2_promote_held(/*pass_ends=*/false, err_out)) return false;", fn);
+    const size_t held = moe.find("if (may_hold && !tp2_promote_held(/*pass_ends=*/false, err_out)) return false;", fn);
     CHECK(held != std::string::npos && cold_fork < held && held < moe.find("launch_tp2_decode_phase_b_cold_pipelined(", split) &&
           held < moe.find("launch_tp2_wait_cold(", split));
-    CHECK(moe.find("if (last_layer && !tp2_promote_held(/*pass_ends=*/true, err_out)) return false;", fork) !=
+    CHECK(moe.find("if (may_hold && last_layer && !tp2_promote_held(/*pass_ends=*/true, err_out)) return false;", fork) !=
           std::string::npos);
+    // Whether something is held back only the GPU knows: a replayed graph does it without the host code, and the graph of the
+    // layers behind it may be new. So the copies are always launched, and no variable of the host decides.
+    const size_t held_fn = moe.find("bool Ds41Tp4Runtime::tp2_promote_held(");
+    const std::string held_body = moe.substr(held_fn, moe.find("\n}\n", held_fn) - held_fn);
+    CHECK(held_body.find("if (tp2_promo_in_wait_ == 0) return true;") != std::string::npos);
+    CHECK(held_body.find("return true;") == held_body.rfind("return true;") && held_body.find("return check_cuda(") != std::string::npos);
+    CHECK((moe + layer + fwd + init + read_file_text("include/ds41_tp4_runtime.hpp")).find("tp2_promo_held_") == std::string::npos);
+    // Only a decode pass holds copies back: it always runs to the last layer. A small prefill chunk can end at layer 20, and
+    // one layer called alone is no pass at all.
+    CHECK(moe.find("const bool may_hold = tp2_promo_in_wait_ != 0 && mhc_side_decode_scope_;", fn) < split);
+    CHECK(moe.find("const bool hold       = may_hold && promo_cfg.overlap_on_aux;", fn) != std::string::npos);
+    const auto count_of = [](const std::string& text, const std::string& what) {
+        size_t n = 0u;
+        for (size_t at = text.find(what); at != std::string::npos; at = text.find(what, at + 1u)) ++n;
+        return n;
+    };
+    CHECK(count_of(moe, "!tp2_promote_held(") == 3u); // here twice, and in tp2_finish_broken_pass()
+    CHECK(count_of(layer + fwd + init, "tp2_promote_held(") == 0u);
+    // A pass that broke off is finished by whatever runs next, in front of its first work, and stream_ waits for that.
+    const size_t broken = moe.find("bool Ds41Tp4Runtime::tp2_finish_broken_pass(");
+    CHECK(moe.find("if (!tp2_pass_open_) return true;", broken) < moe.find("if (!tp2_promote_held(/*pass_ends=*/true, err_out) || !join_tp2_promo(err_out)) return false;", broken));
+    const size_t tokens = fwd.find("bool Ds41Tp4Runtime::forward_tokens(");
+    CHECK(fwd.find("if (!tp2_finish_broken_pass(err_out)) return false;", tokens) < fwd.find("tp2_ws_claim(ws_rows, err_out)", tokens));
+    CHECK(layer.find("if (!tp2_finish_broken_pass(err_out) || !tp2_ws_claim(ds41::tp2_ws::kAllRows, err_out)) return false;") != std::string::npos);
+    const size_t paired = fwd.find("bool Ds41Tp4Runtime::forward_tokens_paired_32k(");
+    CHECK(fwd.find("if (!tp2_finish_broken_pass(err_out)) return fail_tp2_lm();", paired) < fwd.find("load_req_seq_acquire()", paired));
+    const size_t opened = fwd.find("tp2_pass_open_ = tp2_promo_in_wait_ != 0;", tokens), closed = fwd.find("tp2_pass_open_ = false;", opened);
+    CHECK(opened < fwd.find("exec_decode_segment(kDecodeGraphSegmentA", tokens) && closed > fwd.find("exec_decode_segment(kDecodeGraphSegmentC", tokens));
+    CHECK(closed > fwd.find("exec_decode_segment(kDecodeGraphSegmentFull", tokens) && count_of(fwd, "tp2_pass_open_ = false;") == 1u);
+    // DS41_TP2_ENGRAM_IN_WAIT=2: the early projection of layer 1 runs beside layer 0 and may start at any time, so its output
+    // is not the one in the arena, and the gate reads the right one (tests/test_scratch_arena_host.cpp has the overlap).
+    const std::string early = read_file_text("src/runtime/37_early_work.cuh"), gates = read_file_text("src/runtime/24_engram_kv_write.cuh");
+    const size_t l1_fn = early.find("bool Ds41Tp4Runtime::run_engram_l1_early(");
+    const std::string l1_body = early.substr(l1_fn, early.find("\n}\n", l1_fn) - l1_fn);
+    CHECK(l1_fn != std::string::npos && l1_body.find("d_engram_kv_l1_, true, M") != std::string::npos && l1_body.find("d_engram_kv_,") == std::string::npos);
+    CHECK(gates.find("launch_gate(d_h4, !ahead ? d_engram_kv_ : bit == 1u ? d_engram_kv_l1_ : d_engram_kv_l14_, M,") != std::string::npos);
+    CHECK(fwd.find("const bool l1_early = in_wait == 2 && d_engram_kv_l1_ != nullptr && cfg_.start_layer == 0;") != std::string::npos);
+    // A step that reads its experts as a prefill does opens no layer, and nobody may wait for one.
+    CHECK(fwd.find("in_wait   = l14_early && nvme_offload_takes_decode_split(M, /*sp_active=*/false, force_prefill_class_active_)") != std::string::npos);
+    // The proxy can open the last layer of the pass before only now, and that is no wait of this pass.
+    CHECK(fwd.find("const uint32_t before = in_wait ? static_cast<uint32_t>(tp2_doorbell_host_->load_req_seq_acquire()) : 0u;") != std::string::npos);
+    // A runtime that starts again with other nodes keeps neither switch.
+    const size_t offload = init.find("bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {");
+    for (const char* reset : {"tp2_promo_in_wait_           = 0;", "tp2_engram_in_wait_          = 0;"}) {
+        CHECK(init.find(reset, offload) < init.find("return ", offload));
+    }
     const size_t quiesce = moe.find("bool Ds41Tp4Runtime::tp2_quiesce_decode(");
-    CHECK(moe.find("if (!tp2_promote_held(/*pass_ends=*/true, err_out)) return false;", quiesce) < moe.find("load_req_seq_acquire()", quiesce));
+    CHECK(moe.find("if (!tp2_finish_broken_pass(err_out)) return false;", quiesce) < moe.find("load_req_seq_acquire()", quiesce));
     CHECK(init.find("(tp2_promo_late_ || tp2_cold_beside_) &&") != std::string::npos);
     // The end of a graph segment and of an eager pass, and their error exits, join s_aux_ through this function.
     const size_t rejoin = layer.find("bool Ds41Tp4Runtime::rejoin_aux_stream_checked(");
