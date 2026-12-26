@@ -255,6 +255,31 @@ int main() {
         CHECK(pk::device_malloc(&plain, size_t{64} << 20));
         CK(cudaFree(plain));
     }
+
+    // Weights and experts of 40 layers in one slab, as with three and four nodes: a piece of 1,000 MiB for the experts of each.
+    {
+        constexpr size_t kHot = (size_t{24} << 20) + 4096u, kExperts = size_t{1000} << 20, kLayer = kHot + kExperts;
+        const uint64_t   was  = free_mib();
+        std::vector<pk::Span> spans;
+        for (int l = 0; l < 40; ++l) {
+            spans.push_back({static_cast<size_t>(l) * kLayer, kHot, l});
+            spans.push_back({static_cast<size_t>(l) * kLayer + kHot, kExperts, l + pk::kBlock});
+        }
+        void* const q = pk::alloc(40u * kLayer, spans, nothing, kKeepMiB, 0).p;
+        go(q != nullptr, "slab with experts");
+        check_bytes(q, 40u * kLayer, d_wrong);
+        std::this_thread::sleep_for(std::chrono::seconds(10)); // the driver still cleans what went back
+        int mixed = 0;
+        for (int l = 0; l < 40; ++l) {
+            const double v = set_speed(pages_of(q, static_cast<size_t>(l) * kLayer / pk::kPageBytes + 1u, kLayer / pk::kPageBytes - 1u));
+            std::printf("%s%.1f", l == 0 ? "weights and experts of each layer, GB/s: " : l % 20 == 0 ? "\n  " : " ", v);
+            mixed += v < 245.0;
+        }
+        std::printf("\n%d layers have both kinds\n", mixed);
+        CHECK(one_kind || mixed <= 2); // the one at the border, and other free memory may get into the first piece
+        pk::release(q);
+        CHECK(free_mib() + 512u > was);
+    }
     CK(cudaFree(d_wrong));
     // At the end, because nothing comes from here any more after it: one call that gives memory back fails after the sorting.
     const uint64_t free_now = free_mib();

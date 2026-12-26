@@ -18,7 +18,7 @@ using namespace ds41::page_kinds;
 constexpr size_t P = kPageBytes;
 
 void test_switch() {
-    const auto is = [](Switch s, bool weights, bool slots, bool speeds) { return s.weights() == weights && s.slots() == slots && s.speeds() == speeds; };
+    const auto is = [](Switch s, bool weights, bool experts, bool speeds) { return s.weights() == weights && s.experts() == experts && s.speeds() == speeds; };
     for (const int world : {1, 2, 3, 4}) {
         CHECK(is(switch_of(nullptr, world), world <= 2, false, world <= 2));
         CHECK(is(switch_of("0", world), false, false, true) && is(switch_of("", world), false, false, true) && is(switch_of("3", world), false, false, true));
@@ -36,6 +36,10 @@ void test_layers_of() {
     // Several parts of one layer in one page count together.
     CHECK((layers_of(P, {{0u, 400u, 1}, {400u, 300u, 2}, {700u, 300u, 2}}) == std::vector<int>{2}));
     CHECK((layers_of(P, {{P - 8u, 100u, 5}}) == std::vector<int>{5})); // a span longer than the slab
+    // Experts keep their mark. Page 1 has more of the experts of layer 3 than of its weights.
+    CHECK((layers_of(4u * P, {{0u, P + 9u, 3}, {P + 9u, 2u * P, 3 + kBlock}, {3u * P + 9u, P, kDraft + kBlock}}) ==
+           std::vector<int>{3, 3 + kBlock, 3 + kBlock, kDraft + kBlock}));
+    CHECK((layers_of(P, {{0u, P, kDraft + 1}}) == std::vector<int>{kCold}) && (layers_of(P, {{0u, P, kBlock + kDraft + 1}}) == std::vector<int>{kCold}));
 }
 
 // Each page goes out once, each layer gets what it asks for, and of one kind if there is enough of it.

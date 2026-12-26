@@ -20,7 +20,7 @@
 namespace ds41::page_kinds {
 namespace {
 
-constexpr double kSortMs     = 4000.0; // 90 GiB take 2.5 s
+constexpr double kSortMs     = 6000.0; // 90 GiB take 2.5 s
 
 std::atomic<int>  g_steps_left{-1};
 std::atomic<bool> g_fail_unmap{false}; // for tests: the next one fails
@@ -198,17 +198,39 @@ void take_cold(Pages& slab, const std::vector<int>& layer, uint64_t keep_free_mi
     }
 }
 
+// One piece for each stretch of experts of a layer. As many sorted pages of its kind go back right before, and the driver hands
+// out first what came back last. Returns how many pages had to be of another kind.
+size_t take_blocks(Pages& slab, const std::vector<int>& layer, Pages& pool, Piles& piles, uint64_t keep_free_mib, std::vector<size_t>& at) {
+    size_t other = 0u;
+    for (size_t p = 0, end = 0; p < layer.size(); p = end) {
+        end = p + 1u;
+        if (layer[p] < kBlock) continue;
+        while (end < layer.size() && layer[end] == layer[p]) ++end;
+        auto& mine = piles.page[piles.kind_for(layer[p] - kBlock)];
+        for (size_t i = p; i < end; ++i) {
+            uint32_t page = 0u;
+            other += mine.empty();
+            if (!piles.pick(layer[p] - kBlock, page)) break; // the rest comes from what was free anyway
+            need(pool.give_back(page), "no way back");
+        }
+        room_for(end - p, 0u, keep_free_mib);
+        need(slab.take((end - p) * kPageBytes), "no memory");
+        at.push_back(p);
+    }
+    return other;
+}
+
 // The weights. Sorts many more pages than it needs, gives each place that decode reads a page of the kind of its layer, keeps
 // pages for `later` bytes for take(), and gives the rest back.
 void build(Pages& slab, const std::vector<int>& layer, const LayerBytes& later, uint64_t keep_free_mib, int rank, Store& s) {
     const auto     start  = std::chrono::steady_clock::now();
     const uint64_t before = free_now();
     LayerBytes wanted = later;
-    size_t     hot = 0u;
-    for (const int l : layer) if (l != kCold) { wanted[static_cast<size_t>(l)] += kPageBytes; ++hot; }
+    size_t     hot = 0u, blocks = 0u;
+    for (const int l : layer) if (l != kCold) { wanted[static_cast<size_t>(l % kBlock)] += kPageBytes; ++(l < kBlock ? hot : blocks); }
     const size_t raw  = pages_for(sum(later)), least = hot + raw;
-    const size_t rest = layer.size() - hot + raw; // taken while the stock is still held
-    const size_t n    = std::max(least, std::min(kPoolPages, room(rest, keep_free_mib)));
+    const size_t rest = layer.size() - hot - blocks + raw; // taken while the stock is still held
+    const size_t n    = std::max(least, blocks != 0u ? room(rest + kSparePages, keep_free_mib) : std::min(kPoolPages, room(rest, keep_free_mib)));
     s.stock.reset();
     auto pool = std::make_unique<Pages>(on_this_gpu());
     page_sort::Report          r;
@@ -219,12 +241,14 @@ void build(Pages& slab, const std::vector<int>& layer, const LayerBytes& later, 
     std::array<unsigned, kLayers + 1> seen{};
     for (size_t p = 0; p < layer.size(); ++p) {
         uint32_t page = 0u;
-        if (layer[p] == kCold) continue;
+        if (layer[p] == kCold || layer[p] >= kBlock) continue;
         need(piles.pick(layer[p], page), "too few pages");
         slab.adopt(*pool, page);
         at.push_back(p);
         seen[static_cast<size_t>(layer[p])] |= kind[page];
     }
+    take_cold(slab, layer, keep_free_mib, at); // first, so that little of the unsorted memory is left for the blocks
+    const size_t          other = take_blocks(slab, layer, *pool, piles, keep_free_mib, at);
     std::array<size_t, 3> keep{};
     for (int l = 0; l < kLayers; ++l) keep[piles.kind_for(l)] += later[static_cast<size_t>(l)];
     size_t stock = 0u;
@@ -233,13 +257,14 @@ void build(Pages& slab, const std::vector<int>& layer, const LayerBytes& later, 
         for (; piles.page[k].size() > stay; piles.page[k].pop_back()) need(pool->give_back(piles.page[k].back()), "no way back");
         stock += piles.page[k].size();
     }
-    take_cold(slab, layer, keep_free_mib, at);
     need(slab.map(at), "no mapping");
     uint64_t   after = 0u;
     const bool known = ds41::kv_vmm::read_proc_memavailable_mib_noalloc(after); // only for the log
     std::fprintf(stderr, "[ds41_memory] rank=%d weights: %zu MiB, %zu MiB of it sorted by the kind of the memory page, layers below %d have the first "
-                 "kind, %d have both | %d and %d pages were found, %d unclear, %zu wait for the packed weights | about %lld MiB for %zu handles | %.2f s\n", rank,
+                 "kind, %d have both | %zu MiB of experts, %zu MiB of them not of the kind of their layer | %d and %d pages were found, %d unclear, %zu wait for the packed weights | "
+                 "about %lld MiB for %zu handles | %.2f s\n", rank,
                  layer.size() * kPageBytes >> 20, hot * kPageBytes >> 20, piles.border, static_cast<int>(std::count(seen.begin(), seen.end(), 3u)),
+                 blocks * kPageBytes >> 20, other * kPageBytes >> 20,
                  r.pages[1], r.pages[2], r.pages[0], stock,
                  known ? static_cast<long long>(before - after) - static_cast<long long>((layer.size() + stock) * kPageBytes >> 20) : 0,
                  at.size() + stock, seconds_since(start));
@@ -429,9 +454,9 @@ bool log_speed(const std::vector<Span>& parts, int rank, const char* what) {
 }
 
 bool log_speed(const void* from, size_t bytes, int rank, const char* what) {
-    constexpr size_t  kPart = 256u * kPageBytes;
+    const size_t      part = std::max<size_t>(256u, bytes / kPageBytes / 24u) * kPageBytes;
     std::vector<Span> parts;
-    for (size_t at = 0; at + kPart <= bytes; at += kPart) parts.push_back({reinterpret_cast<size_t>(from) + at, kPart, kCold});
+    for (size_t at = 0; at + part <= bytes; at += part) parts.push_back({reinterpret_cast<size_t>(from) + at, part, kCold});
     return log_speed(parts, rank, what);
 }
 

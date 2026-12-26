@@ -31,18 +31,18 @@ bool is_main_layer_routed_expert(const TensorEntry& e) noexcept {
     return name.substr(0, 7) == "layers." && name.find(".ffn.experts.") != std::string_view::npos;
 }
 
-// The layer in which decode steps read a tensor. Experts are not part of it, of the embedding table they read a few rows, and
-// the image encoder not at all.
-int read_in_layer(const TensorEntry& e) {
+// The layer in which decode steps read a tensor. Of the embedding table they read a few rows, and the image encoder not at all.
+int read_in_layer(const TensorEntry& e, bool with_experts) {
     namespace pk = ds41::page_kinds;
     const std::string_view name(e.name, strnlen(e.name, sizeof(e.name)));
-    const bool layer = name.rfind("layers.", 0) == 0;
-    if (e.section == SEC_MOE_EXPERTS || e.section == SEC_VISION_VIT || name == "embed.weight") return pk::kCold;
-    if (!layer) return pk::kDraft;
+    const bool layer = name.rfind("layers.", 0) == 0, expert = e.section == SEC_MOE_EXPERTS;
+    const int  block = expert ? pk::kBlock : 0;
+    if ((expert && !with_experts) || e.section == SEC_VISION_VIT || name == "embed.weight") return pk::kCold;
+    if (!layer) return block + pk::kDraft;
     int    l = 0;
     size_t i = 7;
     for (; i < name.size() && name[i] >= '0' && name[i] <= '9' && l < pk::kLayers; ++i) l = l * 10 + (name[i] - '0');
-    return i > 7 && i < name.size() && name[i] == '.' && l < pk::kLayers ? l : pk::kCold;
+    return i > 7 && i < name.size() && name[i] == '.' && l < pk::kLayers ? block + l : pk::kCold;
 }
 
 #if defined(DS41_CUDA_MALLOC_SLAB)
@@ -588,7 +588,7 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
                 std::vector<ds41::page_kinds::Span> spans;
                 if (opts.slab_memory.alloc) for (const auto& e : tmp_entries) {
                     spans.push_back({static_cast<size_t>(e.data_offset - tmp_hdr.data_offset), static_cast<size_t>(e.data_nbytes),
-                                     read_in_layer(e)});
+                                     read_in_layer(e, opts.slab_memory.experts)});
                 }
                 DeviceSlab dev_guard;
                 if (!dev_guard.alloc(tmp_payload, opts.slab_memory, spans, {}, static_cast<int>(tmp_hdr.rank))) return false;
@@ -859,7 +859,7 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
             const auto place_in_slab = [&](size_t idx, uint64_t bytes) {
                 tmp_slab_offsets[idx] = cur_slab_off;
                 if (opts.slab_memory.alloc) {
-                    spans.push_back({cur_slab_off, static_cast<size_t>(bytes), read_in_layer(tmp_entries[idx])});
+                    spans.push_back({cur_slab_off, static_cast<size_t>(bytes), read_in_layer(tmp_entries[idx], opts.slab_memory.experts)});
                 }
                 cur_slab_off += static_cast<size_t>(bytes);
             };
@@ -867,7 +867,7 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
                 const auto& e = tmp_entries[idx];
                 if (is_skipped(idx)) {
                     tmp_skipped_bytes += e.data_nbytes;
-                    if (const int l = read_in_layer(e); opts.slab_memory.alloc && external[idx] != 0u && l != ds41::page_kinds::kCold) {
+                    if (const int l = read_in_layer(e, false); opts.slab_memory.alloc && external[idx] != 0u && l != ds41::page_kinds::kCold) {
                         const TensorBlock b = opts.block_of ? opts.block_of(e, static_cast<int>(tmp_hdr.rank), static_cast<int>(tmp_hdr.world_size)) : TensorBlock{};
                         outside[static_cast<size_t>(l)] += static_cast<size_t>(b.set() ? b.rows * b.cols * dtype_elem_bytes(e.dtype) : e.data_nbytes);
                     }

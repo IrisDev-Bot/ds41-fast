@@ -2851,7 +2851,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         struct SortedPages {
             ~SortedPages() { (void)ds41::page_kinds::give_back_rest(); }
         } sorted_pages;
-        const bool sort_slots = ds41::page_kinds::switch_from_env(weights_->world_size()).slots();
+        const bool sort_slots = ds41::page_kinds::switch_from_env(weights_->world_size()).experts();
         // The budget above counts bytes, device_malloc() whole pages of 2 MiB.
         if (sort_slots && !ds41::page_kinds::hold_free(min_free_ram_mib_ - 2u * ds41::tp2::kNumLayers, weights_->rank())) {
             if (err_out) *err_out = "DS41_PAGE_KINDS: memory could not be given back";

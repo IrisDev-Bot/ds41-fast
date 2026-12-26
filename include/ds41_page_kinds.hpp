@@ -24,18 +24,21 @@ inline constexpr size_t kPageBytes = size_t{2} << 20;
 inline constexpr int    kLayers    = 40;
 inline constexpr int    kDraft     = kLayers; // the draft model and the LM head
 inline constexpr int    kCold      = -1;      // not read by decode, or not worth a handle for each page
+inline constexpr int    kBlock     = 64;      // added to a layer: its experts, one handle for a whole stretch of them
 
 inline constexpr size_t kHandleBytes = size_t{64} << 10; // kernel memory for one page with its own handle, 58 KiB measured
 // So many pages are sorted for the weights, 40 GiB. Linux may hand out long stretches of one kind, few pages can all be equal.
 inline constexpr size_t kPoolPages = 20480u;
+// With the experts in the slab all free memory is sorted, but this much less, 1 GiB.
+inline constexpr size_t kSparePages = 512u;
 
-// DS41_PAGE_KINDS. 2, with one and two nodes on by default: the dense weights and the matrices of the draft model. 1: the expert
-// slots of each layer, too. 0: off, but the log tells how fast the memory of the weights and experts reads. Unset with more
-// nodes: off, without that.
+// DS41_PAGE_KINDS. 2, with one and two nodes on by default: the dense weights and the matrices of the draft model. 1: the experts
+// of each layer, too, which are slots with one and two nodes and in the slab of the weights with more. 0: off, but the log tells
+// how fast the memory of the weights and experts reads. Unset with more nodes: off, without that.
 struct Switch {
     int value = -1;
     bool weights() const noexcept { return value == 1 || value == 2; }
-    bool slots() const noexcept { return value == 1; }
+    bool experts() const noexcept { return value == 1; }
     bool speeds() const noexcept { return value >= 0; }
 };
 inline Switch switch_of(const char* env, int world_size) noexcept { return {env ? std::atoi(env) : world_size <= 2 ? 2 : -1}; }
@@ -45,7 +48,7 @@ inline Switch switch_from_env(int world_size) noexcept { return switch_of(std::g
 struct Span {
     size_t at    = 0u;
     size_t bytes = 0u;
-    int    layer = kCold;
+    int    layer = kCold; // or kDraft, or either with kBlock
 };
 
 inline size_t pages_for(size_t bytes) noexcept { return (bytes + kPageBytes - 1u) / kPageBytes; }
@@ -62,7 +65,7 @@ inline std::vector<int> layers_of(size_t slab_bytes, std::vector<Span> spans) {
         in_page.clear();
     };
     for (const Span& s : spans) {
-        if (s.layer < 0 || s.layer > kDraft) continue;
+        if (s.layer < 0 || s.layer % kBlock > kDraft || s.layer > kBlock + kDraft) continue;
         const size_t end = std::min(s.at + s.bytes, slab_bytes);
         for (size_t at = s.at; at < end;) {
             const size_t p = at / kPageBytes, n = std::min(end, (p + 1u) * kPageBytes) - at;
@@ -156,7 +159,7 @@ size_t held_mib() noexcept;     // what waits for take() or device_malloc()
 // Logs how fast random pages of each part read together: Span::at is an address here. 258 GB/s: one kind, 235: both. False: the
 // GPU does not answer, do not start.
 bool log_speed(const std::vector<Span>& parts, int rank, const char* what);
-// The same for each 512 MiB of a long range.
+// The same for each 512 MiB of a long range, or for 24 parts of it if it is longer than 12 GiB.
 bool log_speed(const void* from, size_t bytes, int rank, const char* what);
 
 // For tests: the next `steps` calls that take or map memory work, then one fails. Negative: none fails.
