@@ -90,7 +90,14 @@ With Tailscale on all three Sparks, use their `100.x.y.z` addresses in `DS41_PEE
 tailscale ping spark-02     # pong from spark-02 (100.x.y.z) via 10.12.2.2:41641 in 1ms
 ```
 
-This matters most when the management network is Wi-Fi. Up to v0.19.0, new prompts and running answers waited for it whenever all 64 slots held conversations or the KV pool grew. Four prompts of 15K tokens, one second apart, paused for up to 3.9&nbsp;s; with the Tailscale addresses the same version stayed at 1.5&nbsp;s. Newer versions send only log probabilities of a prompt and, with `DS41_JSON_SCHEMA=1`, the steps of a JSON schema this way; pictures only with [`DS41_TP3_VISION_ROCE=0`](tuning.md#ds41_tp3_vision_roce).
+This matters most when the management network is Wi-Fi. Up to v0.19.0, new prompts and running answers waited for it whenever all 64 slots held conversations or the KV pool grew; with the Tailscale addresses v0.19.0 does not have these pauses either. Since v0.20.0 these messages use the cables. Four prompts of 15K tokens, one second apart, `DS41_PEERS` on Wi-Fi, eight rounds after other long prompts:
+
+| Version | Rounds with a pause above 1.6&nbsp;s | Longest pause of a round, mean / highest | All four answers done |
+| :--- | ---: | ---: | ---: |
+| v0.19.0 | 7 of 8 | 2.0 / 2.6&nbsp;s | 18.4&nbsp;s |
+| v0.20.0 | 0 of 8 | 1.4 / 1.5&nbsp;s | 17.0&nbsp;s |
+
+What still goes over `DS41_PEERS`: a few KB for each picture, log probabilities of a prompt and, with `DS41_JSON_SCHEMA=1`, the steps of a JSON schema.
 
 ### Behind a switch
 
