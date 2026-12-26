@@ -449,6 +449,7 @@ void Ds41Tp4Runtime::poison_checked_buffers(bool latents_only) noexcept {
 
 void Ds41Tp4Runtime::clear_slot_state_fault(int slot_id) noexcept {
     if (slot_id < 0 || slot_id >= kMaxSlots) return;
+    tp2_run_key_.slot_changes_owner(slot_id);
     log_new_faults();
     __atomic_store_n(slot_cleared_seq_ + slot_id, fault_seq_, __ATOMIC_RELEASE);
     if (h_fault_sink_ != nullptr) {
@@ -857,6 +858,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                 rt->d_batch_win_prev_ = slab->batch_win_prev;
                 rt->d_csa2_groups_    = csa2_groups ? slab->csa2_groups : nullptr;
                 rt->d_cold_shield_    = may_cut ? &slab->cold_shield : nullptr;
+                rt->d_run_key_        = &slab->run_key;
             }
         }
         ~DecodeMetaSlabScopeGuard() noexcept { restore(); }
@@ -875,6 +877,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                 rt->d_batch_win_prev_ = s_batch_win_prev;
                 rt->d_csa2_groups_    = nullptr;
                 rt->d_cold_shield_    = nullptr;
+                rt->d_run_key_        = nullptr;
                 active = false;
             }
         }
@@ -1189,6 +1192,11 @@ bool Ds41Tp4Runtime::forward_tokens(
         }
         fill_tap_dst(h_slab->tap_slot_dst);
         h_slab->cold_shield = shield;
+        h_slab->run_key = tp2_router_pred_.learn
+            ? tp2_run_key_.pass([&](int m) {
+                  const int f = kv_pool_.find_fork_index_by_dst(slot_ids[m]);
+                  return f >= 0 ? kv_pool_.fork_src_slot(f) : static_cast<int>(slot_ids[m]);
+              }, positions, M, gin.is_prefill) : 0ULL;
         if (want_prestage_decode) {
             fill_comp_pairs(h_slab->comp_pair_even, h_slab->comp_save_even);
             if (do_head && !skip_target_sample_eff) {

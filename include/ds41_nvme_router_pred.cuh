@@ -9,6 +9,8 @@
 //   2. `pick_next_layer_cold` (1 CTA): top 6 of every row, value of every expert over the rows, experts that layer
 //      L+1 has in RAM masked out, the best 1..6 into the lookahead line of the doorbell.
 // With DS41_OFFLOAD_ROUTER_PRED_FIRST=2 the last CTA of the first launch does the second step itself.
+// With DS41_OFFLOAD_ROUTER_PRED_GATE4=1 one kernel does both with a 4-bit copy of the gate (ds41_guess_gate.cuh).
+// With DS41_OFFLOAD_ROUTER_PRED_LEARN=1 the second step corrects the scores first (`correct_scores`).
 // With DS41_OFFLOAD_ROUTER_PRED_REACH=2 the same two launches follow for layer L+2. They add to that line.
 //
 // Every value that changes from step to step is read on the device, so both launches may sit in a CUDA graph.
@@ -20,6 +22,7 @@
 #ifdef __CUDACC__
 
 #include "ds41_decode_fused.cuh"
+#include "ds41_guess_gate.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -39,20 +42,61 @@ struct Pick {
     uint32_t                       bias_dtype, next_layer;
     int                            max_candidates;
     bool                           second;         // `next_layer` is L+2: keep the hint for L+1 and fill it up
+    Correction*                    correction = nullptr; // null = scores as they are. Not with `second`
+    const float*                   real_scores = nullptr; // [M, 384] that the router of layer L has just made
+    const uint64_t*                run_key = nullptr;     // [1] of this pass, see RunKey. Null = 0
+    const float*                   offset = nullptr;      // [384] fixed vector for `next_layer`, may be null
 
-    __device__ __forceinline__ void operator()(const float* raw_scores, int M, int tid, uint32_t* smem) const;
+    __device__ __forceinline__ void operator()(float* raw_scores, int M, int tid, uint32_t* smem) const;
 };
 
-// THREADS threads of one CTA: each takes 384 / THREADS experts, or each warp one row at a time. FRESH: the scores were
-// written by the same kernel, so they must not come from L1. No array on the stack: the router kernel may not have one.
-template <int THREADS, bool FRESH>
+// Device half of `correct_host`, before the pick and in the same CTA. Its values come from other kernels or CTAs, so
+// nothing is read from L1.
+template <int THREADS>
+__device__ __forceinline__ void correct_scores(const Pick& p, float* __restrict__ raw_scores, int M, int tid) {
+    using ds41::decode_fused::detail::ld_cg_f32;
+    Correction& c = *p.correction;
+    const int      next = static_cast<int>(p.next_layer), own = next - 1;
+    const uint64_t seq = *p.d_req_seq, key = p.run_key != nullptr ? *p.run_key : 0ull;
+    const bool     update    = key != 0ull && c.guessed_seq[own] + 1ull == seq;
+    const bool     known     = key != 0ull && c.error_key[next] == key;
+    const bool     known_own = c.error_key[own] == key;
+    for (int e = tid; e < kNumRoutedExperts; e += THREADS) {
+        float z = 0.0f, r = 0.0f;
+        for (int m = 0; m < M; ++m) {
+            z += logit_of(ld_cg_f32(raw_scores + static_cast<size_t>(m) * kNumRoutedExperts + e));
+            if (update) r += logit_of(ld_cg_f32(p.real_scores + static_cast<size_t>(m) * kNumRoutedExperts + e));
+        }
+        const float n     = static_cast<float>(M);
+        const float fixed = p.offset != nullptr ? p.offset[e] : 0.0f;
+        if (update) c.error[own][e] = next_error(ld_cg_f32(&c.error[own][e]), known_own, r / n, ld_cg_f32(&c.guessed[own][e]));
+        c.guessed[next][e] = z / n + fixed;
+        const float add = fixed + (known ? ld_cg_f32(&c.error[next][e]) : 0.0f);
+        if (add == 0.0f) continue;
+        for (int m = 0; m < M; ++m) {
+            float* const s = raw_scores + static_cast<size_t>(m) * kNumRoutedExperts + e;
+            *s = score_of(logit_of(ld_cg_f32(s)) + add);
+        }
+    }
+    __threadfence();
+    __syncthreads(); // every thread has read the keys
+    if (tid == 0) {
+        if (update) c.error_key[own] = key;
+        c.guessed_seq[next] = seq;
+    }
+}
+
+// THREADS threads of one CTA: each takes 384 / THREADS experts, or each warp one row at a time. The scores may come from
+// the same kernel, so they are not read from L1. No array on the stack: the router kernel may not have one.
+template <int THREADS>
 __device__ __forceinline__ void pick_next_layer_cold(
-    const Pick& p, const float* __restrict__ raw_scores, int M, int tid,
+    const Pick& p, float* __restrict__ raw_scores, int M, int tid,
     uint32_t* __restrict__ sm_value, uint32_t* __restrict__ sm_best // [384], [kMaxCandidates] shared memory
 ) {
     constexpr int kWarps = kNumRoutedExperts / 32, kStep = THREADS / 32, kMine = kNumRoutedExperts / THREADS;
     static_assert(THREADS % 32 == 0 && kNumRoutedExperts % THREADS == 0 && THREADS >= static_cast<int>(kMaxCandidates));
     const int lane = tid & 31;
+    if (p.correction != nullptr) correct_scores<THREADS>(p, raw_scores, M, tid);
     #pragma unroll
     for (int i = 0; i < kMine; ++i) sm_value[tid + i * THREADS] = 0u;
     if (tid < static_cast<int>(kMaxCandidates)) sm_best[tid] = 0u;
@@ -67,7 +111,7 @@ __device__ __forceinline__ void pick_next_layer_cold(
         #pragma unroll
         for (int t = 0; t < kWarps; ++t) {
             const int e = t * 32 + lane;
-            score[t] = (FRESH ? ds41::decode_fused::detail::ld_cg_f32(row + e) : row[e]) +
+            score[t] = ds41::decode_fused::detail::ld_cg_f32(row + e) +
                        ds41::decode_fused::detail::load_dense_elem(p.gate_bias, p.bias_dtype, e);
         }
         uint32_t used = 0u;
@@ -153,16 +197,25 @@ __device__ __forceinline__ void pick_next_layer_cold(
 }
 
 // In the last CTA of the router kernel: 128 threads, its shared memory is free by then.
-__device__ __forceinline__ void Pick::operator()(const float* raw_scores, int M, int tid, uint32_t* smem) const {
-    pick_next_layer_cold<128, true>(*this, raw_scores, M, tid, smem, smem + kNumRoutedExperts);
+__device__ __forceinline__ void Pick::operator()(float* raw_scores, int M, int tid, uint32_t* smem) const {
+    pick_next_layer_cold<128>(*this, raw_scores, M, tid, smem, smem + kNumRoutedExperts);
 }
 
 // As a kernel of its own, one CTA.
-static __global__ void rt_nvme_predict_next_layer_cold_kernel(const float* __restrict__ raw_scores, int M, Pick pick) {
+static __global__ void rt_nvme_predict_next_layer_cold_kernel(float* __restrict__ raw_scores, int M, Pick pick) {
     __shared__ uint32_t sm_value[kNumRoutedExperts];
     __shared__ uint32_t sm_best[kMaxCandidates];
-    pick_next_layer_cold<kNumRoutedExperts, false>(pick, raw_scores, M, static_cast<int>(threadIdx.x), sm_value, sm_best);
+    pick_next_layer_cold<kNumRoutedExperts>(pick, raw_scores, M, static_cast<int>(threadIdx.x), sm_value, sm_best);
 }
+
+// What the two opt-in switches add to a launch.
+struct Extras {
+    const uint8_t*  gate4       = nullptr; // [guess_gate::kLayerBytes] copy of the gate of `next_layer`
+    Correction*     correction  = nullptr;
+    const float*    real_scores = nullptr;
+    const uint64_t* run_key     = nullptr;
+    const float*    offset      = nullptr;
+};
 
 // `next_*` are those of layer L+1. The caller has posted the request of layer L on a stream that `stream` follows,
 // and keeps `d_x_norm` and `*d_req_seq` as they are until both launches are done. With `second`, `next_*` are those of
@@ -174,16 +227,19 @@ inline cudaError_t launch_nvme_predict_next_layer_cold(
     const uint8_t* const* next_hot_slot_ptrs,
     const uint64_t* d_req_seq,
     ds41::tp2::Tp2DoorbellAbi* doorbell,
-    float* d_raw,                           // [kRawBytes] scratch, zero before the first launch
+    float* d_raw,                           // [raw_bytes()] scratch, zero before the first launch
     int next_layer, int M, int I_shared, uint32_t max_candidates, cudaStream_t stream,
     const ds41::cold_shield::Rows* d_cold_shield = nullptr,
     bool second = false,
-    bool fused = false                      // the last CTA of the router kernel picks, no second launch
+    bool fused = false,                     // the last CTA of the router kernel picks, no second launch
+    const Extras& extras = {}
 ) {
     if (M < 1 || M > kMaxRows) return cudaErrorInvalidValue;
     const Pick pick{next_gate_bias, next_hot_slot_ptrs, d_req_seq, doorbell, d_cold_shield,
                     reinterpret_cast<uint32_t*>(d_raw + static_cast<size_t>(kMaxRows) * kNumRoutedExperts),
-                    next_bias_dtype, static_cast<uint32_t>(next_layer), static_cast<int>(max_candidates), second};
+                    next_bias_dtype, static_cast<uint32_t>(next_layer), static_cast<int>(max_candidates), second,
+                    second ? nullptr : extras.correction, extras.real_scores, extras.run_key, extras.offset};
+    if (extras.gate4 != nullptr) return ds41::guess_gate::launch(d_x_norm, extras.gate4, d_raw, M, stream, pick);
     // No PDL: a dependent start would tie the kernel to whatever this stream ran before it.
     if (fused) {
         return ds41::decode_fused::launch_binv_router_only_gemv_p17e(
