@@ -31,7 +31,10 @@ Measured at 2,200&nbsp;MHz, each change alone, so do not add them up. All are on
 - **Short next turns (`DS41_PREFIX_MICRO_CONT`):** the first token of a turn with up to about 900 new tokens comes after 0.11 to 0.31 instead of 0.60 to 0.84&nbsp;s. [More](docs/tp3.md#short-next-turns-and-copied-drafts).
 - **Copied drafts (`DS41_EDIT_COPY`):** agents, edits and structured text +3 to +5%, code +2 to +3%. Prose does not change.
 - **Measured step times for the draft planner:** about 1.5% on sampled prose, no measured change at temperature 0. [More](docs/tp3.md#step-times-of-one-request).
-- **JSON schemas (`DS41_JSON_SCHEMA=1`, off by default):** 94 instead of 70 tokens per second at temperature 0 and 88 instead of 66 at 1, for the same answers. That is about 2% less than without a schema. [How it works](docs/tuning.md#ds41_json_schema).
+
+**Two and three Sparks**
+
+- **JSON schemas (`DS41_JSON_SCHEMA=1`, off by default):** a schema costs 1 to 2% of the speed at temperature 0, instead of about 17% on two Sparks and 26% on three, for the same answers. With a schema, that is 77 tokens per second on two Sparks and 94 on three. [How it works](docs/tuning.md#ds41_json_schema).
 
 ### Fixed (v0.20.0)
 
@@ -49,6 +52,7 @@ Measured at 2,200&nbsp;MHz, each change alone, so do not add them up. All are on
 
 - Packs stay valid.
 - The startup protocol goes from 22 to **25**: update `ds41-serve` and `libds41_fast.so` together on all Sparks.
+- Programs that use the C interface: grammar hooks now need `DS41_JSON_SCHEMA=1` on every Spark when the engine starts (`DS41_REDRAW_TEST=1` switches their buffers on too). Without it `DS41_CAP_GRAMMAR_MASK` is not set.
 
 ## v0.19.0 — 2026-12-25
 

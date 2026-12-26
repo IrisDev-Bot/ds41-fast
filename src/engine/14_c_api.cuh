@@ -2327,7 +2327,7 @@ ds41_status_t ds41_engine_info(const ds41_engine_t* engine, ds41_engine_info_t* 
                              DS41_CAP_CONF_ROW_ALLOC | DS41_CAP_SHORT_PF_INTERLV |
                              DS41_CAP_ENGRAM_DRAFT_PF | DS41_CAP_WEIGHTLESS_GLP |
                              DS41_CAP_PER_REQ_GLP |
-                             (engine->use_tp4_runtime ? DS41_CAP_GRAMMAR_MASK : 0ULL) |
+                             (engine->use_tp4_runtime && engine->tp4_runtime.masked_draws_ready() ? DS41_CAP_GRAMMAR_MASK : 0ULL) |
                              (vis_cap ? DS41_CAP_VISION_PACK_1214 : 0ULL) |
                              (vis_cap && engine->vision_async_enabled && engine->cfg.rank == 0 ? DS41_CAP_VISION_ASYNC : 0ULL);
     out_info->startup_digest = engine->startup_digest;
