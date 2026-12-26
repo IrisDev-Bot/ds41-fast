@@ -1064,6 +1064,41 @@ static void test_ewma_fault_propagation_and_arbiter() {
     REQ_CHECK(std::fabs(ewma.rate() - 0.16f) < 1e-6f);
     ewma.update(4ULL, 30ULL, 7ULL); // delta 5/10 = 0.5 -> 0.8*0.16 + 0.2*0.5 = 0.228
     REQ_CHECK(std::fabs(ewma.rate() - 0.228f) < 1e-6f);
+    REQ_CHECK(!ewma.missing_known); // no decode pass so far
+    // Missing experts per step. One rank reads the count before the last four layers of a pass are in it, all hits: the
+    // samples are the same.
+    sa::Tp2EwmaTracker early{}, late{};
+    const uint64_t pass[4][2] = {{440u, 6u}, {460u, 1u}, {240u, 0u}, {800u, 500u}};
+    uint64_t lookups = 0u, misses = 0u, step = 0u;
+    float want = 0.0f;
+    for (const auto& p : pass) {
+        lookups += p[0];
+        misses += p[1];
+        early.update(++step, lookups - 120u, misses, true);
+        late.update(step, lookups, misses, true);
+        const float now = p[1] > 40u ? 40.0f : static_cast<float>(p[1]);
+        want = step == 1u ? now : 0.8f * want + 0.2f * now;
+        REQ_CHECK(early.missing == late.missing && std::fabs(early.missing - want) < 1e-5f);
+        misses += 9u; // a prompt: the rest comes in, and what it misses itself is no decode pass
+        early.update(++step, lookups, misses);
+        late.update(step, lookups, misses);
+        REQ_CHECK(early.missing == late.missing);
+        --step;
+    }
+    REQ_CHECK(late.named == 0.0f);
+    late.reset();
+    REQ_CHECK(late.missing == 0.0f && !late.missing_known && !late.is_initialized());
+    // `named` goes the same way: only steps with a decode pass, the same weight.
+    late.update(1ULL, 440ULL, 10ULL, true, 4ULL);
+    REQ_CHECK(late.missing == 10.0f && late.named == 4.0f);
+    late.update(2ULL, 880ULL, 30ULL, false, 9ULL);
+    late.update(3ULL, 1320ULL, 40ULL, true, 9ULL);
+    REQ_CHECK(std::fabs(late.missing - 10.0f) < 1e-5f && std::fabs(late.named - 3.2f) < 1e-5f);
+    late.reset();
+    late.update(1ULL, 440ULL, 80ULL, true, 4ULL); // the limit of 40 per step does not change the share: 4 of 80
+    REQ_CHECK(late.missing == 40.0f && late.named == 2.0f);
+    late.reset();
+    REQ_CHECK(late.named == 0.0f && late.prev_named == 0ULL);
 
     // 2. check_tp2_faulted covers proxy, decode uring, prefill uring, pinned doorbell, AND mapped GPU fault latch
     tp2::Tp2DoorbellAbi db{};

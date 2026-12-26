@@ -29,7 +29,8 @@
 // Read-ahead for the next layer (`lookahead_max` guesses per layer, 0 = off):
 //   - A guess comes from one of two sources. Either the GPU posts a hint to the doorbell (the real router of the
 //     next layer, `ds41_nvme_router_pred.hpp`), or the proxy guesses from the requests it has served
-//     (`guess_from_history`, `ds41_tp2_cross_layer_lookahead.hpp`). Both fill the same plan; all below is shared.
+//     (`history_max`, `ds41_tp2_cross_layer_lookahead.hpp`). Both fill the same plan; all below is shared.
+//     With both sources there, `use_history` says for every decode pass which one it is. The history learns all the time.
 //   - A plan follows one request. The proxy reads for it only after that request is served in full and until the
 //     next one arrives, in chunks of 512 KiB with at most 2 MiB in flight. A demand read never waits for a guess.
 //   - The W13 bytes go to a probation slot, first those of all guesses. With `lookahead_whole` the W2 bytes follow when
@@ -337,7 +338,7 @@ struct Tp2NvmeProxyConfig {
     int      pin_cpu                     = resolve_default_nvme_pin_cpu(); // Auto-selects highest online core (CPU 19 Cortex-X925 on GB10); -1 disables
     int      sched_fifo_prio             = 45;
     uint32_t lookahead_max               = 0u;      // Most experts read ahead per layer (0 = off); needs probation slots
-    bool     guess_from_history          = false;   // Plan them from the served requests, not only from doorbell hints
+    uint32_t history_max                 = 0u;      // Most of them planned from the served requests, 0 = only doorbell hints
     bool     lookahead_whole             = false;   // Read W2 ahead too, once W13 of every guess is on its way
     bool     lookahead_tail              = false;   // Start behind the last W2 bytes of a demand read, not after them
     bool     enable_role_major_pipeline  = true;    // Stage B W2: two-phase W13 (6 MiB) -> W2 (3 MiB) early wakeup
@@ -353,6 +354,7 @@ struct Tp2NvmeProxyStats {
     uint64_t w13_early_wakeups      = 0ULL;
     uint64_t total_lookups          = 0ULL;
     uint64_t total_cold_misses      = 0ULL;
+    uint64_t history_named          = 0ULL; // of total_cold_misses: the guess from past requests named them, whether it was read or not
     uint64_t total_cold_experts_read = 0ULL;
     uint64_t total_cold_bytes_read  = 0ULL;
     uint64_t total_nvme_wait_ns     = 0ULL;
@@ -423,8 +425,8 @@ public:
                               backing_.probation_slots > 0u &&
                               backing_.probation_buf_idx != RegisteredBufLayout::kUnusedBufIdx);
         cfg_.lookahead_max = lookahead_enabled_ ? std::min<uint32_t>(cfg_.lookahead_max, kLookaheadMaxK) : 0u;
-        predictor_ = (lookahead_enabled_ && cfg_.guess_from_history) ? std::make_unique<Tp2NextLayerPredictor>()
-                                                                     : nullptr;
+        predictor_ = (lookahead_enabled_ && cfg_.history_max > 0u) ? std::make_unique<Tp2NextLayerPredictor>() : nullptr;
+        use_history(true);
         // W13 / W2 split of this slot size: 12 + 6 MiB at W=1, 6 + 3 MiB at W=2, a little less for compact blobs. Any
         // other stride (host simulations) has none and is read as a whole. W13 is read ahead first.
         blob_form_  = ds41::tp::expert_blob_form(backing_.slot_bytes);
@@ -613,6 +615,9 @@ public:
     bool is_initialized() const noexcept { return initialized_; }
     bool is_running() const noexcept { return running_.load(std::memory_order_acquire); }
     bool lookahead_enabled() const noexcept { return lookahead_enabled_; }
+    // Read-ahead of the next requests from history or only from hints of the GPU. A guess never changes the output, so it
+    // does not matter if a request on its way still goes by the old answer.
+    void use_history(bool on) noexcept { use_history_.store(on, std::memory_order_relaxed); }
     int  effective_pin_cpu() const noexcept { return cfg_.pin_cpu; }
 
     Tp2NvmeProxyStats stats() const noexcept {
@@ -1283,9 +1288,10 @@ private:
     void plan_from_history_locked(uint32_t layer, const uint64_t active_bm[kBitmapWords],
                                   const std::vector<uint16_t>& cold_eids) noexcept {
         if (!predictor_) return;
-        set_lookahead_plan_locked(predictor_->on_request(layer, active_bm, cold_eids.data(),
-                                                         static_cast<uint32_t>(cold_eids.size()), *cache_,
-                                                         cfg_.lookahead_max));
+        const LookaheadPlan plan = predictor_->on_request(layer, active_bm, cold_eids.data(),
+                                                          static_cast<uint32_t>(cold_eids.size()), *cache_,
+                                                          std::min(cfg_.history_max, cfg_.lookahead_max));
+        if (use_history_.load(std::memory_order_relaxed)) set_lookahead_plan_locked(plan);
     }
 
     // One round of read-ahead between two demand requests: books what has landed, takes a new hint and starts chunks,
@@ -1499,6 +1505,7 @@ private:
         ++stats_.requests_handled;
         stats_.total_lookups     += (res.hot_eids.size() + res.cold_eids.size());
         stats_.total_cold_misses += res.cold_eids.size();
+        if (predictor_) stats_.history_named += predictor_->planned_among(layer, res.cold_eids.data(), static_cast<uint32_t>(res.cold_eids.size()));
 
         if (res.cold_eids.empty()) {
             // All-hot LRU update: commit lockstep cache timestamps without touching
@@ -1987,7 +1994,8 @@ private:
     bool                        role_major_     = false;
     std::vector<ProbationEntry> probation_;
     uint64_t                    probation_tick_ = 0ULL;
-    std::unique_ptr<Tp2NextLayerPredictor> predictor_; // `guess_from_history` only
+    std::unique_ptr<Tp2NextLayerPredictor> predictor_; // `history_max` > 0 only
+    std::atomic<bool>   use_history_{true};
     uint64_t                    last_pf_seq_    = 0ULL; // doorbell hint taken last
     std::array<LookaheadJob, 2u * LookaheadPlan::kCapacity> la_jobs_{}; // what to read ahead now, in this order
     uint32_t                    la_count_       = 0u;

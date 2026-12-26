@@ -412,9 +412,9 @@ std::vector<Row> table() {
             const auto on = [](int world) { return ds41::c1::TreeCostV2Config::from_env({}, world).k8_unlocked; };
             return on(4) ? std::string("on at four nodes") : b(on(3)); }},
         {"DS41_OFFLOAD_ROUTER_PRED", "1", kOn, [] {
-            // On at one node only.
+            // 2 at two nodes.
             using ds41::router_pred::config_from_env;
-            return config_from_env(1).enabled && !config_from_env(2).enabled ? std::string("1") : std::string("other"); }},
+            return config_from_env(1).enabled && !config_from_env(1).by_misses && config_from_env(2).by_misses ? std::string("1") : std::string("other"); }},
         {"DS41_OFFLOAD_ROUTER_PRED_K", "5", kValue, [] {
             // One node; 3 at two.
             using ds41::router_pred::config_from_env;
@@ -430,10 +430,13 @@ std::vector<Row> table() {
              // On at one node only.
              return b(ds41::router_pred::config_from_env(1).whole && !ds41::router_pred::config_from_env(2).whole); }},
         {"DS41_OFFLOAD_ROUTER_PRED_FIRST", "2", kOn, [] {
-            // On at one node only.
+            // On at one and two nodes.
             const auto start = [](int w) { return static_cast<int>(ds41::router_pred::config_from_env(w).start); };
-            return start(2) == 0 && start(3) == 0 && start(4) == 0 ? n(start(1)) : std::string("on at more than one node"); }},
-        {"DS41_OFFLOAD_ROUTER_PRED_GATE4", "0", kOptIn, [] { return b(ds41::router_pred::config_from_env(1).gate4); }},
+            return start(2) == start(1) && start(3) == 0 && start(4) == 0 ? n(start(1)) : std::string("other"); }},
+        {"DS41_OFFLOAD_ROUTER_PRED_GATE4", "0", kOptIn, [] {
+            // On at two nodes.
+            const auto on = [](int w) { return ds41::router_pred::config_from_env(w).gate4; };
+            return on(2) ? b(on(1)) : std::string("off at two nodes"); }},
         {"DS41_OFFLOAD_ROUTER_PRED_LEARN", "0", kOptIn, [] { return b(ds41::router_pred::config_from_env(1).learn); }},
         {"DS41_OFFLOAD_DOORBELL_FIRST", "1", kOn, [] {
             // On at one node only.

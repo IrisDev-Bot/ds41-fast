@@ -218,7 +218,7 @@ bool Ds41Tp4Runtime::launch_offload_router_pred(
 ) {
     launched = false;
     const int next = layer_id + 1;
-    if (!tp2_router_pred_.predicts(layer_id, M) || next >= cfg_.end_layer || !weights_->has_layer(next) ||
+    if (!tp2_router_guesses_ || !tp2_router_pred_.predicts(layer_id, M) || next >= cfg_.end_layer || !weights_->has_layer(next) ||
         s_aux_ == nullptr || !tp2_promo_ev_[0] || !tp2_promo_ev_[1]) {
         return true;
     }
