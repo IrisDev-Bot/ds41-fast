@@ -368,9 +368,10 @@ std::vector<Row> table() {
         {"DS41_C1_ADAPT_MAX_K", "8", kValue, [] { return n(ds41::c1::C1AdaptConfig::from_env().adapt_max_k); }},
         {"DS41_C1_PLD", "1", kOn, [] { return b(ds41::c1::C1AdaptConfig::from_env().pld_enabled); }},
         {"DS41_EDIT_COPY", "1", kOn, [] {
-             using ds41::edit_copy::Config; // on at two nodes only
-             return b(Config::from_env(2).max_k == ds41::kv_layout::kMaxCopyK && Config::from_env(1).max_k == 0 &&
-                      Config::from_env(3).max_k == 0 && Config::from_env(4).max_k == 0); }},
+             using ds41::edit_copy::Config; // on at two and three nodes
+             constexpr int k = ds41::kv_layout::kMaxCopyK;
+             return b(Config::from_env(2).max_k == k && Config::from_env(3).max_k == k &&
+                      Config::from_env(1).max_k == 0 && Config::from_env(4).max_k == 0); }},
         {"DS41_C1_PLD_MAX_K", "8", kValue, [] {
              using ds41::c1::C1AdaptConfig; // at two nodes only; one, three and four keep the depth of the drafter
              return C1AdaptConfig::from_env(1).pld_max_k == 0 && C1AdaptConfig::from_env(3).pld_max_k == 0 &&
