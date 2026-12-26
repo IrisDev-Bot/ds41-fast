@@ -341,6 +341,10 @@ $(BUILD)/test_edit_copy_host: tests/test_edit_copy_host.cpp src/engine/14_c_api.
 	$(CXX) $(CXXFLAGS) tests/test_edit_copy_host.cpp -o $@
 test-host: $(BUILD)/test_edit_copy_host
 
+$(BUILD)/test_draft_end_host: tests/test_draft_end_host.cpp src/engine/12_step_tp4.cuh include/ds41_draft_end.hpp include/ds41_tp2_cold_shield.hpp include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) tests/test_draft_end_host.cpp -o $@
+test-host: $(BUILD)/test_draft_end_host
+
 $(BUILD)/test_spec_trace_host: tests/test_spec_trace_host.cpp include/ds41_spec_trace.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_spec_trace_host.cpp -o $@
 test-host: $(BUILD)/test_spec_trace_host
@@ -1215,6 +1219,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_dspark_adapt_blk_host $(BUILD)/test_
 	./$(BUILD)/test_c1_tree_cost_v2_host
 	./$(BUILD)/test_prompt_lookup_host
 	./$(BUILD)/test_edit_copy_host
+	./$(BUILD)/test_draft_end_host
 	./$(BUILD)/test_spec_trace_host
 	./$(BUILD)/test_c1_adaptive_depth_host
 	./$(BUILD)/test_stochastic_sam_host
