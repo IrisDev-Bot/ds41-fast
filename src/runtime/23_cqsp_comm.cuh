@@ -800,7 +800,7 @@ l2pf_windows::Span Ds41Tp4Runtime::router_gate_span(const LayerWeights& lw, int 
 
 // DS41_GAP_L2PF: what the next kernels read comes into L2 on s_aux_ while the mHC steps and the collectives leave DRAM
 // idle. These are only hints, and nothing on stream_ waits for them before the next join of s_aux_.
-bool Ds41Tp4Runtime::launch_gap_l2pf(unsigned bit, int layer_id, int M, std::string* err_out, cudaEvent_t behind) {
+bool Ds41Tp4Runtime::launch_gap_l2pf(unsigned bit, int layer_id, int M, std::string* err_out, cudaEvent_t behind, const int32_t* unless) {
     namespace lw_pf = l2pf_windows;
     if (!lw_pf::gap_on(gap_l2pf_, bit, M) || s_aux_ == nullptr || ev_l2pf_trigger_ == nullptr) return true;
     const int R = weights_->rank(), W = weights_->world_size();
@@ -832,7 +832,7 @@ bool Ds41Tp4Runtime::launch_gap_l2pf(unsigned bit, int layer_id, int M, std::str
     const auto put = [&](lw_pf::Span a, lw_pf::Span b, int ctas) {
         ds41::p20bd::cuda::launch_attn_window_l2pf(
             ds41::p20bd::plan_attn_window_l2pf_spans(a.ptr, a.bytes, false, b.ptr, b.bytes, false, a.bytes + b.bytes),
-            ctas, ds41::p20bd::kAttnL2pfDefaultPaceNs, s_aux_, /*bulk=*/false, /*evict_normal=*/true);
+            ctas, ds41::p20bd::kAttnL2pfDefaultPaceNs, s_aux_, /*bulk=*/false, /*evict_normal=*/true, unless);
     };
     put(s[0], s[1], bit == lw_pf::kGapAttn ? lw_pf::kGapGateCtas : lw_pf::kGapQaWkvCtas);
     if (s[2].valid()) put(s[2], {}, lw_pf::kGapWqbCtas);
