@@ -1275,6 +1275,29 @@ void test_suite_5_read_window() {
         }
     }
 
+    // W13 that the read ahead has brought in full is reported at once, before anything lands; also when a bit of W2 is there.
+    for (const uint64_t slot : {kW1Slot, kW2Slot}) {
+        for (const uint32_t align : {0u, kAlignedReadBytes}) {
+            for (const uint32_t more : {0u, kPageBytes, 512u * 1024u}) {
+                for (const uint32_t at : {0u, 1u, 2u, 3u}) { // experts that end W13 at other places of a block
+                    Tp2NvmeEngineConfig cfg{};
+                    cfg.align_bytes = align;
+                    Run r;
+                    start(r, 4u, slot, true, cfg);
+                    r.ops = {r.ops[at]};
+                    ExpertReadOp& op = r.ops[0];
+                    op.ready_bytes = static_cast<uint32_t>(r.form.w13_block_bytes) + more;
+                    fill_pattern(op.file_offset, op.dst, op.ready_bytes);
+                    int calls_before_first = -1;
+                    r.drive->before_landing = [&]() { if (calls_before_first < 0) calls_before_first = r.w13_calls; };
+                    URING_CHECK(r.read());
+                    r.check_all_read();
+                    URING_CHECK(calls_before_first == 1 && r.eng.stats().bytes_read == slot - op.ready_bytes);
+                }
+            }
+        }
+    }
+
     // 5b. A read that fits is sent as before: the same requests in the same single submission. A larger one without the
     //     window still goes in two phases.
     for (const bool window : {false, true}) {
