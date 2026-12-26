@@ -39,7 +39,7 @@ static ds41::StartupAgreement make_valid_base(bool with_glp = true) {
                           ds41::STARTUP_FLAG_PREFILL_REPL |
                           ds41::STARTUP_FLAG_SHARDED_EMBED |
                           (with_glp ? ds41::STARTUP_FLAG_GLP_ENABLED : 0u);
-    a.reserved          = 0ULL;
+    a.settings          = 0u;
     a.pack_digest_u64   = 0x1122334455667788ULL;
     a.glp_digest_u64    = with_glp ? 0xAABBCCDDEEFF0011ULL : 0ULL;
     a.binary_digest_u64 = 0xCAFEBABE12345678ULL;
@@ -175,8 +175,16 @@ int main() {
     }
     {
         auto c = make_cluster(true);
-        c[2].reserved = 1ULL;
-        assert_fails_with(c, "rank 2", "reserved");
+        c[2].settings = ds41::STARTUP_SETTING_ATTN_DECODER_WHOLE;
+        assert_fails_with(c, "rank 2 and rank 0 have different values of DS41_SHARD_ATTN_DECODER: set it");
+        c[2].settings = ds41::STARTUP_SETTING_DEC_CQSP64_OFF;
+        assert_fails_with(c, "rank 2 and rank 0 have different values of DS41_DEC_CQSP64: set it");
+        c[0].settings = ds41::STARTUP_SETTING_DEC_CQSP64_TP2; // the name comes once
+        assert_fails_with(c, "rank 2 and rank 0 have different values of DS41_DEC_CQSP64: set it");
+        c[0].settings |= ds41::STARTUP_SETTING_ATTN_DECODER_WHOLE;
+        assert_fails_with(c, "different values of DS41_SHARD_ATTN_DECODER, DS41_DEC_CQSP64: set it");
+        for (auto& r : c) r.settings = ds41::kStartupSettingsValidMask; // the same on all ranks
+        CHECK(ds41::verify_cluster_agreement(c.data(), 4, nullptr));
     }
 
     // 5. Every single feature flag bit mismatch fails closed and names the exact flag
@@ -247,8 +255,8 @@ int main() {
     }
     {
         auto c = make_cluster(true);
-        for (auto& r : c) r.reserved = 0xDEADBEEFULL;
-        assert_fails_with(c, "non-zero reserved");
+        for (auto& r : c) r.settings = 0xDEADBEEFu;
+        assert_fails_with(c, "unknown settings bits");
     }
     {
         auto c = make_cluster(true);
