@@ -513,7 +513,9 @@ std::vector<Row> table() {
          "parse_bool(\"DS41_SAMPLED_SIBLING\", true)"},
         {"DS41_TP2_C1_PLANNER_DEPTH", "1", kOn, [] {
              // On at two nodes only.
-             return b(ds41::tp2::c1_planner_depth_from_env(2) && !ds41::tp2::c1_planner_depth_from_env(1)); }},
+             using ds41::tp2::PlannerDepth;
+             return b(ds41::tp2::c1_planner_depth_from_env(2) == PlannerDepth::Always &&
+                      ds41::tp2::c1_planner_depth_from_env(1) == PlannerDepth::Never); }},
         {"DS41_OFFLOAD_ROW_PLAN", "0", kOptIn, [] {
              // Three and four nodes have no experts on NVMe and ignore it.
              using ds41::offload_price::row_plan_from_env;

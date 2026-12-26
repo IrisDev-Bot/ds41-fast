@@ -429,8 +429,22 @@ static void test_default() {
     }
 }
 
+static void test_length() { // each row costs 1 ms, the steps with the drafter make `rate` tokens per ms
+    using ds41::edit_copy::best_length;
+    const auto len = [](std::initializer_list<float> p, double rate) {
+        Draft d;
+        for (float x : p) d.p[d.n++] = x;
+        return best_length(d, rate, 1.0, 0.0, 0.0, [](int k) { return double(k); });
+    };
+    CHECK(len({0.9f, 0.9f, 0.9f}, 0.5) == 3, "every token pays");
+    CHECK(len({0.9f, 0.9f, 0.1f}, 0.5) == 2, "the third token does not pay");
+    CHECK(len({0.9f, 0.1f}, 0.5) == 0 && len({0.9f}, 0.5) == 0, "one token alone");
+    CHECK(len({0.3f, 0.3f}, 0.5) == 0, "no token pays");
+}
+
 int main() {
     test_default();
+    test_length();
     test_without_a_tokenizer();
     test_draft_budget();
     test_out_of_memory();

@@ -1023,6 +1023,8 @@ inline Draft draft(std::unique_ptr<EditCopy>& e, int cap, const int32_t* ahead =
 // How many tokens of the draft to verify: as many as yield the most above what the time costs at `rate` tokens per ms,
 // the speed of the request's steps with the drafter. 0: none. `chain` is the chance that the tokens in front of the
 // draft hold. The step yields `tokens` and takes `ms` without the draft, step_ms(k) with k tokens of it.
+// Never one token alone: these were right too rarely to pay for their row, in prose none of them.
+inline constexpr int kMinCopyK = 2;
 template <typename StepMs>
 int best_length(const Draft& d, double rate, double chain, double tokens, double ms, StepMs&& step_ms) {
     double best = 0.0;
@@ -1033,7 +1035,7 @@ int best_length(const Draft& d, double rate, double chain, double tokens, double
         const double gain = tokens - rate * (step_ms(k) - ms);
         if (gain > best) { best = gain; len = k; }
     }
-    return len;
+    return len >= kMinCopyK ? len : 0;
 }
 
 // A draft instead of the drafter's has to promise this many tokens more: what it promises is less certain.

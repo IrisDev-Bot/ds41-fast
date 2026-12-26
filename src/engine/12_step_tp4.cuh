@@ -2737,7 +2737,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         const bool lone_sampled = elig_ids.size() == 1u && engine->reqs.at(elig_ids[0]).params.temperature > 0.0f;
         const int tp2_k_cap = ds41::tp2::lone_request_depth_cap(
             tp2_k_dec, engine->tp2_dynamic_k.split_row_limit(),
-            tp2_gov_step && engine->tp2_dynamic_k.c1_planner_depth() && c1_adapt_depth_step && lone_sampled &&
+            tp2_gov_step && c1_adapt_depth_step && lone_sampled &&
+                engine->tp2_dynamic_k.c1_planner_depth(engine->reqs.at(elig_ids[0]).last_prefix_hits) &&
                 engine->adaptive_k_enabled && engine->c1_bayes_dynamic_tree_enabled &&
                 engine->tp4_runtime.gumbel_top8_active());
         // DS41_SPEC_TRACE (test only): one line per step of a lone request. In root mode every step drafts

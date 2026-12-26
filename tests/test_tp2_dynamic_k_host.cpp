@@ -1133,15 +1133,26 @@ void test_k0_probe_survives_knapsack() {
 void test_lone_request_depth_cap() {
     for (const int world : {1, 2}) {
         setenv("DS41_TP2_C1_PLANNER_DEPTH", "1", 1);
-        CHECK(c1_planner_depth_from_env(world));
-        for (const char* off : {"0", "2", "on"}) {
+        CHECK(c1_planner_depth_from_env(world) == PlannerDepth::Always);
+        setenv("DS41_TP2_C1_PLANNER_DEPTH", "2", 1);
+        CHECK(c1_planner_depth_from_env(world) == PlannerDepth::AfterFullBlock);
+        for (const char* off : {"0", "3", "on"}) {
             setenv("DS41_TP2_C1_PLANNER_DEPTH", off, 1);
-            CHECK(!c1_planner_depth_from_env(world));
+            CHECK(c1_planner_depth_from_env(world) == PlannerDepth::Never);
         }
+        const PlannerDepth unset = world == 2 ? PlannerDepth::Always : PlannerDepth::Never;
         setenv("DS41_TP2_C1_PLANNER_DEPTH", "", 1);
-        CHECK(c1_planner_depth_from_env(world) == (world == 2));
+        CHECK(c1_planner_depth_from_env(world) == unset);
         unsetenv("DS41_TP2_C1_PLANNER_DEPTH");
-        CHECK(c1_planner_depth_from_env(world) == (world == 2));
+        CHECK(c1_planner_depth_from_env(world) == unset);
+    }
+    for (const auto mode : {PlannerDepth::Never, PlannerDepth::Always, PlannerDepth::AfterFullBlock}) {
+        DynamicKConfig cfg = DynamicKConfig::for_world(1);
+        cfg.c1_planner_depth = mode;
+        const DynamicKGovernor gov(cfg);
+        CHECK(gov.c1_planner_depth() == mode);
+        CHECK(gov.c1_planner_depth(ds41::kDsparkBlockSize - 1) == (mode == PlannerDepth::Always));
+        CHECK(gov.c1_planner_depth(ds41::kDsparkBlockSize) == (mode != PlannerDepth::Never));
     }
 
     struct World { int size; uint32_t avg_cap, min_cap, split_rows; int max_k; };
@@ -1338,7 +1349,8 @@ void test_engine_wiring_contracts() {
     // The depth of a lone request: read at startup, only with confidence-pruned drafts, before the final clamp
     CHECK(e14.find("dk_cfg.c1_planner_depth = ds41::tp2::c1_planner_depth_from_env(static_cast<int>(cfg->world_size));") != std::string::npos);
     const size_t lone_at = e12.find("const int tp2_k_cap = ds41::tp2::lone_request_depth_cap(");
-    const size_t gate_at = e12.find("tp2_gov_step && engine->tp2_dynamic_k.c1_planner_depth() && c1_adapt_depth_step && lone_sampled &&\n"
+    const size_t gate_at = e12.find("tp2_gov_step && c1_adapt_depth_step && lone_sampled &&\n"
+                                   "                engine->tp2_dynamic_k.c1_planner_depth(engine->reqs.at(elig_ids[0]).last_prefix_hits) &&\n"
                                    "                engine->adaptive_k_enabled && engine->c1_bayes_dynamic_tree_enabled &&\n"
                                    "                engine->tp4_runtime.gumbel_top8_active());");
     const size_t clamp_at = e12.find("if (cap > tp2_k_cap) cap = tp2_k_cap;");
