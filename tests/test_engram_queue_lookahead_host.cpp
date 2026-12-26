@@ -5,7 +5,10 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <random>
+#include <sstream>
+#include <string>
 #include <vector>
 
 #define CHECK(c) do { if (!(c)) { std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); std::exit(1); } } while (0)
@@ -55,6 +58,29 @@ static void test_choice() {
     CHECK(none(pick({fresh(3, 30000, 1), fresh(4, 500, 2)}, turn(kChunk))));
     // After three short turns a long prompt gets the next one.
     CHECK(pick({fresh(3, 30000, 1), fresh(4, 500, 2)}, turn(kChunk), kSrtf, {PrefillFairness::kMaxShortTurns}).request_id == 3);
+}
+
+// With packed short prefill, prompts of up to 2,048 tokens run in the batch of the short ones. A look ahead with the old limit of
+// 512 reads for a turn that never comes, and a pair of 32K chunks does not see that such a prompt waits.
+static void test_limit_of_short_prompts() {
+    constexpr int kPacked = 2048;
+    const std::vector<qla::Prompt> w{fresh(3, 1500, 1), fresh(4, 30000, 2)};
+    std::vector<PrefillQueueItem> q{w[0].item, w[1].item};
+    PrefillFairness f;
+    CHECK(ds41::plan_interleaved_prefill(q, kChunk, kPacked, 16, &f, kSrtf)[0].is_short);
+    qla::Turn t = turn(kChunk);
+    CHECK(pick(w, t).request_id == 3); // not what the step does
+    t.short_thresh = kPacked;
+    CHECK(none(pick(w, t)));
+    CHECK(!ds41::prefill_must_yield_after_chunk(q, 4, kShort, kSrtf, kChunk) && ds41::prefill_must_yield_after_chunk(q, 4, kPacked, kSrtf, kChunk));
+
+    std::ifstream in("src/engine/12_step_tp4.cuh");
+    std::stringstream all;
+    all << in.rdbuf();
+    const std::string src = all.str();
+    const auto has = [&](const char* s) { return src.find(s) != std::string::npos; };
+    CHECK(has("qla::Turn now{r.slot_id, chunk, engine->max_prefill_chunk, eff_pf_short_thresh, pf_max_short,"));
+    CHECK(has("p32k_in.other_prefill_queued  = ds41::prefill_must_yield_after_chunk(\n                pf_q, sl.request_id, eff_pf_short_thresh, pf_order, chunk);"));
 }
 
 static void test_unsafe_prompts() {
@@ -137,6 +163,7 @@ static void test_wire() {
 int main() {
     test_env();
     test_choice();
+    test_limit_of_short_prompts();
     test_unsafe_prompts();
     test_decoding_streams();
     test_same_as_scheduler();
