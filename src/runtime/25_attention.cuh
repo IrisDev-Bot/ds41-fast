@@ -144,7 +144,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
         if (detail) stamp_decode(p38a::offset(layer_id, edge));
     };
     const int M_q = (M_q_arg >= 0) ? M_q_arg : M;
-    const bool packed_prefill = dense_one_ && force_prefill_kernels && !sp_active && M_q <= ds41::dense_one::kPackedPrefillRows;
+    const bool packed_prefill = dense_one_ && z2b_bridge_ && force_prefill_kernels && !sp_active && M_q <= ds41::dense_one::kPackedPrefillRows;
     const int delta_q = M - M_q;
     const int c4_q_off = c4_trim_off + delta_q;
     const int M_sp_stride = sp_active ? sp_stride(M) : M;

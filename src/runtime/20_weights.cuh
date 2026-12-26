@@ -645,6 +645,10 @@ bool Ds41ModelWeights::decode_or_bind_fp8(
             return false;
         }
         if (cut) {
+            if (host && (static_cast<uint64_t>(s_rows) * 32u != ew->shape[0] || static_cast<uint64_t>(s_cols) * 32u != ew->shape[1])) {
+                out.fp8_block32_valid = false;
+                return scales_fit();
+            }
             if (!ds41::pack::cut_block32_scales(*cut, es->shape[0], es->shape[1], decoded)) {
                 if (err_out) *err_out = "The scales do not cover the block of: " + w_name;
                 return false;
