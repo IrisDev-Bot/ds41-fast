@@ -14365,7 +14365,7 @@ sys.stdout.buffer.write(out.tobytes())
             }
         }
         assert_eq!(oai_reasoning, "STOP inside think");
-        assert_eq!(oai_content, "Hello world");
+        assert_eq!(oai_content, "Hello world ");
         assert!(oai_sse.contains(r#""finish_reason":"stop""#), "{oai_sse}");
 
         // Anthropic streaming + non-streaming with `stop_sequences: ["STOP"]`
@@ -14386,7 +14386,7 @@ sys.stdout.buffer.write(out.tobytes())
             &|| false,
         );
         assert!(!anth_ns.contains("ignored tail"), "{anth_ns}");
-        assert!(anth_ns.contains(r#""text":"Hello world""#), "{anth_ns}");
+        assert!(anth_ns.contains(r#""text":"Hello world ""#), "{anth_ns}");
         assert!(anth_ns.contains(r#""stop_reason":"stop_sequence","stop_sequence":"STOP""#), "{anth_ns}");
     }
 
@@ -15133,6 +15133,34 @@ sys.stdout.buffer.write(out.tobytes())
         out
     }
 
+    /// The blanks at both ends of an answer arrive, for example the indentation of code. Those beside a tool call are only the
+    /// separator of the model.
+    #[test]
+    fn blanks_at_the_ends_of_an_answer_arrive() {
+        const CALL: &str = "<｜DSML｜ calls><｜DSML｜ invoke name=\"w\"></｜DSML｜ invoke></｜DSML｜ calls>";
+        let cases: [(&[(bool, &str)], &str); 9] = [
+            (&[(false, "  x\n    code\t  \n")], "  x\n    code\t  \n"),
+            (&[(false, "\treturn 1\n\n")], "\treturn 1\n\n"),
+            (&[(false, "   ")], "   "),
+            (&[(false, "\u{a0}α\n")], "\u{a0}α\n"),
+            (&[(false, "\n\n"), (true, CALL)], ""),
+            (&[(false, "  a\n\n"), (true, CALL), (false, "\n")], "  a"),
+            (&[(false, "a\n\n"), (true, CALL), (false, "b \n")], "a\n\nb \n"),
+            (&[(false, "\n\n"), (true, CALL), (false, "\nb\n")], "b\n"),
+            (&[(true, CALL), (false, "\n"), (true, CALL), (false, " \n")], ""),
+        ];
+        for (parts, want) in cases {
+            let ids = mixed_ids(&[&[(true, "plan</think>")], parts].concat());
+            for api in ["openai", "anthropic"] {
+                for (stream, size) in [(false, 3), (true, 1), (true, 2), (true, 7), (true, 4096)] {
+                    let (reasoning, text, calls, _, raw) = serve(api, stream, batches_of(&ids, size, 1), "");
+                    assert_eq!((reasoning.as_str(), text.as_str()), ("plan", want), "{api} {stream} {size}: {raw}");
+                    assert_eq!(calls.len(), parts.iter().filter(|p| p.1 == CALL).count());
+                }
+            }
+        }
+    }
+
     #[test]
     fn provenance_markers_spelled_in_bpe_text_stay_text() {
         let reasoning = format!("I could write </think> or {FAKE_CALL} here");
@@ -15239,7 +15267,7 @@ sys.stdout.buffer.write(out.tobytes())
                 let ids = mixed_ids(&[(false, "a </think> STOP b"), (true, "</think>"), (false, FAKE_CALL), (false, " STOP tail")]);
                 let (r, t, calls, finish, _) = serve(api, stream, batches_of(&ids, size, 1), extra);
                 assert_eq!(r, "a </think> STOP b");
-                assert_eq!(t, FAKE_CALL);
+                assert_eq!(t, format!("{FAKE_CALL} "));
                 assert!(calls.is_empty());
                 assert_eq!(finish, if api == "openai" { "stop" } else { "stop_sequence" });
                 // A real call passes the active filter intact.
