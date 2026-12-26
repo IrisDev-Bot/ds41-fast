@@ -309,6 +309,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
     bool force_prefill_kernels,
     const std::function<bool()>& start_shared,
     const std::function<bool()>& finish_shared,
+    bool shared_beside,
     const __nv_bfloat16* d_x_norm,
     float* d_moe_out,
     const ds41::tp2_split_moe::Tp2CombineTx& moe_tx,
@@ -405,6 +406,9 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
                 "tp2 decode_phase_a_hot_slots", err_out)) {
             return false;
         }
+        // DS41_GAP_L2PF: with the shared expert on s_aux_ these were the last weights that stream_ reads in this layer.
+        const bool gap_here = shared_beside && l2pf_windows::gap_on(gap_l2pf_, l2pf_windows::kGapExperts, M);
+        if (gap_here && !check_cuda(cudaEventRecord(ev_gap_l2pf_, stream_), "gap l2pf behind the experts", err_out)) return false;
         const bool is_mode_a =
             (tp2_pool_backing_.mode == ds41::tp2::PoolBackingMode::HybridCudaMallocHostNuma);
         const auto promo_cfg = ds41::tp2_split_moe::plan_tp2_promote_launch(
@@ -490,6 +494,8 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
                 (!late_join && !check_cuda(cudaEventRecord(tp2_promo_ev_[1], s_aux_), "tp2 promo done record", err_out))) {
                 return false;
             }
+            // Behind the record above, or the join of the router prediction below would wait for it.
+            if (!launch_gap_l2pf(l2pf_windows::kGapExperts, layer_id, M, err_out, gap_here ? ev_gap_l2pf_ : nullptr)) return false;
             if (!check_cuda(ds41::tp2_split_moe::launch_tp2_canonical_combine_f32(
                     run_shared ? d_shared_out_ : nullptr, d_tp2_partials_, d_moe_out,
                     M, H, stream_, /*discard_partials_l2=*/true, tp2_gpu_fault_dev_,
@@ -2113,7 +2119,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 layer_id, M, H, I_rank, d_act_fp8_, d_act_scale_,
                 routed_eids, routed_rw, num_active,
                 run_shared, sp_active, force_prefill_kernels,
-                start_shared, finish_shared, d_x_in, d_moe_out, moe_tx, one_w2, err_out)) {
+                start_shared, finish_shared, /*shared_beside=*/wide_sh, d_x_in, d_moe_out, moe_tx, one_w2, err_out)) {
             return false;
         }
         shared_out_scope.restore();

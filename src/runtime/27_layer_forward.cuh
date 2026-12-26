@@ -1012,6 +1012,9 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     }
 
     if (!want_pdl_attn_to_ffn) stamp_decode(p36a::offset(layer_id, p36a::FfnMhc));
+    if (!sp_active && !force_prefill_kernels && M_q == M && !launch_gap_l2pf(l2pf_windows::kGapAttn, layer_id, M, err_out)) {
+        return false;
+    }
 
     // DS41_PREFILL_MHC_W1: what follows writes the FFN input of a layer-major chunk where the sweep reads it. The
     // attention had more than H bytes per row in these buffers.

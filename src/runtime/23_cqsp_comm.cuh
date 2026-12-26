@@ -791,6 +791,50 @@ l2pf_windows::Span Ds41Tp4Runtime::engram_wkv_head_span(const LayerWeights& lw, 
                                    kEngramFlatDim, l2pf_windows::kSpanCapBytes);
 }
 
+// DS41_GAP_L2PF: what the next kernels read comes into L2 on s_aux_ while the mHC steps and the collectives leave DRAM
+// idle. These are only hints, and nothing on stream_ waits for them before the next join of s_aux_.
+bool Ds41Tp4Runtime::launch_gap_l2pf(unsigned bit, int layer_id, int M, std::string* err_out, cudaEvent_t behind) {
+    namespace lw_pf = l2pf_windows;
+    if (!lw_pf::gap_on(gap_l2pf_, bit, M) || s_aux_ == nullptr || ev_l2pf_trigger_ == nullptr) return true;
+    const int R = weights_->rank(), W = weights_->world_size();
+    const auto mine = [&](const Fp8WeightView& w, int dim) { // this rank's rows, all of them with one node
+        if (!w.valid() || w.rows < dim) return lw_pf::Span{};
+        const auto r = sharded::row_shard(dim, R, W);
+        return lw_pf::span_head({w.weight + static_cast<size_t>(r.first) * w.cols, static_cast<size_t>(r.rows) * w.cols}, 128u, lw_pf::kSpanCapBytes);
+    };
+    lw_pf::Span s[3];
+    if (bit == lw_pf::kGapAttn) {
+        const DenseTensorView& gate = weights_->layer(layer_id).ffn_gate_weight;
+        if (gate.valid() && gate.dtype == ds41::pack::DTYPE_BF16) {
+            s[0] = {gate.data, static_cast<size_t>(kNumRoutedExperts) * kHiddenSize * sizeof(__nv_bfloat16)};
+        }
+    } else if (const int next = layer_id + 1; next >= cfg_.end_layer) {
+        s[0] = l2pf_head_span_;
+    } else if (weights_->has_layer(next) && !is_engram_layer(next)) {
+        const LayerWeights& lw = weights_->layer(next);
+        size_t unit = 0u;
+        const auto wqb = wq_b_slice_span(next, lw, M, unit);
+        s[0] = mine(lw.wq_a, kQLoraRank);
+        s[1] = mine(lw.wkv, kHeadDim);
+        s[2] = lw_pf::span_head(wqb, unit, lw_pf::kGapWqbBytes);
+    }
+    if (!s[0].valid()) return true;
+    if (behind == nullptr) {
+        behind = ev_l2pf_trigger_;
+        if (!check_cuda(cudaEventRecord(behind, stream_), "gap l2pf fork record", err_out)) return false;
+    }
+    if (!check_cuda(cudaStreamWaitEvent(s_aux_, behind, 0), "gap l2pf fork wait", err_out)) return false;
+    aux_stream_used_ = true;
+    const auto put = [&](lw_pf::Span a, lw_pf::Span b, int ctas) {
+        ds41::p20bd::cuda::launch_attn_window_l2pf(
+            ds41::p20bd::plan_attn_window_l2pf_spans(a.ptr, a.bytes, false, b.ptr, b.bytes, false, a.bytes + b.bytes),
+            ctas, ds41::p20bd::kAttnL2pfDefaultPaceNs, s_aux_, /*bulk=*/false, /*evict_normal=*/true);
+    };
+    put(s[0], s[1], bit == lw_pf::kGapAttn ? lw_pf::kGapGateCtas : lw_pf::kGapQaWkvCtas);
+    if (s[2].valid()) put(s[2], {}, lw_pf::kGapWqbCtas);
+    return check_cuda(cudaGetLastError(), "gap l2pf", err_out);
+}
+
 bool Ds41Tp4Runtime::run_engram_wkv_proj(
     const __nv_bfloat16* d_rows_src,
     const Fp8WeightView& wkv,
