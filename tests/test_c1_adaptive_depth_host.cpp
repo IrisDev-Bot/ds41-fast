@@ -396,7 +396,7 @@ void test_k8_reachable_at_three_ranks_only() {
     assert(now.k8 > 380 && now.first_k8 < 10);
 
     // Confident drafts get there too. Ordinary ones never do: the switch alone leaves them where they were, step for step
-    // (two nodes without offload have the table of four), and with the step times of three nodes one row less is verified.
+    // (two nodes without offload have the table of four), and with the step times of three nodes at most one row less is verified on average, never more.
     assert(run_ladder(0.98, three).k8 > 100);
     const auto mean = [](const LadderRun& r) { double s = 0.0; for (int k : r.verified) s += k; return s / double(r.verified.size()); };
     for (double conf : {0.50, 0.60, 0.70, 0.80}) {

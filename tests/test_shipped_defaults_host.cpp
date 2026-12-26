@@ -687,6 +687,8 @@ void check_recipe(const std::vector<Row>& rows) {
 static void check_step_times() {
     namespace price = ds41::tp3_cost;
     using Tree = ds41::c1::TreeCostV2Config;
+    for (const char* name : {"DS41_C1_TREE_COST_V2_MS", "DS41_C1_TREE_V2_STEP_MS", "DS41_C1_TREE_V2_SIBLING_MS", "DS41_C1_TREE_V2_CONT_MS", "DS41_C1_TREE_V2_INIT_TPS",
+                             "DS41_C1_TREE_V2_MIN_TPS", "DS41_C1_TREE_V2_MAX_TPS"}) ::unsetenv(name);
     const auto digest = [](int world) {
         return Tree::from_env(world <= 2 ? price::offload_scale_from_env(world) : price::from_env(world), world).digest_u64();
     };
@@ -698,8 +700,8 @@ static void check_step_times() {
 
 int main() {
     const auto rows = table();
+    check_defaults(rows); // clears the environment
     check_step_times();
-    check_defaults(rows);
     check_docs(rows);
     check_unlisted_test_switches(rows);
     check_recipe(rows);

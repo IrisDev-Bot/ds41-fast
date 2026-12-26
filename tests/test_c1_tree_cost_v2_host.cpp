@@ -703,7 +703,7 @@ void test_three_rank_prices() {
 void test_three_rank_stream_prices() {
     namespace tp3 = ds41::tp3_cost;
     clear_v2_env();
-    unsetenv("DS41_TP3_COST_SCALE");
+    for (const char* name : {"DS41_TP3_COST_SCALE", "DS41_TP2_COST_SCALE", "DS41_STREAM_PRICES", "DS41_C1_K8_UNLOCK_TP3"}) unsetenv(name);
     const auto c = TreeCostV2Config::from_env(tp3::from_env(3), 3);
     const double ms[] = {23.6, 27.0, 30.4, 33.6, 36.9, 40.4, 43.8, 47.1, 50.4};
     for (int m = 1; m <= TreeCostV2Config::kMaxM; ++m) assert(c.step_ms[m] == ms[m - 1]);
@@ -721,6 +721,11 @@ void test_three_rank_stream_prices() {
     setenv("DS41_C1_TREE_V2_SIBLING_MS", "2.1", 1);
     const auto own = TreeCostV2Config::from_env({}, 3);
     assert(own.step_ms[1] == 24.0 && own.step_ms[9] == 48.0 && own.sibling_ms == 2.1 && own.cont_ms == 2.3);
+    clear_v2_env();
+    // No row may cost less than the one before it. This one could be set with the old prices and is refused now.
+    setenv("DS41_C1_TREE_COST_V2_MS", "9:39.25", 1);
+    const auto low = TreeCostV2Config::from_env({}, 3);
+    assert(low.step_ms[9] == 50.4 && !low.has_explicit_step_ms);
     clear_v2_env();
     // The estimate for all planners (DS41_TP3_COST_SCALE=1) does not replace what has been measured.
     const auto scaled = TreeCostV2Config::from_env(tp3::kThreeRanks, 3);

@@ -65,7 +65,7 @@ These switches matter only with three Sparks, or work differently there:
 | `DS41_TP3_VISION_ROCE` | `1` | Image features go from rank 0 to ranks 1 and 2 over RoCE. `0` sends them over the management network: same answers, but running chats wait longer for a new picture when that network is Wi-Fi ([measured](tuning.md#ds41_tp3_vision_roce)) |
 | `DS41_DECODE_RSAG_MIN_BYTES_ATTN` | `327680` | From this size on the attention all-reduce takes two rounds instead of one hop. 20,480 bytes are one row, so the default is 16 rows. The MoE all-reduce has its own limit, `DS41_DECODE_RSAG_MIN_BYTES`, `524288` (26 rows) |
 | `DS41_RING_WAIT_L2PF_AFTER_R1` | `0` | `1` holds the weight prefetch of the two-round MoE all-reduce back until the first round is done |
-| `DS41_TP3_COST_SCALE` | `0` | `1` plans the drafts of several requests with estimated step times for three ranks instead of those measured on four. A single request has [measured ones](#step-times-of-one-request) |
+| `DS41_TP3_COST_SCALE` | `0` | `1` plans the drafts of several requests with estimated step times for three ranks instead of those measured on four. A single request keeps its [measured ones](#step-times-of-one-request), only its first guess of the speed and the prices of experts and long contexts are scaled |
 | `DS41_BUDGET_FINISH_WEIGHT` | `1.5` | At 2 or more streams, the request that will finish last gets more of the drafts. `0` counts all requests the same, as four Sparks do; up to `3` is allowed |
 | `DS41_PREFILL_CSA2_PRUNE` | `0` | Disables prefill CSA2 page certificate pruning on three nodes (four nodes keep `auto`). Setting `1` re-enables it |
 | `DS41_C1_K8_UNLOCK_TP3` | `1` | A single stream with reliable drafts verifies eight at once instead of seven. `0` turns it off |
@@ -170,12 +170,12 @@ Ten of the 24 prompts that are not prose gain 3 to 37%, and some lose up to 2.7%
 
 ## Step times of one request
 
-How many drafts are checked depends on what a step costs. Since v0.20.0 one request plans with step times from measurements on three Sparks (within 2% of the medians), before with those of four:
+How many drafts are checked depends on what a step costs. Since v0.20.0 one request plans with step times from measurements on three Sparks (within 2% of the medians), before with those of four Sparks:
 
 | Rows in a step | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Four Sparks, ms | 21.0 | 23.4 | 25.9 | 27.8 | 29.9 | 31.8 | 33.6 | 34.9 | 38.5 |
-| Three Sparks, ms | 23.6 | 27.0 | 30.4 | 33.6 | 36.9 | 40.4 | 43.8 | 47.1 | 50.4 |
+| Before, ms | 21.0 | 23.4 | 25.9 | 27.8 | 29.9 | 31.8 | 33.6 | 34.9 | 36.1 |
+| Now, ms | 23.6 | 27.0 | 30.4 | 33.6 | 36.9 | 40.4 | 43.8 | 47.1 | 50.4 |
 
 A second draft for the same place costs 2.4 ms, the row behind it 2.3 ms. With a temperature above 0, prose gets about 1.5% faster (8 of 8 own prompts, 90% range +1.0 to +2.0%). At temperature 0 there is no measured change. The output stays the same. `DS41_C1_TREE_COST_V2_MS`, `DS41_C1_TREE_V2_SIBLING_MS` and `DS41_C1_TREE_V2_CONT_MS` set other values.
 

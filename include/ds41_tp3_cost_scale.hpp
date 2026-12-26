@@ -6,7 +6,8 @@
 // 4/3 of the experts and the vocabulary and up to 3/2 of the attention heads, so a row costs more in
 // proportion than the fixed part of a step. The factors below come from scaling the four-rank stage
 // medians by those widths. They are an estimate. The step of one stream has been timed since: kThreeRankStream below is
-// the default and replaces them there. They are left for the planners of several streams.
+// the default and replaces them there. With DS41_TP3_COST_SCALE=1 the factors apply to the planners of several streams, and
+// for one stream to its first guess of the speed and to the prices of experts and long contexts.
 //
 // DS41_C1_TREE_COST_V2_MS, DS41_C1_TREE_V2_SIBLING_MS, DS41_C1_TREE_V2_CONT_MS, DS41_C1_TREE_FLOOR_MS and its
 // neighbours, and DS41_PROFILED_BUDGET_TABLE replace any of these prices. Prices only choose which drafts to verify, so
@@ -147,8 +148,9 @@ inline Scale from_env(int world) noexcept {
 //
 // K=8 has to beat K=7 by 5% until one K=8 step has run, and only a K=8 step counts as that trial. The
 // built-in M=9 price is a cautious guess that caps the gain near 1-2%, so the trial never comes. At two
-// or three ranks M=9 costs 3.5% more than M=8, so K=8 competes with K=7 on equal terms. Four ranks keep
-// the guess and the 5%. A price in DS41_C1_TREE_COST_V2_MS wins.
+// or three ranks K=8 competes with K=7 on equal terms. Three have their own M=9 price for one stream
+// (kThreeRankStream), otherwise M=9 costs 3.5% more than M=8. Four ranks keep the guess and the 5%. A
+// price in DS41_C1_TREE_COST_V2_MS wins.
 inline constexpr double kM9OverM8 = 36.10 / 34.87;
 
 inline bool k8_unlock_from_env(int world) noexcept {
