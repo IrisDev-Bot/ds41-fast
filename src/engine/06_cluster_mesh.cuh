@@ -1021,18 +1021,9 @@ public:
         }
         return true;
     }
-    // While this lives, votes and other small host exchanges of this rank wait up to `ms` for a late rank, not 5 or 10 s:
-    // for a transaction in which a rank may be busy for seconds.
-    class PatientHostWait {
-    public:
-        PatientHostWait(ClusterMesh& mesh, int64_t ms) noexcept : mesh_(mesh) { mesh_.set_host_wait_ms(ms); }
-        ~PatientHostWait() { mesh_.set_host_wait_ms(0); }
-        PatientHostWait(const PatientHostWait&) = delete;
-        PatientHostWait& operator=(const PatientHostWait&) = delete;
-    private:
-        ClusterMesh& mesh_;
-    };
-    void set_host_wait_ms(int64_t ms) noexcept { // 0 = the default of each transport
+    // How long votes and other small host exchanges of this rank wait for a late rank. 0 = the default of each transport:
+    // 5 s on the links, 10 s with SparkNet.
+    void set_host_wait_ms(int64_t ms) noexcept {
         for (auto& link : peer_links_) {
             if (link) link->set_wait_ms(ms > 0 ? static_cast<int>(ms) : ds41::comm::DualRailRoceLink::kDefaultWaitMs);
         }
