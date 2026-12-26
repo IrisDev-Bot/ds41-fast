@@ -6,6 +6,7 @@ How ds41-fast runs a model that is larger than the memory, what each change brou
 
 **Contents**
 
+- [What v0.20.0 made faster](#what-v0200-made-faster)
 - [Experts on the SSD](#experts-on-the-ssd)
 - [Which expert leaves RAM](#which-expert-leaves-ram)
 - [Decode steps](#decode-steps)
@@ -18,6 +19,31 @@ How ds41-fast runs a model that is larger than the memory, what each change brou
 - [Launcher, packer, tools and tests](#launcher-packer-tools-and-tests)
 - [Fixes in detail](#fixes-in-detail)
 - [Known limits](#known-limits)
+
+## What v0.20.0 made faster
+
+One change at a time against the same version without it, at 2,200&nbsp;MHz. **−** is less time per decode step, **+** is more tokens per second. All are on by default and keep the output. [Tuning](tuning.md) describes each setting. For three Sparks see [their page](tp3.md#short-next-turns-and-copied-drafts).
+
+| Change | Setting | One Spark | Two Sparks |
+| :--- | :--- | :--- | :--- |
+| Sorted memory pages | `DS41_PAGE_KINDS` | prose −2.7 to −2.9%, code −1.4 to −1.6% | about −3% |
+| Large matrices kept once, packed | `DS41_DENSE_ONE_COPY` | prose −2.2%, code about −1.5% | prose −1.1 to −1.6%, code −0.9 to −1.6%; first token of prompts from 32K about 1% later |
+| Better reads from the SSD | `DS41_OFFLOAD_ALIGNED_READS` | prose −1.5%, code and four chats −3% | about −0.6% |
+| Better plan for drafts, temperature above 0 | `DS41_SAMPLED_STREAM_PLAN` | prose +2.0% | prose +1.5% |
+| Better second drafts, temperature 0.7 | `DS41_SAMPLED_SIBLING` | prose +2.4% | prose +2.3% |
+| Copied and longer drafts | `DS41_EDIT_COPY`; one: `DS41_TP2_PREFILL_BANK_SLOTS=20`, two: `DS41_GREEDY_LONG_DRAFTS` | structured text, edits and agents about +2% | the same +5.0%, code +4.6%, at temperature 0 |
+| Weights loaded while nothing else reads | `DS41_GAP_L2PF`, `DS41_TP2_STREAM_L2PF` | prose −0.7% together | prose −1.3% and −0.5% |
+| Read-ahead for new prompts | `DS41_OFFLOAD_ROUTER_PRED=2` | – | prose and agents −0.7%, code −1.5%; prompts that come again: no change |
+| Attention starts earlier | `DS41_ATTN_L2PF_LATE_JOIN` | prose −1.0% | – |
+| Read-ahead starts earlier | `DS41_OFFLOAD_ROUTER_PRED_FIRST` | prose −0.6% | – |
+| Lighter drafts | `DS41_DRAFT_VOCAB` | English prose about −1% | English prose about −1% |
+| No work behind the end of an answer | always on | 155&nbsp;ms per answer, 5% of a short tool call | 25&nbsp;ms, 3% |
+| New chats | `DS41_TP2_NEW_CHAT` | first answer complete 65&nbsp;ms (prose) to 135&nbsp;ms (code) sooner | – |
+| One chunk less for some long prompts | `DS41_PREFILL_LONG_ROWS` | – | first token of 17K new tokens 25% sooner, of 36.5K 9% |
+| Pictures over the cable | `DS41_TP2_VISION_ROCE` | – | running answers wait less for a new picture if `DS41_PEERS` is a slow network |
+| Shorter start | always on | checksums with the processor's own instructions | the same |
+
+Prose does not change with the copied and longer drafts.
 
 ## Experts on the SSD
 
@@ -278,6 +304,17 @@ While the GPU computes a prompt, the SSD keeps reading. The experts of a layer g
 | 8,000 to 11,000 tokens | 13.6&nbsp;s | 12.4&nbsp;s | 3.8&nbsp;s | 2.7&nbsp;s |
 | About 2,000 tokens | 10.7&nbsp;s | 10.1&nbsp;s | 2.8&nbsp;s | 1.9&nbsp;s |
 | 1,000 to 1,400 tokens | 9.8&nbsp;s | 9.4&nbsp;s | 2.3&nbsp;s | 1.7&nbsp;s |
+
+### Ordinary text as a prompt
+
+`sparkDash` sends synthetic prompts, which need fewer experts from the SSD than ordinary text. Tokens divided by the time to the first token, v0.19.0, my own script, two runs each:
+
+| Prompt | 32K | 64K | 128K |
+| :--- | ---: | ---: | ---: |
+| One Spark, ordinary text | 2,365 | 3,570 | 4,010 |
+| One Spark, `sparkDash` | 4,732 | 5,088 | 5,279 |
+| Two Sparks, ordinary text | 6,441 | 7,032 | 7,326 |
+| Two Sparks, `sparkDash` | 8,586 | 9,064 | 9,256 |
 
 ## Prompts on two Sparks
 

@@ -2,7 +2,7 @@
 
 **Status: qualified in v0.16.0 on a live switchless ring (SparkIndex 2.3 = 85.2).** Three Sparks run the full GPU-Direct RoCE ring, split prefill (16,384-token chunks), paired 32K, Vision ON and an 8.4M-token elastic KV pool. The engine refuses three ranks unless `DS41_ENABLE_TP3=1` is set on every rank; the launcher sets it.
 
-**v0.19.0 on three Sparks (2026-12-25)**, right after v0.18.0 on the same machines: the same hashes and 16 of 16 equal answers, and a load test of five minutes passed. `speedbench` quick gave 87.1&nbsp;tok/s instead of 79.6, because the pauses with a Wi-Fi management network are gone; without pauses both are equally fast. Cold prefill of 128K took 9.1&nbsp;s. The results [below](#benchmarks) are from v0.16.0, except where a heading says v0.19.0.
+**v0.20.0 (2026-12-26):** one answer at TBD-301&nbsp;tok/s on average, eight together at TBD-311&nbsp;tok/s, and the first token of a new prompt of 128K tokens after TBD-323&nbsp;s ([results](#speedbench-and-sparkdash-v0200)). A start takes about TBD-320&nbsp;s. SparkIndex, SparkModelBench and RealMark are from v0.16.0.
 
 | Setup | Status | Benchmarks |
 | :--- | :--- | :--- |
@@ -56,6 +56,7 @@ These switches matter only with three Sparks, or work differently there:
 | :--- | :--- | :--- |
 | `DS41_RING_DIRECT` | `1` | `0` moves the collectives from the GPU ring to the CPU. Decode graphs, split prefill and the uneven QKV, Engram and drafter shards then stay off as well |
 | `DS41_SP_PREFILL` | `1` | `0` returns to one all-reduce of all rows per sublayer |
+| `DS41_PAGE_KINDS` | OPEN-1 | |
 | `DS41_VISION_DP` | `0` | `1` spreads the images of a request [over all three Sparks](vision.md#several-images-at-once-on-three-or-four-nodes-ds41_vision_dp1) |
 | `DS41_VISION_ASYNC` | `0` | `1` encodes images in slices of up to 40 ms between decode steps, so other streams do not wait for the whole image ([vision.md](vision.md#images-without-a-decode-pause-ds41_vision_async1)). Works the same with four Sparks |
 | `DS41_TP3_RANK2_BALANCE` | `0` | `1` gives rank 2, which has 8 attention heads fewer, more of two other projections. The output stays the same |
@@ -210,9 +211,33 @@ More tests check single parts with three-rank sizes, each on one Spark:
 
 ## Benchmarks
 
-Measured on three NVIDIA DGX Sparks in a switchless 200G RoCE ring (`v0.16.0`, built-in defaults, CUDA&nbsp;13.5.79 build, GPU clock capped at 2,200&nbsp;MHz, Vision ON, `DS41_KV_TOKENS=8388608`, `DS41_ENGRAM_CACHE_MIB=2048`):
+Three NVIDIA DGX Sparks in a switchless 200G RoCE ring, default settings, CUDA&nbsp;13.5.79 build, GPU clock capped at 2,200&nbsp;MHz, vision on. Each heading names its version.
 
-### SparkModelBench (7/7 lanes, `--effort low`, suite `f69e4fda7cc9`)
+### `speedbench` and `sparkDash` (`v0.20.0`)
+
+| `speedbench` quick, one stream | Decode |
+| :--- | ---: |
+| **All (geomean)** | **TBD-301&nbsp;tok/s** |
+| Code | TBD-303&nbsp;tok/s |
+| Prose | TBD-302&nbsp;tok/s |
+| Structured | TBD-304&nbsp;tok/s |
+| Agentic | TBD-305&nbsp;tok/s |
+| Long context | TBD-306&nbsp;tok/s |
+| Multilingual | TBD-307&nbsp;tok/s |
+
+30 prompts at temperature 0, first token after TBD-308&nbsp;s (median).
+
+| `sparkDash` prompt | 8K | 32K | 64K | 128K | 256K |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| Cold prefill, tokens / TTFT, tok/s | TBD-312 | TBD-313 | TBD-314 | TBD-315 | TBD-316 |
+
+`sparkDash` itself subtracts the TBD-317&nbsp;s of a very short prompt ([how](benchmarks.md#how-sparkdash-measures)): TBD-318&nbsp;tok/s at 32K and TBD-319&nbsp;tok/s at 128K.
+
+| `sparkDash`, chats at once | 4 | 8 | 32 (v0.19.0) | 64 (v0.19.0) |
+| :--- | ---: | ---: | ---: | ---: |
+| Decode together, tok/s | TBD-310 | TBD-311 | 324.9 | 450.6 |
+
+### SparkModelBench (`v0.16.0`, 7/7 lanes, `--effort low`, suite `f69e4fda7cc9`)
 
 | Test | TP=3 Switchless Ring (`v0.16.0`) |
 | :--- | :--- |
@@ -223,14 +248,6 @@ Measured on three NVIDIA DGX Sparks in a switchless 200G RoCE ring (`v0.16.0`, b
 | Cold prefill (8K / 32K / 64K / 128K / 256K) | 10,217 / 12,671 / 13,512 / **13,514** / 13,398&nbsp;tok/s |
 | Warm replay TTFT (8K–256K) | **0.004–0.010&nbsp;s** (`646.5×` speedup) |
 | 2-hop needles (16K–128K) &amp; NLL | **24/24** (`64.29&nbsp;s`) · short `1.29592` / 32K `0.55450` (`0` non-finite) |
-
-### `speedbench` and `sparkDash` (`v0.19.0`)
-
-| Suite | Result |
-| :--- | :--- |
-| **`speedbench` quick** (`30/30` valid, `2/2` sentinels identical) | **87.1&nbsp;tok/s** geomean (`88.0` median, **144.4&nbsp;ms** TTFT): agentic `103.6`, code `99.8`, structured `96.9`, longctx `88.7`, prose `73.9`, multilingual `73.1`&nbsp;tok/s |
-| **`sparkDash` concurrent decode** | C1 `69.9` · C4 `122.8` · C8 `163.6` · C32 `324.9` (two runs) · **C64 `450.6`** (median of three: `425.4` right after a start, `450.6`, `452.7`)&nbsp;tok/s |
-| **`sparkDash` cold prefill**, tokens / TTFT | 32K `13,790` · 64K `14,449` · 128K `14,472` · 256K `14,503`&nbsp;tok/s (net of 124.4&nbsp;ms: `14,551` · `14,856` · `14,674` · `14,604`) |
 
 ### `sparkDash`, `speedbench`, `RealMark` and Vision (`v0.16.0`)
 

@@ -4,69 +4,72 @@
 
 Faster answers on one, two and three Sparks, no more long pauses on three, and more pictures per conversation. The output stays bit-identical to v0.19.0 at temperature 0 and with a fixed seed.
 
-### Faster (v0.20.0)
+| v0.19.0 → v0.20.0 | One Spark | Two Sparks | Three Sparks |
+| :--- | ---: | ---: | ---: |
+| **`speedbench`, one stream, tok/s** | | | |
+| All 30 prompts | TBD-131 | TBD-231 | TBD-331 |
+| Prose | TBD-132 | TBD-232 | TBD-332 |
+| Code | TBD-133 | TBD-233 | TBD-333 |
+| **`sparkDash`, several chats, tok/s** | | | |
+| 4 chats together | TBD-134 | TBD-234 | TBD-334 |
+| 8 chats together | TBD-135 | TBD-235 | TBD-335 |
+| **`sparkDash`, first token of a new prompt** | | | |
+| 8K tokens | TBD-136 | TBD-236 | TBD-336 |
+| 128K tokens | TBD-137 | TBD-237 | TBD-337 |
+| **Start of the server** | TBD-138 | TBD-238 | TBD-338 |
 
-Measured at 2,200&nbsp;MHz, each change alone, so do not add them up. All are on by default unless noted. [Every setting](docs/tuning.md).
-
-**Every number of Sparks**
-
-- **Shorter start:** about 55 instead of 98&nbsp;s on one Spark and 46 instead of 75&nbsp;s on two. The checksums of the weights now use the processor's own instructions for them. The same files are checked.
-
-**One Spark**
-
-- **Faster memory reads (`DS41_PAGE_KINDS`):** 2.7 to 2.9% less time per step on prose, 1.4 to 1.6% on code. The start takes 5 to 11&nbsp;s longer. Two Sparks: about 3% on both.
-- **Large matrices kept once, packed (`DS41_DENSE_ONE_COPY`):** a step takes 2.2% less time on prose and about 1.5% on code. Two Sparks: 1.1 to 1.6% on prose, and the first token of prompts from 32K comes about 1% later.
-- **Better reads from the SSD (`DS41_OFFLOAD_ALIGNED_READS`):** a step takes 1.5% less time on prose, 3% on code and with four chats. Two Sparks: about 0.6%.
-- **Better plan for drafts (`DS41_SAMPLED_STREAM_PLAN`):** prose +2.0% with a temperature above 0. Two Sparks: +1.5%.
-- **Better choice of second drafts (`DS41_SAMPLED_SIBLING`):** prose +2.4% at temperature 0.7. Two Sparks: +2.3%.
-- **Copied and longer drafts (`DS41_EDIT_COPY`, `DS41_TP2_PREFILL_BANK_SLOTS`):** structured text, edits and agents together about +2%. Prose does not change.
-- **Work that starts earlier (`DS41_ATTN_L2PF_LATE_JOIN`, `DS41_OFFLOAD_ROUTER_PRED_FIRST`):** 1.0% and 0.6% less time per step on prose.
-- **Weights read ahead (`DS41_TP2_STREAM_L2PF`, `DS41_GAP_L2PF`):** 0.7% less time per step on prose. Two Sparks: 0.5% from the first of them.
-- **No work behind the end of an answer:** about 155&nbsp;ms less per answer, 5% of a short tool call. Two Sparks: 25&nbsp;ms, 3%.
-- **New chats (`DS41_TP2_NEW_CHAT`):** the first answer is complete about 65&nbsp;ms sooner on prose and 135&nbsp;ms on code. [More](docs/one-and-two-sparks-details.md#a-new-chat-makes-room-first).
-- **Lighter drafts (`DS41_DRAFT_VOCAB`):** English prose takes about 1% less time per step on one and two Sparks.
-
-**Two Sparks**
-
-- **Longer and copied drafts (`DS41_GREEDY_LONG_DRAFTS`, `DS41_EDIT_COPY`):** structured text, edits and agents +5.0% at temperature 0, code +4.6%. Prose does not change.
-- **Weights loaded while the Sparks exchange data (`DS41_GAP_L2PF`):** 1.3% less time per step on prose.
-- **Better read-ahead for new prompts (`DS41_OFFLOAD_ROUTER_PRED=2`):** with new prompts a step takes 0.7% less time on prose and agents and 1.5% less on code. Prompts that come again do not change.
-- **First token** 5% sooner with prompts of 1.5K to 11K tokens.
-- **One chunk less for some long prompts (`DS41_PREFILL_LONG_ROWS`):** the first token of a prompt of 17K new tokens comes 25% sooner, of 36.5K 9%. Lengths that need as many chunks as before, for example 32K, do not change. No measurable cost while answering (within 0.3%). A request that arrives while such a chunk runs waits up to 0.3&nbsp;s longer on average. [More](docs/one-and-two-sparks-details.md#one-chunk-less).
-- **Pictures over the cable (`DS41_TP2_VISION_ROCE`):** running answers wait less for a new picture when `DS41_PEERS` is a slow network.
-
-**Three Sparks**
-
-- **Short next turns (`DS41_PREFIX_MICRO_CONT`):** the first token of a turn with up to about 900 new tokens comes after 0.11 to 0.31 instead of 0.60 to 0.84&nbsp;s. [More](docs/tp3.md#short-next-turns-and-copied-drafts).
-- **Copied drafts (`DS41_EDIT_COPY`):** agents, edits and structured text +3 to +5%, code +2 to +3%. Prose does not change.
-- **Measured step times for the draft planner:** about 1.5% on sampled prose, no measured change at temperature 0. [More](docs/tp3.md#step-times-of-one-request).
-
-**One, two and three Sparks**
-
-- **JSON schemas (`DS41_JSON_SCHEMA=1`, off by default):** a schema costs 1 to 2% of the speed at temperature 0 on two and three Sparks, instead of about 17% on two and 26% on three, and nothing measurable on one, for the same answers. With a schema, that is 29 tokens per second on one Spark, 77 on two and 94 on three. [How it works](docs/tuning.md#ds41_json_schema).
-
-### Fixed (v0.20.0)
-
-- **Two to four Sparks, a short pause of the network between the Sparks** could stop the engine. The network card now keeps trying several times longer. With sparknet, as on a ring of four Sparks, remove `SPARKNET_ROCE_QP_TIMEOUT=10` from your `cluster.conf` ([details](docs/running.md#two-to-four-sparks-set-a-longer-network-limit)). Since v0.6.0.
-- **Three Sparks:** running chats no longer pause for the management network when a conversation is evicted, the context memory grows or a picture arrives. With `DS41_PEERS` on Wi-Fi, 7 of 8 rounds of four staggered 15K prompts had a pause above 1.6&nbsp;s with v0.19.0, and none of 8 with v0.20.0. [More](docs/tp3.md).
-- **Three and four Sparks, a long prompt that never started:** while short prompts kept coming next to running answers, a prompt from about 17,000 tokens on (25,000 on three Sparks) could wait without end. Now at most three rounds of short prompts run between two turns of long ones. In v0.12.0 to v0.19.0, on three Sparks since v0.16.0.
-- **Three and four Sparks, not enough free memory:** the start says so before it loads anything. If only the larger prompt chunks do not fit, it uses smaller ones and logs a warning.
-- **An interrupted start** no longer blocks the next one while it reads new Engram files.
-- **A drive that hangs:** a read that never comes back while the server stops can no longer write into memory that was already freed. Very unlikely, and also in v0.19.0.
-- **One Spark, memory runs out while a draft is prepared:** the engine now always stops with a final error, as the server already did. Before, a program that calls the library itself could try the step again and get other tokens.
-- **Turning thinking off:** `"thinking": {"type": "disabled"}` and `chat_template_kwargs: {"thinking_mode": "chat"}` now work in chat completions. Before, they were ignored.
-
-### New (v0.20.0)
-
-- **More pictures:** up to 128 per request and 26,214 picture tokens, for example 40 of 1024×1024. Requests above a limit get a clear error with the numbers. [Limits](docs/vision.md).
+Both versions ran in turn on the same Sparks, with default settings and the GPU clock capped at 2,200&nbsp;MHz. All results: [one](docs/tp1.md#results), [two](docs/tp2.md#results) and [three Sparks](docs/tp3.md#benchmarks).
 
 ### Upgrade (v0.20.0)
 
 - Packs stay valid.
-- The startup protocol goes from 22 to **25**: update `ds41-serve` and `libds41_fast.so` together on all Sparks.
-- The number of the C interface goes from 3 to **4**, so a library and a server of different releases refuse each other.
-- With `DS41_JSON_SCHEMA=1`, a JSON schema cannot continue a text (`"wo_eos": true`) or answer a `task`: HTTP `400`. Before, the JSON could be broken.
-- Programs that use the C interface: grammar hooks now need `DS41_JSON_SCHEMA=1` on every Spark when the engine starts (`DS41_REDRAW_TEST=1` switches their buffers on too). Without it `DS41_CAP_GRAMMAR_MASK` is not set.
+- Update `ds41-serve` and `libds41_fast.so` together on all Sparks. Different versions refuse each other (startup protocol 22 → **25**, C interface 3 → **4**).
+- **With sparknet**, as on a ring of four Sparks: remove `SPARKNET_ROCE_QP_TIMEOUT=10` from your `cluster.conf` ([why](docs/running.md#two-to-four-sparks-set-a-longer-network-limit)).
+- **With `DS41_JSON_SCHEMA=1`:** a schema can no longer continue a text (`"wo_eos": true`) or answer a `task`. Such requests get HTTP `400`; before, the JSON could be broken.
+- Programs that use the C interface with grammars: [what changes](docs/tuning.md#ds41_json_schema).
+
+### Faster (v0.20.0)
+
+Each change was measured alone, so do not add them up. All are on by default. [The full list with settings and measurements](docs/one-and-two-sparks-details.md#what-v0200-made-faster).
+
+**One Spark**
+
+- **All answers:** the start sorts the memory so that it reads faster (`DS41_PAGE_KINDS`), and large matrices are kept only once. A step takes 2.8% and 2.2% less time on prose, 1.5% each on code.
+- **Edits, tools and structured text:** about 2% faster, because drafts copy earlier text with changes.
+- **Temperature above 0:** prose is 2.0 to 2.4% faster with a better choice of drafts.
+- **New chats:** the first answer is complete 65&nbsp;ms (prose) to 135&nbsp;ms (code) sooner. Every answer ends about 155&nbsp;ms sooner.
+- **Smaller changes:** better reads from the SSD, lighter drafts and work that starts earlier.
+
+**Two Sparks**
+
+- **All answers:** the same two changes take about 3% and, on prose, 1.1 to 1.6% off a step.
+- **Edits, tools and structured text:** 5.0% faster at temperature 0, code 4.6%.
+- **New prompts:** a step takes 0.7% less time on prose and 1.5% on code, because the right experts are read ahead.
+- **Long prompts:** some need [one chunk less](docs/one-and-two-sparks-details.md#one-chunk-less), so the first token of 17K new tokens comes 25% sooner. OPEN-2
+- **Smaller changes:** weights loaded while the Sparks exchange data, and better drafts with a temperature above 0.
+
+**Three Sparks**
+
+- **Next turns of a chat:** with up to about 900 new tokens the first token comes after 0.11 to 0.31 instead of 0.60 to 0.84&nbsp;s ([table](docs/tp3.md#short-next-turns-and-copied-drafts)).
+- **Edits, tools and structured text:** 3 to 5% faster, code 2 to 3%.
+- **Temperature above 0:** prose is about 1.5% faster with [measured step times](docs/tp3.md#step-times-of-one-request).
+- OPEN-1
+
+### New (v0.20.0)
+
+- **More pictures:** up to 128 per request and 26,214 picture tokens, for example 40 of 1024×1024. Above a limit you get a clear error with the numbers. [Limits](docs/vision.md).
+- **JSON schemas cost less** (`DS41_JSON_SCHEMA=1`, off by default): 1 to 2% of the speed at temperature 0 instead of about 17% on two and 26% on three Sparks, and nothing measurable on one. [How it works](docs/tuning.md#ds41_json_schema).
+
+### Fixed (v0.20.0)
+
+- **Two to four Sparks, a short pause of the network** could stop the engine. The network card now keeps trying several times longer. Since v0.6.0.
+- **Three Sparks, long pauses with `DS41_PEERS` on Wi-Fi:** running chats no longer wait for that network. With four long prompts 7 of 8 rounds had a pause above 1.6&nbsp;s, now none ([table](docs/tp3.md#control-traffic-over-the-cables)).
+- **Three and four Sparks, a long prompt that never started:** from about 17,000 tokens on (25,000 on three) it could wait without end while short prompts kept coming. In v0.12.0 to v0.19.0, on three Sparks since v0.16.0.
+- **Three and four Sparks, too little free memory:** the start says so before it loads anything. If only the larger prompt chunks do not fit, it uses smaller ones and logs a warning.
+- **An interrupted start** no longer blocks the next one while it reads new Engram files.
+- **A drive that hangs** while the server stops can no longer write into memory that was already freed. Very unlikely.
+- **One Spark, memory runs out while a draft is prepared:** the engine now always stops with a final error. Before, a program that calls the library itself could try the step again and get other tokens.
+- **Turning thinking off:** `"thinking": {"type": "disabled"}` and `chat_template_kwargs: {"thinking_mode": "chat"}` were ignored in chat completions and now work.
 
 ## v0.19.0 — 2026-12-25
 
