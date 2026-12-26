@@ -324,9 +324,9 @@ std::vector<Row> table() {
             const auto on = [](int w) { return ds41::dense_one::decide(w, true, std::getenv("DS41_DENSE_ONE_COPY")).on; };
             return on(3) || on(4) || on(1) != on(2) ? "other" : b(on(1)); }},
         {"DS41_PAGE_KINDS", "1", kOn, [] {
-            // Two nodes. One node: 2 by default, three and four: off.
+            // One and two nodes. Three and four: off.
             const auto value = [](int w) { return ds41::page_kinds::switch_from_env(w).value; };
-            return value(1) != 2 || value(3) != -1 || value(4) != -1 ? "other" : n(value(2)); }},
+            return value(1) != value(2) || value(3) != -1 || value(4) != -1 ? "other" : n(value(2)); }},
         {"DS41_SHARD_ATTN_DECODER", "1", kOn, [] {
              return b(ds41::attn_shard_load::decide(2, std::getenv("DS41_SHARD_ATTN_DECODER"), false).on);
          }},
