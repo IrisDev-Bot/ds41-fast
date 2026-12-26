@@ -2726,6 +2726,13 @@ public:
             tp2_doorbell_host_,
             tp2_gpu_fault_host_) || !draft_experts_ok(nullptr);
     }
+    // One line for the log after a fault, "" without experts on the SSD. After a lost GPU fence it has the fault words only.
+    void nvme_fault_report(char* out, size_t bytes) const noexcept {
+        if (bytes != 0u) out[0] = '\0';
+        if (!nvme_offload_active_) return;
+        const uint32_t gpu_word = tp2_gpu_fault_host_ ? __atomic_load_n(tp2_gpu_fault_host_, __ATOMIC_ACQUIRE) : 0u;
+        tp2_proxy_.fault_report(gpu_word, !teardown_quarantined(), out, bytes);
+    }
     // False after a missing expert of the draft model could not be read. Drafts made since then are worthless.
     bool draft_experts_ok(std::string* err_out) const noexcept {
         if (!draft_expert_wait_.active()) return true;
@@ -4581,6 +4588,7 @@ private:
     uint8_t*                d_early_act_fp8_ = nullptr; // [16, 6144]
     uint8_t*                d_early_act_sc_ = nullptr;  // [16, 192]
     __nv_bfloat16*          d_engram_kv_l14_ = nullptr; // [16, 25600]
+    __nv_bfloat16*          d_engram_kv_l1_ = nullptr;  // the same for layer 1, only with DS41_TP2_ENGRAM_IN_WAIT=2
     __nv_bfloat16*          d_seed_stage_ = nullptr;    // [3, 64, 512]
     __nv_bfloat16*          h_early_tx_ = nullptr;      // pinned [16, 6400]
     __nv_bfloat16*          h_early_rx_ = nullptr;      // pinned [4, 16, 6400]
@@ -5811,6 +5819,7 @@ private:
     }
 
     // Waits until the proxy has answered the last decode step, so that the banks and slots are free for a prefill.
+    bool tp2_finish_broken_pass(std::string* err_out);
     bool tp2_quiesce_decode(std::string* err_out);
     // Launches the promotions that an earlier layer has held back. `pass_ends`: whatever the layer at hand misses.
     bool tp2_promote_held(bool pass_ends, std::string* err_out);
@@ -6014,7 +6023,7 @@ private:
     bool           tp2_cold_beside_     = false;   // DS41_TP2_COLD_BESIDE: s_promo_ has the cold experts of a layer, up to its combine
     bool           tp2_promo_open_      = false;   // stream_ has not waited for the last work on s_promo_ yet
     int            tp2_promo_in_wait_   = 0;       // DS41_TP2_PROMO_IN_WAIT
-    bool           tp2_promo_held_      = false;   // ... and a layer may have left some for a later one
+    bool           tp2_pass_open_       = false;   // ... and a decode pass has begun and not reached its end
     int            tp2_engram_in_wait_  = 0;       // DS41_TP2_ENGRAM_IN_WAIT
     bool           tp2_combine_tx_      = false;   // DS41_TP2_COMBINE_TX
 

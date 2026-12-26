@@ -423,8 +423,27 @@ void test_suite_1_role_major_pipelining() {
             W2_CHECK(ask(12u) && released.load(std::memory_order_acquire));
             gpu.join();
             W2_CHECK(db.out_promotions[0].src_staging_ptr == held && bytes_of(held, 12u) && !proxy.is_faulted());
+            // Nobody has made the copies of 10, 11 and 12, and yet the GPU says from here on that all of them are done: that is
+            // what a forgotten copy looks like. No slot without its expert may go to another one, or two experts would share it.
+            // A miss that finds only such slots is served from its read buffer.
+            uint32_t replaced = 0u;
+            for (uint16_t eid = 13u; eid < 40u; ++eid) {
+                db.store_promo_done_seq_release(db.load_req_seq_acquire());
+                W2_CHECK(ask(eid) && bytes_of(split_tbl->load_cold_staging_ptr_acquire(0u, eid), eid));
+                std::unique_lock<std::mutex> lk(proxy.io_mutex());
+                for (const uint16_t waits : {uint16_t{10u}, uint16_t{11u}, uint16_t{12u}}) W2_CHECK(cache.layer(0u).is_resident(waits));
+                W2_CHECK(cache.layer(0u).is_resident(eid) == (db.out_num_promotions == 1u));
+                for (uint32_t i = 0u; i < db.out_num_promotions; ++i) {
+                    W2_CHECK(db.out_promotions[i].victim_eid >= 0 && db.out_promotions[i].victim_eid < 4); // one of the start
+                    ++replaced;
+                }
+            }
+            W2_CHECK(replaced == 1u && !proxy.is_faulted());
         }
         proxy.stop();
+        // Started again, the request numbers begin at 1: the hint of the last life must not count.
+        db.reset();
+        W2_CHECK(proxy.init(pcfg, &cache, &eng, &arb, &db, nullptr, backing, split_tbl.get()) && proxy.opened_layer().seq == 0u);
         eng.shutdown();
     }
     std::printf("  PASS Suite 1 (W13->W2 ordering, <=96 MiB blk-mq cap, W13/W2 EIO fail-closed)\n");
