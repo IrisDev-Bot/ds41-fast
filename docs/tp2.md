@@ -198,7 +198,7 @@ More: [known limits](one-and-two-sparks-details.md#known-limits).
 | The first answers after a start are slow | Normal. The server still learns which experts your texts need. Send a few prompts before you measure |
 | Everything is slower than in the results | Check that both devices of the cable are in `DS41_VERBS`, and measure the cable as shown [above](#cable-and-addresses) |
 | New conversations with the same system prompt and tools start slowly | `DS41_PREFIX_SPLIT=1` keeps that part for later ones ([details](one-and-two-sparks-details.md#shared-beginnings-of-conversations)) |
-| Long prompts or images get HTTP 503 | Set `DS41_TP2_AVG_CAP` to a number. `auto` equals about TBD-224 without a desktop session, and each step down frees about 360&nbsp;MiB on each Spark. A number also turns `DS41_PREFILL_LONG_ROWS` off and sets `DS41_TP2_PREFILL_BANK_SLOTS` to `8` |
+| Long prompts or images get HTTP 503, and the message names memory | Look for `avg_cap=` in the log of the start and set `DS41_TP2_AVG_CAP` to 16 less. Each further step down frees about 360&nbsp;MiB on each Spark. With a number, `DS41_PREFILL_LONG_ROWS` is off, and `DS41_TP2_PREFILL_BANK_SLOTS` is `8` unless you set it |
 | Everything pauses for seconds after days of use | Free memory is in small pieces: [Long pauses](running.md#long-pauses) |
 
 <a id="settings--tuning"></a>

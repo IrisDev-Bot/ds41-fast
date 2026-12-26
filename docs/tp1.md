@@ -143,7 +143,7 @@ More: [known limits](one-and-two-sparks-details.md#known-limits).
 | The first answers after a start are slow | Normal. The server still learns which experts your texts need. Send a few prompts before you measure |
 | First tokens come late while others are being answered | `DS41_DECODE_SHARE=0` gives prompts more of the time. Running answers then hardly move while prompts are read |
 | New conversations with the same system prompt and tools start slowly | `DS41_PREFIX_SPLIT=1` keeps that part. It helps one conversation after the other, but several that start together can get slower ([numbers](tuning.md#shared-beginnings-of-new-conversations-one-spark)) |
-| Long prompts or images get HTTP 503 | Set `DS41_TP2_AVG_CAP` to a number. `auto` equals about TBD-124 without a desktop session, and each step down frees about 720&nbsp;MiB. A number also sets `DS41_TP2_PREFILL_BANK_SLOTS` to `8`, so copies are at most 7 tokens per step |
+| Long prompts or images get HTTP 503, and the message names memory | Look for `avg_cap=` in the log of the start and set `DS41_TP2_AVG_CAP` to 8 less. Each further step down frees about 720&nbsp;MiB. With a number, `DS41_TP2_PREFILL_BANK_SLOTS` is `8` unless you set it, so copies are at most 7 tokens per step |
 | Everything pauses for seconds after days of use | Free memory is in small pieces: [Long pauses](running.md#long-pauses) |
 
 <a id="settings-and-tuning"></a>
