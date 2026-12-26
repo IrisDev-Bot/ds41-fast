@@ -330,7 +330,7 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
 }
 
 l2pf_windows::Span Ds41Tp4Runtime::lm_head_first_span(int M, bool needs_all_logits) const {
-    if (!l2pf_windows::w1_tail(M)) return {};
+    if (!l2pf_windows::w1_tail(M) && !l2pf_windows::gap_on(gap_l2pf_, l2pf_windows::kGapExperts, M)) return {};
     using ds41::lmhead_g16::HeadPath;
     const int V_local = weights_->head_weight().rows;
     switch (lm_head_path(M, needs_all_logits)) {

@@ -312,6 +312,7 @@ bool Ds41Tp4Runtime::init(
     if (!check_cuda(cudaEventCreateWithFlags(&ev_moe_in_ready_, cudaEventDisableTiming), "ev_moe_in_ready", err_out) ||
         !check_cuda(cudaEventCreateWithFlags(&ev_shared_done_, cudaEventDisableTiming), "ev_shared_done", err_out) ||
         !check_cuda(cudaEventCreateWithFlags(&ev_l2pf_trigger_, cudaEventDisableTiming), "ev_l2pf_trigger", err_out) ||
+        !check_cuda(cudaEventCreateWithFlags(&ev_gap_l2pf_, cudaEventDisableTiming), "ev_gap_l2pf", err_out) ||
         !check_cuda(cudaEventCreateWithFlags(&ev_aux_idle_, cudaEventDisableTiming), "ev_aux_idle", err_out) ||
         !check_cuda(cudaEventCreateWithFlags(&ev_dspark_mhc_start_, cudaEventDisableTiming), "ev_dspark_mhc_start", err_out) ||
         !check_cuda(cudaEventCreateWithFlags(&ev_dspark_mhc_done_, cudaEventDisableTiming), "ev_dspark_mhc_done", err_out)) {
@@ -1669,6 +1670,14 @@ bool Ds41Tp4Runtime::init(
             if (on && ds41::wormhole::c1_rdma_stripe_env())
                 std::fprintf(stderr, "[ds41_tp4] rank=%d WARNING: DS41_C1_RDMA_STRIPE=1 takes the same AllReduce and "
                              "ignores the third span (no wq_b tail)\n", weights_->rank());
+        }
+        // DS41_GAP_L2PF: one and two nodes, silent when off.
+        if (const unsigned gap = ds41::l2pf_windows::gap_mask(tp_policy_.gap_l2pf_default); gap != 0u) {
+            using namespace ds41::l2pf_windows;
+            gap_l2pf_ = tp_policy_.gap_l2pf ? gap : 0u;
+            std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_GAP_L2PF=%u: %s (behind the experts %d, behind the attention %d, up to %d rows)\n",
+                         weights_->rank(), gap, gap_l2pf_ ? "on" : "INACTIVE, one or two nodes only",
+                         (gap & kGapExperts) ? 1 : 0, (gap & kGapAttn) ? 1 : 0, kGapMaxM);
         }
         // DS41_TP3_WQB_FULL_L2PF (default 1): three ranks only, silent with four.
         if (ds41::l2pf_windows::wqb_full_on(true, weights_->world_size(), ds41::l2pf_windows::kWqbFullMinM)) {
@@ -4738,6 +4747,7 @@ void Ds41Tp4Runtime::destroy() {
     destroy_ev(ev_moe_in_ready_);
     destroy_ev(ev_shared_done_);
     destroy_ev(ev_l2pf_trigger_);
+    destroy_ev(ev_gap_l2pf_);
     destroy_ev(ev_aux_idle_);
     for (auto& seg : embed_stage_segs_) destroy_ev(seg.uploaded);
     destroy_prefill_slice_events(preserve_gpu_bufs);

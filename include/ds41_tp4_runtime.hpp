@@ -4265,6 +4265,8 @@ private:
     // DS41_TP3_QTAIL_HEADS: what rank 2 reads of `wq_b` after the slice in wq_b_slice_span. Empty elsewhere.
     l2pf_windows::Span qtail_rest_span(const LayerWeights& lw, int M) const;
     l2pf_windows::Span engram_wkv_head_span(const LayerWeights& lw, int M) const;
+    // `behind`: an event on stream_ to start behind, or null for the end of stream_ now.
+    bool launch_gap_l2pf(unsigned bit, int layer_id, int M, std::string* err_out, cudaEvent_t behind = nullptr);
     l2pf_windows::Span lm_head_first_span(int M, bool needs_all_logits) const;
     bool run_moe_sublayer(
         int layer_id,
@@ -4488,6 +4490,8 @@ private:
     cudaEvent_t             ev_dspark_mhc_done_  = nullptr; // Pass 17F.1: mHC-behind-AR completion sync
     cudaEvent_t             ev_shared_done_ = nullptr;
     cudaEvent_t             ev_l2pf_trigger_ = nullptr;
+    cudaEvent_t             ev_gap_l2pf_     = nullptr; // DS41_GAP_L2PF: the end of the resident experts
+    unsigned                gap_l2pf_        = 0u;      // its parts that are on
     cudaEvent_t             ev_aux_idle_ = nullptr;
     // Lazily allocated on first prefill_slice_point() so C=1 and disabled slicing create 0 events.
     cudaEvent_t             ev_slice_join_comm_    = nullptr; // A13: pre-park event join for comm_stream_
@@ -5686,6 +5690,7 @@ private:
         bool force_prefill_kernels,
         const std::function<bool()>& start_shared,  // DS41_OFFLOAD_DOORBELL_FIRST, else it does nothing
         const std::function<bool()>& finish_shared, // starts it as well if nobody has
+        bool shared_beside,                         // it runs on s_aux_, not on stream_ in finish_shared()
         const __nv_bfloat16* d_x_norm,
         float* d_moe_out,
         const ds41::tp2_split_moe::Tp2CombineTx& moe_tx, // on(): the decode split sends its sum itself, d_moe_out stays as it is
