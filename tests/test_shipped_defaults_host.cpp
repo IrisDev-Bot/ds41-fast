@@ -426,12 +426,12 @@ std::vector<Row> table() {
         {"DS41_OFFLOAD_READ_AHEAD_TAIL", "0", kOptIn, [] { return b(ds41::tp2::resolve_read_ahead_tail(std::getenv("DS41_OFFLOAD_READ_AHEAD_TAIL"))); }},
         {"DS41_OFFLOAD_READ_WINDOW", "0", kOptIn, [] { return b(ds41::tp2::resolve_read_window(std::getenv("DS41_OFFLOAD_READ_WINDOW"))); }},
         {"DS41_OFFLOAD_ALIGNED_READS", "1", kOn, [] {
-            // On at one node only, and only on a drive like the measured one.
+            // On at one and two nodes, and only on a drive like the measured one.
             ds41::tp2::DriveCommandMap spark{};
             spark.one_nvme = spark.known = spark.blocks_fit = true;
             const auto on = [](int w, const ds41::tp2::DriveCommandMap& d) {
                 return ds41::tp2::resolve_aligned_reads(w, std::getenv("DS41_OFFLOAD_ALIGNED_READS"), d) > 0u; };
-            return on(2, spark) || on(3, spark) || on(4, spark) || on(1, {}) ? std::string("other") : b(on(1, spark)); }},
+            return on(1, spark) != on(2, spark) || on(3, spark) || on(4, spark) || on(1, {}) || on(2, {}) ? std::string("other") : b(on(1, spark)); }},
         {"DS41_TP2_COLD_SHIELD", "0", kOptIn, [] {
             using ds41::cold_shield::config_from_env;
             return b(config_from_env(1).enabled || config_from_env(2).enabled); }},
