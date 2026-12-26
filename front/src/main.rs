@@ -12235,16 +12235,19 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             verify.admit(verify.source_id(&raw), images_grid, if i < 76 { vision_cache::FeatureBuf::zeroed(184 * 5120) } else { None });
         }
         // `submit` as the engine does it, with the first images in the prefix: `prefixes` for one attempt after the other.
+        let submits = std::cell::Cell::new(0);
         let compare_shrinking = |ids: &[usize], prefixes: &[usize], encode: Option<&mut vision::EncodeFn>| {
             let images: Vec<_> = ids.iter().map(|&i| image(&verify, i)).collect();
             let cached: Vec<_> = images.iter().map(|i| i.features.is_some()).collect();
             let mut attempts = prefixes.iter().chain(std::iter::repeat(prefixes.last().unwrap()));
+            submits.set(0);
             vision::submit_resolving_with(&verify, vec![0], images, None, &|| false, encode, |p, mut imgs| {
                 let prefix = *attempts.next().unwrap();
+                submits.set(submits.get() + 1);
                 let mut rc = ffi::DS41_OK;
                 for (i, img) in imgs.iter_mut().enumerate() {
                     let r = img.ffi_ref(true);
-                    img.result = ffi::DS41_IMAGE_SKIPPED;
+                    img.result = if i < prefix { ffi::DS41_IMAGE_SKIPPED } else { 0 };
                     if i >= prefix && r.patches_f32.is_null() && r.features_bf16.is_null() {
                         img.result = ffi::DS41_IMAGE_NEEDED;
                         rc = ffi::DS41_ERR_IMAGE_DATA;
@@ -12274,7 +12277,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         let ids: Vec<_> = std::iter::once(300).chain(0..75).collect();
         let known = vision::parse_data_image_url(&tagged_png_url("many-300")).unwrap();
         verify.admit(verify.source_id(&known), images_grid, None);
-        assert_eq!(compare_shrinking(&ids, &[1, 0], Some(&mut encode)), Ok(()));
+        assert_eq!((compare_shrinking(&ids, &[1, 0], Some(&mut encode)), submits.get()), (Ok(()), 3));
     }
 
     /// Many requests that wait, each with the file of an image that the server has seen before or with an input that
@@ -12582,7 +12585,8 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     }
 
     /// The reused prefix holds 75 images that the server no longer knows, so they were decoded. They give their memory to the
-    /// new one instead of a 400, with and without encoder jobs. If the prefix goes away meanwhile, the client is asked to try again.
+    /// new one instead of a 400, with and without encoder jobs. If the engine then does not use the prefix, the client is asked to
+    /// try again. While there is room for all, they keep their pixels.
     #[test]
     fn decoded_images_in_the_prefix_make_room_for_new_ones() {
         if std::env::var_os("OWN_TEST_PROCESS").is_none() {
@@ -12623,10 +12627,16 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         };
         assert_eq!(run(76, None, [75, 75, 75], "a"), Ok(()));
         assert_eq!(run(76, Some(&mut encode), [75, 75, 75], "b"), Ok(()));
-        // Three images: the engine asks for the third, which waits as a file, and the first two are given back.
+        // Three images: the engine asks for the third, which waits as a file, and then for all. They are there while there is room.
         let raw = vision::parse_data_image_url(&tagged_png_url("c-2")).unwrap();
         cache.admit(cache.source_id(&raw), vision_cache::Grid { n_vit_h: 39, n_vit_w: 39, n_llm_h: 13, n_llm_w: 13, span_tokens: 184 }, None);
-        assert_eq!(run(3, None, [2, 0, 0], "c"), Err(vision::SubmitResolveError::Engine(ffi::DS41_ERR_ADMISSION)));
+        assert_eq!(run(3, None, [2, 0, 0], "c"), Ok(()));
+        // The same with other requests that leave room for two images only: the first two are given back for the third.
+        let raw = vision::parse_data_image_url(&tagged_png_url("d-2")).unwrap();
+        cache.admit(cache.source_id(&raw), vision_cache::Grid { n_vit_h: 39, n_vit_w: 39, n_llm_h: 13, n_llm_w: 13, span_tokens: 184 }, None);
+        let others = vision::VisionHostReservation::try_reserve(vision::MAX_OUTSTANDING_VISION_HOST_BYTES - 2 * 39 * 39 * 588 * 4).unwrap();
+        assert_eq!(run(3, None, [2, 0, 0], "d"), Err(vision::SubmitResolveError::Engine(ffi::DS41_ERR_ADMISSION)));
+        drop(others);
         assert_eq!(vision::outstanding_vision_host_bytes(), 0);
     }
 

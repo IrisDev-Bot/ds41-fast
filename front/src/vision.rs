@@ -75,7 +75,7 @@ const IMAGES_NEVER_FIT: i32 = -1_000_000;
 
 /// Do the pixels of these images fit into the budget at all? If not, the code for `never_fit_text`.
 pub fn pixels_can_fit<'a>(images: impl Iterator<Item = &'a PreparedImage>) -> Result<(), i32> {
-    let bytes: usize = images.map(|i| i.n_vit_h as usize * i.n_vit_w as usize * VISION_PATCH_DIM * 4).sum();
+    let bytes: usize = images.map(PreparedImage::pixel_bytes).sum();
     if bytes > MAX_OUTSTANDING_VISION_HOST_BYTES { Err(IMAGES_NEVER_FIT - bytes.div_ceil(1 << 20) as i32) } else { Ok(()) }
 }
 
@@ -230,7 +230,6 @@ impl Drop for VisionHostGuard<'_> {
     }
 }
 
-#[allow(dead_code)]
 pub fn outstanding_vision_host_bytes() -> usize {
     OUTSTANDING_HOST_PATCH_BYTES.load(Ordering::Acquire)
 }
@@ -399,10 +398,6 @@ impl PreparedImage {
         if !self.patches_f32.is_empty() {
             return Ok(());
         }
-        if self.raw.bytes.is_empty() {
-            // Its pixels were given back while the prefix held it (`release_pixels`), and now the prefix is gone: try again.
-            return Err(SubmitResolveError::Engine(ffi::DS41_ERR_ADMISSION));
-        }
         if disconnected() {
             return Err(SubmitResolveError::Disconnected);
         }
@@ -430,6 +425,10 @@ impl PreparedImage {
             self.release_pixels();
             self.result = ffi::DS41_IMAGE_NEEDED;
         }
+    }
+
+    fn pixel_bytes(&self) -> usize {
+        self.n_vit_h as usize * self.n_vit_w as usize * VISION_PATCH_DIM * 4
     }
 
     fn release_pixels(&mut self) {
@@ -689,8 +688,12 @@ pub fn submit_resolving_with<T>(
         if rc != ffi::DS41_ERR_IMAGE_DATA {
             return Err(SubmitResolveError::Engine(rc));
         }
-        // The reused prefix holds these images: their pixels would only take the room of those that the engine asks for.
-        images.iter_mut().filter(|i| i.result == ffi::DS41_IMAGE_SKIPPED).for_each(PreparedImage::release_pixels);
+        // The reused prefix holds some images. Their pixels go only if those that the engine asks for find no room next to them:
+        // the engine can still refuse the prefix and need them.
+        let asked: usize = images.iter().filter(|i| i.result == ffi::DS41_IMAGE_NEEDED && i.patches_f32.is_empty()).map(PreparedImage::pixel_bytes).sum();
+        if outstanding_vision_host_bytes() + asked > MAX_OUTSTANDING_VISION_HOST_BYTES {
+            images.iter_mut().filter(|i| i.result == ffi::DS41_IMAGE_SKIPPED).for_each(PreparedImage::release_pixels);
+        }
         // The pixels that the next submit carries: with encoder jobs only those of cached images to compare.
         let carried = images.iter().filter(|i| {
             (encode.is_none() || i.features.is_some()) && (!i.patches_f32.is_empty() || i.result == ffi::DS41_IMAGE_NEEDED)
@@ -715,6 +718,10 @@ pub fn submit_resolving_with<T>(
                 }
             }
             if img.patches_f32.is_empty() {
+                if img.raw.bytes.is_empty() {
+                    // Released above, and now the engine does not use the prefix after all: the client has to try again.
+                    return Err(SubmitResolveError::Engine(ffi::DS41_ERR_ADMISSION));
+                }
                 cache.counters.late_decodes.fetch_add(1, Ordering::Relaxed);
                 img.materialize_until(deadline, disconnected)?;
             }
