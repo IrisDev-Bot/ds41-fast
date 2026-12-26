@@ -329,6 +329,11 @@ impl FeatureCache {
     }
 
     #[cfg(test)]
+    pub fn forget_all(&self) {
+        *self.lock() = Inner::default();
+    }
+
+    #[cfg(test)]
     pub fn held_bytes(&self) -> u64 {
         self.lock().bytes
     }

@@ -10,7 +10,7 @@ struct CountingAllocator;
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 thread_local!(static HELD: Cell<isize> = const { Cell::new(0) });
 
-fn held() -> isize {
+pub fn held() -> isize {
     HELD.with(Cell::get)
 }
 
@@ -610,14 +610,15 @@ fn images_follow_their_reordered_outputs() {
     let call = |id: &str| parse_json(&format!(r#"{{"type":"function_call","call_id":"{id}","name":"f","arguments":"{{}}"}}"#)).unwrap();
     let r = parse_request(parse_json(r#"{"input":"x"}"#).unwrap(), true, false).unwrap();
     let spans = |items: &[JsonVal]| {
-        let c = build_conversation(items.iter().collect(), 0, &r, true, &|| false).unwrap();
+        let preparing = vision::Preparing::new(&|| false, 0);
+        let c = build_conversation(items.iter().collect(), 0, &r, true, &preparing).unwrap();
         c.images.iter().map(|i| i.span_tokens).collect::<Vec<_>>()
     };
     let sorted = spans(&[call("a"), call("b"), out("a", SMALL), out("b", &big)]);
     assert_ne!(sorted[0], sorted[1]);
     assert_eq!(sorted, spans(&[call("a"), call("b"), out("b", &big), out("a", SMALL)]));
     let items = [call("a"), out("a", SMALL)];
-    let gone = build_conversation(items.iter().collect(), 0, &r, true, &|| true).err().unwrap();
+    let gone = build_conversation(items.iter().collect(), 0, &r, true, &vision::Preparing::new(&|| true, 0)).err().unwrap();
     assert!(gone.contains("client disconnected"), "{gone}");
 }
 

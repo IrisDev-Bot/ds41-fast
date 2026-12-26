@@ -102,6 +102,17 @@ pub enum ContentBlock {
     Unsupported(String),
 }
 
+impl ContentBlock {
+    /// About what it takes in memory, twice its place because a vector has spare room. The blocks of a tool result are not in it.
+    pub fn bytes(&self) -> usize {
+        2 * size_of::<Self>() + match self {
+            Self::Text(t) | Self::ResponseFormat(t) | Self::Unsupported(t) | Self::ToolResult { id: t, .. } => t.capacity(),
+            Self::Tools { schemas, instruction } => schemas.capacity() + instruction.capacity(),
+            Self::Image(_) => 0,
+        }
+    }
+}
+
 // 1214 render_tools. Only the fixed example contains trusted DSML markers.
 fn render_tools(p: &mut EncodedPrompt, schemas: &str, instruction: &str) {
     const EXAMPLE: &str = r#"
@@ -156,6 +167,16 @@ pub struct ChatMessage {
     pub task: Option<String>,
     /// Leave the assistant turn open, so that the model continues it.
     pub wo_eos: bool,
+}
+
+impl ChatMessage {
+    /// About what it takes in memory without its role and the blocks of its content.
+    pub fn own_bytes(&self) -> usize {
+        let ids = self.tool_call_ids.iter().map(|id| 2 * size_of::<String>() + id.capacity()).sum::<usize>();
+        let added = self.blocks.iter().filter(|b| matches!(b, ContentBlock::Tools { .. } | ContentBlock::ResponseFormat(_)));
+        2 * size_of::<Self>() + self.reasoning.as_ref().map_or(0, String::capacity) + self.tool_call_id.capacity() + self.task.as_ref().map_or(0, String::capacity)
+            + self.tool_calls.iter().map(ToolCall::bytes).sum::<usize>() + ids + added.map(ContentBlock::bytes).sum::<usize>()
+    }
 }
 
 fn task_token(task: &str) -> Option<&'static str> {

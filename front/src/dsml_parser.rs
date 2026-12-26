@@ -24,6 +24,14 @@ pub struct ToolCall {
     pub params: Vec<ToolParam>,
 }
 
+impl ToolCall {
+    /// About what it takes in memory, twice its place because a vector has spare room.
+    pub fn bytes(&self) -> usize {
+        let params = self.params.iter().map(|p| 2 * size_of::<ToolParam>() + p.name.capacity() + p.value.capacity());
+        2 * size_of::<Self>() + self.name.capacity() + params.sum::<usize>()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContentSegment {
     Text(String),

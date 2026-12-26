@@ -6,11 +6,12 @@
 
 use crate::ffi;
 use crate::vision_cache::{FeatureBuf, FeatureCache, Grid, Lookup, SourceId, FEATURE_DIM};
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::os::raw::{c_int, c_uchar};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::SyncSender;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex};
 
 pub const VISION_PATCH_SIZE: u32 = 14;
 pub const VISION_PATCH_DIM: usize = 3 * 14 * 14; // 588
@@ -51,24 +52,23 @@ extern "C" {
 }
 
 // ============================================================================
-// Watchdog-safe Decode Concurrency Semaphore (max 2 concurrent C decodes)
+// Watchdog-safe Decode Concurrency Semaphore (max 2 concurrent C decodes, 6 looks into the cache)
 // and Aggregate Outstanding Host Patch Slab Reservation (<= 256 MiB)
 // ============================================================================
 
 struct DecodeSemaphore {
+    places: usize,
     active: Mutex<usize>,
     cv: Condvar,
 }
 
-fn decode_semaphore() -> &'static DecodeSemaphore {
-    static SEM: OnceLock<DecodeSemaphore> = OnceLock::new();
-    SEM.get_or_init(|| DecodeSemaphore {
-        active: Mutex::new(0),
-        cv: Condvar::new(),
-    })
-}
+/// Places for the decoders. Nobody waits for one of them with an image file in memory.
+static DECODERS: DecodeSemaphore = DecodeSemaphore { places: MAX_CONCURRENT_IMAGE_DECODES, active: Mutex::new(0), cv: Condvar::new() };
+/// Places for a look into the feature cache, which needs the whole file for a moment. So a cached image does not wait for a
+/// decoder. Whoever gets a decoder at once keeps its place here meanwhile, so there are four more places than decoders.
+static LOOKS: DecodeSemaphore = DecodeSemaphore { places: MAX_CONCURRENT_IMAGE_DECODES + 4, active: Mutex::new(0), cv: Condvar::new() };
 
-struct DecodePermit;
+struct DecodePermit(&'static DecodeSemaphore);
 
 /// Front end only: the images of one request alone need more than the budget. This number minus the MiB is the error code.
 const IMAGES_NEVER_FIT: i32 = -1_000_000;
@@ -107,6 +107,13 @@ enum DecodeWaitError {
 }
 
 impl DecodeSemaphore {
+    fn try_acquire(&'static self) -> Option<DecodePermit> {
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let free = *active < self.places;
+        *active += usize::from(free);
+        free.then(|| DecodePermit(self)) // not `then_some`: that makes a permit in any case, and its drop gives a place back
+    }
+
     fn acquire_until(
         &self,
         deadline: Option<std::time::Instant>,
@@ -129,12 +136,12 @@ impl DecodeSemaphore {
             // Always recheck disconnect and deadline BEFORE granting a permit, even when
             // capacity became available concurrently while waiting to reacquire the mutex.
             if let Err(err) = check_abort() {
-                if *active < MAX_CONCURRENT_IMAGE_DECODES {
+                if *active < self.places {
                     self.cv.notify_all();
                 }
                 return Err(err);
             }
-            if *active < MAX_CONCURRENT_IMAGE_DECODES {
+            if *active < self.places {
                 *active += 1;
                 return Ok(());
             }
@@ -157,14 +164,30 @@ impl DecodePermit {
         deadline: Option<std::time::Instant>,
         disconnected: &dyn Fn() -> bool,
     ) -> Result<Self, DecodeWaitError> {
-        decode_semaphore().acquire_until(deadline, disconnected)?;
-        Ok(DecodePermit)
+        DECODERS.acquire_until(deadline, disconnected)?;
+        Ok(DecodePermit(&DECODERS))
     }
+
+    /// A file is taken out of the text of a request only by whoever has a place.
+    fn file(&self, base64: &str) -> Result<Vec<u8>, String> {
+        decode_base64(base64)
+    }
+}
+
+#[cfg(test)]
+pub fn take_all_places() -> impl Sized {
+    let all = |places: &'static DecodeSemaphore| -> Vec<_> { (0..places.places).map(|_| places.try_acquire().unwrap()).collect() };
+    [all(&DECODERS), all(&LOOKS)]
+}
+
+#[cfg(test)]
+pub fn take_decoders() -> impl Sized {
+    [DECODERS.try_acquire().unwrap(), DECODERS.try_acquire().unwrap()]
 }
 
 impl Drop for DecodePermit {
     fn drop(&mut self) {
-        decode_semaphore().release();
+        self.0.release();
     }
 }
 
@@ -242,29 +265,38 @@ const MIN_KEPT_FILE_BYTES: usize = 256 << 20;
 const MAX_KEPT_FILE_BYTES: usize = 1 << 30;
 static KEPT_FILE_BYTES: AtomicUsize = AtomicUsize::new(0);
 
+/// The upper bound for the requests that wait for a look or a decoder (`Preparing`). They hold no files, only what they
+/// brought and the messages made from it. The lower bound is the same as above: twelve requests with an image of 15 MiB.
+const MAX_PREPARING_BYTES: usize = 2 << 30;
+static PREPARING_BYTES: AtomicUsize = AtomicUsize::new(0);
+
 /// The limit while `held` bytes are kept: with them MemAvailable stays above `floor`.
-fn kept_file_limit(held: usize, available: Option<u64>, floor: u64) -> usize {
+fn kept_file_limit(held: usize, available: Option<u64>, floor: u64, max: usize) -> usize {
     let bytes = available.map_or(0, |a| (held as u64).saturating_add(a).saturating_sub(floor));
-    (bytes as usize).clamp(MIN_KEPT_FILE_BYTES, MAX_KEPT_FILE_BYTES)
+    (bytes as usize).clamp(MIN_KEPT_FILE_BYTES, max)
 }
 
 /// Room for `need` bytes that a request keeps while it waits. The room is given back when the guard is dropped.
 pub fn reserve_kept(need: usize) -> Result<VisionHostReservation, String> {
-    let mut held = KEPT_FILE_BYTES.load(Ordering::Acquire);
+    reserve_waiting(&KEPT_FILE_BYTES, MAX_KEPT_FILE_BYTES, need)
+}
+
+fn reserve_waiting(counter: &'static AtomicUsize, max: usize, need: usize) -> Result<VisionHostReservation, String> {
+    let mut held = counter.load(Ordering::Acquire);
     loop {
         let all = held.saturating_add(need);
         // These bytes are in memory already, so MemAvailable does not count them any more.
         let limit = if all <= MIN_KEPT_FILE_BYTES {
             MIN_KEPT_FILE_BYTES
         } else {
-            kept_file_limit(all, crate::vision_cache::mem_available(), crate::vision_cache::min_free_bytes())
+            kept_file_limit(all, crate::vision_cache::mem_available(), crate::vision_cache::min_free_bytes(), max)
         };
         // Nothing needs no room, also while less than `held` is allowed.
         let fits = need == 0 || all <= limit;
         // The limit belongs to this `held`: if that has changed meanwhile, look again.
-        match KEPT_FILE_BYTES.compare_exchange(held, if fits { all } else { held }, Ordering::AcqRel, Ordering::Acquire) {
+        match counter.compare_exchange(held, if fits { all } else { held }, Ordering::AcqRel, Ordering::Acquire) {
             Err(now) => held = now,
-            Ok(_) if fits => return Ok(VisionHostGuard { counter: &KEPT_FILE_BYTES, bytes: need }),
+            Ok(_) if fits => return Ok(VisionHostGuard { counter, bytes: need }),
             Ok(_) => {
                 let mib = |b: usize| b.div_ceil(1 << 20);
                 return Err(format!(
@@ -316,6 +348,20 @@ impl KeptFile {
 #[cfg(test)]
 pub fn kept_file_bytes() -> usize {
     KEPT_FILE_BYTES.load(Ordering::Acquire)
+}
+
+/// What the thread of each request that waits for a decoder has allocated.
+#[cfg(test)]
+pub static HELD_BEHIND_DECODERS: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub fn preparing_bytes() -> usize {
+    PREPARING_BYTES.load(Ordering::Acquire)
+}
+
+#[cfg(test)]
+pub fn fill_preparing(bytes: usize) -> VisionHostReservation {
+    reserve_waiting(&PREPARING_BYTES, MAX_PREPARING_BYTES, bytes).unwrap()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -471,16 +517,60 @@ impl PreparedImage {
     }
 }
 
-/// Resolve source bytes to an image: cached features, a deferred decode for an image of an earlier
-/// admitted request, or a full decode, unless the client is gone.
-pub fn resolve_image_until(raw: Vec<u8>, cache: &FeatureCache, disconnected: &dyn Fn() -> bool) -> Result<PreparedImage, String> {
-    let prepare = |raw: &[u8]| {
-        let permit = DecodePermit::acquire_until(None, disconnected).map_err(|_| "client disconnected".to_string())?;
-        prepare_image_from_bytes_with_permit(raw, permit)
-    };
-    if !cache.is_active() {
-        return prepare(&raw);
+/// A request while its images are prepared. It counts from the first time it has to wait until it has all its images.
+/// This keeps many clients with long texts and large images away from the last free memory. It is not exact to the byte: a
+/// request that is built for it can hold a few times what it counts, as it can while its body arrives, where nothing counts.
+pub struct Preparing<'a> {
+    disconnected: &'a dyn Fn() -> bool,
+    /// What the request holds, without files and pixels.
+    bytes: Cell<usize>,
+    rooms: RefCell<Vec<VisionHostReservation>>,
+}
+
+impl<'a> Preparing<'a> {
+    pub fn new(disconnected: &'a dyn Fn() -> bool, bytes: usize) -> Self {
+        Self { disconnected, bytes: Cell::new(bytes), rooms: RefCell::default() }
     }
+
+    /// The request has `bytes` more now, for example a message for the prompt.
+    pub fn holds(&self, bytes: usize) {
+        self.bytes.set(self.bytes.get().saturating_add(bytes));
+    }
+
+    /// Before every step that takes time.
+    pub fn check(&self) -> Result<(), String> {
+        if (self.disconnected)() { Err("client disconnected".to_string()) } else { Ok(()) }
+    }
+
+    fn place(&self, places: &'static DecodeSemaphore) -> Result<DecodePermit, String> {
+        self.check()?;
+        if let Some(free) = places.try_acquire() {
+            return Ok(free);
+        }
+        let mut rooms = self.rooms.borrow_mut();
+        let counted: usize = rooms.iter().map(|r| r.bytes).sum();
+        let need = crate::response_store::above_free_part(self.bytes.get()).saturating_sub(counted);
+        if need > 0 {
+            rooms.push(reserve_waiting(&PREPARING_BYTES, MAX_PREPARING_BYTES, need)?);
+        }
+        #[cfg(test)]
+        if std::ptr::eq(places, &DECODERS) {
+            HELD_BEHIND_DECODERS.lock().unwrap().push(crate::responses::tests::held());
+        }
+        places.acquire_until(None, self.disconnected).map_err(|_| "client disconnected".to_string())?;
+        Ok(DecodePermit(places))
+    }
+}
+
+/// Resolve a file in base64 to an image: cached features, a deferred decode for an image of an earlier
+/// admitted request, or a full decode, unless the client is gone.
+pub fn resolve_image_until(base64: &str, cache: &FeatureCache, request: &Preparing) -> Result<PreparedImage, String> {
+    if !cache.is_active() {
+        let decoder = request.place(&DECODERS)?;
+        return prepare_image_from_bytes_with_permit(decoder.file(base64)?, decoder);
+    }
+    let look = request.place(&LOOKS)?;
+    let raw = look.file(base64)?;
     let id = cache.source_id(&raw);
     match cache.lookup(&id) {
         Lookup::Hit(grid, f) => {
@@ -491,7 +581,18 @@ pub fn resolve_image_until(raw: Vec<u8>, cache: &FeatureCache, disconnected: &dy
         }
         Lookup::Known(grid) => PreparedImage::from_grid(grid, id, None, raw),
         Lookup::Unknown => {
-            let mut img = prepare(&raw)?;
+            request.check()?;
+            let (raw, decoder) = match DECODERS.try_acquire() {
+                Some(free) => (raw, free),
+                None => {
+                    // Whoever waits gives the file back, and decodes the text again when it is its turn.
+                    drop(raw);
+                    drop(look);
+                    let decoder = request.place(&DECODERS)?;
+                    (decoder.file(base64)?, decoder)
+                }
+            };
+            let mut img = prepare_image_from_bytes_with_permit(raw, decoder)?;
             img.source_id = id;
             Ok(img)
         }
@@ -500,7 +601,7 @@ pub fn resolve_image_until(raw: Vec<u8>, cache: &FeatureCache, disconnected: &dy
 
 #[cfg(test)]
 pub fn resolve_image(raw: Vec<u8>, cache: &FeatureCache) -> Result<PreparedImage, String> {
-    resolve_image_until(raw, cache, &|| false)
+    resolve_image_until(&crate::tests::to_base64(&raw), cache, &Preparing::new(&|| false, 0))
 }
 
 /// Patches for one encoder job (DS41_VISION_ASYNC=1) and the buffer for its rows.
@@ -918,8 +1019,8 @@ pub fn is_supported_media_type(mt: &str) -> bool {
     matches!(norm.as_str(), "image/png" | "image/jpeg" | "image/jpg")
 }
 
-/// Parse an OpenAI `image_url` string. Strictly allows only `data:image/(png|jpeg|jpg);base64,...`.
-pub fn parse_data_image_url(url: &str) -> Result<Vec<u8>, String> {
+/// The base64 text in an OpenAI `image_url` string. Strictly allows only `data:image/(png|jpeg|jpg);base64,...`.
+pub fn data_url_payload(url: &str) -> Result<&str, String> {
     let trimmed = url.trim();
     if !trimmed.starts_with("data:") {
         return Err(
@@ -942,7 +1043,12 @@ pub fn parse_data_image_url(url: &str) -> Result<Vec<u8>, String> {
     if !has_base64 {
         return Err("data: image URL must specify ;base64 encoding".to_string());
     }
-    decode_base64(payload)
+    Ok(payload)
+}
+
+#[cfg(test)]
+pub fn parse_data_image_url(url: &str) -> Result<Vec<u8>, String> {
+    decode_base64(data_url_payload(url)?)
 }
 
 /// Check PNG or JPEG magic bytes before invoking C decoder.
@@ -1222,7 +1328,7 @@ fn pack_patches_f32(rgb: &[u8], best_w: u32, best_h: u32, n_vit_h: u32, n_vit_w:
 /// Full end-to-end preprocessing from raw PNG/JPEG bytes to `PreparedImage`.
 #[cfg(test)]
 pub fn prepare_image_from_bytes(raw: &[u8]) -> Result<PreparedImage, String> {
-    prepare_image_from_bytes_with_permit(raw, DecodePermit::acquire_until(None, &|| false).unwrap())
+    prepare_image_from_bytes_with_permit(raw.to_vec(), DecodePermit::acquire_until(None, &|| false).unwrap())
 }
 
 fn check_resolve_budget(
@@ -1297,8 +1403,8 @@ fn prepare_image_from_bytes_until(
     })
 }
 
-fn prepare_image_from_bytes_with_permit(raw: &[u8], decode_permit: DecodePermit) -> Result<PreparedImage, String> {
-    let (w, h, rgb) = decode_png_or_jpeg_rgb(raw)?;
+fn prepare_image_from_bytes_with_permit(raw: Vec<u8>, decode_permit: DecodePermit) -> Result<PreparedImage, String> {
+    let (w, h, rgb) = decode_png_or_jpeg_rgb(&raw)?;
     let plan = plan_image_grid_1214(w, h)?;
     let patch_bytes = (plan.n_vit_h as usize)
         .checked_mul(plan.n_vit_w as usize)
@@ -1308,8 +1414,9 @@ fn prepare_image_from_bytes_with_permit(raw: &[u8], decode_permit: DecodePermit)
     let Ok(host_reservation) = VisionHostReservation::try_reserve(patch_bytes) else {
         // No room now: treated like an image seen before, so submit_resolving_with sees all that the request needs.
         let ImageGridPlan { n_vit_h, n_vit_w, n_llm_h, n_llm_w, span_tokens, .. } = plan;
-        return PreparedImage::from_grid(Grid { n_vit_h, n_vit_w, n_llm_h, n_llm_w, span_tokens }, [0; 32], None, raw.to_vec());
+        return PreparedImage::from_grid(Grid { n_vit_h, n_vit_w, n_llm_h, n_llm_w, span_tokens }, [0; 32], None, raw);
     };
+    drop(raw);
     let padded = resize_and_pad_rgb(&rgb, w, h, plan.best_width, plan.best_height);
     drop(rgb);
     drop(decode_permit);
@@ -1342,9 +1449,12 @@ mod tests {
     #[test]
     fn kept_files_get_what_is_free_within_two_bounds() {
         const MIB: usize = 1 << 20;
-        let limit = |held: usize, available: u64| kept_file_limit(held * MIB, Some(available << 20), 3584 << 20) / MIB;
+        let limit = |held: usize, available: u64| kept_file_limit(held * MIB, Some(available << 20), 3584 << 20, MAX_KEPT_FILE_BYTES) / MIB;
         assert_eq!([limit(300, 9000), limit(300, 3684), limit(300, 3584), limit(300, 3583), limit(300, 0)], [1024, 400, 300, 299, 256]);
-        assert_eq!(kept_file_limit(300 * MIB, None, 0), 256 * MIB, "MemAvailable unknown");
+        assert_eq!(kept_file_limit(300 * MIB, None, 0, MAX_KEPT_FILE_BYTES), 256 * MIB, "MemAvailable unknown");
+        // Requests that wait for a decoder may have more, if it is free.
+        let limit = |held: usize, available: u64| kept_file_limit(held * MIB, Some(available << 20), 3584 << 20, MAX_PREPARING_BYTES) / MIB;
+        assert_eq!([limit(300, 9000), limit(1500, 4000), limit(300, 3683), limit(300, 3000)], [2048, 1916, 399, 256]);
     }
 
     #[test]
@@ -1391,6 +1501,7 @@ mod tests {
     #[test]
     fn decode_semaphore_acquire_until_honours_deadline_and_disconnect() {
         let sem = DecodeSemaphore {
+            places: MAX_CONCURRENT_IMAGE_DECODES,
             active: Mutex::new(MAX_CONCURRENT_IMAGE_DECODES),
             cv: Condvar::new(),
         };
@@ -1433,6 +1544,7 @@ mod tests {
 
         // Saturated waiter woken by concurrent release AFTER deadline expires must NOT acquire permit.
         let sem2 = std::sync::Arc::new(DecodeSemaphore {
+            places: MAX_CONCURRENT_IMAGE_DECODES,
             active: Mutex::new(MAX_CONCURRENT_IMAGE_DECODES),
             cv: Condvar::new(),
         });
@@ -1453,6 +1565,7 @@ mod tests {
         // Two disconnecting waiters + one unbounded eligible waiter sharing a saturated semaphore:
         // releasing both occupied permits MUST wake the unbounded waiter without stranding it!
         let sem3 = std::sync::Arc::new(DecodeSemaphore {
+            places: MAX_CONCURRENT_IMAGE_DECODES,
             active: Mutex::new(MAX_CONCURRENT_IMAGE_DECODES),
             cv: Condvar::new(),
         });

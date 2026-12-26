@@ -470,7 +470,7 @@ struct Conversation<'a> {
     images: Vec<vision::PreparedImage>,
     image_tokens: u32,
     vision_enabled: bool,
-    disconnected: &'a dyn Fn() -> bool,
+    preparing: &'a vision::Preparing<'a>,
     /// The last message is an assistant turn that following assistant items extend.
     open_turn: bool,
     ignored_detail: bool,
@@ -479,7 +479,9 @@ struct Conversation<'a> {
 impl Conversation<'_> {
     fn push(&mut self, role: &str, blocks: Vec<ContentBlock>) {
         self.open_turn = role == "assistant";
-        self.messages.push(ChatMessage { role: role.to_string(), blocks, ..Default::default() });
+        let message = ChatMessage { role: role.to_string(), blocks, ..Default::default() };
+        self.preparing.holds(message.own_bytes());
+        self.messages.push(message);
     }
 
     /// The assistant turn under construction: one model generation is one message.
@@ -492,11 +494,16 @@ impl Conversation<'_> {
 
     fn content(&mut self, content: Option<&JsonVal>, path: &str, images_allowed: bool) -> Result<Vec<ContentBlock>, String> {
         let parts = match content {
-            Some(JsonVal::Str(text)) => return Ok(vec![ContentBlock::Text(text.clone())]),
+            Some(JsonVal::Str(text)) => {
+                let text = ContentBlock::Text(text.clone());
+                self.preparing.holds(text.bytes());
+                return Ok(vec![text]);
+            }
             Some(JsonVal::Arr(parts)) => parts,
             _ => return Err(invalid(path, "Expected a string or an array of content parts")),
         };
         let mut blocks = Vec::with_capacity(parts.len());
+        self.preparing.holds(parts.len() * size_of::<ContentBlock>());
         for (i, part) in parts.iter().enumerate() {
             let path = format!("{path}[{i}]");
             match str_field(part, "type").unwrap_or("") {
@@ -511,17 +518,9 @@ impl Conversation<'_> {
                     };
                     self.ignored_detail |= field(part, "detail").is_some_and(|d| d.as_str() != Some("auto"));
                     // Same decoder, limits and errors as the chat API.
-                    let block = JsonVal::Arr(vec![obj([("type", s("image_url")), ("image_url", s(url))])]);
-                    let image = crate::parse_content_blocks_with_images(
-                        &block,
-                        false,
-                        true,
-                        self.vision_enabled,
-                        &mut self.images,
-                        &mut self.image_tokens,
-                        self.disconnected,
-                    );
-                    blocks.extend(image.map_err(|e| {
+                    let prepare = || vision::resolve_image_until(vision::data_url_payload(url)?, crate::vision_cache::global(), self.preparing);
+                    let image = crate::add_image(self.vision_enabled, &mut self.images, &mut self.image_tokens, self.preparing, prepare);
+                    blocks.push(image.map_err(|e| {
                         if crate::vision::is_overload(&e) {
                             error("503 Service Unavailable", "server_error", Some(&path), None, &e)
                         } else {
@@ -532,6 +531,7 @@ impl Conversation<'_> {
                 "input_image" => return Err(unsupported(&path, "Images are only supported in user messages and tool outputs")),
                 kind => return Err(unsupported(&path, &format!("Content type '{kind}' is not supported"))),
             }
+            self.preparing.holds(blocks[i].bytes());
         }
         Ok(blocks)
     }
@@ -557,10 +557,13 @@ impl Conversation<'_> {
                         self.open_turn = false;
                     }
                     let reasoning = self.turn().reasoning.get_or_insert_with(String::new);
+                    let before = reasoning.capacity();
                     if !reasoning.is_empty() {
                         reasoning.push_str("\n\n");
                     }
                     reasoning.push_str(&text);
+                    let grown = reasoning.capacity() - before;
+                    self.preparing.holds(grown);
                 }
             }
             kind if is_call(kind) => {
@@ -579,13 +582,18 @@ impl Conversation<'_> {
                 };
                 let id = str_field(item, "call_id").unwrap_or("").to_string();
                 let turn = self.turn();
-                turn.tool_calls.push(ToolCall { name: name.to_string(), params });
+                let call = ToolCall { name: name.to_string(), params };
+                let bytes = call.bytes() + 2 * size_of::<String>() + id.capacity();
+                turn.tool_calls.push(call);
                 turn.tool_call_ids.push(id);
+                self.preparing.holds(bytes);
             }
             kind if is_output(kind) => {
                 let blocks = self.content(item.get("output"), &format!("{path}.output"), true)?;
                 self.push("tool", blocks);
-                self.messages.last_mut().expect("just pushed").tool_call_id = str_field(item, "call_id").unwrap_or("").to_string();
+                let id = str_field(item, "call_id").unwrap_or("").to_string();
+                self.preparing.holds(id.capacity());
+                self.messages.last_mut().expect("just pushed").tool_call_id = id;
             }
             kind => return Err(unsupported(path, &format!("Input item type '{kind}' is not supported"))),
         }
@@ -625,7 +633,7 @@ fn build_conversation<'a>(
     known: usize,
     r: &Request,
     vision_enabled: bool,
-    disconnected: &'a dyn Fn() -> bool,
+    preparing: &'a vision::Preparing<'a>,
 ) -> Result<Conversation<'a>, String> {
     let path = |i: usize| {
         if i < known { "previous_response_id".to_string() } else { format!("input[{}]", i - known) }
@@ -645,12 +653,14 @@ fn build_conversation<'a>(
         images: Vec::new(),
         image_tokens: 0,
         vision_enabled,
-        disconnected,
+        preparing,
         open_turn: false,
         ignored_detail: false,
     };
     if let Some(text) = &r.instructions {
-        c.push("system", vec![ContentBlock::Text(text.clone())]);
+        let text = ContentBlock::Text(text.clone());
+        preparing.holds(text.bytes());
+        c.push("system", vec![text]);
     }
     for (i, item) in items.into_iter().enumerate() {
         c.item(item, &path(i))?;
@@ -1104,6 +1114,10 @@ fn prepare(
     max_model_len: usize,
     disconnected: &dyn Fn() -> bool,
 ) -> Result<Prepared, String> {
+    // The whole request stays in memory while images wait for a decoder, and all but the input twice. (The message with the
+    // instructions counts when it is made.)
+    let twice = root.other_fields(&["input", "instructions"]).map(heap_bytes).sum::<usize>();
+    let preparing = vision::Preparing::new(disconnected, heap_bytes(&root) + twice);
     let mut request = parse_request(root, store.enabled(), crate::ignore_top_p())?;
     let req_id = crate::NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
     let mut params = crate::parse_chat_req_params(&request.chat, req_id)?;
@@ -1132,19 +1146,21 @@ fn prepare(
     let mut items = history.items();
     let known = items.len();
     items.extend(request.input.iter());
-    let mut c = build_conversation(items, known, &request, vision_enabled, disconnected)?;
-    if c.ignored_detail {
+    preparing.holds(items.capacity() * size_of::<&JsonVal>());
+    let Conversation { messages, mut images, ignored_detail, .. } = build_conversation(items, known, &request, vision_enabled, &preparing)?;
+    drop(preparing);
+    if ignored_detail {
         request.ignored.push("input_image.detail".to_string());
     }
-    let encoded = encode_normalized(&c.messages, params.thinking_mode != 0, params.reasoning_effort as u32)
+    let encoded = encode_normalized(&messages, params.thinking_mode != 0, params.reasoning_effort as u32)
         .map_err(|e| invalid("input", &e))?;
     params.thinking_mode = u8::from(encoded.opens_thinking());
-    let prompt = if c.images.is_empty() {
+    let prompt = if images.is_empty() {
         tokenizer.encode_prompt(&encoded)
     } else {
-        let spans: Vec<u32> = c.images.iter().map(|i| i.span_tokens).collect();
+        let spans: Vec<u32> = images.iter().map(|i| i.span_tokens).collect();
         let (ids, starts) = tokenizer.encode_prompt_vl(&encoded, &spans).map_err(|e| invalid("input", &e))?;
-        for (image, start) in c.images.iter_mut().zip(starts) {
+        for (image, start) in images.iter_mut().zip(starts) {
             image.span_start = start;
         }
         ids
@@ -1155,7 +1171,7 @@ fn prepare(
         return Err(error("400 Bad Request", "invalid_request_error", Some("input"), Some("context_length_exceeded"), &message));
     }
     params.max_tokens = params.max_tokens.min(remaining.min(i32::MAX as usize) as i32);
-    Ok(Prepared { request, params, history, prompt, images: c.images, kept, kept_fields })
+    Ok(Prepared { request, params, history, prompt, images, kept, kept_fields })
 }
 
 fn submit_error(rc: i32) -> String {
@@ -1482,4 +1498,4 @@ pub fn serve<B: EngineBackend>(
 
 #[cfg(test)]
 #[path = "responses_tests.rs"]
-mod tests;
+pub mod tests;

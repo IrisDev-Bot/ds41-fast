@@ -588,6 +588,11 @@ impl JsonVal {
         }
         None
     }
+    /// The values of an object, without those of `keys`.
+    fn other_fields(&self, keys: &'static [&'static str]) -> impl Iterator<Item = &JsonVal> {
+        let entries = if let JsonVal::Obj(entries) = self { &entries[..] } else { &[] };
+        entries.iter().filter(|(k, _)| !keys.contains(&k.as_str())).map(|(_, v)| v)
+    }
     fn as_str(&self) -> Option<&str> {
         match self {
             JsonVal::Str(s) => Some(s.as_str()),
@@ -921,12 +926,9 @@ fn parse_json(body: &str) -> Result<JsonVal, String> {
     Ok(value)
 }
 
-fn parse_image_block_to_prepared(item: &JsonVal, disconnected: &dyn Fn() -> bool) -> Result<vision::PreparedImage, String> {
-    if disconnected() {
-        return Err("client disconnected".to_string());
-    }
+fn parse_image_block_to_prepared(item: &JsonVal, request: &vision::Preparing) -> Result<vision::PreparedImage, String> {
     let kind = item.get("type").and_then(JsonVal::as_str).unwrap_or("");
-    let raw_bytes = match kind {
+    let base64 = match kind {
         "image_url" => {
             let iu = item
                 .get("image_url")
@@ -939,7 +941,7 @@ fn parse_image_block_to_prepared(item: &JsonVal, disconnected: &dyn Fn() -> bool
                     .ok_or_else(|| "image_url object missing string 'url' field".to_string())?,
                 _ => return Err("invalid 'image_url' field type".to_string()),
             };
-            vision::parse_data_image_url(url)?
+            vision::data_url_payload(url)?
         }
         "image" => {
             if let Some(source) = item.get("source") {
@@ -952,7 +954,7 @@ fn parse_image_block_to_prepared(item: &JsonVal, disconnected: &dyn Fn() -> bool
                         .get("url")
                         .and_then(JsonVal::as_str)
                         .ok_or_else(|| "image source missing 'url'".to_string())?;
-                    vision::parse_data_image_url(url)?
+                    vision::data_url_payload(url)?
                 } else if src_type == "base64" {
                     let media_type = source
                         .get("media_type")
@@ -963,23 +965,51 @@ fn parse_image_block_to_prepared(item: &JsonVal, disconnected: &dyn Fn() -> bool
                             "unsupported image media_type '{media_type}' (expected image/png or image/jpeg)"
                         ));
                     }
-                    let data = source
+                    source
                         .get("data")
                         .and_then(JsonVal::as_str)
-                        .ok_or_else(|| "base64 image source missing 'data'".to_string())?;
-                    vision::decode_base64(data)?
+                        .ok_or_else(|| "base64 image source missing 'data'".to_string())?
                 } else {
                     return Err(format!("unsupported Anthropic image source type '{src_type}'"));
                 }
             } else if let Some(url) = item.get("url").and_then(JsonVal::as_str) {
-                vision::parse_data_image_url(url)?
+                vision::data_url_payload(url)?
             } else {
                 return Err("image block missing 'source' or 'url'".to_string());
             }
         }
         other => return Err(format!("unsupported image block type '{other}'")),
     };
-    vision::resolve_image_until(raw_bytes, vision_cache::global(), disconnected)
+    vision::resolve_image_until(base64, vision_cache::global(), request)
+}
+
+/// Adds one image to those of the request, within the limits for all of them.
+fn add_image(
+    vision_enabled: bool,
+    images: &mut Vec<vision::PreparedImage>,
+    total_vis_tokens: &mut u32,
+    request: &vision::Preparing,
+    prepare: impl FnOnce() -> Result<vision::PreparedImage, String>,
+) -> Result<encoding1214::ContentBlock, String> {
+    // Reject BEFORE base64 decoding / C stb_image when vision is disabled (--no-vision).
+    if !vision_enabled {
+        return Err("vision is disabled; restart without --no-vision".to_string());
+    }
+    if images.len() >= vision::MAX_IMAGES_PER_REQUEST {
+        return Err(format!("too many images in request (max {})", vision::MAX_IMAGES_PER_REQUEST));
+    }
+    request.check()?;
+    let prepared = prepare()?;
+    let next_total = total_vis_tokens.saturating_add(prepared.span_tokens);
+    if next_total > vision::MAX_VISION_TOKENS_PER_REQUEST {
+        return Err(format!(
+            "total image tokens ({next_total}) exceeds per-request limit ({})",
+            vision::MAX_VISION_TOKENS_PER_REQUEST
+        ));
+    }
+    *total_vis_tokens = next_total;
+    images.push(prepared);
+    Ok(encoding1214::ContentBlock::Image(images.len() - 1))
 }
 
 fn parse_content_blocks_with_images(
@@ -990,7 +1020,7 @@ fn parse_content_blocks_with_images(
     vision_enabled: bool,
     images: &mut Vec<vision::PreparedImage>,
     total_vis_tokens: &mut u32,
-    disconnected: &dyn Fn() -> bool,
+    request: &vision::Preparing,
 ) -> Result<Vec<encoding1214::ContentBlock>, String> {
     let clean = |s: &str| -> String {
         if strip_billing {
@@ -1009,11 +1039,13 @@ fn parse_content_blocks_with_images(
         JsonVal::Str(s) => {
             let mut blocks = Vec::new();
             push_text(&mut blocks, s);
+            request.holds(blocks.iter().map(encoding1214::ContentBlock::bytes).sum());
             Ok(blocks)
         }
         JsonVal::Arr(items) => {
             let mut blocks = Vec::new();
             for item in items {
+                let known = blocks.len();
                 let kind = item.get("type").and_then(JsonVal::as_str).unwrap_or("text");
                 match kind {
                     "text" => {
@@ -1021,27 +1053,8 @@ fn parse_content_blocks_with_images(
                     }
                     "thinking" | "redacted_thinking" => {}
                     "image" | "image_url" => {
-                        // Reject BEFORE base64 decoding / C stb_image when vision is disabled (--no-vision).
-                        if !vision_enabled {
-                            return Err("vision is disabled; restart without --no-vision".to_string());
-                        }
-                        if images.len() >= vision::MAX_IMAGES_PER_REQUEST {
-                            return Err(format!(
-                                "too many images in request (max {})",
-                                vision::MAX_IMAGES_PER_REQUEST
-                            ));
-                        }
-                        let prepared = parse_image_block_to_prepared(item, disconnected)?;
-                        let next_total = total_vis_tokens.saturating_add(prepared.span_tokens);
-                        if next_total > vision::MAX_VISION_TOKENS_PER_REQUEST {
-                            return Err(format!(
-                                "total image tokens ({next_total}) exceeds per-request limit ({})",
-                                vision::MAX_VISION_TOKENS_PER_REQUEST
-                            ));
-                        }
-                        *total_vis_tokens = next_total;
-                        blocks.push(encoding1214::ContentBlock::Image(images.len()));
-                        images.push(prepared);
+                        let prepare = || parse_image_block_to_prepared(item, request);
+                        blocks.push(add_image(vision_enabled, images, total_vis_tokens, request, prepare)?);
                     }
                     "tool_result" => {
                         let sub = match item.get("content") {
@@ -1052,7 +1065,7 @@ fn parse_content_blocks_with_images(
                                 vision_enabled,
                                 images,
                                 total_vis_tokens,
-                                disconnected,
+                                request,
                             )?,
                             None => Vec::new(),
                         };
@@ -1067,6 +1080,7 @@ fn parse_content_blocks_with_images(
                         }
                     }
                 }
+                request.holds(blocks[known..].iter().map(encoding1214::ContentBlock::bytes).sum());
             }
             Ok(blocks)
         }
@@ -1287,6 +1301,10 @@ fn parse_chat_messages_until(
     disconnected: &dyn Fn() -> bool,
 ) -> Result<(Vec<encoding1214::ChatMessage>, Vec<vision::PreparedImage>), String> {
     let rules = ToolRules::of(root)?;
+    // The request stays in memory while its images wait, and the messages have its text again. The other fields are there
+    // twice already, for example as stop sequences.
+    let twice = root.other_fields(&["messages", "system", "tools"]).map(response_store::heap_bytes).sum::<usize>();
+    let request = vision::Preparing::new(disconnected, response_store::heap_bytes(root) + twice);
     let mut msgs = Vec::new();
     let mut images = Vec::new();
     let mut total_vis_tokens = 0u32;
@@ -1301,7 +1319,7 @@ fn parse_chat_messages_until(
             vision_enabled,
             &mut sys_imgs,
             &mut sys_vis_tokens,
-            disconnected,
+            &request,
         )?;
         if !sys_imgs.is_empty() {
             return Err("images are not supported in system messages".to_string());
@@ -1326,6 +1344,7 @@ fn parse_chat_messages_until(
             .and_then(JsonVal::as_str)
             .ok_or_else(|| "message missing string 'role'".to_string())?
             .to_string();
+        request.holds(role.capacity());
         let strip_billing = matches!(role.as_str(), "system" | "developer" | "user");
         let prev_imgs = images.len();
         let mut blocks = match item.get("content") {
@@ -1338,7 +1357,7 @@ fn parse_chat_messages_until(
                 vision_enabled,
                 &mut images,
                 &mut total_vis_tokens,
-                disconnected,
+                &request,
             )?,
             None => Vec::new(),
         };
@@ -1383,7 +1402,9 @@ fn parse_chat_messages_until(
             task: item.get("task").and_then(JsonVal::as_str).map(str::to_string),
             wo_eos: json_bool_or(item, "wo_eos", false),
         });
+        request.holds(msgs[msgs.len() - 1].own_bytes());
     }
+    drop(request);
     if msgs.is_empty() {
         return Err("'messages' must not be empty".to_string());
     }
@@ -11906,15 +11927,19 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     fn tagged_png_url(tag: &str) -> String {
         let mut raw = vision::decode_base64(&tiny_valid_png_base64()).unwrap();
         raw.extend_from_slice(tag.as_bytes());
+        format!("data:image/png;base64,{}", to_base64(&raw))
+    }
+
+    pub(crate) fn to_base64(raw: &[u8]) -> String {
         const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut b64 = String::new();
+        let mut b64 = String::with_capacity(raw.len().div_ceil(3) * 4);
         for ch in raw.chunks(3) {
             let n = (ch[0] as u32) << 16 | (*ch.get(1).unwrap_or(&0) as u32) << 8 | *ch.get(2).unwrap_or(&0) as u32;
             for k in 0..4 {
                 b64.push(if k <= ch.len() { TBL[((n >> (18 - 6 * k)) & 63) as usize] as char } else { '=' });
             }
         }
-        format!("data:image/png;base64,{b64}")
+        b64
     }
 
     fn vl_body(parts: &[(&str, Option<&str>)]) -> String {
@@ -12008,7 +12033,11 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
 
     /// A driver on a mock engine that encodes images in slices, one request per `image_request` call.
     fn vision_async_driver(set: ffi::MockVision) -> (Arc<ffi::LoadedEngine>, EngineDriver) {
-        let cfg = ffi::EngineLoadConfig { max_slots: 8, enable_vision: true, ..Default::default() };
+        vision_async_driver_with(8, set)
+    }
+
+    fn vision_async_driver_with(max_slots: u32, set: ffi::MockVision) -> (Arc<ffi::LoadedEngine>, EngineDriver) {
+        let cfg = ffi::EngineLoadConfig { max_slots, enable_vision: true, ..Default::default() };
         let engine = Arc::new(ffi::LoadedEngine::load_with_cfg(default_lib_path(), &cfg).unwrap());
         assert_eq!(engine.mock_vision_async(&set), ffi::DS41_OK);
         vision_cache::global().activate(b"test-weights");
@@ -12758,6 +12787,151 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         drop(others);
         for r in all() { assert!(r.starts_with("HTTP/1.1 200 "), "{r}"); }
         assert_eq!(vision::kept_file_bytes(), 0);
+        driver.shutdown();
+    }
+
+    /// Both decoders are busy and 40 clients come at once, each with a new image of 15 MiB: twelve wait and are answered, the
+    /// others are refused at once. Whoever waits has its request in memory and not the file.
+    #[test]
+    fn requests_wait_for_a_decoder_without_their_files() {
+        if std::env::var_os("OWN_TEST_PROCESS").is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::requests_wait_for_a_decoder_without_their_files"])
+                .env("OWN_TEST_PROCESS", "1")
+                .env("DS41_MIN_FREE_MIB", "1000000000") // no RAM to spare: the lower limit
+                .envs([("DS41_VISION_CACHE_MIB", "256"), ("DS41_VISION_CACHE_RESERVE_MIB", "0"), ("DS41_VISION_CACHE_VERIFY", "0"), ("DS41_REQ_TIMEOUT_SECS", "300")])
+                .output().unwrap();
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        const MIB: usize = 1 << 20;
+        let (_engine, driver) = vision_async_driver_with(16, ffi::MockVision::default()); // a place for each of the twelve
+        let tok = default_fallback_tokenizer();
+        let store = |max_responses, max_bytes| response_store::ResponseStore::new(response_store::StoreLimits { max_responses, max_bytes, ttl: None });
+        let (stores, does_not) = (store(64, 1 << 30), store(0, 0));
+        let responses = |store: &response_store::ResponseStore, body: &str, gone: &dyn Fn() -> bool| {
+            let mut out = Vec::new();
+            let req = format!("POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            assert!(responses::serve(&driver, tok, store, false, req, &mut out, gone).is_none());
+            String::from_utf8(out).unwrap()
+        };
+        let chat = |content: &str| format!(r#"{{"model":"deepseek-v4.1-flash-1214","max_tokens":1,"messages":[{{"role":"user","content":[{content}]}}]}}"#);
+        let image = |url: &str| format!(r#"{{"type":"image_url","image_url":{{"url":"{url}"}}}}"#);
+        let input = |url: &str| format!(r#"{{"model":"deepseek-v4.1-flash-1214","max_output_tokens":2,"input":[{{"role":"user","content":[{{"type":"input_image","image_url":"{url}"}}]}}]}}"#);
+        type Gone<'a> = &'a dyn Fn() -> bool;
+        type Ask<'a> = &'a (dyn Fn(&str, Gone) -> String + Sync);
+        let endpoints: [(&str, bool, Ask); 5] = [
+            ("503", true, &|body, gone| handle_chat_completions(&driver, tok, body, gone)),
+            ("529", true, &|body, gone| handle_anthropic_messages(&driver, tok, body, gone)),
+            ("529", true, &|body, _| handle_anthropic_count_tokens(tok, body, true)),
+            ("503", false, &|body, gone| responses(&does_not, body, gone)),
+            ("503", false, &|body, gone| responses(&stores, body, gone)),
+        ];
+        let nothing_left = || assert_eq!((vision::preparing_bytes(), vision::kept_file_bytes()), (0, 0));
+        for (i, (code, is_chat, ask)) in endpoints.into_iter().enumerate() {
+            let url = tagged_png_url(&i.to_string().repeat(15 * MIB));
+            let body = if is_chat { chat(&image(&url)) } else { input(&url) };
+            let hang_up = i == 0;
+            let (start, gone, refused, served) = (std::sync::Barrier::new(40), AtomicBool::new(false), AtomicUsize::new(0), AtomicUsize::new(0));
+            vision::HELD_BEHIND_DECODERS.lock().unwrap().clear();
+            std::thread::scope(|s| {
+                let busy = vision::take_decoders();
+                for _ in 0..40 {
+                    s.spawn(|| {
+                        start.wait();
+                        let out = ask(&body, &|| gone.load(Ordering::Acquire));
+                        if out.starts_with(&format!("HTTP/1.1 {code} ")) && out.contains("waiting requests hold") { refused.fetch_add(1, Ordering::AcqRel); }
+                        else if out.starts_with("HTTP/1.1 200 ") { served.fetch_add(1, Ordering::AcqRel); }
+                        else { assert!(hang_up && (out.is_empty() || out.contains("client disconnected")), "{out}"); }
+                    });
+                }
+                let twelve = 12 * 20 * MIB..12 * (20 * MIB + 5000);
+                wait_for("twelve wait, the others are refused", || refused.load(Ordering::Acquire) == 28 && twelve.contains(&vision::preparing_bytes()));
+                wait_for("the twelve have looked into the cache", || vision::HELD_BEHIND_DECODERS.lock().unwrap().len() == 12);
+                let text_only = (20 * MIB) as isize..(20 * MIB + 50_000) as isize;
+                let held = vision::HELD_BEHIND_DECODERS.lock().unwrap().clone();
+                assert!(held.iter().all(|h| text_only.contains(h)), "their files are still there: {held:?}");
+                gone.store(hang_up, Ordering::Release);
+                if hang_up { wait_for("they give their room back", || vision::preparing_bytes() == 0); }
+                drop(busy);
+            });
+            assert_eq!((refused.into_inner(), served.into_inner()), (28, if hang_up { 0 } else { 12 }));
+            nothing_left();
+        }
+
+        // What one request counts while it waits. It hangs up as soon as it counts, or after a while behind the busy decoders.
+        let small = |tag: &str| image(&tagged_png_url(tag));
+        let waits_with = |body: &str| {
+            let (_busy, held, looks) = (vision::take_decoders(), std::cell::Cell::new(0), std::cell::Cell::new(0));
+            let look = || { looks.set(looks.get() + 1); held.set(vision::preparing_bytes()); held.get() > 0 || looks.get() > 8 };
+            assert!(parse_chat_messages_until(&parse_json(body).unwrap(), true, &look).unwrap_err().contains("client disconnected"));
+            nothing_left();
+            held.get()
+        };
+        // Its text twice, because the messages for the prompt have it again, whatever else the request says.
+        let text = |bytes: usize| format!(r#"{{"type":"text","text":"{}"}}"#, "t ".repeat(bytes / 2));
+        for body in [chat(&format!("{},{}", text(2 * MIB), small("text"))), chat(&format!("{},{}", text(2 * MIB), small("text"))).replacen('{', r#"{"type":"image","#, 1)] {
+            let held = waits_with(&body);
+            assert!((4 * MIB..4 * MIB + 5000).contains(&held), "{held}");
+        }
+        // Many messages without any text.
+        let empty = r#"{"role":"user","content":[]},"#.repeat(20_000);
+        let body = chat(&small("empty")).replacen(r#""messages":["#, &format!(r#""messages":[{empty}"#), 1);
+        let held = waits_with(&body);
+        assert!(held > response_store::heap_bytes(&parse_json(&body).unwrap()) + 20_000 * size_of::<encoding1214::ChatMessage>(), "{held}");
+        // Little text and a small image are free, and a long text without an image never waits.
+        assert_eq!(waits_with(&chat(&format!("{},{}", text(50 << 10), small("little")))), 0);
+        let others = vision::fill_preparing(256 * MIB);
+        let answer = |body: &str| handle_chat_completions(&driver, tok, body, &|| false);
+        assert!(!answer(&chat(&text(300 << 10))).contains("waiting requests hold"));
+        let busy = vision::take_decoders();
+        assert!(answer(&chat(&format!("{},{}", text(300 << 10), small("no-room")))).contains("waiting requests hold"));
+        drop((busy, others));
+        nothing_left();
+
+        // /v1/responses goes on with an earlier conversation, whose image is not known any more: its text counts, too.
+        let parts = |last: &str| format!(r#"{{"model":"deepseek-v4.1-flash-1214","max_output_tokens":2,{last}}}"#);
+        let first = responses(&stores, &parts(&format!(r#""input":[{{"role":"user","content":[{{"type":"input_text","text":"{}"}},{{"type":"input_image","image_url":"{}"}}]}}]"#, "t ".repeat(MIB / 4), tagged_png_url("earlier"))), &|| false);
+        assert!(first.starts_with("HTTP/1.1 200 "), "{first}");
+        let id = first[first.find("resp_").unwrap()..].split('"').next().unwrap();
+        vision_cache::global().forget_all();
+        let waits_with = |request: &str| {
+            let (_busy, held, start) = (vision::take_decoders(), std::cell::Cell::new(0), Instant::now());
+            let look = || {
+                held.set(held.get().max(vision::preparing_bytes()));
+                assert!(start.elapsed() < Duration::from_secs(60), "the request does not count");
+                held.get() > 0
+            };
+            let out = responses(&stores, &parts(request), &look);
+            assert!(out.is_empty() || out.contains("client disconnected"), "{out}");
+            nothing_left();
+            held.get()
+        };
+        let held = waits_with(&format!(r#""store":false,"input":"go on","previous_response_id":"{id}""#));
+        assert!((MIB / 2..MIB / 2 + 5000).contains(&held), "{held}");
+        // Its instructions are there twice: as they came, and as a message.
+        let held = waits_with(&format!(r#""store":false,"instructions":"{}","input":[{{"role":"user","content":[{{"type":"input_image","image_url":"{}"}}]}}]"#, "t ".repeat(MIB), tagged_png_url("instructed")));
+        assert!((4 * MIB..4 * MIB + 5000).contains(&held), "{held}");
+
+        // So is the thinking of an earlier answer.
+        let held = waits_with(&format!(r#""store":false,"input":[{{"type":"reasoning","summary":[],"content":[{{"type":"reasoning_text","text":"{}"}}]}},{{"role":"user","content":[{{"type":"input_image","image_url":"{}"}}]}}]"#, "t ".repeat(MIB), tagged_png_url("thought")));
+        assert!((4 * MIB..4 * MIB + 5000).contains(&held), "{held}");
+
+        // An image that the server has seen does not wait for a decoder, only for the look into the cache.
+        let seen = chat(&small("seen"));
+        assert!(answer(&seen).starts_with("HTTP/1.1 200 "));
+        let (busy, start) = (vision::take_decoders(), Instant::now());
+        assert!(handle_chat_completions(&driver, tok, &seen, &|| start.elapsed() > Duration::from_secs(60)).starts_with("HTTP/1.1 200 "));
+        drop(busy);
+        std::thread::scope(|s| {
+            let all = vision::take_all_places();
+            let long = chat(&format!("{},{}", small("seen"), text(MIB)));
+            let r = s.spawn(move || parse_chat_messages_until(&parse_json(&long).unwrap(), true, &|| false).is_ok());
+            wait_for("the request counts", || vision::preparing_bytes() > MIB);
+            drop(all);
+            assert!(r.join().unwrap());
+        });
+        nothing_left();
         driver.shutdown();
     }
 
