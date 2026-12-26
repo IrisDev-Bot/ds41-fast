@@ -85,6 +85,7 @@
 #include <math_constants.h>
 #if defined(__linux__)
 #include <dlfcn.h>
+#include <malloc.h>
 #endif
 
 #include <algorithm>

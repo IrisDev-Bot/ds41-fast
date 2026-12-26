@@ -8,7 +8,8 @@ struct Ds41Tp4Runtime::DenseOneCopy {
     ds41::dense_one::Unpacker   gpu;
     std::vector<ds41::dense_one::Id> raw_ids; // matrices that no packed kernel reads
     std::vector<void*>          raw;          // and their memory
-    uint64_t in_decode = 0u;
+    uint64_t in_decode  = 0u;
+    uint64_t lists_mib  = 0u; // cpu_list_mib() before the packing
 
     ~DenseOneCopy() {
         if (store) show_all(false);
@@ -35,7 +36,7 @@ uintptr_t Ds41Tp4Runtime::dense_address(const Fp8WeightView& w, int kind) const 
 
 // The raw weights of one sublayer, from need() until the end of the scope. The scope ends when the kernels are launched.
 struct Ds41Tp4Runtime::DenseRaw {
-    DenseRaw(Ds41Tp4Runtime& rt, int layer, int group) noexcept : rt_(rt), layer_(layer), group_(group) {}
+    DenseRaw(Ds41Tp4Runtime& rt, int layer, int group, int rows) noexcept : rt_(rt), layer_(layer), group_(group), rows_(rows) {}
     ~DenseRaw() {
         if (!stream_) return;
         rt_.dense_one_->show(layer_, group_, false);
@@ -48,8 +49,9 @@ struct Ds41Tp4Runtime::DenseRaw {
     // packed kernel does not take its rows, which is right, but slow.
     cudaError_t need(cudaStream_t stream) {
         if (!rt_.dense_one_ || stream_) return cudaSuccess; // all raw, or the pointers are set already
-        if (!rt_.forward_is_prefill_ && rt_.dense_one_->in_decode++ == 0u) {
-            std::fprintf(stderr, "[ds41_dense] a decode step unpacks %s of layer %d\n",
+        // The middle of a long prompt is not marked as prefill, but it has more rows than any decode step.
+        if (!rt_.forward_is_prefill_ && rows_ <= kDecodeGraphMaxM && rt_.dense_one_->in_decode++ == 0u) {
+            std::fprintf(stderr, "[ds41_dense] a decode step of %d rows unpacks %s of layer %d\n", rows_,
                          group_ == ds41::dense_one::kAttn ? "the attention" : "the shared expert", layer_);
         }
         const cudaError_t st = rt_.dense_one_->gpu.need(layer_, group_, stream);
@@ -61,7 +63,7 @@ struct Ds41Tp4Runtime::DenseRaw {
 
 private:
     Ds41Tp4Runtime& rt_;
-    const int       layer_, group_;
+    const int       layer_, group_, rows_;
     cudaStream_t    stream_ = nullptr;
 };
 
@@ -91,6 +93,14 @@ bool Ds41Tp4Runtime::dense_complete(std::string* err_out) const {
     return true;
 }
 
+// What the packing has given back and MemAvailable does not show yet.
+uint64_t Ds41Tp4Runtime::dense_free_mib() const noexcept {
+    if (!dense_one_) return 0u;
+    const uint64_t now = ds41::dense_one::cpu_list_mib(), mib = now > dense_one_->lists_mib ? now - dense_one_->lists_mib : 0u;
+    std::fprintf(stderr, "[ds41_dense] rank=%d %llu MiB more are free than MemAvailable says\n", weights_->rank(), static_cast<unsigned long long>(mib));
+    return mib;
+}
+
 // Packs the matrices that the loader left in host memory, checks every byte and frees the raw ones. Runs before the
 // expert slots are counted, so they get the difference.
 bool Ds41Tp4Runtime::init_dense_one_copy(std::string* err_out) {
@@ -112,6 +122,7 @@ bool Ds41Tp4Runtime::init_dense_one_copy(std::string* err_out) {
     if (layout.bytes == 0u) return fail("the pack has no matrices of the expected shape");
     if (!check_cuda(d.gpu.init(layout), "dense buffer", err_out)) return false;
 
+    d.lists_mib = one::cpu_list_mib();
     one::Packer packer(*d.store, d.gpu);
     if (!check_cuda(packer.init(), "dense check", err_out)) return false;
 
@@ -130,6 +141,9 @@ bool Ds41Tp4Runtime::init_dense_one_copy(std::string* err_out) {
 
     uint64_t left = 0u;
     if (!check_cuda(one::place_rest(*d.store, d.gpu, d.raw, d.raw_ids, left), "dense raw", err_out)) return false;
+#ifdef __GLIBC__
+    (void)::malloc_trim(0u); // the encoder's memory
+#endif
     constexpr double kMiB = 1048576.0;
     std::fprintf(stderr, "[ds41_dense] rank=%d one copy: %u matrices of %.1f MiB packed into %.1f MiB, every byte checked, %.1f MiB stay raw, "
                  "buffer %.1f MiB, %.2f s (%.2f s packing)\n", weights_->rank(), packer.matrices, static_cast<double>(packer.raw_bytes) / kMiB,

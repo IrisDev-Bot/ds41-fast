@@ -1297,7 +1297,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             // Z2B writes the same shared output and joins through ev_shared_done_.
             return cudaGetLastError();
         }
-        DenseRaw raw(*this, layer_id, ds41::dense_one::kShared);
+        DenseRaw raw(*this, layer_id, ds41::dense_one::kShared, M);
         if (const cudaError_t st = raw.need(sh_stream); st != cudaSuccess) return st;
         if (p12_sh_w2_ok) {
             return ds41::decode_fused::launch_shared_w2_p12(
@@ -1402,7 +1402,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                                                   {}, /*enable_pdl=*/false, ds41::decode_fused::decode_tide_enabled())) {
                 return cudaGetLastError();
             }
-            DenseRaw raw(*this, layer_id, ds41::dense_one::kShared);
+            DenseRaw raw(*this, layer_id, ds41::dense_one::kShared, M);
             if ((serr = raw.need(sh_stream)) != cudaSuccess) return serr;
             return launch_linear_fp8_prequant(d_shared_act_fp8_, d_shared_act_sc_, lw.shared_w2, d_shared_out_, false,
                                               M, H, I_shared, 0, 0, sh_stream,
@@ -1418,7 +1418,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             rt_shared_swiglu_clamp_bf16_kernel<<<(tot_s + 255) / 256, 256, 0, sh_stream>>>(
                 d_shared_gate_, d_shared_up_, d_shared_act_, tot_s);
             if ((serr = cudaGetLastError()) != cudaSuccess) return serr;
-            DenseRaw raw(*this, layer_id, ds41::dense_one::kShared);
+            DenseRaw raw(*this, layer_id, ds41::dense_one::kShared, M);
             if ((serr = raw.need(sh_stream)) != cudaSuccess) return serr;
             return launch_linear_fp8(d_shared_act_, d_shared_act_fp8_, d_shared_act_sc_, lw.shared_w2, d_shared_out_, false,
                                      M, H, I_shared, 0, 0, sh_stream);
@@ -2190,7 +2190,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
     }
 
     if (use_a4_c4_prefill || one_w2) {
-        DenseRaw raw(*this, layer_id, ds41::dense_one::kShared); // the bands below run W2 of the shared expert on stream_
+        DenseRaw raw(*this, layer_id, ds41::dense_one::kShared, M); // the bands below run W2 of the shared expert on stream_
         if (!check_cuda(raw.need(stream_), "unpack the shared expert", err_out)) return false;
         // Pass 6D: L2-Hot Per-Band Shared W2!
         // When fused shared W1+W3 runs at prefill M >= 256, run ONLY shared W1+W3+SwiGLU+Quant

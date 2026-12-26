@@ -2704,7 +2704,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     const uint64_t aux_tp2_bytes = aux_slots * slot_bytes + static_cast<uint64_t>(partials_bytes) + tma_bytes + counts_bytes +
         strip_ctr_bytes + (prefill_stream ? tp2_guess_bytes() : 0ULL) + ds41::tp2::kPageBytes +
         ds41::router_pred::config_from_env(weights_->world_size()).extra_bytes();
-    const uint64_t avail_mib = read_host_mem_available_mib_cqsp64();
+    const uint64_t avail_mib = read_host_mem_available_mib_cqsp64() + dense_free_mib();
 
     const uint32_t default_avg_cap = tp2_stage_a::resolve_offload_default_avg_cap(weights_->world_size());
     const char* env_cap_profile = std::getenv("DS41_TP2_CAP_PROFILE");

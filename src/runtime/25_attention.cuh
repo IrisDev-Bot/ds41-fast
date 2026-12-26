@@ -138,7 +138,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
     const float* freqs32 = d_rope_freqs_ + ((ratio > 0) ? 32 : 0);
     const bool detail = d_stage_stamps_ && (prestaged_engram_mask_ & 0x80u) && p38a::detail();
     unsigned q_path = 0, wo_path = 0;
-    DenseRaw raw(*this, layer_id, ds41::dense_one::kAttn); // DS41_DENSE_ONE_COPY: in front of each launch that reads raw weights
+    DenseRaw raw(*this, layer_id, ds41::dense_one::kAttn, M); // DS41_DENSE_ONE_COPY: in front of each launch that reads raw weights
     auto raw_ready = [&]() { return check_cuda(raw.need(stream_), "unpack the attention weights", err_out); };
     auto mark = [&](p38a::Mark edge) {
         if (detail) stamp_decode(p38a::offset(layer_id, edge));

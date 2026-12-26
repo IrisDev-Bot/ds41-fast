@@ -6,6 +6,7 @@
 #include "ds41_z2b_mxfp8_cuda.cuh"
 #include "ds41_z2b_runtime_bridge.cuh"
 
+#include <cuda.h>
 #include <cuda_runtime.h>
 
 #include <array>
@@ -92,10 +93,78 @@ struct Packed {
     }
 };
 
+// One address range for the packed matrices, one behind the other. cudaMalloc rounds each of them up to pages of 2 MiB. Here
+// a page is taken when the first matrix reaches it.
+class BlobRange {
+public:
+    BlobRange() = default;
+    ~BlobRange() { close(); }
+    BlobRange(const BlobRange&)            = delete;
+    BlobRange& operator=(const BlobRange&) = delete;
+
+    // Takes addresses for `blobs` pieces of `most` bytes together, and no memory. False: use cudaMalloc.
+    bool open(size_t most, size_t blobs) {
+        CUdevice dev = 0;
+        (void)cudaFree(nullptr); // makes the CUDA context of this thread
+        if (base_ != 0u || cuCtxGetDevice(&dev) != CUDA_SUCCESS) return false;
+        prop_.type          = CU_MEM_ALLOCATION_TYPE_PINNED;
+        prop_.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        prop_.location.id   = dev;
+        access_.location    = prop_.location;
+        access_.flags       = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        if (cuMemGetAllocationGranularity(&page_, &prop_, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED) != CUDA_SUCCESS || page_ == 0u) return false;
+        pages_.reserve(blobs);
+        size_ = (most + blobs * kAlign + page_ - 1u) / page_ * page_;
+        if (cuMemAddressReserve(&base_, size_, 0u, 0u, 0u) == CUDA_SUCCESS) return true;
+        base_ = 0u;
+        return false;
+    }
+    // The place for the next piece. A second call without keep() gives the same place again.
+    void* next(size_t bytes) noexcept {
+        const size_t end = used_ + bytes;
+        if (base_ == 0u || bytes == 0u || end > size_) return nullptr;
+        if (end > mapped_) {
+            const size_t more = (end - mapped_ + page_ - 1u) / page_ * page_;
+            CUmemGenericAllocationHandle h = 0u;
+            if (pages_.size() == pages_.capacity() || cuMemCreate(&h, more, &prop_, 0u) != CUDA_SUCCESS) return nullptr;
+            if (cuMemMap(base_ + mapped_, more, 0u, h, 0u) != CUDA_SUCCESS || cuMemSetAccess(base_ + mapped_, more, &access_, 1u) != CUDA_SUCCESS) {
+                (void)cuMemUnmap(base_ + mapped_, more);
+                (void)cuMemRelease(h);
+                return nullptr;
+            }
+            pages_.push_back({h, more});
+            mapped_ += more;
+        }
+        end_ = end;
+        return reinterpret_cast<void*>(base_ + used_);
+    }
+    void   keep() noexcept { used_ = (end_ + kAlign - 1u) / kAlign * kAlign; }
+    size_t bytes() const noexcept { return mapped_; }
+
+private:
+    static constexpr size_t kAlign = 4096u;
+    struct Pages { CUmemGenericAllocationHandle handle; size_t bytes; };
+
+    void close() noexcept {
+        if (base_ == 0u) return;
+        (void)cudaDeviceSynchronize(); // cudaFree waits for the kernels, cuMemUnmap does not
+        size_t at = 0u;
+        for (const Pages& p : pages_) { (void)cuMemUnmap(base_ + at, p.bytes); (void)cuMemRelease(p.handle); at += p.bytes; }
+        (void)cuMemAddressFree(base_, size_);
+        base_ = 0u;
+    }
+    CUmemAllocationProp prop_{};
+    CUmemAccessDesc     access_{};
+    CUdeviceptr         base_ = 0u;
+    size_t              page_ = 0u, size_ = 0u, mapped_ = 0u, used_ = 0u, end_ = 0u;
+    std::vector<Pages>  pages_;
+};
+
 // The packed matrices and the buffer in which kernels find the raw bytes of one layer.
 class Unpacker {
 public:
     std::array<std::array<Packed, kKinds>, kNumLayers> packed{};
+    BlobRange                                          blobs; // the memory of the packed matrices
 
     Unpacker() = default;
     Unpacker(const Unpacker&)            = delete;
@@ -188,7 +257,15 @@ public:
     virtual ~Packer() { if (count_) (void)cudaFree(count_); }
     Packer(const Packer&)            = delete;
     Packer& operator=(const Packer&) = delete;
-    cudaError_t init() { return cudaMalloc(&count_, sizeof(uint32_t)); }
+    cudaError_t init() {
+        uint64_t bytes = 0u;
+        for (int L = 0; L < kNumLayers; ++L) {
+            for (int k = 0; k < kKinds; ++k) if (const auto* m = store_.find(L, k)) bytes += m->bytes();
+        }
+        (void)gpu_.blobs.open(bytes, 2u * kNumLayers * kKinds);
+        return cudaMalloc(&count_, sizeof(uint32_t));
+    }
+    void* room(size_t bytes) noexcept override { return gpu_.blobs.next(bytes); }
 
     Raw raw(int layer, z2b::Z2bMatrixKind kind) const noexcept override {
         const auto* m = store_.find(layer, kind_of(kind));
@@ -208,6 +285,7 @@ public:
             reinterpret_cast<const uint4*>(d_raw), view.K / 16u, view.N, count_);
         if (cudaGetLastError() != cudaSuccess || cudaMemcpyAsync(&bad, count_, sizeof(bad), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
             cudaStreamSynchronize(stream) != cudaSuccess || bad != 0u) return false;
+        gpu_.blobs.keep();
         p.block[static_cast<size_t>(p.n++)] = {view, at};
         p.row_bytes = row;
         if (p.bytes() < m->bytes()) return true; // the other half comes next

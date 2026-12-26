@@ -27,6 +27,7 @@
 
 #include <execinfo.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -127,6 +128,18 @@ inline Id id_of(std::string_view name) noexcept {
 }
 inline Id id_of(const pack::TensorEntry& e) noexcept { return id_of(std::string_view(e.name, strnlen(e.name, sizeof(e.name)))); }
 
+// Free memory in the lists that the kernel keeps for each CPU. The next allocation can have it, but MemAvailable leaves it
+// out. After the packing that is up to 770 MiB, and it takes minutes until the lists are short again.
+inline uint64_t cpu_list_mib(const char* zoneinfo = "/proc/zoneinfo") noexcept {
+    std::FILE* const f = std::fopen(zoneinfo, "r");
+    if (!f) return 0u;
+    char               line[256];
+    unsigned long long pages = 0u, n = 0u;
+    while (std::fgets(line, sizeof line, f)) if (std::sscanf(line, " count: %llu", &n) == 1) pages += n;
+    (void)std::fclose(f);
+    return pages * static_cast<unsigned long long>(::sysconf(_SC_PAGESIZE)) >> 20;
+}
+
 // ---- The raw weights during the start ------------------------------------------------------------------------------
 class HostStore final : public pack::ExternalTensorSink {
 public:
@@ -167,6 +180,9 @@ public:
             if (((b.row | b.rows | b.col | b.cols) % 32u) != 0u || b.row + b.rows > whole.rows || b.col + b.cols > whole.cols) return false;
             void* const p = ::mmap(nullptr, static_cast<size_t>(b.rows * b.cols), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
             if (p == MAP_FAILED) return false;
+#ifdef MADV_HUGEPAGE
+            (void)::madvise(p, static_cast<size_t>(b.rows * b.cols), MADV_HUGEPAGE); // large pages again for the experts later
+#endif
             x = Matrix{static_cast<uint8_t*>(p), b, 0u, true, cut};
         }
         part_.resize(std::max(part_.size(), n));

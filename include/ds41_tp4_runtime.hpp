@@ -5519,6 +5519,7 @@ private:
     std::unique_ptr<DenseOneCopy> dense_one_;
     bool        init_dense_one_copy(std::string* err_out);
     bool        dense_complete(std::string* err_out) const;
+    uint64_t    dense_free_mib() const noexcept;
     void        dense_graph_ran() noexcept;
     uintptr_t   dense_address(const Fp8WeightView& w, int kind) const noexcept;
     // v0.7 Native Vision: opt-in gate + one-shot embedding injection descriptor & lazy device staging buffers

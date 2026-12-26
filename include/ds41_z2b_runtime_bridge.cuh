@@ -224,6 +224,8 @@ struct Z2bBridgeStats {
 struct HostWeights {
     struct Raw { const uint8_t* weight = nullptr; uint32_t rows = 0u, cols = 0u; };
     virtual Raw raw(int layer, Z2bMatrixKind kind) const noexcept = 0; // no weight: not one of them, skip it
+    // GPU memory for the next packed block, null: take cudaMalloc. The block keeps it once packed() has returned true.
+    virtual void* room(size_t bytes) noexcept = 0;
     // Called for each packed block after its check. `at`: its first byte in the raw matrix. `d_raw`: its raw bytes on the
     // GPU without gaps, until the call returns.
     virtual bool packed(int layer, Z2bMatrixKind kind, uint64_t at, const Z2bView& view, const uint8_t* d_raw, cudaStream_t stream) noexcept = 0;
@@ -636,7 +638,7 @@ struct RuntimeBridge {
             MatrixSlot slot{};
             slot.row_off = src.row_off;
             slot.col_off = src.col_off;
-            st = upload_z2b_tensor(blob, slot.dev);
+            st = upload_z2b_tensor(blob, slot.dev, src.h_weight ? host->room(blob.bytes.size()) : nullptr);
             if (st != cudaSuccess) {
                 free_z2b_tensor(slot.dev);
                 return fail_closed("upload_z2b_tensor OOM/error", src.layer_id, 0u);

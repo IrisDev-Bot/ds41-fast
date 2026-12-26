@@ -55,6 +55,19 @@ void test_switch_and_names() {
     }
 }
 
+void test_cpu_lists() {
+    const std::string path = "/tmp/ds41_zoneinfo_" + std::to_string(::getpid());
+    std::FILE* f = std::fopen(path.c_str(), "w");
+    CHECK(f != nullptr);
+    if (!f) return;
+    std::fprintf(f, "Node 0, zone   Normal\n  pages free     999999\n        high     22026\n  pagesets\n    cpu: 0\n"
+                    "              count:    512\n              high:     62\n              high_min: 62\n    cpu: 1\n              count:    1024\n");
+    (void)std::fclose(f);
+    CHECK(one::cpu_list_mib(path.c_str()) == 1536u * static_cast<uint64_t>(::sysconf(_SC_PAGESIZE)) >> 20);
+    (void)::unlink(path.c_str());
+    CHECK(one::cpu_list_mib(path.c_str()) == 0u);
+}
+
 struct FakeSink final : pk::ExternalTensorSink {
     std::string only;
     uint64_t    got = 0u;
@@ -261,6 +274,7 @@ void test_order() {
 
 int main() {
     test_switch_and_names();
+    test_cpu_lists();
     test_three_sinks();
     test_store_and_pointers();
     test_order();

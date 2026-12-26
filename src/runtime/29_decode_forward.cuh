@@ -4964,7 +4964,7 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
                 // The ReduceScatter sums both ranks, so only rank 0 adds a replicated shared expert (as in 26_moe.cuh).
                 const bool run_shared = (!lw.shared_replicated || weights_->rank() == 0) &&
                                         lw.shared_w1.valid() && lw.shared_w3.valid() && lw.shared_w2.valid();
-                std::optional<DenseRaw> raw(std::in_place, *this, L, ds41::dense_one::kShared);
+                std::optional<DenseRaw> raw(std::in_place, *this, L, ds41::dense_one::kShared, sub_m[0]);
                 if (run_shared && !check_cuda(raw->need(stream_), "tp2_lm unpack the shared expert", err_out)) return fail_tp2_lm();
                 for (int s = 0; s < kS; ++s) {
                     const int M_s = sub_m[s];
