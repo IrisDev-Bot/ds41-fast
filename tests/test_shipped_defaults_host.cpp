@@ -308,7 +308,7 @@ std::vector<Row> table() {
         {"DS41_RING4_PAIRED_RS", "1", kOn, [] { return b(ds41::comm::ring4_paired_rs_requested(std::getenv(ds41::comm::kRing4PairedRsEnv))); }},
         {"DS41_VISION_ROCE_BCAST", "0", kOptIn, [] { return b(ds41::vision_roce::env_vision_roce_bcast()); }},
         {"DS41_RING4_VISION_ROCE", "1", kOn, [] { return b(ds41::vision_roce::env_ring4_vision_roce()); }},
-        {"DS41_TP3_VISION_ROCE", "0", kOptIn, [] { return b(ds41::vision_roce::env_tp3_vision_roce()); }},
+        {"DS41_TP3_VISION_ROCE", "1", kOn, [] { return b(ds41::vision_roce::env_tp3_vision_roce()); }},
         {"DS41_OFFLOAD_EMBED", "0", kOptIn, [] {
              return b(ds41::embed_offload::decide(4, std::getenv("DS41_OFFLOAD_EMBED"), false).offload);
          }},

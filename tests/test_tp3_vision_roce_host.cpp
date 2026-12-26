@@ -311,10 +311,15 @@ void check_injection(const Result& res, int r, const std::vector<uint8_t>& img, 
 
 void test_switch() {
     for (const char* name : {"DS41_TP3_VISION_ROCE", "DS41_VISION_ROCE_BCAST", "DS41_RING4_VISION_ROCE"}) unsetenv(name);
-    CHECK(!vr::env_tp3_vision_roce(), "off unless asked for");
-    for (const char* v : {"", "0", "2", "on", "true", " 1", "1 "}) {
+    CHECK(vr::env_tp3_vision_roce(), "on by default");
+    CHECK(vr::env_vision_roce_mesh(3) && !vr::env_vision_roce_mesh(4) && !vr::env_vision_roce_mesh(2), "with three ranks only");
+    for (const char* v : {"0", "false", "no", "off", "2"}) {
         setenv("DS41_TP3_VISION_ROCE", v, 1);
-        CHECK(!vr::env_tp3_vision_roce(), "only a plain 1 turns it on, not '%s'", v);
+        CHECK(!vr::env_tp3_vision_roce(), "'%s' turns it off", v);
+    }
+    for (const char* v : {"", "1", "on", "true"}) {
+        setenv("DS41_TP3_VISION_ROCE", v, 1);
+        CHECK(vr::env_tp3_vision_roce(), "'%s' leaves it on", v);
     }
     // Every combination of the three switches, on every kind of cluster.
     for (int bits3 = 0; bits3 < 8; ++bits3) {
