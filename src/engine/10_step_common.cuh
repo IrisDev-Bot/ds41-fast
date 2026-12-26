@@ -1752,7 +1752,7 @@ inline bool waits_for_prefill(const ActiveReq& q) noexcept {
 }
 inline bool can_share_pass(const ds41_engine_t* engine, const ActiveReq& q) noexcept {
     const int32_t end = std::min(static_cast<int32_t>(q.prompt.size()), q.prefill_done + engine->max_prefill_chunk);
-    return waits_for_prefill(q) && !q.grammar.active() && !q.micro_cont && q.resume_first_chunk == 0 &&
+    return waits_for_prefill(q) && !q.micro_cont && q.resume_first_chunk == 0 &&
            !is_vision_chunk(engine, q, q.prefill_done, end);
 }
 
@@ -1783,11 +1783,6 @@ inline ds41::reuse_cost::Passes prefill_passes_locked(const ds41_engine_t* engin
 // The same for the rule of DS41_PREFIX_PASS_COST. Without it every reuse pays.
 inline ds41::reuse_cost::Passes expert_passes_locked(const ds41_engine_t* engine) {
     return engine->prefix_pass_cost_enabled ? prefill_passes_locked(engine) : ds41::reuse_cost::Passes{};
-}
-
-// The same as the request itself sees it.
-inline ds41::reuse_cost::Passes expert_passes_for_locked(const ds41_engine_t* engine, const ActiveReq& r) {
-    return ds41::reuse_cost::for_request(expert_passes_locked(engine), r.grammar.active());
 }
 
 // Is a prompt of P tokens faster if it starts at the cached token `start` than cold?
@@ -1904,7 +1899,7 @@ inline ds41::prefix_resume::InflightChoice plan_held_request_locked(const ds41_e
     // The leader may have left without the prefix that made the wait worth it.
     if (c.action != pr::InflightAction::kNone && !r.has_vision && r.images.empty() &&
         !reuse_pays(r.params.request_id, rq.prompt_len, "held prefix", c.plan.replay_start, c.plan.first_chunk,
-                    expert_passes_for_locked(engine, r))) {
+                    expert_passes_locked(engine))) {
         c = pr::InflightChoice{};
     }
     if (engine->prefix_split_enabled && c.action == pr::InflightAction::kHold &&
@@ -1956,8 +1951,8 @@ inline ds41::prefix_resume::InflightChoice split_hold_choice(const ds41::prefix_
 }
 
 // Is only a short chunk behind a shared beginning sure to be faster than a cold prompt (ds41::prefix_split::max_rest)?
-inline bool split_short_only_locked(const ds41_engine_t* engine, bool grammar) {
-    return ds41::reuse_cost::for_request(prefill_passes_locked(engine), grammar).shared();
+inline bool split_short_only_locked(const ds41_engine_t* engine) {
+    return prefill_passes_locked(engine).shared();
 }
 
 // Can this queued prompt wait for the prefill of its first `cut` tokens?
@@ -1966,7 +1961,7 @@ inline bool may_wait_for_beginning_locked(const ds41_engine_t* engine, uint64_t 
     const int32_t P = static_cast<int32_t>(q.prompt.size());
     return waits_for_prefill(q) && !q.has_vision && q.images.empty() &&
            ps::may_start_waiting(split_party(engine, id, q), q.prefill_done) &&
-           ps::worth(cut, P, 0, ps::kCheckpointMinTokens, split_short_only_locked(engine, q.grammar.active())) &&
+           ps::worth(cut, P, 0, ps::kCheckpointMinTokens, split_short_only_locked(engine)) &&
            ps::continuation_allowed(cut, P, engine->max_prefill_chunk, prefix_dispatch_thresholds(engine, q.glp_active));
 }
 
@@ -1977,7 +1972,7 @@ inline void hold_queued_prompts_locked(ds41_engine_t* engine, uint64_t leader_id
     for (auto& [id, q] : engine->reqs) {
         const auto leaders = split_leaders_locked(engine, q.cache_ns_id, q.cache_salt_id);
         const int best = ps::pick_leader(leaders, q.prompt.data(), static_cast<int32_t>(q.prompt.size()), 0, ps::kCheckpointMinTokens,
-                                         split_short_only_locked(engine, q.grammar.active()));
+                                         split_short_only_locked(engine));
         if (best < 0 || leaders[static_cast<size_t>(best)].request_id != leader_id) continue;
         const auto& l = leaders[static_cast<size_t>(best)];
         if (!may_wait_for_beginning_locked(engine, id, q, l.len)) continue;
@@ -2004,7 +1999,7 @@ inline ds41::prefix_split::Line split_line_locked(const ds41_engine_t* engine, s
         const int32_t P = static_cast<int32_t>(q.prompt.size());
         ds41::prefix_split::Line::Prompt p;
         p.cold.item = {id, P - q.prefill_done, P, q.prefill_wait_turns, 0, q.admit_serial, q.has_vision ? 0 : text_even_rows(engine)};
-        p.cold.alone = holds ? q.grammar.active() : !can_share_pass(engine, q);
+        p.cold.alone = !holds && !can_share_pass(engine, q);
         if (holds) {
             const auto at = std::find(serials.begin(), serials.end(), leader);
             if (at != serials.end()) {

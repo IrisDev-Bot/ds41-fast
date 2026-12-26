@@ -1287,11 +1287,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 static_cast<int>(engine->cfg.world_size)};
 
             // Mark stepped before entering either paired-32K or ordinary prefill so late grammar
-            // attachment/replacement is uniformly rejected, and exclude grammar-active requests
-            // from paired-32K until paired-32K supports constrained mask staging.
+            // attachment/replacement is uniformly rejected.
             r.stepped = true;
-            if (!r.grammar.active() &&
-                p32k_plan.eligible && chunk == p32k_plan.chunk0_tokens && p32k_engram_split.valid()) {
+            if (p32k_plan.eligible && chunk == p32k_plan.chunk0_tokens && p32k_engram_split.valid()) {
                 const int M1 = p32k_plan.chunk0_tokens;
                 const int M2 = p32k_plan.chunk1_tokens;
                 const int M_pair = M1 + M2;
@@ -1443,7 +1441,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             const int lm_subs = // 0 with three or four ranks
                 engine->use_tp4_runtime ? engine->tp4_runtime.tp1_layer_major_subchunks(chunk) : 0;
             const bool group_ok = lm_subs >= 2 && chunk == engine->max_prefill_chunk && !slice.active() &&
-                slice.digest != 1 && !was_resume_first && !r.grammar.active() && !engine->profile_ops_enabled &&
+                slice.digest != 1 && !was_resume_first && !engine->profile_ops_enabled &&
                 !ds41::prefill_must_yield_after_chunk(pf_q, sl.request_id, pf_short_thresh, pf_order, chunk);
             // forward_tokens_shared() takes chunks of one prompt only if they start on a KV page.
             const bool on_page = (r.prefill_done + chunk) % ds41::prefix_resume::kGranule == 0;
@@ -1451,12 +1449,12 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
 
             // DS41_DECODE_SHARE on one rank, next to an answer: the chunks go through forward_tokens_shared(), which can stop
             // in front of any layer. Same rows per chunk, so same bits. A chunk with images and the first one behind a cached
-            // prefix go alone. What runs whole below: GLP, the last chunk with a grammar, and up to kWholeRows tokens (1,024
+            // prefix go alone. What runs whole below: GLP and up to kWholeRows tokens (1,024
             // with images or behind a prefix, where the kernels depend on the row count).
             const bool image_chunk = vis_class(r.prefill_done, r.prefill_done + chunk);
             if (resident_decoders > 0 && passes_beside_answers(engine) && !slice.active() &&
                 chunk > (image_chunk || was_resume_first ? ds41::shared_prefill::kMinRows - 1 : ds41::decode_share::kWholeRows) &&
-                !force_prefill_class && !r.micro_cont && !(r.grammar.active() && chunk >= rem_prompt_tokens)) {
+                !force_prefill_class && !r.micro_cont) {
                 const ds41::tp1_lm::Group g =
                     group_ok && on_page ? ds41::tp1_lm::plan_group(rem_prompt_tokens, chunk, lm_subs, tail) : ds41::tp1_lm::Group{};
                 std::vector<PassChunk> chunks{{sl.request_id, r.prefill_done, chunk}};
@@ -1608,7 +1606,6 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         chunk,
                         is_final_prefill_chunk,
                         cur_vis_class_pre,
-                        r.grammar.active(),
                         force_prefill_class,
                         slice.active(),
                         engine->batch_invariant_exact
@@ -1771,11 +1768,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                                          (force_prefill_class ? kFwdFlagForcePrefillClass : 0u);
 
             // DS41_PREFILL_SLICE: no resident stream means no cuts, and then nothing below changes.
-            // Keep grammar-masked final prefill chunks unsliced so the one-shot mask stays paired.
             r.stepped = true;
             WirePrefillSlice wire_slice{};
-            if (!(is_final_prefill_chunk && r.grammar.active()) && !force_prefill_class &&
-                engine->cluster.is_active() && pf_prof == nullptr && !engine->profile_ops_enabled &&
+            if (!force_prefill_class && engine->cluster.is_active() && pf_prof == nullptr && !engine->profile_ops_enabled &&
                 (resident_decoders > 0 || slice.cfg.force_mask != 0u) &&
                 engine->cluster.sp_prefill_enabled() && engine->tp4_runtime.prefill_slice_supported(chunk)) {
                 if (slice.prompt_id != sl.request_id || r.prefill_done == 0) {

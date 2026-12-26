@@ -2291,7 +2291,7 @@ ds41_status_t ds41_engine_info(const ds41_engine_t* engine, ds41_engine_info_t* 
                              DS41_CAP_DSPARK_NATIVE | DS41_CAP_SKELETON_SAM |
                              DS41_CAP_CONF_ROW_ALLOC | DS41_CAP_SHORT_PF_INTERLV |
                              DS41_CAP_ENGRAM_DRAFT_PF | DS41_CAP_WEIGHTLESS_GLP |
-                             DS41_CAP_PER_REQ_GLP | DS41_CAP_REQ_FLAG_GRAMMAR |
+                             DS41_CAP_PER_REQ_GLP |
                              (engine->use_tp4_runtime ? DS41_CAP_GRAMMAR_MASK : 0ULL) |
                              (vis_cap ? DS41_CAP_VISION_PACK_1214 : 0ULL) |
                              (vis_cap && engine->vision_async_enabled && engine->cfg.rank == 0 ? DS41_CAP_VISION_ASYNC : 0ULL);
@@ -2320,11 +2320,6 @@ ds41_status_t ds41_engine_info(const ds41_engine_t* engine, ds41_engine_info_t* 
             : 0u;
     std::snprintf(out_info->engine_name, sizeof(out_info->engine_name), "%s", engine->engine_name.c_str());
     return DS41_OK;
-}
-
-// DS41_REQ_FLAG_GRAMMAR: ds41_engine_set_request_grammar() comes right after this submit.
-static bool grammar_follows(const ds41_submit_opts_t* opts) noexcept {
-    return opts != nullptr && (opts->flags & static_cast<uint8_t>(DS41_REQ_FLAG_GRAMMAR)) != 0u;
 }
 
 // Sampling settings and lengths that this engine can serve.
@@ -2669,7 +2664,7 @@ static ds41_status_t ds41_engine_submit_internal(
         // DS41_PREFIX_PASS_COST: a cached part that saves rows but costs another pass over the experts is left alone.
         const bool internal = ds41::prefix_split::is_internal(params->request_id);
         const auto passes = prompt_len > 0 && !has_vision && img_marks.empty()
-            ? ds41::reuse_cost::for_request(expert_passes_locked(engine), grammar_follows(opts))
+            ? expert_passes_locked(engine)
             : ds41::reuse_cost::Passes{};
         const auto pays = [&](const char* what, int32_t start, int32_t first_chunk, int64_t margin = ds41::reuse_cost::kMargin) {
             return reuse_pays(params->request_id, static_cast<int32_t>(prompt_len), what, start, first_chunk, passes, margin);
@@ -2801,7 +2796,7 @@ static ds41_status_t ds41_engine_submit_internal(
             const auto leaders = split_leaders_locked(engine, req_ns_id, req_salt_id);
             const int best = ds41::prefix_split::pick_leader(
                 leaders, prompt_tokens, P, resume_plan.found ? resume_plan.replay_start : (park_match.found ? park_match.hit_len : 0),
-                ds41::prefix_split::kCheckpointMinTokens, split_short_only_locked(engine, grammar_follows(opts)));
+                ds41::prefix_split::kCheckpointMinTokens, split_short_only_locked(engine));
             if (best >= 0) inflight = split_hold_choice(leaders[static_cast<size_t>(best)]);
         }
         bool resume_live = inflight.action == ds41::prefix_resume::InflightAction::kAttach;
@@ -3869,14 +3864,14 @@ static uint64_t submit_shared_beginning(
             if (q.split_key == 0ULL && q.prefill_done < static_cast<int32_t>(q.prompt.size()) && ps::shares_running(n)) donors.push_back(id);
         }
         cut = ps::cut_point(prompt, P, common, min_len);
-        const bool grammar = grammar_follows(opts), short_only = split_short_only_locked(engine, grammar);
+        const bool short_only = split_short_only_locked(engine);
         const auto leaders = split_leaders_locked(engine, ns, salt);
         const int lead = ps::pick_leader(leaders, prompt, P, reuse, min_len, short_only);
         // With this prompt in the queue the internal requests that have not begun may cost more than they save.
         ps::Line line = split_line_locked(engine, drop);
         ps::Line::Prompt mine;
         mine.cold.item = {params->request_id, P - reuse, P, 0, 0, UINT64_MAX, text_even_rows(engine)};
-        mine.cold.alone = reuse > 0 || grammar;
+        mine.cold.alone = reuse > 0;
         if (lead >= 0) {
             const auto& l = leaders[static_cast<size_t>(lead)];
             const auto at = std::find(drop.begin(), drop.end(), l.request_id);
@@ -3927,7 +3922,7 @@ static uint64_t submit_shared_beginning(
     p.top_k = 0;
     ds41_submit_opts_t o{};
     o.cache_salt_hash = salt;
-    o.flags = opts ? static_cast<uint8_t>(opts->flags & ~DS41_REQ_FLAG_GRAMMAR) : 0u;
+    o.flags = opts ? opts->flags : 0u;
     const ds41_status_t st = ds41_engine_submit_internal(engine, &p, prompt, static_cast<size_t>(cut), nullptr, 0u, &o, nullptr);
     std::fprintf(stderr, "[ds41_engine] prefix_split req=%llu P=%d: shared beginning of %d tokens, rc=%d\n",
                  static_cast<unsigned long long>(params->request_id), P, cut, static_cast<int>(st));
