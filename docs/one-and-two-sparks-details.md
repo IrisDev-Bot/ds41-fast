@@ -378,6 +378,20 @@ The GPU cannot cache the memory that the drive fills. When several chunks go thr
 | 65,274 tokens | 26.4 and 23.7&nbsp;s | 21.0 and 20.4&nbsp;s |
 | 130,810 tokens | 43.6 and 40.2&nbsp;s | 36.4 and 36.4&nbsp;s |
 
+### A new chat makes room first
+
+One Spark · `DS41_TP2_NEW_CHAT=1` · on
+
+The prompt of a new chat keeps up to 16 of its experts per layer in RAM, and others have to go. With the switch, those that only the last answer used go first, and those that are often used together with the prompt's experts stay longer. It applies to a prompt that is read from its first token while no other request runs. Same output bits. Two orders at 2,200&nbsp;MHz, temperature 0, 5,320 experts in RAM, short prompts:
+
+| Answer | Answers per setting | Missing experts per answer | Time saved per answer |
+| :--- | ---: | ---: | ---: |
+| Prose, 140 tokens | 48 | 66 fewer | 66&nbsp;ms (47 to 85) |
+| Code, 110 tokens | 16 | 109 fewer | 136&nbsp;ms (102 to 168) |
+| Second question of a short chat | 16 | 36 fewer | 39&nbsp;ms (2 to 79) |
+
+The time is the number of missing experts times what one costs, 1.0&nbsp;ms on prose and 1.2&nbsp;ms on code in the same runs. The measured times agree: 67 and 136&nbsp;ms. The first token of an answer comes as before. Most of the gain falls on the first 30 steps, so long answers do not gain more. A second question that continues a cached prompt keeps the older rule.
+
 ### Faster attention and layer steps
 
 One Spark · `DS41_ENC_CQSP64=1`, `DS41_PREFILL_DENSE_PERSIST=60`, `DS41_PREFILL_MHC_W1=15` · on
