@@ -18,6 +18,7 @@
 #include "ds41_config.h"
 #include "ds41_sched.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <vector>
 
@@ -62,7 +63,7 @@ inline Next pick(const std::vector<Prompt>& waiting, const Turn& now, PrefillFai
     for (const auto& p : waiting) queue.push_back(p.item);
     const auto plan = plan_interleaved_prefill(queue, now.max_chunk, now.short_thresh, now.max_short, &fairness, order);
     if (plan.empty()) return {};
-    const int32_t rows = plan[0].chunk_tokens;
+    const int32_t rows = std::min(plan[0].chunk_tokens, now.max_chunk); // a short prompt may be longer than a chunk
     // Several short prompts run batched. One alone does not: with packed short prefill it has up to 2,048 rows.
     if (plan[0].is_short && (plan.size() > 1u || rows <= prefill_short_prompt_threshold(true))) return {};
     if (rows < kMinRows) return {};

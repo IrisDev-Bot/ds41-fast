@@ -64,20 +64,24 @@ static void test_choice() {
 // 512 reads for a turn that never comes, and a pair of 32K chunks does not see that such a prompt waits.
 static void test_limit_of_short_prompts() {
     constexpr int kPacked = 2048;
-    // 1,500 and 400 tokens run as one batch: nothing to read for one slot.
-    std::vector<qla::Prompt> w{fresh(3, 1500, 1), fresh(6, 400, 4), fresh(4, 30000, 2)};
+    // 1,500 and 540 tokens run as one batch: nothing to read for one slot.
+    std::vector<qla::Prompt> w{fresh(3, 1500, 1), fresh(6, 540, 4), fresh(4, 30000, 2)};
     std::vector<PrefillQueueItem> q{w[0].item, w[1].item, w[2].item};
     PrefillFairness f;
     const auto both = ds41::plan_interleaved_prefill(q, kChunk, kPacked, 16, &f, kSrtf);
     const auto batch = ds41::group_prefill_slices(both, kChunk, true, kPacked, kPacked);
-    CHECK(batch.size() == 1u && batch[0].is_batched && batch[0].total_tokens == 1900);
+    CHECK(batch.size() == 1u && batch[0].is_batched && batch[0].total_tokens == 2040);
     qla::Turn t = turn(kChunk);
+    CHECK(pick(w, t).request_id == 6 && pick(w, t).rows == 540); // the old limit read for one of them
     t.short_thresh = kPacked;
     CHECK(none(pick(w, t)));
     // One alone runs as a single prompt, so it is read for. Up to 512 tokens it is not, as before.
     w = {fresh(3, 1500, 1), fresh(4, 30000, 2)};
     q = {w[0].item, w[1].item};
     CHECK(pick(w, t).request_id == 3 && pick(w, t).rows == 1500);
+    t.max_chunk = 1024; // DS41_PREFILL_CHUNK: no chunk is longer
+    CHECK(pick(w, t).request_id == 3 && pick(w, t).rows == 1024);
+    t.max_chunk = kChunk;
     for (const int limit : {kShort, kPacked}) {
         t.short_thresh = limit;
         CHECK(none(pick({fresh(3, 512, 1), fresh(4, 30000, 2)}, t)));
