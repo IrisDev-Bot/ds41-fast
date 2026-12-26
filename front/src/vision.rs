@@ -75,7 +75,7 @@ const IMAGES_NEVER_FIT: i32 = -1_000_000;
 
 /// Do the pixels of these images fit into the budget at all? If not, the code for `never_fit_text`.
 pub fn pixels_can_fit<'a>(images: impl Iterator<Item = &'a PreparedImage>) -> Result<(), i32> {
-    let bytes: usize = images.map(PreparedImage::pixel_bytes).sum();
+    let bytes: usize = images.map(|i| i.n_vit_h as usize * i.n_vit_w as usize * VISION_PATCH_DIM * 4).sum();
     if bytes > MAX_OUTSTANDING_VISION_HOST_BYTES { Err(IMAGES_NEVER_FIT - bytes.div_ceil(1 << 20) as i32) } else { Ok(()) }
 }
 
@@ -230,6 +230,7 @@ impl Drop for VisionHostGuard<'_> {
     }
 }
 
+#[allow(dead_code)]
 pub fn outstanding_vision_host_bytes() -> usize {
     OUTSTANDING_HOST_PATCH_BYTES.load(Ordering::Acquire)
 }
@@ -425,10 +426,6 @@ impl PreparedImage {
             self.release_pixels();
             self.result = ffi::DS41_IMAGE_NEEDED;
         }
-    }
-
-    fn pixel_bytes(&self) -> usize {
-        self.n_vit_h as usize * self.n_vit_w as usize * VISION_PATCH_DIM * 4
     }
 
     fn release_pixels(&mut self) {
@@ -688,14 +685,9 @@ pub fn submit_resolving_with<T>(
         if rc != ffi::DS41_ERR_IMAGE_DATA {
             return Err(SubmitResolveError::Engine(rc));
         }
-        // The reused prefix holds some images. Their pixels go only if those that the engine asks for find no room next to them:
-        // the engine can still refuse the prefix and need them.
-        let asked: usize = images.iter().filter(|i| i.result == ffi::DS41_IMAGE_NEEDED && i.patches_f32.is_empty()).map(PreparedImage::pixel_bytes).sum();
-        if outstanding_vision_host_bytes() + asked > MAX_OUTSTANDING_VISION_HOST_BYTES {
-            images.iter_mut().filter(|i| i.result == ffi::DS41_IMAGE_SKIPPED).for_each(PreparedImage::release_pixels);
-        }
-        // The pixels that the next submit carries: with encoder jobs only those of cached images to compare.
-        let carried = images.iter().filter(|i| {
+        // The pixels that the next submit needs: with encoder jobs only those of cached images to compare. Never those of
+        // images in the reused prefix.
+        let carried = images.iter().filter(|i| i.result != ffi::DS41_IMAGE_SKIPPED).filter(|i| {
             (encode.is_none() || i.features.is_some()) && (!i.patches_f32.is_empty() || i.result == ffi::DS41_IMAGE_NEEDED)
         });
         pixels_can_fit(carried).map_err(SubmitResolveError::Engine)?;
@@ -704,7 +696,7 @@ pub fn submit_resolving_with<T>(
         if encode.is_some() && images.iter().any(|i| i.result == ffi::DS41_IMAGE_NEEDED && i.features.is_none()) {
             images.iter_mut().for_each(PreparedImage::release_comparison);
         }
-        let mut needed: Vec<_> = images.iter_mut().filter(|i| i.result == ffi::DS41_IMAGE_NEEDED).collect();
+        let (mut needed, mut rest): (Vec<_>, Vec<_>) = images.iter_mut().partition(|i| i.result == ffi::DS41_IMAGE_NEEDED);
         // An encoder job gives the memory of its image back, so images that hold some go before those that need it,
         // and those to compare, which keep it, go last.
         needed.sort_by_key(|i| (i.features.is_some(), i.patches_f32.is_empty()));
@@ -723,7 +715,13 @@ pub fn submit_resolving_with<T>(
                     return Err(SubmitResolveError::Engine(ffi::DS41_ERR_ADMISSION));
                 }
                 cache.counters.late_decodes.fetch_add(1, Ordering::Relaxed);
-                img.materialize_until(deadline, disconnected)?;
+                let mut got = img.materialize_until(deadline, disconnected);
+                if got == Err(SubmitResolveError::Engine(ffi::DS41_ERR_OOM_FLOOR)) {
+                    // No room: the images that the reused prefix holds give theirs. Not earlier, the engine can still refuse the prefix.
+                    rest.iter_mut().filter(|i| i.result == ffi::DS41_IMAGE_SKIPPED).for_each(|i| i.release_pixels());
+                    got = img.materialize_until(deadline, disconnected);
+                }
+                got?;
             }
             if img.features.is_some() {
                 continue; // the engine encodes it again and compares

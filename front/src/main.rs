@@ -12621,12 +12621,16 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
                 (rc, (), p, imgs)
             })
         };
+        let jobs = std::cell::Cell::new(0);
         let mut encode = |input: vision::EncodeInput| {
             drop(input);
+            jobs.set(jobs.get() + 1);
             vision_cache::FeatureBuf::zeroed(184 * 5120).ok_or(vision::SubmitResolveError::Engine(ffi::DS41_ERR_OOM_FLOOR))
         };
         assert_eq!(run(76, None, [75, 75, 75], "a"), Ok(()));
-        assert_eq!(run(76, Some(&mut encode), [75, 75, 75], "b"), Ok(()));
+        assert_eq!((run(76, Some(&mut encode), [75, 75, 75], "b"), jobs.take()), (Ok(()), 1));
+        // The job of image 75 makes room for the last one, so the others are still there when the engine wants them all.
+        assert_eq!((run(76, Some(&mut encode), [74, 0, 0], "e"), jobs.take()), (Ok(()), 76));
         // Three images: the engine asks for the third, which waits as a file, and then for all. They are there while there is room.
         let raw = vision::parse_data_image_url(&tagged_png_url("c-2")).unwrap();
         cache.admit(cache.source_id(&raw), vision_cache::Grid { n_vit_h: 39, n_vit_w: 39, n_llm_h: 13, n_llm_w: 13, span_tokens: 184 }, None);
