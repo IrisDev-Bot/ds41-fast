@@ -9,7 +9,7 @@
 //                              [--pool SLOTS] [--shared N] [--only TEXT] [--miss LAYERS] [--drive W13_US,W2_US] [--eager 1] [--side 1|2] [--pieces 5,13]
 //                              [--mix STEPS]
 //
-// "stream N" is DS41_TP2_DECODE_STREAM=N. --pool 1 leaves the weights in the L2 and so shows the arithmetic alone.
+// "stream N" is DS41_TP2_DECODE_STREAM=N, "+ L2PF" the arm of the same name with DS41_TP2_STREAM_L2PF=1. --pool 1 leaves the weights in the L2 and so shows the arithmetic alone.
 // "pieces N" runs the same rows in passes of at most N rows: a row must not depend on how many others run beside it.
 // --cold N: N experts of a layer are not resident, in --miss of the 40 layers (default all). With --drive they are not
 // staged either: a host thread plays the proxy. It puts W1 and W3 into the staging slots, and W2 later, at the given times
@@ -504,10 +504,11 @@ static int run(int argc, char** argv) {
                 sp::make_offload_blob_offsets(kI, kH));
             CK(cudaPeekAtLastError());
         };
+        bool l2pf = false; // DS41_TP2_STREAM_L2PF of the launches that follow
         auto phase_a = [&](int l, cudaStream_t st, bool stream) {
             CK(sp::launch_tp2_decode_phase_a_hot_slots(
                 d_x.p + cur->m0 * kH, d_xs.p + cur->m0 * kKbH, cur->rows.p + l * cur->np, cur->rw.p + l * cur->np, cur->slot.p + l * cur->np, cur->offs.p + l * (kE + 1), cur->active.p + l * kE,
-                d_hot_ei.p, d_nhot.p, d_hot_act.p, d_act.p, d_sc.p, d_part.p, d_ctrs.p, cur->m, kH, kI, sms, st, true, false, h_fault, stream, d_strip_ctrs.p));
+                d_hot_ei.p, d_nhot.p, d_hot_act.p, d_act.p, d_sc.p, d_part.p, d_ctrs.p, cur->m, kH, kI, sms, st, true, false, h_fault, stream, d_strip_ctrs.p, l2pf));
         };
         auto phase_b = [&](int l, cudaStream_t st, bool stream) {
             CK(sp::launch_tp2_decode_phase_b_cold_pipelined(
@@ -608,6 +609,12 @@ static int run(int argc, char** argv) {
             combine_tx(l, s);
             if (l + 1 == kLayers) join();
         }, true});
+        for (const char* n : {"stage stream 1", "csr+W13+W2 stream 1", "X6 and late promo", "X4 all three"}) {
+            const auto it = std::find_if(arms.begin(), arms.end(), [&](const Arm& a) { return a.name == n; });
+            if (it == arms.end()) continue;
+            const Arm of = *it;
+            arms.push_back({of.name + " + L2PF", [&l2pf, of](int l, cudaStream_t s) { l2pf = true; of.layer(l, s); l2pf = false; }, of.compare});
+        }
         if (drive) arms.erase(arms.begin() + 2, std::find_if(arms.begin(), arms.end(), [](const Arm& a) { return a.name[0] == 'X'; })); // not made for a drive
         std::vector<cudaGraphExec_t> exec(arms.size());
         for (size_t a = 0; a < arms.size(); ++a) {
@@ -620,9 +627,12 @@ static int run(int argc, char** argv) {
         }
         std::vector<std::vector<double>> t(arms.size());
         std::vector<float> ref;
+        std::vector<size_t> order(arms.size());
+        for (size_t a = 0; a < order.size(); ++a) order[a] = a;
+        std::mt19937 dice(12345u);
         for (int r = 0; r < reps + 2; ++r) {
-            for (size_t k = 0; k < arms.size(); ++k) {
-                const size_t a = r == 0 ? k : (k + static_cast<size_t>(r)) % arms.size(); // no arm always follows the same one
+            if (r > 0) std::shuffle(order.begin(), order.end(), dice); // an arm depends on the one before it, so that must change
+            for (const size_t a : order) {
                 if (!only.empty() && arms[a].name.find(only) == std::string::npos && (a != 0 || r > 0)) continue;
                 if (arms[a].compare) CK(cudaMemset(d_out.p, 0xFF, d_out.n * sizeof(float)));
                 CK(cudaMemset(d_part.p, 0xFF, d_part.n * sizeof(float))); // nobody may use the partials of the arm before
@@ -657,22 +667,25 @@ static int run(int argc, char** argv) {
                     static_cast<double>(experts) / kLayers, cold, cold ? miss : 0, served.load(), eager ? "eager" : route ? "graph, router and shared expert" : beside ? "graph, shared expert" : "graph", mb, mb / 235e3 * 1e6);
         size_t x0 = 0;
         while (x0 < arms.size() && arms[x0].name[0] != 'X') ++x0;
-        const std::vector<double> by_rep = x0 < arms.size() ? t[x0] : std::vector<double>();
+        const auto by_rep = t;
         for (size_t a = 0; a < arms.size(); ++a) {
             if (t[a].empty()) continue;
-            if (x0 < arms.size() && a != x0 && arms[a].name[0] == 'X' && t[a].size() == t[x0].size()) { // same repetition
+            const size_t plus = arms[a].name.find(" + L2PF");
+            const size_t base = plus == std::string::npos ? x0 : static_cast<size_t>(std::find_if(arms.begin(), arms.end(),
+                [&](const Arm& b) { return b.name == arms[a].name.substr(0, plus); }) - arms.begin());
+            if (base < arms.size() && a != base && (plus != std::string::npos || arms[a].name[0] == 'X') && t[a].size() == t[base].size()) { // same repetition
                 std::vector<double> d;
-                for (size_t i = 0; i < t[a].size(); ++i) d.push_back(t[a][i] - by_rep[i]);
+                for (size_t i = 0; i < t[a].size(); ++i) d.push_back(by_rep[a][i] - by_rep[base][i]);
                 std::sort(d.begin(), d.end());
                 const size_t q = d.size() / 10; // without the outer tenths
                 double sum = 0, sq = 0;
                 for (size_t i = q; i < d.size() - q; ++i) { sum += d[i]; sq += d[i] * d[i]; }
                 const double n = static_cast<double>(d.size() - 2 * q), mean = sum / n;
-                std::printf("  %-20s against X0 %+7.0f us, standard error %.0f\n", arms[a].name.c_str(), mean,
+                std::printf("  %-26s against %s %+7.0f us, standard error %.0f\n", arms[a].name.c_str(), plus == std::string::npos ? "X0" : "it without", mean,
                             std::sqrt(std::max(0.0, sq / n - mean * mean) / n));
             }
             std::sort(t[a].begin(), t[a].end());
-            std::printf("  %-20s min %8.0f  median %8.0f us\n", arms[a].name.c_str(), t[a][0], t[a][t[a].size() / 2]);
+            std::printf("  %-26s min %8.0f  median %8.0f us\n", arms[a].name.c_str(), t[a][0], t[a][t[a].size() / 2]);
         }
         std::fflush(stdout);
         const auto keep_ref = std::make_shared<const std::vector<float>>(ref);
