@@ -441,6 +441,8 @@ public:
         overflow_in_use_seq_ = 0ULL;
         ring_faulted_.store(false, std::memory_order_release);
         abort_requested_.store(false, std::memory_order_release);
+        opened_.store(0ULL, std::memory_order_release); // the request numbers start again
+        copies_may_wait_ = false;
         stats_ = Tp2NvmeProxyStats{};
         prof_cold_experts_read_.store(0ULL, std::memory_order_relaxed);
         prof_cold_bytes_read_.store(0ULL, std::memory_order_relaxed);
@@ -649,6 +651,10 @@ public:
         if (!initialized_ || is_faulted() || !split_table_) return false;
         if (entry.layer >= kNumLayers || entry.expert_id >= kNumExperts || entry.ram_slot < 0) return false;
         uint8_t* const dst = backing_.resident_slot_ptr(entry.layer, static_cast<uint32_t>(entry.ram_slot));
+        if (!slot_is_settled_locked(entry.layer, entry.victim_eid)) {
+            latch_proxy_fault_locked(NvmeFaultCode::Aborted);
+            return false;
+        }
         if (!dst || !cache_->layer_mut(entry.layer).apply_post_prefill_entry(entry, used)) return false;
         if (entry.victim_eid >= 0) {
             const uint16_t victim = static_cast<uint16_t>(entry.victim_eid);
@@ -689,6 +695,7 @@ public:
         if (!cache_->lend_slots(slots, evicted)) return false;
         for (const auto& ev : evicted) {
             const uint16_t eid = static_cast<uint16_t>(ev.expert_id);
+            if (!slot_is_settled_locked(ev.layer, ev.expert_id)) { latch_proxy_fault_locked(NvmeFaultCode::Aborted); return false; }
             split_table_->clear_hot(ev.layer, eid);
             if (slot_table_) slot_table_->clear_entry(ev.layer, eid);
         }
@@ -730,10 +737,12 @@ public:
         if (!cache_->reclaim_loans_keep_hot(moves, gone)) return false;
         for (const auto& ev : gone) {
             const uint16_t eid = static_cast<uint16_t>(ev.expert_id);
+            if (!slot_is_settled_locked(ev.layer, ev.expert_id)) { latch_proxy_fault_locked(NvmeFaultCode::Aborted); return false; }
             split_table_->clear_hot(ev.layer, eid);
             if (slot_table_) slot_table_->clear_entry(ev.layer, eid);
         }
         for (const auto& mv : moves) {
+            if (!slot_is_settled_locked(mv.layer, mv.expert_id)) { latch_proxy_fault_locked(NvmeFaultCode::Aborted); return false; }
             uint8_t* const src = backing_.resident_slot_ptr(mv.layer, static_cast<uint32_t>(mv.from));
             uint8_t* const dst = backing_.resident_slot_ptr(mv.layer, static_cast<uint32_t>(mv.to));
             move(slot_ref_address(dst), slot_ref_address(src));
@@ -1023,6 +1032,14 @@ private:
             case NvmeFaultCode::Aborted: return kTp2FaultAborted;
             default:                     return kTp2FaultIoError;
         }
+    }
+
+    // The rule of DS41_TP2_PROMO_IN_WAIT: a slot changes hands only if the GPU has published its expert, which it does behind
+    // the last byte of the copy. A copy that somebody forgot then costs time or stops the server, but no slot ever has two
+    // experts, and no pointer leads to a slot that is not filled. False = keep the slot. `eid` < 0: the slot is empty.
+    bool slot_is_settled_locked(uint32_t layer, int32_t eid) const noexcept {
+        return !copies_may_wait_ || !split_table_ || eid < 0 ||
+               split_table_->load_hot_ptr_acquire(layer, static_cast<uint16_t>(eid)) != nullptr;
     }
 
     // One slot of the probation ring: the leading bytes of an expert that was read ahead of its layer.
@@ -1484,6 +1501,15 @@ private:
             return;
         }
 
+        // An expert whose victim is not settled is computed from its read buffer and does not stay, as beyond the staging ring.
+        copies_may_wait_ |= mode_a && records_free;
+        for (auto& adm : res.admissions) {
+            if (!slot_is_settled_locked(layer, adm.victim_eid)) {
+                adm.ram_slot   = kNotResident;
+                adm.victim_eid = -1;
+            }
+        }
+
         // Allocate staging / destination slots FIRST (waiting on `promo_done_seq` before
         // reusing any staging or overflow slot so DMA never overwrites an in-flight expert!).
         std::vector<ExpertReadOp> nvme_ops;
@@ -1903,6 +1929,7 @@ private:
     std::atomic<bool>   abort_requested_{false};
     std::atomic<uint64_t> last_seq_{0ULL};
     std::atomic<uint64_t> opened_{0ULL}; // OpenedLayer
+    bool                  copies_may_wait_ = false; // a request came from a pass that may hold copies back
 
     uint32_t                    staging_cursor_ = 0u;
     std::vector<uint64_t>       staging_slot_seq_;

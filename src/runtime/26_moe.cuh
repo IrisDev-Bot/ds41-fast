@@ -267,8 +267,8 @@ bool Ds41Tp4Runtime::launch_offload_router_pred(
     return guess(after, true);
 }
 
-// Always queued, and the flag on the GPU says whether there is something to do: a replayed graph can have held copies back
-// without this code having run, and the graph of the segment behind it may be captured only now.
+// Part of a decode pass. Always queued, and the flag on the GPU says whether there is something to do: a replayed graph can
+// have held copies back without this code having run, and the graph of the segment behind it may be captured only now.
 bool Ds41Tp4Runtime::tp2_promote_held(bool pass_ends, std::string* err_out) {
     if (tp2_promo_in_wait_ == 0) return true;
     tp2_promo_open_ = true;
@@ -280,9 +280,18 @@ bool Ds41Tp4Runtime::tp2_promote_held(bool pass_ends, std::string* err_out) {
                       "tp2 promote held", err_out);
 }
 
+// Copies are only held back inside a decode pass, whose last layer finishes them. If the pass broke off before that, whatever
+// runs next does it first, and the main stream waits for it, so that no graph can overtake it. Outside of graphs only.
+bool Ds41Tp4Runtime::tp2_finish_broken_pass(std::string* err_out) {
+    if (!tp2_pass_open_) return true;
+    if (!tp2_promote_held(/*pass_ends=*/true, err_out) || !join_tp2_promo(err_out)) return false;
+    tp2_pass_open_ = mhc_side_decode_scope_; // a wide batch asks for this in the middle of its pass
+    return true;
+}
+
 // Waits until the proxy has finished every decode request and the GPU has let go of the decode staging.
 bool Ds41Tp4Runtime::tp2_quiesce_decode(std::string* err_out) {
-    if (!tp2_promote_held(/*pass_ends=*/true, err_out)) return false; // only after a pass that did not reach its last layer
+    if (!tp2_finish_broken_pass(err_out)) return false;
     const uint64_t req_s = tp2_doorbell_host_->load_req_seq_acquire();
     const uint64_t t0_ns = ds41::tp2::steady_now_ns();
     while (tp2_doorbell_host_->load_done_seq_acquire() < req_s) {
@@ -393,6 +402,9 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
         //     in Mode A with GPU D2D promotion + fused dead-scratch L2 discard (`d_moe_act_fp8_`/`sc_`)
         //     + `hot_slot_ptrs`/`hot_slot_ids` publish + sparse cold staging clear + `promo_done_seq` release!
         const uint32_t doorbell_flags = tp2_decode_doorbell_flags_;
+        // DS41_TP2_PROMO_IN_WAIT, in a decode pass only: that always runs to the last layer. A small prefill chunk takes this
+        // path too, but can end at layer 20, and nobody would finish what it had held back.
+        const bool may_hold = tp2_promo_in_wait_ != 0 && mhc_side_decode_scope_;
         if (!check_cuda(ds41::tp2_split_moe::launch_tp2_split_hot_cold_csr(
                 d_active_exp_, d_expert_offs_, d_expert_rows_, d_pair_slot_, d_num_active,
                 d_hot_ptrs, d_cold_ptrs_mut,
@@ -423,7 +435,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
                 return false;
             }
             // In front of the waits for the drive: the proxy may need a read buffer that these copies still hold.
-            if (!tp2_promote_held(/*pass_ends=*/false, err_out)) return false;
+            if (may_hold && !tp2_promote_held(/*pass_ends=*/false, err_out)) return false;
         }
         if (!check_cuda(ds41::tp2_split_moe::launch_tp2_decode_phase_a_hot_slots(
                 d_act_fp8, d_act_scale, d_expert_rows_, d_pair_rw_, d_pair_slot_,
@@ -445,7 +457,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
             s_aux_ != nullptr,
             tp2_promo_ev_[0] != nullptr && tp2_promo_ev_[1] != nullptr);
         // DS41_TP2_PROMO_IN_WAIT: the last half waits for the next layer with misses, behind the last layer it runs at once.
-        const bool hold       = tp2_promo_in_wait_ != 0 && promo_cfg.overlap_on_aux;
+        const bool hold       = may_hold && promo_cfg.overlap_on_aux;
         const bool last_layer = layer_id + 1 >= cfg_.end_layer;
         // DS41_TP2_EARLY_PROMOTE: the W13 half of the promotions, while W2 is still on its way from the drive.
         const bool early_promote = (doorbell_flags & ds41::tp2::kTp2DoorbellFlagEarlyPromote) != 0u;
@@ -526,7 +538,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
                 (!late_join && !check_cuda(cudaEventRecord(tp2_promo_ev_[1], s_aux_), "tp2 promo done record", err_out))) {
                 return false;
             }
-            if (last_layer && !tp2_promote_held(/*pass_ends=*/true, err_out)) return false;
+            if (may_hold && last_layer && !tp2_promote_held(/*pass_ends=*/true, err_out)) return false;
             // Behind the record above, or the join of the router prediction below would wait for it.
             if (!launch_gap_l2pf(l2pf_windows::kGapExperts, layer_id, M, err_out, gap_here ? ev_gap_l2pf_ : nullptr)) return false;
             if (!check_cuda(ds41::tp2_split_moe::launch_tp2_canonical_combine_f32(

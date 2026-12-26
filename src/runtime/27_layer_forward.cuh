@@ -105,7 +105,7 @@ bool Ds41Tp4Runtime::forward_single_layer_device(
     if (aux_stream_drain_failed_) {
         if (!rejoin_aux_stream_checked(err_out, "forward_single_layer_device entry")) return false;
     }
-    if (!tp2_ws_claim(ds41::tp2_ws::kAllRows, err_out)) return false;
+    if (!tp2_finish_broken_pass(err_out) || !tp2_ws_claim(ds41::tp2_ws::kAllRows, err_out)) return false;
     const Tp2WsPass ws_pass(*this, ds41::tp2_ws::kAllRows);
     topk_phys_resolved_src_ = -1;
     cqsp64_phys_resolved_src_ = -1;
@@ -115,12 +115,10 @@ bool Ds41Tp4Runtime::forward_single_layer_device(
     const bool ok = forward_single_layer_impl(
         layer_id, h_slot_ids, h_token_ids, h_positions, M, d_h4, d_pre_mix,
         ds41::mhc_behind_ar::MhcLayerCarryState::none(), nullptr, &dummy_next, err_out);
-    // This call is a pass of its own: the next one may want the same layer, so it leaves no copies behind.
-    const bool promoted = tp2_promote_held(/*pass_ends=*/true, err_out);
     if (!rejoin_aux_stream_checked(err_out, "forward_single_layer_device aux join")) {
         return false;
     }
-    return ok && promoted;
+    return ok;
 }
 
 bool Ds41Tp4Runtime::mhc_w1(int mode, int rows) const noexcept {
