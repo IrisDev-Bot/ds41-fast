@@ -41,9 +41,9 @@ Measured at 2,200&nbsp;MHz, each change alone, so do not add them up. All are on
 - **Copied drafts (`DS41_EDIT_COPY`):** agents, edits and structured text +3 to +5%, code +2 to +3%. Prose does not change.
 - **Measured step times for the draft planner:** about 1.5% on sampled prose, no measured change at temperature 0. [More](docs/tp3.md#step-times-of-one-request).
 
-**Two and three Sparks**
+**One, two and three Sparks**
 
-- **JSON schemas (`DS41_JSON_SCHEMA=1`, off by default):** a schema costs 1 to 2% of the speed at temperature 0, instead of about 17% on two Sparks and 26% on three, for the same answers. With a schema, that is 77 tokens per second on two Sparks and 94 on three. [How it works](docs/tuning.md#ds41_json_schema).
+- **JSON schemas (`DS41_JSON_SCHEMA=1`, off by default):** a schema costs 1 to 2% of the speed at temperature 0 on two and three Sparks, instead of about 17% on two and 26% on three, and nothing measurable on one, for the same answers. With a schema, that is 29 tokens per second on one Spark, 77 on two and 94 on three. [How it works](docs/tuning.md#ds41_json_schema).
 
 ### Fixed (v0.20.0)
 
