@@ -152,7 +152,7 @@ struct ActiveReq {
     ds41::first_token::PendingPromptIndex sam_prompt; // DS41_FIRST_TOKEN_FIRST: the prompt goes into `sam` at the first commit
     ds41::CopyPredictionDrafter copy_drafter;
     std::unique_ptr<ds41::pld::PromptLookup> pld_index; // DS41_C1_PLD (default 1) allocation-free per-request 4-gram index
-    std::unique_ptr<ds41::edit_copy::EditCopy> edit_copy; // DS41_EDIT_COPY (default 0)
+    std::unique_ptr<ds41::edit_copy::EditCopy> edit_copy; // DS41_EDIT_COPY
     ds41::c1::C1AdaptiveDepthState c1_adapt_state{};    // DS41_C1_ADAPT_DEPTH / DS41_C1_PLD (default 1) request-local state
     ds41::CensoredAcceptanceTracker accept_tracker{0.90f, 4.0f, 1.0f};
 
