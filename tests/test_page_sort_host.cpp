@@ -123,6 +123,8 @@ int main() {
     // Short of time, one reading for less than half of the pages: no answer is right, a wrong one is not.
     { Memory m(51200, 0.5, 0.0); const auto x = run(m, 480); REQUIRE((!x.ok || x.right > 0.99) && x.r.ms < 600); }
     { Memory m(51200, 0.5, 0.0); const auto x = run(m, 0); REQUIRE(!x.ok); }
+    { Memory m(51200, 1.0, 0.0); m.now_ms = 1.0; const auto x = run(m, 0); REQUIRE(!x.ok && x.r.tests == 0); } // no time: not even a look
+    { Memory m(1151, 0.0, 0.0); for (size_t i = 1024; i < 1151; ++i) m.kind[i] = 1; const auto x = run(m, 3000); REQUIRE(!x.r.one_kind); } // the last pages count too
     // An error of the reader, few pages.
     { Memory m(51200, 0.5, 0.0); m.fail_after = 300; const auto x = run(m, 3000); REQUIRE(!x.ok); }
     { Memory m(500, 0.5, 0.0); const auto x = run(m, 3000); REQUIRE(!x.ok && x.r.tests == 0); }

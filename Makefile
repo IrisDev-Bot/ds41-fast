@@ -1967,7 +1967,14 @@ test-page-sort-host: $(BUILD)/test_page_sort_host
 	./$(BUILD)/test_page_sort_host
 test-host: test-page-sort-host
 
-$(BUILD)/bench_page_sort_gpu: tests/bench_page_sort_gpu.cu include/ds41_page_sort.cuh include/ds41_page_sort.hpp | $(BUILD)
+PAGE_SORT_HDRS := include/ds41_page_sort.hpp include/ds41_page_sort.cuh include/ds41_sort_memory.cuh
+$(BUILD)/bench_page_sort_gpu: tests/bench_page_sort_gpu.cu tests/page_sort_bench.cuh $(PAGE_SORT_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $< -lcuda -o $@
+
+# Puts the free memory in order before a server starts, and what the next cudaMalloc calls get.
+$(BUILD)/bench_memory_order_gpu: tests/bench_memory_order_gpu.cu tests/page_sort_bench.cuh $(PAGE_SORT_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $< -lcuda -o $@
+$(BUILD)/ds41_sort_memory: tools/ds41_sort_memory.cu $(PAGE_SORT_HDRS) | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) $< -lcuda -o $@
 
 bench-page-sort-gpu: $(BUILD)/bench_page_sort_gpu

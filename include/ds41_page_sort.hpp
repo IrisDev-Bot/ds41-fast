@@ -192,7 +192,7 @@ public:
         bool ok = sort(kinds, r);
         if (!ok) {
             std::fill(kinds, kinds + n_, kUnknown);
-            if (!error_ && !known_ && one_kind(r)) { std::fill(kinds, kinds + n_, uint8_t(1)); ok = true; }
+            if (!error_ && !known_ && elapsed_() < limit_ + kCheckMs && one_kind(r)) { std::fill(kinds, kinds + n_, uint8_t(1)); ok = true; }
         }
         r.pages[0] = r.pages[1] = r.pages[2] = 0;
         for (size_t i = 0; i < n_; ++i) ++r.pages[kinds[i]];
@@ -566,14 +566,15 @@ private:
     bool one_kind(Report& r) {
         if (n_ < static_cast<size_t>(kMinPages)) return false;
         std::vector<uint32_t> list;
-        for (int i = 0; i < kRounds * kSetPages; ++i) { // of every n / 128 pages one, so that no page comes twice in a set
-            const size_t part = n_ / kSetPages;
-            list.push_back(static_cast<uint32_t>(static_cast<size_t>(i % kSetPages) * part + random(static_cast<uint32_t>(part))));
+        for (size_t i = 0; i < static_cast<size_t>(kRounds * kSetPages); ++i) { // one page of every 128th part, so that none comes twice in a set
+            const size_t k = i % kSetPages, from = k * n_ / kSetPages, to = (k + 1) * n_ / kSetPages;
+            list.push_back(static_cast<uint32_t>(from + random(static_cast<uint32_t>(to - from))));
         }
         std::vector<float> us;
         if (!read(list, kSetPages, us, r)) return false;
-        std::sort(us.begin(), us.end());
-        const double gbps = static_cast<double>(kSetPages * kPageBytes) / std::max(1e-9, static_cast<double>(us[kRounds / 2])) * 1e-3;
+        double all = 0.0; // the whole launch, not a median: a warp that was held up misses borders and makes single sets look shorter
+        for (const float f : us) all += f;
+        const double gbps = static_cast<double>(kSetPages * kPageBytes) * kRounds / std::max(1e-9, all) * 1e-3;
         if (!(gbps >= kOneKind)) return false;
         r.one_kind = true; r.why = ""; r.wrong = 0.0;
         r.gbps[0] = gbps; r.gbps[1] = r.gbps[2] = 0.0;
@@ -586,6 +587,7 @@ private:
     bool check(const uint8_t* kinds, Report& r) {
         std::vector<uint32_t> of[2];
         for (size_t i = 0; i < n_; ++i) if (kinds[i] != kUnknown) of[kinds[i] - 1].push_back(static_cast<uint32_t>(i));
+        if ((of[0].size() + of[1].size()) * 2 < n_) return fail(r, "too few pages are certain");
         for (int k = 0; k < 2; ++k) for (const uint32_t p : ref_[k]) if (p >= n_) of[k].push_back(p); // known pages from outside
         // A quarter of a set is enough for the mixed sets, 25 % of the other kind already cost most of the speed. A kind with
         // less than a whole set has none of its own.
