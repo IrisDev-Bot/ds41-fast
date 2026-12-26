@@ -752,7 +752,10 @@ private:
 
     // --- draft -------------------------------------------------------------------------------------------------------
     static int8_t why(Why w, int n) noexcept { return static_cast<int8_t>(w + std::clamp(n, 0, 2)); }
-    static int8_t literal(const Cursor& c) noexcept { return static_cast<int8_t>(kLiteral + (c.agreed < 16 ? 0 : c.agreed < 32 ? 1 : c.agreed < 96 ? 2 : 3)); }
+    // Long agreement alone does not say that the answer copies. As long as less than a sixteenth of it was copied right,
+    // it counts no more than a shorter one: a sentence may only begin like an earlier one.
+    bool copies() const noexcept { return 16u * right_ >= begs_.size() - std::min(prompt_, begs_.size()); }
+    int8_t literal(const Cursor& c) const noexcept { return static_cast<int8_t>(kLiteral + (c.agreed < 16 ? 0 : c.agreed < 32 || !copies() ? 1 : c.agreed < 96 ? 2 : 3)); }
     // Rules that have not explained this difference before. In prose they are nearly always wrong, in lists often right:
     // such a rule is only listened to once it would have been right in this answer. observe() asks it all the same.
     static bool unproven(int8_t w) noexcept { return w == kSource || w == kGuess || w == kCount || w == kSame || w == kWord || w == kEdit; }
@@ -768,6 +771,7 @@ private:
         observing_ = true;
         const Draft d = propose(1);
         observing_ = false;
+        if (d.n > 0 && d.token[0] == id) ++right_;
         if (d.n == 0 || d.why[0] < 0) return;
         const auto i = static_cast<size_t>(d.why[0]);
         hits_[i] = hits_[i] * 0.97f + (d.token[0] == id ? 1.f : 0.f);
@@ -990,6 +994,7 @@ private:
     std::unordered_map<std::string, Subst> subst_;
     float    hits_[kWhys]{}, seen_[kWhys]{};
     size_t   prompt_ = SIZE_MAX; // its tokens
+    size_t   right_ = 0;         // tokens of the answer that the draft had right
     uint32_t answer_ = UINT32_MAX;
     Cursor   cur_{};
     bool     observing_ = false;

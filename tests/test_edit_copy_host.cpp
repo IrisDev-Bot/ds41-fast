@@ -118,6 +118,26 @@ static void test_special_tokens() { // the tags of a call are special tokens: th
     const Draft t = e.propose(left - tag - 2, call.data() + 4, tag + 1); // behind tokens of the drafter, the last one a tag
     CHECK(t.n == left - tag - 2 && std::equal(t.token, t.token + t.n, call.begin() + 5 + tag), "%d of %d tokens", t.n, left - tag - 2);
 }
+// The same agreement of more than 32 bytes promises more in an answer that has been copying than behind 200 new words.
+static void test_first_copy() {
+    const std::string line = "Concurrency is about the structure of a program that is organized so that many tasks can make progress.\n";
+    const std::string start = "Concurrency is about the structure of a program";
+    std::string fresh;
+    for (int i = 0; i < 200; ++i) { fresh += " n"; for (int x = i + 1; x > 0; x /= 26) fresh += static_cast<char>('a' + x % 26); }
+    float p[2]{}; int why[2]{};
+    for (const int copying : {0, 1}) {
+        Toy toy;
+        EditCopy e(tokenizer(toy));
+        for (const int32_t t : toy.encode("Two notes.\n" + line)) e.append(t);
+        e.begin_answer();
+        if (copying) for (const int32_t t : toy.encode(line)) e.append(t);
+        else for (const int32_t t : toy.encode(fresh + ".\n")) e.append(t);
+        for (const int32_t t : toy.encode(start)) e.append(t);
+        const Draft d = e.propose(8);
+        CHECK(d.n > 0, "no draft"); p[copying] = d.p[0]; why[copying] = d.why[0];
+    }
+    CHECK(p[0] < p[1] - 0.1f && why[0] == 1 && why[1] >= 2, "chance %.2f (%d) behind new words, %.2f (%d) in a copy", p[0], why[0], p[1], why[1]);
+}
 static void test_disagreement() {
     Toy toy;
     EditCopy e(tokenizer(toy));
@@ -322,6 +342,7 @@ int main() {
     test_numbered_lines();
     test_renamed_word();
     test_special_tokens();
+    test_first_copy();
     test_disagreement();
     test_end_of_prompt();
     test_end_of_message(Toy::kUser);
