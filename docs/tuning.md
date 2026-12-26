@@ -209,7 +209,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_TP1_DSPARK_FAST_MOE` | `1` | on | One node: the draft model computes its experts with the faster kernels that two to four nodes use (`0-ULP` bit-exact) |
 | `DS41_TP1_DSPARK_EXPERT_CACHE` | `50` | on | One node, `0` = off: percent of the draft model's experts that stay in memory, the others are read from the pack when a draft needs them (`0-ULP` bit-exact) |
 | `DS41_DSPARK_MK_L2_KEEP_MIB` | `20` | on | One node, `0` = off: MiB of the Markov table of the draft model that stay in the L2 cache from one draft token to the next (`0-ULP` bit-exact). No effect with two to four nodes, where the whole table fits |
-| `DS41_DRAFT_VOCAB` | `0` | opt-in | One and two nodes: while a text uses Latin letters, the draft model leaves out the tokens of other scripts, 38 % of the vocabulary. The output stays bit-identical, because drafts only guess. Costs about 250 MiB on one node and 130 MiB per node on two |
+| `DS41_DRAFT_VOCAB` | `0` | opt-in | One and two nodes: while a text uses Latin letters, the draft model leaves out the tokens of other scripts, 38 % of the vocabulary. The output stays bit-identical, because drafts only guess. Costs about 20 MiB on one node and 11 MiB per node on two |
 | `DS41_HFD_FASTWEIGHTS` | `1` | on | `0` by default on one and two nodes. DSpark's proposals learn from the tokens a request accepted before. Only active with up to 38 slots on four nodes and 28 on three |
 | `DS41_KV_BATCH_SNAPSHOT` | `1` | on | Batched speculative KV snapshot kernel for multi-slot decode (`0-ULP` bit-exact) |
 | `DS41_MULTISLOT_SYNC_OPT` | `0` | opt-in | Master switch enabling A1 prologue commit folding alongside default-on A3 batched KV snapshot |

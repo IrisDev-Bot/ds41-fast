@@ -35,9 +35,24 @@ template <int MT> using RowMask = std::conditional_t<(MT <= 16), int32_t, uint64
 
 // Rows of the head shard, V in the kernels: also the stride of y1, ub1 and y2. N... is the last argument pack of a
 // kernel. Empty: the constant of four ranks, without an argument. int: the argument.
+// RowOrder: for the scans of a coarse plane whose rows are in another order. Row p of the plane, which includes bound1,
+// is row ids[p] of the shard. The scans write their scores by row of the shard, so nothing behind them sees the order.
+struct RowOrder { int n; const int32_t* ids; };
 template <class... N> struct ShardRows;
-template <> struct ShardRows<> { __device__ constexpr operator int() const { return g16::kVocabLocal; } };
-template <> struct ShardRows<int> { int n; __device__ constexpr operator int() const { return n; } };
+template <> struct ShardRows<> {
+    __device__ constexpr operator int() const { return g16::kVocabLocal; }
+    __device__ __forceinline__ int2 pair(int p) const { return make_int2(p, p + 1); } // rows of the shard behind p and p + 1, p even
+};
+template <> struct ShardRows<int> {
+    int n;
+    __device__ constexpr operator int() const { return n; }
+    __device__ __forceinline__ int2 pair(int p) const { return make_int2(p, p + 1); }
+};
+template <> struct ShardRows<RowOrder> {
+    RowOrder order;
+    __device__ constexpr operator int() const { return order.n; }
+    __device__ __forceinline__ int2 pair(int p) const { return __ldg(reinterpret_cast<const int2*>(order.ids + p)); }
+};
 
 struct Rows { // sampling inputs of the M rows of X
     const float* x_norms;
@@ -229,6 +244,8 @@ __global__ __launch_bounds__(WARPS * 32, 1) void g16_stage1_kernel(
     const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
     uint64_t best[MT / 8] = {};
     scan_groups<MT, DEPTH, true>(CoarsePlane{coarse}, X, M, V / g16::kTileRows, [&](int tile, const float (&d)[kTiles<MT>][4]) {
+        const int p = tile * g16::kTileRows + 2 * t;
+        const int2 pair = V.pair(p);
         #pragma unroll
         for (int h = 0; h < MT / 8; ++h) {
             const int m = g + 8 * h;
@@ -236,10 +253,10 @@ __global__ __launch_bounds__(WARPS * 32, 1) void g16_stage1_kernel(
             const Row row(rows, m);
             #pragma unroll
             for (int e = 0; e < 2; ++e) {
-                const int v = tile * g16::kTileRows + 2 * t + e;
+                const int v = e == 0 ? pair.x : pair.y;
                 float lb, ub, mid;
                 const float y = d[h >> 1][2 * (h & 1) + e];
-                row.bounds(y, bound1[v], rows.vocab_off + v, lb, ub, mid);
+                row.bounds(y, bound1[p + e], rows.vocab_off + v, lb, ub, mid);
                 y1[m * V + v]  = y;
                 ub1[m * V + v] = ub;
                 const uint64_t key = (static_cast<uint64_t>(cert::cuda::p17c_f32_to_ordered_u32(mid)) << 32) | static_cast<uint32_t>(v);
@@ -771,17 +788,18 @@ __global__ __launch_bounds__(256) void g16_final_kernel(
 }
 
 // -------------------------------------------------------------------------------------- encoder
-// One thread per 32 columns, so no two threads write the same word.
+// One thread per 32 columns, so no two threads write the same word. row_ids: order of the coarse plane, see RowOrder.
 __global__ void g16_build_kernel(
     const __nv_bfloat16* __restrict__ head, uint8_t* __restrict__ coarse, uint8_t* __restrict__ residual,
-    float* __restrict__ bound1, float* __restrict__ bound2
+    float* __restrict__ bound1, float* __restrict__ bound2, const int32_t* __restrict__ row_ids = nullptr
 ) {
     __shared__ double sm[g16::kBlocks][3];
-    const int v = blockIdx.x, b = threadIdx.x, s = b >> 3, j = (b >> 2) & 1, word = b & 3, c = v & 7;
+    const int p = blockIdx.x, v = row_ids ? row_ids[p] : p;
+    const int b = threadIdx.x, s = b >> 3, j = (b >> 2) & 1, word = b & 3, c = p & 7;
     float w[32], r1[32], r2[32];
     for (int i = 0; i < 32; ++i) w[i] = __bfloat162float(head[static_cast<size_t>(v) * K + b * 32 + i]);
     const g16::BlockCode c1 = g16::encode_block(w, r1), c2 = g16::encode_block(r1, r2);
-    uint8_t* tile = coarse + static_cast<size_t>(v >> 3) * g16::kTileBytes;
+    uint8_t* tile = coarse + static_cast<size_t>(p >> 3) * g16::kTileBytes;
     uint8_t* row  = residual + static_cast<size_t>(v) * g16::kRowBytes;
     for (int t = 0; t < 4; ++t) {
         reinterpret_cast<uint32_t*>(tile + g16::tile_nibble_offset(c, s, j, t))[word] = c1.words[t];
@@ -803,7 +821,7 @@ __global__ void g16_build_kernel(
         for (int k = 1; k < g16::kBlocks; ++k) for (int i = 0; i < 3; ++i) sum[i] += sm[k][i];
         const double wn = sqrt(sum[0]), n1 = sqrt(sum[1]), n2 = sqrt(sum[2]);
         const bool ok = isfinite(wn) && isfinite(n1) && isfinite(n2); // else the row always survives
-        bound1[v] = ok ? g16::row_bound1(wn, n1) : CUDART_INF_F;
+        bound1[p] = ok ? g16::row_bound1(wn, n1) : CUDART_INF_F;
         bound2[v] = ok ? g16::row_bound2(wn, n1, n2) : CUDART_INF_F;
     }
 }
@@ -889,7 +907,10 @@ inline cudaError_t configure_shard(int max_rows) {
         const cudaError_t st = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes));
         if (first == cudaSuccess) first = st;
     };
-    for (int warps : {8, 16, 24}) { set(scan_kernel<8, N...>(warps), kXSmem<8>); set(scan_kernel<16, N...>(warps), kXSmem<16>); }
+    for (int warps : {8, 16, 24}) {
+        set(scan_kernel<8, N...>(warps), kXSmem<8>); set(scan_kernel<16, N...>(warps), kXSmem<16>);
+        if constexpr (sizeof...(N) != 0) { set(scan_kernel<8, RowOrder>(warps), kXSmem<8>); set(scan_kernel<16, RowOrder>(warps), kXSmem<16>); }
+    }
     set(g16_stage2_kernel<8, N...>, kXSmem<8>);
     set(g16_stage2_kernel<16, N...>, kXSmem<16>);
     set(g16_seed_kernel, sizeof(ExactSmem<1>));
@@ -901,6 +922,7 @@ inline cudaError_t configure_shard(int max_rows) {
     const auto wide = [&](auto rows) {
         constexpr int MT = decltype(rows)::value;
         set(scan_kernel<MT, N...>(16), kXSmem<MT>);
+        if constexpr (sizeof...(N) != 0) set(scan_kernel<MT, RowOrder>(16), kXSmem<MT>);
         set(g16_stage2_kernel<MT, N...>, kXSmem<MT>);
         set(g16_exact_kernel<MT>, sizeof(ExactSmem<kTiles<MT>>));
 #if defined(DS41_PACKED_BF16_HPP_INCLUDED)
@@ -934,8 +956,15 @@ inline cudaError_t launch_rows(const Pass& p, int M, int topk, Exchange&& exchan
     auto *masks1 = static_cast<Mask*>(p.masks1), *masks2 = static_cast<Mask*>(p.masks2);
     const int warps = scan_warps_for<MT>(p.scan_warps);
     DS41_G16_TRY(pdl(p.stream, M, 256, 0, rt_cert_int8_xnorm_init_kernel<true>, p.x, p.x_norms, p.best_lb, p.seed_v, p.n_surv, M, K));
-    DS41_G16_TRY(pdl(p.stream, p.sms, warps * 32, kXSmem<MT>, scan_kernel<MT, N...>(warps), p.x4(), p.planes.coarse, p.planes.bound1,
-                     p.rows(), p.y1, p.ub1, p.cand, M, vocab_rows...));
+    const auto scan = [&](auto... rows_of_plane) {
+        return pdl(p.stream, p.sms, warps * 32, kXSmem<MT>, scan_kernel<MT, decltype(rows_of_plane)...>(warps), p.x4(), p.planes.coarse,
+                   p.planes.bound1, p.rows(), p.y1, p.ub1, p.cand, M, rows_of_plane...);
+    };
+    if constexpr (sizeof...(N) != 0) {
+        DS41_G16_TRY(p.planes.row_ids ? scan(RowOrder{V, p.planes.row_ids}) : scan(vocab_rows...));
+    } else {
+        DS41_G16_TRY(scan());
+    }
     if (upto == Upto::kScan) return cudaSuccess;
 #if defined(DS41_PACKED_BF16_HPP_INCLUDED)
     if (p.head_packed12.valid()) {
@@ -997,6 +1026,7 @@ inline cudaError_t launch(const Pass& p, int M, int topk, Exchange&& exchange, U
     if (M < 1 || M > g16::kMaxWideRows || topk < 0 || topk > g16::kMaxTopK || !p.planes.valid()) return cudaErrorInvalidValue;
     if (!std::is_same_v<std::decay_t<Exchange>, std::nullptr_t> && p.ranks != 4 && p.ranks != 3 && p.ranks != 2) return cudaErrorInvalidValue;
     const int V = p.planes.vocab_local;
+    if (V == g16::kVocabLocal && p.planes.row_ids != nullptr) return cudaErrorInvalidValue; // its kernels do not know the order
     return V == g16::kVocabLocal ? launch_shard(p, M, topk, exchange, upto) : launch_shard(p, M, topk, exchange, upto, V);
 }
 #undef DS41_G16_TRY

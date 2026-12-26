@@ -4,9 +4,10 @@
 // include/ds41_draft_vocab.hpp - smaller vocabulary for the DSpark drafter (DS41_DRAFT_VOCAB). One and two nodes.
 //
 // The drafter reads the 4-bit plane of the LM head once per draft and the INT8 Markov table once per draft token. 38 %
-// of these rows are tokens of scripts that a text in Latin letters never uses. At start each rank copies the other rows
-// of its shard side by side. While no request of a draft batch writes in another script, the drafter reads the copies:
-// the same kernels, fewer rows. Which ids are kept follows from the tokenizer and Unicode (tools/make_draft_vocab.py).
+// of these rows are tokens of scripts that a text in Latin letters never uses. Each rank builds its plane with the other
+// rows in front and copies their Markov rows. While no request of a draft batch writes in another script, the drafter
+// reads these rows only: the same kernels, fewer rows. The target reads the whole plane and maps its rows back. Which ids
+// are kept follows from the tokenizer and Unicode (tools/make_draft_vocab.py).
 //
 // What changes. A draft never proposes a dropped token, and the drop leaves its small share of the probability to the
 // others. Drafts only guess: with Shared-Gumbel verification every output token comes from the scan of the target over
@@ -56,30 +57,33 @@ inline constexpr bool in_turn(Mode mode, int32_t position, uint64_t seed) noexce
     return mode == Mode::On || (mode == Mode::Pick && ((block ^ seed) & 1u) == 0u);
 }
 
-// The kept rows of a shard, ascending, so that equal scores keep their order. Whole tiles: the last ones are filled up
-// with the lowest dropped rows. Empty if the shard is not part of this vocabulary.
-inline std::vector<int32_t> shard_rows(int first_id, int rows) {
+// Order of the rows of a shard in its 4-bit plane: first the kept rows, then the dropped ones, both ascending, so that
+// equal scores keep their order. Whole tiles of kept rows: the last one is filled up with the lowest dropped rows. Empty if
+// the shard is not part of this vocabulary or has nothing to drop.
+inline std::vector<int32_t> shard_order(int first_id, int rows, int& kept_rows) {
     std::vector<int32_t> out;
+    kept_rows = 0;
     if (first_id < 0 || rows <= 0 || rows % kTile != 0 || first_id > kIds - rows) return out;
-    out.reserve(static_cast<size_t>(rows));
-    for (int v = 0; v < rows; ++v) if (kept(first_id + v)) out.push_back(v);
-    for (int v = 0; v < rows && out.size() % kTile != 0; ++v) if (!kept(first_id + v)) out.push_back(v);
-    std::sort(out.begin(), out.end());
+    std::vector<uint8_t> in(static_cast<size_t>(rows));
+    for (int v = 0; v < rows; ++v) kept_rows += in[static_cast<size_t>(v)] = kept(first_id + v);
+    for (int v = 0; v < rows && kept_rows % kTile != 0; ++v) if (!in[static_cast<size_t>(v)]) { in[static_cast<size_t>(v)] = 1; ++kept_rows; }
+    if (kept_rows == 0 || kept_rows == rows) { kept_rows = 0; return out; }
+    out.reserve(in.size());
+    for (const uint8_t want : {1, 0}) for (int v = 0; v < rows; ++v) if (in[static_cast<size_t>(v)] == want) out.push_back(v);
     return out;
 }
 
-// The copies of one rank, in device memory.
+// Copies of the small tables for the kept rows of one rank, in device memory. The 4-bit plane needs none: its first rows
+// are the kept ones, see LmHeadG16View::row_ids.
 struct Tables {
-    uint8_t*       block = nullptr;     // owns all of the memory below
-    const uint8_t* coarse = nullptr;    // [rows / 8 tiles] 4-bit plane of the LM head
-    const int8_t*  mk_w = nullptr;      // [rows, D_mk] INT8 Markov table
-    const float*   mk_sc = nullptr;     // [rows]
-    const float*   row_scale = nullptr; // [rows] of the INT8 LM head
-    const int32_t* row_ids = nullptr;   // [rows] row of the shard
-    int            rows = 0;            // 0: not active
+    uint8_t*      block = nullptr;     // owns all of the memory below
+    const int8_t* mk_w = nullptr;      // [rows, D_mk] INT8 Markov table
+    const float*  mk_sc = nullptr;     // [rows]
+    const float*  row_scale = nullptr; // [rows] of the INT8 LM head
+    int           rows = 0;            // 0: not active
 
-    static constexpr size_t bytes(int rows, int plane_row_bytes, int D_mk) noexcept {
-        return static_cast<size_t>(rows) * (static_cast<size_t>(plane_row_bytes) + static_cast<size_t>(D_mk) + 3 * sizeof(int32_t));
+    static constexpr size_t bytes(int rows, int D_mk) noexcept {
+        return static_cast<size_t>(rows) * (static_cast<size_t>(D_mk) + 2 * sizeof(float));
     }
 };
 

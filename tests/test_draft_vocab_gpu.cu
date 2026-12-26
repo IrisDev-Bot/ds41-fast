@@ -1,16 +1,17 @@
 // make test-draft-vocab-gpu on one GB10. The smaller draft vocabulary (DS41_DRAFT_VOCAB) at the shard sizes of one and
-// two nodes: the shipped copy, draft head and Markov rollout (src/runtime/16d_draft_vocab.cuh, 16c_dspark_head_g16.cuh,
-// include/ds41_dspark_fast_body.cuh). Synthetic weights, no model needed, about 4 GB.
+// two nodes, with the shipped kernels: LM head over a plane in another order (src/runtime/16b_lm_head_g16.cuh), draft head
+// (16c_dspark_head_g16.cuh), copy of the Markov rows (16d_draft_vocab.cuh) and rollout (include/ds41_dspark_fast_body.cuh).
+// Synthetic weights, no model needed, about 4 GB.
 //
-// The reference is the drafter over all rows with the scores of the dropped rows set to NaN, which both the selection
-// and the rollout leave out. Must hold (exit 1):
-//   copy      the scan of the copied plane gives every kept row the bits of the scan of the whole plane
-//   head      after the refinement all logits of the kept rows have the bits of the reference
+// The reference is the plane in the order of the ids. For the drafter it reads all rows, and the scores of the dropped
+// rows are set to NaN, which both the selection and the rollout leave out. Must hold (exit 1):
+//   target    the eight best tokens of the LM head and all logits of its first scan have the same bits and ids
+//   head      the same for the logits of the draft head, all rows and kept rows, before and after the refinement
 //   rollout   the best candidates of every step have the same ids and the same bits, the drafted tokens are the same, and
 //             the mass of the rest differs by rounding only (another split of the sum over the CTAs). With two nodes both
-//             shards run here and the reducer merges their packets, with the copy on one of them and on both
-//   control   with the ids left in the order of the copy the comparison must fail
-// Then the time of head and rollout with a cold L2, all rows against the kept rows, order a b b a.
+//             shards run here and the reducer merges their packets, with the kept rows on one of them and on both
+//   control   with the ids left in the order of the plane the comparison must fail
+// Then times with a cold L2, order a b b a: LM head by the order of the plane, draft head and rollout by the rows.
 #include "ds41_tp4_runtime.hpp"
 #include "ds41_cuda_primitives.cuh"
 #include "ds41_block_verify_cuda.cuh"
@@ -165,13 +166,16 @@ template <class T> std::vector<T> down(const T* p, size_t n) {
 void sync() { CUDA(cudaPeekAtLastError()); CUDA(cudaStreamSynchronize(S)); }
 void need(bool ok, const char* what) { if (!ok) { std::printf("FAIL %s\n", what); ++g_bad; } }
 
-enum Arm { kAll, kSmall, kReference }; // all rows, the copy, all rows without the scores of the dropped ones
+enum Arm { kAll, kSmall, kReference }; // all rows, the kept rows, all rows without the scores of the dropped ones
 struct Shard {
     int rank, world, V, first, ctas;
-    std::vector<int32_t> rows;
+    int kept_rows = 0;
+    std::vector<int32_t> order; // row of the shard behind each row of the plane
+    int32_t* ids;
+    LmHeadG16View natural{}, plane{};
     dv::Tables small{};
     const __nv_bfloat16 *head, *embed;
-    uint8_t *coarse, *kept_row;
+    uint8_t* kept_row;
     float *row_scale, *mk_sc;
     int8_t* mk_w;
     int32_t* cand = dev<int32_t>(g16d::dg::kCandBytes / 4);
@@ -179,35 +183,49 @@ struct Shard {
     float* y[3]; // logits, see Arm
 
     Shard(int r, int w, const __nv_bfloat16* all_head, const __nv_bfloat16* all_embed, const __nv_bfloat16* all_mk)
-        : rank(r), world(w), V(kVocab / w), first(r * V), ctas(std::min(64, g_sms)), rows(dv::shard_rows(first, V)),
+        : rank(r), world(w), V(kVocab / w), first(r * V), ctas(std::min(64, g_sms)), order(dv::shard_order(first, V, kept_rows)),
           head(all_head + static_cast<size_t>(first) * H), embed(all_embed) {
         for (float*& p : y) p = dev<float>(static_cast<size_t>(g16d::dg::kMaxRows) * V);
-        coarse = dev<uint8_t>(static_cast<size_t>(V) * g16::kRowBytes);
-        auto* residual = dev<uint8_t>(static_cast<size_t>(V) * g16::kRowBytes);
-        auto *b1 = dev<float>(V), *b2 = dev<float>(V), *wn = dev<float>(V), *bd = dev<float>(V);
+        ids = dev<int32_t>(V);
+        CUDA(cudaMemcpyAsync(ids, order.data(), order.size() * sizeof(int32_t), cudaMemcpyHostToDevice, S));
+        for (LmHeadG16View* h : {&natural, &plane}) {
+            const size_t bytes = static_cast<size_t>(V) * g16::kRowBytes;
+            auto *coarse = dev<uint8_t>(bytes), *residual = dev<uint8_t>(bytes);
+            auto *b1 = dev<float>(V), *b2 = dev<float>(V);
+            h->vocab_local = V; h->vocab_offset = first;
+            if (h == &plane) { h->row_ids = ids; h->draft_rows = kept_rows; }
+            g16rt::g16_build_kernel<<<V, g16::kBlocks, 0, S>>>(head, coarse, residual, b1, b2, h->row_ids);
+            h->coarse = coarse; h->residual = residual; h->bound1 = b1; h->bound2 = b2;
+        }
+        auto *wn = dev<float>(V), *bd = dev<float>(V);
         auto* w8 = dev<int8_t>(static_cast<size_t>(V) * H);
         row_scale = dev<float>(V); mk_sc = dev<float>(V); mk_w = dev<int8_t>(static_cast<size_t>(V) * D);
-        g16rt::g16_build_kernel<<<V, g16::kBlocks, 0, S>>>(head, coarse, residual, b1, b2);
         rt_cert_int8_build_kernel<<<V, 256, 0, S>>>(head, w8, row_scale, wn, bd, V, H);
         ds41::dspark_diet_p20a::cuda::launch_quant_mk_head_bf16_to_i8(all_mk, kVocab, first, mk_w, mk_sc, V, D, S);
         sync();
-        for (void* p : {static_cast<void*>(residual), static_cast<void*>(b1), static_cast<void*>(b2), static_cast<void*>(wn), static_cast<void*>(bd), static_cast<void*>(w8)}) CUDA(cudaFree(p));
-        CUDA(dvoc::build(small, rows, coarse, mk_w, mk_sc, row_scale, D, S));
+        for (void* p : {static_cast<void*>(wn), static_cast<void*>(bd), static_cast<void*>(w8)}) CUDA(cudaFree(p));
+        CUDA(dvoc::build(small, kept_rows, ids, mk_w, mk_sc, row_scale, D, S));
         std::vector<uint8_t> k(static_cast<size_t>(V));
-        for (const int32_t v : rows) k[static_cast<size_t>(v)] = 1;
+        for (int p = 0; p < kept_rows; ++p) k[static_cast<size_t>(order[static_cast<size_t>(p)])] = 1;
         kept_row = dev<uint8_t>(V);
         CUDA(cudaMemcpyAsync(kept_row, k.data(), k.size(), cudaMemcpyHostToDevice, S));
         sync();
         CUDA(g16d::configure(V));
+        CUDA(g16rt::configure(g16::kMaxWideRows, V));
+    }
+    void release() {
+        for (const void* p : {static_cast<const void*>(natural.coarse), static_cast<const void*>(natural.residual), static_cast<const void*>(plane.coarse),
+                              static_cast<const void*>(plane.residual), static_cast<const void*>(small.block), static_cast<const void*>(mk_w),
+                              static_cast<const void*>(y[0]), static_cast<const void*>(y[1]), static_cast<const void*>(y[2])}) CUDA(cudaFree(const_cast<void*>(p)));
     }
     int rows_of(bool kept) const { return kept ? small.rows : V; }
 
-    g16d::Head view(bool kept) const {
+    g16d::Head view(bool kept, bool in_order = false) const { // in_order: the plane of the reference
         g16d::Head h;
-        h.coarse = kept ? small.coarse : coarse;
+        h.coarse = in_order ? natural.coarse : plane.coarse;
         h.bf16 = head;
         h.row_scale = kept ? small.row_scale : row_scale;
-        h.row_ids = kept ? small.row_ids : nullptr;
+        if (!in_order) (kept ? h.row_ids : h.plane_order) = ids;
         h.vocab_local = rows_of(kept);
         h.cand = cand;
         h.sms = g_sms;
@@ -216,11 +234,11 @@ struct Shard {
     void scan(bool kept, const __nv_bfloat16* x, float* y, int m, int cap = -1) const { CUDA(g16d::launch(view(kept), x, y, m, S, cap)); }
     // All rows, but the dropped ones never enter the selection.
     void reference(const __nv_bfloat16* x, float* y, int m) const {
-        scan(false, x, y, m, 0);
+        CUDA(g16d::launch(view(false, true), x, y, m, S, 0));
         mask_kernel<<<1024, 256, 0, S>>>(y, kept_row, V, m);
         const int cap = g16d::dg::refine_cap(m);
         g16d::g16d_select_kernel<int><<<m, 512, 0, S>>>(y, cand, cap, V);
-        CUDA(g16d::launch_refine(view(false), reinterpret_cast<g16d::HeadBf16>(head), x, y, m, S, cap, V));
+        CUDA(g16d::launch_refine(view(false, true), reinterpret_cast<g16d::HeadBf16>(head), x, y, m, S, cap, V));
     }
 
     // Logits of m rows for all three arms.
@@ -229,7 +247,7 @@ struct Shard {
     void step(const Inputs* in, Arm arm, int j, int rows, bool two, Cand* d, bool map_ids) const {
         const int k_local = gt8::asym_rank_k_local(rank, world), n = rows_of(arm == kSmall);
         const bool kept = arm == kSmall;
-        const p17::RowMap map{small.row_ids, first};
+        const p17::RowMap map{ids, first};
         p17::launch_dspark_markov_asym_p17f_part(
             y[arm], in->prev, embed, kVocab, embed, kVocab, in->temp, part, rows, kDepth, j, n, kept ? 0 : first, D, ctas, k_local, S,
             nullptr, 1.0f, 1.0f, two ? 0 : -1, -1, nullptr, nullptr, nullptr, nullptr, kept ? small.mk_w : mk_w,
@@ -274,32 +292,123 @@ struct Chain {
 bool same(float a, float b) { return std::memcmp(&a, &b, 4) == 0; }
 
 void check_head(const Shard& s, const __nv_bfloat16* x) {
-    float *y_all = s.y[kAll], *y_small = s.y[kSmall];
-    long bad_scan = 0, bad_ref = 0, refined = 0;
+    long bad_scan = 0, bad_ref = 0, bad_all = 0, refined = 0;
     const int counts[] = {1, 3, 5, 8, 9, 16, 20, 33, 56};
+    const size_t V = static_cast<size_t>(s.V), n = static_cast<size_t>(s.kept_rows);
     for (const int m : counts) {
-        s.scan(false, x, y_all, m, 0); s.scan(true, x, y_small, m, 0); sync();
-        auto a = down(y_all, static_cast<size_t>(m) * s.V), b = down(y_small, static_cast<size_t>(m) * s.small.rows);
-        const auto raw = b;
-        const auto differing = [&] {
-            long n = 0;
-            for (int r = 0; r < m; ++r) for (int i = 0; i < s.small.rows; ++i) {
-                n += !same(a[static_cast<size_t>(r) * s.V + s.rows[static_cast<size_t>(i)]], b[static_cast<size_t>(r) * s.small.rows + i]);
+        const size_t rows = static_cast<size_t>(m);
+        std::vector<float> b[2];
+        for (const int cap : {0, -1}) { // scan only, then as shipped
+            CUDA(g16d::launch(s.view(false, true), x, s.y[kReference], m, S, cap)); s.scan(false, x, s.y[kAll], m, cap); sync();
+            const auto in_order = down(s.y[kReference], rows * V), all = down(s.y[kAll], rows * V);
+            for (size_t i = 0; i < all.size(); ++i) bad_all += !same(in_order[i], all[i]);
+            if (cap != 0) s.reference(x, s.y[kReference], m);
+            s.scan(true, x, s.y[kSmall], m, cap); sync();
+            const auto a = down(s.y[kReference], rows * V);
+            auto& c = b[cap != 0] = down(s.y[kSmall], rows * n);
+            for (size_t r = 0; r < rows; ++r) for (size_t i = 0; i < n; ++i) {
+                (cap ? bad_ref : bad_scan) += !same(a[r * V + static_cast<size_t>(s.order[i])], c[r * n + i]);
             }
-            return n;
-        };
-        bad_scan += differing();
-        s.reference(x, y_all, m); s.scan(true, x, y_small, m); sync();
-        a = down(y_all, a.size()); b = down(y_small, b.size());
-        bad_ref += differing();
-        for (size_t i = 0; i < b.size(); ++i) refined += !same(b[i], raw[i]);
+        }
+        for (size_t i = 0; i < b[0].size(); ++i) refined += !same(b[0][i], b[1][i]);
     }
-    std::printf("rank %d of %d: %d of %d rows, scan %ld and refined logits %ld with other bits, %ld refined\n",
-                s.rank, s.world, s.small.rows, s.V, bad_scan, bad_ref, refined);
-    need(bad_scan == 0, "the copied plane gives other scores");
+    std::printf("draft head, node %d of %d: %d of %d rows kept, other bits in all rows %ld, in the kept rows %ld after the scan and %ld after the "
+                "refinement of %ld\n", s.rank, s.world, s.kept_rows, s.V, bad_all, bad_scan, bad_ref, refined);
+    need(bad_all == 0, "the order of the plane changes the logits of the drafter");
+    need(bad_scan == 0, "the kept rows have other scores");
     need(bad_ref == 0, "the refined logits differ from the reference");
     need(refined > 100L * static_cast<long>(std::size(counts)), "hardly any logit was refined: the test proves nothing");
 }
+
+// The LM head of the main model over the plane in both orders. The exchange of thresholds between nodes does not see the order.
+struct Target {
+    static constexpr int kTop = 8, kRows = g16::kMaxWideRows;
+    const Shard& s;
+    struct Buffers {
+        size_t scratch_bytes, survivor_bytes;
+        void* scratch; int32_t* survivors;
+        float *x_norms = dev<float>(kRows), *temps = dev<float>(kRows), *wire = dev<float>(kRows), *gathered = dev<float>(4 * kRows);
+        uint64_t *seeds = dev<uint64_t>(kRows), *pos = dev<uint64_t>(kRows);
+        unsigned long long *best_lb = dev<unsigned long long>(kRows), *seed_v = dev<unsigned long long>(kRows);
+        int32_t *n_surv = dev<int32_t>(16), *out_id = dev<int32_t>(kRows * kTop);
+        double* out_s = dev<double>(kRows * kTop);
+        Buffers() {
+            const g16::WideLayout w = g16::wide_layout(kVocab, g_sms);
+            scratch_bytes = std::max(g16::scratch_layout(kVocab, g_sms).bytes, w.scratch_bytes);
+            survivor_bytes = std::max(g16::survivor_ints(kVocab) * sizeof(int32_t), w.survivor_bytes);
+            scratch = dev<uint8_t>(scratch_bytes);
+            survivors = reinterpret_cast<int32_t*>(dev<uint8_t>(survivor_bytes));
+        }
+    };
+    static Buffers& buffers() { static Buffers b; return b; }
+
+    g16rt::Pass pass(bool ordered, const __nv_bfloat16* x, int m) const {
+        Buffers& b = buffers();
+        g16rt::Pass p;
+        p.x = x; p.seeds = b.seeds; p.pos = b.pos; p.temps = b.temps; p.head = s.head;
+        p.planes = ordered ? s.plane : s.natural; p.ranks = s.world;
+        p.x_norms = b.x_norms; p.best_lb = b.best_lb; p.seed_v = b.seed_v; p.n_surv = b.n_surv;
+        p.bind_scratch(b.scratch, b.survivors, m);
+        p.wire = b.wire; p.gathered = b.gathered; p.out_s = b.out_s; p.out_id = b.out_id; p.out_stride = kTop;
+        p.sms = g_sms; p.scan_warps = 16; p.stream = S;
+        return p;
+    }
+    void draw(std::mt19937_64& rng, bool sampled) const {
+        Buffers& b = buffers();
+        const float temps[] = {0.0f, 1.0f, 0.6f, 0.3f};
+        std::vector<float> t(kRows); std::vector<uint64_t> sd(kRows), ps(kRows);
+        for (int i = 0; i < kRows; ++i) { t[static_cast<size_t>(i)] = sampled ? temps[rng() % 4] : 0.0f; sd[static_cast<size_t>(i)] = rng(); ps[static_cast<size_t>(i)] = rng() % 320000; }
+        CUDA(cudaMemcpyAsync(b.temps, t.data(), kRows * sizeof(float), cudaMemcpyHostToDevice, S));
+        CUDA(cudaMemcpyAsync(b.seeds, sd.data(), kRows * sizeof(uint64_t), cudaMemcpyHostToDevice, S));
+        CUDA(cudaMemcpyAsync(b.pos, ps.data(), kRows * sizeof(uint64_t), cudaMemcpyHostToDevice, S));
+        sync();
+    }
+    void check(const __nv_bfloat16* x) const {
+        std::mt19937_64 rng(11);
+        Buffers& b = buffers();
+        long scans = 0, tokens = 0, compared = 0, moved = 0;
+        for (const int m : {1, 2, 3, 5, 6, 8, 9, 13, 16, 17, 24, 32, 40, 48, 56, 64}) for (const bool sampled : {false, true}) for (const int topk : {1, kTop}) {
+            draw(rng, sampled);
+            std::vector<float> y[2]; std::vector<double> v[2]; std::vector<int32_t> id[2];
+            for (const int a : {0, 1}) {
+                g16rt::Pass p = pass(a, x, m);
+                CUDA(cudaMemsetAsync(b.out_s, 0, sizeof(double) * kRows * kTop, S)); CUDA(cudaMemsetAsync(b.out_id, 0xFF, sizeof(int32_t) * kRows * kTop, S));
+                CUDA(g16rt::launch(p, m, topk, nullptr)); sync();
+                y[a] = down(p.y1, static_cast<size_t>(m) * s.V); v[a] = down(b.out_s, static_cast<size_t>(kRows) * kTop); id[a] = down(b.out_id, static_cast<size_t>(kRows) * kTop);
+            }
+            for (size_t i = 0; i < y[0].size(); ++i) scans += !same(y[0][i], y[1][i]);
+            for (int r = 0; r < m; ++r) for (int k = 0; k < topk; ++k) {
+                const size_t i = static_cast<size_t>(r * kTop + k);
+                ++compared;
+                tokens += id[0][i] != id[1][i] || std::memcmp(&v[0][i], &v[1][i], sizeof(double)) != 0 || id[0][i] < s.first || id[0][i] >= s.first + s.V;
+                moved += id[0][i] >= s.first && id[0][i] < s.first + s.V && s.order[static_cast<size_t>(id[0][i] - s.first)] != id[0][i] - s.first;
+            }
+        }
+        std::printf("target, node %d of %d: %ld best tokens compared, %ld other, %ld logits with other bits, %ld of the tokens lie elsewhere in the plane\n",
+                    s.rank, s.world, compared, tokens, scans, moved);
+        need(tokens == 0 && scans == 0, "the order of the plane changes the LM head");
+        need(moved > compared / 2, "hardly any token moved: the test proves nothing");
+    }
+    void time(const __nv_bfloat16* x, uint4* flush, int reps) const {
+        std::mt19937_64 rng(5);
+        draw(rng, true);
+        cudaEvent_t e0, e1;
+        CUDA(cudaEventCreate(&e0)); CUDA(cudaEventCreate(&e1));
+        for (const int m : {1, 3, 5, 12}) {
+            std::vector<double> t[2];
+            for (int r = -2; r < reps; ++r) for (const int a : {0, 1, 1, 0}) {
+                flush_l2_kernel<<<g_sms * 4, 256, 0, S>>>(flush);
+                CUDA(cudaEventRecord(e0, S)); CUDA(g16rt::launch(pass(a, x, m), m, 1, nullptr, g16rt::Upto::kSeeds)); CUDA(cudaEventRecord(e1, S)); sync();
+                float ms = 0.0f;
+                CUDA(cudaEventElapsedTime(&ms, e0, e1));
+                if (r >= 0) t[a].push_back(ms * 1e3);
+            }
+            for (auto& v : t) std::sort(v.begin(), v.end());
+            std::printf("time, us: node %d of %d, scan of the LM head at %d rows: %7.1f -> %7.1f with the kept rows in front\n", s.rank, s.world, m,
+                        t[0][t[0].size() / 2], t[1][t[1].size() / 2]);
+        }
+    }
+};
 
 void check_rollout(Chain& c, const __nv_bfloat16* x, int rounds) {
     const int world = static_cast<int>(c.nodes.size());
@@ -309,12 +418,12 @@ void check_rollout(Chain& c, const __nv_bfloat16* x, int rounds) {
     const int shapes[][2] = {{1, 0}, {1, 2}, {1, 4}, {2, 0}, {4, 0}, {8, 0}, {11, 0}};
     for (const auto& sh : shapes) {
         for (const Shard* s : c.nodes) s->heads(x, sh[0] * kDepth);
-        for (int round = 0; round < rounds; ++round) for (int copies = 1; copies < 1 << world; ++copies) { // bit w: node w reads the copy
+        for (int round = 0; round < rounds; ++round) for (int copies = 1; copies < 1 << world; ++copies) { // bit w: node w reads the kept rows only
             c.draw(rng);
             Arm test[2], ref[2];
             for (int w = 0; w < world; ++w) { test[w] = copies >> w & 1 ? kSmall : kAll; ref[w] = copies >> w & 1 ? kReference : kAll; }
             std::vector<Cand> t[3]; std::vector<Out> o[3];
-            for (int a = 0; a < 3; ++a) { // reference, copy, copy with rows of the copy instead of ids
+            for (int a = 0; a < 3; ++a) { // reference, kept rows, the same with rows of the plane instead of ids
                 CUDA(cudaMemsetAsync(c.packets, 0, sizeof(Cand) * 2 * kDepth * kMaxRows, S)); CUDA(cudaMemsetAsync(c.out, 0, sizeof(Out) * (kDepth + 1) * kMaxRows, S));
                 c.upload(); c.run(a ? test : ref, sh[0], sh[1], a != 2); sync();
                 t[a] = down(c.packets, 2 * kDepth * kMaxRows); o[a] = down(c.out, (kDepth + 1) * kMaxRows);
@@ -350,9 +459,8 @@ void check_rollout(Chain& c, const __nv_bfloat16* x, int rounds) {
     need(control == controls, "the comparison does not notice wrong ids");
 }
 
-// One node of the cluster alone, without the exchange. Cache hints as in the engine: the whole table of one node asks for them, the copy fits.
-void timing(const Shard& s, const __nv_bfloat16* x, int reps) {
-    static uint4* flush = dev<uint4>(kFlushU4);
+// One node of the cluster alone, without the exchange. Cache hints as in the engine: the whole table of one node asks for them, the kept rows fit.
+void timing(const Shard& s, const __nv_bfloat16* x, uint4* flush, int reps) {
     Chain c;
     c.nodes = {&s};
     cudaEvent_t ev[3];
@@ -389,20 +497,21 @@ int run(int argc, char** argv) { // [rounds of comparisons] [repetitions of a ti
     g_sms = prop.multiProcessorCount;
     auto* head = dev<__nv_bfloat16>(static_cast<size_t>(kVocab) * H);
     auto *embed = dev<__nv_bfloat16>(static_cast<size_t>(kVocab) * D), *mk = dev<__nv_bfloat16>(static_cast<size_t>(kVocab) * D);
-    auto* x = dev<__nv_bfloat16>(static_cast<size_t>(g16d::dg::kMaxRows) * H);
+    auto* x = dev<__nv_bfloat16>(static_cast<size_t>(Target::kRows) * H);
+    auto* flush = dev<uint4>(kFlushU4);
     synth_kernel<<<kVocab, 256, 0, S>>>(head, H, 0.01f, 1u);
     synth_kernel<<<kVocab, 256, 0, S>>>(embed, D, 0.3f, 2u);
     synth_kernel<<<kVocab, 256, 0, S>>>(mk, D, 0.3f, 3u);
-    synth_kernel<<<g16d::dg::kMaxRows, 256, 0, S>>>(x, H, 3.0f, 4u);
+    synth_kernel<<<Target::kRows, 256, 0, S>>>(x, H, 3.0f, 4u);
     sync();
     for (const int world : {1, 2}) {
         std::vector<std::unique_ptr<Shard>> shards;
         Chain c;
         for (int r = 0; r < world; ++r) { shards.push_back(std::make_unique<Shard>(r, world, head, embed, mk)); c.nodes.push_back(shards.back().get()); }
-        for (const auto& s : shards) check_head(*s, x);
+        for (const auto& s : shards) { Target{*s}.check(x); check_head(*s, x); }
         check_rollout(c, x, rounds);
-        for (const auto& s : shards) timing(*s, x, reps);
-        for (const auto& s : shards) for (void* p : {static_cast<void*>(s->small.block), static_cast<void*>(s->coarse), static_cast<void*>(s->mk_w), static_cast<void*>(s->y[0]), static_cast<void*>(s->y[1]), static_cast<void*>(s->y[2])}) CUDA(cudaFree(p));
+        for (const auto& s : shards) { Target{*s}.time(x, flush, reps); timing(*s, x, flush, reps); }
+        for (const auto& s : shards) s->release();
     }
     std::printf("%s\n", g_bad ? "FAIL" : "PASS");
     return g_bad ? 1 : 0;

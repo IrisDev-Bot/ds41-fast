@@ -834,7 +834,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     const int V_draft   = small_vocab ? draft_vocab_.rows : V_local;
     last_draft_vocab_rows_ = V_draft;
     const int draft_off = small_vocab ? 0 : vocab_off; // the partial records count from 0, see RowMap
-    const ds41::dspark_p17f::RowMap draft_rows{draft_vocab_.row_ids, vocab_off};
+    const ds41::dspark_p17f::RowMap draft_rows{weights_->lmhead_g16().row_ids, vocab_off};
     const bool mtp2_prune_active =
         will_use_p15d_body && dspark_cfg_.mtp2_demand_prune &&
         (dsp.num_layers >= 2) && (n_base > 0 && n_base < blk) &&
@@ -883,11 +883,12 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     auto launch_proposal_int8 = [&](const __nv_bfloat16* input, int rows) {
         if (use_g16_head) {
             g16d::Head h;
-            h.coarse    = small_vocab ? draft_vocab_.coarse : weights_->lmhead_g16().coarse;
+            const auto& plane = weights_->lmhead_g16();
+            h.coarse    = plane.coarse;
             h.packed    = head_state->packed7;
             h.bf16      = bf16_refine ? static_cast<const __nv_bfloat16*>(hw.data) : nullptr;
             h.vocab_local = V_draft;
-            h.row_ids   = small_vocab ? draft_vocab_.row_ids : nullptr;
+            (small_vocab ? h.row_ids : h.plane_order) = plane.row_ids;
             h.row_scale = small_vocab ? draft_vocab_.row_scale : int8_head->row_scale;
             h.cand      = d_dspark_g16_cand_;
             h.sms       = sm_count_;
@@ -2657,7 +2658,7 @@ bool Ds41Tp4Runtime::draft_dspark_fork_continuation(
 
     const int V_local   = ctx.small_vocab ? draft_vocab_.rows : hw.rows;
     const int vocab_off = ctx.small_vocab ? 0 : weights_->head_vocab_offset();
-    const ds41::dspark_p17f::RowMap draft_rows{draft_vocab_.row_ids, weights_->head_vocab_offset()};
+    const ds41::dspark_p17f::RowMap draft_rows{weights_->lmhead_g16().row_ids, weights_->head_vocab_offset()};
     const int D_mk      = eff_mk_embed.cols;
     const int H         = kHiddenSize;
     const int conf_proj_len = eff_conf_proj.valid()

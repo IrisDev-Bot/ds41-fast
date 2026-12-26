@@ -46,26 +46,27 @@ void test_rows() {
     for (int world : {1, 2, 4}) {
         const int rows = dv::kIds / world;
         for (int r = 0; r < world; ++r) {
-            const auto s = dv::shard_rows(r * rows, rows);
-            CHECK(!s.empty() && s.size() % dv::kTile == 0 && static_cast<int>(s.size()) < rows);
-            std::vector<uint8_t> in(static_cast<size_t>(rows));
-            for (size_t i = 0; i < s.size(); ++i) {
-                CHECK(s[i] >= 0 && s[i] < rows && (i == 0 || s[i] > s[i - 1]));
-                in[static_cast<size_t>(s[i])] = 1;
-            }
+            int n = 0;
+            const auto s = dv::shard_order(r * rows, rows, n);
+            CHECK(static_cast<int>(s.size()) == rows && n > 0 && n % dv::kTile == 0 && n < rows);
+            std::vector<uint8_t> seen(static_cast<size_t>(rows));
             int fill = 0;
-            for (int v = 0; v < rows; ++v) {
-                if (dv::kept(r * rows + v)) CHECK(in[static_cast<size_t>(v)]);
-                else fill += in[static_cast<size_t>(v)];
+            for (int i = 0; i < rows; ++i) {
+                const int v = s[static_cast<size_t>(i)];
+                CHECK(v >= 0 && v < rows && !seen[static_cast<size_t>(v)] && (i == 0 || i == n || v > s[static_cast<size_t>(i) - 1]));
+                seen[static_cast<size_t>(v)] = 1;
+                if (dv::kept(r * rows + v)) CHECK(i < n);
+                else fill += i < n;
             }
             CHECK(fill < dv::kTile);
-            if (world == 2) total += static_cast<int>(s.size()) - fill;
+            if (world == 2) total += n - fill;
         }
     }
     CHECK(total == dv::kKeptIds);
-    CHECK(dv::shard_rows(0, 0).empty() && dv::shard_rows(0, 12).empty() && dv::shard_rows(-8, 8).empty());
-    CHECK(dv::shard_rows(8, dv::kIds).empty() && dv::shard_rows(1 << 30, 8).empty());
-    CHECK(dv::shard_rows(300 / 8 * 8, 8).size() == 8); // filled up from the dropped rows
+    int n = 1;
+    for (const auto& [first, rows] : {std::pair{0, 0}, {0, 12}, {-8, 8}, {8, dv::kIds}, {1 << 30, 8}, {128000, 64}}) { // the last one has nothing to drop
+        CHECK(dv::shard_order(first, rows, n).empty() && n == 0);
+    }
 }
 
 void test_follow() {

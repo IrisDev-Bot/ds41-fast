@@ -1655,13 +1655,14 @@ void Ds41Tp4Runtime::init_draft_vocab() {
     if (mode == dv::Mode::Off) return;
     const auto& g16_view = weights_->lmhead_g16();
     const int shard = weights_->head_weight().rows, D_mk = dspark_mk_i8_d_mk_;
-    const char* why = !dspark_head_g16_ || !dspark_head_bf16_refine_ ? "it needs DS41_DSPARK_HEAD_G16 and DS41_DSPARK_HEAD_BF16_REFINE"
+    const char* why = g16_view.row_ids == nullptr ? "it needs DS41_LMHEAD_G16"
+        : !dspark_head_g16_ || !dspark_head_bf16_refine_ ? "it needs DS41_DSPARK_HEAD_G16 and DS41_DSPARK_HEAD_BF16_REFINE"
         : !dspark_mk_int8_ready_ || dspark_mk_i8_v_local_ != shard ? "it needs the INT8 Markov table"
         : gumbel_top8_cfg_.hybrid_toprace ? "it does not work with DS41_HYBRID_TOPRACE" : nullptr;
     cudaError_t st = cudaSuccess;
     if (why == nullptr) {
-        st = dvoc::build(draft_vocab_, dv::shard_rows(weights_->head_vocab_offset(), shard), g16_view.coarse,
-                         d_dspark_mk_i8_w_, d_dspark_mk_i8_sc_, owned_dspark_int8_head_.row_scale, D_mk, stream_);
+        st = dvoc::build(draft_vocab_, g16_view.draft_rows, g16_view.row_ids, d_dspark_mk_i8_w_, d_dspark_mk_i8_sc_,
+                         owned_dspark_int8_head_.row_scale, D_mk, stream_);
         if (st != cudaSuccess) { why = cudaGetErrorString(st); (void)cudaGetLastError(); }
     }
     if (why != nullptr) {
@@ -1670,9 +1671,9 @@ void Ds41Tp4Runtime::init_draft_vocab() {
     }
     draft_vocab_mode_ = mode;
     draft_vocab_follow_.reset(cfg_.max_slots);
-    std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_DRAFT_VOCAB=%d: drafts read %d of %d rows (%zu MiB of copies)\n",
+    std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_DRAFT_VOCAB=%d: drafts read %d of %d rows (%.1f MiB of copies)\n",
                  weights_->rank(), static_cast<int>(mode), draft_vocab_.rows, shard,
-                 dv::Tables::bytes(draft_vocab_.rows, ds41::lmhead_g16::kRowBytes, D_mk) >> 20);
+                 static_cast<double>(dv::Tables::bytes(draft_vocab_.rows, D_mk)) / (1 << 20));
 }
 
 // True if no request of the batch has fed a token of another script lately.

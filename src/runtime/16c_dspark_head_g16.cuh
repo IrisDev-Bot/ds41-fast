@@ -25,13 +25,14 @@ __global__ __launch_bounds__(dg::kScanWarps * 32, 1) void g16d_scan_kernel(
     const ShardRows<N...> V_rows{vocab_rows...};
     const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
     g16rt::scan_groups<MT, 2, false>(g16rt::CoarsePlane{coarse}, X, M, V_rows / g16::kTileRows, [&](int tile, const float (&d)[1][4]) {
+        const int2 pair = V_rows.pair(tile * g16::kTileRows + 2 * t);
         #pragma unroll
         for (int h = 0; h < MT / 8; ++h) {
             const int m = g + 8 * h;
             if (m >= M) continue;
-            float* y = Y + static_cast<size_t>(m) * V_rows + tile * g16::kTileRows + 2 * t;
-            y[0] = d[0][2 * h];
-            y[1] = d[0][2 * h + 1];
+            float* y = Y + static_cast<size_t>(m) * V_rows;
+            y[pair.x] = d[0][2 * h];
+            y[pair.y] = d[0][2 * h + 1];
         }
     });
     prim::pdl_launch_dependents<true>();
@@ -134,15 +135,16 @@ __global__ __launch_bounds__(dg::kScanWarps * 32, 1) void g16d_scan_wide_kernel(
             }
         }
         if (!active) continue;
+        const int2 pair = V_rows.pair(group * g16::kTileRows + 2 * t);
         #pragma unroll
         for (int k = 0; k < TILES; ++k) {
             #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 const int m = 16 * k + 8 * h + c;
                 if (m >= M) continue;
-                float* y = Y + static_cast<size_t>(m) * V_rows + group * g16::kTileRows + 2 * t;
-                y[0] = d[k][2 * h];
-                y[1] = d[k][2 * h + 1];
+                float* y = Y + static_cast<size_t>(m) * V_rows;
+                y[pair.x] = d[k][2 * h];
+                y[pair.y] = d[k][2 * h + 1];
             }
         }
     }
@@ -368,8 +370,11 @@ inline ScanKernel<N...> scan_kernel(int rows) {
 template <class... N>
 inline cudaError_t configure_shard() {
     for (int rows : {8, 16, 32, 48, dg::kMaxRows}) {
-        const cudaError_t st = cudaFuncSetAttribute(scan_kernel<N...>(rows), cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                    static_cast<int>(dg::scan_smem(dg::tile_rows(rows))));
+        const auto set = [&](auto* kernel) {
+            return cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(dg::scan_smem(dg::tile_rows(rows))));
+        };
+        cudaError_t st = set(scan_kernel<N...>(rows));
+        if constexpr (sizeof...(N) != 0) if (st == cudaSuccess) st = set(scan_kernel<g16rt::RowOrder>(rows));
         if (st != cudaSuccess) return st;
     }
     return cudaSuccess;
@@ -387,7 +392,11 @@ struct Head {
     const float* row_scale = nullptr;  // scale of the INT8 weights per vocabulary row
     int32_t* cand = nullptr;           // [kCandBytes]
     int vocab_local = 0;               // 0: use packed.rows (32,320 on W=4; 43,104/43,072 on W=3; 64,640 on W=2)
-    const int32_t* row_ids = nullptr;  // smaller draft vocabulary: coarse and row_scale hold only these rows of bf16
+    // Smaller draft vocabulary: the first vocab_local rows of the plane. row_scale and Y have the same rows, which are the
+    // rows row_ids of bf16.
+    const int32_t* row_ids = nullptr;
+    // The whole vocabulary from a plane in that order (LmHeadG16View::row_ids): Y and row_scale have the rows of bf16.
+    const int32_t* plane_order = nullptr;
     int sms = 48;
 
     int effective_vocab() const noexcept {
@@ -397,6 +406,7 @@ struct Head {
     bool valid() const noexcept {
         const int vl = effective_vocab();
         if (coarse == nullptr || row_scale == nullptr || cand == nullptr) return false;
+        if (plane_order != nullptr && (row_ids != nullptr || vocab_local <= 0 || vocab_local == V)) return false;
         if (row_ids != nullptr) {
             return bf16 != nullptr && (reinterpret_cast<uintptr_t>(bf16) & 15u) == 0u && vl > 0 && vl % g16::kTileRows == 0;
         }
@@ -428,8 +438,16 @@ inline cudaError_t launch_shard(
 ) {
     const uint4* x4 = reinterpret_cast<const uint4*>(x);
     // The scan is launched the ordinary way: its predecessor belongs to the drafter body.
-    scan_kernel<N...>(rows)<<<h.sms, dg::kScanWarps * 32, dg::scan_smem(dg::tile_rows(rows)), stream>>>(
-        x4, h.coarse, Y, rows, vocab_rows...);
+    const auto scan = [&](auto... rows_of_plane) {
+        scan_kernel<decltype(rows_of_plane)...>(rows)<<<h.sms, dg::kScanWarps * 32, dg::scan_smem(dg::tile_rows(rows)), stream>>>(
+            x4, h.coarse, Y, rows, rows_of_plane...);
+    };
+    if constexpr (sizeof...(N) != 0) {
+        if (h.plane_order != nullptr) scan(g16rt::RowOrder{h.vocab_local, h.plane_order});
+        else scan(vocab_rows...);
+    } else {
+        scan();
+    }
     cudaError_t st = cudaPeekAtLastError();
     if (st != cudaSuccess || cap == 0) return st;
     using ds41::pdl_epilogue::launch_pdl_kernel;
