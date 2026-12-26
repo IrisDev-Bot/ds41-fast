@@ -2666,6 +2666,28 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 }
                 return sam_chain_tokens[static_cast<size_t>(j - k_neural)];
             }
+
+            // The pass checks at most the first `k` drafts.
+            void keep_drafts(int32_t k) {
+                k_slot   = std::min(k_slot, k);
+                k_neural = std::min(k_neural, k_slot);
+                if (static_cast<int32_t>(sam_chain_tokens.size()) > k_slot - k_neural) {
+                    sam_chain_tokens.resize(static_cast<size_t>(k_slot - k_neural));
+                }
+                if (!used_copy_draft) return;
+                if (draft_source == ds41::c1::DraftSource::PLD) {
+                    pld_result.count = static_cast<uint8_t>(std::min<int32_t>(pld_result.count, k_slot));
+                } else if (static_cast<int32_t>(copy_tokens.size()) > k_slot) {
+                    copy_tokens.resize(static_cast<size_t>(k_slot));
+                }
+                if (k_slot == 0) {
+                    draft_source     = ds41::c1::DraftSource::Neural;
+                    used_copy_draft  = false;
+                    used_spec_mem    = false;
+                    used_tage_ras    = false;
+                    use_block_verify = false;
+                }
+            }
         };
 
         StepProfileStats* dp_pre = engine->decode_prof.enabled ? &engine->decode_prof : nullptr;
@@ -4985,23 +5007,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     if (is_tp2_probe(dec_slots[i])) pruned_ks[i] = std::max(pruned_ks[i], 1);
                     if (dec_slots[i].k_slot > 0 &&
                         (dec_slots[i].neural_idx >= 0 || dec_slots[i].used_copy_draft)) {
-                        dec_slots[i].k_slot = std::min(dec_slots[i].k_slot, pruned_ks[i]);
-                        if (dec_slots[i].used_copy_draft) {
-                            if (dec_slots[i].draft_source == ds41::c1::DraftSource::PLD) {
-                                if (static_cast<int>(dec_slots[i].pld_result.count) > dec_slots[i].k_slot) {
-                                    dec_slots[i].pld_result.count = static_cast<uint8_t>(dec_slots[i].k_slot);
-                                }
-                            } else if (static_cast<int>(dec_slots[i].copy_tokens.size()) > dec_slots[i].k_slot) {
-                                dec_slots[i].copy_tokens.resize(static_cast<size_t>(dec_slots[i].k_slot));
-                            }
-                            if (dec_slots[i].k_slot == 0) {
-                                dec_slots[i].draft_source     = ds41::c1::DraftSource::Neural;
-                                dec_slots[i].used_copy_draft  = false;
-                                dec_slots[i].used_spec_mem    = false;
-                                dec_slots[i].used_tage_ras    = false;
-                                dec_slots[i].use_block_verify = false;
-                            }
-                        }
+                        dec_slots[i].keep_drafts(pruned_ks[i]);
                     }
                 }
             }
@@ -5432,6 +5438,16 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 dec_slots[0].sam_chain_tokens.clear();
             }
 
+            // Stop in front of a drafted end of the answer (ds41_draft_end.hpp).
+            const auto stops_at_end = [&](const SpecDecodeSlot& sds) {
+                return ds41::draft_end::applies(sds.use_block_verify, engine->reqs.at(sds.req_id).ignore_eos);
+            };
+            for (auto& sds : dec_slots) {
+                if (!stops_at_end(sds)) continue;
+                sds.keep_drafts(ds41::draft_end::before_end(
+                    sds.k_slot, [&](int32_t j) { return sds.draft_token_at(j, draft_toks, max_k_neural); }));
+            }
+
             // Build final KV snapshot lists & verify batch offsets from confidence-gated + SAM-chained k_slot!
             snap_slot_ids.clear();
             snap_ks.clear();
@@ -5625,6 +5641,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     if (fd < 0 || fd >= dec_slots[0].k_slot || fd >= dec_slots[0].k_neural) continue;
                     if (dec_slots[0].sam_specs[fd].kind != ds41::stoch_sam::SamProposalKind::PureNeural) continue;
                     if (alt < 0 || alt == draft_toks[static_cast<size_t>(fd)]) continue;
+                    if (alt == ds41::kEosTokenId && stops_at_end(dec_slots[0])) continue; // nothing follows the end
                     bool dup = false;
                     for (int32_t g = 0; g < fc.num_forks; ++g) {
                         if (fc.j_star[g] == fd && fc.alt_tok[g] == alt) {
@@ -5644,6 +5661,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                             rem_rows);
                         if (flen >= 2 && planned_fork0_cont_toks[0] < 0) flen = 1;
                         if (flen >= 3 && planned_fork0_cont_toks[1] < 0) flen = 2;
+                    }
+                    if (stops_at_end(dec_slots[0])) {
+                        flen = 1 + ds41::draft_end::before_end(flen - 1, [&](int32_t j) { return planned_fork0_cont_toks[j]; });
                     }
                     // A continuation can extend past the primary branch.
                     flen = std::min(flen, r0.params.max_tokens - r0.generated - fd - 1);
