@@ -40,7 +40,7 @@ int main() {
     { // 2.
         SortedMemory m;
         const Result r = m.take(8 * kGib, 3500.0);
-        CHECK(r.state != State::kBroken);
+        CHECK(r.state != State::kBroken && !r.call_failed);
         CHECK(m.take(8 * kGib, 3500.0).state == State::kNotDone && m.held_bytes() > 0 == (r.state == State::kSorted)); // only once, and it changes nothing
         if (r.state != State::kSorted) { std::printf("2. cannot tell here (%s), run it again\n", r.why); return 3; }
         const size_t slab = 3 * kGib, held = m.held_bytes(), count = held / slab;
@@ -66,7 +66,7 @@ int main() {
         for (int go = 0; go < 3 && r.state != State::kSorted; ++go) { // taking what was just freed can last too long
             if (go > 0) std::this_thread::sleep_for(std::chrono::seconds(8));
             r = sort_free_memory(8 * kGib, 3500.0, Order::kTurns);
-            CHECK(r.state != State::kBroken);
+            CHECK(r.state != State::kBroken && !r.call_failed);
         }
         if (r.state != State::kSorted) { std::printf("3. cannot tell here (%s), run it again\n", r.why); return 3; }
         settle();
@@ -83,8 +83,9 @@ int main() {
     settle();
     { // 4. too little memory for it, and a limit that nobody can keep
         SortedMemory m, late;
-        CHECK(m.take(before, 3500.0).state == State::kNotDone && m.held_bytes() == 0);
-        CHECK(late.take(before - 20 * kGib, 0.0).state == State::kNotDone && late.held_bytes() == 0);
+        const Result full = m.take(before, 3500.0), slow = late.take(before - 20 * kGib, 0.0);
+        CHECK(full.state == State::kNotDone && !full.call_failed && m.held_bytes() == 0);
+        CHECK(slow.state == State::kNotDone && !slow.call_failed && late.held_bytes() == 0);
         void* p = nullptr;
         CHECK(m.malloc(&p, kGib) == cudaSuccess && late.malloc(&all[0], kGib) == cudaSuccess && m.not_exchanged() == 0);
         CHECK(cudaFree(p) == cudaSuccess && cudaFree(all[0]) == cudaSuccess);

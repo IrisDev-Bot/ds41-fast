@@ -91,7 +91,7 @@ public:
             }
             CUmemGenericAllocationHandle h = 0;
             const CUresult e = cuMemCreate(&h, page_sort::kPageBytes, &prop, 0);
-            if (e == CUDA_ERROR_OUT_OF_MEMORY) break;
+            if (e == CUDA_ERROR_OUT_OF_MEMORY) { failed_ = true; break; } // nine tenths are enough
             if (e != CUDA_SUCCESS) return no();
             handles_.push_back(h);
             if (cuMemMap(base_ + mapped_, page_sort::kPageBytes, 0, h, 0) != CUDA_SUCCESS) return no();

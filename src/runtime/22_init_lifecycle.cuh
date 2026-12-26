@@ -2716,9 +2716,8 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         strip_ctr_bytes + (prefill_stream ? tp2_guess_bytes() : 0ULL) + ds41::tp2::kPageBytes +
         ds41::router_pred::config_from_env(weights_->world_size()).extra_bytes();
     const uint64_t avail_mib = read_host_mem_available_mib_cqsp64();
-    // cudaMalloc takes whole pages for the slab of each layer.
-    const uint64_t whole_pages = is_mode_a && resident_slot_bytes % ds41::page_kinds::kPageBytes != 0ULL
-        ? ds41::tp2::kNumLayers * uint64_t{ds41::page_kinds::kPageBytes} : 0ULL;
+    // cudaMalloc takes whole pages for the slab of each layer. Always the full 80 MiB: small tables are not counted anywhere else.
+    const uint64_t whole_pages = is_mode_a ? ds41::tp2::kNumLayers * uint64_t{ds41::page_kinds::kPageBytes} : 0ULL;
 
     const uint32_t default_avg_cap = tp2_stage_a::resolve_offload_default_avg_cap(weights_->world_size());
     const char* env_cap_profile = std::getenv("DS41_TP2_CAP_PROFILE");
