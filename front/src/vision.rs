@@ -73,6 +73,12 @@ struct DecodePermit;
 /// Front end only: the images of one request alone need more than the budget. This number minus the MiB is the error code.
 const IMAGES_NEVER_FIT: i32 = -1_000_000;
 
+/// Do the pixels of these images fit into the budget at all? If not, the code for `never_fit_text`.
+pub fn pixels_can_fit<'a>(images: impl Iterator<Item = &'a PreparedImage>) -> Result<(), i32> {
+    let bytes: usize = images.map(|i| i.n_vit_h as usize * i.n_vit_w as usize * VISION_PATCH_DIM * 4).sum();
+    if bytes > MAX_OUTSTANDING_VISION_HOST_BYTES { Err(IMAGES_NEVER_FIT - bytes.div_ceil(1 << 20) as i32) } else { Ok(()) }
+}
+
 pub fn never_fit_text(rc: i32) -> Option<String> {
     let (need, cap) = (IMAGES_NEVER_FIT.saturating_sub(rc), MAX_OUTSTANDING_VISION_HOST_BYTES >> 20);
     (need > 0).then(|| format!("the images of this request that are not cached need {need} MiB, the server takes {cap} MiB at a time: send fewer or smaller ones"))
@@ -132,28 +138,9 @@ impl DecodeSemaphore {
                 *active += 1;
                 return Ok(());
             }
-            if let Some(dl) = deadline {
-                let now = std::time::Instant::now();
-                if now >= dl {
-                    return Err(DecodeWaitError::TimedOut);
-                }
-                let slice = dl
-                    .saturating_duration_since(now)
-                    .min(std::time::Duration::from_millis(50));
-                let (guard, timeout_res) = self
-                    .cv
-                    .wait_timeout(active, slice)
-                    .unwrap_or_else(|e| e.into_inner());
-                active = guard;
-                if timeout_res.timed_out() && std::time::Instant::now() >= dl {
-                    if *active < MAX_CONCURRENT_IMAGE_DECODES {
-                        self.cv.notify_all();
-                    }
-                    return Err(DecodeWaitError::TimedOut);
-                }
-            } else {
-                active = self.cv.wait(active).unwrap_or_else(|e| e.into_inner());
-            }
+            let slice = std::time::Duration::from_millis(50); // then look at the connection again
+            let slice = deadline.map_or(slice, |dl| dl.saturating_duration_since(std::time::Instant::now()).min(slice));
+            active = self.cv.wait_timeout(active, slice).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
 
@@ -166,11 +153,6 @@ impl DecodeSemaphore {
 }
 
 impl DecodePermit {
-    fn acquire() -> Self {
-        Self::acquire_until(None, &|| false)
-            .expect("unbounded DecodePermit::acquire cannot time out or disconnect")
-    }
-
     fn acquire_until(
         deadline: Option<std::time::Instant>,
         disconnected: &dyn Fn() -> bool,
@@ -330,24 +312,6 @@ impl PreparedImage {
         })
     }
 
-    /// Decode and preprocess a deferred image now.
-    fn materialize(&mut self) -> Result<(), String> {
-        if !self.patches_f32.is_empty() {
-            return Ok(());
-        }
-        let p = prepare_image_from_bytes(&self.raw)?;
-        if p.grid() != self.grid() {
-            return Err("image grid changed between decodes".to_string());
-        }
-        if p.patches_f32.is_empty() {
-            return Err("vision host memory budget exceeded".to_string());
-        }
-        self.patches_f32 = p.patches_f32;
-        self._host_reservation = p._host_reservation;
-        self.raw = Vec::new();
-        Ok(())
-    }
-
     /// Decode and preprocess a deferred image now, honouring an optional deadline and disconnect check.
     fn materialize_until(
         &mut self,
@@ -399,29 +363,35 @@ impl PreparedImage {
 }
 
 /// Resolve source bytes to an image: cached features, a deferred decode for an image of an earlier
-/// admitted request, or a full decode.
-pub fn resolve_image(raw: Vec<u8>, cache: &FeatureCache) -> Result<PreparedImage, String> {
+/// admitted request, or a full decode, unless the client is gone.
+pub fn resolve_image_until(raw: Vec<u8>, cache: &FeatureCache, disconnected: &dyn Fn() -> bool) -> Result<PreparedImage, String> {
+    let prepare = |raw: &[u8]| {
+        let permit = DecodePermit::acquire_until(None, disconnected).map_err(|_| "client disconnected".to_string())?;
+        prepare_image_from_bytes_with_permit(raw, permit)
+    };
     if !cache.is_active() {
-        return prepare_image_from_bytes(&raw);
+        return prepare(&raw);
     }
     let id = cache.source_id(&raw);
     match cache.lookup(&id) {
         Lookup::Hit(grid, f) => {
             debug_assert_eq!(f.bytes(), grid.span_tokens as u64 * FEATURE_DIM as u64 * 2);
+            // submit_resolving_with decodes the image as well if the engine is to compare the features.
             let keep = if cache.verify() { raw } else { Vec::new() };
-            let mut img = PreparedImage::from_grid(grid, id, Some(f), keep)?;
-            if cache.verify() {
-                img.materialize()?;
-            }
-            Ok(img)
+            PreparedImage::from_grid(grid, id, Some(f), keep)
         }
         Lookup::Known(grid) => PreparedImage::from_grid(grid, id, None, raw),
         Lookup::Unknown => {
-            let mut img = prepare_image_from_bytes(&raw)?;
+            let mut img = prepare(&raw)?;
             img.source_id = id;
             Ok(img)
         }
     }
+}
+
+#[cfg(test)]
+pub fn resolve_image(raw: Vec<u8>, cache: &FeatureCache) -> Result<PreparedImage, String> {
+    resolve_image_until(raw, cache, &|| false)
 }
 
 /// Patches for one encoder job (DS41_VISION_ASYNC=1) and the buffer for its rows.
@@ -586,6 +556,14 @@ pub fn submit_resolving_with<T>(
     mut encode: Option<&mut EncodeFn>,
     mut submit: impl FnMut(Vec<i32>, Vec<PreparedImage>) -> (i32, T, Vec<i32>, Vec<PreparedImage>),
 ) -> Result<T, SubmitResolveError> {
+    // DS41_VISION_CACHE_VERIFY: a cached image brings its pixels, too.
+    let compared = |i: &PreparedImage| i.features.is_some() && !i.raw.is_empty();
+    if images.iter().any(compared) {
+        pixels_can_fit(images.iter().filter(|i| !i.patches_f32.is_empty() || compared(i))).map_err(SubmitResolveError::Engine)?;
+        for img in images.iter_mut().filter(|i| compared(i)) {
+            img.materialize_until(deadline, disconnected)?;
+        }
+    }
     // Every failed attempt gets pixels for at least one more image.
     for _ in 0..=images.len() {
         for img in &mut images {
@@ -619,10 +597,9 @@ pub fn submit_resolving_with<T>(
         if rc != ffi::DS41_ERR_IMAGE_DATA {
             return Err(SubmitResolveError::Engine(rc));
         }
-        let held = images.iter().filter(|i| !i.patches_f32.is_empty() || i.result == ffi::DS41_IMAGE_NEEDED);
-        let bytes: usize = held.map(|i| i.n_vit_h as usize * i.n_vit_w as usize * VISION_PATCH_DIM * 4).sum();
-        if encode.is_none() && bytes > MAX_OUTSTANDING_VISION_HOST_BYTES {
-            return Err(SubmitResolveError::Engine(IMAGES_NEVER_FIT - bytes.div_ceil(1 << 20) as i32));
+        if encode.is_none() {
+            let held = images.iter().filter(|i| !i.patches_f32.is_empty() || i.result == ffi::DS41_IMAGE_NEEDED);
+            pixels_can_fit(held).map_err(SubmitResolveError::Engine)?;
         }
         // Another ask means that the reusable prefix shrank in between (the donor was evicted).
         let mut needed: Vec<_> = images.iter_mut().filter(|i| i.result == ffi::DS41_IMAGE_NEEDED).collect();
@@ -845,7 +822,7 @@ fn has_valid_png_or_jpeg_magic(raw: &[u8]) -> bool {
 }
 
 /// Decode raw PNG/JPEG bytes to RGB24 `(width, height, rgb_bytes)`.
-/// Production callers (`prepare_image_from_bytes`) hold a `DecodePermit` across decode + resize.
+/// Production callers hold a `DecodePermit` across decode + resize.
 pub fn decode_png_or_jpeg_rgb(raw: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     if raw.is_empty() {
         return Err("empty image data".to_string());
@@ -1112,9 +1089,9 @@ fn pack_patches_f32(rgb: &[u8], best_w: u32, best_h: u32, n_vit_h: u32, n_vit_w:
 }
 
 /// Full end-to-end preprocessing from raw PNG/JPEG bytes to `PreparedImage`.
+#[cfg(test)]
 pub fn prepare_image_from_bytes(raw: &[u8]) -> Result<PreparedImage, String> {
-    let decode_permit = DecodePermit::acquire();
-    prepare_image_from_bytes_with_permit(raw, decode_permit)
+    prepare_image_from_bytes_with_permit(raw, DecodePermit::acquire_until(None, &|| false).unwrap())
 }
 
 fn check_resolve_budget(
@@ -1242,6 +1219,10 @@ mod tests {
             .acquire_until(Some(Instant::now() + Duration::from_secs(5)), &|| true)
             .unwrap_err();
         assert!(matches!(err2, DecodeWaitError::Disconnected));
+        // Without a deadline as well, and also if the client goes away during the wait.
+        let t0 = Instant::now();
+        let err3 = sem.acquire_until(None, &|| t0.elapsed() > Duration::from_millis(80)).unwrap_err();
+        assert!(matches!(err3, DecodeWaitError::Disconnected));
 
         sem.release();
         assert!(sem
