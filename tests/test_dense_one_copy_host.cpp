@@ -44,6 +44,8 @@ void test_switch_and_names() {
         CHECK(!one::decide(world, false, nullptr).on && !one::decide(world, false, nullptr).note);
         CHECK(!one::decide(world, false, "1").on && one::decide(world, false, "1").note);
     }
+    CHECK(one::startup_settings(2, false) == ds41::STARTUP_SETTING_DENSE_RAW && one::startup_settings(2, true) == 0u);
+    for (const int world : {1, 3, 4}) CHECK(one::startup_settings(world, false) == 0u);
     for (const int world : {0, 3, 4}) {
         CHECK(!one::decide(world, true, nullptr).on && !one::decide(world, true, nullptr).note);
         CHECK(!one::decide(world, true, "1").on && one::decide(world, true, "1").note);

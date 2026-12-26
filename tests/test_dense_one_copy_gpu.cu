@@ -296,12 +296,19 @@ struct Model {
     const LayerWeights&      layer(int L) const { return layers[size_t(L)]; }
     const Ds41DsparkWeights& dspark() const { return draft; }
 };
-// The product's packer, which finds a difference in one block.
+// The product's packer, which gets one block with a wrong bit in the last raw byte.
 struct Broken final : one::Packer {
     int left; // so many blocks are good
     Broken(one::HostStore& s_, one::Unpacker& u, int good) : one::Packer(s_, u), left(good) {}
     bool packed(int L, z2b::Z2bMatrixKind k, uint64_t at, const z2b::Z2bView& v, const uint8_t* raw, cudaStream_t st) noexcept override {
-        return left-- != 0 && one::Packer::packed(L, k, at, v, raw, st);
+        if (left-- == 0) {
+            uint8_t* const last = const_cast<uint8_t*>(raw) + size_t(v.N) * v.K - 1u;
+            uint8_t        x    = 0u;
+            GPU(cudaMemcpyAsync(&x, last, 1u, cudaMemcpyDeviceToHost, st));
+            GPU(cudaStreamSynchronize(st));
+            GPU(cudaMemsetAsync(last, x ^ 1u, 1u, st));
+        }
+        return one::Packer::packed(L, k, at, v, raw, st);
     }
 };
 // One start of layers 0 and 1, from the loader's sink to the last raw matrix.
@@ -358,15 +365,16 @@ struct Start {
         const Matrix&        w = matrix(*of[L], k);
         const Fp8WeightView& v = view(m.layers[size_t(L)], k);
         const one::Packed&   p = u.matrix(L, k);
-        const uint8_t*       at = v.weight;
+        const uint8_t*       at = nullptr;
         if (v.packed_only) {
             for (int i = 0; i < p.n; ++i) if (!zb.holds(L, one::kMatrixKind[k], i == 1, p.block[size_t(i)].view)) return -1;
-            if (p.bytes() != w.hw.size() || at) return -1;
+            if (p.bytes() != w.hw.size() || one::is_set(v.weight)) return -1;
             GPU(u.need(L, one::group_of(k), s));
             u.launched(one::group_of(k), s);
             at = u.place(k);
-        } else if (p.n != 0 || !at || zb.holds_any(L, one::kMatrixKind[k])) {
-            return -1;
+        } else {
+            if (p.n != 0 || !one::is_set(v.weight) || zb.holds_any(L, one::kMatrixKind[k])) return -1;
+            at = v.weight;
         }
         Bytes got(w.hw.size());
         GPU(cudaStreamSynchronize(s));
@@ -413,6 +421,8 @@ void start(const Four& a, const Four& b) {
             ++packed;
             small += w.hw.size() + w.hs.size();
         }
+        const size_t blobs = t.zb.stats().z2b_bytes_total; // a half that is not needed leaves no hole
+        check(t.u.blobs.used() >= blobs && t.u.blobs.used() < blobs + 16u * 4096u, "the packed matrices do not lie one behind the other", k);
         check(t.raw == raw && t.packed == packed && t.ids.size() == 8u - packed && t.zb.stats().raw_bytes_total == small, "the counts are wrong", k);
         ++split;
         std::printf("start: two nodes, limit %.5f: %u matrices packed, %u raw\n", z.max_size_ratio, packed, 8u - packed);

@@ -139,7 +139,13 @@ public:
         return reinterpret_cast<void*>(base_ + used_);
     }
     void   keep() noexcept { used_ = (end_ + kAlign - 1u) / kAlign * kAlign; }
-    size_t bytes() const noexcept { return mapped_; }
+    // The piece at `p` is not needed, and neither is any behind it.
+    void   back_to(const void* p) noexcept {
+        const CUdeviceptr at = reinterpret_cast<CUdeviceptr>(p);
+        if (at >= base_ && at < base_ + used_) used_ = end_ = at - base_;
+    }
+    size_t bytes() const noexcept { return mapped_; } // memory, whole pages
+    size_t used() const noexcept { return used_; }
 
 private:
     static constexpr size_t kAlign = 4096u;
@@ -270,6 +276,10 @@ public:
         return cudaMalloc(&count_, sizeof(uint32_t));
     }
     void* room(int layer, size_t bytes) noexcept override { return gpu_.blobs.next(layer, bytes); }
+    void  dropped(int layer, z2b::Z2bMatrixKind kind, const void* blob) noexcept override {
+        gpu_.packed[static_cast<size_t>(layer)][static_cast<size_t>(kind_of(kind))] = {};
+        gpu_.blobs.back_to(blob);
+    }
 
     Raw raw(int layer, z2b::Z2bMatrixKind kind) const noexcept override {
         const auto* m = store_.find(layer, kind_of(kind));
@@ -315,7 +325,6 @@ inline cudaError_t place_rest(HostStore& store, Unpacker& gpu, std::vector<void*
         for (int k = 0; k < kKinds; ++k) {
             const auto* m = store.find(L, k);
             if (!m || !m->raw) continue;
-            gpu.packed[static_cast<size_t>(L)][static_cast<size_t>(k)] = {}; // the bridge took the first half back
             const uint64_t n = m->bytes();
             if (const cudaError_t st = place_raw(store, L, k, owned); st != cudaSuccess) return st;
             ids.push_back({L, k});

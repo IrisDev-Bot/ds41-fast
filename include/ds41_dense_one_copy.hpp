@@ -22,6 +22,7 @@
 
 #include "ds41_config.h"
 #include "ds41_pack.h"
+#include "ds41_startup_agree.hpp"
 #include "ds41_tp_layout.hpp"
 #include "ds41_vmm_loader.hpp"
 
@@ -64,6 +65,11 @@ inline constexpr Decision decide(int world_size, bool nvme_offload, const char* 
     if (!small) return {false, "applies to one and two nodes only"};
     if (!nvme_offload) return {false, "needs the experts on the drive"};
     return {true, nullptr};
+}
+
+// StartupAgreement::settings: a node with raw matrices has another speed and another number of experts in memory.
+inline constexpr uint32_t startup_settings(int world_size, bool on) noexcept {
+    return world_size == 2 && !on ? STARTUP_SETTING_DENSE_RAW : 0u;
 }
 
 // ---- The weight pointer --------------------------------------------------------------------------------------------

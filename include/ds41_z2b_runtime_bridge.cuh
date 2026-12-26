@@ -226,6 +226,8 @@ struct HostWeights {
     virtual Raw raw(int layer, Z2bMatrixKind kind) const noexcept = 0; // no weight: not one of them, skip it
     // GPU memory for the next packed block, null: take cudaMalloc. The block keeps it once packed() has returned true.
     virtual void* room(int layer, size_t bytes) noexcept = 0;
+    // The block at `blob`, the last one that was kept, is not needed: the other half of its matrix does not pack.
+    virtual void dropped(int layer, Z2bMatrixKind kind, const void* blob) noexcept = 0;
     // Called for each packed block after its check. `at`: its first byte in the raw matrix. `d_raw`: its raw bytes on the
     // GPU without gaps, until the call returns.
     virtual bool packed(int layer, Z2bMatrixKind kind, uint64_t at, const Z2bView& view, const uint8_t* d_raw, cudaStream_t stream) noexcept = 0;
@@ -631,7 +633,7 @@ struct RuntimeBridge {
             if (!blob.compressed || (src.h_weight && blob.bytes.size() >= wb)) {
                 stats_.skipped_ratio++;
                 // Prefill needs the matrix raw then, so decode reads it raw too. Never one half packed next to a raw matrix.
-                if (src.prefill_only) take_back(src.layer_id, src.kind);
+                if (src.prefill_only) take_back(src.layer_id, src.kind, *host);
                 continue;
             }
 
@@ -1047,9 +1049,12 @@ struct RuntimeBridge {
             if (st != cudaSuccess) return fail_dspark();
 
             Z2bBlob blob;
-            if (!encode_mxfp8(h_w.data(), h_s.data(), src.N, src.K, ScaleMode::Block32x32Raw8, enc_opts, blob)) {
-                return fail_dspark();
+            bool    enc_ok = false;
+            try {
+                enc_ok = encode_mxfp8(h_w.data(), h_s.data(), src.N, src.K, ScaleMode::Block32x32Raw8, enc_opts, blob);
+            } catch (...) { // no memory
             }
+            if (!enc_ok) return fail_dspark();
             if (!blob.compressed) continue;
 
             MatrixSlot slot{};
@@ -1118,7 +1123,7 @@ struct RuntimeBridge {
         int q_lora_rank,
         cudaStream_t stream,
         const Z2bRuntimeConfig& zcfg = Z2bRuntimeConfig::from_env()
-    ) noexcept {
+    ) noexcept try {
         if (!zcfg.enabled || !zcfg.dspark_enabled || !weights.has_dspark()) return false;
         const auto& dsp   = weights.dspark();
         const int R       = weights.rank();
@@ -1177,6 +1182,8 @@ struct RuntimeBridge {
             }
         }
         return init_dspark_from_sources(sources, dsp.num_layers, R, stream, zcfg);
+    } catch (...) { // no memory for the list, nothing is packed yet
+        return false;
     }
 
     bool try_launch_wo_b(
@@ -1612,13 +1619,14 @@ private:
         return nullptr;
     }
     // One block of a matrix does not pack, so the block before it is not needed either.
-    void take_back(int layer, Z2bMatrixKind kind) noexcept {
+    void take_back(int layer, Z2bMatrixKind kind, HostWeights& host) noexcept {
         MatrixSlot& s = const_cast<MatrixSlot&>(*slot_of(layer, kind));
         if (!s.valid()) return;
         const bool qb = kind == Z2bMatrixKind::WqB, oa = kind == Z2bMatrixKind::WoA, ob = kind == Z2bMatrixKind::WoB;
         --(qb ? stats_.encoded_wq_b : oa ? stats_.encoded_wo_a : ob ? stats_.encoded_wo_b : stats_.encoded_shared_w2);
         stats_.raw_bytes_total -= static_cast<size_t>(s.dev.hdr.N) * s.dev.hdr.K + raw_scale_byte_count(s.dev.hdr.N, s.dev.hdr.K, ScaleMode::Block32x32Raw8);
         stats_.z2b_bytes_total -= s.dev.bytes;
+        host.dropped(layer, kind, s.dev.d_blob);
         free_z2b_tensor(s.dev);
         s = MatrixSlot{};
     }
