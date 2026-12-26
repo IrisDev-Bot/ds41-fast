@@ -3505,7 +3505,6 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         if (sp_active) {
             return finish_sp_moe_rs();
         }
-        if (!force_prefill_kernels && !launch_gap_l2pf(l2pf_windows::kGapExperts, layer_id, M, err_out)) return false;
         arm_next_layer_wait_l2pf(lpt_dmr_1w_armed ? p38a::Direct :
             ((use_lpt_wormhole_2w || use_mesh3_2wave || use_wormhole_w2) ? p38a::Waves : 0u));
         if (use_lpt_wormhole_2w || use_mesh3_2wave) {

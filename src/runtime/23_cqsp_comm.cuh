@@ -811,9 +811,7 @@ bool Ds41Tp4Runtime::launch_gap_l2pf(unsigned bit, int layer_id, int M, std::str
     };
     lw_pf::Span s[3];
     if (bit == lw_pf::kGapAttn) {
-        // Neither chunks spread over the nodes nor prefill kernels come here.
-        s[0] = router_gate_span(weights_->layer(layer_id), M,
-                                ds41::tp3_rank2::router_pass(tp3_router_rank2_rows_, M, false, false, vis_chunk_active_));
+        s[0] = router_gate_span(weights_->layer(layer_id), M, /*rank2_routes=*/false); // that is for three nodes
     } else if (const int next = layer_id + 1; next >= cfg_.end_layer) {
         if (mhc_side_decode_scope_) s[0] = l2pf_head_span_; // set by the decode segment that runs now
     } else if (weights_->has_layer(next) && !is_engram_layer(next)) {
