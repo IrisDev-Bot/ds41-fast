@@ -122,7 +122,7 @@ DS41_VERBS=rocep1s0f0:3,roceP2p1s0f0:3                  # device:GID index
 - **`DS41_HOSTS`** are SSH names. The Spark that you start from needs SSH without a password to both, also to itself.
 - **`DS41_PEERS`** is for the handshake and control messages. Use the addresses of the cable; those of the management network work too. All model data goes over the devices in `DS41_VERBS`. Pictures do too, unless you switch that off (`DS41_TP2_VISION_ROCE=0`) or the two GPUs cannot use the cable directly; then they go to these addresses.
 
-A start takes 75&nbsp;s. The first start takes longer, because it also compares the Engram tables with their checksums. The logs are `~/.cache/ds41-fast-cluster/rank<r>.log` on each Spark. After a good start both end with `READY engine='ds41-fast-sm121a-v0.6-tp2'` and have the same `residency_digest`. To stop, run `scripts/cluster_stop.sh --config cluster.conf`.
+A start takes about 46&nbsp;s. The first start takes longer, because it also compares the Engram tables with their checksums. The logs are `~/.cache/ds41-fast-cluster/rank<r>.log` on each Spark. After a good start both end with `READY engine='ds41-fast-sm121a-v0.6-tp2'` and have the same `residency_digest`. To stop, run `scripts/cluster_stop.sh --config cluster.conf`.
 
 The server listens on `127.0.0.1:8199` of rank 0 only and has no authentication. To use it from another computer, forward the port: `ssh -N -L 8199:127.0.0.1:8199 spark-01`.
 
@@ -179,7 +179,7 @@ Low reasoning effort, suite `19827fe1b246`. The SparkIndex was calculated with t
 - **Speed depends on the text.** A new topic needs other experts, so answers get slower for a while. Many requests on different topics compete for the same places in RAM. The slower drive of the two sets the pace.
 - **Memory is tight.** Below 3,072&nbsp;MiB of free memory on either Spark the engine is stopped, so that the machine does not hang (`WATCHDOG_KILL` in the log). A long prompt or an image that does not fit gets HTTP 503; send it again when others are done.
 - **A drive or a cable that fails** ends the running requests, and the cluster needs a [new start](running.md#after-an-error-that-stops-the-engine).
-- **Not available:** `DS41_VISION_TP` and `--shard-vision` (four Sparks), and `DS41_L20_CKPT` (three or four).
+- **Not available:** `DS41_VISION_TP` and `--shard-vision` (four Sparks), and `DS41_C1_GPU_PIPELINE` together with `DS41_OFFLOAD_EMBED=1`. `DS41_L20_CKPT=1` can be switched on, but it has not been tested on two Sparks.
 
 More: [known limits of v0.19.0](one-and-two-sparks-details.md#known-limits).
 
@@ -225,7 +225,7 @@ The next ones make the engine faster. None of them changes the output, and `0` t
 | `DS41_TP2_PROMO_STREAM` | `1` | Missing experts are copied to RAM while the model already runs on |
 | `DS41_TP2_COLD_BESIDE` | `1` | Experts from the SSD are computed beside the ones in RAM |
 | `DS41_TP2_DECODE_STREAM` | `1` | Faster kernels for the experts of a decode step |
-| `DS41_STREAM_PRICES` | `1` | One request at temperature 0: draft length from measured step times |
+| `DS41_STREAM_PRICES` | `1` | One request: draft length from measured step times |
 | `DS41_C1_PLD_MAX_K` | `8` | Up to eight tokens per step when an answer copies a long passage; `0` stops at five |
 | `DS41_TP2_DYNAMIC_K` | `1` | Shorter drafts when many experts are missing |
 | `DS41_TP2_DEAD_ROWS_TAU` | adaptive | Drops drafts that are unlikely to be used; a number from `0` to `0.99` fixes the limit |

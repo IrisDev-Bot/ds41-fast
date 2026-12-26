@@ -8,12 +8,16 @@ Faster answers on one, two and three Sparks, no more long pauses on three, and m
 
 Measured at 2,200&nbsp;MHz, each change alone, so do not add them up. All are on by default unless noted. [Every setting](docs/tuning.md).
 
+**Every number of Sparks**
+
+- **Shorter start:** about 55 instead of 98&nbsp;s on one Spark and 46 instead of 75&nbsp;s on two. The checksums of the weights now use the processor's own instructions for them. The same files are checked.
+
 **One Spark**
 
 - **Large matrices kept once, packed (`DS41_DENSE_ONE_COPY`):** a step takes 2.2% less time on prose and about 1.5% on code. Two Sparks: 1.1 to 1.6% on prose, and the first token of prompts from 32K comes about 1% later.
-- **Better reads from the SSD (`DS41_OFFLOAD_ALIGNED_READS`):** a step takes 1.5% less time on prose, 3% on code and with four chats. Two Sparks: about 0.7% on prose and 0.9% on code.
+- **Better reads from the SSD (`DS41_OFFLOAD_ALIGNED_READS`):** a step takes 1.5% less time on prose, 3% on code and with four chats. Two Sparks: about 0.6%.
 - **Better plan for drafts (`DS41_SAMPLED_STREAM_PLAN`):** prose +2.0% with a temperature above 0. Two Sparks: +1.5%.
-- **Better choice of second drafts (`DS41_SAMPLED_SIBLING`):** prose +2.4% at temperature 0.7.
+- **Better choice of second drafts (`DS41_SAMPLED_SIBLING`):** prose +2.4% at temperature 0.7. Two Sparks: +2.3%.
 - **Work that starts earlier (`DS41_ATTN_L2PF_LATE_JOIN`, `DS41_OFFLOAD_ROUTER_PRED_FIRST`):** 1.0% and 0.6% less time per step on prose.
 - **Weights read ahead (`DS41_TP2_STREAM_L2PF`, `DS41_GAP_L2PF`):** 0.7% less time per step on prose. Two Sparks: 0.5% from the first of them.
 - **No work behind the end of an answer:** about 155&nbsp;ms less per answer, 5% of a short tool call. Two Sparks: 25&nbsp;ms, 3%.
@@ -42,6 +46,8 @@ Measured at 2,200&nbsp;MHz, each change alone, so do not add them up. All are on
 
 - **Three Sparks:** running chats no longer pause for the management network when a conversation is evicted, the context memory grows or a picture arrives. With `DS41_PEERS` on Wi-Fi, 7 of 8 rounds of four staggered 15K prompts had a pause above 1.6&nbsp;s with v0.19.0, and none of 8 with v0.20.0. [More](docs/tp3.md).
 - **Three and four Sparks, a long prompt that never started:** while short prompts kept coming next to running answers, a prompt from about 17,000 tokens on (25,000 on three Sparks) could wait without end. Now at most three rounds of short prompts run between two turns of long ones. In v0.12.0 to v0.19.0, on three Sparks since v0.16.0.
+- **Three and four Sparks, not enough free memory:** the start says so before it loads anything. If only the larger prompt chunks do not fit, it uses smaller ones and logs a warning.
+- **An interrupted start** no longer blocks the next one while it reads new Engram files.
 - **A drive that hangs:** a read that never comes back while the server stops can no longer write into memory that was already freed. Very unlikely, and also in v0.19.0.
 - **One Spark, memory runs out while a draft is prepared:** the engine now always stops with a final error, as the server already did. Before, a program that calls the library itself could try the step again and get other tokens.
 - **Turning thinking off:** `"thinking": {"type": "disabled"}` and `chat_template_kwargs: {"thinking_mode": "chat"}` now work in chat completions. Before, they were ignored.
@@ -54,6 +60,8 @@ Measured at 2,200&nbsp;MHz, each change alone, so do not add them up. All are on
 
 - Packs stay valid.
 - The startup protocol goes from 22 to **25**: update `ds41-serve` and `libds41_fast.so` together on all Sparks.
+- The number of the C interface goes from 3 to **4**, so a library and a server of different releases refuse each other.
+- With `DS41_JSON_SCHEMA=1`, a JSON schema cannot continue a text (`"wo_eos": true`) or answer a `task`: HTTP `400`. Before, the JSON could be broken.
 - Programs that use the C interface: grammar hooks now need `DS41_JSON_SCHEMA=1` on every Spark when the engine starts (`DS41_REDRAW_TEST=1` switches their buffers on too). Without it `DS41_CAP_GRAMMAR_MASK` is not set.
 
 ## v0.19.0 — 2026-12-25

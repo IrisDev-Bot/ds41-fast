@@ -748,6 +748,7 @@ void test_sampled_stream_plan() {
                 const auto prices = base.for_step(0.06, 1, 1, false);
                 const bool sampled_plan = prices.stream_prices;
                 CHECK(sampled_plan == on);
+                // Corrected here at both sizes, also where the engine does not (two nodes from 0.95 on): the text may never depend on it.
                 if (sampled_plan) budget::blend_tree_probs(5, 1.0f, conf, p, q, r, arm == 2);
                 ds41::routing::Planner planner{};
                 planner.prepare(5, p, q, r, ds41::joint_survival::Model{});
@@ -813,9 +814,13 @@ void test_sampled_sibling() {
     unsetenv("DS41_SAMPLED_SIBLING");
     for (const int w : {1, 2}) {
         CHECK(!config(w, "0").sampled_sibling && config(w, "1").sampled_sibling);
-        CHECK(config(w, nullptr).digest_u64() == config(w, w == 1 ? "1" : "0").digest_u64()); // on by default with one node
+        CHECK(config(w, nullptr).digest_u64() == config(w, "1").digest_u64()); // on by default
         CHECK(config(w, "0").digest_u64() != config(w, "1").digest_u64()); // both nodes must agree at the start
         CHECK(config(w, "1").for_step(0.06, 1, 1, false).sampled_sibling);
+        for (const float t : {0.1f, 0.7f, 0.94f, 0.95f, 1.0f, 1.5f}) { // two nodes: not at 0.95 and above
+            CHECK(config(w, nullptr).for_step(0.06, 1, 1, false).corrects_sibling(t) == (w == 1 || t < 0.95f));
+            CHECK(!config(w, "0").for_step(0.06, 1, 1, false).corrects_sibling(t));
+        }
         setenv("DS41_SAMPLED_STREAM_PLAN", "0", 1); // part of that plan
         CHECK(!config(w, "1").sampled_sibling && config(w, "1").digest_u64() == config(w, nullptr).digest_u64());
         unsetenv("DS41_SAMPLED_STREAM_PLAN");
@@ -876,7 +881,7 @@ void test_sampled_sibling() {
         budget::blend_tree_probs(8, temp, conf, c1, c2, nullptr, true);
         for (int j = 0; j < 8; ++j) CHECK(c1[j] == b1[j] && c2[j] == b2[j]);
     }
-    CHECK(read_text_file("src/engine/12_step_tp4.cuh").find("step_tree_cost_v2.sampled_sibling);") != std::string::npos);
+    CHECK(read_text_file("src/engine/12_step_tp4.cuh").find("step_tree_cost_v2.corrects_sibling(r0_mut.params.temperature));") != std::string::npos);
 }
 
 void test_k0_probe() {

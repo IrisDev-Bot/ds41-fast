@@ -4,7 +4,7 @@ use crate::tokenizer1214::BpeTokenizer1214;
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::sync::{Arc, OnceLock};
 
-pub const DS41_ABI_VERSION: u32 = 3;
+pub const DS41_ABI_VERSION: u32 = 4;
 
 /// `library`: its ABI version, if it got far enough to report one.
 pub fn abi_mismatch(library: Option<u32>) -> String {
@@ -1140,6 +1140,29 @@ impl LoadedEngine {
             let p = dlsym(self.lib, c"ds41_mock_vision_async".as_ptr());
             assert!(!p.is_null(), "not the mock library");
             std::mem::transmute::<*mut c_void, FnMock>(p)(self.eng, set)
+        }
+    }
+
+    /// Hook of the mock library: the next `steps` steps work, all later ones do nothing until the next call
+    /// (`u32::MAX` = no limit). So a job or an answer stays as it is until the test lets it go on.
+    #[cfg(test)]
+    pub fn mock_steps(&self, steps: u32) {
+        type FnMock = unsafe extern "C" fn(*mut c_void, u32) -> i32;
+        unsafe {
+            let p = dlsym(self.lib, c"ds41_mock_steps".as_ptr());
+            assert!(!p.is_null(), "not the mock library");
+            assert_eq!(std::mem::transmute::<*mut c_void, FnMock>(p)(self.eng, steps), DS41_OK);
+        }
+    }
+
+    /// Hook of the mock library: how many scorings have stood still so far (`mock_steps(0)`).
+    #[cfg(test)]
+    pub fn mock_scorings(&self) -> u32 {
+        type FnMock = unsafe extern "C" fn(*mut c_void) -> u32;
+        unsafe {
+            let p = dlsym(self.lib, c"ds41_mock_scorings".as_ptr());
+            assert!(!p.is_null(), "not the mock library");
+            std::mem::transmute::<*mut c_void, FnMock>(p)(self.eng)
         }
     }
 

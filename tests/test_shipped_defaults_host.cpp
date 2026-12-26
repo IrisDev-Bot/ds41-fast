@@ -10,7 +10,8 @@
 //   1. The default itself. Where a parser is visible to a host build, it is called with the
 //      variable unset. Where it sits in a CUDA translation unit or in Rust, the source text that
 //      sets the default is pinned instead, so that changing it fails here.
-//   2. The table in docs/tuning.md ("Shipped defaults") lists the same rows with the same values.
+//   2. The table in docs/tuning.md ("Shipped defaults") lists the same rows with the same values, and every table row in
+//      docs/ has as many cells as its header.
 //   3. Every DS41_* variable whose name looks like a test switch is in the table, and
 //      scripts/cluster.conf.example sets none of them and switches no kOn feature off.
 //
@@ -504,10 +505,12 @@ std::vector<Row> table() {
         {"DS41_TP2_STREAM_L2PF", "1", kOn, {}, "include/ds41_tp2_split_moe.cuh", "inline constexpr bool kTp2StreamL2pfDefault = true;"},
         {"DS41_TP2_PREFILL_LAYER_MAJOR", "0", kOptIn, {}, "include/ds41_tp2_prefill_wave_lm.cuh",
          "std::getenv(\"DS41_TP2_PREFILL_LAYER_MAJOR\"), false)"},
+        {"DS41_STREAM_PRICES", "1", kOn, {}, "include/ds41_c1_tree_cost_v2.hpp",
+         "parse_bool(\"DS41_STREAM_PRICES\", true)"},
         {"DS41_SAMPLED_STREAM_PLAN", "1", kOn, {}, "include/ds41_c1_tree_cost_v2.hpp",
          "parse_bool(\"DS41_SAMPLED_STREAM_PLAN\", true)"},
         {"DS41_SAMPLED_SIBLING", "1", kOn, {}, "include/ds41_c1_tree_cost_v2.hpp",
-         "parse_bool(\"DS41_SAMPLED_SIBLING\", world == 1)"}, // off at two nodes
+         "parse_bool(\"DS41_SAMPLED_SIBLING\", true)"},
         {"DS41_TP2_C1_PLANNER_DEPTH", "1", kOn, [] {
              // On at two nodes only.
              return b(ds41::tp2::c1_planner_depth_from_env(2) && !ds41::tp2::c1_planner_depth_from_env(1)); }},
@@ -643,11 +646,47 @@ void check_docs(const std::vector<Row>& rows) {
     std::string line;
     std::smatch m;
     while (std::getline(in, line)) {
+        const bool other = line.empty() || line.rfind("<!--", 0) == 0 || line.rfind("| Variable |", 0) == 0 || line.rfind("| :--", 0) == 0;
         if (std::regex_match(line, m, row)) docs.insert(m[1].str() + " = " + m[2].str() + " (" + m[3].str() + ")");
+        else if (!other) fail("docs/tuning.md, not a row of the shipped defaults: " + line.substr(0, 80));
     }
     for (const auto& r : rows) code.insert(std::string(r.name) + " = " + r.value + " (" + kKindName[r.kind] + ")");
     for (const auto& s : code) if (!docs.count(s)) fail("docs/tuning.md misses: " + s);
     for (const auto& s : docs) if (!code.count(s)) fail("only in docs/tuning.md: " + s);
+}
+
+// Every row of a table needs as many cells as the header, or GitHub shows it in the wrong columns. The tables here have a
+// bar at both ends.
+void check_doc_tables() {
+    const auto cells = [](const std::string& s) { // -1: no bar at one of the ends
+        long bars = 0;
+        bool last = false;
+        for (size_t i = 0; i < s.size(); ++i) {
+            last = s[i] == '|' && (i == 0 || s[i - 1] != '\\');
+            if (last) ++bars;
+        }
+        return !s.empty() && s[0] == '|' && last ? bars - 1 : -1L;
+    };
+    const std::regex separator(R"(^\|?[ :|-]*-[ :|-]*\|[ :|-]*$)");
+    for (const auto& e : std::filesystem::directory_iterator("docs")) {
+        if (e.path().extension() != ".md") continue;
+        std::istringstream in(slurp(e.path().string()));
+        std::string line, before;
+        long header = 0; // cells of this table, 0 outside of one
+        bool code = false;
+        for (int n = 1; std::getline(in, line); ++n) {
+            line.erase(0, line.find_first_not_of(" \t"));
+            line.erase(line.find_last_not_of(" \t\r") + 1);
+            if (line.rfind("```", 0) == 0) code = !code;
+            if (code || line.empty() || line[0] == '<') header = 0;
+            else if (header == 0 && std::regex_match(line, separator)) header = cells(before);
+            if (header != 0 && (header < 0 || cells(line) != header)) {
+                fail(e.path().string() + ":" + std::to_string(n) + " has other cells than the header: " + line.substr(0, 60));
+                header = std::max(header, 0L);
+            }
+            before = line;
+        }
+    }
 }
 
 void check_unlisted_test_switches(const std::vector<Row>& rows) {
@@ -716,7 +755,7 @@ static void check_step_times() {
     const auto digest = [](int world) {
         return Tree::from_env(world <= 2 ? price::offload_scale_from_env(world) : price::from_env(world), world).digest_u64();
     };
-    const uint64_t want[] = {0xd285745671d13800ULL, 0x16fcda41d40ab98cULL, 0x6db4e0e01c3631aaULL, 0xa7e8257f75ec951fULL};
+    const uint64_t want[] = {0xd285745671d13800ULL, 0xb6393dee96f676c0ULL, 0x6db4e0e01c3631aaULL, 0xa7e8257f75ec951fULL};
     for (int world = 1; world <= 4; ++world) {
         if (digest(world) != want[world - 1]) fail("other step times of one stream at " + std::to_string(world) + " nodes");
     }
@@ -728,6 +767,7 @@ int main() {
     check_defaults(rows); // clears the environment
     check_step_times();
     check_docs(rows);
+    check_doc_tables();
     check_unlisted_test_switches(rows);
     check_recipe(rows);
     if (g_fail) return 1;

@@ -714,7 +714,7 @@ void test_three_rank_stream_prices() {
         for (const int live : {1, 5}) assert(c.for_step(-1.0, live, 1, greedy).digest_u64() == c.digest_u64());
     }
     // Fingerprints from before the change: one and two ranks with offload, and four. Without DS41_SAMPLED_SIBLING, which is
-    // newer and on by default at one rank.
+    // newer and on by default at one and two ranks.
     setenv("DS41_SAMPLED_SIBLING", "0", 1);
     assert(TreeCostV2Config::from_env(tp3::offload_scale_from_env(1), 1).digest_u64() == 0x3b6e60031dad9eccULL);
     assert(TreeCostV2Config::from_env(tp3::offload_scale_from_env(2), 2).digest_u64() == 0x16fcda41d40ab98cULL);

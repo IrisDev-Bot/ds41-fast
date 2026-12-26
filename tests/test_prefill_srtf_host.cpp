@@ -551,6 +551,15 @@ static void test_long_chunks() {
     for (const int world : {1, 3, 4}) CHECK(ds41::prefill_long_rows("1", world, C) == 0 && ds41::prefill_long_rows(nullptr, world, C) == 0);
 }
 
+// What a start still takes decides between chunks of 16,384 and 8,192 rows.
+static void test_start_memory() {
+    constexpr int32_t C = 16384;
+    for (const int world : {1, 2, 3, 4}) CHECK(ds41::chunk_start_mib(world, C) >= ds41::chunk_start_mib(world, 8192) + 1700);
+    CHECK(ds41::chunk_start_mib(1, C) == 4651 && ds41::chunk_start_mib(2, C) == 3586); // as before: the rest is checked elsewhere
+    // Three and four nodes: at least the sum of the known buffers.
+    CHECK(ds41::chunk_start_mib(3, C) >= 5710 && ds41::chunk_start_mib(4, C) >= 5377);
+}
+
 // Longer chunks need the shipped value of the settings that they rest on.
 static void test_long_chunk_settings() {
     for (const auto& s : ds41::kLongChunkSettings) unsetenv(s.name);
@@ -667,6 +676,7 @@ static void test_held_long_prompt() {
 
 int main() {
     test_env();
+    test_start_memory();
     test_long_chunk_settings();
     test_held_long_prompt();
     test_even_chunks();

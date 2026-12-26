@@ -158,7 +158,7 @@ void not_given_back() noexcept;
 // sorted, device_malloc() is a plain cudaMalloc. The GPU has to be idle, and no other thread may take device memory. False: do
 // not start.
 bool hold_free(uint64_t keep_free_mib, int rank) noexcept;
-// False: no memory, or do not start. After hold_free() also if less than keep_free_mib would stay free.
+// False: the driver has no memory, or do not start. How much stays free is for the caller to count.
 bool device_malloc(void** p, size_t bytes) noexcept;
 int  sorted_mallocs() noexcept; // since hold_free(): how many came right after enough pages of one kind went back
 bool one_kind() noexcept;       // hold_free() found practically no pages of the other kind and holds nothing

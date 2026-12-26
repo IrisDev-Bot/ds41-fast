@@ -42,7 +42,8 @@ case "$script" in
 esac
 """
 
-# Linux tools that the pre-flight needs, so that it also runs on macOS. sha256sum records what it reads.
+# Linux tools that the pre-flight needs, so that it also runs on macOS. sha256sum records what it reads,
+# and with LAUNCHED it writes that file for rank 1 meanwhile.
 # With FAKE_PROC, awk reads the files of that directory instead of those in /proc.
 STUBS = {
     "awk": """#!/bin/bash
@@ -70,6 +71,10 @@ import hashlib, os, sys
 for name in sys.argv[1:]:
     with open(os.environ["SHA_LOG"], "a") as log:
         log.write(name + "\\n")
+        try: os.fstat(9), log.write("locked\\n")
+        except OSError: pass
+    if os.environ.get("LAUNCHED") and name.endswith("rank1.bin"):
+        with open(os.environ["LAUNCHED"], "w") as pid_file: pid_file.write("x\\n")
     print(hashlib.sha256(open(name, "rb").read()).hexdigest() + "  " + name)
 """,
 }
@@ -115,8 +120,8 @@ class EngramShaTests(unittest.TestCase):
     def table(self, layer, rank):
         return self.pack / f"engram_L{layer}_rank{rank}.bin"
 
-    def start(self, **settings):
-        """Runs the pre-flight. Returns {rank: error} and the Engram tables that were read."""
+    def preflight(self, **settings):
+        """Runs the pre-flight. Returns {rank: error}."""
         log = self.work / "sha.log"
         log.write_text("")
         env = {k: v for k, v in os.environ.items() if not k.startswith("DS41_")}
@@ -124,16 +129,35 @@ class EngramShaTests(unittest.TestCase):
                    DS41_HOSTS=" ".join(f"node{rank}" for rank in range(self.world)),
                    DS41_PEERS=",".join(f"10.0.0.{rank + 1}:29610" for rank in range(self.world)),
                    DS41_PACK_DIR=str(self.pack), DS41_RUN_DIR=str(self.work / "run"), DS41_PREBOOT_COMPACT="0",
-                   DS41_SERVE_BIN="/bin/bash", DS41_LIB="/bin/bash", DS41_MIN_FREE_MIB="9999999999", **settings)
+                   DS41_SERVE_BIN="/bin/bash", DS41_LIB="/bin/bash", **{"DS41_MIN_FREE_MIB": "9999999999", **settings})
         result = subprocess.run(["bash", START], cwd=self.work, env=env, capture_output=True, text=True, timeout=60)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("nothing started", result.stderr)
         self.warnings = re.findall(r"^rank \d .*?: WARN (.*)$", result.stderr, re.M)
-        errors = {int(rank): text for rank, text in re.findall(r"^rank (\d) .*?: FAIL \S+: (.*)$", result.stderr, re.M)}
-        self.assertEqual(sorted(errors), list(range(self.world)), result.stderr)
+        return {int(rank): text for rank, text in re.findall(r"^rank (\d) .*?: FAIL \S+: (.*)$", result.stderr, re.M)}
+
+    def start(self, **settings):
+        """Returns {rank: error} and the Engram tables that were read."""
+        errors = self.preflight(**settings)
+        self.assertEqual(sorted(errors), list(range(self.world)))
+        log = self.work / "sha.log"
         # The memory floor comes after the Engram check: whoever reaches it has passed.
         return ({rank: text for rank, text in errors.items() if "hard floor" not in text},
                 sorted(name for name in log.read_text().split() if name.startswith("engram_")))
+
+    def test_the_pack_has_to_fit(self):
+        """Three and four nodes load the whole pack. A node without room for it says so before anything starts."""
+        (self.work / "proc").mkdir()
+        (self.work / "proc/meminfo").write_text(f"MemAvailable: {102400 * 1024} kB\n")
+        for world, rest in ((3, 6000), (4, 3000)):
+            with self.subTest(world=world):
+                self.make_pack(world)
+                fits = 102400 - rest - 3072
+                for rank in range(world):  # sparse files: the last node has 1 MiB too much, the first ones just fit
+                    os.truncate(self.pack / f"rank{rank}.ds41", (fits + (rank == world - 1)) << 20)
+                errors = self.preflight(FAKE_PROC=str(self.work / "proc"), DS41_MIN_FREE_MIB="3072", DS41_VERIFY_ENGRAM="0")
+                self.assertEqual(list(errors), [world - 1])
+                self.assertIn(f"the pack takes {fits + 1} MiB", errors[world - 1])
 
     def test_watermark_boost_only_warns(self):
         """Linux hides memory while a zone has a watermark boost. The pre-flight says so and goes on, whatever /proc holds."""
@@ -169,6 +193,8 @@ class EngramShaTests(unittest.TestCase):
                 self.make_pack(world, indent)
                 every = sorted(self.table(layer, rank).name for layer in (1, 14) for rank in range(world))
                 self.assertEqual(self.start(), ({}, every))
+                # Reading takes minutes. An interrupted start must not keep the lock of the node (descriptor 9) for so long.
+                self.assertNotIn("locked", (self.work / "sha.log").read_text())
                 self.assertEqual(self.start(), ({}, []))
                 table = self.table(14, 1)
                 os.utime(table, ns=(1, 1))
@@ -182,6 +208,13 @@ class EngramShaTests(unittest.TestCase):
                     errors, read = self.start()
                     self.assertEqual((list(errors), read), ([1], [table.name]))
                     self.assertIn("does not match", errors[1])
+
+    def test_launch_while_tables_are_read(self):
+        """Another start may launch in these minutes. The pre-flight then ends before it compacts the memory of a running server."""
+        self.make_pack(3)
+        errors, _ = self.start(LAUNCHED=str(self.work / "run" / "rank1.pid"))
+        self.assertEqual(list(errors), [1])
+        self.assertIn("malformed pid file", errors[1])  # as good as a running rank, which needs /proc
 
     def test_swapped_tables_are_named(self):
         for world in (4, 3):
@@ -729,7 +762,11 @@ class LauncherTests(unittest.TestCase):
         start_src = START.read_text()
         self.assertIn('\'"$REMOTE_LIB"\'', start_src)
         self.assertNotIn("/tmp/ds41_cluster_rank", start_src)
-        self.assertEqual(start_src.count("make_run_dir\nacquire_rank_lock"), 2)
+        self.assertEqual(start_src.count("make_run_dir\nacquire_rank_lock"), 1)
+        self.assertEqual(start_src.count("make_run_dir\nlock_idle_rank"), 1)
+        # The pre-flight gives the lock back while it reads the Engram files. It takes it and looks again before it compacts memory.
+        self.assertIn("lock_idle_rank() {\n  acquire_rank_lock\n  for f in \"$PID_FILE\" \"$WD_FILE\"; do\n", start_src)
+        self.assertIn("\nexec 9>&-\ncheck_engram\nlock_idle_rank\nCOMPACT_STATUS=", start_src)
 
         stop_src = STOP.read_text()
         self.assertIn('\'"$REMOTE_LIB"\'', stop_src)

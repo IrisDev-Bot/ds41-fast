@@ -50,7 +50,7 @@ struct Ds41Tp4Runtime::DenseRaw {
     // Right in front of every launch that reads raw weights. Prefill does that in each layer. A decode step only does if a
     // packed kernel does not take its rows, which is right, but slow.
     cudaError_t need(cudaStream_t stream) {
-        if (!rt_.dense_one_ || stream_) return cudaSuccess; // all raw, or the pointers are set already
+        if (!rt_.dense_one_ || rt_.dense_one_->gpu.bytes() == 0u || stream_) return cudaSuccess; // all raw, or the pointers are set already
         // The middle of a long prompt is not marked as prefill, but it has more rows than any decode step.
         if (!rt_.forward_is_prefill_ && rows_ <= kDecodeGraphMaxM && rt_.dense_one_->in_decode++ == 0u) {
             std::fprintf(stderr, "[ds41_dense] a decode step of %d rows unpacks %s of layer %d\n", rows_,
@@ -130,8 +130,8 @@ bool Ds41Tp4Runtime::init_dense_one_copy(std::string* err_out) {
     d.unseen.lists            = one::cpu_list_mib();
     if (!check_cuda(d.gpu.init(layout), "dense buffer", err_out)) return false;
 
-    one::Packer packer(*d.store, d.gpu);
-    if (!check_cuda(packer.init(), "dense check", err_out)) return false;
+    auto packer = std::make_unique<one::Packer>(*d.store, d.gpu);
+    if (!check_cuda(packer->init(), "dense check", err_out)) return false;
 
     auto zcfg = ds41::z2b::Z2bRuntimeConfig::from_env(min_free_ram_mib_);
     zcfg.dspark_enabled = zcfg.dspark_enabled && ds41::tp2_budget::env_z2b_mxfp8_for_world(weights_->world_size());
@@ -139,19 +139,26 @@ bool Ds41Tp4Runtime::init_dense_one_copy(std::string* err_out) {
     zcfg.selective = false;
     auto zb = std::make_unique<ds41::z2b::RuntimeBridge>();
     const bool some  = zb->init_from_runtime_weights(*weights_, cfg_, kHiddenSize, kIndexHeads * kIndexHeadDim, kQLoraRank,
-                                                     [](int L) noexcept { return is_index_source_layer(L); }, stream_, zcfg, &packer);
+                                                     [](int L) noexcept { return is_index_source_layer(L); }, stream_, zcfg, packer.get());
+    // Nothing is freed any more, because that could wait forever for the GPU. The process ends.
+    auto stuck = [&](const char* why) {
+        mark_teardown_quarantined();
+        (void)zb.release();
+        (void)packer.release();
+        return fail(why);
+    };
     d.gpu.blobs.give_back_rest();
-    if (!ds41::page_kinds::give_back_rest() || d.gpu.blobs.lost()) return fail("memory could not be given back");
+    if (d.gpu.blobs.lost()) ds41::page_kinds::not_given_back(); // the destructor that would say so does not run then
+    if (!ds41::page_kinds::give_back_rest()) return stuck("memory could not be given back");
     const auto stats = zb->stats();
     if (d.gpu.blobs.sorted() != 0u) {
         std::fprintf(stderr, "[ds41_memory] rank=%d packed weights: %zu MiB of sorted pages for %llu MiB\n", weights_->rank(),
                      d.gpu.blobs.sorted() >> 20, static_cast<unsigned long long>(stats.z2b_bytes_total >> 20));
     }
     if (ds41::page_kinds::switch_from_env(weights_->world_size()).speeds() && !ds41::page_kinds::log_speed(d.gpu.blobs.four_layers(), weights_->rank(), "packed weights")) {
-        mark_teardown_quarantined();
-        return fail("the GPU does not answer");
+        return stuck("the GPU does not answer");
     }
-    if (!packer.right(some, stats.disabled_by_error)) {
+    if (!packer->right(some, stats.disabled_by_error)) {
         return fail("the matrices could not be packed, start with DS41_DENSE_ONE_COPY=0");
     }
     if (some) z2b_bridge_ = zb.release(); else d.gpu.close();
@@ -162,10 +169,10 @@ bool Ds41Tp4Runtime::init_dense_one_copy(std::string* err_out) {
     (void)::malloc_trim(0u); // the encoder's memory
 #endif
     const uint64_t taken = d.gpu.bytes() + stats.z2b_bytes_total + (d.gpu.blobs.bytes() - d.gpu.blobs.used()) + stats.dspark_z2b_bytes;
-    d.unseen.packed(before_mib, packer.raw_bytes >> 20, taken >> 20, read_host_mem_available_mib_cqsp64(), one::cpu_list_mib());
+    d.unseen.packed(before_mib, packer->raw_bytes >> 20, taken >> 20, read_host_mem_available_mib_cqsp64(), one::cpu_list_mib());
     constexpr double kMiB = 1048576.0;
     std::fprintf(stderr, "[ds41_dense] rank=%d one copy: %u matrices of %.1f MiB packed into %.1f MiB, every byte checked, %.1f MiB stay raw, "
-                 "buffer %.1f MiB, %.2f s (%.2f s packing)\n", weights_->rank(), packer.matrices, static_cast<double>(packer.raw_bytes) / kMiB,
+                 "buffer %.1f MiB, %.2f s (%.2f s packing)\n", weights_->rank(), packer->matrices, static_cast<double>(packer->raw_bytes) / kMiB,
                  static_cast<double>(stats.z2b_bytes_total) / kMiB, static_cast<double>(left) / kMiB, static_cast<double>(d.gpu.bytes()) / kMiB,
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), stats.encode_ms / 1000.0);
     return true;

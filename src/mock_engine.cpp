@@ -68,6 +68,8 @@ struct ds41_engine_t {
     uint64_t cache_namespace_id = ds41::glp::kStockCacheNamespaceId;
     bool glp_rr_prefer_steered = false;
     std::mutex mu;
+    uint32_t steps = UINT32_MAX; // ds41_mock_steps
+    uint32_t scorings = 0; // ds41_mock_scorings
     std::unordered_map<uint64_t, MockReq> reqs;
     ds41_metrics_t metrics{};
     // Mock prefix cache: per-namespace recent prompts stand in for parked slots (LCP reuse).
@@ -125,6 +127,21 @@ static void mock_enable_vision_async(ds41_engine_t* engine) {
         engine->startup_digest, true, engine->vision_async_quantum_ms);
 }
 
+// Whether this step works. If not, it takes a nap without the lock: a loop of steps that holds the lock all the time keeps
+// the test from ever getting it on Linux.
+static bool mock_step_works(ds41_engine_t* engine) {
+    {
+        std::lock_guard<std::mutex> lk(engine->mu);
+        if (engine->steps == UINT32_MAX) return true;
+        if (engine->steps != 0u) {
+            --engine->steps;
+            return true;
+        }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return false;
+}
+
 static ds41_status_t mock_vision_quantum(ds41_engine_t* engine) {
     if (!engine->vision_jobs.waits()) return DS41_OK;
     MockVisionGpu gpu{engine};
@@ -148,6 +165,20 @@ ds41_status_t ds41_mock_vision_async(ds41_engine_t* engine, const ds41_mock_visi
     engine->vision_mock = *set;
     if (set->enable != 0u) mock_enable_vision_async(engine);
     return DS41_OK;
+}
+
+// Not in ds41_fast.h either: the next `steps` steps work, all later ones do nothing until the next call (UINT32_MAX = no limit).
+ds41_status_t ds41_mock_steps(ds41_engine_t* engine, uint32_t steps) {
+    if (!engine) return DS41_ERR_INVALID_ARG;
+    std::lock_guard<std::mutex> lk(engine->mu);
+    engine->steps = steps;
+    return DS41_OK;
+}
+
+// Nor this: how many scorings have stood still so far, because no step was left.
+uint32_t ds41_mock_scorings(ds41_engine_t* engine) {
+    std::lock_guard<std::mutex> lk(engine->mu);
+    return engine->scorings;
 }
 
 ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out_engine) {
@@ -343,9 +374,16 @@ ds41_status_t ds41_engine_prompt_logprobs_ex(
         if (prompt_tokens[i] < 0 || prompt_tokens[i] >= ds41::kVocabSize) return DS41_ERR_INVALID_ARG;
     }
     try {
-        std::lock_guard<std::mutex> lk(engine->mu);
+        std::unique_lock<std::mutex> lk(engine->mu);
         if (!engine->reqs.empty()) return DS41_ERR_ADMISSION;
         if (should_cancel && should_cancel(cancel_user) != 0) return DS41_ERR_CANCELLED;
+        if (engine->steps == 0u) ++engine->scorings;
+        while (engine->steps == 0u) { // ds41_mock_steps(0): a long prompt, which can end between two chunks
+            lk.unlock();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            if (should_cancel && should_cancel(cancel_user) != 0) return DS41_ERR_CANCELLED;
+            lk.lock();
+        }
         const float glp_lp_delta = req_glp.glp_active ? -0.11f : 0.0f;
         const int32_t glp_tok_shift = req_glp.glp_active ? 17 : 0;
         out_logprobs[0] = std::numeric_limits<float>::quiet_NaN();
@@ -701,7 +739,9 @@ ds41_status_t ds41_engine_step_early(
     void* user
 ) {
     if (!engine || !out_tokens || !out_count) return DS41_ERR_INVALID_ARG;
+    *out_count = 0;
     try {
+    if (!mock_step_works(engine)) return DS41_OK;
     std::lock_guard<std::mutex> lk(engine->mu);
     *out_count = 0;
     if (const ds41_status_t vst = mock_vision_quantum(engine); vst != DS41_OK) return vst;
