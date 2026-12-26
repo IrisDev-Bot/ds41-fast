@@ -72,14 +72,37 @@ static void test_limit_of_short_prompts() {
     CHECK(pick(w, t).request_id == 3); // not what the step does
     t.short_thresh = kPacked;
     CHECK(none(pick(w, t)));
-    CHECK(!ds41::prefill_must_yield_after_chunk(q, 4, kShort, kSrtf, kChunk) && ds41::prefill_must_yield_after_chunk(q, 4, kPacked, kSrtf, kChunk));
+    // After three short turns the long prompt has its chunk. A pair of 32K chunks would take two turns of it.
+    f = {PrefillFairness::kMaxShortTurns};
+    const auto turn4 = ds41::plan_interleaved_prefill(q, kChunk, kPacked, 16, &f, kSrtf);
+    CHECK(turn4.size() == 1u && turn4[0].request_id == 4 && turn4[0].chunk_tokens == kChunk);
+    ds41::paired_32k::Paired32kPlanInput in{};
+    in.feature_enabled = in.cluster_agreed_ready = in.sp_prefill_enabled = in.ced_prefill_enabled = in.mode4_allowed = true;
+    in.world_size = 4;
+    in.max_prefill_chunk = in.first_chunk_planned = turn4[0].chunk_tokens;
+    in.prompt_len = 30000;
+    for (const int limit : {kShort, kPacked}) {
+        in.other_prefill_queued = ds41::prefill_must_yield_after_chunk(q, 4, limit, kSrtf, kChunk);
+        CHECK(ds41::paired_32k::plan_paired_32k(in).eligible == (limit == kShort));
+    }
 
-    std::ifstream in("src/engine/12_step_tp4.cuh");
+    // Two prompts of 1,500 tokens do not fit into one batch: two groups in one turn. A guess made behind the first one would be about
+    // the turn after both, and with the third short turn that is the long prompt.
+    const std::vector<qla::Prompt> three{fresh(3, 1500, 1), fresh(5, 1500, 3), fresh(4, 30000, 2)};
+    q = {three[0].item, three[1].item, three[2].item};
+    f = {PrefillFairness::kMaxShortTurns - 1};
+    const auto plan = ds41::plan_interleaved_prefill(q, kChunk, kPacked, 16, &f, kSrtf);
+    const auto groups = ds41::group_prefill_slices(plan, kChunk, true, kPacked, kPacked);
+    CHECK(plan.size() == 2u && groups.size() == 2u && !groups[0].is_batched && !groups[1].is_batched);
+    CHECK(pick({three[1], three[2]}, t, kSrtf, f).request_id == 4); // but prompt 5 runs next
+
+    std::ifstream code("src/engine/12_step_tp4.cuh");
     std::stringstream all;
-    all << in.rdbuf();
+    all << code.rdbuf();
     const std::string src = all.str();
     const auto has = [&](const char* s) { return src.find(s) != std::string::npos; };
     CHECK(has("qla::Turn now{r.slot_id, chunk, engine->max_prefill_chunk, eff_pf_short_thresh, pf_max_short,"));
+    CHECK(has("} else if (is_final_prefill_chunk && &grp == &pf_groups.back() && engine->engram_queue_lookahead &&"));
     CHECK(has("p32k_in.other_prefill_queued  = ds41::prefill_must_yield_after_chunk(\n                pf_q, sl.request_id, eff_pf_short_thresh, pf_order, chunk);"));
 }
 
