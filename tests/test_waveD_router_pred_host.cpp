@@ -545,10 +545,15 @@ void test_config() {
         CHECK(rp::resolve_config(1, "1", nullptr, nullptr, bad, bad[0] == '1' ? "0" : bad).whole == (bad[0] == '\0'));
     }
 
-    // DS41_OFFLOAD_ROUTER_PRED_FIRST: 0 unless it is exactly "1" or "2", never without the guess, and it moves nothing else.
+    // DS41_OFFLOAD_ROUTER_PRED_FIRST: 2 at one node and 0 at two unless it is exactly "0", "1" or "2", never without the guess,
+    // and it moves nothing else.
     const auto start = [](int w, const char* on, const char* v) { return rp::resolve_config(w, on, nullptr, nullptr, nullptr, nullptr, v); };
-    CHECK(w1.start == rp::Start::Beside && rp::config_from_env(1).start == rp::Start::Beside);
-    for (const char* bad : {"0", "3", "11", "21", "", " ", "x"}) CHECK(start(1, "1", bad).start == rp::Start::Beside);
+    CHECK(w1.start == rp::Start::Fused && rp::config_from_env(1).start == rp::Start::Fused);
+    CHECK(rp::config_from_env(2).start == rp::Start::Beside && start(2, "1", nullptr).start == rp::Start::Beside);
+    for (const char* bad : {"3", "11", "21", "00", "-1", "", " ", "x"}) {
+        CHECK(start(1, "1", bad).start == rp::Start::Fused && start(2, "1", bad).start == rp::Start::Beside);
+    }
+    CHECK(start(1, "1", "0").start == rp::Start::Beside && start(1, nullptr, "0").start == rp::Start::Beside);
     for (const int w : {1, 2}) {
         const rp::Config a = rp::resolve_config(w, "1", nullptr, nullptr);
         for (const auto& [v, want] : {std::pair{"1", rp::Start::Front}, std::pair{"2", rp::Start::Fused}}) {
@@ -556,18 +561,19 @@ void test_config() {
             CHECK(f.start == want && f.layers == a.layers && f.max_candidates == a.max_candidates && f.whole == a.whole && f.two_layers == a.two_layers);
             CHECK(start(w, "0", v).start == rp::Start::Beside);
         }
+        CHECK(start(w, "0", nullptr).start == rp::Start::Beside);
     }
-    for (const int w : {3, 4}) CHECK(start(w, "1", "1").start == rp::Start::Beside && start(w, "1", "2").start == rp::Start::Beside);
+    for (const int w : {3, 4}) CHECK(start(w, "1", nullptr).start == rp::Start::Beside && start(w, "1", "1").start == rp::Start::Beside && start(w, "1", "2").start == rp::Start::Beside);
 
     // DS41_OFFLOAD_ROUTER_PRED_GATE4 and _LEARN: exactly "1", never without the guess, and nothing else moves.
-    CHECK(!w1.gate4 && !w1.learn && !w1.one_kernel() && w1.extra_bytes() == 0ULL && w1.gate4_layers() == 35u);
+    CHECK(!w1.gate4 && !w1.learn && w1.one_kernel() && !start(1, "1", "0").one_kernel() && w1.extra_bytes() == 0ULL && w1.gate4_layers() == 35u);
     const auto small = [](int w, const char* on, const char* gate4, const char* learn, const char* skip = nullptr) {
         return rp::resolve_config(w, on, nullptr, skip, nullptr, nullptr, nullptr, gate4, learn);
     };
     for (const char* bad : {"0", "2", "11", "", " ", "x"}) CHECK(!small(1, "1", bad, bad).gate4 && !small(1, "1", bad, bad).learn);
     for (const int w : {1, 2, 3, 4}) {
         const rp::Config a = rp::resolve_config(w, "1", nullptr, nullptr), g = small(w, "1", "1", nullptr), l = small(w, "1", nullptr, "1");
-        CHECK(g.gate4 == (w <= 2) && !g.learn && l.learn == (w == 1) && !l.gate4 && g.one_kernel() == g.gate4 && !l.one_kernel());
+        CHECK(g.gate4 == (w <= 2) && !g.learn && l.learn == (w == 1) && !l.gate4 && g.one_kernel() == g.gate4 && l.one_kernel() == (w == 1));
         for (const rp::Config& c : {g, l}) CHECK(c.layers == a.layers && c.max_candidates == a.max_candidates && c.whole == a.whole && c.start == a.start);
         CHECK(!small(w, "0", "1", "1").gate4 && !small(w, "0", "1", "1").learn);
     }

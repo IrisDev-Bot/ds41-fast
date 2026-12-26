@@ -89,13 +89,6 @@ struct DeviceVisionRxCompletion {
     }
 };
 
-// What the images of a prompt with a source need when their turn comes: the most rows that one chunk reads, and the largest
-// picture that goes through the encoder.
-struct ImageNeed {
-    size_t row_bytes = 0u;
-    ds41::vision::VisionGrid1214 encode{};
-};
-
 struct ActiveReq {
     ds41_req_params_t params{};
     std::vector<int32_t> prompt;
@@ -216,23 +209,6 @@ struct ActiveReq {
     DeviceVisionSlab      vis_embeds;
     std::vector<uint32_t> vis_positions;
     bool                  has_vision = false;
-    // ds41_engine_submit_image_source: null once no image is left. vis_embeds then holds the images of one chunk only and
-    // begins at vis_positions[vis_first_row].
-    std::unique_ptr<ds41::image_window::Source> image_source;
-    size_t                vis_first_row = 0u;
-    ImageNeed             image_need;
-    // Too little memory for the images of the next chunk: since when, and when they are tried again.
-    std::chrono::steady_clock::time_point images_wait_since{}, images_retry_at{};
-    // Frees the image rows that prefill has passed.
-    void drop_passed_images() noexcept {
-        if (has_vision && !vis_positions.empty() && static_cast<uint32_t>(prefill_done) > vis_positions.back()) {
-            vis_embeds.reset();
-            vis_positions.clear();
-            image_source.reset();
-        } else if (image_source) {
-            vis_embeds.reset();
-        }
-    }
     // DS41_PREFIX_XMODAL: every image span of the prompt (also those inside a reused prefix).
     ds41::prefix_image::Marks images;
     bool                  vision_no_park = false; // image request with DS41_PREFIX_XMODAL=0

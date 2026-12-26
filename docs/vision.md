@@ -179,16 +179,30 @@ An agent that adds, replaces or removes a screenshot keeps the cached text befor
 
 | Limit | Value | Enforced by |
 | :--- | ---: | :--- |
-| Images per request | `32` | Frontend + engine |
+| Images per request | `128` | Frontend + engine |
 | Input image size | `32 MP`, max side `16,384` | Frontend (`192 MiB` decoder budget) |
 | Tokens per image span | `1,024` | Grid planner + engine |
-| Image tokens per request | `16,384` (16 full-size images) | Frontend + engine |
+| Image tokens per request | `26,214` | Frontend + engine |
+| HTTP request | `32 MiB`, about 24 MiB of image files | Frontend |
 | ViT grid side | `3,072` (max `16,384` patches) | Frontend + engine |
 | Concurrent image decodes | `2` | Frontend, held through decode and resize |
 | Outstanding vision buffers | `256 MiB` total | Frontend + engine |
 | Free RAM needed to admit an image | `min_free_ram_mib + 4 × slab + 64 MiB` | Checked before encoding |
 
 The limits per request count every image of the conversation, old ones too. Each request has its own, so several agents do not share them.
+
+New images also need memory for their pixels: 256 MiB for all requests together. So fewer new images fit at one moment than a conversation may hold:
+
+| Image size | Tokens | Images per request | New images at one moment |
+| :--- | ---: | ---: | ---: |
+| 544×544 | 184 | 128 | 75 |
+| 800×600 | 317 | 82 | 45 |
+| 1024×1024 | 652 | 40 | 20 |
+| 1920×1080, 4K | 968 | 27 | 13 |
+
+If one request needs more, the answer is a `400` with the numbers: send the images over several turns. If other requests hold the memory, the answer is a `503`: try again.
+
+An old image needs this memory again only if it is neither in the prefix cache nor in the feature cache. That is so after a restart of the server. On one Spark it can also happen later, because little RAM is left for the feature cache. Then a conversation with more images than the last column gets this `400` until you remove some of them.
 
 Requests with images are parked in the prefix cache together with their image spans, and no prefix is reused at or after an image that differs ([details](#prefix-reuse-and-feature-cache)). `DS41_PREFIX_XMODAL=0` keeps them out of the cache.
 

@@ -1025,23 +1025,47 @@ int open_experts_file_direct(
     return open_expb_fd_readonly(path, /*use_o_direct=*/true, allow_buffered_fallback, out_o_direct_active);
 }
 
+bool file_blocks_fit(const std::vector<FileExtent>& extents, uint64_t device_start) noexcept {
+    uint64_t all = 0ULL, fit = 0ULL;
+    for (const FileExtent& e : extents) {
+        all += e.bytes;
+        if (e.known && (device_start + e.device_offset) % kAlignedReadBytes == e.file_offset % kAlignedReadBytes) fit += e.bytes;
+    }
+    return fit > all / 2u;
+}
+
+uint64_t read_block_device(const std::string& sys, unsigned dev_major, unsigned dev_minor, DriveCommandMap& map) {
+    const auto number = [](const std::string& path, unsigned long long& out) {
+        std::FILE* const f = std::fopen(path.c_str(), "r");
+        if (f == nullptr) return false;
+        const bool ok = std::fscanf(f, "%llu", &out) == 1;
+        std::fclose(f);
+        return ok;
+    };
+    const std::string link = sys + "/dev/block/" + std::to_string(dev_major) + ":" + std::to_string(dev_minor);
+    char* const real = ::realpath(link.c_str(), nullptr);
+    if (real == nullptr) return 0ULL;
+    std::string disk = real;
+    std::free(real);
+    unsigned long long value = 0ULL, start_sectors = 0ULL;
+    if (number(disk + "/partition", value)) {
+        if (!number(disk + "/start", start_sectors)) start_sectors = 0ULL;
+        disk.resize(disk.rfind('/'));
+    }
+    map.one_nvme = disk.compare(disk.rfind('/') + 1u, 4u, "nvme") == 0;
+    if (number(disk + "/queue/max_sectors_kb", value) && value >= kPageBytes / 1024u && value <= kMaxSqeBytes / 1024u) {
+        map.command_bytes = static_cast<uint32_t>(value) * 1024u;
+    }
+    return start_sectors * 512ULL;
+}
+
 DriveCommandMap read_drive_command_map(int fd) {
     DriveCommandMap map{};
 #if defined(__linux__)
     struct stat st{};
     if (fd < 0 || ::fstat(fd, &st) != 0) return map;
-    for (const char* disk : {"", "/.."}) { // the file system is on a whole drive, or on a partition of it
-        char path[96];
-        std::snprintf(path, sizeof(path), "/sys/dev/block/%u:%u%s/queue/max_sectors_kb", major(st.st_dev), minor(st.st_dev), disk);
-        std::FILE* const f = std::fopen(path, "re");
-        if (f == nullptr) continue;
-        unsigned kib = 0u;
-        if (std::fscanf(f, "%u", &kib) == 1 && kib >= kPageBytes / 1024u && kib <= kMaxSqeBytes / 1024u) {
-            map.command_bytes = kib * 1024u;
-        }
-        std::fclose(f);
-        break;
-    }
+    const uint64_t device_start = read_block_device("/sys", major(st.st_dev), minor(st.st_dev), map);
+    std::vector<FileExtent> extents;
 
     constexpr uint32_t kBatch = 256u;
     std::vector<uint64_t> raw((sizeof(struct fiemap) + kBatch * sizeof(struct fiemap_extent)) / sizeof(uint64_t) + 1u);
@@ -1060,10 +1084,13 @@ DriveCommandMap read_drive_command_map(int fd) {
         for (uint32_t i = 0u; i < fm->fm_mapped_extents; ++i) {
             const struct fiemap_extent& e = fm->fm_extents[i];
             if (e.fe_logical > 0ULL) map.borders.push_back(e.fe_logical);
+            extents.push_back(FileExtent{e.fe_logical, e.fe_physical, e.fe_length,
+                (e.fe_flags & (FIEMAP_EXTENT_UNKNOWN | FIEMAP_EXTENT_ENCODED | FIEMAP_EXTENT_NOT_ALIGNED)) == 0u});
             at   = e.fe_logical + e.fe_length;
             last = (e.fe_flags & FIEMAP_EXTENT_LAST) != 0u;
         }
     }
+    map.blocks_fit = file_blocks_fit(extents, device_start);
 #else
     (void)fd;
 #endif

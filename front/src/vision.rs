@@ -7,7 +7,7 @@
 use crate::ffi;
 use crate::vision_cache::{FeatureBuf, FeatureCache, Grid, Lookup, SourceId, FEATURE_DIM};
 use std::collections::VecDeque;
-use std::os::raw::{c_int, c_uchar, c_void};
+use std::os::raw::{c_int, c_uchar};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -20,12 +20,9 @@ pub const VISION_MAX_VIT_DIM: u32 = VISION_MAX_IMAGE_TOKENS * VISION_DOWNSAMPLE_
 pub const VISION_MAX_PATCHES: u64 = 16_384;
 pub const VISION_MIN_PIXELS: u32 = 295_936; // 544 * 544
 
-/// With `ds41_engine_submit_image_source` the engine asks for the images when it reads them. Then only the context limits
-/// how many image tokens a request may have.
-pub const MAX_IMAGES_PER_REQUEST: usize = 1024;
-/// One submit with all images at once (an engine without that function, or DS41_VISION_ASYNC=1).
-pub const MAX_IMAGES_PER_SUBMIT: usize = 32;
-pub const MAX_VISION_TOKENS_PER_SUBMIT: u32 = 16_384;
+pub const MAX_IMAGES_PER_REQUEST: usize = 128;
+/// Rows of 10 KiB in the 256 MiB that the engine has for them, and as many as the feature cache holds.
+pub const MAX_VISION_TOKENS_PER_REQUEST: u32 = 26_214;
 pub const MAX_CONCURRENT_IMAGE_DECODES: usize = 2;
 pub const MAX_OUTSTANDING_VISION_HOST_BYTES: usize = 256 * 1024 * 1024; // 256 MiB aggregate cap
 pub const MAX_BASE64_BYTES: usize = 24 * 1024 * 1024; // 24 MiB base64 (~18 MiB raw)
@@ -33,41 +30,6 @@ pub const MAX_RAW_IMAGE_BYTES: usize = 18 * 1024 * 1024;
 pub const MAX_IMAGE_DIM: u32 = 16_384;
 pub const MAX_IMAGE_PIXELS: u64 = 32_000_000;
 const DECODE_MEM_BUDGET: usize = 192 * 1024 * 1024;
-
-static IMAGE_SOURCE: AtomicBool = AtomicBool::new(false);
-
-#[cfg(test)]
-thread_local! {
-    pub static TEST_IMAGE_SOURCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// The engine of this process has `ds41_engine_submit_image_source`.
-pub fn set_image_source() {
-    IMAGE_SOURCE.store(true, Ordering::Release);
-}
-
-pub fn has_image_source() -> bool {
-    #[cfg(test)]
-    if TEST_IMAGE_SOURCE.with(|c| c.get()) {
-        return true;
-    }
-    IMAGE_SOURCE.load(Ordering::Acquire)
-}
-
-/// Is there a limit that `count` images with `tokens` image tokens break? `count` includes the image that comes next.
-pub fn check_image_limits(count: usize, tokens: u32) -> Result<(), String> {
-    let chunked = has_image_source();
-    let max = if chunked { MAX_IMAGES_PER_REQUEST } else { MAX_IMAGES_PER_SUBMIT };
-    if count > max {
-        return Err(format!("too many images in request (max {max})"));
-    }
-    if !chunked && tokens > MAX_VISION_TOKENS_PER_SUBMIT {
-        return Err(format!(
-            "total image tokens ({tokens}) exceeds per-request limit ({MAX_VISION_TOKENS_PER_SUBMIT})"
-        ));
-    }
-    Ok(())
-}
 
 extern "C" {
     fn ds41_img_info(
@@ -107,6 +69,14 @@ fn decode_semaphore() -> &'static DecodeSemaphore {
 }
 
 struct DecodePermit;
+
+/// Front end only: the images of one request alone need more than the budget. This number minus the MiB is the error code.
+const IMAGES_NEVER_FIT: i32 = -1_000_000;
+
+pub fn never_fit_text(rc: i32) -> Option<String> {
+    let (need, cap) = (IMAGES_NEVER_FIT.saturating_sub(rc), MAX_OUTSTANDING_VISION_HOST_BYTES >> 20);
+    (need > 0).then(|| format!("the images of this request that are not cached need {need} MiB, the server takes {cap} MiB at a time: send fewer or smaller ones"))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubmitResolveError {
@@ -261,18 +231,12 @@ impl VisionHostReservation {
     }
 }
 
-impl VisionHostGuard<'_> {
-    fn free(&mut self) {
+impl Drop for VisionHostGuard<'_> {
+    fn drop(&mut self) {
         if self.bytes > 0 {
             self.counter.fetch_sub(self.bytes, Ordering::AcqRel);
             self.bytes = 0;
         }
-    }
-}
-
-impl Drop for VisionHostGuard<'_> {
-    fn drop(&mut self) {
-        self.free();
     }
 }
 
@@ -292,30 +256,6 @@ pub struct ImageGridPlan {
     pub span_tokens: u32,
 }
 
-impl ImageGridPlan {
-    fn grid(&self) -> Grid {
-        Grid {
-            n_vit_h: self.n_vit_h,
-            n_vit_w: self.n_vit_w,
-            n_llm_h: self.n_llm_h,
-            n_llm_w: self.n_llm_w,
-            span_tokens: self.span_tokens,
-        }
-    }
-
-    fn patches(&self, rgb: &[u8], w: u32, h: u32) -> Vec<f32> {
-        let padded = resize_and_pad_rgb(rgb, w, h, self.best_width, self.best_height);
-        pack_patches_f32(&padded, self.best_width, self.best_height, self.n_vit_h, self.n_vit_w)
-    }
-}
-
-impl Grid {
-    /// Bytes of the decoded image.
-    fn patch_bytes(&self) -> usize {
-        self.n_vit_h as usize * self.n_vit_w as usize * VISION_PATCH_DIM * std::mem::size_of::<f32>()
-    }
-}
-
 #[derive(Debug)]
 pub struct PreparedImage {
     /// Empty when `features` are cached or `raw` is kept for a decode on demand.
@@ -332,15 +272,13 @@ pub struct PreparedImage {
     pub features: Option<Arc<FeatureBuf>>,
     /// Where the engine copies the encoder output for the cache.
     features_out: Option<FeatureBuf>,
-    /// Source bytes of an image that is decoded only if the engine asks for it (it may lie inside the
-    /// reused prefix, or the engine asks for its images later).
+    /// Source bytes of an image seen before whose features are not cached: decoded only if the
+    /// engine asks for it (it may lie inside the reused prefix).
     raw: Vec<u8>,
     /// Submit without the patches: the engine must not run the ViT inside the call (`submit_resolving_with`).
     withhold_patches: bool,
     /// `features` come from an encoder job of this request, not from the cache.
     encoded: bool,
-    /// Counted in the metrics: an image that crosses a chunk border is read twice.
-    counted: bool,
     /// DS41_IMAGE_* from the last submit.
     pub result: u32,
     _host_reservation: VisionHostReservation,
@@ -372,7 +310,6 @@ impl PreparedImage {
             raw,
             withhold_patches: false,
             encoded: false,
-            counted: false,
             result: 0,
             _host_reservation: VisionHostReservation::try_reserve(0)?,
         })
@@ -393,33 +330,6 @@ impl PreparedImage {
         })
     }
 
-    /// Decode and preprocess now, outside the budget for decoded images: for the few images that the engine reads next.
-    fn decode_unreserved(&mut self) -> Result<(), String> {
-        let (w, h, rgb) = decode_png_or_jpeg_rgb(&self.raw)?;
-        let plan = plan_image_grid_1214(w, h)?;
-        if plan.grid() != self.grid() {
-            return Err("image grid changed between decodes".to_string());
-        }
-        self.patches_f32 = plan.patches(&rgb, w, h);
-        Ok(())
-    }
-
-    fn release_pixels(&mut self) {
-        self.patches_f32 = Vec::new();
-        self.features = None;
-        self.features_out = None;
-        self._host_reservation.free();
-    }
-
-    /// Does the engine have to encode this image outside of the submit (`submit_resolving_with`)?
-    pub fn is_withheld(&self) -> bool {
-        self.withhold_patches
-    }
-
-    fn has_pixels(&self) -> bool {
-        !self.patches_f32.is_empty() || self.features.is_some()
-    }
-
     /// Decode and preprocess a deferred image now.
     fn materialize(&mut self) -> Result<(), String> {
         if !self.patches_f32.is_empty() {
@@ -429,8 +339,12 @@ impl PreparedImage {
         if p.grid() != self.grid() {
             return Err("image grid changed between decodes".to_string());
         }
+        if p.patches_f32.is_empty() {
+            return Err("vision host memory budget exceeded".to_string());
+        }
         self.patches_f32 = p.patches_f32;
         self._host_reservation = p._host_reservation;
+        self.raw = Vec::new();
         Ok(())
     }
 
@@ -458,6 +372,7 @@ impl PreparedImage {
         }
         self.patches_f32 = p.patches_f32;
         self._host_reservation = p._host_reservation;
+        self.raw = Vec::new();
         Ok(())
     }
 
@@ -484,16 +399,13 @@ impl PreparedImage {
 }
 
 /// Resolve source bytes to an image: cached features, a deferred decode for an image of an earlier
-/// admitted request, or a full decode. If the engine asks for its images later, a new image is decoded
-/// now only while the memory for decoded images lasts.
+/// admitted request, or a full decode.
 pub fn resolve_image(raw: Vec<u8>, cache: &FeatureCache) -> Result<PreparedImage, String> {
-    let later = has_image_source();
-    if !cache.is_active() && !later {
+    if !cache.is_active() {
         return prepare_image_from_bytes(&raw);
     }
-    let id = if cache.is_active() { cache.source_id(&raw) } else { [0u8; 32] };
+    let id = cache.source_id(&raw);
     match cache.lookup(&id) {
-        Lookup::Hit(grid, _) if later => PreparedImage::from_grid(grid, id, None, raw),
         Lookup::Hit(grid, f) => {
             debug_assert_eq!(f.bytes(), grid.span_tokens as u64 * FEATURE_DIM as u64 * 2);
             let keep = if cache.verify() { raw } else { Vec::new() };
@@ -504,193 +416,12 @@ pub fn resolve_image(raw: Vec<u8>, cache: &FeatureCache) -> Result<PreparedImage
             Ok(img)
         }
         Lookup::Known(grid) => PreparedImage::from_grid(grid, id, None, raw),
-        Lookup::Unknown if later => {
-            let (w, h) = probe_png_or_jpeg(&raw)?;
-            let grid = plan_image_grid_1214(w, h)?.grid();
-            let room = VisionHostReservation::try_reserve(grid.patch_bytes()).is_ok();
-            let mut img = PreparedImage::from_grid(grid, id, None, raw)?;
-            if room {
-                match img.materialize() {
-                    Err(e) if !e.contains("vision host memory budget exceeded") => return Err(e),
-                    _ => {} // another request took the memory in the meantime: decoded later
-                }
-            }
-            Ok(img)
-        }
         Lookup::Unknown => {
             let mut img = prepare_image_from_bytes(&raw)?;
             img.source_id = id;
             Ok(img)
         }
     }
-}
-
-/// The images of one request for an engine that asks for them right before it reads them
-/// (`ds41_engine_submit_image_source`): it opens a few at a time and closes them when their rows are
-/// encoded, so the memory for decoded images does not grow with the conversation.
-pub struct ImageSource {
-    cache: &'static FeatureCache,
-    images: Mutex<Vec<PreparedImage>>,
-}
-
-/// Images are decoded side by side up to this many pixels together.
-const MAX_PARALLEL_DECODE_PIXELS: u64 = 16_000_000;
-
-impl ImageSource {
-    pub fn new(images: Vec<PreparedImage>, cache: &'static FeatureCache) -> Arc<Self> {
-        Arc::new(Self { cache, images: Mutex::new(images) })
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<PreparedImage>> {
-        self.images.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// One submit of all images. If it fails, they come back in `images`.
-    pub fn submit(
-        images: &mut Vec<PreparedImage>,
-        cache: &'static FeatureCache,
-        submit: impl FnOnce(&mut [ffi::Ds41ImageRef], &ffi::Ds41ImageSource) -> Result<u32, i32>,
-    ) -> Result<u32, i32> {
-        for img in images.iter_mut() {
-            img.withhold_patches = false;
-            // Only tells the engine which images do not need the encoder. `open` looks them up again.
-            if let (None, Lookup::Hit(_, f)) = (&img.features, cache.lookup(&img.source_id)) {
-                img.features = Some(f);
-            }
-        }
-        let mut refs: Vec<_> = images.iter_mut().map(|i| i.ffi_ref(cache.verify())).collect();
-        for img in images.iter_mut() {
-            img.features = None;
-        }
-        for r in &mut refs {
-            r.features_out = std::ptr::null_mut();
-        }
-        let source = Self::new(std::mem::take(images), cache);
-        let c_source = ffi::Ds41ImageSource {
-            ctx: Arc::into_raw(Arc::clone(&source)) as *mut c_void,
-            open: image_source_open,
-            close: image_source_close,
-            release: image_source_release,
-        };
-        let res = submit(&mut refs, &c_source);
-        match res {
-            Ok(_) => source.admitted(&refs),
-            Err(_) => *images = std::mem::take(&mut *source.lock()),
-        }
-        res
-    }
-
-    /// The images inside the reused prefix are not asked for.
-    fn admitted(&self, refs: &[ffi::Ds41ImageRef]) {
-        for (img, r) in self.lock().iter_mut().zip(refs) {
-            if r.result == ffi::DS41_IMAGE_SKIPPED {
-                self.cache.counters.skipped.fetch_add(1, Ordering::Relaxed);
-                self.cache.admit(img.source_id, img.grid(), None);
-                img.release_pixels();
-                img.raw = Vec::new();
-            }
-        }
-    }
-
-    fn open(&self, first: usize, refs: &mut [ffi::Ds41ImageRef]) -> Result<(), i32> {
-        let mut images = self.lock();
-        let total = images.len();
-        let part = first.checked_add(refs.len()).and_then(|end| images.get_mut(first..end));
-        let part = part.ok_or(ffi::DS41_ERR_INVALID_ARG)?;
-        for img in part.iter_mut().filter(|i| i.features.is_none()) {
-            if let Lookup::Hit(grid, f) = self.cache.lookup(&img.source_id) {
-                img.features = (grid == img.grid()).then_some(f);
-            }
-        }
-        let verify = self.cache.verify();
-        let mut todo: Vec<(usize, &mut PreparedImage)> = part
-            .iter_mut()
-            .enumerate()
-            .filter(|(_, i)| i.patches_f32.is_empty() && (i.features.is_none() || verify))
-            .collect();
-        self.cache.counters.late_decodes.fetch_add(todo.len() as u64, Ordering::Relaxed);
-        let pixels: u64 = todo
-            .iter()
-            .map(|(_, i)| probe_png_or_jpeg(&i.raw).map_or(0, |(w, h)| w as u64 * h as u64))
-            .sum();
-        let decode = |at: usize, img: &mut PreparedImage| {
-            img.decode_unreserved().map_err(|e| {
-                eprintln!("ds41-serve: image {} of {total} of a request cannot be read: {e}", first + at + 1);
-                ffi::DS41_ERR_IMAGE_DATA
-            })
-        };
-        if pixels > MAX_PARALLEL_DECODE_PIXELS || todo.len() < 2 {
-            for (at, img) in todo {
-                decode(at, img)?;
-            }
-        } else {
-            let decode = &decode;
-            std::thread::scope(|s| {
-                let runs: Vec<_> = todo.drain(..).map(|(at, img)| s.spawn(move || decode(at, img))).collect();
-                runs.into_iter().try_for_each(|r| r.join().unwrap_or(Err(ffi::DS41_ERR_INTERNAL)))
-            })?;
-        }
-        for (img, r) in part.iter_mut().zip(refs) {
-            if img.features.is_none() && img.features_out.is_none() {
-                img.features_out = self.cache.output_buffer(img.span_tokens);
-            }
-            *r = img.ffi_ref(verify);
-        }
-        Ok(())
-    }
-
-    fn close(&self, first: usize, refs: &[ffi::Ds41ImageRef], status: i32) {
-        let mut images = self.lock();
-        for (img, r) in images.iter_mut().skip(first).zip(refs) {
-            let rows = img.features_out.take();
-            img.release_pixels();
-            if status != ffi::DS41_OK {
-                continue;
-            }
-            let encoded = r.result == ffi::DS41_IMAGE_ENCODED;
-            let c = &self.cache.counters;
-            if !std::mem::replace(&mut img.counted, true) {
-                (if encoded { &c.encoded } else { &c.cached }).fetch_add(1, Ordering::Relaxed);
-            }
-            self.cache.admit(img.source_id, img.grid(), rows.filter(|_| encoded));
-        }
-    }
-}
-
-/// # Safety
-/// The callbacks of `ds41_image_source_t`: `ctx` comes from `Arc::into_raw` in `ImageSource::submit`, and the engine
-/// passes `n` images.
-unsafe extern "C" fn image_source_open(ctx: *mut c_void, first: usize, n: usize, images: *mut ffi::Ds41ImageRef) -> i32 {
-    std::panic::catch_unwind(|| unsafe {
-        let source = &*(ctx as *const ImageSource);
-        source.open(first, std::slice::from_raw_parts_mut(images, n)).err().unwrap_or(ffi::DS41_OK)
-    })
-    .unwrap_or(ffi::DS41_ERR_INTERNAL)
-}
-
-unsafe extern "C" fn image_source_close(
-    ctx: *mut c_void,
-    first: usize,
-    n: usize,
-    images: *const ffi::Ds41ImageRef,
-    status: i32,
-) {
-    let _ = std::panic::catch_unwind(|| unsafe {
-        let source = &*(ctx as *const ImageSource);
-        source.close(first, std::slice::from_raw_parts(images, n), status);
-    });
-}
-
-unsafe extern "C" fn image_source_release(ctx: *mut c_void) {
-    let _ = std::panic::catch_unwind(|| unsafe { drop(Arc::from_raw(ctx as *const ImageSource)) });
-}
-
-/// Can one submit bring all these images at once?
-pub fn fits_one_submit(images: &[PreparedImage]) -> bool {
-    let bytes: usize = images.iter().map(|i| i.grid().patch_bytes()).sum();
-    images.len() <= MAX_IMAGES_PER_SUBMIT
-        && images.iter().map(|i| i.span_tokens).sum::<u32>() <= MAX_VISION_TOKENS_PER_SUBMIT
-        && bytes <= MAX_OUTSTANDING_VISION_HOST_BYTES
 }
 
 /// Patches for one encoder job (DS41_VISION_ASYNC=1) and the buffer for its rows.
@@ -855,7 +586,8 @@ pub fn submit_resolving_with<T>(
     mut encode: Option<&mut EncodeFn>,
     mut submit: impl FnMut(Vec<i32>, Vec<PreparedImage>) -> (i32, T, Vec<i32>, Vec<PreparedImage>),
 ) -> Result<T, SubmitResolveError> {
-    for attempt in 0..3 {
+    // Every failed attempt gets pixels for at least one more image.
+    for _ in 0..=images.len() {
         for img in &mut images {
             img.withhold_patches = encode.is_some() && img.features.is_none();
             if img.withhold_patches {
@@ -887,11 +619,16 @@ pub fn submit_resolving_with<T>(
         if rc != ffi::DS41_ERR_IMAGE_DATA {
             return Err(SubmitResolveError::Engine(rc));
         }
-        // First ask: decode what is needed. A second ask means the reusable prefix shrank in
-        // between (the donor was evicted): decode everything.
-        for img in images.iter_mut().filter(|i| {
-            (!i.has_pixels() || i.withhold_patches) && (attempt > 0 || i.result == ffi::DS41_IMAGE_NEEDED)
-        }) {
+        let held = images.iter().filter(|i| !i.patches_f32.is_empty() || i.result == ffi::DS41_IMAGE_NEEDED);
+        let bytes: usize = held.map(|i| i.n_vit_h as usize * i.n_vit_w as usize * VISION_PATCH_DIM * 4).sum();
+        if encode.is_none() && bytes > MAX_OUTSTANDING_VISION_HOST_BYTES {
+            return Err(SubmitResolveError::Engine(IMAGES_NEVER_FIT - bytes.div_ceil(1 << 20) as i32));
+        }
+        // Another ask means that the reusable prefix shrank in between (the donor was evicted).
+        let mut needed: Vec<_> = images.iter_mut().filter(|i| i.result == ffi::DS41_IMAGE_NEEDED).collect();
+        // An encoder job gives the memory of its image back, so images that hold some go before those that need it.
+        needed.sort_by_key(|i| i.patches_f32.is_empty());
+        for img in needed {
             if disconnected() {
                 return Err(SubmitResolveError::Disconnected);
             }
@@ -1107,8 +844,9 @@ fn has_valid_png_or_jpeg_magic(raw: &[u8]) -> bool {
     is_png || is_jpeg
 }
 
-/// Checks the header of raw PNG/JPEG bytes and every limit: `(width, height)`.
-fn probe_png_or_jpeg(raw: &[u8]) -> Result<(u32, u32), String> {
+/// Decode raw PNG/JPEG bytes to RGB24 `(width, height, rgb_bytes)`.
+/// Production callers (`prepare_image_from_bytes`) hold a `DecodePermit` across decode + resize.
+pub fn decode_png_or_jpeg_rgb(raw: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     if raw.is_empty() {
         return Err("empty image data".to_string());
     }
@@ -1135,14 +873,7 @@ fn probe_png_or_jpeg(raw: &[u8]) -> Result<(u32, u32), String> {
     if pixels == 0 || pixels > MAX_IMAGE_PIXELS {
         return Err(format!("image pixel count {pixels} exceeds max {MAX_IMAGE_PIXELS}"));
     }
-    Ok((wu, hu))
-}
-
-/// Decode raw PNG/JPEG bytes to RGB24 `(width, height, rgb_bytes)`.
-/// `prepare_image_from_bytes` holds a `DecodePermit` across decode + resize.
-pub fn decode_png_or_jpeg_rgb(raw: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
-    let (wu, hu) = probe_png_or_jpeg(raw)?;
-    let rgb_len = (wu as usize * hu as usize)
+    let rgb_len = (pixels as usize)
         .checked_mul(3)
         .ok_or_else(|| "image RGB buffer size overflow".to_string())?;
     let mut rgb = vec![0u8; rgb_len];
@@ -1151,8 +882,8 @@ pub fn decode_png_or_jpeg_rgb(raw: &[u8]) -> Result<(u32, u32, Vec<u8>), String>
             raw.as_ptr(),
             raw.len() as c_int,
             rgb.as_mut_ptr(),
-            wu as c_int,
-            hu as c_int,
+            w,
+            h,
             DECODE_MEM_BUDGET,
         )
     };
@@ -1447,7 +1178,6 @@ fn prepare_image_from_bytes_until(
         raw: Vec::new(),
         withhold_patches: false,
         encoded: false,
-        counted: false,
         result: 0,
         _host_reservation: host_reservation,
     })
@@ -1461,7 +1191,11 @@ fn prepare_image_from_bytes_with_permit(raw: &[u8], decode_permit: DecodePermit)
         .and_then(|p| p.checked_mul(VISION_PATCH_DIM))
         .and_then(|e| e.checked_mul(std::mem::size_of::<f32>()))
         .ok_or_else(|| "patch buffer size overflow".to_string())?;
-    let host_reservation = VisionHostReservation::try_reserve(patch_bytes)?;
+    let Ok(host_reservation) = VisionHostReservation::try_reserve(patch_bytes) else {
+        // No room now: treated like an image seen before, so submit_resolving_with sees all that the request needs.
+        let ImageGridPlan { n_vit_h, n_vit_w, n_llm_h, n_llm_w, span_tokens, .. } = plan;
+        return PreparedImage::from_grid(Grid { n_vit_h, n_vit_w, n_llm_h, n_llm_w, span_tokens }, [0; 32], None, raw.to_vec());
+    };
     let padded = resize_and_pad_rgb(&rgb, w, h, plan.best_width, plan.best_height);
     drop(rgb);
     drop(decode_permit);
@@ -1480,7 +1214,6 @@ fn prepare_image_from_bytes_with_permit(raw: &[u8], decode_permit: DecodePermit)
         raw: Vec::new(),
         withhold_patches: false,
         encoded: false,
-        counted: false,
         result: 0,
         _host_reservation: host_reservation,
     })
@@ -1590,69 +1323,6 @@ mod tests {
         assert_eq!(*sem3.active.lock().unwrap(), 0);
     }
 
-    /// What the engine does with the images of a source: open, encode, close, release.
-    #[test]
-    fn image_source_opens_a_few_images_at_a_time_and_names_a_damaged_one() {
-        let cache: &'static FeatureCache = Box::leak(Box::new(FeatureCache::new(1 << 30, 0, false, Box::new(|| None))));
-        cache.activate(b"weights");
-        let png = decode_base64("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC").unwrap();
-        let image = |tag: u8, damaged: bool| {
-            let mut raw = png.clone();
-            if damaged {
-                raw.truncate(45); // the size is readable, the pixels are not
-            }
-            raw.push(tag);
-            let (w, h) = probe_png_or_jpeg(&raw).unwrap();
-            PreparedImage::from_grid(plan_image_grid_1214(w, h).unwrap().grid(), cache.source_id(&raw), None, raw).unwrap()
-        };
-        let mut images: Vec<_> = (0..6u8).map(|i| image(i, i == 5)).collect();
-        let mut source = None;
-        let ok = ImageSource::submit(&mut images, cache, |refs, s| {
-            assert!(refs.iter().all(|r| r.patches_f32.is_null() && r.features_bf16.is_null() && r.features_out.is_null()));
-            refs[0].result = ffi::DS41_IMAGE_SKIPPED;
-            source = Some((s.ctx, s.open, s.close, s.release));
-            Ok(184)
-        });
-        assert!(ok.is_ok() && images.is_empty());
-        let (ctx, open, close, release) = source.unwrap();
-        let blank = || -> ffi::Ds41ImageRef { unsafe { std::mem::zeroed() } };
-        unsafe {
-            for first in [1usize, 3] {
-                let mut refs = [blank(), blank()];
-                assert_eq!(open(ctx, first, 2, refs.as_mut_ptr()), ffi::DS41_OK);
-                for r in &mut refs {
-                    assert!(!r.patches_f32.is_null() && !r.features_out.is_null());
-                    std::slice::from_raw_parts_mut(r.features_out, 184 * FEATURE_DIM).fill(first as u16);
-                    r.result = ffi::DS41_IMAGE_ENCODED;
-                }
-                close(ctx, first, 2, refs.as_ptr(), ffi::DS41_OK);
-            }
-            // Image 4 again, for the next chunk: its features are there now.
-            let mut again = [blank()];
-            assert_eq!(open(ctx, 4, 1, again.as_mut_ptr()), ffi::DS41_OK);
-            assert!(!again[0].features_bf16.is_null() && *again[0].features_bf16 == 3);
-            again[0].result = ffi::DS41_IMAGE_CACHED;
-            close(ctx, 4, 1, again.as_ptr(), ffi::DS41_OK);
-            let mut bad = [blank()];
-            assert_eq!(open(ctx, 5, 1, bad.as_mut_ptr()), ffi::DS41_ERR_IMAGE_DATA);
-            close(ctx, 5, 1, bad.as_ptr(), ffi::DS41_ERR_IMAGE_DATA);
-            assert_eq!(open(ctx, 5, 2, [blank(), blank()].as_mut_ptr()), ffi::DS41_ERR_INVALID_ARG);
-            release(ctx);
-        }
-        let c = &cache.counters;
-        assert_eq!((c.skipped.load(Ordering::Relaxed), c.encoded.load(Ordering::Relaxed)), (1, 4));
-        assert_eq!(cache.held_bytes(), 4 * 184 * 10240);
-
-        // A refused submit gives the images back for the next try.
-        let mut images: Vec<_> = (10..12u8).map(|i| image(i, false)).collect();
-        let res = ImageSource::submit(&mut images, cache, |_, s| {
-            unsafe { (s.release)(s.ctx) };
-            Err(ffi::DS41_ERR_OOM_FLOOR)
-        });
-        assert_eq!((res, images.len()), (Err(ffi::DS41_ERR_OOM_FLOOR), 2));
-        assert!(images.iter().all(|i| !i.raw.is_empty()));
-    }
-
     #[test]
     fn submit_resolving_until_aborts_before_deferred_decode_on_timeout_or_disconnect() {
         let cache = FeatureCache::new(0, 0, false, Box::new(|| None));
@@ -1670,7 +1340,6 @@ mod tests {
             raw: vec![0u8; 16], // intentionally invalid image bytes: must NOT be decoded once expired/disconnected!
             withhold_patches: false,
             encoded: false,
-            counted: false,
             result: ffi::DS41_IMAGE_NEEDED,
             _host_reservation: VisionHostReservation::try_reserve(0).unwrap(),
         };

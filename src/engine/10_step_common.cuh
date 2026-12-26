@@ -2215,7 +2215,11 @@ inline bool resolve_inflight_holds_locked(ds41_engine_t* engine, const std::vect
                     r.share_link = {c.slot_id, engine->parked_mgr.parked_serial(c.slot_id),
                                     pr::shared_prefix_tokens(c.plan.keep_len)};
                 }
-                r.drop_passed_images();
+                if (r.has_vision && !r.vis_positions.empty() &&
+                    static_cast<uint32_t>(r.prefill_done) > r.vis_positions.back()) {
+                    r.vis_embeds.reset();
+                    r.vis_positions.clear();
+                }
                 engine->metrics.prefix_cache_hits++;
                 engine->prefix_resume_hits++;
                 engine->prefix_resume_saved_tokens += static_cast<uint64_t>(c.plan.replay_start);
@@ -2564,8 +2568,6 @@ inline void reserve_active_kv_budget_locked(
     }
 }
 
-inline uint64_t image_reserve_mib_locked(const ds41_engine_t* engine) noexcept; // 10d_image_rows.cuh
-
 // Every rank, behind a CMD_KV_VMM_SYNC: its part of the growth, shrink or probe, and the votes about it on the ring.
 // Returns false ONLY on a fatal error (which permanently latches engine, pool, and mesh).
 inline bool kv_vmm_apply_sync_locked(
@@ -2640,7 +2642,7 @@ inline bool kv_vmm_apply_sync_locked(
         auto do_map = [&]() noexcept -> MapResult {
             if (already_faulted) return MapResult::kFatal;
             try {
-                return pool->vmm_map_slabs(slabs, eff_floor_mib + (is_coord ? image_reserve_mib_locked(engine) : 0u), st,
+                return pool->vmm_map_slabs(slabs, eff_floor_mib, st,
                                            grow_t0 + std::chrono::milliseconds(ds41::kv_vmm::kGrowMapMs));
             } catch (...) {
                 return MapResult::kFatal;
@@ -2915,27 +2917,23 @@ inline bool kv_vmm_shrink_tick_locked(ds41_engine_t* engine, bool force_now = fa
     return kv_vmm_apply_sync_locked(engine, cmd, slabs);
 }
 
-// Rank 0, after an image was refused for lack of RAM: parked prompts must not keep it out. kEnough: it can be tried again.
+// Rank 0, after an image was refused for lack of RAM: on an idle server parked prompts must not keep out the vision
+// weights. kEnough: the same request can be tried again.
 inline ds41::kv_vmm::MakeRoom make_room_for_vision_locked(ds41_engine_t* engine, uint64_t need_avail_mib) {
     using ds41::kv_vmm::MakeRoom;
     if (!engine->kv_vmm_enabled || engine->cfg.rank != 0 || !engine->use_tp4_runtime ||
-        !engine->tp4_runtime.is_initialized() || engine->slice.active()) {
+        !engine->tp4_runtime.is_initialized() || !engine->reqs.empty() || engine->slice.active()) {
         return MakeRoom::kShort;
     }
     auto& pool = engine->tp4_runtime.kv_pool();
     const auto& vmm = pool.vmm_state();
     if (!pool.vmm_enabled() || pool.has_active_fork() || vmm.mapped_slabs() <= 1) return MakeRoom::kShort;
-    // One slab always stays mapped, and so does the context of the running requests. The request itself may map one more and
-    // the headroom.
-    ds41::KvAdmissionBudget active;
-    for (const auto& [_, q] : engine->reqs) active.reserve(&pool, -1, q.prompt.size(), q.params.max_tokens);
-    const int slab_pages = std::max(1, pool.mapped_pages() / vmm.mapped_slabs());
-    const int kept_slabs = std::max(1, (active.pages + slab_pages - 1) / slab_pages);
+    // One slab always stays mapped. The request itself may map one more and the headroom.
     const uint64_t slab_mib = (vmm.physical_mapped_bytes() / static_cast<size_t>(vmm.mapped_slabs())) >> 20;
     const uint64_t spare_mib = slab_mib * static_cast<uint64_t>(pool.vmm_config().headroom_slabs + 1) + 32u;
     int dropped = 0;
     const MakeRoom r = ds41::kv_vmm::make_room_idle(
-        need_avail_mib, spare_mib, slab_mib * static_cast<uint64_t>(std::max(0, vmm.mapped_slabs() - kept_slabs)),
+        need_avail_mib, spare_mib, slab_mib * static_cast<uint64_t>(vmm.mapped_slabs() - 1),
         [](uint64_t& mib) {
             size_t v = 0u;
             const bool known = read_proc_memavailable_mib(v);

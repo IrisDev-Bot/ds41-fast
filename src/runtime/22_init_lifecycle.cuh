@@ -3086,9 +3086,12 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     dec_ucfg.enable_apst_keepalive = true;
     dec_ucfg.apst_keepalive_ms     = ds41::tp2::kApstKeepaliveMs; // 7 ms
     dec_ucfg.drive                 = ds41::tp2::read_drive_command_map(tp2_experts_fd_);
-    std::fprintf(stderr, "[ds41_tp2_nvme] rank=%d reads: at most %u KiB per drive command, expert file in %zu extents%s\n",
+    const char* why_plain          = nullptr;
+    dec_ucfg.align_bytes           = ds41::tp2::resolve_aligned_reads(
+        weights_->world_size(), std::getenv("DS41_OFFLOAD_ALIGNED_READS"), dec_ucfg.drive, &why_plain);
+    std::fprintf(stderr, "[ds41_tp2_nvme] rank=%d reads: at most %u KiB per drive command, expert file in %zu extents, %s%s%s\n",
                  weights_->rank(), dec_ucfg.drive.command_bytes / 1024u, dec_ucfg.drive.borders.size() + 1u,
-                 dec_ucfg.align_bytes > 0u ? ", aligned" : "");
+                 dec_ucfg.align_bytes > 0u ? "aligned" : "plain", why_plain != nullptr ? ": " : "", why_plain != nullptr ? why_plain : "");
     const bool ahead_tail = ds41::tp2::resolve_read_ahead_tail(std::getenv("DS41_OFFLOAD_READ_AHEAD_TAIL"));
     if (ahead_tail) dec_ucfg.read_ahead_chunks = ds41::tp2::kReadAheadTailChunks;
     if (!tp2_uring_.init(dec_ucfg,
@@ -3114,6 +3117,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     ds41::tp2::Tp2NvmeEngineConfig pf_ucfg{};
     pf_ucfg.enable_apst_keepalive = false;
     pf_ucfg.drive                 = dec_ucfg.drive;
+    pf_ucfg.align_bytes           = dec_ucfg.align_bytes;
     if (prefill_stream) {
         pf_ucfg.read_ahead_chunk_bytes = ds41::tp2::kStreamChunkBytes;
         pf_ucfg.read_ahead_chunks      = ds41::tp2::kStreamWindowBytes / ds41::tp2::kStreamChunkBytes;

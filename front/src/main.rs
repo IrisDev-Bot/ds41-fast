@@ -30,15 +30,6 @@ const PEER_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 const METRICS_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_REQ_BYTES: usize = 32 * 1024 * 1024;
-/// With vision a request may be larger than `MAX_REQ_BYTES`, but all requests above it together, while they are read and
-/// parsed, may not. The next one waits.
-const MAX_IMAGE_REQ_BYTES: usize = 128 * 1024 * 1024;
-/// A client that sends a large request needs at least this speed, or it runs into the timeout.
-const MIN_READ_BYTES_PER_SEC: usize = 1024 * 1024;
-/// How often a request with images looks whether there is room for it (`EngineDriver::submit_when_room`).
-const ROOM_POLL: Duration = Duration::from_millis(50);
-const ROOM_RETRY: Duration = Duration::from_secs(5);
-const ROOM_RETRY_IDLE: Duration = Duration::from_millis(250);
 const EOS_TOKEN_ID: i32 = 1;
 const VOCAB_SIZE: i32 = 129_280;
 const MAX_CACHE_SALT_BYTES: usize = 4096;
@@ -1018,10 +1009,20 @@ fn parse_content_blocks_with_images(
                         if !vision_enabled {
                             return Err("vision is disabled; restart without --no-vision".to_string());
                         }
-                        vision::check_image_limits(images.len() + 1, *total_vis_tokens)?;
+                        if images.len() >= vision::MAX_IMAGES_PER_REQUEST {
+                            return Err(format!(
+                                "too many images in request (max {})",
+                                vision::MAX_IMAGES_PER_REQUEST
+                            ));
+                        }
                         let prepared = parse_image_block_to_prepared(item)?;
                         let next_total = total_vis_tokens.saturating_add(prepared.span_tokens);
-                        vision::check_image_limits(images.len() + 1, next_total)?;
+                        if next_total > vision::MAX_VISION_TOKENS_PER_REQUEST {
+                            return Err(format!(
+                                "total image tokens ({next_total}) exceeds per-request limit ({})",
+                                vision::MAX_VISION_TOKENS_PER_REQUEST
+                            ));
+                        }
                         *total_vis_tokens = next_total;
                         blocks.push(encoding1214::ContentBlock::Image(images.len()));
                         images.push(prepared);
@@ -1389,7 +1390,6 @@ fn parse_chat_messages_with_images(
     }
     let mut unordered: Vec<Option<vision::PreparedImage>> = images.into_iter().map(Some).collect();
     let images = encoding1214::image_order(&msgs).into_iter().map(|i| unordered[i].take().unwrap()).collect();
-    large_request_parsed();
     Ok((msgs, images))
 }
 
@@ -1847,14 +1847,13 @@ impl SubmitReply {
     }
 }
 
-/// One engine submit, text or images (through `ds41_engine_submit_image_source` or `ds41_engine_submit_images` if the
-/// library has it). Returns `(status_rc, optional_cached_tokens_from_submit_ex)`. The images of an admitted request may
-/// belong to the engine then, and `images` is empty.
+/// One engine submit, text or images (through `ds41_engine_submit_images` if the library has it).
+/// Returns `(status_rc, optional_cached_tokens_from_submit_ex)`.
 fn engine_submit(
     engine: &ffi::LoadedEngine,
     params: &ffi::Ds41ReqParams,
     prompt_ids: &[i32],
-    images: &mut Vec<vision::PreparedImage>,
+    images: &mut [vision::PreparedImage],
     opts: &ffi::Ds41SubmitOpts,
 ) -> (i32, Option<u32>) {
     if images.is_empty() {
@@ -1866,25 +1865,6 @@ fn engine_submit(
     if opts.cache_salt_hash != 0 || opts.ignore_eos != 0 {
         return (ffi::DS41_ERR_INVALID_ARG, None);
     }
-    // With DS41_VISION_ASYNC=1 the images are encoded before the submit, if they are few enough for that.
-    let encoded_first = images.iter().any(|i| i.is_withheld()) && vision::fits_one_submit(images);
-    if engine.supports_image_source() && !encoded_first {
-        let res = vision::ImageSource::submit(images, vision_cache::global(), |refs, source| {
-            engine.submit_image_source(params, prompt_ids, refs, opts, source)
-        });
-        return res.map_or_else(|rc| (rc, None), |cached| (ffi::DS41_OK, Some(cached)));
-    }
-    submit_with_pixels(engine, params, prompt_ids, images, opts)
-}
-
-/// All images come with the submit: at most `vision::MAX_IMAGES_PER_SUBMIT`.
-fn submit_with_pixels(
-    engine: &ffi::LoadedEngine,
-    params: &ffi::Ds41ReqParams,
-    prompt_ids: &[i32],
-    images: &mut [vision::PreparedImage],
-    opts: &ffi::Ds41SubmitOpts,
-) -> (i32, Option<u32>) {
     if engine.supports_image_refs() {
         let verify = vision_cache::global().verify();
         let mut refs: Vec<ffi::Ds41ImageRef> = images.iter_mut().map(|i| i.ffi_ref(verify)).collect();
@@ -1912,6 +1892,10 @@ fn submit_with_pixels(
     }
     if !opts.is_default() {
         return (ffi::DS41_ERR_NOT_FOUND, None);
+    }
+    // This call cannot ask for missing pixels.
+    if images.iter().any(|img| img.patches_f32.is_empty()) {
+        return (ffi::DS41_ERR_OOM_FLOOR, None);
     }
     let c_imgs: Vec<ffi::Ds41ImageInput> = images
         .iter()
@@ -1950,7 +1934,7 @@ fn engine_submit_with_grammar(
     engine: &ffi::LoadedEngine,
     params: &ffi::Ds41ReqParams,
     prompt_ids: &[i32],
-    images: &mut Vec<vision::PreparedImage>,
+    images: &mut [vision::PreparedImage],
     opts: &ffi::Ds41SubmitOpts,
     grammar: Option<&Arc<json_schema::SchemaMask>>,
 ) -> (i32, Option<u32>, Option<i32>) {
@@ -2604,14 +2588,13 @@ impl EngineDriver {
                     wait_err = Some(GenerationError::TimedOut);
                     return (ffi::DS41_ERR_CANCELLED, None, Vec::new(), Vec::new());
                 }
-                match self.submit_when_room(
+                match self.submit_once_wait(
                     params,
                     prompt_ids,
                     images,
                     opts,
-                    &grammar,
-                    deadline,
-                    disconnected,
+                    grammar.clone(),
+                    Some((deadline, disconnected)),
                 ) {
                     Ok((rx, reserve, reply)) => {
                         let pacer = pace::Pacer::new(Arc::clone(&self.pace), reserve);
@@ -2633,57 +2616,6 @@ impl EngineDriver {
             Err(vision::SubmitResolveError::TimedOut) => Err(GenerationError::TimedOut),
             Err(vision::SubmitResolveError::Disconnected) => Err(GenerationError::Disconnected),
             Err(vision::SubmitResolveError::Engine(rc)) => Err(GenerationError::EngineError(rc)),
-        }
-    }
-
-    /// A request with images that does not fit beside the running ones waits for its turn: it is submitted again when a
-    /// request has ended, and now and then. It is refused like any other request once nothing else runs.
-    #[allow(clippy::too_many_arguments)]
-    fn submit_when_room(
-        &self,
-        params: &ffi::Ds41ReqParams,
-        mut prompt_ids: Vec<i32>,
-        mut images: Vec<vision::PreparedImage>,
-        opts: ffi::Ds41SubmitOpts,
-        grammar: &Option<Arc<json_schema::SchemaMask>>,
-        deadline: Instant,
-        disconnected: &dyn Fn() -> bool,
-    ) -> Result<(Receiver<StepResult>, Arc<pace::Reserve>, SubmitReply), GenerationError> {
-        let ended = || {
-            let m = self.frontend_metrics.snapshot();
-            m.completed_ok + m.completed_cancelled + m.completed_error
-        };
-        let has_images = !images.is_empty();
-        let need = prompt_ids.len() as u64 + params.max_tokens.max(0) as u64;
-        let mut wait = GenerationWait::with_deadline(deadline, disconnected);
-        let mut waited: Option<Instant> = None;
-        let mut alone = false;
-        loop {
-            let before = ended();
-            let (rx, reserve, reply) =
-                self.submit_once_wait(params, prompt_ids, images, opts, grammar.clone(), Some((deadline, disconnected)))?;
-            let refused = matches!(reply.rc, ffi::DS41_ERR_ADMISSION | ffi::DS41_ERR_OOM_FLOOR);
-            if refused && need > u64::from(self.kv_pool_tokens) {
-                return Err(GenerationError::NeverFits { need, pool: self.kv_pool_tokens });
-            }
-            let idle = self.metrics().active_slots == 0;
-            if !refused || !has_images || (idle && alone) {
-                if let (Some(t0), false) = (waited, refused) {
-                    eprintln!("ds41-serve: req={} waited {:.1} s for its turn", params.request_id, t0.elapsed().as_secs_f64());
-                }
-                return Ok((rx, reserve, reply));
-            }
-            if waited.is_none() {
-                eprintln!("ds41-serve: req={} has images and does not fit beside the running requests, it waits", params.request_id);
-            }
-            waited.get_or_insert_with(Instant::now);
-            alone = idle;
-            prompt_ids = reply.prompt_ids;
-            images = reply.images;
-            let retry = Instant::now() + if idle { ROOM_RETRY_IDLE } else { ROOM_RETRY };
-            while Instant::now() < retry && ended() == before {
-                std::thread::sleep(wait.next_slice()?.min(ROOM_POLL));
-            }
         }
     }
 
@@ -2797,10 +2729,7 @@ impl EngineDriver {
                 GenerationError::TimedOut
                 | GenerationError::EngineError(_)
                 | GenerationError::NumericalFault(_)
-                | GenerationError::GrammarFault
-                | GenerationError::ImageFault
-                | GenerationError::ImageMemory
-                    | GenerationError::NeverFits { .. } => RequestOutcome::Error,
+                | GenerationError::GrammarFault => RequestOutcome::Error,
             };
             self.frontend_metrics
                 .record_completed(outcome, submitted_at.elapsed());
@@ -3407,9 +3336,6 @@ fn driver_loop(
                     ));
                 }
             }
-            if matches!(rc, ffi::DS41_ERR_ADMISSION | ffi::DS41_ERR_OOM_FLOOR) {
-                cached_metrics.refresh(&engine); // `submit_when_room` waits only while something else runs
-            }
             let send_err = job
                 .reply_rc
                 .send(SubmitReply { rc, prefix, prompt_ids: job.prompt_ids, images: job.images })
@@ -3800,11 +3726,8 @@ impl StepRecv<'_> {
                     return Err(GenerationError::Cancelled);
                 }
                 if last.finish_reason == FINISH_REASON_FAULT {
-                    match last.reserved {
-                        FAULT_CAUSE_GRAMMAR => return Err(GenerationError::GrammarFault),
-                        FAULT_CAUSE_IMAGE => return Err(GenerationError::ImageFault),
-                        FAULT_CAUSE_IMAGE_MEMORY => return Err(GenerationError::ImageMemory),
-                        _ => {}
+                    if last.reserved == FAULT_CAUSE_GRAMMAR {
+                        return Err(GenerationError::GrammarFault);
                     }
                     NUMERICAL_FAULTS.fetch_add(1, Ordering::Relaxed);
                     return Err(GenerationError::NumericalFault(last.reserved));
@@ -4046,10 +3969,7 @@ impl EngineBackend for EngineDriver {
                     GenerationError::TimedOut
                     | GenerationError::EngineError(_)
                     | GenerationError::NumericalFault(_)
-                    | GenerationError::GrammarFault
-                    | GenerationError::ImageFault
-                    | GenerationError::ImageMemory
-                    | GenerationError::NeverFits { .. } => RequestOutcome::Error,
+                    | GenerationError::GrammarFault => RequestOutcome::Error,
                 };
                 self.frontend_metrics
                     .record_completed(outcome, submitted_at.elapsed());
@@ -4168,10 +4088,7 @@ impl EngineBackend for EngineDriver {
                     GenerationError::TimedOut
                     | GenerationError::EngineError(_)
                     | GenerationError::NumericalFault(_)
-                    | GenerationError::GrammarFault
-                    | GenerationError::ImageFault
-                    | GenerationError::ImageMemory
-                    | GenerationError::NeverFits { .. } => RequestOutcome::Error,
+                    | GenerationError::GrammarFault => RequestOutcome::Error,
                 };
                 self.frontend_metrics
                     .record_completed(outcome, submitted_at.elapsed());
@@ -4494,19 +4411,11 @@ enum GenerationError {
     NumericalFault(u8),
     /// Constrained grammar callback error or empty allowed-token mask (does not indicate numerical state corruption).
     GrammarFault,
-    /// The engine asked for an image of the request and could not read or encode it.
-    ImageFault,
-    /// There was no free memory for the images when their turn came.
-    ImageMemory,
-    /// Prompt and answer need more context than the server has for all conversations together.
-    NeverFits { need: u64, pool: u32 },
 }
 
 /// `finish_reason` of a request the engine quarantined (include/ds41_numeric_guard.hpp).
 const FINISH_REASON_FAULT: u8 = 4;
 const FAULT_CAUSE_GRAMMAR: u8 = 3;
-const FAULT_CAUSE_IMAGE: u8 = 4;
-const FAULT_CAUSE_IMAGE_MEMORY: u8 = 5;
 static NUMERICAL_FAULTS: AtomicU64 = AtomicU64::new(0);
 
 impl GenerationError {
@@ -4519,26 +4428,6 @@ impl GenerationError {
             Self::Cancelled => "cancelled",
             Self::NumericalFault(_) => "numerical_fault",
             Self::GrammarFault => "grammar_fault",
-            Self::ImageFault => "image_error",
-            Self::ImageMemory => "overloaded",
-            Self::NeverFits { .. } => "context_length_exceeded",
-        }
-    }
-
-    /// HTTP status and Anthropic error type.
-    fn status(&self) -> (&'static str, &'static str) {
-        match self {
-            Self::ImageFault | Self::NeverFits { .. } => ("400 Bad Request", "invalid_request_error"),
-            Self::ImageMemory => ("503 Service Unavailable", "overloaded_error"),
-            _ => ("500 Internal Server Error", "api_error"),
-        }
-    }
-
-    /// HTTP status of a request that ended before the engine took it.
-    fn submit_status(&self) -> &'static str {
-        match self {
-            Self::NeverFits { .. } => self.status().0,
-            _ => "504 Gateway Timeout",
         }
     }
 
@@ -4553,15 +4442,6 @@ impl GenerationError {
             Self::GrammarFault => {
                 "grammar fault: constrained decoding failed or hit an empty token mask; the request was stopped".to_string()
             }
-            Self::ImageFault => {
-                "an image of this request could not be read, its PNG or JPEG data may be damaged; the request was stopped".to_string()
-            }
-            Self::ImageMemory => {
-                "not enough free memory for the images of this request right now, try again in a minute".to_string()
-            }
-            Self::NeverFits { need, pool } => format!(
-                "prompt and max_tokens need {need} tokens of context, this server has {pool} for all conversations together"
-            ),
             Self::EngineError(rc) => format!("engine step failed (rc={rc})"),
             Self::TimedOut => "generation timed out before completion".to_string(),
             Self::Cancelled => "generation cancelled".to_string(),
@@ -5336,6 +5216,9 @@ fn submit_error_openai(rc: i32, params: &ffi::Ds41ReqParams, prompt_len: usize) 
             "{\"error\":\"invalid request parameters (check prompt_len + max_tokens <= max_model_len, temperature >= 0, top_p in (0,1], top_k >= 0)\"}",
         );
     }
+    if let Some(text) = vision::never_fit_text(rc) {
+        return http_json_error("400 Bad Request", &format!(r#"{{"error":"{text}"}}"#));
+    }
     if rc == ffi::DS41_ERR_NOT_FOUND {
         return http_json_error(
             "501 Not Implemented",
@@ -5548,7 +5431,7 @@ fn submit_chat_cancellable<'a, B: EngineBackend>(
                     json_escape(&other.message()),
                     other.code()
                 );
-                Some(http_json_error(other.submit_status(), &msg))
+                Some(http_json_error("504 Gateway Timeout", &msg))
             }
         })
 }
@@ -5667,17 +5550,14 @@ fn handle_parsed_chat<B: EngineBackend>(
         Err(GenerationError::Disconnected) => return String::new(),
         Err(error) => {
             let msg = match error {
-                GenerationError::NumericalFault(_)
-                | GenerationError::GrammarFault
-                | GenerationError::ImageFault
-                | GenerationError::ImageMemory => format!(
+                GenerationError::NumericalFault(_) | GenerationError::GrammarFault => format!(
                     r#"{{"error":{{"type":"server_error","code":"{}","message":"{}"}}}}"#,
                     error.code(),
                     json_escape(&error.message())
                 ),
                 _ => format!(r#"{{"error":"{}"}}"#, error.message()),
             };
-            return http_json_error(error.status().0, &msg);
+            return http_json_error("500 Internal Server Error", &msg);
         }
     };
 
@@ -5711,6 +5591,9 @@ fn refused_text(rc: i32, busy: &'static str) -> &'static str {
 }
 
 fn submit_error_anthropic(submit_rc: i32) -> String {
+    if let Some(text) = vision::never_fit_text(submit_rc) {
+        return anthropic_invalid_error(&text);
+    }
     if submit_rc == ffi::DS41_ERR_INVALID_ARG {
         let msg = r#"{"type":"error","error":{"type":"invalid_request_error","message":"invalid request or unsupported top_p/top_k with temperature > 0"}}"#;
         return http_json_error("400 Bad Request", msg);
@@ -5783,9 +5666,8 @@ fn submit_failure_anthropic(error: GenerationError) -> Option<String> {
         GenerationError::Disconnected | GenerationError::Cancelled | GenerationError::EngineError(ffi::DS41_ERR_CANCELLED) => None,
         GenerationError::EngineError(rc) => Some(submit_error_anthropic(rc)),
         other => {
-            let (status, kind) = other.status();
-            let msg = format!(r#"{{"type":"error","error":{{"type":"{kind}","message":"{}"}}}}"#, json_escape(&other.message()));
-            Some(http_json_error(status, &msg))
+            let msg = format!(r#"{{"type":"error","error":{{"type":"api_error","message":"{}"}}}}"#, json_escape(&other.message()));
+            Some(http_json_error("500 Internal Server Error", &msg))
         }
     }
 }
@@ -5892,13 +5774,11 @@ fn handle_parsed_anthropic_messages<B: EngineBackend>(
         Ok(g) => g,
         Err(GenerationError::Disconnected) => return String::new(),
         Err(error) => {
-            let (status, kind) = error.status();
-            let status = if kind == "overloaded_error" { "529 Overloaded" } else { status };
             let msg = format!(
-                r#"{{"type":"error","error":{{"type":"{kind}","message":"{}"}}}}"#,
+                r#"{{"type":"error","error":{{"type":"api_error","message":"{}"}}}}"#,
                 error.message()
             );
-            return http_json_error(status, &msg);
+            return http_json_error("500 Internal Server Error", &msg);
         }
     };
 
@@ -6117,8 +5997,6 @@ thread_local! {
     static TEST_KEEPALIVE_MS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
-const SSE_HEADER: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n";
-
 /// OpenAI-compatible streams: an SSE comment line, ignored by SSE parsers.
 const OPENAI_SSE_KEEPALIVE: &str = ": keepalive\n\n";
 /// Anthropic streams: the documented `ping` event.
@@ -6142,59 +6020,6 @@ fn write_sse_frame(tcp: &mut impl Write, frame: &str) -> std::io::Result<()> {
     tcp.flush()
 }
 
-/// The start of a stream whose request may wait for its turn: after the first keepalive interval the client gets the
-/// header and from then on a comment line now and then, so it does not give up.
-struct EarlyStream<'a, W: Write> {
-    tcp: std::cell::RefCell<&'a mut W>,
-    every: Option<Duration>,
-    next: std::cell::Cell<Instant>,
-    open: std::cell::Cell<bool>,
-    disconnected: &'a dyn Fn() -> bool,
-}
-
-impl<'a, W: Write> EarlyStream<'a, W> {
-    fn new(tcp: &'a mut W, may_wait: bool, disconnected: &'a dyn Fn() -> bool) -> Self {
-        let every = sse_keepalive_interval().filter(|_| may_wait);
-        Self {
-            tcp: std::cell::RefCell::new(tcp),
-            every,
-            next: std::cell::Cell::new(Instant::now() + every.unwrap_or_default()),
-            open: std::cell::Cell::new(false),
-            disconnected,
-        }
-    }
-
-    /// Called while the request waits. True if the client is gone.
-    fn poll(&self) -> bool {
-        if (self.disconnected)() {
-            return true;
-        }
-        let Some(every) = self.every else { return false };
-        if Instant::now() < self.next.get() {
-            return false;
-        }
-        self.next.set(Instant::now() + every);
-        let header = if self.open.replace(true) { "" } else { SSE_HEADER };
-        write_sse_frame(&mut **self.tcp.borrow_mut(), &format!("{header}{OPENAI_SSE_KEEPALIVE}")).is_err()
-    }
-
-    /// What is still to be sent of the header.
-    fn header(self) -> &'static str {
-        if self.open.get() { "" } else { SSE_HEADER }
-    }
-
-    /// The request was refused: `response` is a whole HTTP response, or its body becomes the last event of the open stream.
-    fn refuse(self, response: &str) {
-        let tcp = self.tcp.into_inner();
-        if self.open.get() {
-            let body = response.split_once("\r\n\r\n").map_or(response, |(_, body)| body);
-            let _ = write_sse_frame(tcp, &format!("event: error\ndata: {body}\n\n"));
-        } else {
-            let _ = tcp.write_all(response.as_bytes());
-        }
-    }
-}
-
 fn write_sse_error(tcp: &mut impl Write, error: GenerationError) {
     if matches!(error, GenerationError::Disconnected) {
         return;
@@ -6212,9 +6037,8 @@ fn write_anthropic_sse_error(tcp: &mut impl Write, error: GenerationError) {
         return;
     }
     let message = json_escape(&error.message());
-    let kind = error.status().1;
     let frame = format!(
-        "event: error\ndata: {{\"type\":\"error\",\"error\":{{\"type\":\"{kind}\",\"message\":\"{message}\"}}}}\n\n"
+        "event: error\ndata: {{\"type\":\"error\",\"error\":{{\"type\":\"api_error\",\"message\":\"{message}\"}}}}\n\n"
     );
     let _ = write_sse_frame(tcp, &frame);
 }
@@ -6345,7 +6169,6 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
     let prompt_len = prompt_ids.len();
     let submitted = trace_start.map(|_| Instant::now());
     let mut first_step = None;
-    let early = EarlyStream::new(tcp, !images.is_empty(), disconnected);
     let mut stream = match submit_chat_cancellable(
         backend,
         &root,
@@ -6355,16 +6178,19 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
         opts,
         grammar,
         generation_timeout(true),
-        &|| early.poll(),
+        disconnected,
     ) {
         Ok(s) => s,
-        Err(Some(resp)) => return early.refuse(&resp),
+        Err(Some(resp)) => {
+            let _ = tcp.write_all(resp.as_bytes());
+            return;
+        }
         Err(None) => return,
     };
     drop(root);
     stream.set_streaming();
 
-    let hdr = early.header();
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n";
     if write_sse_frame(tcp, hdr).is_err() {
         stream.cancel();
         return;
@@ -6720,7 +6546,6 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
         flags: resolved_model.glp_flag,
         ..Default::default()
     };
-    let early = EarlyStream::new(tcp, !images.is_empty(), disconnected);
     let submit_res = backend
         .submit_request_full_cancellable(
             &params,
@@ -6729,13 +6554,13 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
             submit_opts,
             None,
             generation_timeout(true),
-            &|| early.poll(),
+            disconnected,
         );
     let mut stream = match submit_res {
         Ok(s) => s,
         Err(error) => {
             if let Some(resp) = submit_failure_anthropic(error) {
-                early.refuse(&resp);
+                let _ = tcp.write_all(resp.as_bytes());
             }
             return;
         }
@@ -6745,9 +6570,9 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
     let msg_id = format!("msg_ds41_{req_id}");
     let model_esc = json_escape(&resolved_model.anthropic_model_id);
     let input_usage = anthropic_input_usage_fields(prompt_len, cached_prompt_tokens(stream.prefix(), prompt_len));
-    let hdr = early.header();
     let hdr = format!(
-        "{hdr}event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"{msg_id}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"{model_esc}\",\"content\":[],\"usage\":{{{input_usage},\"output_tokens\":0}}}}}}\n\n"
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n\
+         event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"{msg_id}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"{model_esc}\",\"content\":[],\"usage\":{{{input_usage},\"output_tokens\":0}}}}}}\n\n"
     );
     if write_sse_frame(tcp, &hdr).is_err() {
         stream.cancel();
@@ -7778,7 +7603,7 @@ fn serve_parsed_openai_completions_live<B: EngineBackend>(
                 json_escape(&error.message()),
                 error.code()
             );
-            let _ = tcp.write_all(http_json_error(error.submit_status(), &msg).as_bytes());
+            let _ = tcp.write_all(http_json_error("504 Gateway Timeout", &msg).as_bytes());
             return;
         }
     };
@@ -7845,7 +7670,8 @@ fn serve_parsed_openai_completions_live<B: EngineBackend>(
     }
 
     stream.set_streaming();
-    if write_sse_frame(tcp, SSE_HEADER).is_err() {
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n";
+    if write_sse_frame(tcp, hdr).is_err() {
         stream.cancel();
         return;
     }
@@ -8268,59 +8094,6 @@ fn handle_http_with_tokenizer(
     handle_http_with_backend(engine, tokenizer, false, req, &|| false)
 }
 
-/// Bytes of the requests above `MAX_REQ_BYTES` that are being read or parsed.
-struct LargeRequests {
-    bytes: Mutex<usize>,
-    freed: Condvar,
-}
-
-static LARGE_REQUESTS: LargeRequests = LargeRequests { bytes: Mutex::new(0), freed: Condvar::new() };
-
-struct LargeRequest(usize);
-
-impl LargeRequest {
-    /// Waits until there is room for `bytes`.
-    fn acquire(bytes: usize) -> Self {
-        let q = &LARGE_REQUESTS;
-        let mut held = q.bytes.lock().unwrap_or_else(|e| e.into_inner());
-        while *held > 0 && *held + bytes > MAX_IMAGE_REQ_BYTES {
-            held = q.freed.wait(held).unwrap_or_else(|e| e.into_inner());
-        }
-        *held += bytes;
-        Self(bytes)
-    }
-}
-
-impl Drop for LargeRequest {
-    fn drop(&mut self) {
-        *LARGE_REQUESTS.bytes.lock().unwrap_or_else(|e| e.into_inner()) -= self.0;
-        LARGE_REQUESTS.freed.notify_all();
-    }
-}
-
-thread_local! {
-    // Every connection has a thread and one request.
-    static LARGE_REQUEST: std::cell::RefCell<Option<LargeRequest>> = const { std::cell::RefCell::new(None) };
-}
-
-/// The images of this thread's request are parsed.
-fn large_request_parsed() {
-    LARGE_REQUEST.with(|r| r.borrow_mut().take());
-}
-
-fn max_request_bytes() -> usize {
-    if vision::has_image_source() { MAX_IMAGE_REQ_BYTES } else { MAX_REQ_BYTES }
-}
-
-/// Closing a socket with unread bytes resets it, and the client may lose the answer. So let it finish sending.
-fn discard_rest(mut s: &TcpStream) {
-    let _ = s.shutdown(std::net::Shutdown::Write);
-    let _ = s.set_read_timeout(Some(Duration::from_secs(1)));
-    let until = Instant::now() + Duration::from_secs(10);
-    let mut buf = [0u8; 65536];
-    while Instant::now() < until && matches!(s.read(&mut buf), Ok(1..)) {}
-}
-
 #[derive(Debug, PartialEq, Eq)]
 enum HttpReadError {
     EofOrIo,
@@ -8455,14 +8228,7 @@ fn read_full_http_request_inner<R: Read>(
     max_bytes: usize,
 ) -> Result<String, HttpReadError> {
     use std::io::ErrorKind;
-    let mut deadline = Instant::now() + timeout;
-    // A large request first waits for its turn, and gets the time that its size needs.
-    let admit_large = |bytes: usize| {
-        let request = LargeRequest::acquire(bytes);
-        LARGE_REQUEST.with(|r| *r.borrow_mut() = Some(request));
-        Instant::now() + timeout + Duration::from_secs((bytes / MIN_READ_BYTES_PER_SEC) as u64)
-    };
-    let mut large = false;
+    let deadline = Instant::now() + timeout;
     let mut raw: Vec<u8> = Vec::with_capacity(16384);
     let mut chunk = [0u8; 8192];
     let mut header_end: Option<usize> = None;
@@ -8519,10 +8285,6 @@ fn read_full_http_request_inner<R: Read>(
                 raw.truncate(hend);
                 raw.extend_from_slice(&decoded_body);
                 break;
-            }
-            if !large && decoded_body.len() > MAX_REQ_BYTES {
-                large = true;
-                deadline = admit_large(max_bytes); // nobody knows its size yet
             }
             continue;
         }
@@ -8613,10 +8375,6 @@ fn read_full_http_request_inner<R: Read>(
                 if hend.checked_add(content_len).is_none_or(|total| total > max_bytes) {
                     return Err(HttpReadError::PayloadTooLarge);
                 }
-                if hend + content_len > MAX_REQ_BYTES {
-                    deadline = admit_large(hend + content_len);
-                    raw.reserve_exact(hend + content_len - raw.len());
-                }
                 if expect_continue && raw.len() - hend < content_len {
                     send_continue(stream).map_err(|_| HttpReadError::EofOrIo)?;
                 }
@@ -8648,7 +8406,7 @@ fn read_full_http_request_tcp(stream: &mut TcpStream) -> Result<String, HttpRead
             let _ = s.set_read_timeout(Some(rem));
         },
         READ_TIMEOUT,
-        max_request_bytes(),
+        MAX_REQ_BYTES,
     )
 }
 
@@ -8957,9 +8715,6 @@ fn main() {
             env_pack
         );
         vision_cache::activate_global(weights.as_bytes());
-        if engine.supports_image_source() {
-            vision::set_image_source();
-        }
     }
 
     let tokenizer = Arc::new(match &cli.tokenizer {
@@ -9095,14 +8850,12 @@ fn main() {
                     let _ = s.flush();
                 }
                 Err(HttpReadError::PayloadTooLarge) => {
-                    let body = format!(
-                        r#"{{"error":"request payload too large (max {} MiB)"}}"#,
-                        max_request_bytes() >> 20
+                    let resp = http_json_error(
+                        "413 Payload Too Large",
+                        r#"{"error":"request payload too large"}"#,
                     );
-                    let resp = http_json_error("413 Payload Too Large", &body);
                     let _ = s.write_all(resp.as_bytes());
                     let _ = s.flush();
-                    discard_rest(&s);
                 }
                 Err(HttpReadError::TimedOut) => {
                     let resp = http_json_error(
@@ -12019,276 +11772,6 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         driver.shutdown();
     }
 
-    /// The body of a chat request with these images, a short text before each one.
-    fn images_body(talk: &str, urls: &[String], question: &str) -> String {
-        let texts: Vec<String> = (0..urls.len()).map(|i| format!("{talk} screenshot {i}")).collect();
-        let mut parts: Vec<(&str, Option<&str>)> = texts.iter().zip(urls).map(|(t, u)| (t.as_str(), Some(u.as_str()))).collect();
-        parts.push((question, None));
-        vl_body(&parts)
-    }
-
-    /// 100 images fill most of the feature cache that all tests share.
-    static MANY_IMAGES: Mutex<()> = Mutex::new(());
-
-    fn image_urls(talk: &str, n: usize) -> Vec<String> {
-        (0..n).map(|i| tagged_png_url(&format!("{talk}-{i}"))).collect()
-    }
-
-    fn vision_driver(max_slots: u32) -> (Arc<ffi::LoadedEngine>, EngineDriver) {
-        let cfg = ffi::EngineLoadConfig { max_slots, enable_vision: true, ..Default::default() };
-        let engine = Arc::new(ffi::LoadedEngine::load_with_cfg(default_lib_path(), &cfg).unwrap());
-        assert!(engine.supports_image_source());
-        vision_cache::global().activate(b"test-weights");
-        let driver = EngineDriver::with_coalesce_us(Arc::clone(&engine), 0);
-        (engine, driver)
-    }
-
-    #[test]
-    fn image_limits_name_themselves() {
-        assert!(vision::check_image_limits(32, 16_384).is_ok());
-        assert!(vision::check_image_limits(33, 1).unwrap_err().contains("max 32"));
-        assert!(vision::check_image_limits(1, 16_385).unwrap_err().contains("16384"));
-        assert_eq!(max_request_bytes(), 32 << 20);
-        vision::TEST_IMAGE_SOURCE.with(|c| c.set(true));
-        assert!(vision::check_image_limits(1024, 1_000_000).is_ok());
-        assert!(vision::check_image_limits(1025, 1).unwrap_err().contains("max 1024"));
-        assert_eq!(max_request_bytes(), 128 << 20);
-
-        let (_, driver) = vision_driver(4);
-        let tok = default_fallback_tokenizer();
-        let run = |n: usize| handle_chat_completions(&driver, tok, &images_body("limit", &vec![tagged_png_url("limit"); n], "?"), &|| false);
-        assert!(run(33).starts_with("HTTP/1.1 200 OK"));
-        assert!(run(1024).starts_with("HTTP/1.1 200 OK"));
-        let over = run(1025);
-        assert!(over.starts_with("HTTP/1.1 400") && over.contains("too many images in request (max 1024)"), "{over}");
-        driver.shutdown();
-    }
-
-    /// 100 images, then a new one: the features are those of a submit with all images at once, and only the new image is
-    /// encoded in the second turn.
-    #[test]
-    fn long_image_conversation_goes_chunk_by_chunk() {
-        vision::TEST_IMAGE_SOURCE.with(|c| c.set(true));
-        let (engine, driver) = vision_driver(4);
-        let tok = default_fallback_tokenizer();
-        let run = |urls: &[String], q: &str| cached_tokens_of(&handle_chat_completions(&driver, tok, &images_body("long", urls, q), &|| false));
-        let _cache = MANY_IMAGES.lock().unwrap_or_else(|e| e.into_inner());
-        let mut urls = image_urls("long", 100);
-        assert_eq!(run(&urls, "first?"), 0);
-        for i in [0, 31, 32, 99] {
-            let rows = cached_rows(&format!("long-{i}")).expect("encoded");
-            assert_eq!(rows.len(), 184 * 5120);
-            let raw = vision::parse_data_image_url(&urls[i]).unwrap();
-            let mut one = vision::prepare_image_from_bytes(&raw).unwrap();
-            one.source_id = vision_cache::global().source_id(&raw);
-            one.span_start = 1;
-            let mut prompt = vec![0];
-            prompt.extend(std::iter::repeat_n(encoding1214::IMAGE_TOKEN_ID, 184));
-            prompt.push(20);
-            let mut refs = [one.ffi_ref(false)];
-            let mut out = vec![0u16; rows.len()];
-            refs[0].features_out = out.as_mut_ptr();
-            let sync = ffi::LoadedEngine::load_with_cfg(
-                default_lib_path(), &ffi::EngineLoadConfig { enable_vision: true, ..Default::default() },
-            ).unwrap();
-            assert_eq!(sync.submit_images(&short_req(1, 1), &prompt, &mut refs), ffi::DS41_OK);
-            assert!(rows == out, "image {i}");
-        }
-        urls.push(tagged_png_url("long-100"));
-        assert!(cached_rows("long-100").is_none());
-        assert!(run(&urls, "second?") >= 100 * 184);
-        assert!(cached_rows("long-100").is_some());
-        // An old screenshot is taken out: everything behind it is read again.
-        urls.remove(40);
-        let reused = run(&urls, "third?");
-        assert!((40 * 184..60 * 184).contains(&reused), "{reused}");
-        assert_eq!(engine.metrics().active_slots, 0);
-        driver.shutdown();
-    }
-
-    /// Four conversations with 32 images start at once on an engine with room for two. The others wait for their turn.
-    /// Then every conversation gets one image per turn.
-    #[test]
-    fn four_image_conversations_wait_for_their_turn() {
-        let (engine, driver) = vision_driver(2);
-        let tok = default_fallback_tokenizer();
-        let _cache = MANY_IMAGES.lock().unwrap_or_else(|e| e.into_inner());
-        let start = std::sync::Barrier::new(4);
-        std::thread::scope(|s| {
-            for talk in ["ui-a", "ui-b", "ui-c", "ui-d"] {
-                let (driver, start) = (&driver, &start);
-                s.spawn(move || {
-                    vision::TEST_IMAGE_SOURCE.with(|c| c.set(true));
-                    let mut urls = image_urls(talk, 32);
-                    start.wait();
-                    for turn in 0..4 {
-                        let resp = handle_chat_completions(driver, tok, &images_body(talk, &urls, "what changed?"), &|| false);
-                        assert!(resp.starts_with("HTTP/1.1 200 OK"), "{talk} {turn}: {resp}"); // never "try again"
-                        urls.push(tagged_png_url(&format!("{talk}-new-{turn}")));
-                    }
-                });
-            }
-        });
-        assert_eq!(engine.metrics().active_slots, 0);
-        driver.shutdown();
-    }
-
-    #[test]
-    fn waiting_for_room_ends_with_the_deadline_the_client_or_an_idle_engine() {
-        let (engine, driver) = vision_driver(1);
-        assert_eq!(engine.submit(&short_req(900, 1), &[7, 8, 9]), ffi::DS41_OK); // the driver does not know it: it stays
-        let r = image_request(&driver, 1, "room", Duration::from_millis(300), &|| false);
-        assert!(matches!(r, Err(GenerationError::TimedOut)), "{r:?}");
-        let polls = AtomicUsize::new(0);
-        let r = image_request(&driver, 2, "room", LONG, &|| polls.fetch_add(1, Ordering::Relaxed) > 5);
-        assert!(matches!(r, Err(GenerationError::Disconnected)), "{r:?}");
-        // Without images a request is refused at once, as before.
-        assert_eq!(driver.submit(&short_req(3, 1), vec![1, 2]).err(), Some(ffi::DS41_ERR_ADMISSION));
-        std::thread::scope(|s| {
-            let waiting = s.spawn(|| image_request(&driver, 4, "room", LONG, &|| false));
-            std::thread::sleep(Duration::from_millis(100));
-            assert!(!waiting.is_finished());
-            assert_eq!(engine.cancel(900), ffi::DS41_OK);
-            engine.step(&mut std::array::from_fn::<_, 8, _>(|_| ffi::Ds41StepToken::default())).unwrap();
-            assert_eq!(waiting.join().unwrap().unwrap(), 3);
-        });
-        driver.shutdown();
-    }
-
-    /// (path, body) of the same request with one image on every endpoint.
-    fn image_calls(tag: &str, stream: bool) -> [(&'static str, String); 3] {
-        let url = tagged_png_url(tag);
-        let data = url.split_once("base64,").unwrap().1;
-        let user = |parts: String| format!(r#"[{{"role":"user","content":[{parts}]}}]"#);
-        let head = format!(r#""model":"m","temperature":0,"stream":{stream}"#);
-        [
-            ("/v1/chat/completions", format!(r#"{{{head},"max_tokens":4,"messages":{}}}"#,
-                user(format!(r#"{{"type":"image_url","image_url":{{"url":"{url}"}}}}"#)))),
-            ("/v1/messages", format!(r#"{{{head},"max_tokens":4,"messages":{}}}"#,
-                user(format!(r#"{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{data}"}}}}"#)))),
-            ("/v1/responses", format!(r#"{{{head},"max_output_tokens":4,"input":{}}}"#,
-                user(format!(r#"{{"type":"input_image","image_url":"{url}"}}"#)))),
-        ]
-    }
-
-    fn call(driver: &EngineDriver, path: &str, body: &str, disconnected: &dyn Fn() -> bool) -> String {
-        let req = format!("POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{body}", body.len());
-        let mut out = Vec::new();
-        serve_owned_http_request(driver, default_fallback_tokenizer(), false, req, &mut out, disconnected);
-        String::from_utf8(out).unwrap()
-    }
-
-    #[test]
-    fn a_stream_that_waits_for_its_turn_stays_alive() {
-        let (engine, driver) = vision_driver(1);
-        let take_slot = || assert_eq!(engine.submit(&short_req(900, 1), &[7, 8, 9]), ffi::DS41_OK);
-        let free_slot = || {
-            assert_eq!(engine.cancel(900), ffi::DS41_OK);
-            engine.step(&mut std::array::from_fn::<_, 8, _>(|_| ffi::Ds41StepToken::default())).unwrap();
-        };
-        for (path, body) in image_calls("alive", true) {
-            take_slot();
-            let raw = std::thread::scope(|s| {
-                let waiting = s.spawn(|| with_keepalive_ms(Some(300), || call(&driver, path, &body, &|| false)));
-                std::thread::sleep(Duration::from_millis(1500));
-                assert!(!waiting.is_finished());
-                free_slot();
-                waiting.join().unwrap()
-            });
-            assert!(raw.starts_with(&format!("{SSE_HEADER}{OPENAI_SSE_KEEPALIVE}{OPENAI_SSE_KEEPALIVE}")), "{path}: {raw}");
-            assert_eq!(raw.matches("HTTP/1.1").count(), 1, "{path}: {raw}");
-            assert!(raw.contains("[DONE]") || raw.contains("message_stop") || raw.contains("response.incomplete"), "{path}: {raw}");
-            // With room there is nothing in front of the first event, and without a stream there is no early answer.
-            let raw = with_keepalive_ms(Some(60_000), || call(&driver, path, &body, &|| false));
-            assert!(raw.starts_with(SSE_HEADER) && !raw.contains(OPENAI_SSE_KEEPALIVE), "{path}: {raw}");
-        }
-        for (path, body) in image_calls("alive", false) {
-            take_slot();
-            TEST_TIMEOUT_OVERRIDE.with(|c| c.set(Some(Duration::from_millis(900))));
-            let raw = with_keepalive_ms(Some(100), || call(&driver, path, &body, &|| false));
-            assert!(raw.starts_with("HTTP/1.1 50") && raw.contains("timed out") && !raw.contains("keepalive"), "{path}: {raw}");
-            free_slot();
-        }
-        // The time limit ends an open stream with an error event.
-        for (path, body) in image_calls("alive", true) {
-            take_slot();
-            let raw = with_keepalive_ms(Some(100), || call(&driver, path, &body, &|| false));
-            assert!(raw.starts_with(SSE_HEADER) && raw.matches("HTTP/1.1").count() == 1, "{path}: {raw}");
-            let (_, event) = raw.split_once("event: error\ndata: ").unwrap_or_else(|| panic!("{path}: {raw}"));
-            let error = parse_json(event.trim_end()).unwrap();
-            assert!(error.get("error").and_then(|e| e.get("message")).is_some(), "{path}: {raw}");
-            free_slot();
-        }
-        TEST_TIMEOUT_OVERRIDE.with(|c| c.set(None));
-        driver.shutdown();
-    }
-
-    /// More context than the server has for all conversations: no wait and no "try again".
-    #[test]
-    fn a_request_that_never_fits_is_a_client_error() {
-        let cfg = ffi::EngineLoadConfig { max_slots: 1, enable_vision: true, kv_pool_tokens: 8, ..Default::default() };
-        let engine = Arc::new(ffi::LoadedEngine::load_with_cfg(default_lib_path(), &cfg).unwrap());
-        vision_cache::global().activate(b"test-weights");
-        let driver = EngineDriver::with_coalesce_us(Arc::clone(&engine), 0);
-        assert_eq!(engine.submit(&short_req(900, 1), &[7, 8, 9]), ffi::DS41_OK);
-        for stream in [false, true] {
-            for (path, body) in image_calls("never", stream) {
-                let raw = call(&driver, path, &body, &|| false);
-                assert!(raw.starts_with("HTTP/1.1 400"), "{path}: {raw}");
-                assert!(raw.contains("tokens of context, this server has 8 for all conversations"), "{path}: {raw}");
-                assert!(raw.contains("invalid_request_error") || path == "/v1/chat/completions", "{path}: {raw}");
-            }
-        }
-        driver.shutdown();
-    }
-
-    /// Bodies above 32 MiB are read one after another, up to 128 MiB together, and only with images.
-    #[test]
-    fn large_bodies_wait_for_each_other() {
-        fn request(bytes: usize, chunked: bool) -> Vec<u8> {
-            let mut raw = b"POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\n".to_vec();
-            if chunked {
-                raw.extend_from_slice(format!("Transfer-Encoding: chunked\r\n\r\n{bytes:x}\r\n").as_bytes());
-            } else {
-                raw.extend_from_slice(format!("Content-Length: {bytes}\r\n\r\n").as_bytes());
-            }
-            raw.resize(raw.len() + bytes, b'x');
-            if chunked {
-                raw.extend_from_slice(b"\r\n0\r\n\r\n");
-            }
-            raw
-        }
-        let read = |raw: &[u8], max: usize| read_full_http_request_with_limits(&mut &raw[..], Duration::from_secs(60), max).map(|r| r.len());
-        let held = || *LARGE_REQUESTS.bytes.lock().unwrap();
-        let big = request(70 << 20, false);
-        assert_eq!(read(&big, MAX_REQ_BYTES), Err(HttpReadError::PayloadTooLarge));
-        assert_eq!(read(&request(1 << 20, false), MAX_IMAGE_REQ_BYTES).unwrap(), request(1 << 20, false).len());
-        assert_eq!(held(), 0);
-        let above = format!("POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n", MAX_IMAGE_REQ_BYTES + 1);
-        assert_eq!(read(above.as_bytes(), MAX_IMAGE_REQ_BYTES), Err(HttpReadError::PayloadTooLarge));
-
-        assert_eq!(read(&big, MAX_IMAGE_REQ_BYTES), Ok(big.len()));
-        assert_eq!(held(), big.len());
-        std::thread::scope(|s| {
-            let second = s.spawn(|| (read(&big, MAX_IMAGE_REQ_BYTES).unwrap(), held()));
-            std::thread::sleep(Duration::from_millis(200));
-            assert!(!second.is_finished(), "70 + 70 MiB are too much at once");
-            large_request_parsed();
-            let (n, both) = second.join().unwrap();
-            assert_eq!((n, both), (big.len(), big.len()));
-        });
-        wait_for("the end of a thread gives its share back", || held() == 0);
-        // The size of a chunked body is not known: it takes all of it.
-        std::thread::spawn(move || {
-            let raw = request(33 << 20, true);
-            assert!(read_full_http_request_with_limits(&mut &raw[..], Duration::from_secs(60), MAX_IMAGE_REQ_BYTES).is_ok());
-            assert_eq!(*LARGE_REQUESTS.bytes.lock().unwrap(), MAX_IMAGE_REQ_BYTES);
-        })
-        .join()
-        .unwrap();
-        wait_for("and so does this one", || held() == 0);
-    }
-
     /// A driver on a mock engine that encodes images in slices, one request per `image_request` call.
     fn vision_async_driver(set: ffi::MockVision) -> (Arc<ffi::LoadedEngine>, EngineDriver) {
         let cfg = ffi::EngineLoadConfig { max_slots: 8, enable_vision: true, ..Default::default() };
@@ -12390,7 +11873,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         prompt.extend(std::iter::repeat_n(encoding1214::IMAGE_TOKEN_ID, img.span_tokens as usize));
         prompt.push(20);
         let rc = vision::submit_resolving(&cache, prompt, vec![img], |p, mut imgs| {
-            let (rc, _) = submit_with_pixels(&sync, &short_req(1, 1), &p, &mut imgs, &ffi::Ds41SubmitOpts::default());
+            let (rc, _) = engine_submit(&sync, &short_req(1, 1), &p, &mut imgs, &ffi::Ds41SubmitOpts::default());
             (rc, (), p, imgs)
         });
         assert_eq!(rc, Ok(()));
@@ -12502,7 +11985,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             };
             let rc = vision::submit_resolving(&cache, prompt, vec![img], |p, mut imgs| {
                 *attempts += 1;
-                let (rc, _) = submit_with_pixels(&engine, &params, &p, &mut imgs, &ffi::Ds41SubmitOpts::default());
+                let (rc, _) = engine_submit(&engine, &params, &p, &mut imgs, &ffi::Ds41SubmitOpts::default());
                 (rc, (), p, imgs)
             });
             assert_eq!(rc, Ok(()));
@@ -12522,6 +12005,178 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         assert!(go(4, 32, &mut attempts));
         assert_eq!((attempts, late(&cache)), (4, 1));
         assert_eq!(cache.held_bytes(), 0);
+    }
+
+    /// Known images: nothing is decoded, so only the limits decide.
+    #[test]
+    fn image_limits_of_a_request() {
+        let cache = vision_cache::global();
+        cache.activate(b"test-weights");
+        let parse = |shapes: &[(u32, u32)]| {
+            let blocks: Vec<String> = shapes.iter().enumerate().map(|(i, &(n_llm_h, n_llm_w))| {
+                let url = tagged_png_url(&format!("limits-{n_llm_h}-{n_llm_w}-{i}"));
+                let grid = vision_cache::Grid {
+                    n_vit_h: n_llm_h * 3, n_vit_w: n_llm_w * 3, n_llm_h, n_llm_w, span_tokens: vision::num_image_tokens(n_llm_h, n_llm_w),
+                };
+                cache.admit(cache.source_id(&vision::parse_data_image_url(&url).unwrap()), grid, None);
+                format!(r#"{{"type":"image_url","image_url":{{"url":"{url}"}}}}"#)
+            }).collect();
+            let body = format!(r#"{{"messages":[{{"role":"user","content":[{}]}}]}}"#, blocks.join(","));
+            parse_chat_messages_with_images(&parse_json(&body).unwrap(), true)
+                .map(|(_, images)| images.iter().map(|i| i.span_tokens).sum::<u32>())
+        };
+        assert_eq!(parse(&[(13, 13); 128]), Ok(128 * 184));
+        assert_eq!(parse(&[(13, 13); 129]).unwrap_err(), "too many images in request (max 128)");
+        let mut shapes = vec![(1, 1021); 25]; // 1,024 tokens each
+        shapes.push((17, 35)); // 614
+        assert_eq!(parse(&shapes), Ok(26_214));
+        shapes[25] = (1, 612); // 615
+        assert_eq!(parse(&shapes).unwrap_err(), "total image tokens (26215) exceeds per-request limit (26214)");
+    }
+
+    /// 127 images in the conversation and a new one: patches only for the new one, if either the prefix or the encoded images
+    /// are still there.
+    #[test]
+    fn old_images_of_a_long_conversation_need_no_patches() {
+        let load = || {
+            let cfg = ffi::EngineLoadConfig { max_slots: 4, enable_vision: true, ..Default::default() };
+            ffi::LoadedEngine::load_with_cfg(default_lib_path(), &cfg).unwrap()
+        };
+        // The images of a request with `n` of them that had patches.
+        let ask = |engine: &ffi::LoadedEngine, cache: &vision_cache::FeatureCache, n: usize| {
+            let mut prompt = vec![0];
+            let images = (0..n).map(|i| {
+                let raw = vision::parse_data_image_url(&tagged_png_url(&format!("history-{i}"))).unwrap();
+                let mut img = vision::resolve_image(raw, cache).unwrap();
+                img.span_start = prompt.len() as u32;
+                prompt.extend(std::iter::repeat_n(encoding1214::IMAGE_TOKEN_ID, img.span_tokens as usize));
+                prompt.push(20);
+                img
+            }).collect();
+            let mut decoded = 0;
+            let rc = vision::submit_resolving(cache, prompt, images, |p, mut imgs| {
+                decoded = decoded.max(imgs.iter().filter(|i| !i.patches_f32.is_empty()).count());
+                let id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
+                let (rc, _) = engine_submit(engine, &short_req(id, 1), &p, &mut imgs, &ffi::Ds41SubmitOpts::default());
+                (rc, (), p, imgs)
+            });
+            assert_eq!(rc, Ok(()));
+            while engine.metrics().active_slots > 0 {
+                engine.step(&mut std::array::from_fn::<_, 8, _>(|_| ffi::Ds41StepToken::default())).unwrap();
+            }
+            decoded
+        };
+        // No encoded images are kept, as on one Spark: the prefix alone is enough.
+        let bare = vision_cache::FeatureCache::new(0, 0, false, Box::new(|| None));
+        // With them the prefix is not needed: the default of DS41_VISION_CACHE_MIB holds as many as a request may have.
+        let kept = vision_cache::FeatureCache::new(256 << 20, 0, false, Box::new(|| None));
+        assert!(u64::from(vision::MAX_VISION_TOKENS_PER_REQUEST) * 10_240 <= 256 << 20);
+        for cache in [&bare, &kept] {
+            cache.activate(b"w");
+            let engine = load();
+            assert_eq!([30, 60, 90, 120, 127, 128].map(|n| ask(&engine, cache, n)), [30, 30, 30, 30, 7, 1]);
+        }
+        assert_eq!(ask(&load(), &kept, 128), 0, "without the prefix");
+    }
+
+    /// More pixels than the server takes at a time: 400 with the numbers if this request alone needs them, 503 if others hold them.
+    #[test]
+    fn new_images_that_never_fit() {
+        if std::env::var_os("OWN_TEST_PROCESS").is_none() {
+            // The budget belongs to the process, and other tests decode images too.
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::new_images_that_never_fit"]).env("OWN_TEST_PROCESS", "1").output().unwrap();
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let cfg = ffi::EngineLoadConfig { max_slots: 4, enable_vision: true, ..Default::default() };
+        let engine = ffi::LoadedEngine::load_with_cfg(default_lib_path(), &cfg).unwrap();
+        vision_cache::global().activate(b"test-weights");
+        let body = |tag: &str, n: usize| {
+            let urls = (0..n).map(|i| tagged_png_url(&format!("{tag}-{i}")));
+            let blocks: Vec<String> = urls.map(|u| format!(r#"{{"type":"image_url","image_url":{{"url":"{u}"}}}}"#)).collect();
+            format!(r#"{{"model":"deepseek-v4.1-flash-1214","max_tokens":1,"messages":[{{"role":"user","content":[{}]}}]}}"#, blocks.join(","))
+        };
+        let tok = default_fallback_tokenizer();
+        let chat = |b: &str| handle_chat_completions(&engine, tok, b, &|| false);
+        let text = "the images of this request that are not cached need 260 MiB, the server takes 256 MiB at a time";
+        let (many, one) = (body("never", 76), body("later", 1)); // 3.41 MiB each
+        for _ in 0..2 {
+            let r = chat(&many);
+            assert!(r.starts_with("HTTP/1.1 400 ") && r.contains(text), "{r}");
+            let r = handle_anthropic_messages(&engine, tok, &many, &|| false);
+            assert!(r.starts_with("HTTP/1.1 400 ") && r.contains(text) && r.contains("invalid_request_error"), "{r}");
+        }
+        assert_eq!(vision::outstanding_vision_host_bytes(), 0);
+        let others = vision::VisionHostReservation::try_reserve(vision::MAX_OUTSTANDING_VISION_HOST_BYTES).unwrap();
+        let r = chat(&one);
+        assert!(r.starts_with("HTTP/1.1 503 ") && r.contains("try again"), "{r}");
+        drop(others);
+        assert!(chat(&one).starts_with("HTTP/1.1 200 "));
+        assert!(chat(&body("never", 75)).starts_with("HTTP/1.1 200 "));
+        // Images of the conversation that nobody holds any more count as well: 74 known ones and two new ones.
+        let bare = vision_cache::FeatureCache::new(0, 0, false, Box::new(|| None));
+        bare.activate(b"w");
+        let images = (0..76).map(|i| {
+            let raw = vision::parse_data_image_url(&tagged_png_url(&format!("known-{i}"))).unwrap();
+            let grid = vision_cache::Grid { n_vit_h: 39, n_vit_w: 39, n_llm_h: 13, n_llm_w: 13, span_tokens: 184 };
+            if i < 74 { bare.admit(bare.source_id(&raw), grid, None); }
+            let mut img = vision::resolve_image(raw, &bare).unwrap();
+            img.result = ffi::DS41_IMAGE_NEEDED;
+            img
+        }).collect();
+        let rc = vision::submit_resolving(&bare, vec![0], images, |p, imgs| (ffi::DS41_ERR_IMAGE_DATA, (), p, imgs)).unwrap_err();
+        assert!(vision::never_fit_text(rc).unwrap().contains("need 260 MiB"));
+        assert!([ffi::DS41_ERR_OOM_FLOOR, ffi::DS41_ERR_INTERNAL, 0].iter().all(|&rc| vision::never_fit_text(rc).is_none()));
+
+        // DS41_VISION_ASYNC=1: 75 new images hold all the memory, and the known one before them needs some, too.
+        let mut images: Vec<_> = (0..76).map(|i| {
+            let i = if i == 0 { 0 } else { 100 + i };
+            vision::resolve_image(vision::parse_data_image_url(&tagged_png_url(&format!("known-{i}"))).unwrap(), &bare).unwrap()
+        }).collect();
+        assert_eq!(images.iter().filter(|i| i.patches_f32.is_empty()).count(), 1);
+        images[0].span_start = 1;
+        let mut encode = |input: vision::EncodeInput| {
+            drop(input);
+            vision_cache::FeatureBuf::zeroed(184 * 5120).ok_or(vision::SubmitResolveError::Engine(ffi::DS41_ERR_OOM_FLOOR))
+        };
+        let rc = vision::submit_resolving_with(&bare, vec![0], images, None, &|| false, Some(&mut encode), |p, mut imgs| {
+            assert_eq!(imgs[0].span_start, 1, "same order");
+            imgs.iter_mut().for_each(|i| i.result = if i.features.is_none() { ffi::DS41_IMAGE_NEEDED } else { ffi::DS41_IMAGE_CACHED });
+            (if imgs[0].features.is_none() { ffi::DS41_ERR_IMAGE_DATA } else { ffi::DS41_OK }, (), p, imgs)
+        });
+        assert_eq!(rc, Ok(()));
+
+        // A library without ds41_engine_submit_images copies the pixels at once, so all of them must be there.
+        let old = ffi::LoadedEngine::load_with_cfg(default_lib_path(), &cfg).unwrap().without_image_refs();
+        let others = vision::VisionHostReservation::try_reserve(vision::MAX_OUTSTANDING_VISION_HOST_BYTES).unwrap();
+        let mut images = [vision::resolve_image(vision::parse_data_image_url(&tagged_png_url("old")).unwrap(), &bare).unwrap()];
+        let ids = vec![encoding1214::IMAGE_TOKEN_ID; 184];
+        let mut go = || engine_submit(&old, &short_req(1, 1), &ids, &mut images, &ffi::Ds41SubmitOpts::default()).0;
+        assert_eq!(go(), ffi::DS41_ERR_OOM_FLOOR);
+        drop(others);
+    }
+
+    /// The reusable prefix gets shorter between the attempts: only the images that it no longer holds are decoded.
+    #[test]
+    fn a_shrinking_prefix_decodes_only_what_is_needed() {
+        let cache = vision_cache::FeatureCache::new(0, 0, false, Box::new(|| None));
+        cache.activate(b"w");
+        let images = (0..76).map(|i| {
+            let raw = vision::parse_data_image_url(&tagged_png_url(&format!("shrink-{i}"))).unwrap();
+            let grid = vision_cache::Grid { n_vit_h: 39, n_vit_w: 39, n_llm_h: 13, n_llm_w: 13, span_tokens: 184 };
+            cache.admit(cache.source_id(&raw), grid, None);
+            vision::resolve_image(raw, &cache).unwrap()
+        }).collect();
+        let mut decoded = Vec::new();
+        let rc = vision::submit_resolving(&cache, vec![0], images, |p, mut imgs| {
+            let have = imgs.iter().filter(|i| !i.patches_f32.is_empty()).count();
+            decoded.push(have);
+            imgs.iter_mut().for_each(|i| i.result = ffi::DS41_IMAGE_SKIPPED);
+            if have < 5 { imgs[75 - have].result = ffi::DS41_IMAGE_NEEDED; }
+            (if have < 5 { ffi::DS41_ERR_IMAGE_DATA } else { ffi::DS41_OK }, (), p, imgs)
+        });
+        assert_eq!((rc, decoded), (Ok(()), vec![0, 1, 2, 3, 4, 5]));
     }
 
     #[test]
@@ -15976,10 +15631,10 @@ sys.stdout.buffer.write(out.tobytes())
             request_id, seed: 1, temperature: 0.0, top_p: 1.0, top_k: 0, max_tokens: 4, reasoning_effort: 0, thinking_mode: 0,
         };
         let opts = ffi::Ds41SubmitOpts::default().with_grammar(eng.info().capabilities);
-        assert_eq!(engine_submit(&eng, &params(1), &[0, 10, 20], &mut Vec::new(), &opts).0, ffi::DS41_OK);
+        assert_eq!(engine_submit(&eng, &params(1), &[0, 10, 20], &mut [], &opts).0, ffi::DS41_OK);
         // What a library does with a bit that it does not know.
         let unknown = ffi::Ds41SubmitOpts { flags: 1 << 7, ..Default::default() };
-        assert_eq!(engine_submit(&eng, &params(2), &[0, 10, 20], &mut Vec::new(), &unknown).0, ffi::DS41_ERR_INVALID_ARG);
+        assert_eq!(engine_submit(&eng, &params(2), &[0, 10, 20], &mut [], &unknown).0, ffi::DS41_ERR_INVALID_ARG);
         assert_eq!(eng.cancel(1), ffi::DS41_OK);
     }
 

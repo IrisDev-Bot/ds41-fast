@@ -417,13 +417,13 @@ static void test_narrow_grids_caps_checkpoint_and_agreement() {
         assert(validate_vl_image_spans(prompt.data(), prompt.size(), &span, 1u, &err));
     }
 
-    // 2. Per-request 16384 total image-token cap enforced fail-closed (17 x ~1000 > 16384, within 32-image cap)
+    // 2. Limits of a request: 128 images, and 26,214 image tokens, whose rows fill the slab cap (28 x 968 is above)
     {
         ImageGridPlan plan{};
         assert(plan_image_grid_1214(3840u, 2160u, plan));
         const uint32_t s = plan.span_tokens; // ~1000 tokens
         const size_t n_imgs = (kVisionMaxTokensPerReq / s) + 1u;
-        assert(n_imgs <= kVisionMaxImagesPerReq);
+        assert(kVisionMaxTokensPerReq == 26214u && n_imgs == 28u && n_imgs <= kVisionMaxImagesPerReq);
         std::vector<int32_t> prompt(n_imgs * s + 16u, ds41::kImageTokenId);
         std::vector<ImageSpanMeta> spans;
         for (size_t i = 0u; i < n_imgs; ++i) {
@@ -432,7 +432,16 @@ static void test_narrow_grids_caps_checkpoint_and_agreement() {
         }
         std::string err;
         assert(!validate_vl_image_spans(prompt.data(), prompt.size(), spans.data(), spans.size(), &err));
-        assert(err.find("16384") != std::string::npos);
+        assert(err.find("26214") != std::string::npos);
+        assert(validate_vl_image_spans(prompt.data(), prompt.size(), spans.data(), spans.size() - 1u, &err));
+
+        const VisionGrid1214 small{39u, 39u}; // 184 tokens
+        const uint32_t len = num_image_tokens(13u, 13u);
+        prompt.assign((kVisionMaxImagesPerReq + 1u) * len, ds41::kImageTokenId);
+        spans.clear();
+        for (uint32_t i = 0u; i <= kVisionMaxImagesPerReq; ++i) spans.push_back({small.n_vit_h, small.n_vit_w, 13u, 13u, i * len, len});
+        assert(!validate_vl_image_spans(prompt.data(), prompt.size(), spans.data(), spans.size(), &err));
+        assert(validate_vl_image_spans(prompt.data(), prompt.size(), spans.data(), kVisionMaxImagesPerReq, &err));
     }
 
     // 3. Checkpoint SHA-256 verification (matching passes; mismatch & synthetic fail closed)
