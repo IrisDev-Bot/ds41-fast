@@ -97,6 +97,7 @@ struct DirectFabric {
     std::atomic<int> fail_rank{-1};        // posts of this rank fail from number `fail_at` on
     std::atomic<int> fail_at{0};
     std::array<std::atomic<int>, 3> posts{};
+    std::array<std::atomic<int>, kRails> rail_payloads{}; // payload writes over each rail
     std::function<bool(const Write&)> lose; // set before any traffic: such a write never arrives and never completes
 
     ~DirectFabric() { stop_async(); }
@@ -157,6 +158,7 @@ struct DirectFabric {
                 (!ring_seq_reached(ring_host_load_acquire(&slot.peer_rx_flag[1][0].seq), w.seq) ||
                  !ring_seq_reached(ring_host_load_acquire(&slot.peer_rx_flag[1][1].seq), w.seq))) ++second_sender;
             payload_bytes += w.n;
+            ++rail_payloads[w.rail];
             std::memcpy(d + w.roff, s + w.loff, w.n);
         }
         ring_host_store_release(reinterpret_cast<uint64_t*>(d + w.foff), w.seq);
@@ -255,6 +257,7 @@ struct Cluster3 {
             pc.initial_seq = initial_seq;
             pc.enable_direct_mr = direct_mr;
             pc.pairwise_min_bytes = gate_bytes;
+            pc.rsbal_min_bytes = ring_default_rsbal_min_bytes(world); // as ClusterMesh does
             pc.idle_spin_ns = kGpuDirectRingIdleSpinNs;
             CHECK(proxy[r].start(slabs[r].control_host(), &mesh[r], pc), "proxy rank %d", r);
             CHECK(proxy[r].direct_mr_active() == direct_mr && proxy[r].quad_rail_active() == two_cables, "direct flags");

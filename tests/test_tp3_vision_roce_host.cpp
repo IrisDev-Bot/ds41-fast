@@ -48,6 +48,7 @@ void __threadfence_system() { std::atomic_thread_fence(std::memory_order_seq_cst
 
 int wait_timeout_ms = 1500; // ring_host_spin_until counts spins in 32 bits, which a fast host uses up in 4 s
 std::atomic<int> root_releases{0};
+std::atomic<int> unpack_delay_us{0}; // a worker that is slow to read the slot, so that rank 0 runs ahead
 
 // main() runs the tests on every kind of cluster.
 int world = 3;
@@ -86,6 +87,7 @@ template <class... A> void ds41_ring_signal_ready_kernel(A... a) {
     every_thread([&] { device::ds41_ring_signal_ready_kernel(a...); });
 }
 template <int W, class... A> void ds41_ring_unpack_bcast_root0_bytes_kernel(A... a) {
+    if (const int us = unpack_delay_us) std::this_thread::sleep_for(std::chrono::microseconds(us));
     every_thread([&] { device::ds41_ring_unpack_bcast_root0_bytes_kernel<W>(a...); });
 }
 template <int W, class... A> void ds41_ring_root_release_kernel(A... a) {
@@ -259,25 +261,27 @@ struct Result {
 constexpr uint8_t kOld = 0xA5; // what the slab held before
 constexpr size_t kGuard = 64;
 
-// One broadcast as the engine does it. `shift` moves source and target off their alignment.
+// One broadcast as the engine does it, the part of rank r. `shift` moves source and target off their alignment.
+void broadcast_on(Rig& g, int r, Result& out, const std::vector<uint8_t>& img, size_t cap, uint32_t vseq, size_t shift = 0) {
+    Mesh& m = g.mesh[size_t(r)];
+    if (r == 0) {
+        std::vector<uint8_t> src(img.size() + shift + 16);
+        uint8_t* const s = src.data() + (16 - reinterpret_cast<uintptr_t>(src.data()) % 16) % 16 + shift;
+        std::memcpy(s, img.data(), img.size());
+        out.ok[0] = m.ring_bcast_root0_bytes(s, nullptr, img.size(), cap, kStream, vseq, nullptr);
+        return;
+    }
+    std::vector<uint8_t> dst(img.size() + 2 * kGuard + shift, kOld);
+    out.ok[size_t(r)] = m.ring_bcast_root0_bytes(nullptr, dst.data() + kGuard + shift, img.size(), cap, kStream, vseq,
+                                                 &out.comp[size_t(r)]);
+    for (size_t i = 0; i < kGuard + shift; ++i) CHECK(dst[i] == kOld, "wrote before the slab");
+    for (size_t i = 0; i < kGuard; ++i) CHECK(dst[dst.size() - 1 - i] == kOld, "wrote behind the slab");
+    out.rx[size_t(r)].assign(dst.begin() + long(kGuard + shift), dst.begin() + long(kGuard + shift + img.size()));
+}
+
 Result broadcast(Rig& g, const std::vector<uint8_t>& img, size_t cap, uint32_t vseq, size_t shift = 0) {
     Result out;
-    std::vector<uint8_t> src(img.size() + shift + 16);
-    uint8_t* const s = src.data() + (16 - reinterpret_cast<uintptr_t>(src.data()) % 16) % 16 + shift;
-    std::memcpy(s, img.data(), img.size());
-    on_ranks([&](int r) {
-        Mesh& m = g.mesh[size_t(r)];
-        std::vector<uint8_t> dst(img.size() + 2 * kGuard + shift, kOld);
-        if (r == 0) {
-            out.ok[0] = m.ring_bcast_root0_bytes(s, nullptr, img.size(), cap, kStream, vseq, nullptr);
-            return;
-        }
-        out.ok[size_t(r)] = m.ring_bcast_root0_bytes(nullptr, dst.data() + kGuard + shift, img.size(), cap, kStream, vseq,
-                                                     &out.comp[size_t(r)]);
-        for (size_t i = 0; i < kGuard + shift; ++i) CHECK(dst[i] == kOld, "wrote before the slab");
-        for (size_t i = 0; i < kGuard; ++i) CHECK(dst[dst.size() - 1 - i] == kOld, "wrote behind the slab");
-        out.rx[size_t(r)].assign(dst.begin() + long(kGuard + shift), dst.begin() + long(kGuard + shift + img.size()));
-    }, world);
+    on_ranks([&](int r) { broadcast_on(g, r, out, img, cap, vseq, shift); }, world);
     return out;
 }
 
@@ -445,25 +449,56 @@ void test_most_chunks() {
     std::printf("[PASS] test_most_chunks\n");
 }
 
+// How many rails a payload takes: the limits of the shipped configuration, 4 KiB with two ranks and 24 KiB with three,
+// and 16 KiB for the second cable.
+void test_rails() {
+    Rig g(1u << 17);
+    auto& f = g.c.direct_fabric;
+    const auto used = [&](const std::function<void()>& op) {
+        std::array<int, DirectFabric::kRails> before{};
+        for (size_t i = 0; i < before.size(); ++i) before[i] = f.rail_payloads[i];
+        op();
+        int n = 0;
+        for (size_t i = 0; i < before.size(); ++i) n += f.rail_payloads[i] != before[i];
+        return n;
+    };
+    const auto want = [](size_t bytes) { return world == 3 ? (bytes >= 24576 ? 2 : 1) : bytes < 4096 ? 1 : bytes >= 16384 && two_cables ? 4 : 2; };
+    uint32_t vseq = 0;
+    for (const size_t n : {size_t(4095), size_t(4096), kRow, size_t(16383), size_t(16384), 2 * kRow, size_t(24575), size_t(24576), 12 * kRow}) {
+        const auto img = image(n, n);
+        ++vseq;
+        const int rails = used([&] { check_exact(broadcast(g, img, 1u << 17, vseq), img, vseq); });
+        CHECK(rails == want(n), "%zu bytes of pictures on %d rails, not %d", n, rails, want(n));
+    }
+    for (const size_t n : {size_t(5120), size_t(10240)}) { // a decode step of one and of two rows
+        const int rails = used([&] { on_ranks([&](int r) { g.allreduce(r, n, n); }, world); });
+        CHECK(rails == want(4 * n), "%zu bytes of a sum on %d rails, not %d", 4 * n, rails, want(4 * n));
+    }
+    std::printf("[PASS] test_rails (%s)\n", cluster());
+}
+
 // Broadcasts between decode ops, over the wrap of the 64-bit sequence. A slot that rank 0 kept would stop the
-// ring two ops later.
+// ring two ops later. No rank waits for the others between two ops, and the workers read their slots late.
 void test_between_other_ops(uint64_t initial_seq, bool shared_port) {
     Rig g(17 * 5120 * 4, initial_seq, true, shared_port);
     g.c.direct_fabric.start_async(initial_seq + 5);
-    uint32_t vseq = 0;
-    for (uint64_t i = 0; i < 60; ++i) {
-        const auto img = image(i, (1 + i % 9) * kRow + (i % 2));
-        ++vseq;
-        check_exact(broadcast(g, img, i % 3 == 0 ? size_t(1) << 18 : 2 * kRow, vseq), img, vseq);
-        on_ranks([&](int r) {
+    unpack_delay_us = 400;
+    on_ranks([&](int r) {
+        for (uint64_t i = 0; i < 60; ++i) {
+            const auto img = image(i, (1 + i % 9) * kRow + (i % 2));
+            const uint32_t vseq = uint32_t(i + 1);
+            Result res;
+            broadcast_on(g, r, res, img, i % 3 == 0 ? size_t(1) << 18 : 2 * kRow, vseq);
+            CHECK(res.ok[size_t(r)] && (r == 0 || (completed(res, r, vseq) && res.rx[size_t(r)] == img)), "rank %d broadcast %u", r, vseq);
             for (uint64_t k = 0; k < i % 5; ++k) g.allreduce(r, 5120 * (1 + k), i * 8 + k); // the first ones without credit
             if (world == 3 && i % 4 == 1) g.two_waves(r, 17, i * 100);
-        }, world);
-    }
+        }
+    }, world);
+    unpack_delay_us = 0;
     for (int r = 0; r < world; ++r) CHECK(g.c.ctrl(r)->fault == 0u && g.ds[size_t(r)].fault_cached == 0u, "fault rank %d", r);
     // Two ranks: a small AllReduce does not wait for the other rank to enter it (ring_uses_rx_credit_for_op), so it may
     // come early, but never over a slot that is still read. That also holds for the first one behind a broadcast.
-    CHECK(world == 2 || g.c.direct_fabric.early_writes == 0u, "a payload came too early");
+    CHECK((g.c.direct_fabric.early_writes > 0u) == (world == 2), "%llu payloads came early", (unsigned long long)g.c.direct_fabric.early_writes);
     CHECK(g.c.direct_fabric.overwrites == 0u, "a payload came over one that was still read");
     std::printf("[PASS] test_between_other_ops (%s, first seq %llu%s)\n", cluster(), (unsigned long long)initial_seq,
                 shared_port ? ", one port" : "");
@@ -544,22 +579,36 @@ void test_faults() {
     std::printf("[PASS] test_faults (%s, %d cases)\n", cluster(), cases);
 }
 
+// Ends the program if a test does not come back, from a thread of its own.
+struct Watchdog {
+    std::atomic<bool> done{false};
+    std::thread t;
+    Watchdog(const char* what, int limit_ms) : t([this, what, limit_ms] {
+        for (int i = 0; i < limit_ms / 10 && !done; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        if (done) return;
+        std::fprintf(stderr, "FAIL: %s (%s) hangs after %d ms\n", what, cluster(), limit_ms);
+        std::_Exit(1);
+    }) {}
+    ~Watchdog() { done = true, t.join(); }
+};
+
 // One rank stops for good. `ranks` start the broadcast, the others never come.
 void test_dead_rank(const std::vector<int>& ranks, size_t rows, int limit_ms) {
     Rig g(1u << 16);
     const auto img = image(99, rows * kRow);
     std::array<ds41::vision::VisionRxCompletion, 3> comp{};
     std::vector<uint8_t> rx(img.size(), kOld);
-    wait_timeout_ms = 100;
+    wait_timeout_ms = 100; // in the engine the GPU gives up after 40 million polls
+    const Watchdog dog("test_dead_rank", 2 * limit_ms);
     const auto t0 = std::chrono::steady_clock::now();
     const auto ms = [&] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); };
     for (const int r : ranks) { // one after the other is enough: none of them can finish
         (void)g.mesh[size_t(r)].ring_bcast_root0_bytes(r ? nullptr : img.data(), r ? rx.data() : nullptr, img.size(), 4 * kRow, kStream, 7,
                                                        r ? &comp[size_t(r)] : nullptr);
-        while (g.mesh[size_t(r)].vision_roce_transport_state() != vr::VisionTransportState::Faulted) {
-            CHECK(ms() < limit_ms, "rank %d still waits for a dead rank after %.0f ms", r, ms());
+        while (g.mesh[size_t(r)].vision_roce_transport_state() != vr::VisionTransportState::Faulted && ms() < limit_ms) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
+        CHECK(ms() < limit_ms, "rank %d still waits for a dead rank after %.0f ms", r, ms());
         CHECK(!ds41::vision::vision_rx_completion_valid(comp[size_t(r)], 7), "nothing arrived in full");
         const auto next = vr::plan_vision_roce_bcast_rows_state(1, kRow, g.mesh[size_t(r)].vision_roce_chunk_cap_bytes(),
                                                                 g.mesh[size_t(r)].vision_roce_transport_state());
@@ -626,6 +675,7 @@ int main() {
         test_sizes();
         test_every_bf16_value();
         test_most_chunks();
+        test_rails();
         test_between_other_ops(0, false);
         test_between_other_ops(~0ull - 40, false);
         if (world == 3) test_between_other_ops(100, true);
