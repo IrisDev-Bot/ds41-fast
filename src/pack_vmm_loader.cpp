@@ -31,17 +31,18 @@ bool is_main_layer_routed_expert(const TensorEntry& e) noexcept {
     return name.substr(0, 7) == "layers." && name.find(".ffn.experts.") != std::string_view::npos;
 }
 
-// The layer in which decode steps read a tensor. Of the embedding table they read a few rows, the image encoder not at all.
-int read_in_layer(const TensorEntry& e, bool experts) {
+// The layer in which decode steps read a tensor. Experts are not part of it, of the embedding table they read a few rows, and
+// the image encoder not at all.
+int read_in_layer(const TensorEntry& e) {
     namespace pk = ds41::page_kinds;
     const std::string_view name(e.name, strnlen(e.name, sizeof(e.name)));
     const bool layer = name.rfind("layers.", 0) == 0;
-    if (e.section == SEC_MOE_EXPERTS && !(experts && layer)) return pk::kCold;
-    if (e.section == SEC_VISION_VIT || name == "embed.weight") return pk::kCold;
+    if (e.section == SEC_MOE_EXPERTS || e.section == SEC_VISION_VIT || name == "embed.weight") return pk::kCold;
     if (!layer) return pk::kDraft;
-    int l = -1;
-    for (size_t i = 7; i < name.size() && name[i] >= '0' && name[i] <= '9' && l < pk::kLayers; ++i) l = std::max(l, 0) * 10 + (name[i] - '0');
-    return l < pk::kLayers ? l : pk::kCold; // -1, no number, is kCold too
+    int    l = 0;
+    size_t i = 7;
+    for (; i < name.size() && name[i] >= '0' && name[i] <= '9' && l < pk::kLayers; ++i) l = l * 10 + (name[i] - '0');
+    return i > 7 && i < name.size() && name[i] == '.' && l < pk::kLayers ? l : pk::kCold;
 }
 
 #if defined(DS41_CUDA_MALLOC_SLAB)
@@ -56,10 +57,10 @@ struct DeviceSlab {
         if (p && give_back) give_back(p);
         else if (p) (void)cudaFree(p);
     }
-    bool alloc(size_t bytes, const SlabMemory& from, const std::vector<ds41::page_kinds::Span>& spans, int rank) {
+    bool alloc(size_t bytes, const SlabMemory& from, const std::vector<ds41::page_kinds::Span>& spans, const ds41::page_kinds::LayerBytes& outside, int rank) {
         if (from.alloc && from.release) {
-            const ds41::page_kinds::Slab slab = from.alloc(bytes, spans, rank);
-            if (slab.lost) return false;
+            const ds41::page_kinds::Slab slab = from.alloc(bytes, spans, outside, rank);
+            if (slab.lost || slab.full) return false;
             if (slab.p) {
                 p         = slab.p;
                 give_back = from.release;
@@ -585,10 +586,10 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
                 std::vector<ds41::page_kinds::Span> spans;
                 if (opts.slab_memory.alloc) for (const auto& e : tmp_entries) {
                     spans.push_back({static_cast<size_t>(e.data_offset - tmp_hdr.data_offset), static_cast<size_t>(e.data_nbytes),
-                                     read_in_layer(e, opts.slab_memory.experts)});
+                                     read_in_layer(e)});
                 }
                 DeviceSlab dev_guard;
-                if (!dev_guard.alloc(tmp_payload, opts.slab_memory, spans, static_cast<int>(tmp_hdr.rank))) return false;
+                if (!dev_guard.alloc(tmp_payload, opts.slab_memory, spans, {}, static_cast<int>(tmp_hdr.rank))) return false;
                 void* const dev_ptr = dev_guard.p;
 
                 const size_t kBounce = 64ULL * 1024 * 1024; // 64 MiB multiple of 64 KiB
@@ -852,10 +853,11 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
             };
             size_t cur_slab_off = 0u;
             std::vector<ds41::page_kinds::Span> spans;
+            ds41::page_kinds::LayerBytes        outside{};
             const auto place_in_slab = [&](size_t idx, uint64_t bytes) {
                 tmp_slab_offsets[idx] = cur_slab_off;
                 if (opts.slab_memory.alloc) {
-                    spans.push_back({cur_slab_off, static_cast<size_t>(bytes), read_in_layer(tmp_entries[idx], opts.slab_memory.experts)});
+                    spans.push_back({cur_slab_off, static_cast<size_t>(bytes), read_in_layer(tmp_entries[idx])});
                 }
                 cur_slab_off += static_cast<size_t>(bytes);
             };
@@ -863,6 +865,9 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
                 const auto& e = tmp_entries[idx];
                 if (is_skipped(idx)) {
                     tmp_skipped_bytes += e.data_nbytes;
+                    if (const int l = read_in_layer(e); opts.slab_memory.alloc && external[idx] != 0u && l != ds41::page_kinds::kCold) {
+                        outside[static_cast<size_t>(l)] += static_cast<size_t>(!blocks.empty() && blocks[idx].set() ? block_bytes(idx) : e.data_nbytes);
+                    }
                     continue;
                 }
                 if (!blocks.empty() && blocks[idx].set()) {
@@ -895,7 +900,7 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
                 const char* force_host_env = std::getenv("DS41_FORCE_HOST_SLAB");
                 use_cuda_slab = !(force_host_env && std::strcmp(force_host_env, "1") == 0);
                 if (use_cuda_slab) {
-                    if (!dev_guard.alloc(cur_slab_off, opts.slab_memory, spans, static_cast<int>(tmp_hdr.rank))) return false;
+                    if (!dev_guard.alloc(cur_slab_off, opts.slab_memory, spans, outside, static_cast<int>(tmp_hdr.rank))) return false;
                 } else
 #endif
                 {

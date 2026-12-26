@@ -390,11 +390,11 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             }
             if (attn_plan.on) load_opts.block_of = &ds41::attn_shard_load::block_of;
             eng->dense_store.configure(load_opts.block_of, static_cast<int>(cfg->rank), static_cast<int>(cfg->world_size));
-            if (const int kinds = ds41::page_kinds::mode(std::getenv("DS41_PAGE_KINDS")); kinds != 0) {
-                load_opts.slab_memory = {[](size_t bytes, const std::vector<ds41::page_kinds::Span>& spans, int rank) {
-                                             return ds41::page_kinds::alloc(bytes, spans, ds41::runtime::tp2_stage_a::kDefaultMinFreeRamFloorMiB, rank, "weights");
+            if (ds41::page_kinds::enabled(std::getenv("DS41_PAGE_KINDS"))) {
+                load_opts.slab_memory = {[](size_t bytes, const std::vector<ds41::page_kinds::Span>& spans, const ds41::page_kinds::LayerBytes& outside, int rank) {
+                                             return ds41::page_kinds::alloc(bytes, spans, outside, ds41::runtime::tp2_stage_a::kDefaultMinFreeRamFloorMiB, rank, "weights");
                                          },
-                                         &ds41::page_kinds::release, kinds == 2};
+                                         &ds41::page_kinds::release};
             }
             if (!eng->vmm_loader.load_file(cfg->pack_path, load_opts)) {
                 std::fprintf(stderr, "[ds41_engine] rank=%u failed to load pack '%s'\n",
@@ -402,6 +402,11 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 return DS41_ERR_INVALID_ARG;
             }
             eng->dense_store.loaded();
+#if defined(DS41_CUDA_MALLOC_SLAB)
+            if (std::getenv("DS41_PAGE_KINDS") && eng->vmm_loader.slab_is_device()) {
+                ds41::page_kinds::log_speed(eng->vmm_loader.slab_data(), eng->vmm_loader.payload_bytes(), static_cast<int>(cfg->rank), "weights");
+            }
+#endif
             const auto& hdr = eng->vmm_loader.header();
             if (hdr.rank != cfg->rank || hdr.world_size != cfg->world_size) {
                 std::fprintf(stderr,

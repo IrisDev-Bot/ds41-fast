@@ -128,6 +128,7 @@ public:
             size_t more = (end - mapped_ + page_ - 1u) / page_ * page_;
             CUmemGenericAllocationHandle h = 0u;
             if (pages_.size() == pages_.capacity() || !take_pages(layer, more, h)) return nullptr;
+            const bool sorted = more == page_kinds::kPageBytes && from_stock_;
             pages_.push_back({h, more});
             const bool on = cuMemMap(base_ + mapped_, more, 0u, h, 0u) == CUDA_SUCCESS;
             if (!on || cuMemSetAccess(base_ + mapped_, more, &access_, 1u) != CUDA_SUCCESS) {
@@ -136,6 +137,7 @@ public:
                 return nullptr;
             }
             mapped_ += more;
+            if (sorted) sorted_ += more;
         }
         end_ = end;
         return reinterpret_cast<void*>(base_ + used_);
@@ -146,8 +148,10 @@ public:
         const CUdeviceptr at = reinterpret_cast<CUdeviceptr>(p);
         if (at >= base_ && at < base_ + used_) used_ = end_ = at - base_;
     }
+    const void* data() const noexcept { return reinterpret_cast<const void*>(base_); }
     size_t bytes() const noexcept { return mapped_; } // memory, whole pages
     size_t used() const noexcept { return used_; }
+    size_t sorted() const noexcept { return sorted_; } // DS41_PAGE_KINDS: of this in pages of the kind of the layer
     bool   lost() const noexcept { return lost_; } // memory could not be given back: do not start
 
 private:
@@ -156,19 +160,23 @@ private:
 
     // Whole pages for `bytes` bytes that a blob of `layer` is the first to reach. With DS41_PAGE_KINDS it is one page of the
     // kind of this layer, and `bytes` tells so. The handle goes back with cuMemRelease().
-    bool take_pages(int layer, size_t& bytes, CUmemGenericAllocationHandle& h) const noexcept {
-        if (page_ == page_kinds::kPageBytes && page_kinds::take(layer, h)) {
+    bool take_pages(int layer, size_t& bytes, CUmemGenericAllocationHandle& h) noexcept {
+        from_stock_ = page_ == page_kinds::kPageBytes && page_kinds::take(layer, h);
+        if (from_stock_) {
             bytes = page_;
             return true;
         }
         return cuMemCreate(&h, bytes, &prop_, 0u) == CUDA_SUCCESS;
     }
     void close() noexcept {
-        if (base_ == 0u) return;
+        if (base_ == 0u || lost_) return;
         // cudaFree waits for the kernels, cuMemUnmap does not. If the GPU no longer answers, the memory stays until the process ends.
         if (cudaDeviceSynchronize() != cudaSuccess) return;
         size_t at = 0u;
-        for (const Pages& p : pages_) { (void)cuMemUnmap(base_ + at, p.bytes); (void)cuMemRelease(p.handle); at += p.bytes; }
+        for (const Pages& p : pages_) { // what cannot be given back is left alone, Linux takes it at the end of the process
+            if (cuMemUnmap(base_ + at, p.bytes) != CUDA_SUCCESS || cuMemRelease(p.handle) != CUDA_SUCCESS) return;
+            at += p.bytes;
+        }
         (void)cuMemAddressFree(base_, size_);
         base_ = 0u;
     }
@@ -177,6 +185,8 @@ private:
     CUdeviceptr         base_ = 0u;
     size_t              page_ = 0u, size_ = 0u, mapped_ = 0u, used_ = 0u, end_ = 0u;
     std::vector<Pages>  pages_;
+    size_t              sorted_ = 0u;
+    bool                from_stock_ = false; // the last page came from there
     bool                lost_ = false;
 };
 

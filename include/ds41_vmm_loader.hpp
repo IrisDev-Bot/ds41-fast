@@ -136,11 +136,12 @@ inline bool cut_block32_scales(const TensorBlock& b, uint64_t s_rows, uint64_t s
     return scales.size() == s.rows * s.cols;
 }
 
-// Device memory for `slab_` from another place than cudaMalloc. `spans`: what decode steps read, and in which layer.
+// Device memory for `slab_` from another place than cudaMalloc. `spans`: what decode steps read, and in which layer. `outside`:
+// the bytes of each layer that `external_sink` takes.
 struct SlabMemory {
-    ds41::page_kinds::Slab (*alloc)(size_t bytes, const std::vector<ds41::page_kinds::Span>& spans, int rank) = nullptr;
+    ds41::page_kinds::Slab (*alloc)(size_t bytes, const std::vector<ds41::page_kinds::Span>& spans, const ds41::page_kinds::LayerBytes& outside,
+                                    int rank) = nullptr;
     void (*release)(void* p) = nullptr;
-    bool experts = false; // `spans` tell the layer of the experts too
 };
 
 struct PackLoadOptions {

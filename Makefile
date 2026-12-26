@@ -726,6 +726,10 @@ $(BUILD)/test_page_kinds_host: tests/test_page_kinds_host.cpp include/ds41_page_
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 test-host: $(BUILD)/test_page_kinds_host
+$(BUILD)/test_page_sort_host: tests/test_page_sort_host.cpp include/ds41_page_sort.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+test-host: $(BUILD)/test_page_sort_host
 $(BUILD)/test_m32_fast_host: tests/test_m32_fast_host.cpp include/ds41_decode_m32_fast.hpp include/ds41_c1_decode.hpp include/ds41_decode_fused.cuh include/ds41_decode_evict_first.hpp include/ds41_decode_moe_lpt.cuh include/ds41_moe_w2_geom.hpp include/ds41_sharded_reads.cuh include/ds41_config.h include/ds41_tp_layout.hpp src/runtime/25_attention.cuh | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
@@ -1336,6 +1340,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_dspark_adapt_blk_host $(BUILD)/test_
 	./$(BUILD)/test_p41a_ring_wait_host
 	./$(BUILD)/test_l2pf_windows_host
 	./$(BUILD)/test_page_kinds_host
+	./$(BUILD)/test_page_sort_host
 	./$(BUILD)/test_m32_fast_host
 	./$(BUILD)/test_m192_fast_host
 	./$(BUILD)/test_decode_evict_first_host
@@ -2115,13 +2120,13 @@ $(BUILD)/test_l2pf_windows_gpu: tests/test_l2pf_windows_gpu.cu $(LIB_CUDA_HDRS) 
 test-l2pf-windows-gpu: $(BUILD)/test_l2pf_windows_gpu
 	./$<
 
-# DS41_PAGE_KINDS on one GB10: bytes, speed of one kind against both, memory given back. PAGE_KINDS_ARGS="--gib 90" for a real size.
+# DS41_PAGE_KINDS on one GB10: bytes, speed of one kind against both, memory given back.
 .PHONY: test-page-kinds-gpu
 $(BUILD)/test_page_kinds_gpu: tests/test_page_kinds_gpu.cu $(BUILD)/ds41_page_kinds.o $(LIB_CUDA_HDRS) | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) $< $(BUILD)/ds41_page_kinds.o -lcuda -o $@
 
 test-page-kinds-gpu: $(BUILD)/test_page_kinds_gpu
-	./$< $(PAGE_KINDS_ARGS)
+	./$<
 
 # Compiles the runtime TU into the test; the other library objects satisfy its host references.
 .PHONY: test-numeric-quarantine-gpu

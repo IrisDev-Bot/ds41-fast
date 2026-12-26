@@ -14,8 +14,11 @@
 //      steps of 1 us, half of the difference that we look for.
 //   2. Start without a known page: kSeedA pages against kSeedB others, all pairs. The table has two
 //      rows of signs if there are two kinds, and nothing but noise if all pages are equal.
-//   3. Every page next to a page of kind 1. Two humps, and the border between them comes from the data.
-//   4. Pages near the border again, next to the other kind, until few are left or the time is up.
+//   3. Every page next to a page of kind 1, in random order: the driver may hand out pages that are sorted already, and then a
+//      long row of equal tests looks like drift. Two humps, and the border between them comes from the data.
+//   4. Noise only makes a test slower, so a fast one is nearly a proof and a slow one only a hint. Pages that are not certain
+//      are read again next to the kind that they probably are, each time with another reference, until every page was fast twice
+//      or the time is up. A page that was never fast stays unknown.
 //   5. Proof without knowing the truth: sets of 128 pages of one kind have to be faster than mixed ones.
 //
 // A wrong answer costs speed, never correctness: the kinds only decide where weights lie. If two kinds
@@ -38,6 +41,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <vector>
 
 namespace ds41::page_sort {
@@ -54,12 +58,15 @@ inline constexpr int kSetPages   = 128;
 inline constexpr int kRounds     = 12;    // of the final check, three sets each
 inline constexpr int kMinRounds  = 10;    // with the mixed set as the slowest one
 inline constexpr double kCheckMs = 80.0;  // of the limit are kept for that check
-inline constexpr int kMaxPasses  = 12;
+inline constexpr int kMaxPasses  = 24;
 inline constexpr double kMinHumps  = 1.8;   // distance of the humps in standard deviations
 inline constexpr double kUsable    = 0.12;  // a test further away from the median was disturbed, kinds make 3 %
 inline constexpr double kMinGain   = 1.03;  // one kind against a mix, 1.10 measured
-inline constexpr double kSure      = 0.998; // a page above this is not read again
-inline constexpr double kAccept    = 0.90;  // below this it stays kUnknown
+inline constexpr double kSure      = 0.9998; // a page above this and with kFastReads fast readings is not read again
+inline constexpr int kFastReads    = 2;
+inline constexpr double kFastOdds  = 2.0;   // log odds of a reading that counts as fast
+inline constexpr double kAccept    = 0.95;  // below this it stays kUnknown
+inline constexpr int kControls     = 128;   // pages of each kind that are certain, read again with every later pass
 
 // Pages of kind 1 and of kind 2 from an earlier call, mapped anywhere on a 2 MiB border, 64 of each are good. At least
 // 2 * kMinRefs of kind 1 and kMinRefs of kind 2, all different.
@@ -89,25 +96,41 @@ inline int print_line(char* out, size_t size, const Report& r, bool ok) {
                               n, r.ms * 1e-3, r.why, r.humps, r.us[0], r.us[1], r.gbps[0], r.gbps[1], r.gbps[2]);
 }
 
-// Two normal distributions with one width. mean[0] < mean[1]. A few tests in a hundred take twice as long, because something else
-// used the memory. Values outside `lo` to `hi` are such tests: they say nothing and do not count.
+// Two normal distributions with one width, mean[0] < mean[1]. About 7 % of the fast tests lie anywhere above their hump, because
+// something else used the memory for a moment, and few of the slow ones lie below theirs. Values outside `lo` to `hi` took far
+// longer, say nothing and do not count.
 struct TwoHumps {
+    static constexpr double kTail[2] = {0.10, 0.003};
     double mean[2] = {0.0, 0.0}, sd = 1.0, share = 0.5; // share of hump 0
     double lo = -1e30, hi = 1e30;
     bool   usable(double x) const noexcept { return x >= lo && x <= hi; }
     double apart() const noexcept { return (mean[1] - mean[0]) / sd; }
-    // log of (hump 0 : hump 1), bounded: one test with an outlier must not decide alone.
+    double hump(int k, double x) const noexcept { const double a = (x - mean[k]) / sd; return (1.0 - kTail[k]) * 0.398942 / sd * std::exp(-0.5 * a * a); }
+    double tail(int k) const noexcept { return kTail[k] / (hi - lo); }
+    // log of (fast : slow). Slower than the slow hump is never a sign of a fast pair.
     double log_odds(double x) const noexcept {
         if (!usable(x)) return 0.0;
-        const double a = (x - mean[0]) / sd, b = (x - mean[1]) / sd;
-        return std::clamp(0.5 * (b * b - a * a), -9.0, 9.0);
+        x = std::min(x, mean[1]);
+        return std::log((hump(0, x) + tail(0)) / (hump(1, x) + tail(1)));
     }
 };
 
+// The times with NaN for those that are too far from the median.
+inline std::vector<float> undisturbed(std::vector<float> us) {
+    if (us.empty()) return us;
+    std::vector<float> s = us;
+    std::nth_element(s.begin(), s.begin() + static_cast<std::ptrdiff_t>(s.size() / 2), s.end());
+    const float mid = s[s.size() / 2];
+    for (float& f : us) if (!(std::fabs(f - mid) < static_cast<float>(kUsable) * mid)) f = std::numeric_limits<float>::quiet_NaN();
+    return us;
+}
+
 inline TwoHumps fit_two_humps(const std::vector<float>& x) {
     TwoHumps h;
-    if (x.size() < 8) return h;
-    std::vector<float> s = x;
+    std::vector<float> s;
+    s.reserve(x.size());
+    for (const float f : x) if (std::isfinite(f)) s.push_back(f);
+    if (s.size() < 8) return h;
     const auto at = [&s](double q) {
         const size_t i = static_cast<size_t>(q * static_cast<double>(s.size() - 1));
         std::nth_element(s.begin(), s.begin() + static_cast<std::ptrdiff_t>(i), s.end());
@@ -119,21 +142,22 @@ inline TwoHumps fit_two_humps(const std::vector<float>& x) {
     h.hi = h.mean[1] + 0.8 * (h.mean[1] - h.mean[0]);
     h.sd = std::max(1e-6, 0.25 * (h.mean[1] - h.mean[0]));
     for (int turn = 0; turn < 60; ++turn) {
-        double w = 0.0, n = 0.0, m[2] = {0.0, 0.0}, v = 0.0;
+        double w[2] = {0.0, 0.0}, fast = 0.0, n = 0.0, m[2] = {0.0, 0.0}, v = 0.0;
         for (const float f : x) {
             const double y = f;
             if (!h.usable(y)) continue;
-            const double a = (y - h.mean[0]) / h.sd, b = (y - h.mean[1]) / h.sd;
-            const double p = 1.0 / (1.0 + (1.0 - h.share) / h.share * std::exp(std::clamp(0.5 * (a * a - b * b), -50.0, 50.0)));
-            w += p; n += 1.0;
-            m[0] += p * y; m[1] += (1.0 - p) * y;
-            v += p * (y - h.mean[0]) * (y - h.mean[0]) + (1.0 - p) * (y - h.mean[1]) * (y - h.mean[1]);
+            const double g0 = h.share * h.hump(0, y), t0 = h.share * h.tail(0), g1 = (1.0 - h.share) * h.hump(1, y), t1 = (1.0 - h.share) * h.tail(1);
+            const double all = g0 + t0 + g1 + t1, p0 = g0 / all, p1 = g1 / all;
+            w[0] += p0; w[1] += p1; fast += (g0 + t0) / all; n += 1.0;
+            m[0] += p0 * y; m[1] += p1 * y;
+            v += p0 * (y - h.mean[0]) * (y - h.mean[0]) + p1 * (y - h.mean[1]) * (y - h.mean[1]);
         }
+        if (!(w[0] > 0.0 && w[1] > 0.0)) break;
         TwoHumps next = h;
-        next.share   = std::clamp(w / n, 0.001, 0.999);
-        next.mean[0] = m[0] / std::max(w, 1e-9);
-        next.mean[1] = m[1] / std::max(n - w, 1e-9);
-        next.sd      = std::max(1e-6, std::sqrt(v / n));
+        next.share   = std::clamp(fast / n, 0.001, 0.999);
+        next.mean[0] = m[0] / w[0];
+        next.mean[1] = m[1] / w[1];
+        next.sd      = std::max(1e-6, std::sqrt(v / (w[0] + w[1])));
         const double moved = std::fabs(next.mean[0] - h.mean[0]) + std::fabs(next.mean[1] - h.mean[1]);
         h = next;
         if (moved < 1e-5) break;
@@ -150,8 +174,9 @@ class PageSorter {
 public:
     // known[k]: numbers of pages of kind k + 1. A known page that is one of the n_pages has the number that it has there, others
     // have numbers from n_pages on, and only `measure` knows where they are.
-    PageSorter(Measure& measure, Elapsed& elapsed_ms, size_t n_pages, double limit_ms, const std::vector<uint32_t>* known = nullptr)
+    PageSorter(Measure& measure, Elapsed& elapsed_ms, size_t n_pages, double limit_ms, const std::vector<uint32_t>* known = nullptr, uint64_t seed = 0)
         : measure_(measure), elapsed_(elapsed_ms), n_(n_pages), limit_(limit_ms - kCheckMs), known_(known != nullptr) {
+        state_ += seed * 2; // stays odd
         if (known) for (int k = 0; k < 2; ++k) ref_[k] = known[k];
     }
 
@@ -261,7 +286,7 @@ private:
         for (int a = 0; a < kSeedA; ++a) side.push_back(u[static_cast<size_t>(a)] > cu ? 0 : 1);
         for (int b = 0; b < kSeedB; ++b) side.push_back(v[static_cast<size_t>(b)] > cv ? 1 : 0);
         for (size_t i = 0; i < page.size(); ++i) ref_[side[i]].push_back(page[i]);
-        if (ref_[0].size() < static_cast<size_t>(kMinRefs) && ref_[1].size() < static_cast<size_t>(kMinRefs)) return "too few pages of one kind";
+        if (ref_[0].size() < static_cast<size_t>(kMinRefs) || ref_[1].size() < static_cast<size_t>(kMinRefs)) return "too few pages of one kind";
         double sum[2] = {0.0, 0.0}; int count[2] = {0, 0};
         for (size_t k = 0; k < us.size(); ++k) {
             const int different = side[static_cast<size_t>(row[k])] != side[static_cast<size_t>(kSeedA + col[k])];
@@ -272,34 +297,70 @@ private:
         return nullptr;
     }
 
-    // Are pages of kind 1 faster beside each other than beside kind 2? In turn, so that drift falls out.
+    // Every known page 16 times beside others of both kinds. Those that do not fit to their number are dropped.
     const char* check_known(Report& r) {
-        const size_t n1 = ref_[0].size(), n2 = ref_[1].size();
-        if (n1 < static_cast<size_t>(2 * kMinRefs) || n2 < static_cast<size_t>(kMinRefs)) return "too few known pages";
+        std::vector<uint32_t> all;
+        std::vector<double> sign;
+        for (int k = 0; k < 2; ++k) for (const uint32_t p : ref_[k]) { all.push_back(p); sign.push_back(k ? -1.0 : 1.0); }
+        const char* const few = "too few known pages";
+        if (ref_[0].size() < static_cast<size_t>(2 * kMinRefs) || ref_[1].size() < static_cast<size_t>(kMinRefs)) return few;
+        constexpr size_t kFar = 7; // tests, 28 MiB: more than the L2
+        const size_t n = all.size();
+        std::vector<size_t> order(n);
+        for (size_t i = 0; i < n; ++i) order[i] = i;
         std::vector<uint32_t> list;
-        for (size_t i = 0; i < 512; ++i) { // eight equal, eight different, and so on. Both pages are far from their last test
-            const bool equal = (i & 8u) == 0u;
-            list.push_back(equal ? ref_[0][i % n1] : ref_[1][i % n2]);
-            list.push_back(ref_[0][(i + n1 / 2) % n1]);
+        std::vector<size_t> a, b;
+        for (int turn = 0; turn < 8; ++turn) { // other partners every time, and a page comes back after n / 3 tests: it has left the L2
+            for (size_t i = n - 1; i > 0; --i) std::swap(order[i], order[random(static_cast<uint32_t>(i + 1))]);
+            // The first kFar tests of a turn take no page of the last kFar tests of the turn before.
+            const auto recent = [&](size_t p) { for (size_t i = a.size() - std::min(a.size(), kFar); i < a.size(); ++i) if (a[i] == p || b[i] == p) return true; return false; };
+            const auto early = [&](size_t i) { return i < kFar || (i >= n / 3 && i < n / 3 + kFar); };
+            for (size_t i = 0, free = 0; i < n; ++i) {
+                if (!early(i) || !recent(order[i])) continue;
+                while (early(free) || recent(order[free])) ++free; // there are n - 4 * kFar or more of them
+                std::swap(order[i], order[free++]);
+            }
+            for (size_t i = 0; i < n; ++i) {
+                a.push_back(order[i]); b.push_back(order[(i + n / 3) % n]);
+                list.push_back(all[a.back()]); list.push_back(all[b.back()]);
+            }
         }
         std::vector<float> us;
         if (!read(list, 2, us, r)) return "a kernel failed";
-        std::vector<float> step;
-        double equal = 0.0, sum = 0.0, square = 0.0;
-        for (size_t i = 0; i + 15 < us.size(); i += 16)
-            for (size_t k = 2; k < 7; ++k) { step.push_back(us[i + 8 + k] - us[i + k]); equal += us[i + k] / 160.0; }
-        std::sort(step.begin(), step.end());
-        const size_t cut = step.size() / 20;
-        for (size_t i = cut; i < step.size() - cut; ++i) { sum += step[i]; square += static_cast<double>(step[i]) * step[i]; }
-        const double n = static_cast<double>(step.size() - 2 * cut), mean = sum / n, sd = std::sqrt(std::max(0.0, square / n - mean * mean));
-        r.us[0] = equal; r.us[1] = equal + mean;
-        return mean > 6.0 * sd / std::sqrt(n) && mean > 0.02 * equal ? nullptr : "the known pages look alike";
+        std::vector<float> sorted = us;
+        std::nth_element(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(sorted.size() / 2), sorted.end());
+        const double mid = sorted[sorted.size() / 2];
+        double sum[2] = {0.0, 0.0}, square = 0.0; int count[2] = {0, 0};
+        const auto usable = [&](size_t i) { return std::fabs(us[i] - mid) < kUsable * mid; };
+        for (size_t i = 0; i < us.size(); ++i) if (usable(i)) { const int d = sign[a[i]] != sign[b[i]]; sum[d] += us[i]; square += (us[i] - mid) * (us[i] - mid); ++count[d]; }
+        if (count[0] < 32 || count[1] < 32) return few;
+        const double equal = sum[0] / count[0], other = sum[1] / count[1], middle = 0.5 * (equal + other), gap = other - equal;
+        const double sd = std::sqrt(square / (count[0] + count[1]));
+        r.us[0] = equal; r.us[1] = other;
+        if (!(gap > 6.0 * sd * std::sqrt(1.0 / count[0] + 1.0 / count[1]) && gap > 0.015 * equal)) return "the known pages look alike";
+        std::vector<double> fits(n, 0.0); // about +gap / 2 for a page with the right number, -gap / 2 for a wrong one
+        std::vector<int> tests(n, 0);
+        for (size_t i = 0; i < us.size(); ++i) {
+            if (!usable(i)) continue;
+            const double q = (middle - us[i]) * sign[a[i]] * sign[b[i]];
+            fits[a[i]] += q; ++tests[a[i]]; fits[b[i]] += q; ++tests[b[i]];
+        }
+        ref_[0].clear(); ref_[1].clear();
+        for (size_t i = 0; i < n; ++i) if (tests[i] >= 8 && fits[i] / tests[i] > 0.2 * gap) ref_[sign[i] > 0.0 ? 0 : 1].push_back(all[i]);
+        return ref_[0].size() < static_cast<size_t>(kMinRefs) || ref_[1].size() < static_cast<size_t>(kMinRefs) ? few : nullptr;
     }
 
-    // One launch after the other: page todo[i] next to a reference of kind `with`. x: us without drift, without the share of
-    // the reference page and without what leaks in from the tests before and after. odds: what is known of the pages so far.
-    bool pass(const std::vector<uint32_t>& todo, int with, const std::vector<double>& odds, std::vector<float>& x, size_t& done, Report& r) {
-        const std::vector<uint32_t>& ref = ref_[with];
+    struct Test {
+        uint32_t page;
+        char     with;          // kind of the reference, 0 or 1
+        char     control;       // 0: a page to sort. 1: certain, has to be fast. 2: certain, has to be slow
+        double   prior;         // log of (fast : slow) from the passes before
+    };
+
+    // One launch after the other: every page next to a reference. x: us without drift, without the share of the reference page
+    // and without what leaks in from the tests before and after. NaN for a disturbed test: it does not count anywhere.
+    bool pass(const std::vector<Test>& todo, std::vector<float>& x, size_t& done, Report& r) {
+        const size_t refs = ref_[0].size() + ref_[1].size();
         x.clear(); done = 0;
         std::vector<int> used;
         while (done < todo.size() && elapsed_() < limit_) {
@@ -307,17 +368,19 @@ private:
             std::vector<uint32_t> list;
             list.reserve(2 * take);
             for (size_t i = 0; i < take; ++i) {
-                size_t k = next_ref_++ % ref.size();
-                if (ref[k] == todo[done + i]) k = next_ref_++ % ref.size();
-                used.push_back(static_cast<int>(k));
-                list.push_back(todo[done + i]);
+                const int kind = todo[done + i].with;
+                const std::vector<uint32_t>& ref = ref_[kind];
+                size_t k = next_ref_[kind]++ % ref.size();
+                if (ref[k] == todo[done + i].page) k = next_ref_[kind]++ % ref.size();
+                used.push_back(static_cast<int>(k + (kind ? ref_[0].size() : 0)));
+                list.push_back(todo[done + i].page);
                 list.push_back(ref[k]);
             }
             std::vector<float> us;
             if (!read(list, 2, us, r)) return false;
             x.insert(x.end(), us.begin(), us.end());
             done += take;
-            if (r.humps == 0.0 && done == take && fit_two_humps(x).apart() < 0.6 * kMinHumps) break; // all alike: do not read the rest
+            if (r.humps == 0.0 && done == take && fit_two_humps(undisturbed(x)).apart() < 0.6 * kMinHumps) break; // all alike: do not read the rest
         }
         if (done == 0) return true;
         // Reads are in flight when the counter passes a border, so a part of every test falls into its neighbours, up to a
@@ -329,7 +392,7 @@ private:
         std::nth_element(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(done / 2), sorted.end());
         const double middle = middle_ = sorted[done / 2];
         const auto n = static_cast<std::ptrdiff_t>(done);
-        std::vector<double> y(done), slow(done, 0.0), known(done, 0.0), per_ref(ref.size(), 0.0), sum(done + 1, 0.0);
+        std::vector<double> y(done), slow(done, 0.0), known(done, 0.0), per_ref(refs, 0.0), sum(done + 1, 0.0);
         std::vector<int> goods(done + 1, 0);
         std::vector<char> good(done);
         for (size_t i = 0; i < done; ++i) { y[i] = raw[i] - middle; good[i] = std::fabs(y[i]) < kUsable * middle; }
@@ -337,13 +400,13 @@ private:
             const std::ptrdiff_t k = i + lag;
             return k < 0 || k >= n || k / kPassTests != i / kPassTests ? 0.0 : slow[static_cast<size_t>(k)];
         };
-        for (int round = 0; round < 6 && (round < 3 || elapsed_() < limit_); ++round) {
-            if (done >= 32 * ref.size()) {
-                std::vector<int> count(ref.size(), 0);
+        for (int round = 0; round < 6 && (round < 2 || elapsed_() < limit_); ++round) {
+            if (done >= 32 * refs) {
+                std::vector<int> count(refs, 0);
                 std::fill(per_ref.begin(), per_ref.end(), 0.0);
                 for (size_t i = 0; i < done; ++i) if (good[i]) { per_ref[static_cast<size_t>(used[i])] += y[i] - known[i]; ++count[static_cast<size_t>(used[i])]; }
                 double mean = 0.0;
-                for (size_t k = 0; k < ref.size(); ++k) { per_ref[k] /= std::max(1, count[k]); mean += per_ref[k] / static_cast<double>(ref.size()); }
+                for (size_t k = 0; k < refs; ++k) { per_ref[k] /= count[k] + 8.0; mean += per_ref[k] / static_cast<double>(refs); }
                 for (double& q : per_ref) q -= mean;
             }
             for (size_t i = 0; i < done; ++i) {
@@ -359,12 +422,12 @@ private:
             for (std::ptrdiff_t i = 0; i < n; ++i) {
                 double q = flat[static_cast<size_t>(i)];
                 for (int l = 1; l <= kLeak; ++l) q -= leak[static_cast<size_t>(2 * l)] * side(i, -l) + leak[static_cast<size_t>(2 * l + 1)] * side(i, l);
-                x[static_cast<size_t>(i)] = static_cast<float>(q);
+                x[static_cast<size_t>(i)] = good[static_cast<size_t>(i)] ? static_cast<float>(q) : std::numeric_limits<float>::quiet_NaN();
             }
             const TwoHumps h = fit_two_humps(x);
             if (h.apart() < 1.2) break;
             std::vector<double> next(done);
-            for (size_t i = 0; i < done; ++i) next[i] = -std::tanh(0.5 * (h.log_odds(x[i]) + (with ? -1.0 : 1.0) * odds[todo[i]]));
+            for (size_t i = 0; i < done; ++i) next[i] = -std::tanh(0.5 * (h.log_odds(x[i]) + todo[i].prior));
             slow.swap(next);
             for (std::ptrdiff_t i = 0; i < n; ++i) { // what the kinds explain, the rest is drift and reference
                 double q = 0.5 * (h.mean[0] + h.mean[1]) + 0.5 * (h.mean[1] - h.mean[0]) * side(i, 0);
@@ -414,65 +477,80 @@ private:
             if (why) return fail(r, why);
             if (ref_[0].size() < ref_[1].size()) std::swap(ref_[0], ref_[1]); // kind 1 is the one with more references
         }
-        std::vector<double> odds(n_, 0.0); // log of (kind 1 : kind 2)
-        std::vector<char>   seen(n_, 0);
+        std::vector<double> odds(n_, 0.0);                                             // log of (kind 1 : kind 2)
+        std::vector<uint8_t> fast[2] = {std::vector<uint8_t>(n_, 0), std::vector<uint8_t>(n_, 0)}; // fast readings beside each kind
+        const double sure = std::log(kSure / (1.0 - kSure));
+        const auto certain = [&](size_t p) { return std::fabs(odds[p]) >= sure && fast[odds[p] < 0.0][p] >= kFastReads; };
         std::vector<uint32_t> todo(n_);
         for (size_t i = 0; i < n_; ++i) todo[i] = static_cast<uint32_t>(i);
-        if (elapsed_() >= limit_) return fail(r, "no time left");
         std::vector<float> x;
-        size_t done = 0;
-        TwoHumps wide;
-        for (int turn = 0; turn < kMaxPasses && !todo.empty() && elapsed_() < limit_; ++turn) {
-            const int with = (turn & 1) != 0 && ref_[1].size() >= static_cast<size_t>(kMinRefs) ? 1 : 0;
-            if (!pass(todo, with, odds, x, done, r)) return fail(r, "a kernel failed");
+        int lost = 0; // passes in a row that taught nothing
+        for (int turn = 0; turn < kMaxPasses && lost < 3 && !todo.empty() && elapsed_() < limit_; ++turn) {
+            std::vector<Test> list;
+            for (const uint32_t p : todo) {
+                const char with = turn > 0 && odds[p] < 0.0;
+                list.push_back({p, with, 0, (with ? -1.0 : 1.0) * odds[p]});
+            }
+            // Controls: pages of known kind, so that a pass has both humps even if all others are equal tests by now, and a
+            // disturbed pass is noticed.
+            if (turn > 0) {
+                std::vector<uint32_t> sample[2];
+                for (size_t p = 0; p < n_; ++p) if (certain(p)) sample[odds[p] < 0.0].push_back(static_cast<uint32_t>(p));
+                for (int k = 0; k < 2; ++k) if (sample[k].size() < static_cast<size_t>(kControls)) sample[k] = ref_[k];
+                for (const char what : {char(1), char(2)})
+                    for (size_t i = 0; i < (what == 2 ? todo.size() / 8 : 0) + kControls; ++i) {
+                        const int k = static_cast<int>(i & 1);
+                        list.push_back({sample[k][random(static_cast<uint32_t>(sample[k].size()))], static_cast<char>(what == 1 ? k : 1 - k), what, what == 1 ? sure : -sure});
+                    }
+            }
+            for (size_t i = list.size() - 1; i > 0; --i) std::swap(list[i], list[random(static_cast<uint32_t>(i + 1))]);
+            size_t done = 0;
+            if (!pass(list, x, done, r)) return fail(r, "a kernel failed");
             if (done == 0) break; // the time ran out in between
+            const TwoHumps h = fit_two_humps(x);
             if (turn == 0) {
-                wide = fit_two_humps(x);
-                r.humps = wide.apart();
-                r.us[0] = middle_ + wide.mean[0]; r.us[1] = middle_ + wide.mean[1];
+                r.humps = h.apart();
+                r.us[0] = middle_ + h.mean[0]; r.us[1] = middle_ + h.mean[1];
                 if (!(r.humps >= kMinHumps)) return fail(r, "no two humps");
             } else {
                 r.again += static_cast<int>(done);
-            }
-            // Later passes read only pages near the border: their two humps are of the same distance and width,
-            // only the middle is taken from the pass itself.
-            TwoHumps h = wide;
-            if (turn > 0) {
-                const TwoHumps own = fit_two_humps(x);
-                const double half = 0.5 * (wide.mean[1] - wide.mean[0]);
-                if (own.apart() >= kMinHumps) h = own;
-                else { // too few pages for two humps of their own: the middle of their median and of the first pass
-                    std::vector<float> q = x;
-                    std::nth_element(q.begin(), q.begin() + static_cast<std::ptrdiff_t>(done / 2), q.end());
-                    const double shift = 0.5 * (q[done / 2] - 0.5 * (wide.mean[0] + wide.mean[1]));
-                    h.mean[0] = wide.mean[0] + shift; h.mean[1] = h.mean[0] + 2.0 * half; h.lo += shift; h.hi += shift;
+                int seen[2] = {0, 0}, as_expected[2] = {0, 0};
+                for (size_t i = 0; i < done; ++i) {
+                    if (!list[i].control || !h.usable(x[i])) continue;
+                    const int slow = list[i].control == 2;
+                    ++seen[slow]; as_expected[slow] += (h.log_odds(x[i]) < 0.0) == (slow == 1);
                 }
+                const double slow_share = std::min(0.95, 0.55 + 0.1 * h.apart()); // humps that overlap answer less often right
+                const bool good = h.apart() >= kMinHumps && seen[0] > 0 && seen[1] > 0 && as_expected[0] >= 0.7 * seen[0] &&
+                                  as_expected[1] >= slow_share * seen[1];
+                lost = good ? 0 : lost + 1;
+                if (!good) continue;
+            }
+            for (size_t i = 0; i < done; ++i) {
+                if (list[i].control || !h.usable(x[i])) continue;
+                const uint32_t p = list[i].page;
+                const double q = h.log_odds(x[i]);
+                odds[p] += (list[i].with ? -1.0 : 1.0) * q;
+                if (q >= kFastOdds && fast[static_cast<int>(list[i].with)][p] < 255) ++fast[static_cast<int>(list[i].with)][p];
             }
             std::vector<uint32_t> again;
-            const double sure = std::log(kSure / (1.0 - kSure));
-            for (size_t i = 0; i < done; ++i) {
-                const uint32_t p = todo[i];
-                odds[p] += (with ? -1.0 : 1.0) * h.log_odds(x[i]);
-                if (turn == 0) odds[p] += std::log(h.share / (1.0 - h.share));
-                seen[p] = 1;
-                if (std::fabs(odds[p]) < sure) again.push_back(p);
-            }
-            if (turn == 0 && done < todo.size()) break; // out of time, the rest stays unknown
+            for (const uint32_t p : todo) if (!certain(p)) again.push_back(p);
             todo.swap(again);
         }
         const double accept = std::log(kAccept / (1.0 - kAccept));
         double wrong = 0.0; size_t known = 0;
         for (size_t i = 0; i < n_; ++i) {
             const double o = std::fabs(odds[i]);
-            kinds[i] = !seen[i] || o < accept ? kUnknown : odds[i] > 0.0 ? uint8_t(1) : uint8_t(2);
+            kinds[i] = o < accept || fast[odds[i] < 0.0][i] == 0 ? kUnknown : odds[i] > 0.0 ? uint8_t(1) : uint8_t(2);
             if (kinds[i] != kUnknown) { wrong += 1.0 / (1.0 + std::exp(o)); ++known; }
         }
         r.wrong = known ? wrong / static_cast<double>(known) : 0.0;
+        if (elapsed_() >= limit_ + kCheckMs) return fail(r, "no time left for the proof");
         return check(kinds, r);
     }
 
-    // Rounds of three sets of kSetPages pages: kind 1, kind 2, half and half, in random order, so that a disturbance of the
-    // machine cannot follow them. The mixed set has to be the slowest of its round nearly always, by 3 % in the median. If
+    // Rounds of three sets of kSetPages pages: kind 1, kind 2, half and half. The mixed one comes first, second and third equally
+    // often and the rounds are in random order, so that a disturbance of the machine cannot follow them. The mixed set has to be the slowest of its round nearly always, by 3 % in the median. If
     // all pages are alike, the first condition alone holds once in 1,800 times.
     bool check(const uint8_t* kinds, Report& r) {
         std::vector<uint32_t> of[2];
@@ -484,9 +562,13 @@ private:
         size_t at[2] = {0, 0};
         std::vector<uint32_t> list;
         std::vector<int> sort_of;
+        std::vector<int> place(kRounds); // of the mixed set in its round: each of the three equally often
+        for (int s = 0; s < kRounds; ++s) place[static_cast<size_t>(s)] = s % 3;
+        for (int s = kRounds - 1; s > 0; --s) std::swap(place[static_cast<size_t>(s)], place[random(static_cast<uint32_t>(s + 1))]);
         for (int s = 0; s < kRounds; ++s) {
             int order[3] = {0, 1, 2};
-            for (uint32_t k = 2; k > 0; --k) std::swap(order[k], order[random(k + 1)]);
+            if (random(2)) std::swap(order[0], order[1]);
+            std::rotate(order, order + 2 - place[static_cast<size_t>(s)], order + 3); // 2 is at `place` now
             for (const int o : order) {
                 sort_of.push_back(o);
                 for (int k = 0; k < kSetPages; ++k) {
@@ -518,7 +600,7 @@ private:
     double   limit_;
     bool     known_;
     uint64_t state_    = 0x9E3779B97F4A7C15ull;
-    size_t   next_ref_ = 0;
+    size_t   next_ref_[2] = {0, 0};
     double   middle_   = 0.0; // us of a median test of the last pass
     std::vector<uint32_t> ref_[2];
 };

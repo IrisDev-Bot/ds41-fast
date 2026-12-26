@@ -137,22 +137,15 @@ bool Ds41Tp4Runtime::init_dense_one_copy(std::string* err_out) {
     zcfg.enabled = zcfg.all_dense = true;
     zcfg.selective = false;
     auto zb = std::make_unique<ds41::z2b::RuntimeBridge>();
-    if (ds41::page_kinds::mode(std::getenv("DS41_PAGE_KINDS")) != 0) { // more than needed, the raw matrices are larger
-        std::array<size_t, ds41::page_kinds::kLayers> most{};
-        for (int L = 0; L < kNumLayers; ++L) {
-            for (int k = 0; k < one::kKinds; ++k) if (const auto* m = d.store->find(L, k)) most[static_cast<size_t>(L)] += m->bytes();
-        }
-        if (!ds41::page_kinds::stock(most, min_free_ram_mib_, weights_->rank())) return fail("memory could not be given back");
-    }
     const bool some  = zb->init_from_runtime_weights(*weights_, cfg_, kHiddenSize, kIndexHeads * kIndexHeadDim, kQLoraRank,
                                                      [](int L) noexcept { return is_index_source_layer(L); }, stream_, zcfg, &packer);
-    size_t sorted_pages = 0u;
-    if (!ds41::page_kinds::give_back_rest(&sorted_pages) || d.gpu.blobs.lost()) return fail("memory could not be given back");
-    if (sorted_pages != 0u) {
-        std::fprintf(stderr, "[ds41_memory] rank=%d packed weights: %zu of %zu MiB lie in sorted pages\n", weights_->rank(),
-                     sorted_pages * ds41::page_kinds::kPageBytes >> 20, d.gpu.blobs.bytes() >> 20);
-    }
+    if (!ds41::page_kinds::give_back_rest() || d.gpu.blobs.lost()) return fail("memory could not be given back");
     const auto stats = zb->stats();
+    if (d.gpu.blobs.sorted() != 0u) {
+        std::fprintf(stderr, "[ds41_memory] rank=%d packed weights: %zu MiB of sorted pages for %llu MiB\n", weights_->rank(),
+                     d.gpu.blobs.sorted() >> 20, static_cast<unsigned long long>(stats.z2b_bytes_total >> 20));
+    }
+    if (std::getenv("DS41_PAGE_KINDS")) ds41::page_kinds::log_speed(d.gpu.blobs.data(), d.gpu.blobs.bytes(), weights_->rank(), "packed weights");
     // Without an error nothing was worth packing, or there is too little memory for it. Then all matrices stay raw.
     if (some ? packer.matrices == 0u : stats.disabled_by_error || packer.matrices != 0u) {
         return fail("the matrices could not be packed, start with DS41_DENSE_ONE_COPY=0");

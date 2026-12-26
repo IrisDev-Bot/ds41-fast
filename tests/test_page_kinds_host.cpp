@@ -18,13 +18,11 @@ using namespace ds41::page_kinds;
 constexpr size_t P = kPageBytes;
 
 void test_switch() {
-    CHECK(mode(nullptr) == 0);
-    CHECK(mode("") == 0);
-    CHECK(mode("0") == 0);
-    CHECK(mode("1") == 1);
-    CHECK(mode("2") == 2);
-    CHECK(mode("7") == 2);
-    CHECK(mode("-1") == 0);
+    CHECK(!enabled(nullptr));
+    CHECK(!enabled(""));
+    CHECK(!enabled("0"));
+    CHECK(enabled("1"));
+    CHECK(!enabled("2"));
 }
 
 void test_layers_of() {
@@ -38,65 +36,73 @@ void test_layers_of() {
     CHECK((layers_of(P, {{P - 8u, 100u, 5}}) == std::vector<int>{5})); // a span longer than the slab
 }
 
-// Each page once, places filled, and the kinds as pure as the piles allow.
-void test_place() {
+// Each page goes out once, each layer gets what it asks for, and of one kind if there is enough of it.
+void test_piles() {
     std::mt19937 rng(7);
     for (int round = 0; round < 300; ++round) {
-        const int layers = 1 + static_cast<int>(rng() % (kLayers + 1u)); // the last one is the draft model
-        std::vector<int> layer;
-        for (int l = 0; l < layers; ++l) layer.insert(layer.end(), 1u + rng() % 60u, l);
-        std::shuffle(layer.begin(), layer.end(), rng);
-        std::vector<uint8_t> kind(layer.size());
-        const unsigned ones = rng() % 101u, unknown = round % 3 == 0 ? rng() % 10u : 0u;
-        for (auto& k : kind) k = rng() % 100u < unknown ? 0u : rng() % 100u < ones ? 1u : 2u;
-        const auto at = place(kind, layer);
-        CHECK(at.size() == layer.size());
-        std::vector<int> used(kind.size(), 0);
-        for (const uint32_t p : at) ++used[p];
-        CHECK(std::all_of(used.begin(), used.end(), [](int u) { return u == 1; }));
-        // One layer lies on the border, and the draft model takes what is left. Pages of unclear kind can lie anywhere.
-        if (unknown == 0u) CHECK(mixed_layers(kind, layer, at) <= 2);
-        if (unknown == 0u && layers <= kLayers) CHECK(mixed_layers(kind, layer, at) <= 1);
+        LayerBytes wanted{};
+        std::vector<int> asks;
+        for (int l = 0; l <= kLayers; ++l) {
+            const size_t pages = rng() % 60u;
+            wanted[static_cast<size_t>(l)] = pages * P;
+            asks.insert(asks.end(), pages, l);
+        }
+        std::shuffle(asks.begin(), asks.end(), rng);
+        const bool     tight = round % 2 == 0; // as many pages as places, else ten times as many
+        const unsigned ones = rng() % 101u, unclear = round % 3 == 0 ? rng() % 3u : 0u;
+        std::vector<uint8_t> kind(asks.size() * (tight ? 1u : 10u));
+        for (auto& k : kind) k = rng() % 100u < unclear ? 0u : rng() % 100u < ones ? 1u : 2u;
+        Piles piles(kind, wanted);
+        CHECK(piles.border >= 0 && piles.border <= kLayers);
+        std::vector<int>                  used(kind.size(), 0);
+        std::array<unsigned, kLayers + 1> seen{};
+        uint32_t page = 0u;
+        for (const int l : asks) {
+            CHECK(piles.pick(l, page));
+            ++used[page];
+            seen[static_cast<size_t>(l)] |= kind[page];
+        }
+        CHECK(std::all_of(used.begin(), used.end(), [](int u) { return u <= 1; }));
+        if (tight) CHECK(!piles.pick(0, page));
+        const auto mixed = std::count(seen.begin(), seen.end(), 3u);
+        if (!tight && ones > 20u && ones < 80u) CHECK(mixed == 0 && piles.border == kLayers / 2);
     }
-    // Half and half: every layer has one kind, the first half the first.
-    std::vector<int>     layer;
+    // The draft model stays with one kind, also if both piles are equally high.
+    LayerBytes only_draft{};
+    only_draft[kDraft] = 50u * P;
     std::vector<uint8_t> kind;
-    for (int l = 0; l < kLayers; ++l) for (int p = 0; p < 5; ++p) layer.push_back(l), kind.push_back(static_cast<uint8_t>(1 + (p + l) % 2));
-    const auto at = place(kind, layer);
-    CHECK(mixed_layers(kind, layer, at) == 0);
-    for (size_t p = 0; p < layer.size(); ++p) CHECK(kind[at[p]] == (layer[p] < kLayers / 2 ? 1 : 2));
-    // 60 : 40: the border moves, and no page is left over.
-    for (size_t p = 0; p < kind.size(); ++p) kind[p] = p % 5u < 3u ? 1u : 2u;
-    const auto moved = place(kind, layer);
-    CHECK(mixed_layers(kind, layer, moved) == 0);
-    for (size_t p = 0; p < layer.size(); ++p) CHECK(kind[moved[p]] == (layer[p] < 24 ? 1 : 2));
+    for (int i = 0; i < 100; ++i) kind.push_back(static_cast<uint8_t>(1 + i % 2));
+    Piles    piles(kind, only_draft);
+    unsigned seen = 0u;
+    uint32_t page = 0u;
+    for (int i = 0; i < 50; ++i) {
+        CHECK(piles.pick(kDraft, page));
+        seen |= kind[page];
+    }
+    CHECK(seen == 1u);
 }
 
 void test_border() {
-    std::array<size_t, kLayers> same{};
+    LayerBytes same{};
     same.fill(100u);
-    CHECK(border_of(same, 50u, 50u) == 20);
-    CHECK(border_of(same, 60u, 40u) == 24);
-    CHECK(border_of(same, 100u, 0u) == kLayers);
-    CHECK(border_of(same, 0u, 100u) == 0);
+    CHECK(border_of(same, 4000u, 4000u) == 20);
+    CHECK(border_of(same, 2000u, 2000u) == 20);
+    CHECK(border_of(same, 2400u, 1600u) == 24);
+    CHECK(border_of(same, 9000u, 1000u) == 30);
+    CHECK(border_of(same, 1000u, 9000u) == 10);
+    CHECK(border_of(same, 4000u, 0u) == kLayers);
+    CHECK(border_of(same, 0u, 4000u) == 0);
     CHECK(border_of(same, 0u, 0u) == 0);
-    std::array<size_t, kLayers> first{}; // only the first ten layers need something
-    for (int l = 0; l < 10; ++l) first[static_cast<size_t>(l)] = 7u;
-    CHECK(border_of(first, 50u, 50u) == 5);
+    CHECK(border_of(same, 1050u, 1000u) == 10); // too little of both: what kind 1 can fill
 }
 
-void test_mixed() {
-    CHECK(mixed_layers({1u, 2u, 1u, 2u}, {0, 0, 1, 2}, {0u, 1u, 2u, 3u}) == 1);
-    CHECK(mixed_layers({1u, 2u, 1u, 0u}, {0, 1, 0, 0}, {0u, 1u, 2u, 3u}) == 0);
-}
 } // namespace
 
 int main() {
     test_switch();
     test_layers_of();
-    test_place();
+    test_piles();
     test_border();
-    test_mixed();
     if (g_fail == 0) std::printf("PASS test_page_kinds_host\n");
     return g_fail == 0 ? 0 : 1;
 }

@@ -12,20 +12,22 @@
 #include <exception>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <numeric>
+#include <random>
 
 namespace ds41::page_kinds {
 namespace {
 
-constexpr double kSortMs     = 3000.0;
-constexpr size_t kKnownPages = 64u;
+constexpr double kSortMs     = 4000.0; // 90 GiB take 2.5 s
 
 std::atomic<int>  g_steps_left{-1};
-std::atomic<bool> g_keep{false}; // for tests: nothing can be given back
+std::atomic<bool> g_fail_unmap{false}; // for tests: the next one fails
+std::atomic<bool> g_lost{false}; // something could not be given back: no more memory from here
 bool step() noexcept { return g_steps_left.load() < 0 || g_steps_left.fetch_sub(1) > 0; }
 
-// Physical memory and the one address range it is mapped at. Owns both. What cannot be given back stays in the Store, which is
-// never destroyed: the memory then belongs to the process until it ends, and nothing touches it while the GPU may still read.
+// Physical memory and the one address range it is mapped at. Owns both. What cannot be given back is left alone: it belongs to
+// the process until that ends, and g_lost stops the start. After the first call that fails there is no second one.
 class Pages {
 public:
     explicit Pages(const CUmemAllocationProp& prop) : prop_(prop) {}
@@ -34,42 +36,58 @@ public:
     ~Pages() { (void)close(); }
 
     uint8_t* base() const noexcept { return reinterpret_cast<uint8_t*>(base_); }
-    size_t   size() const noexcept { return handles_.size(); }
 
     bool take(size_t bytes) {
-        handles_.push_back({0u, 0u}); // first the room: a handle without an owner would be lost
+        handles_.push_back({0u, 0u, kNowhere}); // first the room: a handle without an owner would be lost
         if (!step() || cuMemCreate(&handles_.back().handle, bytes, &prop_, 0u) != CUDA_SUCCESS) { handles_.pop_back(); return false; }
         handles_.back().bytes = bytes;
         return true;
     }
-    // Maps the handles in this order, one after the other.
-    bool map(const std::vector<uint32_t>& order) noexcept {
+    // Maps handle i at at[i] pages from the start. Together they fill the range.
+    bool map(const std::vector<size_t>& at) noexcept {
         size_t all = 0u;
-        for (const uint32_t i : order) all += handles_[i].bytes;
+        for (const Handle& h : handles_) all += h.bytes;
         if (!step() || cuMemAddressReserve(&base_, all, kPageBytes, 0u, 0u) != CUDA_SUCCESS) { base_ = 0u; return false; }
         reserved_ = all;
-        for (const uint32_t i : order) {
-            if (!step() || cuMemMap(base_ + mapped_, handles_[i].bytes, 0u, handles_[i].handle, 0u) != CUDA_SUCCESS) return false;
-            mapped_ += handles_[i].bytes;
+        for (size_t i = 0; i < handles_.size(); ++i) {
+            if (!step() || cuMemMap(base_ + at[i] * kPageBytes, handles_[i].bytes, 0u, handles_[i].handle, 0u) != CUDA_SUCCESS) return false;
+            handles_[i].at = at[i] * kPageBytes;
         }
         CUmemAccessDesc access{};
         access.location = prop_.location;
         access.flags    = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-        return step() && cuMemSetAccess(base_, mapped_, &access, 1u) == CUDA_SUCCESS;
+        full_ = true;
+        return step() && cuMemSetAccess(base_, all, &access, 1u) == CUDA_SUCCESS;
     }
-    // The memory stays, without an address. False: it still has one.
+    // The memory stays, without an address. False: some of it still has one.
     bool unmap() noexcept {
-        if (g_keep.load() || (mapped_ != 0u && cuMemUnmap(base_, mapped_) != CUDA_SUCCESS)) return false;
-        mapped_ = 0u;
-        if (base_ != 0u && cuMemAddressFree(base_, reserved_) != CUDA_SUCCESS) return false;
+        if (left_ || base_ == 0u) return !left_;
+        // cudaFree waits for the GPU, cuMemUnmap does not. A sorting that stopped with an error may still read.
+        if (cudaDeviceSynchronize() != cudaSuccess || g_fail_unmap.exchange(false)) return leave();
+        if (full_ && cuMemUnmap(base_, reserved_) != CUDA_SUCCESS) return leave();
+        for (Handle& h : handles_) {
+            if (!full_ && h.at != kNowhere && cuMemUnmap(base_ + h.at, h.bytes) != CUDA_SUCCESS) return leave();
+            h.at = kNowhere;
+        }
+        full_ = false;
+        if (cuMemAddressFree(base_, reserved_) != CUDA_SUCCESS) return leave();
         base_ = 0u;
         return true;
     }
-    // False: something is still held, and this object still knows it.
+    bool give_back(size_t i) noexcept { // only without an address
+        if (left_) return false;
+        if (handles_[i].bytes != 0u && cuMemRelease(handles_[i].handle) != CUDA_SUCCESS) return leave();
+        handles_[i].bytes = 0u;
+        return true;
+    }
     bool close() noexcept {
         if (!unmap()) return false;
-        while (!handles_.empty() && (handles_.back().bytes == 0u || cuMemRelease(handles_.back().handle) == CUDA_SUCCESS)) handles_.pop_back();
+        while (!handles_.empty() && give_back(handles_.size() - 1u)) handles_.pop_back();
         return handles_.empty();
+    }
+    void adopt(Pages& from, size_t i) {
+        handles_.push_back(from.handles_[i]);
+        (void)from.hand_over(i);
     }
     // The caller owns this one from now on. Only without addresses.
     CUmemGenericAllocationHandle hand_over(size_t i) noexcept {
@@ -78,26 +96,33 @@ public:
     }
 
 private:
-    struct Handle { CUmemGenericAllocationHandle handle; size_t bytes; };
+    bool leave() noexcept {
+        left_ = true;
+        g_lost.store(true);
+        return false;
+    }
+    static constexpr size_t kNowhere = ~size_t{0};
+    struct Handle { CUmemGenericAllocationHandle handle; size_t bytes; size_t at; }; // at: bytes from base_
     CUmemAllocationProp prop_;
     std::vector<Handle> handles_;
     CUdeviceptr         base_     = 0u;
     size_t              reserved_ = 0u;
-    size_t              mapped_   = 0u;
+    bool                full_     = false; // the whole range is mapped
+    bool                left_     = false; // something could not be given back
 };
 
 struct Store {
     std::mutex                          lock;
-    bool                                lost = false; // something could not be given back: no more memory from here
     std::vector<std::unique_ptr<Pages>> slabs;
-    page_sort::Known                    known; // pages of the first slab: the next slabs number the kinds as it does
-    const uint8_t*                      known_from = nullptr;
-    std::unique_ptr<Pages>              stock;       // pages for take()
-    std::array<std::vector<uint32_t>, 3> pile;       // of the stock, by kind
-    int                                 border = 0;  // layers below it take kind 1
-    size_t                              taken  = 0u; // pages of the stock
+    std::unique_ptr<Pages>              stock; // sorted pages for take()
+    Piles                               piles; // of the stock
 };
-Store& store() { static Store& s = *new Store; return s; }
+// Never destroyed: at the end of the process the GPU may still read. In static memory, because take() must not throw.
+Store& store() noexcept {
+    alignas(Store) static unsigned char room[sizeof(Store)];
+    static Store* const s = new (room) Store;
+    return *s;
+}
 
 struct Failed { const char* why; };
 void need(bool ok, const char* why) { if (!ok) throw Failed{why}; }
@@ -120,65 +145,112 @@ CUmemAllocationProp on_this_gpu() {
     return prop;
 }
 
+// The most pages with a handle each that fit beside `later` other pages.
+size_t room(size_t later, uint64_t keep_free_mib) {
+    uint64_t free_mib = 0u;
+    need(ds41::kv_vmm::read_proc_memavailable_mib_noalloc(free_mib), "the free memory is not known");
+    const uint64_t taken = keep_free_mib + (later * kPageBytes >> 20);
+    return free_mib <= taken ? 0u : static_cast<size_t>(((free_mib - taken) << 20) / (kPageBytes + kHandleBytes));
+}
+
 // Takes n pages with a handle each and finds their kinds. `later`: pages that the caller takes afterwards.
-std::vector<uint8_t> sorted_pages(Pages& mem, size_t n, size_t later, uint64_t keep_free_mib, const Store& s, page_sort::Report& r) {
+std::vector<uint8_t> sorted_pages(Pages& mem, size_t n, size_t later, uint64_t keep_free_mib, page_sort::Report& r) {
     need(n >= static_cast<size_t>(page_sort::kMinPages), "too few pages to sort");
     for (size_t i = 0; i < n; ++i) {
         if (i % 256u == 0u) room_for(n - i + later, n - i, keep_free_mib);
         need(mem.take(kPageBytes), "no memory");
     }
-    std::vector<uint32_t> order(n);
-    std::iota(order.begin(), order.end(), 0u);
-    need(mem.map(order), "no mapping");
+    std::vector<size_t> at(n);
+    std::iota(at.begin(), at.end(), size_t{0});
+    need(mem.map(at), "no mapping");
     std::vector<uint8_t> kind(n);
-    const bool ok = page_sort::sort_pages(mem.base(), n, kSortMs, kind.data(), &r, s.known_from ? &s.known : nullptr);
+    const bool ok = page_sort::sort_pages(mem.base(), n, kSortMs, kind.data(), &r);
     need(mem.unmap(), "no way back");
-    need(ok, "two kinds could not be shown");
+    need(ok, r.why && *r.why ? r.why : "two kinds could not be shown");
     need(static_cast<size_t>(r.pages[0]) * 50u <= n, "more than 2 % of the pages are unclear");
     return kind;
 }
 
 double seconds_since(std::chrono::steady_clock::time_point t) { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count(); }
 
-void build(Pages& slab, const std::vector<int>& layer, uint64_t keep_free_mib, int rank, const char* what, Store& s) {
-    const auto start = std::chrono::steady_clock::now();
-    std::vector<int> hot_layer; // of the places that get a page of their own
-    for (const int l : layer) if (l != kCold) hot_layer.push_back(l);
-    page_sort::Report          r;
-    const std::vector<uint8_t> kind = sorted_pages(slab, hot_layer.size(), layer.size() - hot_layer.size(), keep_free_mib, s, r);
-
-    const std::vector<uint32_t> at = place(kind, hot_layer);
-    std::vector<uint32_t>       order;
-    std::vector<size_t>         place_of(kind.size()); // where a page went
-    for (size_t p = 0, h = 0; p < layer.size();) {
-        if (layer[p] != kCold) {
-            place_of[at[h]] = p++;
-            order.push_back(at[h++]);
-            continue;
-        }
-        size_t end = p;
+// One large piece for each stretch of places that nobody reads. Their places go to `at`.
+void take_cold(Pages& slab, const std::vector<int>& layer, uint64_t keep_free_mib, std::vector<size_t>& at) {
+    for (size_t p = 0, end = 0; p < layer.size(); p = end) {
+        end = p + 1u;
+        if (layer[p] != kCold) continue;
         while (end < layer.size() && layer[end] == kCold) ++end;
         room_for(end - p, 0u, keep_free_mib);
         need(slab.take((end - p) * kPageBytes), "no memory");
-        order.push_back(static_cast<uint32_t>(slab.size() - 1u));
-        p = end;
+        at.push_back(p);
     }
-    need(slab.map(order), "no mapping");
+}
 
-    if (s.known_from == nullptr) {
-        page_sort::Known known;
-        for (size_t i = 0; i < kind.size(); ++i) {
-            if (kind[i] == 0u) continue;
-            auto& pages = known.page[kind[i] - 1];
-            if (pages.size() < kKnownPages) pages.push_back(slab.base() + place_of[i] * kPageBytes);
-        }
-        s.known      = std::move(known);
-        s.known_from = slab.base();
+// The weights. Sorts many more pages than it needs, gives each place that decode reads a page of the kind of its layer, keeps
+// pages for `later` bytes for take(), and gives the rest back.
+void build(Pages& slab, const std::vector<int>& layer, const LayerBytes& later, uint64_t keep_free_mib, int rank, const char* what, Store& s) {
+    const auto start = std::chrono::steady_clock::now();
+    LayerBytes wanted = later;
+    size_t     hot = 0u;
+    for (const int l : layer) if (l != kCold) { wanted[static_cast<size_t>(l)] += kPageBytes; ++hot; }
+    const size_t least = hot + pages_for(std::accumulate(later.begin(), later.end(), size_t{0})), cold = layer.size() - hot;
+    const size_t n     = std::max(least, std::min(kPoolPages, room(cold, keep_free_mib)));
+    s.stock.reset();
+    auto pool = std::make_unique<Pages>(on_this_gpu());
+    page_sort::Report          r;
+    const std::vector<uint8_t> kind = sorted_pages(*pool, n, cold, keep_free_mib, r);
+    Piles                      piles(kind, wanted);
+
+    std::vector<size_t>               at;
+    std::array<unsigned, kLayers + 1> seen{};
+    for (size_t p = 0; p < layer.size(); ++p) {
+        uint32_t page = 0u;
+        if (layer[p] == kCold) continue;
+        need(piles.pick(layer[p], page), "too few pages");
+        slab.adopt(*pool, page);
+        at.push_back(p);
+        seen[static_cast<size_t>(layer[p])] |= kind[page];
     }
-    std::fprintf(stderr, "[ds41_memory] rank=%d %s: %zu MiB, %zu MiB of it sorted by the kind of the memory page: %d and %d pages, "
-                 "%d unknown, %d layers with both kinds | one kind reads %.0f and %.0f GB/s, mixed %.0f | %.2f s\n", rank, what,
-                 layer.size() * kPageBytes >> 20, kind.size() * kPageBytes >> 20, r.pages[1], r.pages[2], r.pages[0],
-                 mixed_layers(kind, hot_layer, at), r.gbps[0], r.gbps[1], r.gbps[2], seconds_since(start));
+    std::array<size_t, 3> keep{};
+    for (int l = 0; l < kLayers; ++l) keep[piles.kind_for(l)] += later[static_cast<size_t>(l)];
+    size_t stock = 0u;
+    for (size_t k = 0; k < 3u; ++k) {
+        const size_t stay = keep[k] == 0u ? 0u : pages_for(keep[k]) + 8u; // a page on the border of two blobs may be of either
+        for (; piles.page[k].size() > stay; piles.page[k].pop_back()) need(pool->give_back(piles.page[k].back()), "no way back");
+        stock += piles.page[k].size();
+    }
+    take_cold(slab, layer, keep_free_mib, at);
+    need(slab.map(at), "no mapping");
+    std::fprintf(stderr, "[ds41_memory] rank=%d %s: %zu MiB, %zu MiB of it sorted by the kind of the memory page, layers below %d have the first "
+                 "kind, %d have both | %d and %d pages were found, %d unclear, %zu wait for the packed weights | %.2f s\n", rank, what,
+                 layer.size() * kPageBytes >> 20, hot * kPageBytes >> 20, piles.border, static_cast<int>(std::count(seen.begin(), seen.end(), 3u)),
+                 r.pages[1], r.pages[2], r.pages[0], stock, seconds_since(start));
+    if (stock == 0u) return;
+    s.stock = std::move(pool);
+    s.piles = std::move(piles);
+}
+
+// For each list GB/s of reading 128 of its pages together: the middle one of nine random sets. 0: it is too short, or an error.
+std::vector<double> speeds(page_sort::GpuReader& read, std::vector<std::vector<uint32_t>> lists) {
+    constexpr size_t kSets = 9u, kPages = 128u;
+    std::mt19937          rng(1u);
+    std::vector<uint32_t> sets;
+    for (auto& pages : lists) {
+        for (size_t s = 0; s < kSets && pages.size() >= kPages; ++s) {
+            std::shuffle(pages.begin(), pages.end(), rng);
+            sets.insert(sets.end(), pages.begin(), pages.begin() + kPages);
+        }
+    }
+    std::vector<float>  us(sets.size() / kPages);
+    std::vector<double> out(lists.size(), 0.0);
+    if (us.empty() || !read(sets.data(), static_cast<int>(us.size()), static_cast<int>(kPages), us.data())) return out;
+    auto at = us.begin();
+    for (size_t l = 0; l < lists.size(); ++l) {
+        if (lists[l].size() < kPages) continue;
+        std::nth_element(at, at + kSets / 2u, at + kSets);
+        out[l] = static_cast<double>(kPages * kPageBytes) / at[kSets / 2u] * 1e-3;
+        at += kSets;
+    }
+    return out;
 }
 
 // Runs `make` on new pages. Null if anything failed.
@@ -187,7 +259,7 @@ std::unique_ptr<Pages> made(Store& s, int rank, const char* what, const Make& ma
     const char*            why = "no host memory";
     std::unique_ptr<Pages> mem;
     try {
-        s.slabs.reserve(s.slabs.size() + 1u); // room for what comes out, or for what cannot be given back
+        s.slabs.reserve(s.slabs.size() + 1u); // room for what comes out
         mem = std::make_unique<Pages>(on_this_gpu());
         make(*mem);
         return mem;
@@ -195,73 +267,44 @@ std::unique_ptr<Pages> made(Store& s, int rank, const char* what, const Make& ma
         why = f.why;
     } catch (const std::exception&) {
     }
-    if (mem != nullptr && !mem->close()) {
-        s.slabs.push_back(std::move(mem));
-        s.lost = true;
-    }
+    mem.reset();
     std::fprintf(stderr, "[ds41_memory] rank=%d %s: memory pages are not sorted by kind: %s%s\n", rank, what, why,
-                 s.lost ? ", and some of the memory could not be given back" : "");
+                 g_lost.load() ? ", and some of the memory could not be given back" : "");
     return nullptr;
 }
 
 } // namespace
 
-Slab alloc(size_t bytes, const std::vector<Span>& spans, uint64_t keep_free_mib, int rank, const char* what) {
+Slab alloc(size_t bytes, const std::vector<Span>& spans, const LayerBytes& later, uint64_t keep_free_mib, int rank, const char* what) {
     Store& s = store();
     const std::lock_guard<std::mutex> hold(s.lock);
     Slab out;
-    if (s.lost) return {nullptr, true};
-    if (auto slab = made(s, rank, what, [&](Pages& mem) { build(mem, layers_of(bytes, spans), keep_free_mib, rank, what, s); })) {
+    if (g_lost.load()) return {nullptr, true, false};
+    if (auto slab = made(s, rank, what, [&](Pages& mem) { build(mem, layers_of(bytes, spans), later, keep_free_mib, rank, what, s); })) {
         out.p = slab->base();
         s.slabs.push_back(std::move(slab)); // made() has reserved the room
     }
-    out.lost = s.lost;
+    out.lost = g_lost.load();
+    uint64_t free_mib = 0u; // is there enough for the caller's cudaMalloc, which does not look?
+    out.full = out.p == nullptr && !(ds41::kv_vmm::read_proc_memavailable_mib_noalloc(free_mib) && free_mib >= keep_free_mib + (bytes >> 20));
+    if (out.full) std::fprintf(stderr, "[ds41_memory] rank=%d %s: %zu MiB do not fit, %llu MiB are free\n", rank, what, bytes >> 20, static_cast<unsigned long long>(free_mib));
     return out;
-}
-
-bool stock(const std::array<size_t, kLayers>& bytes, uint64_t keep_free_mib, int rank) {
-    Store& s = store();
-    const std::lock_guard<std::mutex> hold(s.lock);
-    if (s.lost || s.stock) return !s.lost;
-    const size_t all  = std::accumulate(bytes.begin(), bytes.end(), size_t{0});
-    const auto   from = std::chrono::steady_clock::now();
-    s.taken = 0u;
-    s.stock = made(s, rank, "packed weights", [&](Pages& mem) {
-        page_sort::Report          r;
-        const std::vector<uint8_t> kind = sorted_pages(mem, pages_for(all), 0u, keep_free_mib, s, r);
-        for (auto& p : s.pile) p.clear();
-        for (size_t i = kind.size(); i-- > 0u;) s.pile[kind[i]].push_back(static_cast<uint32_t>(i));
-        s.border = border_of(bytes, s.pile[1].size(), s.pile[2].size());
-        std::fprintf(stderr, "[ds41_memory] rank=%d packed weights: %zu MiB sorted by the kind of the memory page: %d and %d pages, %d unknown, "
-                     "layers below %d take the first kind | one kind reads %.0f and %.0f GB/s, mixed %.0f | %.2f s\n", rank, all >> 20,
-                     r.pages[1], r.pages[2], r.pages[0], s.border, r.gbps[0], r.gbps[1], r.gbps[2], seconds_since(from));
-    });
-    return !s.lost;
 }
 
 bool take(int layer, unsigned long long& handle) noexcept {
     Store& s = store();
     const std::lock_guard<std::mutex> hold(s.lock);
-    if (!s.stock) return false;
-    const size_t want = layer < s.border ? 1u : 2u;
-    for (const size_t k : {want, size_t{0}, 3u - want}) {
-        if (s.pile[k].empty()) continue;
-        handle = s.stock->hand_over(s.pile[k].back());
-        s.pile[k].pop_back();
-        ++s.taken;
-        return true;
-    }
-    return false;
+    uint32_t page = 0u;
+    if (!s.stock || !s.piles.pick(layer, page)) return false;
+    handle = s.stock->hand_over(page);
+    return true;
 }
 
-bool give_back_rest(size_t* taken) noexcept {
+bool give_back_rest() noexcept {
     Store& s = store();
     const std::lock_guard<std::mutex> hold(s.lock);
-    if (taken) *taken = s.stock ? s.taken : 0u;
-    for (auto& p : s.pile) p.clear();
-    if (s.stock && !s.stock->close()) s.lost = true; // it stays there
-    else s.stock.reset();
-    return !s.lost;
+    s.stock.reset();
+    return !g_lost.load();
 }
 
 void release(void* p) {
@@ -269,21 +312,36 @@ void release(void* p) {
     const std::lock_guard<std::mutex> hold(s.lock);
     const auto it = std::find_if(s.slabs.begin(), s.slabs.end(), [&](const auto& slab) { return p != nullptr && slab->base() == p; });
     if (it == s.slabs.end()) return;
-    if (s.known_from == p) {
-        s.known_from = nullptr;
-        s.known      = {};
-    }
-    // cudaFree waits for the GPU, these calls do not. If the GPU no longer answers, the memory stays.
-    if (cudaDeviceSynchronize() != cudaSuccess || !(*it)->close()) {
-        std::fprintf(stderr, "[ds41_memory] memory with sorted pages could not be given back\n");
-        s.lost = true;
-        return;
-    }
+    if (!(*it)->close()) std::fprintf(stderr, "[ds41_memory] memory with sorted pages could not be given back\n");
     s.slabs.erase(it);
 }
 
+void log_speed(const std::vector<Span>& parts, int rank, const char* what) {
+    if (parts.empty()) return;
+    size_t first = ~size_t{0}, last = 0u; // pages
+    for (const Span& p : parts) first = std::min(first, p.at / kPageBytes), last = std::max(last, pages_for(p.at + p.bytes));
+    try {
+        std::vector<std::vector<uint32_t>> pages(parts.size());
+        for (size_t i = 0; i < parts.size(); ++i) {
+            for (size_t p = pages_for(parts[i].at); (p + 1u) * kPageBytes <= parts[i].at + parts[i].bytes; ++p) pages[i].push_back(static_cast<uint32_t>(p - first));
+        }
+        page_sort::GpuReader      read(reinterpret_cast<const void*>(first * kPageBytes), last - first);
+        const std::vector<double> v = speeds(read, std::move(pages));
+        std::fprintf(stderr, "[ds41_memory] rank=%d %s: random pages of one part read together at %.0f GB/s, %.0f in the slowest of %zu parts, %.0f in the fastest\n", rank, what,
+                     std::accumulate(v.begin(), v.end(), 0.0) / static_cast<double>(v.size()), *std::min_element(v.begin(), v.end()), v.size(), *std::max_element(v.begin(), v.end()));
+    } catch (const std::exception&) {
+    }
+}
+
+void log_speed(const void* from, size_t bytes, int rank, const char* what) {
+    constexpr size_t  kPart = 256u * kPageBytes;
+    std::vector<Span> parts;
+    for (size_t at = 0; at + kPart <= bytes; at += kPart) parts.push_back({reinterpret_cast<size_t>(from) + at, kPart, kCold});
+    log_speed(parts, rank, what);
+}
+
 void   fail_after(int steps) { g_steps_left.store(steps); }
-void   keep_everything(bool on) { g_keep.store(on); }
+void   fail_unmap() { g_fail_unmap.store(true); }
 size_t slabs_held() {
     Store& s = store();
     const std::lock_guard<std::mutex> hold(s.lock);
