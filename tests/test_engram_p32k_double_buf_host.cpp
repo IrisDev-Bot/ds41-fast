@@ -102,6 +102,7 @@ void test_startup_buffers() {
     const auto spare_mib = [](int world, const char* ahead) {
         return static_cast<int>(2u * startup_spare_bytes(store_input(world, ahead, true)) >> 20);
     };
+    CHECK(2u * startup_spare_bytes(store_input(2, nullptr, true, 18432)) >> 20 == 334u, "two nodes, longest pass");
     // One node has a second set only when the GPU decodes the rows of a chunk.
     CHECK(spare_mib(1, nullptr) == 0 && spare_mib(1, "0") == 0, "one node, default: %d", spare_mib(1, "0"));
     CHECK(spare_mib(1, "1") == 396 && spare_mib(1, "2") == 396, "one node, read ahead: %d", spare_mib(1, "2"));

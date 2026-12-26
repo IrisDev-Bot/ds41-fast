@@ -649,9 +649,13 @@ static void test_budget_counts_engram_buffers() {
         const uint64_t raw_b   = world == 1 ? 2u * tp2::kExpertSlotBytes : tp2::kExpertSlotBytes;
         const uint64_t slot_b  = tp2::compact_slot_layout(world == 1 ? 2304u : 1152u).stride_bytes;
         const uint64_t aux_b   = 920ULL * kMiB;
-        const uint64_t later_b = world == 1 ? 654258176ULL : 255148032ULL; // 623.95 and 243.33 MiB, see test_engram_p32k_double_buf_host
-        const uint64_t head    = world == 1 ? 8704ULL : 9431ULL;           // the second one without what DS41_SCRATCH_FIT saves
-        const uint64_t start   = 2355ULL; // what one Spark takes after the plan until it is ready: 8,704 MiB become 6.2 GiB
+        // The Engram buffers and the reserve without what DS41_SCRATCH_FIT saves, both from test_engram_p32k_double_buf_host. The
+        // longest passes of two nodes (18,432 rows) come only with an automatic plan.
+        const uint64_t later_b = world == 1 ? 654258176ULL : 227426304ULL;
+        const uint64_t head    = world == 1 ? 8704ULL : 9431ULL;
+        const uint64_t start   = 2355ULL; // measured on one Spark, from the plan until it is ready: 8,704 MiB become 6.2 GiB
+        struct Rows { uint64_t later_b, head; };
+        const std::array<Rows, 2> rows{Rows{later_b, head}, world == 1 ? Rows{later_b, head} : Rows{255148032ULL, 9394ULL}};
         for (const uint64_t slot : {raw_b, slot_b}) {
             for (uint64_t avail = 60000ULL; avail < 110000ULL; avail += 251ULL) {
                 for (const uint32_t cap : {40u * static_cast<uint32_t>(world), 110u * static_cast<uint32_t>(world), 128u * static_cast<uint32_t>(world), 150u * static_cast<uint32_t>(world)}) {
@@ -673,18 +677,18 @@ static void test_budget_counts_engram_buffers() {
                     REQ_CHECK((res2 + aux_b) / kMiB + 1ULL + start + engine_floor <= avail);
                 }
                 // Automatic plans, also with a high DS41_MIN_FREE_MIB and with memory that MemAvailable does not show.
-                for (const uint64_t floor : {3584ULL, 6000ULL, 8704ULL, 12000ULL}) {
+                for (const Rows& r : rows) for (const uint64_t floor : {3584ULL, 6000ULL, 8704ULL, 12000ULL}) {
                     for (const uint64_t hidden : {0ULL, 276ULL, 9000ULL}) {
-                        const uint64_t floor_mib = floor + (whole_b + later_b + kMiB - 1ULL) / kMiB;
-                        const uint64_t unseen    = std::min<uint64_t>(hidden, head > floor_mib ? head - floor_mib : 0ULL);
+                        const uint64_t floor_mib = floor + (whole_b + r.later_b + kMiB - 1ULL) / kMiB;
+                        const uint64_t unseen    = std::min<uint64_t>(hidden, r.head > floor_mib ? r.head - floor_mib : 0ULL);
                         const uint32_t total = sa::solve_auto_total_slots(avail + unseen, floor_mib, aux_b, 0ULL, slot, spec.min_layer_cap,
-                                                                          spec.default_avg_cap, ds41::tp2_budget::CapProfile::Routed, head);
+                                                                          spec.default_avg_cap, ds41::tp2_budget::CapProfile::Routed, r.head);
                         REQ_CHECK(sa::check_tp2_mem_budget(avail, floor, uint64_t{total} * slot, aux_b + whole_b, slot,
-                                                           total / tp2::kNumLayers, nullptr, nullptr, 0ULL, later_b, head));
+                                                           total / tp2::kNumLayers, nullptr, nullptr, 0ULL, r.later_b, r.head));
                         // With the default floor the buffers change nothing in the plan of real servers.
                         if (floor == 3584ULL && hidden <= 276ULL) {
                             REQ_CHECK(total == sa::solve_auto_total_slots(avail + hidden, floor + whole_b / kMiB, aux_b, 0ULL, slot, spec.min_layer_cap,
-                                                                          spec.default_avg_cap, ds41::tp2_budget::CapProfile::Routed, head));
+                                                                          spec.default_avg_cap, ds41::tp2_budget::CapProfile::Routed, r.head));
                         }
                     }
                 }
@@ -695,16 +699,19 @@ static void test_budget_counts_engram_buffers() {
     {
         const uint64_t slot = tp2::kExpertSlotBytes, aux_b = 1000ULL * kMiB, res = 250ULL * 40ULL * slot;
         uint32_t a = 0u, b = 0u;
-        REQ_CHECK(!sa::check_tp2_mem_budget(92000ULL, 3584ULL, res, aux_b, slot, 250u, &a, nullptr, 0ULL, 255148032ULL, 9431ULL));
-        REQ_CHECK(!sa::check_tp2_mem_budget(88000ULL, 3584ULL, res, aux_b, slot, 250u, &b, nullptr, 0ULL, 255148032ULL, 9431ULL));
+        REQ_CHECK(!sa::check_tp2_mem_budget(92000ULL, 3584ULL, res, aux_b, slot, 250u, &a, nullptr, 0ULL, 227426304ULL, 9431ULL));
+        REQ_CHECK(!sa::check_tp2_mem_budget(88000ULL, 3584ULL, res, aux_b, slot, 250u, &b, nullptr, 0ULL, 227426304ULL, 9431ULL));
         REQ_CHECK(b < a);
         for (const uint64_t avail : {92000ULL, 88000ULL}) {
-            REQ_CHECK(sa::check_tp2_mem_budget(avail, 3584ULL, uint64_t{b} * 40ULL * slot, aux_b, slot, b, nullptr, nullptr, 0ULL, 255148032ULL, 9431ULL));
+            REQ_CHECK(sa::check_tp2_mem_budget(avail, 3584ULL, uint64_t{b} * 40ULL * slot, aux_b, slot, b, nullptr, nullptr, 0ULL, 227426304ULL, 9431ULL));
         }
         // No room for one expert per layer: no setting is named, because 0 is none.
         std::string err;
-        REQ_CHECK(!sa::check_tp2_mem_budget(8000ULL, 3584ULL, res, aux_b, slot, 250u, &a, &err, 0ULL, 255148032ULL, 9431ULL));
+        REQ_CHECK(!sa::check_tp2_mem_budget(8000ULL, 3584ULL, res, aux_b, slot, 250u, &a, &err, 0ULL, 227426304ULL, 9431ULL));
         REQ_CHECK(a == 0u && err.find("DS41_TP2_AVG_CAP") == std::string::npos && err.find("too little free RAM") != std::string::npos);
+        // Display memory for the experts does not help a start that has no RAM for the rest.
+        REQ_CHECK(!sa::check_tp2_mem_budget(4584ULL, 3584ULL, 80ULL * slot, aux_b, slot, 2u, &a, &err, 80ULL * slot, 28ULL * kMiB, 9431ULL));
+        REQ_CHECK(a == 0u && err.find("too little free RAM") != std::string::npos);
     }
     // The advice of before: a setting that passed and ended about 620 MiB too low.
     {

@@ -478,10 +478,10 @@ inline bool check_tp2_mem_budget(
     const uint64_t later_mib  = (later_bytes + (1ULL << 20) - 1ULL) >> 20;
     const uint64_t higher_mib = floor_mib > kAutoHeadroomFloorMiB ? floor_mib - kAutoHeadroomFloorMiB : 0ULL;
     const uint64_t keep_mib   = std::max(floor_mib + later_mib, advice_headroom_mib + higher_mib) + aux_mib;
-    const uint64_t budget_res_mib = avail_mib > keep_mib ? avail_mib - keep_mib : 0ULL;
     const uint64_t per_avg_cap_bytes =
         static_cast<uint64_t>(ds41::tp2::kNumLayers) * std::max<uint64_t>(slot_bytes, 1ULL);
-    const uint64_t total_budget_res_bytes = (budget_res_mib << 20) + carveout_backed_bytes;
+    // Display memory holds experts, but not what the start needs beside them.
+    const uint64_t total_budget_res_bytes = avail_mib > keep_mib ? ((avail_mib - keep_mib) << 20) + carveout_backed_bytes : 0ULL;
     uint32_t rec = static_cast<uint32_t>(total_budget_res_bytes / per_avg_cap_bytes);
     if (rec > ds41::tp2::kNumExperts) rec = ds41::tp2::kNumExperts;
     if (out_recommended_avg_cap) *out_recommended_avg_cap = rec;
