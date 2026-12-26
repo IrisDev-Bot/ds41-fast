@@ -1987,6 +1987,8 @@ $(BUILD)/bench_page_sort_gpu: tests/bench_page_sort_gpu.cu tests/page_sort_bench
 # Puts the free memory in order before a server starts, and what the next cudaMalloc calls get.
 $(BUILD)/bench_memory_order_gpu: tests/bench_memory_order_gpu.cu tests/page_sort_bench.cuh $(PAGE_SORT_HDRS) | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) $< -lcuda -o $@
+$(BUILD)/test_sort_memory_gpu: tests/test_sort_memory_gpu.cu $(PAGE_SORT_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $< -lcuda -o $@
 $(BUILD)/ds41_sort_memory: tools/ds41_sort_memory.cu $(PAGE_SORT_HDRS) | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) $< -lcuda -o $@
 

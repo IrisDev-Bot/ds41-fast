@@ -19,7 +19,9 @@
 
 #include <cuda.h>
 
+#include <algorithm>
 #include <memory>
+#include <random>
 
 namespace ds41::sort_memory {
 
@@ -139,6 +141,35 @@ inline cudaError_t malloc_on_pages(void** p, size_t bytes, const CUmemGenericAll
     return cudaMalloc(p, bytes);
 }
 
+// GB/s of three random sets of 128 pages in [p, p + bytes): 254 to 259 if they are of one kind, 235 if both are mixed. 5 ms. For
+// the log: more than page_sort::kOneKind (248) counts as one kind. Not in the first seconds after pages went back, the driver
+// still cleans them and everything reads slower. 0: cannot tell, always so below 256 MiB or with an earlier CUDA error, which
+// stays. The GPU has to be idle. `broken`: the GPU does not answer and may still read there, the process has to end.
+inline double memory_speed(const void* p, size_t bytes, bool* broken) {
+    *broken = false;
+    if (cudaPeekAtLastError() != cudaSuccess) return 0.0;
+    const size_t first = pages_for(reinterpret_cast<size_t>(p)), end = (reinterpret_cast<size_t>(p) + bytes) / page_sort::kPageBytes;
+    constexpr size_t kSets = 3, kSet = 128;
+    if (end < first + kSet) return 0.0;
+    try {
+        auto reader = std::make_unique<page_sort::GpuReader>(reinterpret_cast<const void*>(first * page_sort::kPageBytes), end - first);
+        std::mt19937 rng(static_cast<uint32_t>(first));
+        std::vector<uint32_t> list(kSets * kSet);
+        for (size_t i = 0; i < list.size(); ++i) { // one page of every 128th part, so that none comes twice in a set
+            const size_t from = i % kSet * (end - first) / kSet, to = (i % kSet + 1) * (end - first) / kSet;
+            list[i] = static_cast<uint32_t>(from + rng() % (to - from));
+        }
+        for (size_t k = 0; k < kSets; ++k) std::shuffle(list.begin() + static_cast<std::ptrdiff_t>(k * kSet), list.begin() + static_cast<std::ptrdiff_t>((k + 1) * kSet), rng);
+        float us[kSets] = {};
+        const bool ok = (*reader)(list.data(), static_cast<int>(kSets), static_cast<int>(kSet), us);
+        reader->close();
+        const bool fine = ok && reader->error() == cudaSuccess;
+        *broken = reader->broken();
+        if (*broken) (void)reader.release();
+        return fine ? static_cast<double>(list.size() * page_sort::kPageBytes) / (us[0] + us[1] + us[2]) * 1e-3 : 0.0;
+    } catch (const std::bad_alloc&) { return 0.0; }
+}
+
 // The free memory of a Spark, sorted by kind and held page by page. For programs of their own; an engine that counts its free
 // memory for other things has to add what is held.
 class SortedMemory {
@@ -186,6 +217,8 @@ public:
         return result_;
     }
 
+    // How much malloc() leaves available from now on.
+    void leave(size_t bytes) noexcept { leave_ = bytes; }
     size_t held_bytes() const noexcept { return (list_[0].size() + list_[1].size() + list_[2].size()) * page_sort::kPageBytes; }
     const Result& result() const noexcept { return result_; }
     // Allocations that did not get all their pages from here, or only at the second try.
@@ -221,20 +254,26 @@ public:
         return e;
     }
 
-    // Gives back what is left, kind after kind (the unknown pages between them) or in turn.
+    // Gives back what is left, kind after kind (the unknown pages between them) or in turn: then in the same proportion
+    // everywhere, so that no stretch of one kind remains, and the unknown pages first.
     Result end(Order order = Order::kOneThenTwo) {
         if (!pages_ || result_.state == State::kBroken) return result_;
         const auto start = std::chrono::steady_clock::now();
         const int first = order == Order::kTwoThenOne ? 2 : 1;
         bool ok = true;
-        if (order == Order::kTurns) while (ok && (!list_[1].empty() || !list_[2].empty())) { size_t one = 1, two = 1; ok = release(1, one) && release(2, two); }
+        if (order == Order::kTurns) {
+            size_t unknown = list_[0].size();
+            ok = release(0, unknown);
+            const size_t n1 = list_[1].size(), n = n1 + list_[2].size();
+            for (size_t i = 0; ok && i < n; ++i) { size_t one = 1; ok = release((i + 1) * n1 / n > i * n1 / n ? 1 : 2, one); }
+        }
         for (const int k : {first, 0, 3 - first}) { size_t all = list_[k].size(); ok = ok && release(k, all); }
         if (!ok) return result_;
         result_.give_ms += since(start); // with the unmapping
         pages_.reset();
         static const char* const text[] = {"sorted", "left as it is, one kind", "not sorted"};
-        std::fprintf(stderr, "[ds41_pages] free memory %s: %zu MiB taken in %.2f s, %zu MiB left meanwhile, rest given back in %.2f s%s%s\n", text[static_cast<int>(result_.state)],
-                     result_.pages * (page_sort::kPageBytes >> 20), result_.take_ms * 1e-3, result_.available >> 20, result_.give_ms * 1e-3, *result_.why ? " | " : "", result_.why);
+        std::fprintf(stderr, "[ds41_pages] free memory %s: %zu MiB taken in %.2f s (pages of the two kinds: %d and %d, unknown: %d), %zu MiB left meanwhile, rest given back in %.2f s%s%s\n", text[static_cast<int>(result_.state)],
+                     result_.pages * (page_sort::kPageBytes >> 20), result_.take_ms * 1e-3, result_.sort.pages[1], result_.sort.pages[2], result_.sort.pages[0], result_.available >> 20, result_.give_ms * 1e-3, *result_.why ? " | " : "", result_.why);
         return result_;
     }
 
