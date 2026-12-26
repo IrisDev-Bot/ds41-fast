@@ -2,7 +2,7 @@
 
 ## v0.20.0 — unreleased
 
-Faster answers on one and two Sparks, no more long pauses on three, and more pictures per conversation. The output stays bit-identical to v0.19.0 at temperature 0 and with a fixed seed.
+Faster answers on one, two and three Sparks, no more long pauses on three, and more pictures per conversation. The output stays bit-identical to v0.19.0 at temperature 0 and with a fixed seed.
 
 ### Faster (v0.20.0)
 
@@ -21,6 +21,11 @@ Measured at 2,200&nbsp;MHz, each change alone, so do not add them up. All are on
 - **Weights loaded while the Sparks exchange data (`DS41_GAP_L2PF`):** 1.3% less time per step on prose.
 - **First token** 5% sooner with prompts of 1.5K to 11K tokens.
 - **No work behind the end of an answer:** 25&nbsp;ms less per answer, 3% of a short tool call.
+
+**Three Sparks**
+
+- **Short next turns (`DS41_PREFIX_MICRO_CONT`):** the first token of a turn with up to about 900 new tokens comes after 0.11 to 0.31 instead of 0.60 to 0.84&nbsp;s. [More](docs/tp3.md#short-next-turns-and-copied-drafts).
+- **Copied drafts (`DS41_EDIT_COPY`):** agents, edits and structured text +3 to +5%, code +2 to +3%. Prose does not change.
 
 ### Fixed (v0.20.0)
 

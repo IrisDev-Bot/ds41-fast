@@ -357,7 +357,7 @@ static void test_default() {
         return k;
     };
     for (int w = 1; w <= 4; ++w) {
-        CHECK(at(nullptr, w) == (w == 2 ? 15 : 0) && at("", w) == at(nullptr, w), "default with %d nodes", w);
+        CHECK(at(nullptr, w) == (w == 2 || w == 3 ? 15 : 0) && at("", w) == at(nullptr, w), "default with %d nodes", w);
         CHECK(at("0", w) == 0 && at("off", w) == 0 && at("-3", w) == 0, "off with %d nodes", w);
         CHECK(at("1", w) == 15 && at("12", w) == 12 && at("99", w) == 15, "on with %d nodes", w);
     }

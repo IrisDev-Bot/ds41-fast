@@ -142,6 +142,31 @@ None of the five has been timed on three Sparks yet.
 
 Split prefill from 256 rows gives text the same bits as before. A chunk of 256 to 639 rows that contains an image leaves the small-batch kernels for the prefill kernels, so its output can differ from that of a start with `DS41_FORCE_PREFILL_FAST=15`. Without images, or with `DS41_VISION=0`, nothing changes.
 
+## Short next turns and copied drafts
+
+Both are on by default with three Sparks since v0.20.0. The output stays the same.
+
+**The next turn of a conversation** with up to 1,024 new tokens computes only these (`DS41_PREFIX_MICRO_CONT`). Before, it computed about the last 5,000 tokens again. First text at the client, median of five, in ms:
+
+| Cached tokens | 60 new, before / now | 200 new | 450 new | 900 new |
+| ---: | ---: | ---: | ---: | ---: |
+| 6,000 | 604 / **108** | 604 / **210** | 603 / **236** | 598 / **286** |
+| 16,800 | 793 / **112** | 797 / **213** | 779 / **242** | 744 / **298** |
+| 33,000 | 841 / **114** | 803 / **219** | 808 / **247** | 770 / **302** |
+| 60,000 | 638 / **122** | 636 / **224** | 639 / **251** | 643 / **311** |
+
+**Copied drafts** (`DS41_EDIT_COPY`) help where an answer repeats earlier text with changes. One stream, own prompts, only the time of the decode steps:
+
+| Text | Before | Now | |
+| :--- | ---: | ---: | ---: |
+| Agent (5 prompts) | 131.9&nbsp;tok/s | **137.9** | +4.5% |
+| Edits (5) | 152.3 | **159.8** | +4.9% |
+| Structured (6) | 119.7 | **123.8** | +3.4% |
+| Code (8), temperature 0 / 1 | 122.6 / 121.9 | **124.9 / 125.6** | +1.9% / +3.0% |
+| Prose (8) | 68.4 | 68.4 | 0.0% |
+
+Ten of the 24 prompts that are not prose gain 3 to 37%, and some lose up to 2.7%.
+
 ## Check the shards on one Spark
 
 Optional, and useful before the first start with a new pack. It runs all three ranks one after the other on a single GPU, without network or engine, and compares them with one rank. Stop the engine on that Spark first; the test needs about 5&nbsp;GB.
