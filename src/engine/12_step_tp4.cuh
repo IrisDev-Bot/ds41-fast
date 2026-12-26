@@ -322,7 +322,8 @@ inline bool redraw_first_token_locked(ds41_engine_t* engine, uint64_t id, const 
     const int32_t drawn = row.token_id;
     if (!redraw_refused_locked(engine)) return false;
     const auto& dsc = engine->decode_scratch;
-    if (r.grammar.active()) engine->spec_trace.first_token(id, drawn, row.token_id, dsc.redrawn, dsc.redraw_ms);
+    const bool lost = r.faulted() || row.faulted();
+    if (r.grammar.active()) engine->spec_trace.first_token(id, drawn, lost ? -1 : row.token_id, dsc.redrawn, dsc.redraw_ms);
     return true;
 }
 
@@ -6293,7 +6294,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     }
                 }
                 // Pass 23A: Opt-in unbiased global 4-rank `DS41TRC2` trace dump (`DS41_TRACE_DUMP_PATH`, strictly OFF by default!)
-                if (engine->trace_dump_enabled && engine->trace_dump_file.is_open() &&
+                // Not for a request with a schema: its token may come from a second draw, which these logits do not explain.
+                if (engine->trace_dump_enabled && engine->trace_dump_file.is_open() && !r.grammar.active() &&
                     !sds.used_copy_draft && sds.neural_idx >= 0 && sds.k_slot > 0 && !trace_dspark_x_norm.empty()) {
                     const uint64_t step_id = ++engine->trace_dump_step;
                     const int blk_cap = engine->tp4_runtime.last_dspark_x_stride();

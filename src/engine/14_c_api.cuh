@@ -1160,6 +1160,11 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             // Opened BEFORE StartupAgreement so optional trace I/O never runs between collective startup phases.
             if (cfg->rank == 0u) eng->spec_trace.open_from_env();
             eng->redraw_test = cfg->rank == 0u && ds41::grammar::env_redraw_test();
+            if (ds41::grammar::env_redraw_test() && !eng->tp4_runtime.masked_draws_ready()) {
+                std::fprintf(stderr, "[ds41_engine] rank=%u DS41_REDRAW_TEST=1 does not go with DS41_BATCH_INVARIANT_EXACT=0 and "
+                                     "DS41_TC_DECODE_GEMV=0\n", cfg->rank);
+                return DS41_ERR_INVALID_ARG;
+            }
             if (cfg->rank == 0u) {
                 try {
                     const std::string tpath = ds41::res16::env_trace_dump_path();
