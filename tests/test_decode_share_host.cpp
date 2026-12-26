@@ -277,6 +277,7 @@ struct Result {
     double end = 0.0, prefill_s = 0.0, decode_s = 0.0;
     long   prompt_tokens = 0, prompt_tokens_next = 0; // the second: computed while an answer was running
     double next_s = 0.0;                              // and the time with one
+    std::vector<int> chunks;                          // the rows of all chunks in the order they ended
 
     std::vector<double> times(const char* kind) const {
         std::vector<double> t;
@@ -384,6 +385,7 @@ private:
         Req& r = get(p.id);
         r.done += p.rows;
         out_.prompt_tokens += p.rows;
+        out_.chunks.push_back(p.rows);
         if (answers(false) > 0) out_.prompt_tokens_next += p.rows;
         if (!p.final_chunk) return;
         r.first = r.last = now_;
@@ -431,10 +433,12 @@ private:
 
     void start_prefill() {
         std::vector<ds41::PrefillQueueItem> queue;
-        const ds41::ChunkRule even{ds41::prefill_even_rows(nullptr, sc_.ranks)};
+        // As chunks_of() in the engine: longer chunks only while no other request is there.
+        const ds41::ChunkRule rule{ds41::prefill_even_rows(nullptr, sc_.ranks),
+                                   live_.size() > 1u ? 0 : ds41::prefill_long_rows(nullptr, sc_.ranks, kChunk)};
         for (Req& r : live_) {
             if (r.done >= r.prompt || cancelled(r)) continue;
-            queue.push_back({r.id, r.prompt - r.done, r.prompt, r.wait_turns, 0, r.id, r.whole ? ds41::ChunkRule{} : even});
+            queue.push_back({r.id, r.prompt - r.done, r.prompt, r.wait_turns, 0, r.id, r.whole ? ds41::ChunkRule{} : rule});
             ++r.wait_turns;
         }
         constexpr int kShort = 2048; // with NVMe offload (ds41_packed_short_prefill.hpp)
@@ -758,6 +762,10 @@ static void test_alone() { // without a running answer nothing changes
             sc.share = 33;
             const Result on = Sim(sc, 1).run();
             CHECK(off.reqs.size() == 1u && on.reqs.size() == 1u && on.reqs[0].first == off.reqs[0].first && on.end == off.end);
+            CHECK(on.chunks == off.chunks);
+            // The simulation has to cut the prompt as the server does: two nodes with DS41_PREFILL_LONG_ROWS, one without.
+            if (prompt == 18000) CHECK(off.chunks == (ranks == 2 ? std::vector<int>{18000} : std::vector<int>{16384, 1616}));
+            if (prompt == 70000 && ranks == 2) CHECK((off.chunks == std::vector<int>{17536, 17536, 17536, 17392}));
         }
     }
 }

@@ -690,7 +690,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             int32_t long_rows = ds41::prefill_long_rows(std::getenv("DS41_PREFILL_LONG_ROWS"), static_cast<int>(cfg->world_size), env_chunk);
             const bool long_asked = long_rows > 0;
             if (long_rows > fcfg.max_model_len || eng->tp4_weights.tp2_experts_bin_path().empty() ||
-                eng->prefix_resume_level == ds41::prefix_resume::kLevelStrict || ds41::runtime::Ds41Tp4Runtime::tp2_layer_major_asked()) {
+                eng->prefix_resume_level == ds41::prefix_resume::kLevelStrict || ds41::runtime::Ds41Tp4Runtime::tp2_layer_major_asked() ||
+                !ds41::prefix_resume::settings_allow_one_class(static_cast<int>(cfg->world_size))) {
                 long_rows = 0;
             }
             // Enforce configured free-RAM floor when > 8192 superbatch is requested
@@ -699,7 +700,9 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 if (read_proc_memavailable_mib(avail_mib)) {
                     // One node has all 64 heads: its Q, O and mHC buffers take more RAM per row.
                     const double mib_per_row = tp_topo.uses_rdma ? 0.215 : 0.28;
-                    if (long_rows > 0 && avail_mib < eff_min_free_mib + static_cast<size_t>(long_rows * mib_per_row + 64.0)) long_rows = 0;
+                    // Measured on two nodes: 3,756 MiB of buffers with 16,384 rows, 4,182 MiB with 18,432, and 0.23 MiB for each
+                    // row more with all that comes on top. This asks for 4,672 MiB.
+                    if (long_rows > 0 && avail_mib < eff_min_free_mib + static_cast<size_t>(long_rows * 0.25 + 64.0)) long_rows = 0;
                     const size_t est_16k_mib = static_cast<size_t>(static_cast<double>(env_chunk) * mib_per_row + 64.0);
                     if (avail_mib < eff_min_free_mib + est_16k_mib) {
                         std::fprintf(stderr,

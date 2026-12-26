@@ -215,7 +215,7 @@ One and two Sparks
 
 One and two Sparks · `DS41_TP2_WS_LOAN=1` · on
 
-The buffers of a 16K prefill chunk are idle while the server decodes, so they hold more experts then: about 215 on one Spark and 446 per Spark on two, with no more memory. A pass with more than 640 new tokens takes them back first, in about 50&nbsp;ms, and the most used experts stay. Same output bits.
+The buffers of a prefill chunk are idle while the server decodes, so they hold more experts then, with no more memory: about 215 on one Spark, where a chunk has up to 16,384 tokens, and 446 per Spark on two, where it has up to 18,432 (389 with `DS41_PREFILL_LONG_ROWS=0`). A pass with more than 640 new tokens takes them back first, in about 50&nbsp;ms, and the most used experts stay. Same output bits.
 
 ### Memory pages for later
 
