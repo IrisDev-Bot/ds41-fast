@@ -153,9 +153,9 @@ typedef struct ds41_step_token_t {
     uint64_t request_id;
     int32_t  token_id;
     uint8_t  is_finished;
-    uint8_t  finish_reason;       // 0=none, 1=eos or grammar completion (retain token_id whenever token_id != EOS), 2=length, 3=cancelled, 4=fault (see reserved)
+    uint8_t  finish_reason;       // 0=none, 1=eos or grammar completion (retain token_id whenever token_id != EOS), 2=length, 3=cancelled, 4=fault (numerical or grammar)
     uint8_t  from_sam;            // 1 if drafted by Skeleton SAM
-    uint8_t  reserved;            // finish_reason 4: 1=NaN/Inf, 2=uncertified sample, 3=grammar callback/mask failure, 4=image failed, 5=no memory for images; else 0
+    uint8_t  reserved;            // finish_reason 4: 1=NaN/Inf, 2=uncertified sample, 3=grammar callback/mask failure; else 0
 } ds41_step_token_t;
 
 typedef struct ds41_metrics_t {
@@ -296,7 +296,6 @@ ds41_status_t ds41_engine_submit_vl(
 #define DS41_IMAGE_CACHED  2u  // features_bf16 used
 #define DS41_IMAGE_ENCODED 3u  // ViT ran (features_out filled if given)
 #define DS41_IMAGE_NEEDED  4u  // patches_f32 or features_bf16 required
-#define DS41_IMAGE_LATER   5u  // the source is asked for it during prefill (ds41_engine_submit_image_source)
 #define DS41_IMAGE_FLAG_VERIFY 1u // both given: also run the ViT and compare the bytes (diagnostic)
 typedef struct ds41_image_ref_t {
     const float*    patches_f32;
@@ -331,37 +330,6 @@ ds41_status_t ds41_engine_submit_images_ex(
     size_t num_images,
     const ds41_submit_opts_t* opts,
     uint32_t* out_cached_tokens
-);
-
-// More images than one submit carries (optional symbol, resolve with dlsym). The submits above take the pixels of all
-// images at once: at most 32 images and 16,384 image tokens. With a source the engine asks for the images itself, a few
-// at a time, right before the prefill chunk that reads them, and frees their rows behind it. So the prompt may hold up
-// to 1,024 images, and only its length limits the image tokens. Images inside the reused prefix are never opened.
-// `images` describes all images of the prompt, without pixel data. Its results are DS41_IMAGE_SKIPPED or
-// DS41_IMAGE_LATER. If an image cannot be read or encoded, the request alone ends (ds41_step_token_t: finish_reason 4,
-// reserved 4, or 5 for too little free memory).
-// The callbacks run inside ds41_engine_step on the calling thread while the engine is locked. They must not call any
-// ds41_engine_* function.
-typedef struct ds41_image_source_t {
-    void* ctx;
-    // Sets patches_f32 or features_bf16 (and features_out) of images[0..n), which are the images first..first+n of the
-    // prompt. An image that crosses the end of a chunk is opened again for the next one.
-    ds41_status_t (*open)(void* ctx, size_t first, size_t n, ds41_image_ref_t* images);
-    // The engine is done with the buffers of the last open(). With DS41_OK every image has its result.
-    void (*close)(void* ctx, size_t first, size_t n, const ds41_image_ref_t* images, ds41_status_t status);
-    // Called once: behind the last image, when the request ends, or when the submit fails.
-    void (*release)(void* ctx);
-} ds41_image_source_t;
-ds41_status_t ds41_engine_submit_image_source(
-    ds41_engine_t* engine,
-    const ds41_req_params_t* params,
-    const int32_t* prompt_tokens,
-    size_t prompt_len,
-    ds41_image_ref_t* images,
-    size_t num_images,
-    const ds41_submit_opts_t* opts,
-    uint32_t* out_cached_tokens,
-    const ds41_image_source_t* source
 );
 
 // Sliced image encoding (DS41_VISION_ASYNC=1, rank 0; optional symbols, resolve with dlsym). Instead of
