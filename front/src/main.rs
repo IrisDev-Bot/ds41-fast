@@ -7529,6 +7529,7 @@ fn serve_parsed_openai_completions_live<B: EngineBackend>(
             let _ = tcp.write_all(resp.as_bytes());
             return;
         }
+        drop(root); // scoring waits until all answers are complete
         if let Some(resp) = handle_completion_prompt_logprobs(
             backend,
             tokenizer,
@@ -12465,6 +12466,39 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             let out = stays.join().unwrap();
             assert!(out.contains("\"store\":true"), "{out}");
         }));
+        assert_eq!(vision::kept_file_bytes(), 0);
+
+        // Nothing is stored and the input is short, but the tools are long. The answer shows them, so they wait, too: there
+        // is room for three of five requests with 8 MiB each.
+        let tools = |bytes: usize| format!(
+            r#"{{"model":"deepseek-v4.1-flash-1214","max_output_tokens":2,"store":false,"input":"go on","tool_choice":"none","tools":[{{"type":"function","name":"f","description":"{}"}}]}}"#,
+            "d".repeat(bytes)
+        );
+        let (long, refused, others) = (tools(8 * MIB), AtomicUsize::new(0), vision::reserve_kept(231 * MIB).unwrap());
+        let held = |n: usize| (n * 8 * MIB..n * 8 * MIB + 5000).contains(&(vision::kept_file_bytes() - 231 * MIB));
+        hang_up.store(false, Ordering::Release);
+        waiting_room(&|open| std::thread::scope(|s| {
+            let (http, long, refused, hang_up) = (&http, &long, &refused, &hang_up);
+            for _ in 0..5 {
+                s.spawn(move || {
+                    let out = http("POST", "", long, &|| hang_up.load(Ordering::Acquire));
+                    if out.starts_with("HTTP/1.1 503 ") && out.contains("waiting requests hold") { refused.fetch_add(1, Ordering::AcqRel); }
+                    else { assert!(out.is_empty() || out.contains("client disconnected"), "{out}"); }
+                });
+            }
+            wait_for("three wait and two are refused", || refused.load(Ordering::Acquire) == 2 && held(3));
+            hang_up.store(true, Ordering::Release);
+            wait_for("their room is given back", || held(0));
+            open();
+        }));
+        assert!(http("POST", "", &long, &|| false).starts_with("HTTP/1.1 200 ") && held(0));
+        drop(others);
+        // Ordinary tools are free, also when there is no room left.
+        let others = vision::reserve_kept(256 * MIB).unwrap();
+        for (bytes, answer) in [(200 << 10, "HTTP/1.1 200 "), (300 << 10, "HTTP/1.1 503 ")] {
+            assert!(http("POST", "", &tools(bytes), &|| false).starts_with(answer));
+        }
+        drop(others);
         assert_eq!(vision::kept_file_bytes(), 0);
 
         // An error of the engine: no place for the image in the prompt.

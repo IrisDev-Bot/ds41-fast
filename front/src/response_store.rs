@@ -139,10 +139,14 @@ fn heap_bytes(v: &JsonVal) -> usize {
     }
 }
 
-/// The room that new items need while they wait for the store. Up to 256 KiB is free: ordinary text is never refused, and
-/// the 256 connections together hold about 64 MiB that way.
+/// The room that new items need while they wait for the store.
 pub fn waiting_bytes(items: &Vec<JsonVal>) -> usize {
-    let bytes = items.capacity() * size_of::<JsonVal>() + items.iter().map(heap_bytes).sum::<usize>();
+    above_free_part(items.capacity() * size_of::<JsonVal>() + items.iter().map(heap_bytes).sum::<usize>())
+}
+
+/// Up to 256 KiB is free: ordinary text and ordinary tools are never refused. A request has this twice, for its input and
+/// for what its answer repeats (tools, instructions), so the 256 connections together hold about 128 MiB that way.
+pub fn above_free_part(bytes: usize) -> usize {
     if bytes > 256 << 10 { bytes } else { 0 }
 }
 
