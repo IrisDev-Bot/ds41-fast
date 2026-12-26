@@ -812,9 +812,9 @@ void test_sampled_sibling() {
     };
     unsetenv("DS41_SAMPLED_SIBLING");
     for (const int w : {1, 2}) {
-        CHECK(!config(w, nullptr).sampled_sibling && !config(w, "0").sampled_sibling && config(w, "1").sampled_sibling);
-        CHECK(config(w, nullptr).digest_u64() == config(w, "0").digest_u64());
-        CHECK(config(w, nullptr).digest_u64() != config(w, "1").digest_u64()); // both nodes must agree at the start
+        CHECK(!config(w, "0").sampled_sibling && config(w, "1").sampled_sibling);
+        CHECK(config(w, nullptr).digest_u64() == config(w, w == 1 ? "1" : "0").digest_u64()); // on by default with one node
+        CHECK(config(w, "0").digest_u64() != config(w, "1").digest_u64()); // both nodes must agree at the start
         CHECK(config(w, "1").for_step(0.06, 1, 1, false).sampled_sibling);
         setenv("DS41_SAMPLED_STREAM_PLAN", "0", 1); // part of that plan
         CHECK(!config(w, "1").sampled_sibling && config(w, "1").digest_u64() == config(w, nullptr).digest_u64());

@@ -286,7 +286,7 @@ struct TreeCostV2Config {
         cfg.offload_world   = (ds41::tp::uses_nvme_offload(world) && scale.on()) ? world : 0;
         cfg.stream_prices   = cfg.offload_world != 0 && parse_bool("DS41_STREAM_PRICES", true);
         cfg.sampled_stream  = cfg.stream_prices && parse_bool("DS41_SAMPLED_STREAM_PLAN", true);
-        cfg.sampled_sibling = cfg.sampled_stream && parse_bool("DS41_SAMPLED_SIBLING", false);
+        cfg.sampled_sibling = cfg.sampled_stream && parse_bool("DS41_SAMPLED_SIBLING", world == 1);
         cfg.k8_unlocked     = tp3_cost::k8_unlock_from_env(world);
         TreeCostV2Config estimated{};
         estimated.k8_unlocked = cfg.k8_unlocked;
