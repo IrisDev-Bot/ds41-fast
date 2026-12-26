@@ -200,9 +200,9 @@ New images also need memory for their pixels: 256 MiB for all requests together.
 | 1024×1024 | 652 | 40 | 20 |
 | 1920×1080, 4K | 968 | 27 | 13 |
 
-If more do not fit, the answer is `503`. Send the images over several turns.
+If one request needs more, the answer is a `400` with the numbers: send the images over several turns. If other requests hold the memory, the answer is a `503`: try again.
 
-An old image needs this memory again only if it is neither in the prefix cache nor in the feature cache. That is so after a restart of the server. On one Spark it can also happen later, because little RAM is left for the feature cache. Then a conversation with more images than the last column gets a `503` until you remove some of them.
+An old image needs this memory again only if it is neither in the prefix cache nor in the feature cache. That is so after a restart of the server. On one Spark it can also happen later, because little RAM is left for the feature cache. Then a conversation with more images than the last column gets this `400` until you remove some of them.
 
 Requests with images are parked in the prefix cache together with their image spans, and no prefix is reused at or after an image that differs ([details](#prefix-reuse-and-feature-cache)). `DS41_PREFIX_XMODAL=0` keeps them out of the cache.
 
