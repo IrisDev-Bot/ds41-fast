@@ -87,6 +87,8 @@ struct Z2bRuntimeConfig {
     // requested coverage. Production initialization uses from_env().
     bool     selective        = false;
     bool     p37d_shared_w2   = false;
+    // One and two nodes: RAM is expert slots, so a matrix that no kernel for 1 to 16 rows can read is not kept packed.
+    bool     only_readable    = false;
 
     static Z2bRuntimeConfig from_env(uint64_t runtime_floor_mib = 0ULL) noexcept {
         Z2bRuntimeConfig cfg{};
@@ -208,6 +210,7 @@ struct Z2bBridgeStats {
     size_t   dspark_raw_bytes      = 0u;
     size_t   dspark_z2b_bytes      = 0u;
     uint32_t skipped_ratio         = 0u;
+    uint32_t not_readable          = 0u; // only_readable: too many escape words for the kernels of 1 to 16 rows
     size_t   raw_bytes_total       = 0u;
     size_t   z2b_bytes_total       = 0u;
     uint64_t boot_mem_avail_mib    = 0ULL;
@@ -220,8 +223,22 @@ struct Z2bBridgeStats {
 // Self-contained GPU runtime bridge owned by Ds41Tp4Runtime.
 struct RuntimeBridge {
     static constexpr uint32_t kWoaScratchMaxM    = kZ2bWoaMaxM;
-    static constexpr uint32_t kWoaScratchMaxN    = 2048u;
-    static constexpr uint32_t kWoaScratchMaxBlks = kWoaScratchMaxN >> 5u; // 64
+    static constexpr uint32_t kWoaScratchMaxN    = 2048u; // three and four nodes, and the draft layers
+    // One and two nodes compute 8,192 and 4,096 outputs of wo_a; the scratch follows (`woa_scratch_n_`).
+    static constexpr bool woa_size_ok(uint32_t n) noexcept { return n <= kWoaScratchMaxN || n == 4096u || n == 8192u; }
+
+    // Whether a kernel for M rows reads this packed matrix. The launchers ask the same functions.
+    static bool takes(Z2bMatrixKind kind, const Z2bView& w, int M) noexcept {
+        const uint32_t m = static_cast<uint32_t>(M);
+        switch (kind) {
+            case Z2bMatrixKind::WqB:
+            case Z2bMatrixKind::IdxWqB:   return rope_takes(w, m);
+            case Z2bMatrixKind::SharedW2: return shared_w2_takes(w, m);
+            case Z2bMatrixKind::WoA:      return wo_a_takes(w, m);
+            case Z2bMatrixKind::WoB:      return true;
+        }
+        return false;
+    }
 
     struct MatrixSlot {
         Z2bDeviceTensor dev{};
@@ -446,7 +463,13 @@ struct RuntimeBridge {
             }
         }
 
-        // 2. Allocate reusable temporary boot buffers + dedicated wo_a atomic quant scratch (64.25 KiB).
+        // 2. Allocate reusable temporary boot buffers + dedicated wo_a atomic quant scratch.
+        woa_scratch_n_ = kWoaScratchMaxN;
+        for (const auto& src : sources) {
+            if (src.kind == Z2bMatrixKind::WoA && source_eligible(src, eff_all_dense, cfg.selective)) {
+                woa_scratch_n_ = std::max(woa_scratch_n_, src.N);
+            }
+        }
         uint32_t* d_err_cnt = nullptr;
         uint8_t*  d_tmp_w   = nullptr;
         uint8_t*  d_tmp_s   = nullptr;
@@ -477,8 +500,8 @@ struct RuntimeBridge {
             }
         }
         if (any_woa) {
-            const size_t scr_bytes = static_cast<size_t>(kWoaScratchMaxM) * kWoaScratchMaxN * sizeof(__nv_bfloat16);
-            const size_t ctr_bytes = static_cast<size_t>(kWoaScratchMaxBlks) * sizeof(uint32_t);
+            const size_t scr_bytes = static_cast<size_t>(kWoaScratchMaxM) * woa_scratch_n_ * sizeof(__nv_bfloat16);
+            const size_t ctr_bytes = static_cast<size_t>(woa_scratch_n_ >> 5u) * sizeof(uint32_t);
             if (cudaMalloc(&d_woa_scratch_bf16_, scr_bytes) != cudaSuccess ||
                 cudaMalloc(&d_woa_blk_ctr_, ctr_bytes) != cudaSuccess ||
                 cudaMemsetAsync(d_woa_blk_ctr_, 0, ctr_bytes, stream) != cudaSuccess) {
@@ -597,6 +620,14 @@ struct RuntimeBridge {
                 free_z2b_tensor(slot.dev);
                 return fail_closed("GPU round-trip verify mismatch", src.layer_id, vfy_errs);
             }
+            if (cfg.only_readable && !takes(src.kind, slot.dev.view, 1)) {
+                static constexpr const char* kNames[] = {"wo_b", "shared_w2", "idx_wq_b", "wq_b", "wo_a"};
+                std::fprintf(stderr, "[ds41_z2b] rank=%d layer %d: %s stays raw, %u escape words in a row tile\n", rank,
+                             src.layer_id, kNames[static_cast<uint32_t>(src.kind)], slot.dev.hdr.max_rowtile_words);
+                free_z2b_tensor(slot.dev);
+                stats_.not_readable++;
+                continue;
+            }
 
             LayerSlots& ls = layers_[static_cast<size_t>(src.layer_id)];
             switch (src.kind) {
@@ -655,12 +686,12 @@ struct RuntimeBridge {
                                        ? (static_cast<double>(stats_.z2b_bytes_total) / static_cast<double>(stats_.raw_bytes_total))
                                        : 1.0;
             std::fprintf(stderr,
-                         "[ds41_z2b] rank=0 ACTIVE (0-ULP verified, all_dense=%d selective=%d p37d_shared_w2=%d): wo_b=%u wq_b=%u wo_a=%u shared_w2=%u idx_wq_b=%u skipped=%u | "
+                         "[ds41_z2b] rank=0 ACTIVE (0-ULP verified, all_dense=%d selective=%d p37d_shared_w2=%d): wo_b=%u wq_b=%u wo_a=%u shared_w2=%u idx_wq_b=%u skipped=%u not_readable=%u | "
                          "%.1f MiB -> %.1f MiB (ratio=%.4f) | enc=%.1f ms, gpu_vfy=%.1f ms (0 errs) | MemAvail=%llu MiB\n",
                          eff_all_dense ? 1 : 0, selective_active_ ? 1 : 0, p37d_shared_w2_ ? 1 : 0,
                          stats_.encoded_wo_b, stats_.encoded_wq_b, stats_.encoded_wo_a,
                          stats_.encoded_shared_w2, stats_.encoded_idx_wq_b,
-                         stats_.skipped_ratio, raw_mib, z2b_mib, ratio,
+                         stats_.skipped_ratio, stats_.not_readable, raw_mib, z2b_mib, ratio,
                          stats_.encode_ms, stats_.verify_ms,
                          static_cast<unsigned long long>(avail_mib));
         }
@@ -677,7 +708,7 @@ struct RuntimeBridge {
         int q_lora_rank,
         IsIdxFn&& is_idx_layer,
         cudaStream_t stream,
-        const Z2bRuntimeConfig& zcfg = Z2bRuntimeConfig::from_env()
+        Z2bRuntimeConfig zcfg = Z2bRuntimeConfig::from_env()
     ) noexcept {
         if (!zcfg.enabled) {
             destroy();
@@ -687,6 +718,11 @@ struct RuntimeBridge {
         }
         const int R       = weights.rank();
         const int W       = std::max(1, weights.world_size());
+        if (W <= 2) { // all four dense matrices, and only where a kernel reads them
+            const char* v = std::getenv("DS41_Z2B_SELECTIVE");
+            if (!v || !*v) zcfg.selective = false;
+            zcfg.only_readable = true;
+        }
         const int start_l = std::max(0, cfg.start_layer);
         const int end_l   = std::max(start_l, cfg.end_layer);
         const auto shard  = ds41::tp::attn_shard(R, W);
@@ -737,7 +773,7 @@ struct RuntimeBridge {
             // 3. wo_a: [o_groups_local * 1024, 4096] slice (Pass 15S ALL_DENSE, M = 1..16)
             if (projection_enabled(Z2bMatrixKind::WoA, zcfg.all_dense, zcfg.selective) &&
                 lw.wo_a.valid() && lw.wo_a.cols == 4096 && woa_n > 0 &&
-                static_cast<uint32_t>(woa_n) <= kWoaScratchMaxN) {
+                woa_size_ok(static_cast<uint32_t>(woa_n))) {
                 const int woa_row_off = shard.wo_a_off(lw.attn_sharded_in_pack);
                 if (woa_row_off >= 0 && woa_row_off + woa_n <= lw.wo_a.rows) {
                     InitSource s{};
@@ -860,8 +896,8 @@ struct RuntimeBridge {
             }
         }
         if (any_woa && (!d_woa_scratch_bf16_ || !d_woa_blk_ctr_)) {
-            const size_t scr_bytes = static_cast<size_t>(kWoaScratchMaxM) * kWoaScratchMaxN * sizeof(__nv_bfloat16);
-            const size_t ctr_bytes = static_cast<size_t>(kWoaScratchMaxBlks) * sizeof(uint32_t);
+            const size_t scr_bytes = static_cast<size_t>(kWoaScratchMaxM) * woa_scratch_n_ * sizeof(__nv_bfloat16);
+            const size_t ctr_bytes = static_cast<size_t>(woa_scratch_n_ >> 5u) * sizeof(uint32_t);
             if (cudaMalloc(&d_woa_scratch_bf16_, scr_bytes) != cudaSuccess ||
                 cudaMalloc(&d_woa_blk_ctr_, ctr_bytes) != cudaSuccess ||
                 cudaMemsetAsync(d_woa_blk_ctr_, 0, ctr_bytes, stream) != cudaSuccess) {
@@ -1099,9 +1135,20 @@ struct RuntimeBridge {
             slot.row_off   != static_cast<uint32_t>(w_row_off)) {
             return false;
         }
+        if (!takes(Z2bMatrixKind::WqB, slot.dev.view, M)) return false; // the raw kernel runs
         out_ptr   = slot.dev.d_blob;
         out_bytes = slot.dev.bytes;
         return true;
+    }
+
+    // True if decode of M rows reads this matrix of the main model from its packed form.
+    bool reads_packed(Z2bMatrixKind kind, int layer_id, int M) const noexcept {
+        if (!active_ || M <= 0 || layer_id < 0 || static_cast<size_t>(layer_id) >= layers_.size()) return false;
+        const LayerSlots& ls = layers_[static_cast<size_t>(layer_id)];
+        const MatrixSlot& slot = kind == Z2bMatrixKind::WoB ? ls.wo_b : kind == Z2bMatrixKind::WqB ? ls.wq_b :
+                                 kind == Z2bMatrixKind::WoA ? ls.wo_a : kind == Z2bMatrixKind::SharedW2 ? ls.shared_w2 : ls.idx_wq_b;
+        return slot.valid() && should_dispatch_decode(kind, static_cast<uint32_t>(M), slot.dev.hdr.N, slot.dev.hdr.K,
+                                                      all_dense_active_, selective_active_) && takes(kind, slot.dev.view, M);
     }
 
     // Pass 20B: Expose contiguous Z2B device spans for `wo_a` and `wo_b` so
@@ -1111,7 +1158,7 @@ struct RuntimeBridge {
         if (!active_ || !all_dense_active_ || layer_id < 0 || static_cast<size_t>(layer_id) >= layers_.size()) return false;
         if (M <= 0 || M > static_cast<int>(kWoaScratchMaxM) || o_rank <= 0 || k_per_grp <= 0 || o_grp <= 0 || w_row_off < 0) return false;
         const uint32_t N_tot = static_cast<uint32_t>(o_rank) * static_cast<uint32_t>(o_grp);
-        if (N_tot > kWoaScratchMaxN) return false;
+        if (N_tot > woa_scratch_n_) return false;
         if (!should_dispatch_decode(Z2bMatrixKind::WoA,
                                     static_cast<uint32_t>(M),
                                     N_tot,
@@ -1126,6 +1173,7 @@ struct RuntimeBridge {
             slot.row_off   != static_cast<uint32_t>(w_row_off)) {
             return false;
         }
+        if (!takes(Z2bMatrixKind::WoA, slot.dev.view, M)) return false; // the raw kernel runs
         out_ptr   = slot.dev.d_blob;
         out_bytes = slot.dev.bytes;
         return true;
@@ -1149,6 +1197,7 @@ struct RuntimeBridge {
             slot.col_off   != static_cast<uint32_t>(w_col_off)) {
             return false;
         }
+        if (!takes(Z2bMatrixKind::WoB, slot.dev.view, M)) return false; // the raw kernel runs
         out_ptr   = slot.dev.d_blob;
         out_bytes = slot.dev.bytes;
         return true;
@@ -1198,7 +1247,7 @@ struct RuntimeBridge {
             return false;
         }
         const uint32_t N_tot = static_cast<uint32_t>(o_rank) * static_cast<uint32_t>(o_grp);
-        if (N_tot > kWoaScratchMaxN) return false;
+        if (N_tot > woa_scratch_n_) return false;
         if (!should_dispatch_decode(Z2bMatrixKind::WoA,
                                     static_cast<uint32_t>(M),
                                     N_tot,
@@ -1385,7 +1434,7 @@ struct RuntimeBridge {
             return false;
         }
         const uint32_t N_tot = static_cast<uint32_t>(o_rank) * static_cast<uint32_t>(o_grp);
-        if (N_tot > kWoaScratchMaxN) return false;
+        if (N_tot > woa_scratch_n_) return false;
         if (!should_dispatch_decode(Z2bMatrixKind::WoA, static_cast<uint32_t>(M),
                                     N_tot, static_cast<uint32_t>(k_per_grp), true)) return false;
         const MatrixSlot& slot = dspark_layers_[static_cast<size_t>(mtp_idx)].wo_a;
@@ -1458,6 +1507,7 @@ private:
     std::vector<LayerSlots> dspark_layers_;
     __nv_bfloat16*          d_woa_scratch_bf16_ = nullptr;
     uint32_t*               d_woa_blk_ctr_      = nullptr;
+    uint32_t                woa_scratch_n_      = kWoaScratchMaxN;
     bool                    active_             = false;
     bool                    all_dense_active_   = false;
     bool                    selective_active_   = false;

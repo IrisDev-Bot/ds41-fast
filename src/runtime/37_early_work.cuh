@@ -406,7 +406,11 @@ bool Ds41Tp4Runtime::start_seam_prefetch(std::string* err_out) {
     ew::PfSpan s[3];
     if (lw.wq_a.valid() && lw.wq_a.rows == kQLoraRank) s[0] = shard_span(lw.wq_a, ds41::tp::q_lora_range(R, W));
     if (lw.wkv.valid() && lw.wkv.rows == kHeadDim) s[1] = shard_span(lw.wkv, ds41::tp::kv_latent_range(R, W));
-    if (lw.wq_b.valid() && off_b + rows_b <= lw.wq_b.rows)
+    const void* packed = nullptr;
+    size_t packed_bytes = 0u;
+    if (z2b_bridge_ && z2b_bridge_->wq_b_prefetch_span(0, 1, rows_b, kQLoraRank, off_b, packed, packed_bytes))
+        s[2] = ew::pf_span(packed, 0, static_cast<int>(packed_bytes / 128u), 128, SIZE_MAX);
+    else if (lw.wq_b.valid() && off_b + rows_b <= lw.wq_b.rows)
         s[2] = ew::pf_span(lw.wq_b.weight, off_b, rows_b, lw.wq_b.cols, SIZE_MAX);
     return start_early_prefetch(s, err_out);
 }
