@@ -886,7 +886,9 @@ void test_promotion_stream_joins() {
     const std::string l1_body = early.substr(l1_fn, early.find("\n}\n", l1_fn) - l1_fn);
     CHECK(l1_fn != std::string::npos && l1_body.find("d_engram_kv_l1_, true, M") != std::string::npos && l1_body.find("d_engram_kv_,") == std::string::npos);
     CHECK(gates.find("launch_gate(d_h4, !ahead ? d_engram_kv_ : bit == 1u ? d_engram_kv_l1_ : d_engram_kv_l14_, M,") != std::string::npos);
-    CHECK(fwd.find("const bool l1_early = in_wait == 2 && d_engram_kv_l1_ != nullptr;") != std::string::npos);
+    CHECK(fwd.find("const bool l1_early = in_wait == 2 && d_engram_kv_l1_ != nullptr && cfg_.start_layer == 0;") != std::string::npos);
+    // A step that reads its experts as a prefill does opens no layer, and nobody may wait for one.
+    CHECK(fwd.find("in_wait   = l14_early && nvme_offload_takes_decode_split(M, /*sp_active=*/false, force_prefill_class_active_)") != std::string::npos);
     // A runtime that starts again with other nodes keeps neither switch.
     const size_t offload = init.find("bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {");
     for (const char* reset : {"tp2_promo_in_wait_           = 0;", "tp2_engram_in_wait_          = 0;"}) {

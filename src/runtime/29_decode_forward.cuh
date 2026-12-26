@@ -1688,12 +1688,14 @@ bool Ds41Tp4Runtime::forward_tokens(
             if (use_engram_split) {
                 prestaged_engram_mask_ = 0x80u;
                 stop_early_prefetch(); // draft -> verify seam: layer 0 starts now
-                // DS41_TP2_ENGRAM_IN_WAIT: the projections start when a layer waits for the drive.
+                // DS41_TP2_ENGRAM_IN_WAIT: the projections start when a layer waits for the drive. A step with too many rows for
+                // that path never does.
                 const bool l14_early = early_l14_active(M, use_engram_split);
-                const int  in_wait   = l14_early ? tp2_engram_in_wait_ : 0;
+                const int  in_wait   = l14_early && nvme_offload_takes_decode_split(M, /*sp_active=*/false, force_prefill_class_active_)
+                                           ? tp2_engram_in_wait_ : 0;
                 const uint32_t before = in_wait ? tp2_proxy_.opened_layer().seq : 0u;
                 // Both layers' rows then come on the side stream, behind all that is queued so far.
-                const bool l1_early = in_wait == 2 && d_engram_kv_l1_ != nullptr;
+                const bool l1_early = in_wait == 2 && d_engram_kv_l1_ != nullptr && cfg_.start_layer == 0; // layer 0 is the one that waits
                 const auto fork_early = [&] {
                     return check_cuda(cudaEventRecord(ev_early_fork_, stream_), "early Engram fork", err_out) &&
                            check_cuda(cudaStreamWaitEvent(s_early_, ev_early_fork_, 0), "early Engram wait", err_out);
