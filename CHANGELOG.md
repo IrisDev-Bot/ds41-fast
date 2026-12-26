@@ -14,7 +14,7 @@ Measured at 2,200&nbsp;MHz, each change alone, so do not add them up. All are on
 - **Better reads from the SSD (`DS41_OFFLOAD_ALIGNED_READS`):** a step takes 1.5% less time on prose, 3% on code and with four chats. Two Sparks: about 0.7% on prose and 0.9% on code.
 - **Better plan for drafts (`DS41_SAMPLED_STREAM_PLAN`):** prose +2.0% with a temperature above 0. Two Sparks: +1.5%.
 - **Work that starts earlier (`DS41_ATTN_L2PF_LATE_JOIN`, `DS41_OFFLOAD_ROUTER_PRED_FIRST`):** 1.0% and 0.6% less time per step on prose.
-- **Lighter drafts (`DS41_DRAFT_VOCAB`):** text in Latin or Greek letters takes about 1% less time per step, text in other scripts stays as fast. Also on two Sparks.
+- **Lighter drafts (`DS41_DRAFT_VOCAB`):** English prose takes about 1% less time per step on one and two Sparks; text in other scripts drafts as before.
 
 **Two Sparks**
 
@@ -29,6 +29,7 @@ Measured at 2,200&nbsp;MHz, each change alone, so do not add them up. All are on
 - **Three Sparks:** running chats no longer pause for the management network when a conversation is evicted, the context memory grows or a picture arrives. With `DS41_PEERS` on Wi-Fi, 7 of 8 rounds of four staggered 15K prompts had a pause above 1.6&nbsp;s with v0.19.0, and none of 8 with v0.20.0. [More](docs/tp3.md).
 - **A drive that hangs:** a read that never comes back while the server stops can no longer write into memory that was already freed. Very unlikely, and also in v0.19.0.
 - **One Spark, memory runs out while a draft is prepared:** the engine now always stops with a final error, as the server already did. Before, a program that calls the library itself could try the step again and get other tokens.
+- **Turning thinking off:** `"thinking": {"type": "disabled"}` and `chat_template_kwargs: {"thinking_mode": "chat"}` now work in chat completions. Before, they were ignored.
 
 ### New (v0.20.0)
 

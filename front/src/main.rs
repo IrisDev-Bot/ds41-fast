@@ -1462,12 +1462,17 @@ fn json_bool_or(root: &JsonVal, key: &str, default: bool) -> bool {
     root.get(key).and_then(JsonVal::as_bool).unwrap_or(default)
 }
 
+/// Whether the request leaves thinking on. Off: `enable_thinking` or `thinking` is false, `thinking` is
+/// {"type": "disabled"}, or `chat_template_kwargs` says one of these or `thinking_mode: "chat"`.
 fn thinking_allowed(root: &JsonVal) -> bool {
-    json_bool_or(root, "enable_thinking", true)
-        && json_bool_or(root, "thinking", true)
+    let allows = |fields: &JsonVal| {
+        json_bool_or(fields, "enable_thinking", true)
+            && json_bool_or(fields, "thinking", true)
+            && fields.get("thinking").and_then(|t| t.get("type")).and_then(JsonVal::as_str) != Some("disabled")
+    };
+    allows(root)
         && root.get("chat_template_kwargs").is_none_or(|kwargs| {
-            json_bool_or(kwargs, "enable_thinking", true)
-                && json_bool_or(kwargs, "thinking", true)
+            allows(kwargs) && kwargs.get("thinking_mode").and_then(JsonVal::as_str) != Some("chat")
         })
 }
 
@@ -11582,6 +11587,27 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             let root = parse_json(&format!(r#"{{"reasoning_effort":"{val}"}}"#)).unwrap();
             let p = parse_chat_req_params(&root, 610).unwrap();
             assert_eq!((p.reasoning_effort, p.thinking_mode), (exp_effort, exp_think), "val={val}");
+        }
+
+        // Every way to turn thinking off, and fields that look like one but leave it on
+        for (fields, on) in [
+            (r#""enable_thinking":false"#, false),
+            (r#""thinking":false"#, false),
+            (r#""thinking":{"type":"disabled"}"#, false),
+            (r#""chat_template_kwargs":{"enable_thinking":false}"#, false),
+            (r#""chat_template_kwargs":{"thinking":false}"#, false),
+            (r#""chat_template_kwargs":{"thinking":{"type":"disabled"}}"#, false),
+            (r#""chat_template_kwargs":{"thinking_mode":"chat"}"#, false),
+            (r#""thinking":{"type":"disabled"},"reasoning_effort":"max""#, false),
+            (r#""thinking":{"type":"enabled"}"#, true),
+            (r#""thinking":{}"#, true),
+            (r#""thinking":null"#, true),
+            (r#""chat_template_kwargs":{"thinking_mode":"thinking"}"#, true),
+            (r#""chat_template_kwargs":null"#, true),
+        ] {
+            let p = parse_chat_req_params(&parse_json(&format!("{{{fields}}}")).unwrap(), 611).unwrap();
+            assert_eq!(p.thinking_mode != 0, on, "{fields}");
+            assert_eq!(p.reasoning_effort > 0, on, "{fields}");
         }
 
         // 6. Literal <｜deepseek_image｜> in text no longer errors, and empty billing-header block dropped cleanly
