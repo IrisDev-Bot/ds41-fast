@@ -134,8 +134,7 @@ ds41_status_t finish_request_tp4_locked(ds41_engine_t* engine, uint64_t id) {
 
     // Numerical faults may come from state adopted from a parked donor; drop the donor and every parked
     // slot that shares pages with it, so a retry prefills cold. Grammar callback errors/dead-ends never implicate cached numerical KV state.
-    const bool numerical_fault =
-        it->second.faulted() && it->second.fault != ds41::numeric_guard::Fault::kGrammar;
+    const bool numerical_fault = has_numerical_fault(it->second);
     const int32_t suspect_donor =
         (numerical_fault && it->second.share_link.donor_slot >= 0 &&
          engine->parked_mgr.is_parked(it->second.share_link.donor_slot) &&
@@ -160,11 +159,11 @@ ds41_status_t finish_request_tp4_locked(ds41_engine_t* engine, uint64_t id) {
             if (q.live_donor_serial == serial) q.live_donor_parked = {slot, engine->parked_mgr.parked_serial(slot), 0};
         }
     }
-    // DS41_PREFIX_SPLIT: conversations with one shared beginning hold the same KV pages without being one lineage, and a next
-    // turn that took over its slot has no link at all. So the page tables tell who else may have read a suspect page.
-    // Parked ones go. Running ones serve nobody else and never park.
+    // The donor's lineage is not everyone who may have read a suspect page: another request from the same donor can still
+    // run, conversations with one shared beginning (DS41_PREFIX_SPLIT) are not one lineage, and a next turn that took over
+    // its slot has no link at all. The page tables know them. Parked ones go. Running ones serve nobody else and never park.
     std::vector<int32_t> page_sharers;
-    if (numerical_fault && engine->prefix_split_enabled) {
+    if (numerical_fault) {
         const auto& pool = engine->tp4_runtime.kv_pool();
         for (int32_t s = 0; s < static_cast<int32_t>(engine->slot_history.size()); ++s) {
             if (s != slot && engine->parked_mgr.is_parked(s) && pool.slots_share_pages(slot, s)) page_sharers.push_back(s);
