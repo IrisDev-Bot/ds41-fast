@@ -2716,6 +2716,8 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         strip_ctr_bytes + (prefill_stream ? tp2_guess_bytes() : 0ULL) + ds41::tp2::kPageBytes +
         ds41::router_pred::config_from_env(weights_->world_size()).extra_bytes();
     const uint64_t avail_mib = read_host_mem_available_mib_cqsp64();
+    // cudaMalloc takes whole pages for the slab of each layer. Always the full 80 MiB: small tables are not counted anywhere else.
+    const uint64_t whole_pages = is_mode_a ? ds41::tp2::kNumLayers * uint64_t{ds41::page_kinds::kPageBytes} : 0ULL;
 
     const uint32_t default_avg_cap = tp2_stage_a::resolve_offload_default_avg_cap(weights_->world_size());
     const char* env_cap_profile = std::getenv("DS41_TP2_CAP_PROFILE");
@@ -2732,10 +2734,11 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     if (tp2_stage_a::is_tp2_avg_cap_auto(env_avg_cap)) {
         const uint64_t auto_headroom_mib = tp2_stage_a::auto_headroom_mib(weights_->world_size()) -
             (engram_.startup_spare_bytes ? uint64_t{engram_.startup_spare_bytes(cfg_.max_batch_tokens)} >> 20 : 0ULL);
-        // Not more than the checks below, which see MemAvailable alone, let pass.
-        const uint64_t unseen_mib = std::min<uint64_t>(dense_free_mib(avail_mib), auto_headroom_mib > min_free_ram_mib_ ? auto_headroom_mib - min_free_ram_mib_ : 0ULL);
+        // Not more than the checks below, which see MemAvailable alone, let pass. The headroom was measured with whole pages.
+        const uint64_t floor_mib  = min_free_ram_mib_ + (whole_pages >> 20);
+        const uint64_t unseen_mib = std::min<uint64_t>(dense_free_mib(avail_mib), auto_headroom_mib > floor_mib ? auto_headroom_mib - floor_mib : 0ULL);
         const tp2_stage_a::AutoSlotBudget own_budget{
-            avail_mib + unseen_mib, min_free_ram_mib_, aux_tp2_bytes,
+            avail_mib + unseen_mib, floor_mib, aux_tp2_bytes,
             is_mode_a ? tp2_display_carveout_.remaining_bytes() : 0ULL, resident_slot_bytes,
             auto_headroom_mib, offload_spec.min_layer_cap, default_avg_cap};
         std::array<tp2_stage_a::AutoSlotBudget, kWorldSize> budgets{};
@@ -2808,7 +2811,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     // Any resident bytes backed by GB10 Display Carve-Out sit outside Linux MemTotal and are subtracted!
     uint32_t rec_avg_cap = avg_cap;
     if (!tp2_stage_a::check_tp2_mem_budget(
-            avail_mib, min_free_ram_mib_, total_resident_bytes, aux_tp2_bytes,
+            avail_mib, min_free_ram_mib_, total_resident_bytes, aux_tp2_bytes + whole_pages,
             resident_slot_bytes, avg_cap, &rec_avg_cap, err_out, planned_carveout_resident_bytes)) {
         return false;
     }
@@ -2825,7 +2828,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     const uint64_t ahead_bytes = static_cast<uint64_t>(read_ahead.slots()) * slot_bytes;
     if (ahead_bytes > 0ULL &&
         !tp2_stage_a::check_tp2_mem_budget(
-            avail_mib, min_free_ram_mib_, total_resident_bytes, aux_tp2_bytes + ahead_bytes,
+            avail_mib, min_free_ram_mib_, total_resident_bytes, aux_tp2_bytes + whole_pages + ahead_bytes,
             resident_slot_bytes, avg_cap, nullptr, nullptr, planned_carveout_resident_bytes)) {
         read_ahead       = tp2_stage_a::ReadAheadPlan{};
         tp2_router_pred_ = ds41::router_pred::Config{};
@@ -2845,8 +2848,11 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         const auto     t0     = std::chrono::steady_clock::now();
         const uint64_t kv     = kv_pool_.vmm_state().reserved_va_bytes() - kv_pool_.vmm_state().physical_mapped_bytes();
         const uint64_t wanted = kv + aux_slots * slot_bytes + ahead_bytes + (first_use_mib << 20);
+        // Every page with a handle of its own needs a table, those held here and those that device_malloc() sorts: 80 MiB pay
+        // for the latter.
+        const uint64_t extra  = whole_pages + (80ULL << 20) + wanted / ds41::page_kinds::kPageBytes * ds41::page_kinds::kHandleBytes;
         const size_t   held   = kv_pool_.vmm_hold_pages(static_cast<size_t>(tp2_stage_a::hold_bytes_above_floor(
-            avail_mib, min_free_ram_mib_, total_resident_bytes, planned_carveout_resident_bytes, wanted)));
+            avail_mib, min_free_ram_mib_, total_resident_bytes + extra, planned_carveout_resident_bytes, wanted)));
         std::fprintf(stderr, "[ds41_tp2] rank=%d holds %zu of %llu MiB for later requests while the experts get their memory (%.0f ms)\n",
                      weights_->rank(), held >> 20, static_cast<unsigned long long>(wanted >> 20),
                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
@@ -2856,6 +2862,14 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         // Mode A (`HybridCudaMallocHostNuma`): allocate one contiguous GPU resident slab per layer
         // (`caps[l] * resident_slot_bytes`), suballocating from GB10 Display Carve-Out FIRST when a layer
         // fits in remaining carve-out capacity, and falling back to standard `cudaMalloc` otherwise.
+        struct SortedPages {
+            ~SortedPages() { (void)ds41::page_kinds::give_back_rest(); }
+        } sorted_pages;
+        const bool sort_slots = ds41::page_kinds::switch_from_env(weights_->world_size()).experts();
+        if (sort_slots && !ds41::page_kinds::hold_free(min_free_ram_mib_, weights_->rank())) {
+            if (err_out) *err_out = "DS41_PAGE_KINDS: memory could not be given back";
+            return false;
+        }
         for (uint32_t l = 0u; l < ds41::tp2::kNumLayers; ++l) {
             const uint64_t layer_bytes = static_cast<uint64_t>(caps[l]) * resident_slot_bytes;
             if (layer_bytes == 0ULL) continue;
@@ -2872,16 +2886,20 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
                 continue;
             }
             void* dev_ptr = nullptr;
-            if (!check_cuda(cudaMalloc(&dev_ptr, static_cast<size_t>(layer_bytes)),
-                            "Mode A resident cudaMalloc slab", err_out) ||
-                !dev_ptr) {
-                if (err_out && err_out->empty()) {
-                    *err_out = "Failed allocating Mode A cudaMalloc resident slab for layer " + std::to_string(l);
-                }
+            if (!ds41::page_kinds::device_malloc(&dev_ptr, static_cast<size_t>(layer_bytes)) || !dev_ptr) {
+                if (err_out) *err_out = "Failed allocating Mode A cudaMalloc resident slab for layer " + std::to_string(l);
                 return false;
             }
             tp2_resident_cuda_ptrs_[l]     = static_cast<uint8_t*>(dev_ptr);
             tp2_resident_from_carveout_[l] = false;
+        }
+        if (!ds41::page_kinds::give_back_rest()) {
+            if (err_out) *err_out = "DS41_PAGE_KINDS: memory could not be given back";
+            return false;
+        }
+        if (sort_slots) {
+            std::fprintf(stderr, "[ds41_memory] rank=%d expert slots: %d of %td slabs came right after enough pages of one kind went back\n", weights_->rank(), ds41::page_kinds::sorted_mallocs(),
+                         std::count(tp2_resident_from_carveout_.begin(), tp2_resident_from_carveout_.end(), false));
         }
     } else {
         for (uint32_t l = 0u; l < ds41::tp2::kNumLayers; ++l) {
@@ -3182,6 +3200,19 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     }
     tp2_residency_digest_u64_ = ds41::tp2_ws::fold_split(tp2_residency_digest_u64_, tp2_pool_backing_.loan_count);
     const double preload_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pre0).count();
+    // Not right after the slabs were allocated: for some seconds the driver still cleans what went back.
+    if (is_mode_a && ds41::page_kinds::switch_from_env(weights_->world_size()).speeds()) {
+        std::vector<ds41::page_kinds::Span> layers;
+        for (uint32_t l = 0u; l < ds41::tp2::kNumLayers; ++l) {
+            if (!tp2_resident_cuda_ptrs_[l] || tp2_resident_from_carveout_[l]) continue;
+            layers.push_back({reinterpret_cast<size_t>(tp2_resident_cuda_ptrs_[l]), static_cast<size_t>(caps[l]) * static_cast<size_t>(resident_slot_bytes), static_cast<int>(l)});
+        }
+        if (!ds41::page_kinds::log_speed(layers, weights_->rank(), "expert slots")) {
+            mark_teardown_quarantined();
+            if (err_out) *err_out = "DS41_PAGE_KINDS: the GPU does not answer";
+            return false;
+        }
+    }
 
     // Mode B would need a copy between two host buffers, which CUDA does not queue on a stream, and the path
     // without waves (DS41_TP2_PREFILL_EID_WAVE=0) has no point where a slot is free. Both run without the seed.
