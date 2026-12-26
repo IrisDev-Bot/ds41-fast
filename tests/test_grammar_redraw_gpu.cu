@@ -198,6 +198,30 @@ int run() {
             }
         }
     }
+    { // Temperatures down to the smallest number, logits all below 0 or not: the winner is the one of the CPU.
+        long rows = 0, far = 0;
+        for (int round = 0; round < 40; ++round) {
+            std::vector<float> l(size_t(M) * V), t(M);
+            std::vector<uint64_t> s(M), p(M);
+            for (int m = 0; m < M; ++m) {
+                const float shift = m % 3 == 0 ? -40.0f : m % 3 == 1 ? 0.0f : 12.0f, small[] = {1e-45f, 1e-40f, 1e-38f, 1e-37f, 3e-36f, 1.1e-30f, 1e-20f, 0.8f};
+                t[size_t(m)] = small[(m + round) % 8]; s[size_t(m)] = rng(); p[size_t(m)] = rng() % 1000000u;
+                for (int v = 0; v < V; ++v) l[size_t(m) * V + v] = gauss(rng) * 2.0f + shift;
+                if (m % 4 == 3) for (int v = 0; v < V; ++v) l[size_t(m) * V + v] = v % 1000 == 7 ? 0.0f : -1.0f - std::fabs(gauss(rng)); // equal ones at 0: the noise decides
+            }
+            put(pass.logits, l); put(pass.temps, t); put(pass.seeds, s); put(pass.pos, p); put(pass.masks, std::vector<uint32_t>(size_t(M) * kWords, ~0u));
+            put(pass.x, std::vector<BF>(size_t(M) * H, __float2bfloat16(1.0f)));
+            const auto free = pass.argmax<false>(tp::vocab_range(0, 1), M), masked = pass.argmax<true>(tp::vocab_range(0, 1), M);
+            for (int m = 0; m < M; ++m) {
+                const auto cpu = grammar::sample_masked_token_exact(l.data() + size_t(m) * V, V, p[size_t(m)], SampleParams{s[size_t(m)], t[size_t(m)], 1.0f, 0}, nullptr, kWords);
+                const auto &a = free[size_t(m)], &b = masked[size_t(m)];
+                REQUIRE(same(a, b) && a.token_id == cpu.token_id && std::fabs(a.score - cpu.score) <= 1e-12 * std::max(1.0, std::fabs(cpu.score)));
+                ++rows; far += cpu.score < -3.5e38;
+            }
+        }
+        std::printf("temperatures from 1e-45 to 0.8, the winner of the CPU: %ld rows, %ld of them with a score below the range of FP32\n", rows, far);
+        REQUIRE(far > 50);
+    }
     std::printf("free winner allowed, the same token and score under the mask: %ld greedy (%ld of them ties), %ld sampled\n", kept[0], tied, kept[1]);
     std::printf("drawn again, the same as with the mask in the pass: %ld greedy (%ld moved to an equal token, %ld of them on another rank), %ld sampled\n",
                 redrawn[0], moved, moved_rank, redrawn[1]);

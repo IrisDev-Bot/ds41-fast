@@ -51,6 +51,7 @@ ALLOWED = (
     (r"ds41_sharded_reads\.cuh", r"base|blocks/", "row_shard adds the spare blocks; compared with tp::split_blocks on the host"),
     (r"06_cluster_mesh\.cuh", r"total_elems/|q_elems", "reduce-scatter of padded rows: equal parts"),
     (r"07_engram_store\.cuh", r"part", "equal parts, the last one is cut at the total"),
+    (r"35_slot_state\.cuh", r"part", "all-gather of logits: every part has the size of the longest cut"),
     (r"23_cqsp_comm\.cuh", r"prefill_cqsp64::kCqsp64O(Flat|Mid)AllDim/|kNumHeads/|bytes", "CQSP-64 gather, four ranks only"),
     (r"05_embed_mhc\.cuh", r"kHiddenSize/", "four CTAs of one kernel, not ranks"),
     (r"22_init_lifecycle\.cuh", r"kMoeInterSize/", "2304 divides by 3 and 4, and the pack can override it"),

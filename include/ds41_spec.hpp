@@ -2824,14 +2824,18 @@ struct CleanPrefixPass2Controller {
 //
 // The TP4 distributed LM head implements exact 0-ULP greedy (`temperature == 0`)
 // and exact 0-ULP full-vocab Philox4x32 Gumbel-Max (`temperature > 0, top_p == 1,
-// top_k <= 0`). Sampling with `top_p < 1.0` or `top_k > 0` at `temperature > 0`
-// is rejected fail-closed so we NEVER silently ignore requested filters.
+// top_k <= 0`). `top_p < 1.0`, `top_k > 0` and `min_p > 0` at `temperature > 0`
+// need the logits of the whole row on rank 0 (grammar::FilteredRedraw). Where that is
+// not possible (`filters_served` false) they are rejected fail-closed so we NEVER
+// silently ignore requested filters.
 // ============================================================================
 inline bool validate_tp4_sampling_contract(
     float temperature,
     float top_p,
     int32_t top_k,
-    const char** err_reason_out = nullptr
+    const char** err_reason_out = nullptr,
+    float min_p = 0.0f,
+    bool filters_served = false
 ) noexcept {
     if (!std::isfinite(temperature) || temperature < 0.0f) {
         if (err_reason_out) *err_reason_out = "temperature must be finite and >= 0";
@@ -2846,10 +2850,13 @@ inline bool validate_tp4_sampling_contract(
         if (err_reason_out) *err_reason_out = "top_k must be >= 0 (or -1 to disable)";
         return false;
     }
-    const int32_t eff_top_k = (top_k < 0) ? 0 : top_k;
-    if (temperature > 0.0f && (top_p < 1.0f || eff_top_k > 0)) {
+    if (!(min_p >= 0.0f && min_p <= 1.0f)) {
+        if (err_reason_out) *err_reason_out = "min_p must be in [0, 1]";
+        return false;
+    }
+    if (!filters_served && temperature > 0.0f && (top_p < 1.0f || top_k > 0 || min_p > 0.0f)) {
         if (err_reason_out) {
-            *err_reason_out = "top_p < 1.0 and top_k > 0 with temperature > 0.0 are not supported by the TP4 lossless sampler (use temperature=0 or top_p=1.0, top_k=0)";
+            *err_reason_out = "top_p < 1.0, top_k > 0 and min_p > 0 with temperature > 0.0 are not available with this configuration (use temperature=0 or top_p=1.0, top_k=0, min_p=0)";
         }
         return false;
     }

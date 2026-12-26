@@ -1338,13 +1338,14 @@ std::vector<FailCase> fail_cases() {
 }
 
 // Rows that a JSON schema refused, with their masks, from 1 row to the most one command takes: over RDMA, or over TCP without
-// bursts, unchanged, behind the truncation that was still waiting and before the next command. A broken one poisons the worker.
+// bursts, unchanged, behind the truncation that was still waiting and before the next command. The same for rows without masks,
+// whose logits rank 0 needs. A broken command poisons the worker.
 void test_masked_rows() {
     namespace gm = ds41::grammar;
-    const uint32_t words = gm::vocab_words(ds41::kVocabSize);
+    const uint32_t all_words = gm::vocab_words(ds41::kVocabSize);
     std::mt19937 rng(20u);
     int cases = 0, tcp = 0;
-    for (const auto& k : kNets) for (const bool bursts : {true, false}) {
+    for (const auto& k : kNets) for (const bool bursts : {true, false}) for (const uint32_t words : {all_words, 0u}) {
         for (int n : {1, 2, 3, gm::kMaxMaskedRows}) {
             Cluster c(k.world, k.net, bursts);
             std::vector<gm::MaskedRow> rows;
@@ -1364,18 +1365,21 @@ void test_masked_rows() {
                     CHECK(next_command(*w).st == WorkerPollStatus::CmdPrefillResume && w->short_cmd == 4712u);
                 });
             }
-            CHECK(c.head.broadcast_masked_rows(rows.data(), n, masks.data(), words) && send_short(c, 4712u));
+            const uint32_t* sent = words > 0u ? masks.data() : nullptr;
+            CHECK(c.head.broadcast_masked_rows(rows.data(), n, sent, words) && send_short(c, 4712u));
             for (auto& t : readers) t.join();
             const size_t bytes = gm::masked_rows_bytes(uint32_t(n), words) + sizeof(StepCmdHeader); // 129 KB for eight
             const bool rdma = bursts || bytes <= c.head.rdma_ctrl_max_payload();
             CHECK(rdma ? c.tcp_bytes() == 0u : c.tcp_bytes() >= bytes * size_t(k.world - 1));
             CHECK(!c.overrun());
             tcp += !rdma;
-            CHECK(!c.head.broadcast_masked_rows(rows.data(), 0, masks.data(), words));
-            CHECK(!c.head.broadcast_masked_rows(rows.data(), gm::kMaxMaskedRows + 1, masks.data(), words));
+            CHECK(!c.head.broadcast_masked_rows(rows.data(), 0, sent, words));
+            CHECK(!c.head.broadcast_masked_rows(rows.data(), gm::kMaxMaskedRows + 1, sent, words));
+            CHECK(!c.head.broadcast_masked_rows(rows.data(), n, sent, all_words - words)); // masks without words, words without masks
             ++cases;
         }
     }
+    const uint32_t words = all_words;
     const StepCmdHeader good{kCtrlMagic, CMD_GRAMMAR_MASK, 1u, words, 0u};
     for (int broken = 0; broken < 6; ++broken) {
         StepCmdHeader h = good;

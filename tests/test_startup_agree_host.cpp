@@ -186,10 +186,10 @@ int main() {
         assert_fails_with(c, "different values of DS41_SHARD_ATTN_DECODER, DS41_DEC_CQSP64: set it");
         c[0].settings |= ds41::STARTUP_SETTING_DENSE_RAW;
         assert_fails_with(c, "different values of DS41_SHARD_ATTN_DECODER, DS41_DEC_CQSP64, DS41_DENSE_ONE_COPY: set it");
-        c = make_cluster(true); // DS41_JSON_SCHEMA=1 on rank 0 only
+        c = make_cluster(true); // DS41_BATCH_INVARIANT_EXACT=0 and DS41_TC_DECODE_GEMV=0 on rank 0 only
         c[0].settings = ds41::grammar::startup_settings(true);
         c[1].settings = ds41::grammar::startup_settings(false);
-        assert_fails_with(c, "rank 1 and rank 0 have different values of DS41_JSON_SCHEMA or DS41_REDRAW_TEST: set it");
+        assert_fails_with(c, "rank 1 and rank 0 have different values of DS41_BATCH_INVARIANT_EXACT or DS41_TC_DECODE_GEMV: set it");
         for (auto& r : c) r.settings = ds41::kStartupSettingsValidMask; // the same on all ranks
         CHECK(ds41::verify_cluster_agreement(c.data(), 4, nullptr));
     }

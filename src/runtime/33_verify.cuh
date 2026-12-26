@@ -1936,8 +1936,11 @@ bool Ds41Tp4Runtime::verify_dspark_block_impl(
     }
     if (pb_cert_zhat_active_) {
         const int M_pbc = pb_cert_zhat_M_;
+        const bool temperatures_fit = std::all_of(slots, slots + num_slots, [](const BlockVerifySlotReq& s) {
+            return ds41::pb_cert::bounds_fit_temperature(s.target_temp, s.draft_temp);
+        });
         const bool can_run_pbc_bv =
-            pb_cert_ready_ &&
+            pb_cert_ready_ && temperatures_fit &&
             use_gpu_merge &&
             (hw.dtype == ds41::pack::DTYPE_BF16) &&
             (V_local == pb_cert_head_.layout.V_local) &&
@@ -1958,6 +1961,8 @@ bool Ds41Tp4Runtime::verify_dspark_block_impl(
             } else if (M_pbc > ds41::pb_cert::kMaxSupportedM || total_drafts > ds41::pb_cert::kMaxSupportedM ||
                        total_r2_items > Slab::items) {
                 last_pb_cert_tel_.pb_skip_reason = static_cast<uint32_t>(ds41::pb_cert::PbCertSkipReason::MExceedsCap);
+            } else if (!temperatures_fit) {
+                last_pb_cert_tel_.pb_skip_reason = static_cast<uint32_t>(ds41::pb_cert::PbCertSkipReason::SmallTemperature);
             } else {
                 last_pb_cert_tel_.pb_skip_reason = static_cast<uint32_t>(ds41::pb_cert::PbCertSkipReason::ScratchMissing);
             }

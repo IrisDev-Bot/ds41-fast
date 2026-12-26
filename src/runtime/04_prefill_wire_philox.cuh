@@ -348,10 +348,11 @@ __device__ __forceinline__ void dev_philox_gumbel_f64_update_warp_pruned(
         }
         bits52 = ((static_cast<uint64_t>(c0) << 20) ^ (c1 & 0xFFFFFu)) & ((1ULL << 52) - 1ULL);
         hi24 = static_cast<uint32_t>(bits52 >> 28);
-        if (isfinite(logit_f) && hi24 < 0xFF0000u) {
+        // Only a score well inside of FP32 has these bounds. At a temperature below 1e-36 many have not, and are worked out in FP64.
+        const float term = logit_f * inv_t_f;
+        if (fabsf(term) < 1e38f && hi24 < 0xFF0000u) {
             const float u_hi = static_cast<float>(hi24 + 1u) * (1.0f / 16777216.0f);
             const float g_ub = -__logf(-__logf(u_hi)) + 0.05f;
-            const float term = logit_f * inv_t_f;
             const float g_term = gcouple_f * g_ub;
             ub_f = term + g_term + 1e-4f * (fabsf(term) + fabsf(g_term)) + 0.05f;
             can_prune = true;

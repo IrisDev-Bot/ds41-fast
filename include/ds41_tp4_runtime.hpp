@@ -2698,10 +2698,19 @@ public:
 
     bool is_initialized() const noexcept { return initialized_; }
     bool has_dspark() const noexcept { return initialized_ && weights_ && weights_->has_dspark(); }
-    // Can sample_rows_masked() repeat a draw? Its buffers are allocated at the start, only with grammar::env_masked_draws(). With both
-    // of these switches off the dense head adds in another order than the 4-bit head, and a repeated draw could have another winner.
+    // Can sample_rows_masked() repeat a draw? With both of these switches off the dense head adds in another order than the 4-bit
+    // head, and a repeated draw could have another winner.
     bool masked_draws_ready() const noexcept {
-        return d_masked_ && d_masked_logits_ && h_masked_ && (batch_invariant_exact_ > 0 || tc_decode_gemv_);
+        return d_masked_ && d_masked_logits_ && h_masked_ && cfg_.run_lm_head && (batch_invariant_exact_ > 0 || tc_decode_gemv_);
+    }
+    // Can gather_row_logits() bring all logits of a row to rank 0? Every rank needs exactly its own part of the head, and the
+    // AllGather of the prefill over the GPU ring (allgather_bytes_behind is there only with it). DS41_RING_DIRECT=0,
+    // DS41_RING_PREFILL_AG=0 and DS41_SP_PREFILL=0 turn it off. The way over the host can end on one rank before the ranks have voted.
+    bool row_logits_ready() const noexcept {
+        if (!masked_draws_ready() || !weights_) return false;
+        const int W = weights_->world_size();
+        return ds41::tp::head_shard_is_complete(weights_->head_weight().rows, weights_->head_vocab_offset(), weights_->rank(), W) &&
+               (W == 1 || (comm_.allgather_bytes && comm_.allgather_bytes_behind));
     }
     bool hfd_enabled() const noexcept { return hfd_bank_ != nullptr && hfd_cfg_.enabled; }
     bool pb_cert_ready() const noexcept { return pb_cert_ready_; }
@@ -3742,6 +3751,7 @@ public:
     // draft) may still run on the GPU and the ring. The vote then does not wait for that work. Its faults are found
     // by the check behind it.
     bool vote_all_ranks(bool local_ok, bool* all_ok, bool work_queued = false);
+    bool all_ranks_ok(bool ok, std::string* err_out);
     // DS41_TP2_COLD_SHIELD: this rank may cut draft rows off a verify pass.
     bool cold_shield_enabled() const noexcept { return cold_shield_cfg_.enabled; }
     // After an armed pass: `live` becomes the smallest one of all ranks. Each rank cuts by its own cold experts, and a
@@ -3817,6 +3827,9 @@ public:
         TokenSampleOutput* out,
         std::string* err_out = nullptr
     );
+    // The same logits of such rows, for a draw on the CPU (grammar::FilteredRedraw). Every rank calls it with the same rows.
+    // `out` on rank 0: [n, kVocabSize], valid until the next call.
+    bool gather_row_logits(const ds41::grammar::MaskedRow* rows, int n, const float** out, std::string* err_out = nullptr);
 
     // Opt-in Weightless GLP (GGUF Layer Projection) runtime steering (OFF by default, 0 extra VRAM when OFF or alpha == 0).
     // Invalidates cached decode graphs on change; supports both `residual_stream_post_layer` (v1/v2/v3)
@@ -5661,7 +5674,11 @@ private:
     int32_t*                             h_pbc_any_uncert_      = nullptr; // pinned [1]
     PbCertStepTelemetry                  last_pb_cert_tel_{};
 
-    // Scratch of sample_rows_masked(), apart from everything a pass or a drafter uses: their logits stay readable after a redraw.
+    bool stored_rows_ready(const ds41::grammar::MaskedRow* rows, int n, std::string* err_out);
+    bool queue_stored_rows(const ds41::grammar::MaskedRow* rows, int n, size_t mask_words, float* d_logits, std::string* err_out);
+    bool sync_stored_rows(bool queued, std::string* err_out);
+    // Scratch of sample_rows_masked() and gather_row_logits(), apart from everything a pass or a drafter uses: their logits stay
+    // readable after a redraw. 4.5 MiB on the GPU, and 4 MiB of host memory on rank 0.
     struct MaskedDrawInput {
         static constexpr int kRows = ds41::grammar::kMaxMaskedRows;
         uint64_t seeds[kRows];
@@ -5683,8 +5700,9 @@ private:
         DistributedArgmaxCandidate best[MaskedDrawInput::kRows];
     };
     MaskedDrawDevice* d_masked_        = nullptr;
-    float*            d_masked_logits_ = nullptr; // [kRows, head_rows]
+    float*            d_masked_logits_ = nullptr; // [kRows, head_rows], or that for every rank
     MaskedDrawHost*   h_masked_        = nullptr; // pinned
+    float*            h_row_logits_    = nullptr; // pinned [kRows, kVocabSize], rank 0 only
 
     // NVMe Expert Offload of W <= 2 (Mode A Hybrid cudaMalloc+HOST_NUMA default; Mode B Direct-VMM fallback)
     bool init_nvme_offload(std::string* err_out);

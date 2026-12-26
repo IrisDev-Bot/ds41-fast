@@ -561,6 +561,11 @@ int main() {
     test_cauchy_schwarz_soundness_edge_cases();
     test_realistic_heavy_tailed_bv_and_tv();
     test_adversarial_near_ties_and_boundaries();
+    // The bounds are FP32: a logit of -100 divided by the smallest temperature they serve is far inside of the range.
+    CHECK(static_cast<float>(-100.0 / static_cast<double>(kMinBoundsTemperature)) > -1e33f, "range at the smallest temperature");
+    CHECK(bounds_fit_temperature(kMinBoundsTemperature, 1.0) && bounds_fit_temperature(0.7, 0.0) && bounds_fit_temperature(1.0, 1e30), "usual temperatures");
+    CHECK(!bounds_fit_temperature(1e-38f, 1.0) && !bounds_fit_temperature(1.0, 1e-38) && !bounds_fit_temperature(1e-45f, 0.0), "small temperatures");
+    CHECK(std::strcmp(pb_cert_skip_reason_name(static_cast<uint32_t>(PbCertSkipReason::SmallTemperature)), "small_temperature") == 0, "name");
 
     if (g_failures == 0) {
         std::printf("\nALL PB-CERT-BV HOST TESTS PASSED (0 / N certification errors)!\n");
