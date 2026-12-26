@@ -335,11 +335,8 @@ inline bool cold_beside_on(bool is_mode_a, int world_size, const char* env) noex
 // time there. At the end of its own layer it slows down the combine and the attention. The last layer of a pass leaves
 // nothing behind. The copies are on the stream of the cold experts, so it needs both switches above. 0 = off, 1 = on, 2 = the
 // first half waits too if the drive has delivered everything when W1 and W3 are computed: no wait is left to hide it in.
-// Default: 2 at W=1, 0 at W=2, where it is not measured.
-inline int promo_in_wait_level(bool promo_stream, bool cold_beside, int world_size, const char* env) noexcept {
-    if (!promo_stream || !cold_beside) return 0;
-    if (env != nullptr && env[0] >= '0' && env[0] <= '2' && env[1] == '\0') return env[0] - '0';
-    return world_size == 1 ? 2 : 0;
+inline int promo_in_wait_level(bool promo_stream, bool cold_beside, const char* env) noexcept {
+    return promo_stream && cold_beside && env != nullptr ? std::clamp(std::atoi(env), 0, 2) : 0;
 }
 
 // DS41_TP2_COMBINE_TX: the sum of a decode layer goes straight into the send buffer of its all-reduce.
