@@ -38,8 +38,10 @@ int read_in_layer(const TensorEntry& e, bool experts) {
     const bool layer = name.rfind("layers.", 0) == 0;
     if (e.section == SEC_MOE_EXPERTS && !(experts && layer)) return pk::kCold;
     if (e.section == SEC_VISION_VIT || name == "embed.weight") return pk::kCold;
-    const int l = layer ? std::atoi(std::string(name.substr(7, 4)).c_str()) : pk::kDraft;
-    return l < pk::kLayers ? l : pk::kDraft;
+    if (!layer) return pk::kDraft;
+    int l = -1;
+    for (size_t i = 7; i < name.size() && name[i] >= '0' && name[i] <= '9' && l < pk::kLayers; ++i) l = std::max(l, 0) * 10 + (name[i] - '0');
+    return l < pk::kLayers ? l : pk::kCold; // -1, no number, is kCold too
 }
 
 #if defined(DS41_CUDA_MALLOC_SLAB)

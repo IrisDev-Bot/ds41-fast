@@ -146,7 +146,12 @@ bool Ds41Tp4Runtime::init_dense_one_copy(std::string* err_out) {
     }
     const bool some  = zb->init_from_runtime_weights(*weights_, cfg_, kHiddenSize, kIndexHeads * kIndexHeadDim, kQLoraRank,
                                                      [](int L) noexcept { return is_index_source_layer(L); }, stream_, zcfg, &packer);
-    if (!ds41::page_kinds::give_back_rest()) return fail("memory could not be given back");
+    size_t sorted_pages = 0u;
+    if (!ds41::page_kinds::give_back_rest(&sorted_pages) || d.gpu.blobs.lost()) return fail("memory could not be given back");
+    if (sorted_pages != 0u) {
+        std::fprintf(stderr, "[ds41_memory] rank=%d packed weights: %zu of %zu MiB lie in sorted pages\n", weights_->rank(),
+                     sorted_pages * ds41::page_kinds::kPageBytes >> 20, d.gpu.blobs.bytes() >> 20);
+    }
     const auto stats = zb->stats();
     // Without an error nothing was worth packing, or there is too little memory for it. Then all matrices stay raw.
     if (some ? packer.matrices == 0u : stats.disabled_by_error || packer.matrices != 0u) {

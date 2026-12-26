@@ -123,17 +123,18 @@ public:
     // The place for the next piece, which belongs to `layer`. A second call without keep() gives the same place again.
     void* next(int layer, size_t bytes) noexcept {
         const size_t end = used_ + bytes;
-        if (base_ == 0u || bytes == 0u || end > size_) return nullptr;
+        if (base_ == 0u || bytes == 0u || end > size_ || lost_) return nullptr;
         while (end > mapped_) {
             size_t more = (end - mapped_ + page_ - 1u) / page_ * page_;
             CUmemGenericAllocationHandle h = 0u;
             if (pages_.size() == pages_.capacity() || !take_pages(layer, more, h)) return nullptr;
-            if (cuMemMap(base_ + mapped_, more, 0u, h, 0u) != CUDA_SUCCESS || cuMemSetAccess(base_ + mapped_, more, &access_, 1u) != CUDA_SUCCESS) {
-                (void)cuMemUnmap(base_ + mapped_, more);
-                (void)cuMemRelease(h);
+            pages_.push_back({h, more});
+            const bool on = cuMemMap(base_ + mapped_, more, 0u, h, 0u) == CUDA_SUCCESS;
+            if (!on || cuMemSetAccess(base_ + mapped_, more, &access_, 1u) != CUDA_SUCCESS) {
+                if ((!on || cuMemUnmap(base_ + mapped_, more) == CUDA_SUCCESS) && cuMemRelease(h) == CUDA_SUCCESS) pages_.pop_back();
+                else lost_ = true; // still in pages_
                 return nullptr;
             }
-            pages_.push_back({h, more});
             mapped_ += more;
         }
         end_ = end;
@@ -147,6 +148,7 @@ public:
     }
     size_t bytes() const noexcept { return mapped_; } // memory, whole pages
     size_t used() const noexcept { return used_; }
+    bool   lost() const noexcept { return lost_; } // memory could not be given back: do not start
 
 private:
     static constexpr size_t kAlign = 4096u;
@@ -163,7 +165,8 @@ private:
     }
     void close() noexcept {
         if (base_ == 0u) return;
-        (void)cudaDeviceSynchronize(); // cudaFree waits for the kernels, cuMemUnmap does not
+        // cudaFree waits for the kernels, cuMemUnmap does not. If the GPU no longer answers, the memory stays until the process ends.
+        if (cudaDeviceSynchronize() != cudaSuccess) return;
         size_t at = 0u;
         for (const Pages& p : pages_) { (void)cuMemUnmap(base_ + at, p.bytes); (void)cuMemRelease(p.handle); at += p.bytes; }
         (void)cuMemAddressFree(base_, size_);
@@ -174,6 +177,7 @@ private:
     CUdeviceptr         base_ = 0u;
     size_t              page_ = 0u, size_ = 0u, mapped_ = 0u, used_ = 0u, end_ = 0u;
     std::vector<Pages>  pages_;
+    bool                lost_ = false;
 };
 
 // The packed matrices and the buffer in which kernels find the raw bytes of one layer.

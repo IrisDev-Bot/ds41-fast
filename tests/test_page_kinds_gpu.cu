@@ -1,6 +1,6 @@
 // tests/test_page_kinds_gpu.cu — memory pages of one kind for each layer (DS41_PAGE_KINDS) on one GB10
 //
-//   test_page_kinds_gpu [--gib N]     size of the slab, 4 to 90, 5 GiB if not given
+//   test_page_kinds_gpu [--gib N]     4 to 88 GiB for the 40 layers, 5 if not given, and 1.2 GiB more
 //
 //  1. Host copies that cross the borders of pages arrive, and a kernel reads the same bytes at the same places.
 //  2. Random pages of one half of the layers read faster than random pages of both halves, and than those of cudaMalloc.
@@ -84,7 +84,7 @@ static std::vector<const uint8_t*> both(std::vector<const uint8_t*> a, const std
 int main(int argc, char** argv) {
     size_t gib = 5u;
     if (argc == 3 && !std::strcmp(argv[1], "--gib")) gib = static_cast<size_t>(std::atol(argv[2]));
-    if (gib < 4u || gib > 90u) { std::fprintf(stderr, "--gib 4 to 90\n"); return 2; }
+    if (gib < 4u || gib > 88u) { std::fprintf(stderr, "--gib 4 to 88\n"); return 2; }
     // 40 layers that do not end with a page, 300 pages that nobody reads behind layer 19 and some at the end.
     const size_t per_layer = (gib << 30) / 40u + 77'777u, cold = 300u * pk::kPageBytes;
     const size_t bytes = 40u * per_layer + 2u * cold, n = pk::pages_for(bytes), ten = 10u * per_layer / pk::kPageBytes;
@@ -96,6 +96,8 @@ int main(int argc, char** argv) {
     uint32_t* d_wrong = nullptr;
     CK(cudaMalloc(&d_wrong, 4));
     CK(cudaMemset(d_wrong, 0, 4));
+    // cudaMalloc does not refuse memory that is not there: Linux would end processes instead.
+    if (free_mib() < (bytes >> 20) + (bytes >> 26) + 2u * kKeepMiB) { std::fprintf(stderr, "too little free memory for this size\n"); return 2; }
     void* plain = nullptr;
     CK(cudaMalloc(&plain, bytes));
     CK(cudaMemset(plain, 1, bytes));
@@ -186,7 +188,9 @@ int main(int argc, char** argv) {
         int                          got    = 0;
         while (got < 256 && pk::take(got < 128 ? 0 : 39, h[got])) ++got;
         CHECK(got == 256);
-        CHECK(pk::give_back_rest());
+        size_t taken = 0u;
+        CHECK(pk::give_back_rest(&taken));
+        CHECK(taken == 256u);
         unsigned long long none = 0u;
         CHECK(!pk::take(0, none));
         CUdeviceptr     at = 0u;
@@ -195,7 +199,9 @@ int main(int argc, char** argv) {
         access.flags    = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
         CHECK(cuMemAddressReserve(&at, 256u * pk::kPageBytes, 0u, 0u, 0u) == CUDA_SUCCESS);
         for (int i = 0; i < got; ++i) CHECK(cuMemMap(at + static_cast<size_t>(i) * pk::kPageBytes, pk::kPageBytes, 0u, h[i], 0u) == CUDA_SUCCESS);
-        if (got == 256 && cuMemSetAccess(at, 256u * pk::kPageBytes, &access, 1u) == CUDA_SUCCESS) {
+        const bool readable = got == 256 && cuMemSetAccess(at, 256u * pk::kPageBytes, &access, 1u) == CUDA_SUCCESS;
+        CHECK(readable);
+        if (readable) {
             const void* const q0 = reinterpret_cast<const void*>(at);
             const double same = set_speed(both(pages_of(q0, 0u, 128u), pages_of(p, 0u, 128u))), other = set_speed(both(pages_of(q0, 128u, 128u), pages_of(p, 0u, 128u)));
             std::printf("stock, GB/s: pages for layer 0 with the first layers %.1f, pages for layer 39 with the first layers %.1f\n", same, other);
@@ -211,6 +217,16 @@ int main(int argc, char** argv) {
     std::printf("free memory: %llu MiB before, %llu after\n", static_cast<unsigned long long>(before), static_cast<unsigned long long>(free_mib()));
     CHECK(free_mib() + 512u > before);
     CK(cudaFree(d_wrong));
+    // At the end, because nothing comes from here any more after it: the driver takes nothing back.
+    pk::keep_everything(true);
+    pk::fail_after(1500);
+    CHECK(pk::alloc(size_t{4} << 30, {{0u, size_t{4} << 30, 0}}, kKeepMiB, 0, "kept").lost);
+    pk::fail_after(-1);
+    pk::keep_everything(false);
+    CHECK(pk::slabs_held() == 1u);
+    CHECK(pk::alloc(size_t{4} << 30, {{0u, size_t{4} << 30, 0}}, kKeepMiB, 0, "after it").lost);
+    std::array<size_t, pk::kLayers> none{};
+    CHECK(!pk::stock(none, kKeepMiB, 0));
     std::printf("%s test_page_kinds_gpu\n", g_fail == 0 ? "PASS" : "FAIL");
     return g_fail == 0 ? 0 : 1;
 }

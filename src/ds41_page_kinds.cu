@@ -20,10 +20,12 @@ namespace {
 constexpr double kSortMs     = 3000.0;
 constexpr size_t kKnownPages = 64u;
 
-std::atomic<int> g_steps_left{-1};
+std::atomic<int>  g_steps_left{-1};
+std::atomic<bool> g_keep{false}; // for tests: nothing can be given back
 bool step() noexcept { return g_steps_left.load() < 0 || g_steps_left.fetch_sub(1) > 0; }
 
-// Physical memory and the one address range it is mapped at. Owns both.
+// Physical memory and the one address range it is mapped at. Owns both. What cannot be given back stays in the Store, which is
+// never destroyed: the memory then belongs to the process until it ends, and nothing touches it while the GPU may still read.
 class Pages {
 public:
     explicit Pages(const CUmemAllocationProp& prop) : prop_(prop) {}
@@ -57,7 +59,7 @@ public:
     }
     // The memory stays, without an address. False: it still has one.
     bool unmap() noexcept {
-        if (mapped_ != 0u && cuMemUnmap(base_, mapped_) != CUDA_SUCCESS) return false;
+        if (g_keep.load() || (mapped_ != 0u && cuMemUnmap(base_, mapped_) != CUDA_SUCCESS)) return false;
         mapped_ = 0u;
         if (base_ != 0u && cuMemAddressFree(base_, reserved_) != CUDA_SUCCESS) return false;
         base_ = 0u;
@@ -86,14 +88,16 @@ private:
 
 struct Store {
     std::mutex                          lock;
+    bool                                lost = false; // something could not be given back: no more memory from here
     std::vector<std::unique_ptr<Pages>> slabs;
     page_sort::Known                    known; // pages of the first slab: the next slabs number the kinds as it does
     const uint8_t*                      known_from = nullptr;
     std::unique_ptr<Pages>              stock;       // pages for take()
     std::array<std::vector<uint32_t>, 3> pile;       // of the stock, by kind
     int                                 border = 0;  // layers below it take kind 1
+    size_t                              taken  = 0u; // pages of the stock
 };
-Store& store() { static Store s; return s; }
+Store& store() { static Store& s = *new Store; return s; }
 
 struct Failed { const char* why; };
 void need(bool ok, const char* why) { if (!ok) throw Failed{why}; }
@@ -177,9 +181,9 @@ void build(Pages& slab, const std::vector<int>& layer, uint64_t keep_free_mib, i
                  mixed_layers(kind, hot_layer, at), r.gbps[0], r.gbps[1], r.gbps[2], seconds_since(start));
 }
 
-// Runs `make` on new pages. Null if anything failed, then `lost` says whether some of the memory is still held.
+// Runs `make` on new pages. Null if anything failed.
 template <class Make>
-std::unique_ptr<Pages> made(Store& s, int rank, const char* what, bool& lost, const Make& make) {
+std::unique_ptr<Pages> made(Store& s, int rank, const char* what, const Make& make) {
     const char*            why = "no host memory";
     std::unique_ptr<Pages> mem;
     try {
@@ -191,10 +195,12 @@ std::unique_ptr<Pages> made(Store& s, int rank, const char* what, bool& lost, co
         why = f.why;
     } catch (const std::exception&) {
     }
-    lost = mem != nullptr && !mem->close();
-    if (lost) s.slabs.push_back(std::move(mem));
+    if (mem != nullptr && !mem->close()) {
+        s.slabs.push_back(std::move(mem));
+        s.lost = true;
+    }
     std::fprintf(stderr, "[ds41_memory] rank=%d %s: memory pages are not sorted by kind: %s%s\n", rank, what, why,
-                 lost ? ", and some of the memory could not be given back" : "");
+                 s.lost ? ", and some of the memory could not be given back" : "");
     return nullptr;
 }
 
@@ -204,21 +210,23 @@ Slab alloc(size_t bytes, const std::vector<Span>& spans, uint64_t keep_free_mib,
     Store& s = store();
     const std::lock_guard<std::mutex> hold(s.lock);
     Slab out;
-    if (auto slab = made(s, rank, what, out.lost, [&](Pages& mem) { build(mem, layers_of(bytes, spans), keep_free_mib, rank, what, s); })) {
+    if (s.lost) return {nullptr, true};
+    if (auto slab = made(s, rank, what, [&](Pages& mem) { build(mem, layers_of(bytes, spans), keep_free_mib, rank, what, s); })) {
         out.p = slab->base();
         s.slabs.push_back(std::move(slab)); // made() has reserved the room
     }
+    out.lost = s.lost;
     return out;
 }
 
 bool stock(const std::array<size_t, kLayers>& bytes, uint64_t keep_free_mib, int rank) {
     Store& s = store();
     const std::lock_guard<std::mutex> hold(s.lock);
-    if (s.stock) return true;
+    if (s.lost || s.stock) return !s.lost;
     const size_t all  = std::accumulate(bytes.begin(), bytes.end(), size_t{0});
     const auto   from = std::chrono::steady_clock::now();
-    bool         lost = false;
-    s.stock = made(s, rank, "packed weights", lost, [&](Pages& mem) {
+    s.taken = 0u;
+    s.stock = made(s, rank, "packed weights", [&](Pages& mem) {
         page_sort::Report          r;
         const std::vector<uint8_t> kind = sorted_pages(mem, pages_for(all), 0u, keep_free_mib, s, r);
         for (auto& p : s.pile) p.clear();
@@ -228,7 +236,7 @@ bool stock(const std::array<size_t, kLayers>& bytes, uint64_t keep_free_mib, int
                      "layers below %d take the first kind | one kind reads %.0f and %.0f GB/s, mixed %.0f | %.2f s\n", rank, all >> 20,
                      r.pages[1], r.pages[2], r.pages[0], s.border, r.gbps[0], r.gbps[1], r.gbps[2], seconds_since(from));
     });
-    return !lost;
+    return !s.lost;
 }
 
 bool take(int layer, unsigned long long& handle) noexcept {
@@ -240,18 +248,20 @@ bool take(int layer, unsigned long long& handle) noexcept {
         if (s.pile[k].empty()) continue;
         handle = s.stock->hand_over(s.pile[k].back());
         s.pile[k].pop_back();
+        ++s.taken;
         return true;
     }
     return false;
 }
 
-bool give_back_rest() noexcept {
+bool give_back_rest(size_t* taken) noexcept {
     Store& s = store();
     const std::lock_guard<std::mutex> hold(s.lock);
+    if (taken) *taken = s.stock ? s.taken : 0u;
     for (auto& p : s.pile) p.clear();
-    if (s.stock && !s.stock->close()) return false; // it stays there, and ours
-    s.stock.reset();
-    return true;
+    if (s.stock && !s.stock->close()) s.lost = true; // it stays there
+    else s.stock.reset();
+    return !s.lost;
 }
 
 void release(void* p) {
@@ -266,12 +276,14 @@ void release(void* p) {
     // cudaFree waits for the GPU, these calls do not. If the GPU no longer answers, the memory stays.
     if (cudaDeviceSynchronize() != cudaSuccess || !(*it)->close()) {
         std::fprintf(stderr, "[ds41_memory] memory with sorted pages could not be given back\n");
+        s.lost = true;
         return;
     }
     s.slabs.erase(it);
 }
 
 void   fail_after(int steps) { g_steps_left.store(steps); }
+void   keep_everything(bool on) { g_keep.store(on); }
 size_t slabs_held() {
     Store& s = store();
     const std::lock_guard<std::mutex> hold(s.lock);

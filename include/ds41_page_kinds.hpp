@@ -51,7 +51,7 @@ inline std::vector<int> layers_of(size_t slab_bytes, std::vector<Span> spans) {
         in_page.clear();
     };
     for (const Span& s : spans) {
-        if (s.layer == kCold) continue;
+        if (s.layer < 0 || s.layer > kDraft) continue;
         const size_t end = std::min(s.at + s.bytes, slab_bytes);
         for (size_t at = s.at; at < end;) {
             const size_t p = at / kPageBytes, n = std::min(end, (p + 1u) * kPageBytes) - at;
@@ -116,7 +116,7 @@ inline int mixed_layers(const std::vector<uint8_t>& kind, const std::vector<int>
 
 struct Slab {
     void* p    = nullptr; // null: take cudaMalloc
-    bool  lost = false;   // memory could not be given back: do not start
+    bool  lost = false;   // memory could not be given back, now or before: do not start
 };
 
 // `bytes` of device memory at one address range, mapped so that each layer of `spans` has pages of one kind. Leaves at least
@@ -129,11 +129,12 @@ void release(void* p);
 bool stock(const std::array<size_t, kLayers>& bytes, uint64_t keep_free_mib, int rank);
 // One page of 2 MiB for this layer, a CUmemGenericAllocationHandle that the caller gives back with cuMemRelease().
 bool take(int layer, unsigned long long& handle) noexcept;
-// The pages that nobody took. False: they are still held.
-bool give_back_rest() noexcept;
+// The pages that nobody took. `taken`: the number of the others. False: some memory could not be given back, do not start.
+bool give_back_rest(size_t* taken = nullptr) noexcept;
 
 // For tests: the next `steps` calls that take or map memory work, then one fails. Negative: none fails.
 void   fail_after(int steps);
+void   keep_everything(bool on); // as if the driver took nothing back
 size_t slabs_held();
 
 } // namespace ds41::page_kinds
