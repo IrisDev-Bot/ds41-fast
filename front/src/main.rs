@@ -3222,6 +3222,7 @@ fn driver_loop(
         // generation or cancel-reap is in flight (so live SSE streams are never starved).
         let mut lp_terminal_cleanup: Option<(Vec<u64>, Vec<u64>)> = None;
         let mut scoring_waiting_for_drain = false;
+        let mut scored = false;
         while let Some(lp_job) = pending_prompt_logprobs.pop_front() {
             if lp_job.cancelled.load(Ordering::Acquire) {
                 continue;
@@ -3249,6 +3250,7 @@ fn driver_loop(
                 &lp_job.cancelled,
             );
             let fatal_rc = matches!(res, Err(ffi::DS41_ERR_INTERNAL)).then_some(ffi::DS41_ERR_INTERNAL);
+            scored = true;
             slot_membership_changed = true;
             if let Some(rc) = fatal_rc {
                 // Publish unhealthy state & drain all shared queued/active waiters BEFORE replying
@@ -3287,6 +3289,18 @@ fn driver_loop(
                     guard.prompt_logprobs.push_front(lp_job);
                 }
                 queue.pending.store(true, Ordering::Release);
+            }
+        }
+
+        // A stop came during the scoring: nothing new starts, the next turn answers the rest and ends.
+        if scored {
+            let mut guard = queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.shutdown {
+                while let Some(job) = pending_submits.pop_back() {
+                    guard.submits.push_front(job);
+                }
+                queue.pending.store(true, Ordering::Release);
+                continue;
             }
         }
 
@@ -12045,6 +12059,32 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         });
         assert_eq!(engine.vision_poll(1, &mut []).err(), Some(ffi::DS41_ERR_NOT_FOUND));
         assert!(cached_rows("async-shutdown").is_none());
+    }
+
+    #[test]
+    fn a_stop_during_a_scoring_starts_nothing_new() {
+        let engine = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 4).unwrap());
+        let driver = EngineDriver::with_coalesce_us(Arc::clone(&engine), 0);
+        engine.mock_steps(0);
+        let gone = AtomicBool::new(false);
+        let waiting = |scorings: usize, submits: usize| {
+            let g = driver.inbox.inbox.lock().unwrap();
+            g.scoring.is_some() && (g.prompt_logprobs.len(), g.submits.len()) == (scorings, submits)
+        };
+        std::thread::scope(|s| {
+            // While the first scoring runs, a second one and a generation come. The driver takes both together.
+            let first = s.spawn(|| driver.eval_prompt_logprobs(vec![10, 20], false, LONG, &|| gone.load(Ordering::Acquire)).is_err());
+            wait_for("the first scoring runs", || waiting(0, 0));
+            let second = s.spawn(|| driver.eval_prompt_logprobs(vec![10, 20], false, LONG, &|| false).is_err());
+            let answer = s.spawn(|| driver.submit(&short_req(2, 3), vec![0, 42]).is_ok());
+            wait_for("both wait", || waiting(1, 1));
+            gone.store(true, Ordering::Release);
+            wait_for("the second scoring runs", || waiting(0, 0));
+            driver.shutdown();
+            engine.mock_steps(u32::MAX);
+            assert!(first.join().unwrap() && second.join().unwrap());
+            assert!(!answer.join().unwrap(), "the engine took a new request during the stop");
+        });
     }
 
     #[test]
