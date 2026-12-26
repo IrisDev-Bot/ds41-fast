@@ -4,9 +4,9 @@
 //
 // The 2 MiB pages of a GB10 are of two kinds, about half each, probably the two ranks of its memory chips. Pages of one
 // kind read together arrive at 257 to 259 GB/s, both kinds mixed at 234. The driver hands them out as they come, after
-// some days mixed everywhere. src/ds41_page_kinds.cu takes the pages of a slab one by one, finds the kind of each and maps
-// them so that each layer has one kind. The addresses stay contiguous, only physical pages change places, no byte of a
-// weight does. If anything fails the slab comes from cudaMalloc.
+// some days mixed everywhere. src/ds41_page_kinds.cu takes the pages that decode steps read one by one, finds the kind of
+// each and maps them so that each layer has one kind. The addresses stay contiguous, only physical pages change places, no
+// byte of a weight does. The rest of a slab comes in large pieces: a handle of 2 MiB costs 24 to 38 KiB of kernel memory.
 //
 // This part has no CUDA in it: which page goes where.
 // ============================================================================
@@ -22,11 +22,13 @@ namespace ds41::page_kinds {
 
 inline constexpr size_t kPageBytes = size_t{2} << 20;
 inline constexpr int    kLayers    = 40;
-inline constexpr int    kDraft     = kLayers; // the draft model, and from here on its experts, one number per draft layer
-inline constexpr int    kCold      = -1;      // not read by decode
+inline constexpr int    kDraft     = kLayers; // the draft model and the LM head
+inline constexpr int    kCold      = -1;      // not read by decode, or not worth a handle for each page
 
-// DS41_PAGE_KINDS: 1 = on, 0 or unset = off.
-inline bool enabled(const char* env) noexcept { return env != nullptr && std::atoi(env) != 0; }
+inline constexpr size_t kHandleBytes = size_t{38} << 10; // kernel memory for one page with its own handle, at most
+
+// DS41_PAGE_KINDS: 0 or unset = off, 1 = the dense weights and the draft matrices, 2 = the experts as well.
+inline int mode(const char* env) noexcept { return env != nullptr ? std::clamp(std::atoi(env), 0, 2) : 0; }
 
 // A part of a slab that decode steps read together.
 struct Span {
@@ -63,52 +65,75 @@ inline std::vector<int> layers_of(size_t slab_bytes, std::vector<Span> spans) {
     return out;
 }
 
-// kind[i]: 1 or 2 for each page of memory, 0 if unknown. Returns the page of memory for each place. The first half of the
-// layers wants kind 1, the second kind 2. The two layers in the middle choose last, so where the halves do not fit only
-// one layer is mixed. Then the draft model takes the kind that has more left, and places that nobody reads take the rest.
+// kind[i]: 1 or 2 for each page of memory, 0 if unknown. layer[p]: 0 to kDraft for each place. Returns the page of memory for
+// each place. Layers from the front take kind 1, layers from the back kind 2. When one kind runs out, the layers in the middle
+// take the other, so the border lies where the memory puts it, one layer is mixed and no page is left over. The draft model
+// comes last and takes the kind that has more left.
 inline std::vector<uint32_t> place(const std::vector<uint8_t>& kind, const std::vector<int>& layer) {
     std::array<std::vector<uint32_t>, 3> pile;
     for (size_t i = kind.size(); i-- > 0u;) pile[kind[i]].push_back(static_cast<uint32_t>(i));
-    int last = kCold;
-    for (const int l : layer) last = std::max(last, l);
-    std::vector<std::vector<uint32_t>> places(static_cast<size_t>(std::max(last, kLayers - 1)) + 1u);
-    std::vector<uint32_t> cold, out(layer.size());
-    for (size_t p = 0; p < layer.size(); ++p) (layer[p] < 0 ? cold : places[static_cast<size_t>(layer[p])]).push_back(static_cast<uint32_t>(p));
-    const auto fill = [&](const std::vector<uint32_t>& to, size_t want) {
-        for (const uint32_t p : to) {
+    std::array<std::vector<uint32_t>, kLayers + 1> places;
+    for (size_t p = 0; p < layer.size(); ++p) places[static_cast<size_t>(layer[p])].push_back(static_cast<uint32_t>(p));
+    std::vector<uint32_t> out(layer.size());
+    const auto fill = [&](int l, size_t want) {
+        for (const uint32_t p : places[static_cast<size_t>(l)]) {
             size_t k = want;
-            if (pile[k].empty()) k = want == 0u ? 1u : 3u - want;
-            if (pile[k].empty()) k = want == 0u ? 2u : 0u;
-            auto& from = pile[k];
-            out[p] = from.back();
-            from.pop_back();
+            if (pile[k].empty()) k = 3u - want;
+            if (pile[k].empty()) k = 0u;
+            out[p] = pile[k].back();
+            pile[k].pop_back();
         }
     };
     for (int l = 0; l < kLayers / 2; ++l) {
-        fill(places[static_cast<size_t>(l)], 1u);
-        fill(places[static_cast<size_t>(kLayers - 1 - l)], 2u);
+        fill(l, 1u);
+        fill(kLayers - 1 - l, 2u);
     }
-    for (size_t l = kDraft; l < places.size(); ++l) fill(places[l], pile[1].size() >= pile[2].size() ? 1u : 2u);
-    fill(cold, 0u);
+    fill(kDraft, pile[1].size() >= pile[2].size() ? 1u : 2u);
     return out;
+}
+
+// The first layer that takes kind 2, for layers that take their pages one after the other from piles of these sizes.
+inline int border_of(const std::array<size_t, kLayers>& bytes, size_t kind1, size_t kind2) noexcept {
+    size_t all = 0u, sum = 0u;
+    for (const size_t b : bytes) all += b;
+    const double first = static_cast<double>(all) * static_cast<double>(kind1) / static_cast<double>(std::max<size_t>(kind1 + kind2, 1u));
+    int l = 0;
+    for (; l < kLayers; ++l) {
+        sum += bytes[static_cast<size_t>(l)];
+        if (static_cast<double>(sum) > first) break;
+    }
+    return l;
 }
 
 // Layers that got both kinds.
 inline int mixed_layers(const std::vector<uint8_t>& kind, const std::vector<int>& layer, const std::vector<uint32_t>& at) {
-    std::vector<unsigned> seen;
-    for (size_t p = 0; p < layer.size(); ++p) {
-        if (layer[p] < 0) continue;
-        seen.resize(std::max(seen.size(), static_cast<size_t>(layer[p]) + 1u), 0u);
-        seen[static_cast<size_t>(layer[p])] |= kind[at[p]];
-    }
+    std::array<unsigned, kLayers + 1> seen{};
+    for (size_t p = 0; p < layer.size(); ++p) seen[static_cast<size_t>(layer[p])] |= kind[at[p]];
     return static_cast<int>(std::count(seen.begin(), seen.end(), 3u));
 }
 
 // ---- src/ds41_page_kinds.cu ----
 
-// `bytes` of device memory at one address range, mapped so that each layer of `spans` has pages of one kind. Null if
-// anything failed: then nothing is held any more and the caller takes cudaMalloc. Goes back with release().
-void* alloc(size_t bytes, const std::vector<Span>& spans, int rank, const char* what);
-void  release(void* p);
+struct Slab {
+    void* p    = nullptr; // null: take cudaMalloc
+    bool  lost = false;   // memory could not be given back: do not start
+};
+
+// `bytes` of device memory at one address range, mapped so that each layer of `spans` has pages of one kind. Leaves at least
+// keep_free_mib of the memory free, or takes nothing. The memory goes back with release().
+Slab alloc(size_t bytes, const std::vector<Span>& spans, uint64_t keep_free_mib, int rank, const char* what);
+void release(void* p);
+
+// Sorted pages for memory that is filled later, layer after layer: `bytes` is the most that each layer will need. False: some
+// memory could not be given back, do not start. If nothing could be sorted there is no stock, and take() says no.
+bool stock(const std::array<size_t, kLayers>& bytes, uint64_t keep_free_mib, int rank);
+// One page of 2 MiB for this layer, a CUmemGenericAllocationHandle that the caller gives back with cuMemRelease().
+bool take(int layer, unsigned long long& handle) noexcept;
+// The pages that nobody took. False: they are still held.
+bool give_back_rest() noexcept;
+
+// For tests: the next `steps` calls that take or map memory work, then one fails. Negative: none fails.
+void   fail_after(int steps);
+size_t slabs_held();
 
 } // namespace ds41::page_kinds

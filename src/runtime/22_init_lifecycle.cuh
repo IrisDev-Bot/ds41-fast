@@ -2692,10 +2692,14 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         ds41::tp2::is_co_routed(eviction) ? ds41::tp2::kNumLayers * ds41::tp2::CoRoutingStats::kPairBytes : 0ULL;
     const uint64_t strip_ctr_bytes =
         ds41::tp2_split_moe::env_tp2_decode_stream() ? ds41::split_strips::kCounterWords * sizeof(uint32_t) : 0ULL;
+    const uint64_t avail_mib = read_host_mem_available_mib_cqsp64();
+    // Slots in sorted pages cost kernel memory, and the block of each layer is rounded up to pages.
+    const bool     sorted_experts = is_mode_a && ds41::page_kinds::mode(std::getenv("DS41_PAGE_KINDS")) == 2;
+    const uint64_t page_handles_bytes = !sorted_experts ? 0ULL :
+        (avail_mib / 2u) * ds41::page_kinds::kHandleBytes + ds41::tp2::kNumLayers * ds41::page_kinds::kPageBytes;
     const uint64_t aux_tp2_bytes = aux_slots * slot_bytes + static_cast<uint64_t>(partials_bytes) + tma_bytes + counts_bytes +
         strip_ctr_bytes + (prefill_stream ? tp2_guess_bytes() : 0ULL) + ds41::tp2::kPageBytes +
-        ds41::router_pred::config_from_env(weights_->world_size()).extra_bytes();
-    const uint64_t avail_mib = read_host_mem_available_mib_cqsp64();
+        ds41::router_pred::config_from_env(weights_->world_size()).extra_bytes() + page_handles_bytes;
 
     const uint32_t default_avg_cap = tp2_stage_a::resolve_offload_default_avg_cap(weights_->world_size());
     const char* env_cap_profile = std::getenv("DS41_TP2_CAP_PROFILE");
@@ -2824,7 +2828,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         const uint64_t kv     = kv_pool_.vmm_state().reserved_va_bytes() - kv_pool_.vmm_state().physical_mapped_bytes();
         const uint64_t wanted = kv + aux_slots * slot_bytes + ahead_bytes + (first_use_mib << 20);
         const size_t   held   = kv_pool_.vmm_hold_pages(static_cast<size_t>(tp2_stage_a::hold_bytes_above_floor(
-            avail_mib, min_free_ram_mib_, total_resident_bytes, planned_carveout_resident_bytes, wanted)));
+            avail_mib, min_free_ram_mib_, total_resident_bytes + page_handles_bytes, planned_carveout_resident_bytes, wanted)));
         std::fprintf(stderr, "[ds41_tp2] rank=%d holds %zu of %llu MiB for later requests while the experts get their memory (%.0f ms)\n",
                      weights_->rank(), held >> 20, static_cast<unsigned long long>(wanted >> 20),
                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
@@ -2834,8 +2838,22 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         // Mode A (`HybridCudaMallocHostNuma`): allocate one contiguous GPU resident slab per layer
         // (`caps[l] * resident_slot_bytes`), suballocating from GB10 Display Carve-Out FIRST when a layer
         // fits in remaining carve-out capacity, and falling back to standard `cudaMalloc` otherwise.
-        std::vector<ds41::page_kinds::Span> spans; // layers without a place in the carve-out
-        size_t range_bytes = 0u;
+        std::vector<ds41::page_kinds::Span> sorted_spans; // DS41_PAGE_KINDS=2: layers without a place in the carve-out
+        size_t sorted_bytes = 0u;
+        const auto own_slab = [&](uint32_t l, size_t bytes) {
+            void* dev_ptr = nullptr;
+            if (!check_cuda(cudaMalloc(&dev_ptr, bytes),
+                            "Mode A resident cudaMalloc slab", err_out) ||
+                !dev_ptr) {
+                if (err_out && err_out->empty()) {
+                    *err_out = "Failed allocating Mode A cudaMalloc resident slab for layer " + std::to_string(l);
+                }
+                return false;
+            }
+            tp2_resident_cuda_ptrs_[l]     = static_cast<uint8_t*>(dev_ptr);
+            tp2_resident_from_carveout_[l] = false;
+            return true;
+        };
         for (uint32_t l = 0u; l < ds41::tp2::kNumLayers; ++l) {
             const uint64_t layer_bytes = static_cast<uint64_t>(caps[l]) * resident_slot_bytes;
             if (layer_bytes == 0ULL) continue;
@@ -2851,29 +2869,25 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
                 tp2_carveout_resident_bytes_  += layer_bytes;
                 continue;
             }
-            spans.push_back({range_bytes, static_cast<size_t>(layer_bytes), static_cast<int>(l)});
-            range_bytes += ds41::page_kinds::pages_for(static_cast<size_t>(layer_bytes)) * ds41::page_kinds::kPageBytes;
-        }
-        if (range_bytes != 0u && ds41::page_kinds::enabled(std::getenv("DS41_PAGE_KINDS"))) {
-            tp2_resident_range_ = ds41::page_kinds::alloc(range_bytes, spans, weights_->rank(), "expert slots");
-        }
-        for (const auto& span : spans) {
-            const auto l = static_cast<size_t>(span.layer);
-            if (tp2_resident_range_ != nullptr) {
-                tp2_resident_cuda_ptrs_[l] = static_cast<uint8_t*>(tp2_resident_range_) + span.at;
+            if (sorted_experts) {
+                sorted_spans.push_back({sorted_bytes, static_cast<size_t>(layer_bytes), static_cast<int>(l)});
+                sorted_bytes += ds41::page_kinds::pages_for(static_cast<size_t>(layer_bytes)) * ds41::page_kinds::kPageBytes;
                 continue;
             }
-            void* dev_ptr = nullptr;
-            if (!check_cuda(cudaMalloc(&dev_ptr, span.bytes),
-                            "Mode A resident cudaMalloc slab", err_out) ||
-                !dev_ptr) {
-                if (err_out && err_out->empty()) {
-                    *err_out = "Failed allocating Mode A cudaMalloc resident slab for layer " + std::to_string(l);
-                }
+            if (!own_slab(l, static_cast<size_t>(layer_bytes))) return false;
+        }
+        if (sorted_bytes != 0u) { // one address range for all layers
+            const ds41::page_kinds::Slab slab = ds41::page_kinds::alloc(sorted_bytes, sorted_spans, min_free_ram_mib_, weights_->rank(), "expert slots");
+            if (slab.lost) {
+                if (err_out) *err_out = "DS41_PAGE_KINDS: memory could not be given back";
                 return false;
             }
-            tp2_resident_cuda_ptrs_[l]     = static_cast<uint8_t*>(dev_ptr);
-            tp2_resident_from_carveout_[l] = false;
+            tp2_resident_range_ = slab.p;
+            for (const auto& span : sorted_spans) {
+                const auto l = static_cast<uint32_t>(span.layer);
+                if (!slab.p && !own_slab(l, span.bytes)) return false;
+                if (slab.p) tp2_resident_cuda_ptrs_[l] = static_cast<uint8_t*>(slab.p) + span.at;
+            }
         }
     } else {
         for (uint32_t l = 0u; l < ds41::tp2::kNumLayers; ++l) {

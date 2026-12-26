@@ -1,110 +1,181 @@
 #pragma once
-// First version for the live test, by core. The one of agent packed replaces it.
-#include "ds41_page_kinds.hpp"
+
+// ============================================================================
+// include/ds41_page_sort.cuh: the kernel and the call for ds41_page_sort.hpp
+// ============================================================================
+
+#include "ds41_page_sort.hpp"
+
 #include <cuda_runtime.h>
-#include <chrono>
-#include <cmath>
-#include <cstdio>
-#include <cstring>
-namespace ds41::page_kinds {
-struct Report { int n[3] = {0, 0, 0}; float separation = 0.f, ms = 0.f; int tests = 0; const char* why = nullptr; };
-struct Known { std::vector<const uint8_t*> page[2]; };
-namespace sort_detail {
-struct Pair { const uint8_t* a; const uint8_t* b; };
-struct Sync { uint32_t arrived, go, failed, pad; };
-inline constexpr int kRowsPerThread = 5;
-// Reads the pairs one after the other, all blocks at the same time, and writes the cycles for each. 4 KiB rows, the two pages in turn.
-static __global__ __launch_bounds__(256, 4) void pair_times_kernel(const Pair* pair, uint32_t n, Sync* s, uint32_t* cycles, uint32_t* sink) {
-    __shared__ uint32_t stop;
-    long long before = 0;
-    Pair p = pair[0];
-    if (threadIdx.x == 0) stop = 0u;
-    for (uint32_t k = 0u;; ++k) {
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            if (atomicAdd(&s->arrived, 1u) + 1u == (k + 1u) * gridDim.x) atomicExch(&s->go, k + 1u);
-            const long long t = clock64();
-            while (*const_cast<volatile uint32_t*>(&s->go) <= k) if (clock64() - t > 1'000'000'000LL) { stop = 1u; atomicExch(&s->failed, 1u); break; }
-            if (blockIdx.x == 0) { const long long now = clock64(); if (k != 0u) cycles[k - 1u] = static_cast<uint32_t>(now - before); before = now; }
+
+namespace ds41::page_sort {
+
+inline constexpr uint32_t kRowBytes = 2048; // one warp: 32 threads, 4 loads of 16 bytes
+
+struct ReadShape {
+    uint32_t warps       = 4;      // per block, one block per SM: enough for the full bandwidth, more only blur the borders
+    uint32_t rows        = 1024;   // rows of a page that a test reads, a power of two up to 1,024
+    uint32_t mul         = 0x9Bu;  // odd: order of the rows in a page
+};
+
+// Reads `tests` lists of `per_test` pages back to back. pages: address / 2 MiB. Row r of all tests goes to the warp that
+// takes number r.
+// sum[t]: the clocks of all warps when they first took a row of test t or later.
+__global__ void read_tests_kernel(const uint32_t* __restrict__ pages, uint32_t tests, uint32_t log_pages,
+                                  uint32_t log_rows, uint32_t mul, uint32_t* next, unsigned long long* sum, unsigned long long* span, uint32_t* sink) {
+    const uint32_t lane = threadIdx.x & 31u, total = tests << (log_pages + log_rows);
+    const bool     lead = lane == 0u, timer = lead && blockIdx.x == 0 && threadIdx.x == 0;
+    unsigned long long ns = 0;
+    if (timer) asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(ns));
+    const long long c0 = clock64();
+    uint32_t border = 0u, x = 0u;
+    auto take = [&]() {
+        uint32_t i = lead ? atomicAdd(next, 1u) : 0u;
+        i = __shfl_sync(0xFFFFFFFFu, i, 0);
+        if (lead) {
+            const uint32_t t = i < total ? i >> (log_pages + log_rows) : tests;
+            if (t > border) {
+                const unsigned long long now = static_cast<unsigned long long>(clock64() - c0);
+                while (border < t) atomicAdd(&sum[++border], now);
+            }
         }
-        __syncthreads();
-        if (stop != 0u || k == n) return;
-        const Pair next = pair[k + 1u < n ? k + 1u : k];
-        uint4 v[kRowsPerThread];
-        #pragma unroll
-        for (int u = 0; u < kRowsPerThread; ++u) {
-            const uint32_t j = blockIdx.x + u * gridDim.x;
-            v[u] = __ldg(reinterpret_cast<const uint4*>(((j & 1u) ? p.b : p.a) + static_cast<size_t>(j >> 1) * 4096u) + threadIdx.x);
-        }
-        uint32_t x = 0u;
-        #pragma unroll
-        for (int u = 0; u < kRowsPerThread; ++u) x ^= v[u].x ^ v[u].y ^ v[u].z ^ v[u].w;
-        if (x == 0x9E3779B9u) *sink = x;
-        p = next;
-    }
-}
-#include "ds41_page_split.inc"
-inline double middle(std::vector<float> v, double q) { std::nth_element(v.begin(), v.begin() + static_cast<long>(q * (v.size() - 1)), v.end()); return v[static_cast<size_t>(q * (v.size() - 1))]; }
-} // namespace sort_detail
-inline bool sort_pages(const void* base_, size_t n, double limit_ms, uint8_t* kinds, Report* r, const Known* known = nullptr) {
-    using namespace sort_detail;
-    const auto t0 = std::chrono::steady_clock::now();
-    const auto ms = [&] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); };
-    const uint8_t* base = static_cast<const uint8_t*>(base_);
-    constexpr uint32_t kMax = 4096u;
-    int sm = 0, dev = 0; Pair* d_pair = nullptr; uint32_t* d_cycles = nullptr; Sync* d_sync = nullptr;
-    std::fill(kinds, kinds + n, uint8_t{0});
-    if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || 4 * sm * kRowsPerThread > 1024) { r->why = "unknown GPU"; return false; }
-    bool ok = cudaMalloc(&d_pair, kMax * sizeof(Pair)) == cudaSuccess && cudaMalloc(&d_cycles, kMax * 4u) == cudaSuccess && cudaMalloc(&d_sync, sizeof(Sync)) == cudaSuccess;
-    const auto done = [&](bool good, const char* why) { if (d_pair) cudaFree(d_pair); if (d_cycles) cudaFree(d_cycles); if (d_sync) cudaFree(d_sync); r->why = why; r->ms = static_cast<float>(ms()); return good; };
-    const auto run = [&](const std::vector<Pair>& p, std::vector<float>& out) {
-        out.resize(p.size()); std::vector<uint32_t> c(kMax);
-        for (size_t at = 0; at < p.size(); at += kMax) {
-            const uint32_t m = static_cast<uint32_t>(std::min<size_t>(kMax, p.size() - at)); Sync s{};
-            if (cudaMemcpy(d_pair, p.data() + at, m * sizeof(Pair), cudaMemcpyHostToDevice) != cudaSuccess || cudaMemset(d_sync, 0, sizeof(Sync)) != cudaSuccess) return false;
-            pair_times_kernel<<<4 * sm, 256>>>(d_pair, m, d_sync, d_cycles, &d_sync->pad);
-            if (cudaMemcpy(c.data(), d_cycles, m * 4u, cudaMemcpyDeviceToHost) != cudaSuccess || cudaMemcpy(&s, d_sync, sizeof(Sync), cudaMemcpyDeviceToHost) != cudaSuccess || s.failed) return false;
-            for (uint32_t i = 0; i < m; ++i) out[at + i] = static_cast<float>(c[i]);
-        }
-        r->tests += static_cast<int>(p.size());
-        return true;
+        return i;
     };
-    if (!ok) return done(false, "no memory for the sorting");
-    Known own; std::vector<float> t;
-    if (known == nullptr || known->page[0].size() < 16u || known->page[1].size() < 16u) {
-        constexpr int kN = 64;
-        if (n < 2u * kN) return done(false, "too few pages");
-        std::vector<Pair> p; std::vector<std::pair<int, int>> id; const auto page = [&](int i) { return base + static_cast<size_t>(i) * (n / kN) * kPageBytes; };
-        for (int pass = 0; pass < 3; ++pass) for (int q = 0; q < kN - 1; ++q) for (int i = 0; i < kN / 2; ++i) { const auto [a, b] = round_robin(kN, q, i); id.push_back({a, b}); p.push_back({page(a), page(b)}); }
-        if (!run(p, t)) return done(false, "a test read failed");
-        std::vector<float> m(kN * kN, 0.f); std::vector<uint8_t> k; const size_t one = p.size() / 3u;
-        for (size_t i = 0; i < one; ++i) { float x[3] = {t[i], t[i + one], t[i + 2u * one]}; std::sort(x, x + 3); const auto [a, b] = id[i]; m[a * kN + b] = m[b * kN + a] = x[1]; }
-        const bool two = split(m, kN, k);
-        std::fprintf(stderr, "[ds41_memory] sort: first 64 pages, %.0f to %.0f cycles a pair, kinds %d and %d, %s\n", middle(t, .05), middle(t, .95), static_cast<int>(std::count(k.begin(), k.end(), 0)), static_cast<int>(std::count(k.begin(), k.end(), 1)), two ? "two kinds" : "no two kinds");
-        if (!two) return done(false, "no two kinds found");
-        for (int i = 0; i < kN; ++i) own.page[k[i]].push_back(page(i));
-        known = &own;
+    uint32_t i = take();
+    while (i < total) {
+        const uint32_t in = i & ((1u << (log_pages + log_rows)) - 1u), k = in & ((1u << log_pages) - 1u);
+        const uint32_t page = pages[((i >> (log_pages + log_rows)) << log_pages) + k];
+        const uint32_t row  = ((in >> log_pages) * mul) & 1023u;
+        const uint4* p = reinterpret_cast<const uint4*>(static_cast<size_t>(page) * kPageBytes + static_cast<size_t>(row) * kRowBytes) + lane;
+        uint4 v[4];
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) v[u] = __ldg(p + 32 * u);
+        i = take(); // the next number is on its way while the rows are
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) x ^= v[u].x ^ v[u].y ^ v[u].z ^ v[u].w;
     }
-    // Each page beside one page of each kind, in groups of 64 so that none comes from the L2.
-    std::vector<double> d(n, 0.0); std::vector<float> size; size_t u[2] = {0u, 0u};
-    constexpr int kPasses = 3;
-    for (int pass = 0; pass < kPasses; ++pass) {
-        std::vector<Pair> p;
-        for (size_t at = 0; at < n; at += 64u) for (int k = 0; k < 2; ++k) for (size_t i = at; i < std::min(n, at + 64u); ++i) {
-            const auto& ref = known->page[k]; const uint8_t* x = base + i * kPageBytes; const uint8_t* q = ref[u[k]++ % ref.size()];
-            if (q == x) q = ref[u[k]++ % ref.size()];
-            p.push_back({x, q});
-        }
-        if (!run(p, t)) return done(false, "a test read failed");
-        size_t c = 0u; const double mid = middle(t, .5);
-        for (size_t at = 0; at < n; at += 64u) for (int k = 0; k < 2; ++k) for (size_t i = at; i < std::min(n, at + 64u); ++i) { const double x = std::clamp((t[c++] - mid) / mid, -0.1, 0.1); d[i] += (k == 0 ? x : -x) / kPasses; }
+    if (timer) {
+        unsigned long long end;
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(end));
+        span[0] = end - ns;
+        span[1] = static_cast<unsigned long long>(clock64() - c0);
     }
-    std::vector<float> all(d.begin(), d.end()), mag; for (double x : d) mag.push_back(static_cast<float>(std::fabs(x)));
-    int bin[24] = {0}; for (double x : d) ++bin[std::clamp(static_cast<int>((x + 0.12) * 100.0), 0, 23)];
-    std::fprintf(stderr, "[ds41_memory] sort: time beside kind 1 minus beside kind 2, bins of 1 %% from -12 %%:"); for (int b : bin) std::fprintf(stderr, " %d", b); std::fprintf(stderr, "\n");
-    for (size_t i = 0; i < n; ++i) { kinds[i] = d[i] < 0.0 ? 1 : 2; ++r->n[kinds[i]]; }
-    r->separation = static_cast<float>(middle(mag, .5)); (void)limit_ms;
-    if (r->separation < 0.01f) return done(false, "the two kinds are not clear");
-    return done(true, nullptr);
+    if (x == 0x9E3779B9u) atomicExch(&sink[lane], x); // never mind the value: the loads must not be optimized away
 }
-} // namespace ds41::page_kinds
+
+class GpuReader {
+public:
+    static constexpr int kWarmUp = 8; // tests in front of every launch that are not used
+    ReadShape shape;
+
+    // Page number i is base + i * 2 MiB. Numbers from n_pages on are for known pages that lie somewhere else.
+    GpuReader(const void* base, size_t n_pages) : base_(reinterpret_cast<size_t>(base) / kPageBytes), n_(n_pages) {
+        cudaDeviceProp prop{};
+        int dev = 0;
+        if (reinterpret_cast<size_t>(base) % kPageBytes != 0) err_ = cudaErrorInvalidValue;
+        if (note(cudaGetDevice(&dev)) && note(cudaGetDeviceProperties(&prop, dev)) &&
+            note(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking))) blocks_ = prop.multiProcessorCount;
+    }
+    ~GpuReader() {
+        for (void* p : {static_cast<void*>(pages_), static_cast<void*>(sum_)}) if (p) (void)cudaFree(p);
+        if (stream_) (void)cudaStreamDestroy(stream_);
+    }
+    GpuReader(const GpuReader&) = delete;
+    GpuReader& operator=(const GpuReader&) = delete;
+
+    cudaError_t error() const noexcept { return err_; }
+
+    // The number of a known page.
+    uint32_t number(const uint8_t* page) {
+        const size_t p = reinterpret_cast<size_t>(page);
+        if (p % kPageBytes != 0) err_ = cudaErrorInvalidValue;
+        if (p / kPageBytes >= base_ && p / kPageBytes < base_ + n_) return static_cast<uint32_t>(p / kPageBytes - base_);
+        known_.push_back(static_cast<uint32_t>(p / kPageBytes));
+        return static_cast<uint32_t>(n_ + known_.size() - 1);
+    }
+
+    bool operator()(const uint32_t* pages, int tests, int per_test, float* us) {
+        for (int from = 0; from < tests; from += kPassTests)
+            if (!launch(pages + static_cast<size_t>(from) * static_cast<size_t>(per_test), std::min(kPassTests, tests - from), per_test, us + from)) return false;
+        return true;
+    }
+
+private:
+    static uint32_t log2_of(uint32_t v) noexcept { uint32_t l = 0; while ((2u << l) <= v) ++l; return l; }
+    bool note(cudaError_t e) noexcept { if (e != cudaSuccess && err_ == cudaSuccess) err_ = e; return e == cudaSuccess; }
+
+    bool launch(const uint32_t* pages, int tests, int per_test, float* us) {
+        if (err_ != cudaSuccess || blocks_ <= 0) return false;
+        const int warm = per_test == 2 ? kWarmUp : 1, all = tests + warm;
+        host_.resize(static_cast<size_t>(all) * static_cast<size_t>(per_test));
+        for (int t = 0; t < all; ++t) { // the warm-up reads tests from the end of the list, they are far away from the first ones
+            const int from = t < warm ? (tests - 1 - t % tests) : t - warm;
+            for (int k = 0; k < per_test; ++k) {
+                const uint32_t p = pages[static_cast<size_t>(from) * static_cast<size_t>(per_test) + static_cast<size_t>(k)];
+                host_[static_cast<size_t>(t) * static_cast<size_t>(per_test) + static_cast<size_t>(k)] = p < n_ ? static_cast<uint32_t>(base_ + p) : known_[p - n_];
+            }
+        }
+        const size_t sums = static_cast<size_t>(kPassTests + kWarmUp + 1), need = host_.size();
+        if (need > room_) {
+            if (pages_) (void)cudaFree(pages_);
+            pages_ = nullptr; room_ = 0;
+            if (!note(cudaMalloc(&pages_, need * sizeof(uint32_t)))) return false;
+            room_ = need;
+        }
+        // sum_: the clocks, then span (2), the counter and the sink.
+        if (!sum_ && !note(cudaMalloc(&sum_, (sums + 32) * sizeof(unsigned long long)))) return false;
+        unsigned long long* const span = sum_ + sums;
+        uint32_t* const next = reinterpret_cast<uint32_t*>(span + 4);
+        uint32_t* const sink = reinterpret_cast<uint32_t*>(span + 8);
+        if (!note(cudaMemsetAsync(sum_, 0, (sums + 32) * sizeof(unsigned long long), stream_)) ||
+            !note(cudaMemcpyAsync(pages_, host_.data(), need * sizeof(uint32_t), cudaMemcpyHostToDevice, stream_))) return false;
+        read_tests_kernel<<<blocks_, 32 * shape.warps, 0, stream_>>>(pages_, static_cast<uint32_t>(all), log2_of(static_cast<uint32_t>(per_test)),
+                                                                    log2_of(per_test == 2 ? shape.rows : 1024u), shape.mul, next, sum_, span, sink);
+        clocks_.resize(sums + 2);
+        if (!note(cudaGetLastError()) ||
+            !note(cudaMemcpyAsync(clocks_.data(), sum_, clocks_.size() * sizeof(unsigned long long), cudaMemcpyDeviceToHost, stream_)) ||
+            !note(cudaStreamSynchronize(stream_))) return false;
+        const double cycles = static_cast<double>(clocks_[sums + 1]);
+        const double us_per_cycle = cycles > 0.0 ? 1e-3 * static_cast<double>(clocks_[sums]) / cycles : 0.0;
+        const double warps = static_cast<double>(blocks_) * shape.warps;
+        for (int t = 0; t < tests; ++t) {
+            const size_t k = static_cast<size_t>(t + warm);
+            us[t] = static_cast<float>(static_cast<double>(clocks_[k + 1] - clocks_[k]) / warps * us_per_cycle);
+        }
+        return us_per_cycle > 0.0;
+    }
+
+    size_t              base_, n_;
+    std::vector<uint32_t> known_;
+    cudaStream_t        stream_ = nullptr;
+    cudaError_t         err_    = cudaSuccess;
+    int                 blocks_ = 0;
+    uint32_t*           pages_  = nullptr;
+    unsigned long long* sum_    = nullptr;
+    size_t              room_   = 0;
+    std::vector<uint32_t>           host_;
+    std::vector<unsigned long long> clocks_;
+};
+
+// Kind of each of the n_pages pages of 2 MiB at `base`: 1, 2 or kUnknown. The pages are mapped, in any order, and are only
+// read. With `known` the kinds get the numbers of those pages, else any. false: no two kinds, or an error, and every page is
+// kUnknown. Takes the whole memory bandwidth for 1 to 2 s: nothing else should read meanwhile. Below 1 MiB of memory of its
+// own, freed at the end. Prints one line.
+inline bool sort_pages(const void* base, size_t n_pages, double limit_ms, uint8_t* kinds, Report* report = nullptr, const Known* known = nullptr) {
+    const auto start = std::chrono::steady_clock::now();
+    auto elapsed = [start]() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(); };
+    GpuReader reader(base, n_pages);
+    std::vector<uint32_t> numbers[2];
+    if (known) for (int k = 0; k < 2; ++k) for (const uint8_t* p : known->page[k]) numbers[k].push_back(reader.number(p));
+    Report r;
+    PageSorter<GpuReader, decltype(elapsed)> sorter(reader, elapsed, n_pages, limit_ms, known ? numbers : nullptr);
+    const bool ok = sorter.run(kinds, r);
+    char line[512];
+    print_line(line, sizeof line, r, ok);
+    std::fprintf(stderr, "[ds41_pages] %s%s%s\n", line, reader.error() != cudaSuccess ? " | " : "",
+                 reader.error() != cudaSuccess ? cudaGetErrorString(reader.error()) : "");
+    if (report) *report = r;
+    return ok;
+}
+
+} // namespace ds41::page_sort

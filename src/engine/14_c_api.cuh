@@ -382,11 +382,11 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 std::fprintf(stderr, "[ds41_engine] rank=%u %s: the attention stays whole\n", cfg->rank, attn_plan.note);
             }
             if (attn_plan.on) load_opts.block_of = &ds41::attn_shard_load::block_of;
-            if (ds41::page_kinds::enabled(std::getenv("DS41_PAGE_KINDS"))) {
+            if (const int kinds = ds41::page_kinds::mode(std::getenv("DS41_PAGE_KINDS")); kinds != 0) {
                 load_opts.slab_memory = {[](size_t bytes, const std::vector<ds41::page_kinds::Span>& spans, int rank) {
-                                             return ds41::page_kinds::alloc(bytes, spans, rank, "weights");
+                                             return ds41::page_kinds::alloc(bytes, spans, ds41::kDefaultMinFreeRamFloorMiB, rank, "weights");
                                          },
-                                         &ds41::page_kinds::release};
+                                         &ds41::page_kinds::release, kinds == 2};
             }
             if (!eng->vmm_loader.load_file(cfg->pack_path, load_opts)) {
                 std::fprintf(stderr, "[ds41_engine] rank=%u failed to load pack '%s'\n",
