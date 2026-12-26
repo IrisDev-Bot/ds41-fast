@@ -10,7 +10,7 @@ Measured at 2,200&nbsp;MHz, each change alone, so do not add them up. All are on
 
 **Every number of Sparks**
 
-- **Shorter start:** about 55 instead of 120&nbsp;s on one Spark and 46 instead of 100&nbsp;s on two (three and four not measured). The checksums of the weights are computed with the instructions that the processor has for them. The same files are checked, and old checksums stay valid.
+- **Shorter start:** about 55 instead of 98&nbsp;s on one Spark and 46 instead of 75&nbsp;s on two. The checksums of the weights now use the processor's own instructions for them. The same files are checked.
 
 **One Spark**
 
