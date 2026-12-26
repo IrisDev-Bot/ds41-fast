@@ -3334,7 +3334,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
                      weights_->rank(), read_ahead.max_guesses, static_cast<unsigned long long>(ahead_bytes >> 20),
                      tp2_router_pred_.whole ? 1 : 0, tp2_router_pred_.two_layers ? 2 : 1, static_cast<int>(tp2_router_pred_.start),
                      pcfg.lookahead_tail ? 1 : 0, d_tp2_pred_gate4_ != nullptr ? 1 : 0, d_tp2_pred_correction_ != nullptr ? 1 : 0,
-                     tp2_router_pred_.by_misses    ? "by the router of the next layer while experts are missing, else from past requests (DS41_OFFLOAD_ROUTER_PRED=0: only those, DS41_TP2_LOOKAHEAD_MAX=0 turns it off)"
+                     tp2_router_pred_.by_misses    ? "by the router of the next layer while experts are missing that past requests do not name, else from past requests (DS41_OFFLOAD_ROUTER_PRED=0: only those, DS41_TP2_LOOKAHEAD_MAX=0 turns it off)"
                      : read_ahead.history_max > 0u ? "from past requests (DS41_TP2_LOOKAHEAD_MAX=0 turns it off)"
                                              : "by the router of the next layer (DS41_OFFLOAD_ROUTER_PRED=0 turns it off)");
     }

@@ -13,8 +13,8 @@
 //
 // This header holds the rules that the kernel (`ds41_nvme_router_pred.cuh`) and its host twin share.
 //
-//   DS41_OFFLOAD_ROUTER_PRED       1 = on, 0 = off, 2 = at W=2 only while experts are missing, see GuessSwitch. Default: 1 at
-//                                  W=1, 2 at W=2. No effect at W >= 3.
+//   DS41_OFFLOAD_ROUTER_PRED       1 = on, 0 = off, 2 = at W=2 only while past requests do not name the missing experts, see
+//                                  GuessSwitch. Default: 1 at W=1, 2 at W=2. No effect at W >= 3.
 //   DS41_OFFLOAD_ROUTER_PRED_K     experts per layer to read ahead, 1..6. Default: 5 at W=1, 3 at W=2
 //   DS41_OFFLOAD_ROUTER_PRED_SKIP  layers that do not predict, as "a-b,c" (default "0-1,15-16")
 //   DS41_OFFLOAD_ROUTER_PRED_REACH 1 = the next layer only. 2 = the places of K that it leaves free go to guesses for the
@@ -76,7 +76,7 @@ struct Config {
     Start    start          = Start::Beside;
     bool     gate4          = false; // DS41_OFFLOAD_ROUTER_PRED_GATE4
     bool     learn          = false; // DS41_OFFLOAD_ROUTER_PRED_LEARN
-    bool     by_misses      = false; // DS41_OFFLOAD_ROUTER_PRED=2 on two nodes: only while experts are missing, see GuessSwitch
+    bool     by_misses      = false; // DS41_OFFLOAD_ROUTER_PRED=2 on two nodes: see GuessSwitch
 
     constexpr bool one_kernel() const noexcept { return gate4 || start == Start::Fused; }
 
