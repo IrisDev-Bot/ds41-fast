@@ -472,7 +472,7 @@ public:
     }
 
     // Live MemAvailable already excludes the allocated KV pool. Only reserve
-    // pending KV here, and report the resident allocation separately.
+    // pending KV here (with static KV the Engram buffers of the pre-touch), and report the resident allocation separately.
     bool init_hot_cache(
         size_t kv_budget_mib = 0u,
         size_t safety_floor_mib = ds41::engram_pw::kPostRuntimeSafetyFloorMiB,
