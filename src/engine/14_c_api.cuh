@@ -403,8 +403,10 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             }
             eng->dense_store.loaded();
 #if defined(DS41_CUDA_MALLOC_SLAB)
-            if (page_kinds.speeds() && eng->vmm_loader.slab_is_device()) {
-                if (!ds41::page_kinds::log_speed(eng->vmm_loader.slab_data(), eng->vmm_loader.payload_bytes(), static_cast<int>(cfg->rank), "weights")) return DS41_ERR_INVALID_ARG;
+            if (page_kinds.speeds() && eng->vmm_loader.slab_is_device() &&
+                !ds41::page_kinds::log_speed(eng->vmm_loader.slab_data(), eng->vmm_loader.payload_bytes(), static_cast<int>(cfg->rank), "weights")) {
+                eng->tp4_runtime.mark_teardown_quarantined(); // the GPU may still read the slab, nothing is given back
+                return DS41_ERR_INVALID_ARG;
             }
 #endif
             const auto& hdr = eng->vmm_loader.header();
