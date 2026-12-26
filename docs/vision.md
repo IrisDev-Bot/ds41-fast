@@ -84,7 +84,7 @@ DS41_ENV=(DS41_VISION_DP=1)
 
 - **Which images:** a request with two or more images to encode. Image `i` goes to rank `i % world_size`, counting only images that are not cached and not inside a reused prefix. A single image stays on rank 0, as without the switch. Large and small images are not balanced against each other.
 - **Same features:** the nodes run the rank-0 encoder on the same weights and on the BF16 patches that it makes from its input as its first step. The GPU test compares the bytes (`make test-v07-vision-gpu`).
-- **Memory:** no extra weights, because every default `rank{r}.ds41` already holds all vision tensors. Ranks 1 and up reserve the encoder workspace that rank 0 has anyway (`211.30 MiB` each), and need up to about 55 MiB of host RAM while they encode.
+- **Memory:** no extra weights, because every default `rank{r}.ds41` already holds all vision tensors. Ranks 1 and up reserve the encoder workspace that rank 0 has anyway (`211.30 MiB` each), and need up to about 95 MiB of host RAM for the pixels while they encode, on two nodes up to 128 MiB.
 - **Transport:** patches (up to 10.3 MiB per image) and features (up to 10 MiB) use the control connection. On the three-node ring that is the management LAN, so the gain depends on it.
 - **Failures:** if a node fails or stays silent, the request fails and the cluster connection is closed, as with `DS41_VISION_TP`.
 - All ranks need the same value; ranks that differ do not start. It cannot be combined with `DS41_VISION_TP=1` or a `--shard-vision` pack, where each rank holds only a slice of the weights.
@@ -180,6 +180,7 @@ An agent that adds, replaces or removes a screenshot keeps the cached text befor
 | Limit | Value | Enforced by |
 | :--- | ---: | :--- |
 | Images per request | `128` | Frontend + engine |
+| Image file | `18 MiB` | Frontend |
 | Input image size | `32 MP`, max side `16,384` | Frontend (`192 MiB` decoder budget) |
 | Tokens per image span | `1,024` | Grid planner + engine |
 | Image tokens per request | `26,214` | Frontend + engine |
@@ -200,9 +201,13 @@ New images also need memory for their pixels: 256 MiB for all requests together.
 | 1024×1024 | 652 | 40 | 20 |
 | 1920×1080, 4K | 968 | 27 | 13 |
 
-If one request needs more, the answer is a `400` with the numbers: send the images over several turns. If other requests hold the memory, the answer is a `503`: try again.
+If one request needs more, the answer is a `400` with the numbers: send the images over several turns. If other requests hold the memory, the answer is a `503`, or a `529` on `/v1/messages`: try again.
 
-An old image needs this memory again only if it is neither in the prefix cache nor in the feature cache. That is so after a restart of the server. On one Spark it can also happen later, because little RAM is left for the feature cache. Then a conversation with more images than the last column gets this `400` until you remove some of them.
+While a request waits, the server also keeps the files of its images that it has seen before. All requests together may keep 256 MiB of them, and up to 1 GiB if enough RAM is free. Above that the answer is the same `503` or `529`.
+
+With `DS41_VISION_ASYNC=1` the images are encoded one after another and give their memory back. So one request can bring more new images than the last column.
+
+An old image needs this memory again only if it is neither in the prefix cache nor in the feature cache. That is so after a restart of the server. On one Spark it can also happen later, because little RAM is left for the feature cache. Without `DS41_VISION_ASYNC=1`, a conversation with more images than the last column then gets the `400` until you remove some of them.
 
 Requests with images are parked in the prefix cache together with their image spans, and no prefix is reused at or after an image that differs ([details](#prefix-reuse-and-feature-cache)). `DS41_PREFIX_XMODAL=0` keeps them out of the cache.
 
