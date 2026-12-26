@@ -2918,7 +2918,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 verify_limit = std::min<int>(verify_limit, static_cast<int>(tp2_k_dec.max_reqs_per_pass));
             }
             verify_limit = ds41::tp2::keep_inside_split_limit(
-                verify_limit, tp2_planned_rows, engine->tp2_dynamic_k.split_row_limit());
+                verify_limit, tp2_planned_rows, ds41::offload_price::step_row_limit(
+                    static_cast<uint32_t>(active_decode), engine->tp2_dynamic_k.split_row_limit(),
+                    engine->tp4_runtime.tp2_split_decode_row_limit()));
             const int trace_cap = trace_root > 0 ? slot_k_caps[0] : 0;
             if (!knapsack_applied) {
                 max_spec_k_cap = 0;
@@ -3168,11 +3170,10 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     draft, r.c1_adapt_state.neural_rate(k_slot, step_tree_cost_v2, c1_kv_delta_ms), 1.0,
                     1.0 - ds41::edit_copy::kFrontMargin, 0.0,
                     [&](int n) { return step_tree_cost_v2.primary_ms(n) + other_ms; });
-                if (k > 0) {
+                if (k > 0 && ds41::edit_copy::take(draft, k, sds.copy_tokens)) {
                     sds.draft_source    = ds41::c1::DraftSource::EditCopy;
                     sds.used_copy_draft = true;
                     sds.k_slot          = k;
-                    sds.copy_tokens.assign(draft.token, draft.token + k);
                 }
             }
 
@@ -5254,7 +5255,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     if (is_tp2_probe(sds)) continue; // no suffix after the token of the K=0 probe
                     // DS41_EDIT_COPY: the cursor goes on behind the drafter's tokens, as far as the cold shield reaches.
                     auto& edit_copy = engine->reqs.at(sds.req_id).edit_copy;
-                    if (c1_edit_copy_step && planned_num_forks == 0 && edit_copy) {
+                    if (c1_edit_copy_step && planned_num_forks == 0 && edit_copy &&
+                        (is_greedy || engine->c1_adapt_cfg.pld_stochastic)) {
                         int most = engine->tp4_runtime.cold_shield_enabled()
                             ? std::min(engine->edit_copy_cfg.max_k, ds41::cold_shield::kMaxRows - 1)
                             : engine->edit_copy_cfg.max_k;
@@ -5272,8 +5274,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                             step_tree_cost_v2.primary_ms(sds.k_neural),
                             [&](int added) { return step_tree_cost_v2.primary_ms(sds.k_neural + added); });
                         // A shorter copy than the drafter's own further tokens (DS41_GREEDY_LONG_DRAFTS) does not replace them.
-                        if (n > 0 && n >= long_draft.add) {
-                            sds.sam_chain_tokens.assign(draft.token, draft.token + n);
+                        if (n > 0 && n >= long_draft.add && ds41::edit_copy::take(draft, n, sds.sam_chain_tokens)) {
                             sds.k_slot = sds.k_neural + n;
                             cur_batch_rows += n;
                             continue;

@@ -72,6 +72,12 @@ inline uint32_t planned_row_limit(int world_size, unsigned row_plan, uint32_t re
     return std::min(split_rows, std::max(kNarrowRows, requests));
 }
 
+// Rows that a planned step stays inside if the plan does (keep_inside_split_limit). Above kNarrowRows requests the requests
+// alone fill the planners' number, so it would leave no row to try the drafter again (DynamicKGovernor::reserve_probe_row).
+inline uint32_t step_row_limit(uint32_t requests, uint32_t planned_limit, uint32_t split_rows) noexcept {
+    return requests > kNarrowRows ? split_rows : planned_limit;
+}
+
 inline unsigned row_plan_from_env(int world_size) noexcept {
     const unsigned def = world_size == 1 ? kNarrowMany : 0u;
     const char* v = std::getenv("DS41_OFFLOAD_ROW_PLAN");

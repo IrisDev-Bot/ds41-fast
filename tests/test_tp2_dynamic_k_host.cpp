@@ -796,7 +796,7 @@ void test_sampled_stream_plan() {
     CHECK(e12.find("r.last_prefix_hits >= ds41::kDsparkBlockSize - 1) {") != std::string::npos);
     CHECK(e12.find("r.last_prefix_hits = hits;") != std::string::npos);
     // A copy from the text (DS41_EDIT_COPY) goes before them only if it is at least as long.
-    CHECK(e12.find("if (n > 0 && n >= long_draft.add) {") != std::string::npos);
+    CHECK(e12.find("if (n > 0 && n >= long_draft.add && ds41::edit_copy::take(draft, n, sds.sam_chain_tokens)) {") != std::string::npos);
 }
 
 // DS41_SAMPLED_SIBLING: the plan of one sampled stream also corrects the chance of the second candidate.
@@ -952,6 +952,7 @@ struct ConcurrentRun {
     std::vector<ds41::CensoredAcceptanceTracker> requests;
     std::vector<uint32_t>                        room;                  // Context and token limit of each request
     std::vector<uint32_t>                        probed;                // Probes per request
+    uint32_t                                     split_rows      = 0u;  // Rows of the split path, priced as DS41_OFFLOAD_ROW_PLAN=8 does
     int                                          verify_limit    = 32;
     bool                                         drafter_works   = true;
     int                                          probe           = -1;  // Of the last step
@@ -977,6 +978,8 @@ struct ConcurrentRun {
     template <typename Accepts>
     void step(Accepts&& accepts) {
         const auto n = static_cast<uint32_t>(requests.size());
+        namespace price = ds41::offload_price;
+        if (split_rows > 0u) gov.update_split_row_limit(price::planned_row_limit(1, price::kNarrowMany, n, split_rows));
         const auto d = gov.choose_k(n, 5u);
         std::vector<KnapsackStreamInput> in(n);
         for (uint32_t i = 0u; i < n; ++i) {
@@ -987,7 +990,8 @@ struct ConcurrentRun {
         std::vector<int> k(plan.slot_k.begin(), plan.slot_k.end());
         CHECK(k.size() == n);
         const int limit = keep_inside_split_limit(
-            std::min(verify_limit, static_cast<int>(d.max_reqs_per_pass)), plan.total_verify_rows_m, gov.split_row_limit());
+            std::min(verify_limit, static_cast<int>(d.max_reqs_per_pass)), plan.total_verify_rows_m,
+            split_rows > 0u ? price::step_row_limit(n, gov.split_row_limit(), split_rows) : gov.split_row_limit());
         for (uint32_t i = 0u; i < n; ++i) in[i].max_k = std::min(in[i].max_k, room[i]);
         probe = gov.reserve_probe_row(in.data(), k.data(), n, limit);
         uint32_t rows = 0u, accepted = 0u, drafting = 0u, rejects = 0u;
@@ -1075,6 +1079,17 @@ void test_k0_probe_survives_knapsack() {
     for (int i = 1; i <= 64; ++i) {
         silent.step(never);
         CHECK((silent.probe >= 0) == (i % 16 == 0));
+    }
+
+    // One node, room for twelve rows: the planners' own limit leaves nine to eleven requests no row, the split path does.
+    for (const uint32_t clients : {7u, 9u, 10u, 11u}) {
+        ConcurrentRun many(1, clients, 0.30);
+        many.split_rows = 12u;
+        many.reject_everything();
+        for (uint32_t i = 1u; i <= 64u; ++i) {
+            many.step(never);
+            CHECK((many.probe >= 0) == (i % 16u == 0u) && many.draft_rows == (i % 16u == 0u ? 1u : 0u));
+        }
     }
 
     // Limits: requests at the end of their context or token limit, the row limit and the split decode limit.
@@ -1234,6 +1249,7 @@ void test_row_plan() {
         const bool narrow = (plan & 8u) != 0u && c > 6u && c <= split;
         CHECK(got == (narrow ? std::max(8u, c) : split));
         CHECK(got <= split && (c > split || got >= c));
+        CHECK(price::step_row_limit(c, got, split) == (c <= 8u ? got : split)); // up to eight requests: the planners' number
         for (int w : {2, 3, 4}) CHECK(price::planned_row_limit(w, plan, c, split) == split);
     }
 
@@ -1363,7 +1379,9 @@ void test_engine_wiring_contracts() {
     // The split decode limit reaches both planners at startup and on every step, and the row limit of the step
     CHECK(e14.find("dk_cfg.split_row_limit = eng->tp4_runtime.tp2_split_decode_row_limit();") != std::string::npos);
     CHECK(e12.find("static_cast<uint32_t>(active_decode), engine->tp4_runtime.tp2_split_decode_row_limit());") != std::string::npos);
-    CHECK(e12.find("verify_limit = ds41::tp2::keep_inside_split_limit(") != std::string::npos);
+    CHECK(e12.find("verify_limit, tp2_planned_rows, ds41::offload_price::step_row_limit(\n"
+                   "                    static_cast<uint32_t>(active_decode), engine->tp2_dynamic_k.split_row_limit(),\n"
+                   "                    engine->tp4_runtime.tp2_split_decode_row_limit()));") != std::string::npos);
     // Deep drafts: only behind the knapsack's plan, never in a probe step, and only when the row budget prunes them
     CHECK(after_probe("knapsack_applied && tp2_probe_idx < 0 && max_spec_k_cap > 0 &&"));
     CHECK(after_probe("profiled_budget_step && conf_gate_on_step && engine->adaptive_k_enabled;"));

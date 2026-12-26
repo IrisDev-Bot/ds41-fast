@@ -1020,6 +1020,11 @@ inline Draft draft(std::unique_ptr<EditCopy>& e, int cap, const int32_t* ahead =
     return {};
 }
 
+// The first `n` tokens of the draft. False if there is no memory for them: the step goes on without the copy.
+inline bool take(const Draft& d, int n, std::vector<int32_t>& out) noexcept {
+    try { out.assign(d.token, d.token + n); return true; } catch (...) { return false; }
+}
+
 // How many tokens of the draft to verify: as many as yield the most above what the time costs at `rate` tokens per ms,
 // the speed of the request's steps with the drafter. 0: none. `chain` is the chance that the tokens in front of the
 // draft hold. The step yields `tokens` and takes `ms` without the draft, step_ms(k) with k tokens of it.
