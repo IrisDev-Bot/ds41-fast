@@ -96,7 +96,8 @@ bool Ds41Tp4Runtime::dense_complete(std::string* err_out) const {
     return true;
 }
 
-// What the packing has given back and MemAvailable does not show yet: at most the growth of the kernel's lists. Each node adds its own number before the nodes agree on the smallest count of slots.
+// What the packing has given back and MemAvailable does not show yet: at most the growth of the kernel's lists. Each node
+// adds its own number before the nodes agree on the smallest count of slots.
 uint64_t Ds41Tp4Runtime::dense_free_mib() const noexcept {
     if (!dense_one_ || dense_one_->lists_mib == 0u) return 0u;
     const uint64_t now = ds41::dense_one::cpu_list_mib();
@@ -128,9 +129,9 @@ bool Ds41Tp4Runtime::init_dense_one_copy(std::string* err_out) {
         return true;
     }
     const uint64_t before_mib = read_host_mem_available_mib_cqsp64();
+    d.lists_mib               = one::cpu_list_mib();
     if (!check_cuda(d.gpu.init(layout), "dense buffer", err_out)) return false;
 
-    d.lists_mib = one::cpu_list_mib();
     one::Packer packer(*d.store, d.gpu);
     if (!check_cuda(packer.init(), "dense check", err_out)) return false;
 
@@ -152,8 +153,10 @@ bool Ds41Tp4Runtime::init_dense_one_copy(std::string* err_out) {
 #ifdef __GLIBC__
     (void)::malloc_trim(0u); // the encoder's memory
 #endif
-    d.unseen_mib = one::unseen_mib(before_mib, packer.raw_bytes >> 20, (std::max<uint64_t>(stats.z2b_bytes_total, d.gpu.blobs.bytes()) + d.gpu.bytes()) >> 20,
-                                   read_host_mem_available_mib_cqsp64());
+    const uint64_t taken = d.gpu.bytes() + stats.z2b_bytes_total + (d.gpu.blobs.bytes() - d.gpu.blobs.used()) + stats.dspark_z2b_bytes;
+    const uint64_t lists = one::cpu_list_mib();
+    d.unseen_mib = std::min(one::unseen_mib(before_mib, packer.raw_bytes >> 20, taken >> 20, read_host_mem_available_mib_cqsp64()),
+                            lists > d.lists_mib ? lists - d.lists_mib : 0u);
     constexpr double kMiB = 1048576.0;
     std::fprintf(stderr, "[ds41_dense] rank=%d one copy: %u matrices of %.1f MiB packed into %.1f MiB, every byte checked, %.1f MiB stay raw, "
                  "buffer %.1f MiB, %.2f s (%.2f s packing)\n", weights_->rank(), packer.matrices, static_cast<double>(packer.raw_bytes) / kMiB,
