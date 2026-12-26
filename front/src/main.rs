@@ -8982,8 +8982,9 @@ fn main() {
         eprintln!("ds41-serve: tokenizer EOS special token ID does not match engine EOS token ID ({EOS_TOKEN_ID})");
         std::process::exit(1);
     }
-    let edit_copy = std::env::var("DS41_EDIT_COPY").is_ok_and(|v| !matches!(v.trim(), "" | "0"));
-    if edit_copy && !engine.set_tokenizer(Arc::clone(&tokenizer)) {
+    // The engine alone decides whether it drafts from text, so its default is the only one.
+    let asked_for = std::env::var("DS41_EDIT_COPY").is_ok_and(|v| !matches!(v.trim(), "" | "0"));
+    if !engine.set_tokenizer(Arc::clone(&tokenizer)) && asked_for {
         eprintln!("ds41-serve: libds41_fast.so does not know DS41_EDIT_COPY; it stays off");
     }
 
