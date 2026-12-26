@@ -3830,6 +3830,7 @@ static ds41_status_t ds41_engine_submit_internal(
             *out_cached_tokens = static_cast<uint32_t>(std::max(0, r.prefix_reused));
         }
         engine->reqs.emplace(params->request_id, std::move(r));
+        engine->tp4_runtime.tp2_end_new_chat(); // an earlier prompt that is not finished has company now
         slot_guard.disarm();
         engine->metrics.active_slots = static_cast<uint32_t>(engine->reqs.size());
         return DS41_OK;
@@ -4406,6 +4407,7 @@ ds41_status_t ds41_engine_prompt_logprobs_ex(
                         ds41::runtime::ForwardOutput fout{};
                         fout.skip_lm_head = true;
                         std::string ferr;
+                        engine->tp4_runtime.tp2_set_lone_request(false, 0u); // it is no conversation
                         if (!engine->tp4_runtime.forward_tokens(
                                 slot_ids.data(), token_ids.data(), positions.data(), chunk,
                                 nullptr, &fout, nullptr, nullptr, &ferr, /*prompt_total_len=*/0u)) {

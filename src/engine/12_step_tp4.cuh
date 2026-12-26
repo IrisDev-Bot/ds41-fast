@@ -642,6 +642,23 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         if (!req.ignore_eos && req.last_token == ds41::kEosTokenId) return true;
         return std::find(finished_ids.begin(), finished_ids.end(), id) != finished_ids.end();
     };
+    // DS41_TP2_NEW_CHAT. Again before each prefill group: the one before can have ended its request. The serial, because
+    // request ids can come back.
+    auto note_lone_request = [&]() {
+        uint64_t serial = 0u;
+        int live = 0;
+        for (const auto& [id, req] : engine->reqs) {
+            if (req.cancelled || req.faulted() || req_is_terminal(id, req)) continue;
+            serial = req.admit_serial;
+            ++live;
+        }
+        engine->tp4_runtime.tp2_set_lone_request(live == 1, live == 1 ? serial : 0u);
+    };
+    struct LoneRequestScope {
+        ds41::runtime::Ds41Tp4Runtime& rt;
+        ~LoneRequestScope() { rt.tp2_clear_lone_request(); }
+    } lone_request_scope{engine->tp4_runtime};
+    note_lone_request();
     const bool slice_policy = slice.cfg.enabled && engine->cluster.is_active();
     const bool slice_bookkeeping = slice_policy || slice.cfg.force_mask != 0u || slice.active();
     // DS41_DECODE_SHARE: on one rank the only reason to look at the running answers here.
@@ -1100,6 +1117,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     if (slice.active() && !hold_prefill) {
         // First tokens of exact prefix hits must not wait for the next piece of the chunk.
         publish_early_locked(engine, produced);
+        note_lone_request();
         // Re-planned at every suspension: with no resident stream left the chunk runs to its end.
         slice.cuts = slice_owner_cancelled && !(slice.shared && share_on) ? 0u : slice_cuts(slice.layer);
         if (engine->cluster.has_pending_truncate() && !engine->cluster.flush_pending_truncate()) {
@@ -1188,6 +1206,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         if (share_on && &grp != pf_groups.data() && count_decoders().live_streams > 0) break;
         // Tokens ready before this group runs (exact prefix hits, earlier groups' first tokens).
         publish_early_locked(engine, produced);
+        note_lone_request();
         if (!grp.is_batched) {
             const auto& sl = pf_plan[grp.start_idx];
             auto& r = engine->reqs.at(sl.request_id);

@@ -2838,6 +2838,15 @@ public:
     uint32_t tp2_resolved_avg_cap() const noexcept {
         return nvme_offload_active_ ? tp2_cache_dir_.residency_agreement().avg_cap : 0u;
     }
+    // Before the prefill of every engine step: whether a single request is left, and which (DS41_TP2_NEW_CHAT).
+    void tp2_set_lone_request(bool alone, uint64_t id) noexcept {
+        tp2_alone_   = alone;
+        tp2_lone_id_ = id;
+        if (!alone) tp2_new_chat_.end();
+    }
+    // After the step: passes outside of one, such as the replay of a cached prompt, start no new conversation.
+    void tp2_clear_lone_request() noexcept { tp2_alone_ = false; }
+    void tp2_end_new_chat() noexcept { tp2_new_chat_.end(); }
     void tp2_set_decode_active(bool active) noexcept {
         if (!nvme_offload_active_ || active == tp2_decode_active_flag_) return;
         tp2_decode_active_flag_ = active;
@@ -5692,6 +5701,7 @@ private:
     void poison_nvme_offload() noexcept;
     // DS41_TP2_PREFILL_SEED, see src/runtime/26b_tp2_prefill_waves.cuh.
     bool tp2_seeds_from(int rows) const noexcept;
+    void tp2_begin_seed_chunk(const int32_t* slot_ids, const int32_t* positions, int rows) noexcept;
     bool tp2_admit_seed(const ds41::tp2::PrefillAdmitEntry& seed, const uint8_t* src, int bank,
                          std::string* err_out);
     bool run_nvme_offload_moe_routed(
@@ -5939,6 +5949,9 @@ private:
     uint32_t tp2_idle_bad_               = 0u;   // the GPU found a bad expert in the last piece
     uint64_t tp2_prefill_seed_tag_       = 0ULL;
     ds41::tp2::PrefillRoutingHistogram tp2_prefill_hist_{};
+    ds41::tp2::NewChatRule tp2_new_chat_{}; // DS41_TP2_NEW_CHAT
+    bool     tp2_alone_                  = false; // no other request, and the admission serial of this one
+    uint64_t tp2_lone_id_                = 0ULL;
     int      tp2_experts_fd_          = -1;
     uint64_t tp2_residency_digest_u64_ = 0ULL;
     uint64_t tp2_step_id_             = 1ULL;

@@ -496,6 +496,9 @@ std::vector<Row> table() {
          }},
         {"DS41_TP2_PREFILL_SEED_ROWS", "1", kValue, [] {
              return n(ds41::tp2_wave_lm::parse_tp2_prefill_seed_rows_env(std::getenv("DS41_TP2_PREFILL_SEED_ROWS"), 1)); }},
+        {"DS41_TP2_NEW_CHAT", "1", kOn, [] {
+             const auto on = [](int w) { return ds41::tp2::parse_tp2_new_chat_env(std::getenv("DS41_TP2_NEW_CHAT"), w); };
+             return on(2) || on(3) || on(4) ? "other" : b(on(1)); }},
         {"DS41_TP2_IDLE_LOAD", "1", kOn, [] {
              return n(ds41::tp2_idle::parse_per_layer(std::getenv("DS41_TP2_IDLE_LOAD"), 1) == ds41::tp2_idle::kPerLayer ? 1 : 0); }},
         {"DS41_TP2_HOLD_MIB", "1024", kValue, {}, "include/ds41_tp4_runtime.hpp", "inline constexpr uint32_t kDefaultHoldMiB               = 1024u;"},

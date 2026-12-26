@@ -23,6 +23,7 @@ Measured at 2,200&nbsp;MHz, each change alone, so do not add them up. All are on
 - **Work that starts earlier (`DS41_ATTN_L2PF_LATE_JOIN`, `DS41_OFFLOAD_ROUTER_PRED_FIRST`):** 1.0% and 0.6% less time per step on prose.
 - **Weights read ahead (`DS41_TP2_STREAM_L2PF`, `DS41_GAP_L2PF`):** 0.7% less time per step on prose. Two Sparks: 0.5% from the first of them.
 - **No work behind the end of an answer:** about 155&nbsp;ms less per answer, 5% of a short tool call. Two Sparks: 25&nbsp;ms, 3%.
+- **New chats (`DS41_TP2_NEW_CHAT`):** the first answer is complete about 65&nbsp;ms sooner on prose and 135&nbsp;ms on code. [More](docs/one-and-two-sparks-details.md#a-new-chat-makes-room-first).
 - **Lighter drafts (`DS41_DRAFT_VOCAB`):** English prose takes about 1% less time per step on one and two Sparks.
 
 **Two Sparks**
