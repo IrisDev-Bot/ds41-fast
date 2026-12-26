@@ -286,15 +286,17 @@ inline constexpr int      kGapQaWkvCtas = 3;
 inline constexpr int      kGapWqbCtas   = 4;
 inline constexpr int      kGapGateCtas  = 2;
 
-// "0" to "3" as asked for, both parts if unset or empty, anything else 0.
-inline constexpr unsigned parse_gap(const char* v) noexcept {
-    if (v == nullptr || v[0] == '\0') return kGapExperts | kGapAttn;
+// "0" to "3" as asked for, anything else 0. Unset or empty: both parts with two nodes, with one only the part behind the
+// experts, because the router gate gained nothing there.
+inline constexpr unsigned parse_gap(const char* v, bool one_node) noexcept {
+    if (v == nullptr || v[0] == '\0') return one_node ? kGapExperts : kGapExperts | kGapAttn;
     return v[0] >= '0' && v[0] <= '3' && v[1] == '\0' ? static_cast<unsigned>(v[0] - '0') : 0u;
 }
 // Read at every start of a runtime, nothing is kept from an earlier one.
-// `offload`: experts on the drive, so one or two nodes. With more the wait kernels load the same weights already, and
-// three nodes got 1.5 % slower.
-inline unsigned gap_mask(bool offload) noexcept { return offload ? parse_gap(std::getenv("DS41_GAP_L2PF")) : 0u; }
+// Nothing with more than two nodes: the wait kernels there load the same weights already, and three got 1.5 % slower.
+inline unsigned gap_mask(int world_size) noexcept {
+    return world_size == 1 || world_size == 2 ? parse_gap(std::getenv("DS41_GAP_L2PF"), world_size == 1) : 0u;
+}
 inline constexpr bool gap_on(unsigned mask, unsigned bit, int M) noexcept {
     return (mask & bit) != 0u && M >= 1 && M <= kGapMaxM;
 }

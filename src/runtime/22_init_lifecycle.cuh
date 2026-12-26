@@ -309,7 +309,7 @@ bool Ds41Tp4Runtime::init(
     aux_stream_used_ = false;
     aux_stream_drain_failed_ = false;
     forward_is_prefill_ = false;
-    gap_l2pf_ = ds41::l2pf_windows::gap_mask(tp_policy_.nvme_offload);
+    gap_l2pf_ = ds41::l2pf_windows::gap_mask(weights_->world_size());
     if (!check_cuda(cudaEventCreateWithFlags(&ev_moe_in_ready_, cudaEventDisableTiming), "ev_moe_in_ready", err_out) ||
         !check_cuda(cudaEventCreateWithFlags(&ev_shared_done_, cudaEventDisableTiming), "ev_shared_done", err_out) ||
         !check_cuda(cudaEventCreateWithFlags(&ev_l2pf_trigger_, cudaEventDisableTiming), "ev_l2pf_trigger", err_out) ||
