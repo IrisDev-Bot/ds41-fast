@@ -1025,11 +1025,12 @@ inline double drafter_ms(int world_size, int k) noexcept {
 }
 
 // DS41_EDIT_COPY: 0 = off, 1 = on, 2 to 15 = on with at most this many tokens. Read by rank 0, which drafts for all.
+// On by default with two nodes. One node checks at most 8 rows, where it gains too little; three and four are not measured.
 struct Config {
     int max_k = 0;
-    static Config from_env() noexcept {
+    static Config from_env(int world_size) noexcept {
         const char* v = std::getenv("DS41_EDIT_COPY");
-        if (!v || !*v) return {};
+        if (!v || !*v) return {world_size == 2 ? kv_layout::kMaxCopyK : 0};
         char* end = nullptr;
         const long k = std::strtol(v, &end, 10);
         if (*end != '\0' || k <= 0) return {};
