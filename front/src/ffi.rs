@@ -4,7 +4,7 @@ use crate::tokenizer1214::BpeTokenizer1214;
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::sync::{Arc, OnceLock};
 
-pub const DS41_ABI_VERSION: u32 = 3;
+pub const DS41_ABI_VERSION: u32 = 4;
 
 /// `library`: its ABI version, if it got far enough to report one.
 pub fn abi_mismatch(library: Option<u32>) -> String {

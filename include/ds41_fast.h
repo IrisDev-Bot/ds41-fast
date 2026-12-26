@@ -12,7 +12,9 @@ extern "C" {
 // 3 (v0.8.0): finish reason 4, image references, early tokens, idle tick, stream slack. Raise it in
 // every release that changes a struct, a symbol or the meaning of a value, so that ds41-serve and a
 // library of different releases refuse each other instead of running with features missing.
-#define DS41_ABI_VERSION 3u
+// 4 (v0.20.0): up to 128 images and 26,214 image tokens per request, DS41_IMAGE_SKIPPED also if other images are missing,
+// ds41_engine_set_tokenizer, grammars without the request flag and the capability bit of v0.19.0.
+#define DS41_ABI_VERSION 4u
 
 // Capability bits negotiated at startup
 #define DS41_CAP_LOSSLESS_0ULP     (1ULL << 0)
