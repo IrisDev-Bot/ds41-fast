@@ -896,6 +896,8 @@ void test_promotion_stream_joins() {
     for (const char* reset : {"tp2_promo_in_wait_           = 0;", "tp2_engram_in_wait_          = 0;"}) {
         CHECK(init.find(reset, offload) < init.find("return ", offload));
     }
+    // This version of the held copies can lose one, so no setting turns them on.
+    CHECK(init.find("    tp2_promo_in_wait_ = 0;") != std::string::npos && init.find("getenv(\"DS41_TP2_PROMO_IN_WAIT") == std::string::npos);
     const size_t quiesce = moe.find("bool Ds41Tp4Runtime::tp2_quiesce_decode(");
     CHECK(moe.find("if (!tp2_finish_broken_pass(err_out)) return false;", quiesce) < moe.find("load_req_seq_acquire()", quiesce));
     CHECK(init.find("(tp2_promo_late_ || tp2_cold_beside_) &&") != std::string::npos);
