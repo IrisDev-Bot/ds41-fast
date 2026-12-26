@@ -11,6 +11,7 @@ Measured at 2,200&nbsp;MHz, each change alone, so do not add them up. All are on
 **One Spark**
 
 - **Large matrices kept once, packed (`DS41_DENSE_ONE_COPY`):** a step takes 2.2% less time on prose and about 1.5% on code. Two Sparks: 1.1 to 1.6% on prose, and the first token of prompts from 32K comes about 1% later.
+- **Faster memory reads (`DS41_PAGE_KINDS`):** 2.7 to 2.9% less time per step on prose, 1.4 to 1.6% on code. The start takes 5 to 11&nbsp;s longer. Two Sparks: about 3% on both.
 - **Better reads from the SSD (`DS41_OFFLOAD_ALIGNED_READS`):** a step takes 1.5% less time on prose, 3% on code and with four chats. Two Sparks: about 0.7% on prose and 0.9% on code.
 - **Better plan for drafts (`DS41_SAMPLED_STREAM_PLAN`):** prose +2.0% with a temperature above 0. Two Sparks: +1.5%.
 - **Work that starts earlier (`DS41_ATTN_L2PF_LATE_JOIN`, `DS41_OFFLOAD_ROUTER_PRED_FIRST`):** 1.0% and 0.6% less time per step on prose.
@@ -21,7 +22,6 @@ Measured at 2,200&nbsp;MHz, each change alone, so do not add them up. All are on
 **Two Sparks**
 
 - **Longer and copied drafts (`DS41_GREEDY_LONG_DRAFTS`, `DS41_EDIT_COPY`):** structured text, edits and agents +5.0% at temperature 0, code +4.6%. Prose does not change.
-- **Faster memory reads (`DS41_PAGE_KINDS`):** about 3% less time per step on prose and code. The start takes 5 to 9&nbsp;s longer.
 - **Weights loaded while the Sparks exchange data (`DS41_GAP_L2PF`):** 1.3% less time per step on prose.
 - **First token** 5% sooner with prompts of 1.5K to 11K tokens.
 - **Pictures over the cable (`DS41_TP2_VISION_ROCE`):** running answers wait less for a new picture when `DS41_PEERS` is a slow network.
