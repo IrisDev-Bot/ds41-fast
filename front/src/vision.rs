@@ -276,6 +276,19 @@ pub fn reserve_kept(need: usize) -> Result<VisionHostReservation, String> {
     }
 }
 
+impl VisionHostReservation {
+    /// Changes the size of a `reserve_kept`. Less always works, and nobody else gets the room in between.
+    pub fn resize_kept(mut self, bytes: usize) -> Result<Self, String> {
+        if bytes > self.bytes {
+            std::mem::forget(reserve_kept(bytes - self.bytes)?); // part of this one now
+        } else {
+            self.counter.fetch_sub(self.bytes - bytes, Ordering::AcqRel);
+        }
+        self.bytes = bytes;
+        Ok(self)
+    }
+}
+
 /// Counts bytes that a waiting request holds already, also above the limit. New ones are refused until there is room again.
 pub fn count_kept(bytes: usize) -> VisionHostReservation {
     KEPT_FILE_BYTES.fetch_add(bytes, Ordering::AcqRel);

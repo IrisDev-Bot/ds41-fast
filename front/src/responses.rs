@@ -1326,13 +1326,12 @@ fn create<B: EngineBackend>(
     // other copies go now; only the store needs the input and the history.
     let mut items = std::mem::take(&mut request.input);
     drop(request);
-    drop(kept_fields);
     if !envelope.store {
         items = Vec::new();
         history = History::default();
     }
     // Held until the end: the last event has the envelope, too.
-    let _kept_envelope = vision::reserve_kept(above_free_part(envelope.kept_bytes(&out.custom_tools)))
+    let _kept_envelope = kept_fields.resize_kept(above_free_part(envelope.kept_bytes(&out.custom_tools)))
         .map_err(|e| error("503 Service Unavailable", "server_error", None, None, &e))?;
     let mut stream = match backend.submit_request_full_cancellable(
         &params,

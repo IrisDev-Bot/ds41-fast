@@ -12498,7 +12498,11 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         for (bytes, answer) in [(200 << 10, "HTTP/1.1 200 "), (300 << 10, "HTTP/1.1 503 ")] {
             assert!(http("POST", "", &tools(bytes), &|| false).starts_with(answer));
         }
-        drop(others);
+        // Less than now always fits, more only while there is room.
+        let others = others.resize_kept(128 * MIB).unwrap();
+        assert_eq!(vision::kept_file_bytes(), 128 * MIB);
+        let others = others.resize_kept(256 * MIB).unwrap();
+        assert!(others.resize_kept(256 * MIB + 1).is_err());
         assert_eq!(vision::kept_file_bytes(), 0);
 
         // An error of the engine: no place for the image in the prompt.
