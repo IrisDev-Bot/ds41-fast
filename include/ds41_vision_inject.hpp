@@ -41,8 +41,9 @@ inline constexpr uint32_t kVisionAlignerInDim    = kVisionHidden * kVisionDownsa
 inline constexpr uint32_t kVisionMaxTokens       = 1024u;
 inline constexpr uint32_t kVisionMaxVitDim       = kVisionMaxTokens * kVisionDownsampleRatio; // 3072 (covers 1x16384..16384x1)
 inline constexpr uint32_t kVisionMaxPatches      = 16384u; // actual max over all span<=1024 grids is 9189 (3x3063)
-inline constexpr uint32_t kVisionMaxImagesPerReq = 32u;
+inline constexpr uint32_t kVisionMaxImagesPerReq = 32u;    // images whose rows come with the submit
 inline constexpr uint32_t kVisionMaxTokensPerReq = 16384u; // matches kVisionRoceMaxRows (160 MiB BF16 <= 256 MiB slab cap)
+inline constexpr uint32_t kVisionMaxImagesPerSource = 1024u; // ds41_engine_submit_image_source: the rows come chunk by chunk
 inline constexpr uint64_t kVisionMaxOutstandingSlabBytes = 256ULL * 1024ULL * 1024ULL; // 256 MiB aggregate VL slab cap
 inline constexpr uint32_t kVisionMinPixels       = 295936u; // 544 * 544
 inline constexpr uint32_t kVisionTextHidden      = static_cast<uint32_t>(ds41::kHiddenSize); // 5120
@@ -167,13 +168,15 @@ struct ImageSpanMeta {
     uint32_t span_len   = 0u;
 };
 
-// Fail-closed validation of all image spans against prompt_tokens.
+// Fail-closed validation of all image spans against prompt_tokens. `from_source`: the rows come chunk by chunk, so the
+// prompt length limits the image tokens.
 inline bool validate_vl_image_spans(
     const int32_t* prompt_tokens,
     size_t prompt_len,
     const ImageSpanMeta* spans,
     size_t num_spans,
-    std::string* err_out = nullptr
+    std::string* err_out = nullptr,
+    bool from_source = false
 ) {
     if (num_spans == 0u) return true;
     if (!prompt_tokens || !spans) {
@@ -182,8 +185,9 @@ inline bool validate_vl_image_spans(
     }
     uint64_t prev_end = 0ULL;
     uint64_t total_span_tokens = 0ULL;
-    if (num_spans > kVisionMaxImagesPerReq) {
-        if (err_out) *err_out = "too many image spans in request";
+    const uint32_t max_images = from_source ? kVisionMaxImagesPerSource : kVisionMaxImagesPerReq;
+    if (num_spans > max_images) {
+        if (err_out) *err_out = "too many image spans in request (max " + std::to_string(max_images) + ")";
         return false;
     }
     for (size_t i = 0u; i < num_spans; ++i) {
@@ -206,7 +210,7 @@ inline bool validate_vl_image_spans(
             return false;
         }
         total_span_tokens += static_cast<uint64_t>(exp_len);
-        if (total_span_tokens > kVisionMaxTokensPerReq) {
+        if (!from_source && total_span_tokens > kVisionMaxTokensPerReq) {
             if (err_out) *err_out = "total image span tokens exceeds per-request limit (16384)";
             return false;
         }

@@ -455,6 +455,7 @@ struct ds41_engine_t {
     bool                            has_all_bias_vl = false;
     bool                            vision_offload_lazy = false;
     uint64_t                        vision_refused_need_mib = 0u; // MemAvailable that the last refused image needed
+    ImageNeed                       image_submit_need; // of the request that ds41_engine_submit_image_source() admits right now
     uint32_t                        vision_idle_unload_sec = ds41::vision_offload::kDefaultIdleUnloadSec;
     std::chrono::steady_clock::time_point vision_last_used_tp{};
     bool                            vision_has_last_used = false;

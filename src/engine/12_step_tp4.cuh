@@ -135,7 +135,7 @@ ds41_status_t finish_request_tp4_locked(ds41_engine_t* engine, uint64_t id) {
     // Numerical faults may come from state adopted from a parked donor; drop the donor and every parked
     // slot that shares pages with it, so a retry prefills cold. Grammar callback errors/dead-ends never implicate cached numerical KV state.
     const bool numerical_fault =
-        it->second.faulted() && it->second.fault != ds41::numeric_guard::Fault::kGrammar;
+        it->second.faulted() && ds41::numeric_guard::is_numerical(it->second.fault);
     const int32_t suspect_donor =
         (numerical_fault && it->second.share_link.donor_slot >= 0 &&
          engine->parked_mgr.is_parked(it->second.share_link.donor_slot) &&
@@ -762,7 +762,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         auto it = engine->reqs.find(id);
         if (it == engine->reqs.end()) continue;
         auto& r = it->second;
-        if (prefill_waiting(r)) {
+        if (prefill_waiting(r) && !waits_for_image_memory(r)) {
             pf_q.push_back(prefill_queue_item(id, r));
             ++r.prefill_wait_turns;
         }
@@ -856,11 +856,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                          static_cast<unsigned long long>(request_id), r.slot_id, r.prefill_done);
         }
         // Release per-request vision embedding slab immediately once prefill passes last image token!
-        if (r.has_vision && !r.vis_positions.empty() &&
-            static_cast<uint32_t>(r.prefill_done) > r.vis_positions.back()) {
-            r.vis_embeds.reset();
-            r.vis_positions.clear();
-        }
+        r.drop_passed_images();
         if (is_cold_first_chunk) {
             engine->metrics.prefix_cache_misses++;
         }
@@ -1197,7 +1193,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 const auto to   = std::lower_bound(from, r.vis_positions.end(), static_cast<uint32_t>(hi));
                 if (from == to) return d;
                 const size_t first = static_cast<size_t>(from - r.vis_positions.begin());
-                d.d_embeds_bf16  = static_cast<const uint8_t*>(r.vis_embeds.ptr) + first * ds41::kHiddenSize * sizeof(uint16_t);
+                d.d_embeds_bf16  = static_cast<const uint8_t*>(r.vis_embeds.ptr) +
+                    (first - r.vis_first_row) * ds41::kHiddenSize * sizeof(uint16_t);
                 d.h_positions    = r.vis_positions.data() + first;
                 d.num_embeds     = static_cast<uint32_t>(to - from);
                 d.placeholder_id = ds41::vision::kVisionPlaceholderId;
@@ -1233,6 +1230,12 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 const ds41_status_t sst = start_pass(chunks);
                 if (sst != DS41_OK) return sst;
                 continue;
+            }
+
+            if (r.image_source) {
+                const ds41_status_t ist = load_chunk_images_locked(engine, sl.request_id, r, r.prefill_done, r.prefill_done + chunk);
+                if (ist != DS41_OK) return ist;
+                if (r.faulted() || waits_for_image_memory(r)) continue; // the next step ends it, or it is tried again later
             }
 
             // Opt-in TP4 Paired 32K W1/W3 (DS41_PREFILL_PAIRED_32K_W1W3=1, default OFF):

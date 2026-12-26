@@ -11,6 +11,7 @@
 #include "ds41_vision_job.hpp"
 #include "ds41_vision_tp.hpp"
 #include "ds41_prefix_image.hpp"
+#include "ds41_image_window.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -40,6 +41,9 @@ struct MockReq {
     ds41::CedKvStateMachine kv;
     ds41::SkeletonSamIndex sam;
     ds41::grammar::GrammarController grammar;
+    std::unique_ptr<ds41::image_window::Source> image_source; // ds41_engine_submit_image_source()
+    ds41::prefix_image::Marks images;
+    ds41::numeric_guard::Fault image_fault = ds41::numeric_guard::Fault::kNone;
 };
 
 struct MockPrefixEntry {
@@ -137,7 +141,8 @@ static ds41_status_t mock_submit(ds41_engine_t* engine, const ds41_req_params_t*
                                  const int32_t* prompt_tokens, size_t prompt_len,
                                  ds41_image_ref_t* images, size_t num_images,
                                  const ds41_submit_opts_t* opts = nullptr,
-                                 uint32_t* out_cached_tokens = nullptr);
+                                 uint32_t* out_cached_tokens = nullptr,
+                                 std::unique_ptr<ds41::image_window::Source>* source = nullptr);
 
 extern "C" {
 
@@ -366,11 +371,29 @@ ds41_status_t ds41_engine_prompt_logprobs_ex(
 
 } // extern "C"
 
+// Stands in for the rows of one image: checks cached features, writes those of an encoded image.
+static bool mock_encode(ds41_image_ref_t& im) {
+    ds41::prefix_image::SourceId id{};
+    std::memcpy(id.data(), im.source_id, id.size());
+    const size_t elems = mock_feature_elems(im);
+    if (im.features_bf16) {
+        for (size_t k = 0u; k < elems; ++k) {
+            if (im.features_bf16[k] != mock_feature(id, k)) return false;
+        }
+        im.result = DS41_IMAGE_CACHED;
+        return true;
+    }
+    for (size_t k = 0u; im.features_out && k < elems; ++k) im.features_out[k] = mock_feature(id, k);
+    im.result = DS41_IMAGE_ENCODED;
+    return true;
+}
+
 static ds41_status_t mock_submit(ds41_engine_t* engine, const ds41_req_params_t* params,
                                  const int32_t* prompt_tokens, size_t prompt_len,
                                  ds41_image_ref_t* images, size_t num_images,
                                  const ds41_submit_opts_t* opts,
-                                 uint32_t* out_cached_tokens) {
+                                 uint32_t* out_cached_tokens,
+                                 std::unique_ptr<ds41::image_window::Source>* source) {
     if (out_cached_tokens) *out_cached_tokens = 0u;
     if (!engine || !params || (!prompt_tokens && prompt_len > 0)) return DS41_ERR_INVALID_ARG;
     if (opts) {
@@ -437,22 +460,23 @@ static ds41_status_t mock_submit(ds41_engine_t* engine, const ds41_req_params_t*
         bool have_data = true;
         for (size_t i = 0u; i < num_images; ++i) {
             auto& im = images[i];
-            const size_t elems = mock_feature_elems(im);
             im.result = 0u;
             if (static_cast<size_t>(marks[i].end()) <= lcp) {
                 im.result = DS41_IMAGE_SKIPPED;
-            } else if (im.features_bf16) {
-                for (size_t k = 0u; k < elems; ++k) {
-                    if (im.features_bf16[k] != mock_feature(marks[i].id, k)) return DS41_ERR_INVALID_ARG;
-                }
-                im.result = DS41_IMAGE_CACHED;
-            } else if (im.patches_f32) {
-                for (size_t k = 0u; im.features_out && k < elems; ++k) im.features_out[k] = mock_feature(marks[i].id, k);
-                im.result = DS41_IMAGE_ENCODED;
+            } else if (source) {
+                im.result = DS41_IMAGE_LATER;
+            } else if (im.features_bf16 || im.patches_f32) {
+                if (!mock_encode(im)) return DS41_ERR_INVALID_ARG;
             } else {
                 im.result = DS41_IMAGE_NEEDED;
                 have_data = false;
             }
+        }
+        if (source && num_images > 0u && images[num_images - 1u].result == DS41_IMAGE_LATER) {
+            if (!*source) return DS41_ERR_OOM_FLOOR;
+            (*source)->describe(images, num_images);
+            r.image_source = std::move(*source);
+            r.images = marks;
         }
         if (!have_data) return DS41_ERR_IMAGE_DATA;
         for (size_t i = 0u; engine->vision_units.active() && i < num_images; ++i) {
@@ -504,6 +528,31 @@ static ds41_status_t mock_submit(ds41_engine_t* engine, const ds41_req_params_t*
     engine->reqs.emplace(params->request_id, std::move(r));
     engine->metrics.active_slots = static_cast<uint32_t>(engine->reqs.size());
     return DS41_OK;
+}
+
+static ds41_status_t mock_submit_images(ds41_engine_t* engine, const ds41_req_params_t* params,
+                                        const int32_t* prompt_tokens, size_t prompt_len,
+                                        ds41_image_ref_t* images, size_t num_images,
+                                        const ds41_submit_opts_t* opts, uint32_t* out_cached_tokens,
+                                        std::unique_ptr<ds41::image_window::Source>* source) {
+    try {
+        if (!engine || !params || !prompt_tokens || !images) return DS41_ERR_INVALID_ARG;
+        if (!engine->cfg.enable_vision) return DS41_ERR_INVALID_ARG;
+        std::vector<ds41::vision::ImageSpanMeta> spans(num_images);
+        for (size_t i = 0u; i < num_images; ++i) {
+            spans[i] = {images[i].n_vit_h, images[i].n_vit_w, images[i].n_llm_h,
+                        images[i].n_llm_w, images[i].span_start, images[i].span_len};
+        }
+        if (!ds41::vision::validate_vl_image_spans(prompt_tokens, prompt_len, spans.data(), spans.size(), nullptr,
+                                                   /*from_source=*/source != nullptr)) {
+            return DS41_ERR_INVALID_ARG;
+        }
+        return mock_submit(engine, params, prompt_tokens, prompt_len, images, num_images, opts, out_cached_tokens, source);
+    } catch (const std::bad_alloc&) {
+        return DS41_ERR_OOM_FLOOR;
+    } catch (...) {
+        return DS41_ERR_INTERNAL;
+    }
 }
 
 extern "C" {
@@ -563,26 +612,27 @@ ds41_status_t ds41_engine_submit_images_ex(
     const ds41_submit_opts_t* opts,
     uint32_t* out_cached_tokens
 ) {
-    try {
-        if (num_images == 0u) {
-            return ds41_engine_submit_ex(engine, params, prompt_tokens, prompt_len, opts, out_cached_tokens);
-        }
-        if (!engine || !params || !prompt_tokens || !images) return DS41_ERR_INVALID_ARG;
-        if (!engine->cfg.enable_vision) return DS41_ERR_INVALID_ARG;
-        std::vector<ds41::vision::ImageSpanMeta> spans(num_images);
-        for (size_t i = 0u; i < num_images; ++i) {
-            spans[i] = {images[i].n_vit_h, images[i].n_vit_w, images[i].n_llm_h,
-                        images[i].n_llm_w, images[i].span_start, images[i].span_len};
-        }
-        if (!ds41::vision::validate_vl_image_spans(prompt_tokens, prompt_len, spans.data(), spans.size())) {
-            return DS41_ERR_INVALID_ARG;
-        }
-        return mock_submit(engine, params, prompt_tokens, prompt_len, images, num_images, opts, out_cached_tokens);
-    } catch (const std::bad_alloc&) {
-        return DS41_ERR_OOM_FLOOR;
-    } catch (...) {
-        return DS41_ERR_INTERNAL;
+    if (num_images == 0u) {
+        return ds41_engine_submit_ex(engine, params, prompt_tokens, prompt_len, opts, out_cached_tokens);
     }
+    return mock_submit_images(engine, params, prompt_tokens, prompt_len, images, num_images, opts, out_cached_tokens, nullptr);
+}
+
+ds41_status_t ds41_engine_submit_image_source(
+    ds41_engine_t* engine,
+    const ds41_req_params_t* params,
+    const int32_t* prompt_tokens,
+    size_t prompt_len,
+    ds41_image_ref_t* images,
+    size_t num_images,
+    const ds41_submit_opts_t* opts,
+    uint32_t* out_cached_tokens,
+    const ds41_image_source_t* source
+) {
+    if (!source || !source->open || !source->close || !source->release) return DS41_ERR_INVALID_ARG;
+    auto owned = std::make_unique<ds41::image_window::Source>(*source);
+    if (num_images == 0u) return DS41_ERR_INVALID_ARG;
+    return mock_submit_images(engine, params, prompt_tokens, prompt_len, images, num_images, opts, out_cached_tokens, &owned);
 }
 
 ds41_status_t ds41_engine_vision_begin(ds41_engine_t* engine, const ds41_vision_job_req_t* req, uint64_t* out_job) {
@@ -706,6 +756,20 @@ ds41_status_t ds41_engine_step_early(
     for (const auto& sl : pf_plan) {
         auto& r = engine->reqs.at(sl.request_id);
         r.stepped = true;
+        if (r.image_source) {
+            const int32_t hi = r.prefill_done + sl.chunk_tokens;
+            const ds41_status_t ist = r.image_source->read(
+                ds41::image_window::window(r.images, r.prefill_done, hi), engine->cfg.world_size,
+                [](ds41_image_ref_t* images, size_t n, size_t) {
+                    return std::all_of(images, images + n, mock_encode) ? DS41_OK : DS41_ERR_INVALID_ARG;
+                });
+            if (ist != DS41_OK) {
+                r.image_fault = ist == DS41_ERR_OOM_FLOOR ? ds41::numeric_guard::Fault::kImageMemory
+                                                          : ds41::numeric_guard::Fault::kImage;
+                continue;
+            }
+            if (hi >= r.images.back().end()) r.image_source.reset();
+        }
         for (int32_t i = 0; i < sl.chunk_tokens; ++i) {
             int32_t tok = r.prompt[r.prefill_done++];
             r.kv.append_token(tok, static_cast<uint64_t>(tok) * 2654435761ULL);
@@ -738,6 +802,10 @@ ds41_status_t ds41_engine_step_early(
     for (const auto& [id, r] : engine->reqs) {
         if (r.cancelled && *out_count < max_out_tokens) {
             out_tokens[(*out_count)++] = {id, ds41::kEosTokenId, 1, 3, 0, 0};
+            finished_ids.push_back(id);
+        } else if (r.image_fault != ds41::numeric_guard::Fault::kNone && *out_count < max_out_tokens) {
+            out_tokens[(*out_count)++] = {id, ds41::kEosTokenId, 1, ds41::numeric_guard::kFinishReasonFault, 0,
+                                          static_cast<uint8_t>(r.image_fault)};
             finished_ids.push_back(id);
         }
     }
