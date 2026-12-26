@@ -12235,16 +12235,19 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             verify.admit(verify.source_id(&raw), images_grid, if i < 76 { vision_cache::FeatureBuf::zeroed(184 * 5120) } else { None });
         }
         // `submit` as the engine does it, with the first images in the prefix: `prefixes` for one attempt after the other.
+        let submits = std::cell::Cell::new(0);
         let compare_shrinking = |ids: &[usize], prefixes: &[usize], encode: Option<&mut vision::EncodeFn>| {
             let images: Vec<_> = ids.iter().map(|&i| image(&verify, i)).collect();
             let cached: Vec<_> = images.iter().map(|i| i.features.is_some()).collect();
             let mut attempts = prefixes.iter().chain(std::iter::repeat(prefixes.last().unwrap()));
+            submits.set(0);
             vision::submit_resolving_with(&verify, vec![0], images, None, &|| false, encode, |p, mut imgs| {
                 let prefix = *attempts.next().unwrap();
+                submits.set(submits.get() + 1);
                 let mut rc = ffi::DS41_OK;
                 for (i, img) in imgs.iter_mut().enumerate() {
                     let r = img.ffi_ref(true);
-                    img.result = ffi::DS41_IMAGE_SKIPPED;
+                    img.result = if i < prefix { ffi::DS41_IMAGE_SKIPPED } else { 0 };
                     if i >= prefix && r.patches_f32.is_null() && r.features_bf16.is_null() {
                         img.result = ffi::DS41_IMAGE_NEEDED;
                         rc = ffi::DS41_ERR_IMAGE_DATA;
@@ -12274,7 +12277,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         let ids: Vec<_> = std::iter::once(300).chain(0..75).collect();
         let known = vision::parse_data_image_url(&tagged_png_url("many-300")).unwrap();
         verify.admit(verify.source_id(&known), images_grid, None);
-        assert_eq!(compare_shrinking(&ids, &[1, 0], Some(&mut encode)), Ok(()));
+        assert_eq!((compare_shrinking(&ids, &[1, 0], Some(&mut encode)), submits.get()), (Ok(()), 3));
     }
 
     /// Many requests that wait, each with the file of an image that the server has seen before or with an input that
@@ -12574,11 +12577,96 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         let rc = vision::submit_resolving(&cache, vec![0], images, |p, mut imgs| {
             let have = imgs.iter().filter(|i| !i.patches_f32.is_empty()).count();
             decoded.push(have);
-            imgs.iter_mut().for_each(|i| i.result = ffi::DS41_IMAGE_SKIPPED);
+            imgs.iter_mut().for_each(|i| i.result = if i.patches_f32.is_empty() { ffi::DS41_IMAGE_SKIPPED } else { 0 });
             if have < 5 { imgs[75 - have].result = ffi::DS41_IMAGE_NEEDED; }
             (if have < 5 { ffi::DS41_ERR_IMAGE_DATA } else { ffi::DS41_OK }, (), p, imgs)
         });
         assert_eq!((rc, decoded), (Ok(()), vec![0, 1, 2, 3, 4, 5]));
+    }
+
+    /// The reused prefix holds 75 images that the server no longer knows, so they were decoded. They give their memory to the
+    /// new one instead of a 400, with and without encoder jobs. If the engine then does not use the prefix, the client is asked to
+    /// try again. While there is room for all, they keep their pixels.
+    #[test]
+    fn decoded_images_in_the_prefix_make_room_for_new_ones() {
+        if std::env::var_os("OWN_TEST_PROCESS").is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::decoded_images_in_the_prefix_make_room_for_new_ones"])
+                .env("OWN_TEST_PROCESS", "1") // it needs the whole budget
+                .output().unwrap();
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let cache = vision_cache::FeatureCache::new(0, 0, false, Box::new(|| None));
+        cache.activate(b"w");
+        let tall = vision::decode_base64(&png_base64(1, 2, &[0, 255, 0, 0, 0, 0, 255, 0])).unwrap();
+        // `prefixes`: how many images the reused prefix holds in each attempt, as the engine sees it.
+        let run = |n: usize, encode: Option<&mut vision::EncodeFn>, prefixes: [usize; 3], name: &str| {
+            let images: Vec<_> = (0..n).map(|i| {
+                let raw = vision::parse_data_image_url(&tagged_png_url(&format!("{name}-{i}"))).unwrap();
+                vision::resolve_image(if name == "tall" && i == 2 { tall.clone() } else { raw }, &cache).unwrap()
+            }).collect();
+            assert_eq!(images.iter().filter(|i| i.patches_f32.is_empty()).count(), 1, "the last one waits as a file");
+            let mut attempts = prefixes.iter();
+            vision::submit_resolving_with(&cache, vec![0], images, None, &|| false, encode, |p, mut imgs| {
+                let prefix = *attempts.next().unwrap();
+                let mut rc = ffi::DS41_OK;
+                for (i, img) in imgs.iter_mut().enumerate() {
+                    let r = img.ffi_ref(false);
+                    img.result = if i < prefix { ffi::DS41_IMAGE_SKIPPED } else { 0 };
+                    if i >= prefix && r.patches_f32.is_null() && r.features_bf16.is_null() {
+                        img.result = ffi::DS41_IMAGE_NEEDED;
+                        rc = ffi::DS41_ERR_IMAGE_DATA;
+                    }
+                }
+                (rc, (), p, imgs)
+            })
+        };
+        let jobs = std::cell::Cell::new(0);
+        let mut encode = |input: vision::EncodeInput| {
+            drop(input);
+            jobs.set(jobs.get() + 1);
+            vision_cache::FeatureBuf::zeroed(184 * 5120).ok_or(vision::SubmitResolveError::Engine(ffi::DS41_ERR_OOM_FLOOR))
+        };
+        assert_eq!(run(76, None, [75, 75, 75], "a"), Ok(()));
+        assert_eq!((run(76, Some(&mut encode), [75, 75, 75], "b"), jobs.take()), (Ok(()), 1));
+        // The job of image 75 makes room for the last one, so the others are still there when the engine wants them all.
+        assert_eq!((run(76, Some(&mut encode), [74, 0, 0], "e"), jobs.take()), (Ok(()), 76));
+        // The prefix shrinks by one image after another one gave its pixels: that was the first one, so nothing is missing.
+        assert_eq!(run(76, None, [75, 74, 74], "f"), Ok(()));
+        assert_eq!((run(76, Some(&mut encode), [75, 74, 74], "g"), jobs.take()), (Ok(()), 2));
+        // Without the prefix they never fit, so it is the same 400 as for 76 new ones.
+        assert!(matches!(run(76, None, [75, 0, 0], "h"), Err(vision::SubmitResolveError::Engine(rc)) if vision::never_fit_text(rc).is_some()));
+        // Three images: the engine asks for the third, which waits as a file, and then for all. They are there while there is room.
+        let raw = vision::parse_data_image_url(&tagged_png_url("c-2")).unwrap();
+        cache.admit(cache.source_id(&raw), vision_cache::Grid { n_vit_h: 39, n_vit_w: 39, n_llm_h: 13, n_llm_w: 13, span_tokens: 184 }, None);
+        assert_eq!(run(3, None, [2, 0, 0], "c"), Ok(()));
+        // The same with other requests that leave room for two images only: the first one is given back for the third.
+        let raw = vision::parse_data_image_url(&tagged_png_url("d-2")).unwrap();
+        cache.admit(cache.source_id(&raw), vision_cache::Grid { n_vit_h: 39, n_vit_w: 39, n_llm_h: 13, n_llm_w: 13, span_tokens: 184 }, None);
+        let others = vision::VisionHostReservation::try_reserve(vision::MAX_OUTSTANDING_VISION_HOST_BYTES - 2 * 39 * 39 * 588 * 4).unwrap();
+        let gone = run(3, None, [2, 0, 0], "d");
+        // With encoder jobs only the one of the third image runs: the second one still has its pixels, but the first can not come back.
+        let raw = vision::parse_data_image_url(&tagged_png_url("j-2")).unwrap();
+        cache.admit(cache.source_id(&raw), vision_cache::Grid { n_vit_h: 39, n_vit_w: 39, n_llm_h: 13, n_llm_w: 13, span_tokens: 184 }, None);
+        assert_eq!((run(3, Some(&mut encode), [2, 0, 0], "j"), jobs.take()), (gone, 1));
+        let Err(vision::SubmitResolveError::Engine(rc)) = gone else { panic!("{gone:?}") };
+        let chat = submit_error_openai(rc, &parse_anthropic_req_params(&parse_json("{}").unwrap(), 503).unwrap(), 1);
+        assert!(chat.starts_with("HTTP/1.1 503 Service Unavailable") && chat.contains("try again in a minute"), "{chat}");
+        let messages = submit_error_anthropic(rc);
+        assert!(messages.starts_with("HTTP/1.1 529 Overloaded") && messages.contains("try again in a minute"), "{messages}");
+        drop(others);
+        // Only as many as needed: the third one is larger than each of the others, but with the free memory one of them is enough.
+        let p = vision::prepare_image_from_bytes(&tall).unwrap();
+        let g = vision_cache::Grid { n_vit_h: p.n_vit_h, n_vit_w: p.n_vit_w, n_llm_h: p.n_llm_h, n_llm_w: p.n_llm_w, span_tokens: p.span_tokens };
+        drop(p);
+        let (small, large) = (39 * 39 * 588 * 4, (g.n_vit_h * g.n_vit_w) as usize * 588 * 4);
+        assert!(large > small && large < 2 * small);
+        cache.admit(cache.source_id(&tall), g, None);
+        let others = vision::VisionHostReservation::try_reserve(vision::MAX_OUTSTANDING_VISION_HOST_BYTES - small - large).unwrap();
+        assert_eq!(run(3, None, [2, 1, 1], "tall"), Ok(()));
+        drop(others);
+        assert_eq!(vision::outstanding_vision_host_bytes(), 0);
     }
 
     #[test]

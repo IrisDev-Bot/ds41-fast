@@ -29,6 +29,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 
 namespace ds41::c1 {
 
@@ -289,6 +290,12 @@ struct TreeCostV2Config {
         estimated.k8_unlocked = cfg.k8_unlocked;
         estimated.scale_defaults(scale);
         cfg.scale_defaults(cfg.stream_prices ? tp3_cost::scale_at(cfg.offload_prices(), cfg.offload_prices().init_p_cold) : scale);
+        if (world == 3) {
+            const auto& t = tp3_cost::kThreeRankStream;
+            std::copy(std::begin(t.step_ms), std::end(t.step_ms), cfg.step_ms);
+            cfg.sibling_ms = t.sibling_ms;
+            cfg.cont_ms    = t.cont_ms;
+        }
         cfg.enabled         = default_on(std::getenv("DS41_C1_TREE_COST_V2"));
         cfg.closed_loop     = parse_bool("DS41_C1_TREE_V2_CLOSED_LOOP", true);
         cfg.bias_correct    = parse_bool("DS41_C1_TREE_V2_BIAS_CORRECT", true);

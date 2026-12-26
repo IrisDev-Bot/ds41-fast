@@ -15,6 +15,7 @@ Measured at 2,200&nbsp;MHz, each change alone, so do not add them up. All are on
 - **Better plan for drafts (`DS41_SAMPLED_STREAM_PLAN`):** prose +2.0% with a temperature above 0. Two Sparks: +1.5%.
 - **Work that starts earlier (`DS41_ATTN_L2PF_LATE_JOIN`, `DS41_OFFLOAD_ROUTER_PRED_FIRST`):** 1.0% and 0.6% less time per step on prose.
 - **Weights read ahead (`DS41_TP2_STREAM_L2PF`, `DS41_GAP_L2PF`):** 0.7% less time per step on prose. Two Sparks: 0.5% from the first of them.
+- **No work behind the end of an answer:** about 155&nbsp;ms less per answer, 5% of a short tool call. Two Sparks: 25&nbsp;ms, 3%.
 - **Lighter drafts (`DS41_DRAFT_VOCAB`):** English prose takes about 1% less time per step on one and two Sparks.
 
 **Two Sparks**
@@ -25,12 +26,12 @@ Measured at 2,200&nbsp;MHz, each change alone, so do not add them up. All are on
 - **First token** 5% sooner with prompts of 1.5K to 11K tokens.
 - **One chunk less for some long prompts (`DS41_PREFILL_LONG_ROWS`):** the first token of 17K, 34K and 36.5K new tokens comes 22, 13 and 11% sooner. A request that arrives while such a chunk runs waits up to 0.3&nbsp;s longer on average. [More](docs/one-and-two-sparks-details.md#one-chunk-less).
 - **Pictures over the cable (`DS41_TP2_VISION_ROCE`):** running answers wait less for a new picture when `DS41_PEERS` is a slow network.
-- **No work behind the end of an answer:** 25&nbsp;ms less per answer, 3% of a short tool call.
 
 **Three Sparks**
 
 - **Short next turns (`DS41_PREFIX_MICRO_CONT`):** the first token of a turn with up to about 900 new tokens comes after 0.11 to 0.31 instead of 0.60 to 0.84&nbsp;s. [More](docs/tp3.md#short-next-turns-and-copied-drafts).
 - **Copied drafts (`DS41_EDIT_COPY`):** agents, edits and structured text +3 to +5%, code +2 to +3%. Prose does not change.
+- **Measured step times for the draft planner:** about 1.5% on sampled prose, no measured change at temperature 0. [More](docs/tp3.md#step-times-of-one-request).
 - **JSON schemas (`DS41_JSON_SCHEMA=1`, off by default):** 94 instead of 70 tokens per second at temperature 0 and 88 instead of 66 at 1, for the same answers. That is about 2% less than without a schema. [How it works](docs/tuning.md#ds41_json_schema).
 
 ### Fixed (v0.20.0)

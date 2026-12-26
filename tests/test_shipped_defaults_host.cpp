@@ -696,10 +696,32 @@ void check_long_chunk_settings(const std::vector<Row>& rows) {
     if (ds41::shared_prefill::max_parts(2, nullptr) != 0) fail("DS41_PREFILL_SHARED: kLongChunkSettings has 0 for two nodes");
 }
 
+extern char** environ;
+
+// Step times that the draft planner of one stream starts with. A change at one number of nodes must not reach the others.
+static void check_step_times() {
+    namespace price = ds41::tp3_cost;
+    using Tree = ds41::c1::TreeCostV2Config;
+    std::vector<std::string> names;
+    for (char** e = environ; *e; ++e) {
+        const std::string s = *e;
+        if (s.rfind("DS41_", 0) == 0) names.push_back(s.substr(0, s.find('=')));
+    }
+    for (const auto& name : names) ::unsetenv(name.c_str());
+    const auto digest = [](int world) {
+        return Tree::from_env(world <= 2 ? price::offload_scale_from_env(world) : price::from_env(world), world).digest_u64();
+    };
+    const uint64_t want[] = {0x3b6e60031dad9eccULL, 0x16fcda41d40ab98cULL, 0x6db4e0e01c3631aaULL, 0xa7e8257f75ec951fULL};
+    for (int world = 1; world <= 4; ++world) {
+        if (digest(world) != want[world - 1]) fail("other step times of one stream at " + std::to_string(world) + " nodes");
+    }
+}
+
 int main() {
     const auto rows = table();
     check_long_chunk_settings(rows);
-    check_defaults(rows);
+    check_defaults(rows); // clears the environment
+    check_step_times();
     check_docs(rows);
     check_unlisted_test_switches(rows);
     check_recipe(rows);
