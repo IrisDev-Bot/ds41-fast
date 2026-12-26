@@ -1,8 +1,11 @@
 // Host tests of include/ds41_edit_copy.hpp: what the edit cursor learns, when it says nothing, and that no input breaks it.
 #include "../include/ds41_edit_copy.hpp"
+#include "../include/ds41_fast.h"
 
 #include <algorithm>
 #include <cstdio>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <random>
 #include <string>
@@ -336,7 +339,17 @@ static void test_random(uint32_t seed) { // pieces of earlier text with random c
     }
 }
 
+// A server from before ds41_engine_set_tokenizer() gives no tokenizer. Then a request has no cursor and nothing is drafted.
+static void test_without_a_tokenizer() {
+    CHECK(ds41_tokenizer_t{}.encode == nullptr, "an engine without a tokenizer must see none");
+    std::ifstream f("src/engine/14_c_api.cuh");
+    const std::string api((std::istreambuf_iterator<char>(f)), {});
+    const size_t guard = api.find("if (engine->edit_copy_cfg.max_k > 0 && engine->tokenizer.encode != nullptr) {");
+    CHECK(guard != std::string::npos && api.find("make_unique<ds41::edit_copy::EditCopy>") > guard, "the cursor is made without a tokenizer");
+}
+
 int main() {
+    test_without_a_tokenizer();
     test_records(0);
     test_records(3000);
     test_numbered_lines();

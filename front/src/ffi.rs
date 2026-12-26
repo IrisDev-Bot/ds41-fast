@@ -434,12 +434,12 @@ type FnSetTokenizer = unsafe extern "C" fn(*mut c_void, *const Ds41Tokenizer) ->
 /// What the callbacks of `Ds41Tokenizer` read.
 struct TokenizerCtx {
     tokenizer: Arc<BpeTokenizer1214>,
-    texts: Vec<Box<[u8]>>,
+    texts: OnceLock<Vec<Box<[u8]>>>, // filled when an engine asks for the first one
 }
 
 unsafe extern "C" fn tokenizer_token_text(ctx: *const c_void, token: i32, out: *mut *const u8) -> usize {
     let ctx = &*ctx.cast::<TokenizerCtx>();
-    let text = usize::try_from(token).ok().and_then(|i| ctx.texts.get(i)).map_or(&[][..], |t| &t[..]);
+    let text = usize::try_from(token).ok().and_then(|i| ctx.texts.get_or_init(|| ctx.tokenizer.token_texts()).get(i)).map_or(&[][..], |t| &t[..]);
     *out = text.as_ptr();
     text.len()
 }
@@ -1309,13 +1309,11 @@ impl LoadedEngine {
         }
     }
 
-    /// Hands the tokenizer to an engine that drafts from text (DS41_EDIT_COPY). True if the library takes it.
+    /// Hands the tokenizer to the engine, which decides whether it drafts from text (DS41_EDIT_COPY).
+    /// False if the library is older than this call.
     pub fn set_tokenizer(&self, tokenizer: Arc<BpeTokenizer1214>) -> bool {
         let Some(set) = self.fn_set_tokenizer else { return false };
-        let ctx = self.tokenizer.get_or_init(|| {
-            let texts = tokenizer.token_texts();
-            Box::new(TokenizerCtx { tokenizer, texts })
-        });
+        let ctx = self.tokenizer.get_or_init(|| Box::new(TokenizerCtx { tokenizer, texts: OnceLock::new() }));
         let hooks = Ds41Tokenizer {
             ctx: std::ptr::from_ref::<TokenizerCtx>(ctx).cast(),
             token_text: tokenizer_token_text,
@@ -1373,7 +1371,7 @@ mod tests {
     #[test]
     fn encode_leaves_out_half_a_character() {
         let tokenizer = Arc::new(BpeTokenizer1214::builtin_fallback());
-        let ctx = TokenizerCtx { texts: tokenizer.token_texts(), tokenizer };
+        let ctx = TokenizerCtx { tokenizer, texts: OnceLock::new() };
         let ptr = std::ptr::from_ref(&ctx).cast::<c_void>();
         let encode = |text: &[u8], cap: usize| {
             let mut out = vec![0i32; 64];
@@ -1388,5 +1386,36 @@ mod tests {
         let mut text = std::ptr::null();
         assert_eq!(unsafe { tokenizer_token_text(ptr, -1, &mut text) }, 0);
         assert_eq!(unsafe { tokenizer_token_text(ptr, i32::MAX, &mut text) }, 0);
+    }
+
+    /// A front from before this call never makes it, and a library from before it does not have it. Both start.
+    #[test]
+    fn the_tokenizer_call_is_optional_on_both_sides() {
+        let answer = |front_calls: bool, library_knows: bool| {
+            let mut eng = LoadedEngine::load(crate::default_lib_path(), 16).expect("load mock lib");
+            assert!(eng.fn_set_tokenizer.is_some());
+            if !library_knows {
+                eng.fn_set_tokenizer = None;
+            }
+            if front_calls {
+                assert_eq!(eng.set_tokenizer(Arc::new(BpeTokenizer1214::builtin_fallback())), library_knows);
+            }
+            let params = Ds41ReqParams {
+                request_id: 7, seed: 1, temperature: 0.0, top_p: 1.0, top_k: 0,
+                max_tokens: 6, reasoning_effort: 0, thinking_mode: 0,
+            };
+            assert_eq!(eng.submit(&params, &[0, 10, 20, 30]), DS41_OK);
+            let mut buf = [Ds41StepToken::default(); 16];
+            let mut tokens = Vec::new();
+            for _ in 0..12 {
+                let n = eng.step(&mut buf).expect("step");
+                tokens.extend(buf[..n].iter().map(|t| t.token_id));
+            }
+            assert_eq!(tokens.len(), 6);
+            tokens
+        };
+        let both_new = answer(true, true);
+        assert_eq!(answer(false, true), both_new);
+        assert_eq!(answer(true, false), both_new);
     }
 }
