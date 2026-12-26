@@ -549,6 +549,30 @@ static void test_long_chunks() {
     for (const int world : {1, 3, 4}) CHECK(ds41::prefill_long_rows("1", world, C) == 0 && ds41::prefill_long_rows(nullptr, world, C) == 0);
 }
 
+// DS41_PREFILL_SHARED: in a pass with others a prompt has the chunks that it has alone, whoever is there in between.
+static void test_same_chunks_in_a_shared_pass() {
+    static constexpr int32_t C = 16384;
+    const auto chunks = [](int32_t total, const ds41::ChunkRule& rule, bool company) {
+        std::vector<int32_t> v;
+        for (int32_t left = total; left > 0; left -= v.back()) {
+            const bool joins = company && ds41::next_chunk_is_usual(left, C, rule);
+            v.push_back(joins ? std::min(left, C) : ds41::next_long_chunk(left, C, rule));
+        }
+        return v;
+    };
+    const ds41::ChunkRule even{ds41::prefill_even_rows(nullptr, 2)};
+    CHECK((chunks(24576, even, true) == std::vector<int32_t>{12288, 12288}) && !ds41::next_chunk_is_usual(24576, C, even));
+    int joined = 0;
+    for (int32_t total = 1; total <= 100000; total += 7) {
+        for (const ds41::ChunkRule& rule : {ds41::ChunkRule{}, even}) CHECK(chunks(total, rule, true) == chunks(total, rule, false));
+        CHECK(ds41::next_chunk_is_usual(total, C, {})); // one node cuts no even chunks: every prompt may join as before
+        joined += total > C && ds41::next_chunk_is_usual(total, C, even) ? 1 : 0;
+    }
+    CHECK(joined > 0);
+    // DS41_PREFIX_RESUME=1 ends the first chunk behind a cached prefix where a full one ends: no even chunks with it.
+    CHECK(ds41::prefill_even_rows(nullptr, 2, /*full_only=*/true) == 0 && ds41::prefill_even_rows("10240", 2, true) == 0);
+}
+
 // Longer chunks need the shipped value of the settings that they rest on.
 static void test_long_chunk_settings() {
     for (const auto& s : ds41::kLongChunkSettings) unsetenv(s.name);
@@ -634,6 +658,7 @@ static void test_held_long_prompt() {
 int main() {
     test_env();
     test_long_chunk_settings();
+    test_same_chunks_in_a_shared_pass();
     test_held_long_prompt();
     test_even_chunks();
     test_long_chunks();

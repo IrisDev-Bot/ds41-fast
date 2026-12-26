@@ -384,8 +384,9 @@ inline int32_t effective_prefill_chunk_cap(int32_t max_chunk, bool is_short) noe
 inline constexpr int32_t kPrefillEvenRowsTp2 = 10240;
 
 // DS41_PREFILL_EVEN_ROWS=<rows>, 0 = off: see next_long_chunk(). Two nodes only, unset or 1 takes the measured value.
-inline int32_t prefill_even_rows(const char* v, int world_size) noexcept {
-    if (world_size != 2) return 0;
+// `full_only`: DS41_PREFIX_RESUME=1 keeps what full chunks have written and has to end its first chunk where one ends.
+inline int32_t prefill_even_rows(const char* v, int world_size, bool full_only = false) noexcept {
+    if (world_size != 2 || full_only) return 0;
     const int rows = v && v[0] != '\0' ? std::atoi(v) : 1;
     return rows == 1 ? kPrefillEvenRowsTp2 : std::clamp(rows, 0, 16384);
 }
@@ -444,6 +445,11 @@ inline int32_t next_long_chunk(int32_t remaining, int32_t chunk, const ChunkRule
     const int32_t rest = remaining - (n - 1) * chunk;
     const int32_t even = std::min(chunk, (remaining / n + kGranule - 1) / kGranule * kGranule);
     return rest >= rule.even_rows || rest < kMinRest || even < rule.even_rows ? chunk : even;
+}
+// Is that a full chunk or the last one? Only such a chunk goes into a pass with those of other prompts, which takes no others
+// (DS41_PREFILL_SHARED). So a prompt has the same chunks in a pass as alone.
+inline bool next_chunk_is_usual(int32_t remaining, int32_t chunk, const ChunkRule& rule) noexcept {
+    return next_long_chunk(remaining, chunk, rule) == std::min(remaining, chunk);
 }
 
 // Traffic-invariant interleaved prefill scheduler:

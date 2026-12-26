@@ -1758,9 +1758,12 @@ inline bool waits_for_prefill(const ActiveReq& q) noexcept {
     return !q.cancelled && !q.faulted() && !q.exact_prefix_hit_pending_sample && !q.inflight_hold.active() &&
            q.prefill_done < static_cast<int32_t>(q.prompt.size());
 }
-inline bool can_share_pass(const ds41_engine_t* engine, const ActiveReq& q) noexcept {
-    const int32_t end = std::min(static_cast<int32_t>(q.prompt.size()), q.prefill_done + engine->max_prefill_chunk);
+inline bool can_share_pass(const ds41_engine_t* engine, const ActiveReq& q, size_t arriving = 0u) noexcept {
+    const int32_t left = static_cast<int32_t>(q.prompt.size()) - q.prefill_done;
+    const int32_t end = q.prefill_done + std::min(left, engine->max_prefill_chunk);
+    const ds41::ChunkRule rule = q.has_vision ? ds41::ChunkRule{} : text_chunks(engine, arriving);
     return waits_for_prefill(q) && !q.micro_cont && q.resume_first_chunk == 0 &&
+           ds41::next_chunk_is_usual(left, engine->max_prefill_chunk, rule) &&
            !is_vision_chunk(engine, q, q.prefill_done, end);
 }
 
@@ -1782,7 +1785,7 @@ inline ds41::reuse_cost::Passes prefill_passes_locked(const ds41_engine_t* engin
         const int32_t left = static_cast<int32_t>(q.prompt.size()) - q.prefill_done;
         if (left <= 0 && !beside_answers) p.own = 0; // then the chunks of one prompt go one by one
         if (waits_for_prefill(q) && engine->slice.suspended_part(id) == nullptr) {
-            p.note_waiting(static_cast<int>(q.prompt.size()), left, can_share_pass(engine, q));
+            p.note_waiting(static_cast<int>(q.prompt.size()), left, can_share_pass(engine, q, arriving));
         }
     }
     return p;
@@ -2007,7 +2010,7 @@ inline ds41::prefix_split::Line split_line_locked(const ds41_engine_t* engine, s
         const int32_t P = static_cast<int32_t>(q.prompt.size());
         ds41::prefix_split::Line::Prompt p;
         p.cold.item = {id, P - q.prefill_done, P, q.prefill_wait_turns, 0, q.admit_serial, q.has_vision ? ds41::ChunkRule{} : text_chunks(engine, 1u)};
-        p.cold.alone = !holds && !can_share_pass(engine, q);
+        p.cold.alone = !holds && !can_share_pass(engine, q, 1u);
         if (holds) {
             const auto at = std::find(serials.begin(), serials.end(), leader);
             if (at != serials.end()) {

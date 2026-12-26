@@ -81,7 +81,7 @@ inline int64_t cold_cost(int64_t rows, const Passes& p) noexcept {
     // Its next chunk goes along with prompts that wait already if it is a full one or the last, if the pass has room, and if
     // more of them wait than it has chunks for one pass itself. With more prompts than room, or with one among them that
     // shares no pass, the order decides who goes together, and nobody knows it yet: then it counts alone.
-    const bool full = rows <= p.chunk || next_long_chunk(static_cast<int>(rows), p.chunk, p.chunks) == p.chunk;
+    const bool full = next_chunk_is_usual(static_cast<int>(rows), p.chunk, p.chunks);
     const bool joins = full && !p.blocked && rows > p.short_rows && p.waiting < p.prompts &&
                        1 + p.waiting > std::min<int64_t>(chunks, std::max(1, p.own));
     if (!joins) return cost(rows, 0, p);
