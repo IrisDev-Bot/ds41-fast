@@ -396,7 +396,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
                 d_active_exp_, d_expert_offs_, d_expert_rows_, d_pair_slot_, d_num_active,
                 d_hot_ptrs, d_cold_ptrs_mut,
                 d_tp2_hot_ei_map_, d_tp2_cold_ei_map_, d_tp2_cold_eids_,
-                d_tp2_num_hot_, d_tp2_num_cold_, d_tp2_num_misses_, d_tp2_wait_req_,
+                d_tp2_num_hot_, d_tp2_num_cold_, d_tp2_num_misses_ + layer_id, d_tp2_wait_req_,
                 /*d_tok_cold_mask=*/nullptr, d_tp2_work_ctrs_,
                 tp2_doorbell_dev_, d_tp2_req_seq_,
                 M, static_cast<uint32_t>(layer_id),
@@ -527,8 +527,10 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
             }
             tp2_promo_held_ = hold;
             if (last_layer && !tp2_promote_held(/*pass_ends=*/true, err_out)) return false;
-            // Behind the record above, or the join of the router prediction below would wait for it.
-            if (!launch_gap_l2pf(l2pf_windows::kGapExperts, layer_id, M, err_out, gap_here ? ev_gap_l2pf_ : nullptr)) return false;
+            // Behind the record above, or the join of the router prediction below would wait for it. With one node not in a
+            // layer with a missing expert: DRAM is busy with it and its promotion there. Two nodes lost with that rule.
+            if (!launch_gap_l2pf(l2pf_windows::kGapExperts, layer_id, M, err_out, gap_here ? ev_gap_l2pf_ : nullptr,
+                                 tp_policy_.gap_l2pf_no_miss ? d_tp2_num_misses_ + layer_id : nullptr)) return false;
             if (!check_cuda(ds41::tp2_split_moe::launch_tp2_canonical_combine_f32(
                     run_shared ? d_shared_out_ : nullptr, d_tp2_partials_, d_moe_out,
                     M, H, stream_, /*discard_partials_l2=*/true, tp2_gpu_fault_dev_,

@@ -2960,7 +2960,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         !alloc_dev_z(&d_tp2_cold_eids_,     static_cast<size_t>(kNumRoutedExperts) * sizeof(int32_t), "d_tp2_cold_eids") ||
         !alloc_dev_z(&d_tp2_num_hot_,          sizeof(int32_t), "d_tp2_num_hot") ||
         !alloc_dev_z(&d_tp2_num_cold_,         sizeof(int32_t), "d_tp2_num_cold") ||
-        !alloc_dev_z(&d_tp2_num_misses_,       sizeof(int32_t), "d_tp2_num_misses") ||
+        !alloc_dev_z(&d_tp2_num_misses_,       kNumLayers * sizeof(int32_t), "d_tp2_num_misses") ||
         !alloc_dev_z(&d_tp2_hot_active_ptrs_,  static_cast<size_t>(kNumRoutedExperts) * sizeof(const uint8_t*), "d_tp2_hot_active_ptrs") ||
         !alloc_dev_z(&d_tp2_cold_active_ptrs_, static_cast<size_t>(kNumRoutedExperts) * sizeof(const uint8_t*), "d_tp2_cold_active_ptrs") ||
         !alloc_dev_z(&d_tp2_step_id_dev_,      sizeof(uint64_t), "d_tp2_step_id_dev") ||

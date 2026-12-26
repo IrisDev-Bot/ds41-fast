@@ -4273,8 +4273,10 @@ private:
     l2pf_windows::Span engram_wkv_head_span(const LayerWeights& lw, int M) const;
     // The matrix that the router of this layer reads first on this rank. `rank2_routes`: ds41::tp3_rank2::router_pass().
     l2pf_windows::Span router_gate_span(const LayerWeights& lw, int M, bool rank2_routes) const;
-    // `behind`: an event on stream_ to start behind, or null for the end of stream_ now.
-    bool launch_gap_l2pf(unsigned bit, int layer_id, int M, std::string* err_out, cudaEvent_t behind = nullptr);
+    // `behind`: an event on stream_ to start behind, or null for the end of stream_ now. `unless`: a count in device memory,
+    // the kernel loads nothing if it is not 0 then.
+    bool launch_gap_l2pf(unsigned bit, int layer_id, int M, std::string* err_out, cudaEvent_t behind = nullptr,
+                         const int32_t* unless = nullptr);
     l2pf_windows::Span lm_head_first_span(int M, bool needs_all_logits) const;
     bool run_moe_sublayer(
         int layer_id,
@@ -5989,7 +5991,7 @@ private:
     int32_t*       d_tp2_cold_eids_     = nullptr; // [384]
     int32_t*       d_tp2_num_hot_         = nullptr; // [1]
     int32_t*       d_tp2_num_cold_        = nullptr; // [1]
-    int32_t*       d_tp2_num_misses_      = nullptr; // [1]
+    int32_t*       d_tp2_num_misses_      = nullptr; // [kNumLayers] only the split writes it, DS41_GAP_L2PF reads it on s_aux_
     const uint8_t** d_tp2_hot_active_ptrs_  = nullptr; // [384] cudaMalloc device-resident active hot slot ptrs
     const uint8_t** d_tp2_cold_active_ptrs_ = nullptr; // [384] cudaMalloc device-resident active cold slot ptrs
     uint64_t*      d_tp2_step_id_dev_     = nullptr; // [1] cudaMalloc monotonic step_id (CUDA Graph safe!)

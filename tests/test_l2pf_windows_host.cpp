@@ -228,7 +228,10 @@ void test_gap() {
             CHECK(gap_on(3u, bit, M) == (M >= 1 && M <= 16));
         }
     }
-    for (int w = 1; w <= 4; ++w) CHECK(ds41::tp::tp_feature_policy(w).gap_l2pf == (w == 2));
+    for (int w = 1; w <= 4; ++w) {
+        CHECK(ds41::tp::tp_feature_policy(w).gap_l2pf == (w == 2));
+        CHECK(ds41::tp::tp_feature_policy(w).gap_l2pf_no_miss == (w == 1));
+    }
     for (bool two : {false, true}) {
         CHECK(parse_gap(nullptr, two) == (two ? 3u : 0u) && parse_gap("", two) == (two ? 3u : 0u));
         for (unsigned n = 0; n <= 3; ++n) {
