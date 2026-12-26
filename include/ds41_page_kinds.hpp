@@ -6,7 +6,7 @@
 // kind read together arrive at 257 to 259 GB/s, both kinds mixed at 234. The driver hands them out as they come, after
 // some days mixed everywhere. src/ds41_page_kinds.cu takes the pages that decode steps read one by one, finds the kind of
 // each and maps them so that each layer has one kind. The addresses stay contiguous, only physical pages change places, no
-// byte of a weight does. The rest of a slab comes in large pieces: a handle of 2 MiB costs 24 to 38 KiB of kernel memory.
+// byte of a weight does. The rest of a slab comes in large pieces: a handle of 2 MiB costs about 58 KiB of kernel memory.
 //
 // This part has no CUDA in it: which layer gets which kind.
 // ============================================================================
@@ -25,7 +25,7 @@ inline constexpr int    kLayers    = 40;
 inline constexpr int    kDraft     = kLayers; // the draft model and the LM head
 inline constexpr int    kCold      = -1;      // not read by decode, or not worth a handle for each page
 
-inline constexpr size_t kHandleBytes = size_t{38} << 10; // kernel memory for one page with its own handle, at most
+inline constexpr size_t kHandleBytes = size_t{64} << 10; // kernel memory for one page with its own handle, 58 KiB measured
 // So many pages are sorted for the weights, 40 GiB. Linux may hand out long stretches of one kind, few pages can all be equal.
 inline constexpr size_t kPoolPages = 20480u;
 

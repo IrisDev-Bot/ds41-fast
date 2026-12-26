@@ -127,11 +127,15 @@ Store& store() noexcept {
 struct Failed { const char* why; };
 void need(bool ok, const char* why) { if (!ok) throw Failed{why}; }
 
+uint64_t free_now() {
+    uint64_t mib = 0u;
+    need(ds41::kv_vmm::read_proc_memavailable_mib_noalloc(mib), "the free memory is not known");
+    return mib;
+}
+
 // cuMemCreate does not refuse memory that is not there: Linux would end processes instead.
 void room_for(size_t pages, size_t handles, uint64_t keep_free_mib) {
-    uint64_t free_mib = 0u;
-    need(ds41::kv_vmm::read_proc_memavailable_mib_noalloc(free_mib) &&
-         free_mib >= keep_free_mib + ((pages * kPageBytes + handles * kHandleBytes) >> 20), "not enough free memory");
+    need(free_now() >= keep_free_mib + ((pages * kPageBytes + handles * kHandleBytes) >> 20), "not enough free memory");
 }
 
 CUmemAllocationProp on_this_gpu() {
@@ -147,9 +151,7 @@ CUmemAllocationProp on_this_gpu() {
 
 // The most pages with a handle each that fit beside `later` other pages.
 size_t room(size_t later, uint64_t keep_free_mib) {
-    uint64_t free_mib = 0u;
-    need(ds41::kv_vmm::read_proc_memavailable_mib_noalloc(free_mib), "the free memory is not known");
-    const uint64_t taken = keep_free_mib + (later * kPageBytes >> 20);
+    const uint64_t free_mib = free_now(), taken = keep_free_mib + (later * kPageBytes >> 20);
     return free_mib <= taken ? 0u : static_cast<size_t>(((free_mib - taken) << 20) / (kPageBytes + kHandleBytes));
 }
 
@@ -189,7 +191,8 @@ void take_cold(Pages& slab, const std::vector<int>& layer, uint64_t keep_free_mi
 // The weights. Sorts many more pages than it needs, gives each place that decode reads a page of the kind of its layer, keeps
 // pages for `later` bytes for take(), and gives the rest back.
 void build(Pages& slab, const std::vector<int>& layer, const LayerBytes& later, uint64_t keep_free_mib, int rank, Store& s) {
-    const auto start = std::chrono::steady_clock::now();
+    const auto     start  = std::chrono::steady_clock::now();
+    const uint64_t before = free_now();
     LayerBytes wanted = later;
     size_t     hot = 0u;
     for (const int l : layer) if (l != kCold) { wanted[static_cast<size_t>(l)] += kPageBytes; ++hot; }
@@ -223,9 +226,11 @@ void build(Pages& slab, const std::vector<int>& layer, const LayerBytes& later, 
     take_cold(slab, layer, keep_free_mib, at);
     need(slab.map(at), "no mapping");
     std::fprintf(stderr, "[ds41_memory] rank=%d weights: %zu MiB, %zu MiB of it sorted by the kind of the memory page, layers below %d have the first "
-                 "kind, %d have both | %d and %d pages were found, %d unclear, %zu wait for the packed weights | %.2f s\n", rank,
+                 "kind, %d have both | %d and %d pages were found, %d unclear, %zu wait for the packed weights | %lld MiB for %zu handles | %.2f s\n", rank,
                  layer.size() * kPageBytes >> 20, hot * kPageBytes >> 20, piles.border, static_cast<int>(std::count(seen.begin(), seen.end(), 3u)),
-                 r.pages[1], r.pages[2], r.pages[0], stock, seconds_since(start));
+                 r.pages[1], r.pages[2], r.pages[0], stock,
+                 static_cast<long long>(before) - static_cast<long long>(free_now()) - static_cast<long long>((layer.size() + stock) * kPageBytes >> 20),
+                 at.size() + stock, seconds_since(start));
     if (stock == 0u) return;
     s.stock = std::move(pool);
     s.piles = std::move(piles);
