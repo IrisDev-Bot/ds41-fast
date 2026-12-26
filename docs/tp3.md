@@ -44,7 +44,7 @@ Copy [`scripts/cluster3.conf.example`](../scripts/cluster3.conf.example) to `clu
 | `DS41_PEERS` | Three addresses at which the Sparks reach each other, for handshakes and control traffic. Best are the **Tailscale** addresses, see [below](#control-traffic-over-the-cables). Management-LAN addresses work too. A cable address needs a route, because only one of the other two Sparks reaches it directly |
 | `DS41_VERBS` | Four devices: two of the cable to the next rank, then two of the cable to the previous rank. Cabled the other way round? Swap the two pairs |
 | `DS41_KV_TOKENS` | `8388608`. This reserves 7&nbsp;GiB of address space, not memory: the [elastic KV pool](tuning.md) maps about 356&nbsp;MiB at the start, grows on demand and stops where less than `DS41_MIN_FREE_MIB` (`3072`) would stay free. How much of the pool fits therefore depends on `MemAvailable`. With `DS41_KV_VMM=0` all of it is allocated at the start, so go back to `2097152` there |
-| `DS41_ENGRAM_CACHE_MIB` | `2048`. The start holds back 4&nbsp;GiB for the KV pool and 4&nbsp;GiB as a floor, so the cache gets its full size from 10,240&nbsp;MiB `MemAvailable` on (`hard_clamped=0` in the log). Three-node starts so far had 10,899 to 13,779&nbsp;MiB. Raise it only after checking this |
+| `DS41_ENGRAM_CACHE_MIB` | `2048`. The start holds back 4&nbsp;GiB for the KV pool and 4&nbsp;GiB as a floor, so the cache gets its full size from 10,240&nbsp;MiB `MemAvailable` on (`hard_clamped=0` in the log). Three-node starts so far had 9,881 to 13,779&nbsp;MiB, and the lowest one gave the cache 1,689&nbsp;MiB. Raise it only after checking this |
 | `DS41_PREFILL_CHUNK`, `DS41_PF_SCRATCH` | `16384` and `1`, the same on every rank. `DS41_PF_SCRATCH=1` (also the default) shares scratch buffers to save memory. Use a chunk of `8192` on every rank if a node runs short. If a node has less than about 8.6&nbsp;GiB of free memory after loading its pack, all nodes use 8192, and the log says which node it was |
 | `DS41_VISION` | `1`: images are on. `0` serves text only |
 
@@ -56,7 +56,7 @@ These switches matter only with three Sparks, or work differently there:
 | :--- | :--- | :--- |
 | `DS41_RING_DIRECT` | `1` | `0` moves the collectives from the GPU ring to the CPU. Decode graphs, split prefill and the uneven QKV, Engram and drafter shards then stay off as well |
 | `DS41_SP_PREFILL` | `1` | `0` returns to one all-reduce of all rows per sublayer |
-| `DS41_PAGE_KINDS` | OPEN-1 | |
+| `DS41_PAGE_KINDS` | `1` | The start sorts the memory so that the weights read faster: 4.3 to 4.8% less time per step. The start takes 12 to 16&nbsp;s longer for that, and 0.2 to 0.4&nbsp;GiB less memory stays free ([details](tuning.md#ds41_page_kinds)); `0` = off |
 | `DS41_VISION_DP` | `0` | `1` spreads the images of a request [over all three Sparks](vision.md#several-images-at-once-on-three-or-four-nodes-ds41_vision_dp1) |
 | `DS41_VISION_ASYNC` | `0` | `1` encodes images in slices of up to 40 ms between decode steps, so other streams do not wait for the whole image ([vision.md](vision.md#images-without-a-decode-pause-ds41_vision_async1)). Works the same with four Sparks |
 | `DS41_TP3_RANK2_BALANCE` | `0` | `1` gives rank 2, which has 8 attention heads fewer, more of two other projections. The output stays the same |

@@ -50,10 +50,10 @@ Each change was measured alone, so do not add them up. All are on by default. [T
 
 **Three Sparks**
 
+- **All answers:** a step takes about 4.5% less time, because the start sorts the memory so that it reads faster (`DS41_PAGE_KINDS`). A start takes 12 to 16&nbsp;s longer for that.
 - **Next turns of a chat:** with up to about 900 new tokens the first token comes after 0.11 to 0.31 instead of 0.60 to 0.84&nbsp;s ([table](docs/tp3.md#short-next-turns-and-copied-drafts)).
 - **Edits, tools and structured text:** 3 to 5% faster, code 2 to 3%.
 - **Temperature above 0:** prose is about 1.5% faster with [measured step times](docs/tp3.md#step-times-of-one-request).
-- OPEN-1
 
 ### New (v0.20.0)
 
