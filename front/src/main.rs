@@ -10433,7 +10433,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
                 let gen = run_stream_to_completion_with_limits(
                     stream,
                     compute_max_steps(prompt_len, 4),
-                    Duration::from_secs(10),
+                    LONG,
                     &|| false,
                 )
                 .expect("concurrent generation must succeed");
@@ -10448,7 +10448,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             }));
         }
 
-        wait_for("all 16 are there", || eng.metrics().active_slots == 16);
+        wait_for("all 16 are there", || driver.metrics().active_slots == 16);
         eng.mock_steps(u32::MAX);
         for h in handles {
             h.join().expect("worker thread must not panic");
