@@ -72,10 +72,8 @@ void p20b_attn_window_l2pf_kernel(
     size_t bytes1,
     uint32_t pace_ns,
     bool bulk0, bool bulk1,
-    bool evict_normal = false,
-    const int32_t* unless = nullptr // loads nothing if this is not 0 when the kernel runs
+    bool evict_normal = false
 ) {
-    if (unless != nullptr && *unless != 0) return;
     const size_t tid        = static_cast<size_t>(blockIdx.x) * THREADS + static_cast<size_t>(threadIdx.x);
     const size_t grid_lines = static_cast<size_t>(gridDim.x)  * THREADS;
 
@@ -130,14 +128,13 @@ inline void launch_attn_window_l2pf(
     uint32_t pace_ns,
     cudaStream_t stream,
     bool bulk = env_z2b_bulk_l2_prefetch(),
-    bool evict_normal = false,
-    const int32_t* unless = nullptr
+    bool evict_normal = false
 ) noexcept {
     if (!plan.valid()) return;
     const int ctas = (n_ctas < 1) ? 1 : ((n_ctas > 8) ? 8 : n_ctas);
     p20b_attn_window_l2pf_kernel<128><<<static_cast<unsigned int>(ctas), 128, 0, stream>>>(
         plan.ptr0, plan.bytes0, plan.ptr1, plan.bytes1, pace_ns,
-        bulk && plan.woa_is_z2b, bulk && plan.wob_is_z2b, evict_normal, unless);
+        bulk && plan.woa_is_z2b, bulk && plan.wob_is_z2b, evict_normal);
 }
 
 // ============================================================================
