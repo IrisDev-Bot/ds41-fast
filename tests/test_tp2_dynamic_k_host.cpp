@@ -667,7 +667,7 @@ void test_sampled_stream_plan() {
     unsetenv("DS41_SAMPLED_STREAM_PLAN");
     for (const int w : {1, 2}) {
         const auto off = config(w, "0"), on = config(w, "1");
-        CHECK(!off.sampled_stream && on.sampled_stream && config(w, nullptr).sampled_stream == (w == 1)); // on with one rank
+        CHECK(!off.sampled_stream && on.sampled_stream && config(w, nullptr).sampled_stream);
         CHECK(off.digest_u64() != on.digest_u64());
         for (const double p : {0.0, 0.06, 0.30, -1.0}) {
             CHECK(same(on.for_step(p, 1, 1, false), on.for_step(p, 1, 1, true)));
