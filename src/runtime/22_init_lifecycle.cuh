@@ -2879,17 +2879,9 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
             if (err_out) *err_out = "DS41_PAGE_KINDS: memory could not be given back";
             return false;
         }
-        if (std::getenv("DS41_PAGE_KINDS")) {
-            std::vector<ds41::page_kinds::Span> layers;
-            for (uint32_t l = 0u; l < ds41::tp2::kNumLayers; ++l) {
-                if (!tp2_resident_cuda_ptrs_[l] || tp2_resident_from_carveout_[l]) continue;
-                layers.push_back({reinterpret_cast<size_t>(tp2_resident_cuda_ptrs_[l]), static_cast<size_t>(caps[l]) * static_cast<size_t>(resident_slot_bytes), static_cast<int>(l)});
-            }
-            std::fprintf(stderr, "[ds41_memory] rank=%d expert slots: %d of %zu slabs on pages of one kind\n", weights_->rank(), ds41::page_kinds::sorted_mallocs(), layers.size());
-            if (!ds41::page_kinds::log_speed(layers, weights_->rank(), "expert slots")) {
-                if (err_out) *err_out = "DS41_PAGE_KINDS: the GPU does not answer";
-                return false;
-            }
+        if (ds41::page_kinds::slots_too(std::getenv("DS41_PAGE_KINDS"))) {
+            std::fprintf(stderr, "[ds41_memory] rank=%d expert slots: %d of %td slabs came right after enough pages of one kind went back\n", weights_->rank(), ds41::page_kinds::sorted_mallocs(),
+                         std::count(tp2_resident_from_carveout_.begin(), tp2_resident_from_carveout_.end(), false));
         }
     } else {
         for (uint32_t l = 0u; l < ds41::tp2::kNumLayers; ++l) {
@@ -3190,6 +3182,19 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     }
     tp2_residency_digest_u64_ = ds41::tp2_ws::fold_split(tp2_residency_digest_u64_, tp2_pool_backing_.loan_count);
     const double preload_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pre0).count();
+    // Not right after the slabs were allocated: for some seconds the driver still cleans what went back.
+    if (is_mode_a && std::getenv("DS41_PAGE_KINDS")) {
+        std::vector<ds41::page_kinds::Span> layers;
+        for (uint32_t l = 0u; l < ds41::tp2::kNumLayers; ++l) {
+            if (!tp2_resident_cuda_ptrs_[l] || tp2_resident_from_carveout_[l]) continue;
+            layers.push_back({reinterpret_cast<size_t>(tp2_resident_cuda_ptrs_[l]), static_cast<size_t>(caps[l]) * static_cast<size_t>(resident_slot_bytes), static_cast<int>(l)});
+        }
+        if (!ds41::page_kinds::log_speed(layers, weights_->rank(), "expert slots")) {
+            mark_teardown_quarantined();
+            if (err_out) *err_out = "DS41_PAGE_KINDS: the GPU does not answer";
+            return false;
+        }
+    }
 
     // Mode B would need a copy between two host buffers, which CUDA does not queue on a stream, and the path
     // without waves (DS41_TP2_PREFILL_EID_WAVE=0) has no point where a slot is free. Both run without the seed.

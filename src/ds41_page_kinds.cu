@@ -119,7 +119,8 @@ struct Store {
     std::unique_ptr<Pages>              stock; // sorted pages for take()
     Piles                               piles; // of the stock
     std::unique_ptr<sort_memory::SortedMemory> held; // from hold_free() to give_back_rest()
-    int                                 from_held = 0; // allocations that got all their pages from there
+    int                                 from_held = 0; // allocations right after enough pages of one kind went back from there
+    uint64_t                            keep_free_mib = 0u; // for hold_free()
 };
 // Never destroyed: at the end of the process the GPU may still read. In static memory, because take() must not throw.
 Store& store() noexcept {
@@ -316,9 +317,10 @@ bool hold_free(uint64_t keep_free_mib, int rank) noexcept {
     Store& s = store();
     const std::lock_guard<std::mutex> hold(s.lock);
     if (g_lost.load()) return false;
+    s.from_held     = 0;
+    s.keep_free_mib = keep_free_mib;
     s.held.reset(new (std::nothrow) sort_memory::SortedMemory);
     if (!s.held) return true;
-    s.from_held = 0;
     using sort_memory::State;
     const sort_memory::Result r = s.held->take(static_cast<size_t>(keep_free_mib) << 20, kSortMs);
     const char* why = r.state == State::kSorted && too_many_unclear(r.sort, r.pages) ? kUnclear : r.why;
@@ -332,7 +334,15 @@ bool device_malloc(void** p, size_t bytes) noexcept {
     Store& s = store();
     const std::lock_guard<std::mutex> hold(s.lock);
     if (g_lost.load()) return false;
-    if (!s.held || s.held->held_bytes() == 0u) return cudaMalloc(p, bytes) == cudaSuccess;
+    if (!s.held) return cudaMalloc(p, bytes) == cudaSuccess;
+    // The caller has counted the memory before the sorting, and cudaMalloc does not look. Somebody else may have taken some.
+    uint64_t free_mib = 0u;
+    if (!ds41::kv_vmm::read_proc_memavailable_mib_noalloc(free_mib) ||
+        free_mib + (s.held->held_bytes() >> 20) < s.keep_free_mib + (bytes >> 20)) {
+        std::fprintf(stderr, "[ds41_memory] %zu MiB do not fit any more, %llu MiB are free and %zu held\n", bytes >> 20, static_cast<unsigned long long>(free_mib), s.held->held_bytes() >> 20);
+        return false;
+    }
+    if (s.held->held_bytes() == 0u) return cudaMalloc(p, bytes) == cudaSuccess;
     const int         missed = s.held->not_exchanged();
     const cudaError_t e      = s.held->malloc(p, bytes);
     s.from_held += e == cudaSuccess && s.held->not_exchanged() == missed;

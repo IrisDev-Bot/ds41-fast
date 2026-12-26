@@ -77,6 +77,8 @@ static double set_speed(std::vector<const uint8_t*> pages) {
     CK(cudaFree(d_sink));
     return 40.0 * kSet * static_cast<double>(pk::kPageBytes) / ms * 1e-6;
 }
+// Memory may be held or read after such a failure: no step after it.
+static void go(bool ok, const char* what) { if (!ok) { std::fprintf(stderr, "FAIL: %s\n", what); std::_Exit(2); } }
 static uint64_t free_mib() { uint64_t m = 0u; CHECK(ds41::kv_vmm::read_proc_memavailable_mib_noalloc(m)); return m; }
 static std::vector<const uint8_t*> pages_of(const void* p, size_t from, size_t n) {
     std::vector<const uint8_t*> v;
@@ -181,15 +183,16 @@ int main() {
         const auto   one = pages_of(p, 0u, w.ten), two = pages_of(p, w.hot_end - w.ten, w.ten);
         const double a = set_speed(one), b = set_speed(two), mixed = set_speed(both(one, two));
         std::printf("random sets of 128 pages, GB/s: first ten layers %.1f, last ten layers %.1f, both %.1f, from cudaMalloc %.1f\n", a, b, mixed, plain_gb_s);
+        if (mixed > 248.0) { std::printf("INCONCLUSIVE: practically all of the free memory is of one kind\n"); std::_Exit(3); }
         CHECK(std::min(a, b) > 1.05 * mixed);
-        CHECK(pk::log_speed(p, w.bytes, 0, "weights"));
+        go(pk::log_speed(p, w.bytes, 0, "weights"), "log_speed");
 
         // Pages from the stock: 128 for layer 0 and 128 for layer 39.
         CUmemGenericAllocationHandle h[256] = {};
         int                          got    = 0;
         while (got < 256 && pk::take(got < 128 ? 0 : 39, h[got])) ++got;
         CHECK(got == 256);
-        CHECK(pk::give_back_rest());
+        go(pk::give_back_rest(), "give_back_rest");
         unsigned long long none = 0u;
         CHECK(!pk::take(0, none));
         // At whole pages, as the engine maps them, and at the addresses that the driver picks if nobody asks for an alignment.
@@ -209,7 +212,7 @@ int main() {
             other = set_speed(both(pages_of(q, 128u, 128u), pages_of(p, 0u, 128u)));
             std::printf("stock, range starts %zu KiB behind a whole page, GB/s: layer 0 alone %.1f, with the first layers %.1f, pages for layer 39 with the first layers %.1f\n",
                         static_cast<size_t>(at) % pk::kPageBytes >> 10, set_speed(pages_of(q, 0u, 128u)), same, other);
-            if (at % pk::kPageBytes == 0u) CHECK(pk::log_speed({{static_cast<size_t>(at), half, 0}, {static_cast<size_t>(at) + half, half, 39}}, 0, "stock"));
+            if (at % pk::kPageBytes == 0u) go(pk::log_speed({{static_cast<size_t>(at), half, 0}, {static_cast<size_t>(at) + half, half, 39}}, 0, "stock"), "log_speed");
             CK(cudaDeviceSynchronize());
             if (cuMemUnmap(at, all) != CUDA_SUCCESS || cuMemAddressFree(at, all) != CUDA_SUCCESS) { std::fprintf(stderr, "cuMemUnmap failed\n"); std::_Exit(2); }
         }
@@ -226,7 +229,6 @@ int main() {
     {
         constexpr size_t kSlab = size_t{2300} << 20;
         const uint64_t   was   = free_mib();
-        const auto go = [](bool ok, const char* what) { if (!ok) { std::fprintf(stderr, "FAIL: %s\n", what); std::_Exit(2); } }; // memory may be held: no step after it
         go(pk::hold_free(std::max<uint64_t>(kKeepMiB, was - (uint64_t{50} << 10)), 0), "hold_free"); // 50 GiB, the test needs 60 free
         void* slab[8] = {};
         for (void*& q : slab) go(pk::device_malloc(&q, kSlab), "device_malloc");

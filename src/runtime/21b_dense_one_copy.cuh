@@ -145,7 +145,10 @@ bool Ds41Tp4Runtime::init_dense_one_copy(std::string* err_out) {
         std::fprintf(stderr, "[ds41_memory] rank=%d packed weights: %zu MiB of sorted pages for %llu MiB\n", weights_->rank(),
                      d.gpu.blobs.sorted() >> 20, static_cast<unsigned long long>(stats.z2b_bytes_total >> 20));
     }
-    if (std::getenv("DS41_PAGE_KINDS") && !ds41::page_kinds::log_speed(d.gpu.blobs.four_layers(), weights_->rank(), "packed weights")) return fail("the GPU does not answer");
+    if (std::getenv("DS41_PAGE_KINDS") && !ds41::page_kinds::log_speed(d.gpu.blobs.four_layers(), weights_->rank(), "packed weights")) {
+        mark_teardown_quarantined();
+        return fail("the GPU does not answer");
+    }
     // Without an error nothing was worth packing, or there is too little memory for it. Then all matrices stay raw.
     if (some ? packer.matrices == 0u : stats.disabled_by_error || packer.matrices != 0u) {
         return fail("the matrices could not be packed, start with DS41_DENSE_ONE_COPY=0");
