@@ -1710,10 +1710,11 @@ bool Ds41Tp4Runtime::init(
     {
         const auto& ef = ds41::decode_evict_first::snapshot();
         if (ef.mask != 0u || !ef.known) {
-            std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_DECODE_EVICT_FIRST=%u: wo_b=%d router+W2=%d at %d-%d rows%s\n",
+            std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_DECODE_EVICT_FIRST=%u: wo_b=%d router+W2=%d at %d-%d rows, wo_b=%d below%s\n",
                          weights_->rank(), ef.mask, (ef.mask & ds41::decode_evict_first::kAttention) ? 1 : 0,
                          (ef.mask & ds41::decode_evict_first::kMoe) ? 1 : 0, ds41::decode_evict_first::kMinRows,
-                         ds41::decode_evict_first::kMaxRows, ef.known ? "" : " WARNING: value not recognised, off");
+                         ds41::decode_evict_first::kMaxRows, (ef.mask & ds41::decode_evict_first::kSmallWoB) ? 1 : 0,
+                         ef.known ? "" : " WARNING: value not recognised, off");
         }
     }
     // DS41_ROUTER_SHARED_M32_PDL (default 0): silent while it is off, changes no output bit.
@@ -2940,6 +2941,9 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
 
     tp2_promo_late_  = ds41::tp2_split_moe::promo_stream_on(is_mode_a, weights_->world_size(), std::getenv("DS41_TP2_PROMO_STREAM"));
     tp2_cold_beside_ = ds41::tp2_split_moe::cold_beside_on(is_mode_a, weights_->world_size(), std::getenv("DS41_TP2_COLD_BESIDE"));
+    tp2_promo_in_wait_ = ds41::tp2_split_moe::promo_in_wait_level(tp2_promo_late_, tp2_cold_beside_, std::getenv("DS41_TP2_PROMO_IN_WAIT"));
+    tp2_engram_in_wait_ = ds41::early_work::engram_in_wait_level(weights_->world_size(), ds41::early_work::mask(),
+                                                                 std::getenv("DS41_TP2_ENGRAM_IN_WAIT"));
     if (!alloc_dev_z(&d_tp2_work_ctrs_,     12u * sizeof(uint32_t), "d_tp2_work_ctrs") ||
         !alloc_dev_z(&d_tp2_combine_,       sizeof(ds41::tp2_split_moe::Tp2CombineState), "d_tp2_combine") ||
         (strip_ctr_bytes != 0ULL && !alloc_dev_z(&d_tp2_strip_ctrs_, strip_ctr_bytes, "d_tp2_strip_ctrs")) ||
@@ -3193,7 +3197,8 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         ds41::tp::expert_blob_form(slot_bytes).valid() &&
         env_flag_default_on("DS41_TP2_ROLE_MAJOR_PIPELINE");
     tp2_decode_doorbell_flags_ = ds41::tp2_split_moe::decode_doorbell_flags(
-        pcfg.enable_role_major_pipeline, is_mode_a, weights_->world_size(), std::getenv("DS41_TP2_EARLY_PROMOTE"));
+        pcfg.enable_role_major_pipeline, is_mode_a, weights_->world_size(), std::getenv("DS41_TP2_EARLY_PROMOTE"),
+        tp2_promo_in_wait_ != 0);
     if (!tp2_proxy_.init(pcfg,
                          &tp2_cache_dir_,
                          &tp2_uring_,
@@ -3226,7 +3231,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     std::fprintf(stderr,
                  "[ds41_tp2] rank=%d %s NVMe offload ready: avg_cap=%u (total_slots=%u %s, min=%u max=%u, slabs=%u, "
                  "o_direct=%d) staging=%u+%u prefill_bank=2x%u(%u borrowed) prefill_stream=%d prefill_tma=%d from %d rows prefill_join=%d partials_max_m=%d carveout=%llu/%llu MiB "
-                 "preload=%.2fs residency_digest=0x%016llx cuda_graph=%d prefill_seed=%u from %d rows idle_load=%u early_promote=%d promo_stream=%d cold_beside=%d combine_tx=%d doorbell_first=%d eviction=%s\n",
+                 "preload=%.2fs residency_digest=0x%016llx cuda_graph=%d prefill_seed=%u from %d rows idle_load=%u early_promote=%d promo_stream=%d promo_in_wait=%d cold_beside=%d combine_tx=%d doorbell_first=%d eviction=%s\n",
                  weights_->rank(), is_mode_a ? "Mode-A(cudaMalloc)" : "Mode-B(HOST_NUMA)",
                  avg_cap, total_slots, ds41::tp2_budget::cap_profile_name(cap_profile), min_cap, max_cap, active_slabs,
                  used_o_direct ? 1 : 0, tp2_staging_slots_, tp2_overflow_staging_slots_, tp2_prefill_bank_slots_, pf_banks.borrowed,
@@ -3238,7 +3243,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
                  static_cast<unsigned long long>(tp2_residency_digest_u64_),
                  cuda_graph_enabled_ ? 1 : 0, tp2_prefill_seed_max_, tp2_prefill_seed_rows_, tp2_idle_.per_layer(),
                  (tp2_decode_doorbell_flags_ & ds41::tp2::kTp2DoorbellFlagEarlyPromote) != 0u ? 1 : 0,
-                 tp2_promo_late_ ? 1 : 0, tp2_cold_beside_ ? 1 : 0, tp2_combine_tx_ ? 1 : 0, offload_doorbell_first_ ? 1 : 0,
+                 tp2_promo_late_ ? 1 : 0, tp2_promo_in_wait_, tp2_cold_beside_ ? 1 : 0, tp2_combine_tx_ ? 1 : 0, offload_doorbell_first_ ? 1 : 0,
                  ds41::tp2::eviction_policy_name(eviction));
     if (tp2_proxy_.lookahead_enabled()) {
         std::fprintf(stderr,

@@ -258,8 +258,21 @@ bool Ds41Tp4Runtime::launch_offload_router_pred(
     return guess(after, true);
 }
 
+bool Ds41Tp4Runtime::tp2_promote_held(bool pass_ends, std::string* err_out) {
+    if (!tp2_promo_held_) return true;
+    if (pass_ends) tp2_promo_held_ = false;
+    tp2_promo_open_ = true;
+    return check_cuda(ds41::tp2_split_moe::launch_tp2_promote_held(
+                          tp2_doorbell_dev_, pass_ends ? nullptr : d_tp2_wait_req_, tp2_gpu_fault_dev_,
+                          &tp2_slot_table_dev_->hot_slot_ptrs[0][0], &tp2_slot_table_dev_->hot_slot_ids[0][0],
+                          d_tp2_promo_barrier_, static_cast<size_t>(tp2_pool_backing_.slot_bytes),
+                          ds41::tp2_split_moe::plan_tp2_promote_launch(true, true, true).grid_ctas, d_tp2_promo_orders_, s_promo_),
+                      "tp2 promote held", err_out);
+}
+
 // Waits until the proxy has finished every decode request and the GPU has let go of the decode staging.
 bool Ds41Tp4Runtime::tp2_quiesce_decode(std::string* err_out) {
+    if (!tp2_promote_held(/*pass_ends=*/true, err_out)) return false; // only after a pass that did not reach its last layer
     const uint64_t req_s = tp2_doorbell_host_->load_req_seq_acquire();
     const uint64_t t0_ns = ds41::tp2::steady_now_ns();
     while (tp2_doorbell_host_->load_done_seq_acquire() < req_s) {
@@ -399,6 +412,8 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
                 !check_cuda(cudaStreamWaitEvent(cold_stream, tp2_promo_ev_[3], 0), "tp2 cold fork wait", err_out)) {
                 return false;
             }
+            // In front of the waits for the drive: the proxy may need a read buffer that these copies still hold.
+            if (!tp2_promote_held(/*pass_ends=*/false, err_out)) return false;
         }
         if (!check_cuda(ds41::tp2_split_moe::launch_tp2_decode_phase_a_hot_slots(
                 d_act_fp8, d_act_scale, d_expert_rows_, d_pair_rw_, d_pair_slot_,
@@ -419,6 +434,9 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
             is_mode_a,
             s_aux_ != nullptr,
             tp2_promo_ev_[0] != nullptr && tp2_promo_ev_[1] != nullptr);
+        // DS41_TP2_PROMO_IN_WAIT: the last half waits for the next layer with misses, behind the last layer it runs at once.
+        const bool hold       = tp2_promo_in_wait_ != 0 && promo_cfg.overlap_on_aux;
+        const bool last_layer = layer_id + 1 >= cfg_.end_layer;
         // DS41_TP2_EARLY_PROMOTE: the W13 half of the promotions, while W2 is still on its way from the drive.
         const bool early_promote = (doorbell_flags & ds41::tp2::kTp2DoorbellFlagEarlyPromote) != 0u;
         if ((doorbell_flags & ds41::tp2::kTp2DoorbellFlagRoleMajorSplit) != 0u) {
@@ -430,7 +448,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
                     tp2_gpu_fault_dev_, M, H, I_rank, sm_count_, cold_stream, 200000000u, comm_.ring_fault_dev,
                     d_tp2_cold_eids_, d_tp2_cold_active_ptrs_,
                     {d_tp2_promo_barrier_, static_cast<uint32_t>(layer_id), static_cast<size_t>(tp2_pool_backing_.slot_bytes),
-                     early_promote ? promo_cfg.grid_ctas : 0, d_tp2_promo_orders_}),
+                     early_promote ? promo_cfg.grid_ctas : 0, d_tp2_promo_orders_, hold && !last_layer && tp2_promo_in_wait_ > 1}),
                     "tp2 decode_phase_b_cold_pipelined", err_out)) {
                 return false;
             }
@@ -474,7 +492,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
                     d_cold_slots_mut,
                     d_tp2_cold_eids_, d_tp2_num_cold_,
                     d_moe_act_fp8_, dead_act_bytes,
-                    d_moe_act_sc_, dead_sc_bytes, early_promote, d_tp2_promo_orders_),
+                    d_moe_act_sc_, dead_sc_bytes, early_promote, d_tp2_promo_orders_, hold),
                     "tp2 release_cold_staging_and_discard_l2", err_out);
         };
 
@@ -498,6 +516,8 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
                 (!late_join && !check_cuda(cudaEventRecord(tp2_promo_ev_[1], s_aux_), "tp2 promo done record", err_out))) {
                 return false;
             }
+            tp2_promo_held_ = hold;
+            if (last_layer && !tp2_promote_held(/*pass_ends=*/true, err_out)) return false;
             // Behind the record above, or the join of the router prediction below would wait for it.
             if (!launch_gap_l2pf(l2pf_windows::kGapExperts, layer_id, M, err_out, gap_here ? ev_gap_l2pf_ : nullptr)) return false;
             if (!check_cuda(ds41::tp2_split_moe::launch_tp2_canonical_combine_f32(

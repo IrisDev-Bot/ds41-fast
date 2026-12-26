@@ -778,7 +778,7 @@ static void test_wave_b2_source_wiring_invariants() {
     const size_t pos_w2  = sp_src.find("err = launch_tp2_wait_cold(", pbp_pos);
     CHECK(pos_ep != std::string::npos && pos_w2 != std::string::npos && pos_w13 < pos_ep && pos_ep < pos_w2);
     CHECK(dec_block.find("early_promote ? promo_cfg.grid_ctas : 0, d_tp2_promo_orders_") < pos_fin_sh);
-    CHECK(dec_block.find("d_moe_act_sc_, dead_sc_bytes, early_promote, d_tp2_promo_orders_)") != std::string::npos);
+    CHECK(dec_block.find("d_moe_act_sc_, dead_sc_bytes, early_promote, d_tp2_promo_orders_, hold)") != std::string::npos);
 
     // Separate L2 discard launches eliminated from decode branch (-2 launches/layer = -80/step)
     CHECK(dec_block.find("launch_discard_dead_scratch_l2") == std::string::npos);
@@ -812,6 +812,10 @@ void test_promotion_stream_joins() {
         CHECK(!sp::promo_stream_on(false, w, nullptr) && !sp::promo_stream_on(false, w, "1"));
         CHECK(!sp::cold_beside_on(false, w, nullptr) && !sp::cold_beside_on(false, w, "1"));
     }
+    // DS41_TP2_PROMO_IN_WAIT: off by default, and only with the stream that it needs.
+    for (const char* off : {static_cast<const char*>(nullptr), "", "0", "-1"}) CHECK(sp::promo_in_wait_level(true, true, off) == 0);
+    CHECK(sp::promo_in_wait_level(true, true, "1") == 1 && sp::promo_in_wait_level(true, true, "2") == 2 && sp::promo_in_wait_level(true, true, "3") == 2);
+    CHECK(sp::promo_in_wait_level(false, true, "1") == 0 && sp::promo_in_wait_level(true, false, "1") == 0);
     // Three and four ranks never get there: only an active offload runs the function that reads the switches.
     CHECK(!ds41::tp::NvmeOffloadSpec::for_world(3).active && !ds41::tp::NvmeOffloadSpec::for_world(4).active);
 
@@ -841,6 +845,15 @@ void test_promotion_stream_joins() {
         const std::string args = moe.substr(at, moe.find("err_out))", at) - at);
         CHECK(args.find("cold_stream") != std::string::npos && args.find("stream_,") == std::string::npos);
     }
+    // DS41_TP2_PROMO_IN_WAIT: what a layer has held back runs behind the fork, before anything waits for the drive. A buffer
+    // that the proxy needs for this very request may hang on it. The last layer leaves nothing.
+    const size_t held = moe.find("if (!tp2_promote_held(/*pass_ends=*/false, err_out)) return false;", fn);
+    CHECK(held != std::string::npos && cold_fork < held && held < moe.find("launch_tp2_decode_phase_b_cold_pipelined(", split) &&
+          held < moe.find("launch_tp2_wait_cold(", split));
+    CHECK(moe.find("if (last_layer && !tp2_promote_held(/*pass_ends=*/true, err_out)) return false;", fork) !=
+          std::string::npos);
+    const size_t quiesce = moe.find("bool Ds41Tp4Runtime::tp2_quiesce_decode(");
+    CHECK(moe.find("if (!tp2_promote_held(/*pass_ends=*/true, err_out)) return false;", quiesce) < moe.find("load_req_seq_acquire()", quiesce));
     CHECK(init.find("(tp2_promo_late_ || tp2_cold_beside_) &&") != std::string::npos);
     // The end of a graph segment and of an eager pass, and their error exits, join s_aux_ through this function.
     const size_t rejoin = layer.find("bool Ds41Tp4Runtime::rejoin_aux_stream_checked(");

@@ -480,7 +480,8 @@ inline DecodeGraphKey make_decode_graph_segment_key(
         k.short_idx_skip     = attn_split_bits; // SegA (embed + L0) has no CSA2 indexers (preserves attn split mode)
     } else if (segment == kDecodeGraphSegmentB) {
         if (base_key.short_idx_skip & 1u) k.mixed_slots = 0u; // Both ratio-2 indexers skipped.
-        k.engram_mask        = static_cast<uint8_t>(engram_bits & 0x01u);
+        // 0x20: layer 1's projection ran ahead on a side stream (DS41_TP2_ENGRAM_IN_WAIT), the graph has the gate only.
+        k.engram_mask        = static_cast<uint8_t>(engram_bits & 0x21u);
         k.do_head            = 0u;
         k.keep_full_logits   = 0u;
         k.skip_target_sample = 0u;

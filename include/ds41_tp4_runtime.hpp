@@ -4378,6 +4378,8 @@ private:
     bool start_seam_prefetch(std::string* err_out);
     bool early_l14_active(int M, bool split_graph) const noexcept;
     bool run_engram_l14_early(int M, std::string* err_out);
+    bool run_engram_l1_early(int M, std::string* err_out);
+    template <class F> void wait_for_opened_layer(uint32_t after_seq, F starts) const noexcept;
     bool run_seed_stage_body(int M, std::string* err_out);
     bool stage_dspark_seed(const int32_t* positions, int M, std::string* err_out);
     bool commit_staged_seed(const int32_t* slots, const int32_t* rows, const int32_t* positions, int count,
@@ -5809,6 +5811,8 @@ private:
 
     // Waits until the proxy has answered the last decode step, so that the banks and slots are free for a prefill.
     bool tp2_quiesce_decode(std::string* err_out);
+    // Launches the promotions that an earlier layer has held back. `pass_ends`: whatever the layer at hand misses.
+    bool tp2_promote_held(bool pass_ends, std::string* err_out);
 
     // Layer-major encoder, src/runtime/28c_tp1_layer_major.cuh.
     struct Tp1LmFrame { // what one chunk keeps while the others run
@@ -6005,6 +6009,9 @@ private:
     bool           tp2_promo_late_      = false;   // DS41_TP2_PROMO_STREAM: s_promo_ has the promotions of a layer, up to the split of the next one
     bool           tp2_cold_beside_     = false;   // DS41_TP2_COLD_BESIDE: s_promo_ has the cold experts of a layer, up to its combine
     bool           tp2_promo_open_      = false;   // stream_ has not waited for the last work on s_promo_ yet
+    int            tp2_promo_in_wait_   = 0;       // DS41_TP2_PROMO_IN_WAIT
+    bool           tp2_promo_held_      = false;   // ... and a layer may have left some for a later one
+    int            tp2_engram_in_wait_  = 0;       // DS41_TP2_ENGRAM_IN_WAIT
     bool           tp2_combine_tx_      = false;   // DS41_TP2_COMBINE_TX
 
     // DS41_TP2_PREFILL_TMA: the tensor maps of every expert slot and the tables of the two banks
