@@ -504,7 +504,7 @@ private:
 };
 
 void test_new_chat_rule_against_mirror() {
-    std::printf("[Test 11] DS41_TP2_NEW_CHAT: every victim equals the mirror's...\n");
+    std::printf("[Test 11] DS41_TP2_NEW_CHAT: every victim has the lowest score of the mirror...\n");
     constexpr uint32_t kAdmit = 16u;
     uint32_t all_refused = 0u, all_not_now = 0u;
     for (const bool forward : {true, false}) for (const uint32_t cap : {40u, 129u, 228u}) { // with 40 places the last steps protect most of them
@@ -574,7 +574,9 @@ void test_new_chat_rule_against_mirror() {
                 }
                 same = same && at == plan.size();
                 for (size_t i = 0u; same && i < plan.size(); ++i) {
-                    other_victims += new_chat && i < before.size() && before[i].victim_eid != plan[i].victim_eid;
+                    other_victims += new_chat && std::any_of(before.begin(), before.end(), [&](const PrefillAdmitEntry& b) {
+                        return b.expert_id == plan[i].expert_id && b.victim_eid != plan[i].victim_eid;
+                    });
                     same = dir->apply_post_prefill_entry(plan[i]);
                     mirror->admit(plan[i].expert_id, static_cast<uint16_t>(plan[i].victim_eid));
                 }
