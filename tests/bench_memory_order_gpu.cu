@@ -106,6 +106,7 @@ int main(int argc, char** argv) {
         return true;
     };
     for (const std::string& item : split(between)) if (!act(item)) return 1;
+    memory.leave(floor_bytes);
     std::vector<Slab> got;
     std::vector<const uint8_t*> page;
     std::vector<int> owner;

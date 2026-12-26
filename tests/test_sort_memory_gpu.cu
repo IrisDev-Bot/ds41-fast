@@ -3,7 +3,8 @@
 //
 // 1. malloc_on_pages with page handles of the caller, as an engine does it
 // 2. SortedMemory: slabs of both kinds, what is asked for beyond the held pages, everything back at the end
-// 3. nothing is held after a refused sorting, and allocating goes on as without it
+// 3. the kinds in turn read slow: the counter-check of memory_speed
+// 4. nothing is held after a refused sorting, and allocating goes on as without it
 
 #include "ds41_sort_memory.cuh"
 
@@ -47,7 +48,7 @@ int main() {
         CHECK(m.held_bytes() + count * slab == held);
         settle();
         int one_kind = 0; double lowest = 1e9;
-        for (void* p : all) { const double g = memory_speed(p, slab); CHECK(g > 0.0); one_kind += g >= ds41::page_sort::kOneKind; lowest = std::min(lowest, g); }
+        for (void* p : all) { bool broken = false; const double g = memory_speed(p, slab, &broken); CHECK(g > 0.0 && !broken); one_kind += g >= ds41::page_sort::kOneKind; lowest = std::min(lowest, g); }
         std::printf("2. %zu slabs of 3 GiB, %d of them read like one kind, the slowest at %.1f GB/s\n", count, one_kind, lowest);
         CHECK(static_cast<size_t>(one_kind) + 3 >= count); // the first ones may get unsorted memory, one is at the border
         void* p = nullptr;
@@ -58,8 +59,24 @@ int main() {
         all.push_back(p);
     }
     for (void* p : all) CHECK(cudaFree(p) == cudaSuccess);
+    CHECK(all.size() >= 8);
     settle();
-    { // 3. too little memory for it, and a limit that nobody can keep
+    { // 3.
+        const Result r = sort_free_memory(8 * kGib, 3500.0, Order::kTurns);
+        CHECK(r.state != State::kBroken);
+        if (r.state != State::kSorted) { std::printf("3. cannot tell here (%s), run it again\n", r.why); return 3; }
+        settle();
+        double highest = 0.0;
+        for (void*& p : all) p = nullptr;
+        for (size_t i = 0; i < 8; ++i) CHECK(cudaMalloc(&all[i], 3 * kGib) == cudaSuccess);
+        for (size_t i = 4; i < 8; ++i) { bool broken = false; const double g = memory_speed(all[i], 3 * kGib, &broken); CHECK(g > 0.0 && !broken); highest = std::max(highest, g); } // the first ones may get unsorted memory
+        const double share = static_cast<double>(std::min(r.sort.pages[1], r.sort.pages[2])) / static_cast<double>(r.sort.pages[1] + r.sort.pages[2]);
+        std::printf("3. kinds in turn, %.0f %% of the rarer one: the fastest of four slabs reads at %.1f GB/s\n", share * 100.0, highest);
+        CHECK(share < 0.2 || highest < ds41::page_sort::kOneKind);
+        for (size_t i = 0; i < 8; ++i) CHECK(cudaFree(all[i]) == cudaSuccess);
+    }
+    settle();
+    { // 4. too little memory for it, and a limit that nobody can keep
         SortedMemory m, late;
         CHECK(m.take(before, 3500.0).state == State::kNotDone && m.held_bytes() == 0);
         CHECK(late.take(before - 20 * kGib, 0.0).state == State::kNotDone && late.held_bytes() == 0);
@@ -69,7 +86,7 @@ int main() {
     }
     settle();
     const size_t after = available_bytes();
-    std::printf("3. refused sortings: ok. %zu MiB available before, %zu after\n", before >> 20, after >> 20);
+    std::printf("4. refused sortings: ok. %zu MiB available before, %zu after\n", before >> 20, after >> 20);
     CHECK(after + kGib > before);
     std::printf("PASS plain cudaMalloc on pages of one kind\n");
     return 0;
