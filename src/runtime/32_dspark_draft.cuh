@@ -826,7 +826,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         use_fused_markov_argmax_eff_r16 && mk_i8_w != nullptr && mk_i8_w == d_dspark_mk_i8_w_ && hybrid_k_race == 0 &&
         !need_draft_logits_buf && !use_causal_refiner && !use_mk_shortlist_1ag && !use_gumbel_1ag &&
         !res16_active && !hfd_active && !p25b_sp_eff &&
-        draft_vocab_small(slot_ids, anchor_positions, sample_params, B);
+        draft_vocab_small(slot_ids, anchor_positions, B);
     if (small_vocab) {
         mk_i8_w  = draft_vocab_.mk_w;
         mk_i8_sc = draft_vocab_.mk_sc;

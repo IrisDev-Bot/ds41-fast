@@ -40,14 +40,19 @@ inline constexpr bool kept(int32_t id) noexcept {
     return id < 0 || id >= kIds || (kKeptBits[id >> 5] >> (id & 31) & 1u) != 0u;
 }
 
-// Off, on, or on for requests with an even seed only: an A/B inside one server, where the client picks the arm.
-enum class Mode : uint8_t { Off, On, EvenSeeds };
+// Off, on, or on in every other block of 64 positions: an A/B inside one text, with the same prompt, seed and server.
+enum class Mode : uint8_t { Off, On, Alternate };
+inline constexpr int kBlockLog2 = 6;
 
 inline constexpr Mode parse_mode(const char* v, int world_size) noexcept {
     if (!tp::uses_nvme_offload(world_size) || v == nullptr || v[0] == '\0' || v[1] != '\0') return Mode::Off;
-    return v[0] == '1' ? Mode::On : v[0] == '2' ? Mode::EvenSeeds : Mode::Off;
+    return v[0] == '1' ? Mode::On : v[0] == '2' ? Mode::Alternate : Mode::Off;
 }
 inline Mode env_mode(int world_size) noexcept { return parse_mode(std::getenv("DS41_DRAFT_VOCAB"), world_size); }
+
+inline constexpr bool in_turn(Mode mode, int32_t position) noexcept {
+    return mode == Mode::On || (mode == Mode::Alternate && (position >> kBlockLog2 & 1) == 0);
+}
 
 // The kept rows of a shard, ascending, so that equal scores keep their order. Whole tiles: the last ones are filled up
 // with the lowest dropped rows. Empty if the shard is not part of this vocabulary.

@@ -5163,8 +5163,7 @@ private:
     int              dspark_int4_hidden_    = 0;
     // DS41_DRAFT_VOCAB: the drafter leaves out the tokens of scripts that the text does not use.
     void init_draft_vocab();
-    bool draft_vocab_small(const int32_t* slot_ids, const int32_t* anchor_positions,
-                           const ds41::SampleParams* sample_params, int B) const noexcept;
+    bool draft_vocab_small(const int32_t* slot_ids, const int32_t* anchor_positions, int B) const noexcept;
     ds41::draft_vocab::Tables     draft_vocab_{};
     ds41::draft_vocab::Follow     draft_vocab_follow_;
     ds41::draft_vocab::Mode       draft_vocab_mode_ = ds41::draft_vocab::Mode::Off;

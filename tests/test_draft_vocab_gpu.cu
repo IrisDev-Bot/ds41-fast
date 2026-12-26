@@ -105,6 +105,7 @@ namespace {
 #include "../src/runtime/16d_draft_vocab.cuh"
 
 namespace dv = ds41::draft_vocab;
+namespace g16 = ds41::lmhead_g16;
 namespace p17 = ds41::dspark_p17f;
 namespace gt8 = ds41::gumbel_top8;
 using Cand = gt8::RankTop12LseCand;

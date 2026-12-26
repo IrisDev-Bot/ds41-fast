@@ -17,7 +17,11 @@ void test_switch() {
     for (int w = 1; w <= 4; ++w) {
         for (const char* v : {static_cast<const char*>(nullptr), "", "0", "3", "11", "on", " 1"}) CHECK(dv::parse_mode(v, w) == dv::Mode::Off);
         CHECK(dv::parse_mode("1", w) == (w <= 2 ? dv::Mode::On : dv::Mode::Off));
-        CHECK(dv::parse_mode("2", w) == (w <= 2 ? dv::Mode::EvenSeeds : dv::Mode::Off));
+        CHECK(dv::parse_mode("2", w) == (w <= 2 ? dv::Mode::Alternate : dv::Mode::Off));
+    }
+    for (int p : {0, 63, 64, 127, 128, 1 << 20}) {
+        CHECK(!dv::in_turn(dv::Mode::Off, p) && dv::in_turn(dv::Mode::On, p));
+        CHECK(dv::in_turn(dv::Mode::Alternate, p) == (p / 64 % 2 == 0));
     }
 }
 

@@ -1676,15 +1676,9 @@ void Ds41Tp4Runtime::init_draft_vocab() {
 }
 
 // True if no request of the batch has fed a token of another script lately.
-bool Ds41Tp4Runtime::draft_vocab_small(const int32_t* slot_ids, const int32_t* anchor_positions,
-                                       const ds41::SampleParams* sample_params, int B) const noexcept {
-    if (draft_vocab_.rows == 0) return false;
-    for (int b = 0; b < B; ++b) {
-        if (!draft_vocab_follow_.small_ok(slot_ids[b], anchor_positions[b])) return false;
-        if (draft_vocab_mode_ == ds41::draft_vocab::Mode::EvenSeeds && (!sample_params || (sample_params[b].seed & 1u) != 0u)) {
-            return false;
-        }
-    }
+bool Ds41Tp4Runtime::draft_vocab_small(const int32_t* slot_ids, const int32_t* anchor_positions, int B) const noexcept {
+    if (draft_vocab_.rows == 0 || !ds41::draft_vocab::in_turn(draft_vocab_mode_, anchor_positions[0])) return false;
+    for (int b = 0; b < B; ++b) if (!draft_vocab_follow_.small_ok(slot_ids[b], anchor_positions[b])) return false;
     return true;
 }
 
