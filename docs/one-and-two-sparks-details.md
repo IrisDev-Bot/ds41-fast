@@ -43,9 +43,22 @@ Packed scales make an expert 17.262 instead of 18&nbsp;MiB on one Spark and 8.62
 
 ### Read-ahead for the next layer
 
-One Spark: `DS41_OFFLOAD_ROUTER_PRED=1` · two Sparks: `DS41_TP2_LOOKAHEAD_MAX=4`
+One Spark: `DS41_OFFLOAD_ROUTER_PRED=1` · two Sparks: `DS41_OFFLOAD_ROUTER_PRED=2`, `DS41_TP2_LOOKAHEAD_MAX=4` · on
 
-One Spark asks the router of the next layer for up to 5 experts (`DS41_OFFLOAD_ROUTER_PRED=1`) and reads all three weight matrices of each (`DS41_OFFLOAD_ROUTER_PRED_W2=1`), two Sparks guess up to 4 from past requests (`DS41_TP2_LOOKAHEAD_MAX`). On two Sparks the router measured 0 to 1.5% slower, so it is off there. On one Spark, the first two matrices of all guesses are read first, then the third, as soon as the drive is free. A place for a guess takes 36&nbsp;MiB of memory on one Spark and 18&nbsp;MiB per Spark on two. Two Sparks only read a guess while guesses like it have been right often enough. With a single chat that is almost never the case, so there the read-ahead mostly helps when several chats run at the same time. A wrong guess costs a read and nothing else.
+While the GPU computes one layer, the SSD already reads experts that the next layer will probably need. A wrong guess costs a read and nothing else.
+
+- **One Spark** asks the router of the next layer for up to 5 experts and reads all three weight matrices of each (`DS41_OFFLOAD_ROUTER_PRED_W2=1`): the first two of all guesses first, then the third, as soon as the drive is free. A place for a guess takes 35&nbsp;MiB of memory.
+- **Two Sparks** guess in two ways and read the first two matrices. A new prompt needs experts that no earlier request has read, and only the router finds those, up to 3 per layer. But it costs a small kernel per layer. So it guesses only while the last steps missed experts (more than 3 per step on average, until 1.5) and past requests had named less than 4% of them (until 8%). Otherwise past requests make the guess, up to 4 per layer, and only while guesses like it have been right often enough: they are free, and with a prompt that came again they named a third of the missing experts. A place for a guess takes 17&nbsp;MiB per Spark, a 4-bit copy of the routers 37&nbsp;MiB.
+
+Two Sparks, one chat, 2,200&nbsp;MHz, temperature 0, the first 160 tokens of new prompts, against past requests alone. Four starts, both ways in turns inside each:
+
+| Prompts | Past requests alone | With the router | Missing experts per step |
+| :--- | ---: | ---: | ---: |
+| Prose, 12 prompts | 42.0&nbsp;ms per step | 41.7&nbsp;ms (-0.7%) | 6.8 |
+| Code, 6 prompts | 57.8&nbsp;ms per step | 56.9&nbsp;ms (-1.5%) | 20.1 |
+| Agents, 6 prompts | 50.8&nbsp;ms per step | 50.5&nbsp;ms (-0.7%) | 12.7 |
+
+Prompts that came again did not change measurably (prose -0.1%, code +0.1%): there the router guessed in only 17% of the steps. With four chats at once, new prompts took 0.5% less time and repeated ones did not change measurably (+0.2%). Same output bits.
 
 ## Which expert leaves RAM
 
