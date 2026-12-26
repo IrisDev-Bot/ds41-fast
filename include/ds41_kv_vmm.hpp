@@ -1017,18 +1017,21 @@ inline bool vote_pressure(bool local_pressure, VoteFn&& vote, bool* any_pressure
     return true;
 }
 
+// `pressed() -> bool` of the three transactions below looks at the free memory of this rank. It is called once, right before
+// the last vote, because the transaction itself takes or frees gigabytes.
+
 // The periodic probe, the end of a growth that was given up, and the end of an eviction.
-template<class Ring>
-inline bool run_ring_probe(bool local_ok, bool local_pressure, Ring&& ring, bool* any_pressure_out = nullptr) noexcept {
+template<class PressedFn, class Ring>
+inline bool run_ring_probe(bool local_ok, PressedFn&& pressed, Ring&& ring, bool* any_pressure_out = nullptr) noexcept {
     if (any_pressure_out) *any_pressure_out = false;
     PatientVotes vote(ring);
     bool all_ok = false;
-    return vote(local_ok, &all_ok) && all_ok && vote_pressure(local_pressure, vote, any_pressure_out);
+    return vote(local_ok, &all_ok) && all_ok && vote_pressure(static_cast<bool>(pressed()), vote, any_pressure_out);
 }
 
 // Growth. local_map() -> MapResult, rollback() -> bool. A rank may map for kGrowMapMs and one page longer.
-template<class LocalMapFn, class RollbackFn, class Ring>
-inline TxOutcome run_ring_grow(bool local_pressure, LocalMapFn&& local_map, RollbackFn&& rollback, Ring&& ring,
+template<class PressedFn, class LocalMapFn, class RollbackFn, class Ring>
+inline TxOutcome run_ring_grow(PressedFn&& pressed, LocalMapFn&& local_map, RollbackFn&& rollback, Ring&& ring,
                                bool* any_pressure_out = nullptr) noexcept {
     if (any_pressure_out) *any_pressure_out = false;
     PatientVotes vote(ring);
@@ -1041,7 +1044,7 @@ inline TxOutcome run_ring_grow(bool local_pressure, LocalMapFn&& local_map, Roll
         bool all_clean = false;
         if (!voted || !vote(clean, &all_clean) || !all_clean) return TxOutcome::kFatal;
     }
-    if (!vote_pressure(local_pressure, vote, any_pressure_out)) return TxOutcome::kFatal;
+    if (!vote_pressure(static_cast<bool>(pressed()), vote, any_pressure_out)) return TxOutcome::kFatal;
     return all_mapped ? TxOutcome::kCommitted : TxOutcome::kRejected;
 }
 
@@ -1052,8 +1055,8 @@ enum class ShrinkValResult : uint8_t {
 };
 
 // Shrink. validate() -> ShrinkValResult, unmap() -> bool. No rank unmaps before all ranks have found the slabs empty.
-template<class ValidateFn, class UnmapFn, class Ring>
-inline TxOutcome run_ring_shrink(bool local_pressure, ValidateFn&& validate, UnmapFn&& unmap, Ring&& ring,
+template<class PressedFn, class ValidateFn, class UnmapFn, class Ring>
+inline TxOutcome run_ring_shrink(PressedFn&& pressed, ValidateFn&& validate, UnmapFn&& unmap, Ring&& ring,
                                  bool* any_pressure_out = nullptr) noexcept {
     if (any_pressure_out) *any_pressure_out = false;
     PatientVotes vote(ring);
@@ -1063,7 +1066,7 @@ inline TxOutcome run_ring_shrink(bool local_pressure, ValidateFn&& validate, Unm
     bool all_valid = false;
     if (!vote(vr == ShrinkValResult::kValid, &all_valid)) return TxOutcome::kFatal;
     if (all_valid && (!vote(static_cast<bool>(unmap()), &all) || !all)) return TxOutcome::kFatal;
-    if (!vote_pressure(local_pressure, vote, any_pressure_out)) return TxOutcome::kFatal;
+    if (!vote_pressure(static_cast<bool>(pressed()), vote, any_pressure_out)) return TxOutcome::kFatal;
     return all_valid ? TxOutcome::kCommitted : TxOutcome::kRejected;
 }
 

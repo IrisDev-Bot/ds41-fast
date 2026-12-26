@@ -149,7 +149,7 @@ inline Config resolve_config(int world_size, const char* on, const char* k, cons
     if (c.enabled && first != nullptr && first[0] >= '0' && first[0] <= '2' && first[1] == '\0') {
         c.start = static_cast<Start>(first[0] - '0');
     }
-    c.gate4 = c.enabled && is_one(gate4);
+    c.gate4 = c.enabled && c.layers != 0ULL && is_one(gate4); // no layer guesses: no small gates to allocate
     c.learn = c.enabled && world_size == 1 && is_one(learn); // one node: all 384 real scores are in one buffer
     return c;
 }

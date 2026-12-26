@@ -580,6 +580,11 @@ void test_config() {
     CHECK(small(1, "1", "1", "1").extra_bytes() == 35u * 1105920u + sizeof(rp::Correction));
     const rp::Config every = small(1, "1", "1", nullptr, "");
     CHECK(every.gate4_layers() == 39u && every.gate4_index(1) == 0u && every.gate4_index(39) == 38u);
+    for (const int w : {1, 2}) { // without a layer that guesses there is nothing to allocate
+        const rp::Config none = small(w, "1", "1", nullptr, "0-38"), last = small(w, "1", "1", nullptr, "0-37");
+        CHECK(none.enabled && none.layers == 0ULL && !none.gate4 && none.extra_bytes() == 0ULL);
+        CHECK(last.gate4 && last.gate4_layers() == 1u && last.extra_bytes() == 1105920u);
+    }
     CHECK(w1.gate4_index(3) == 0u && w1.gate4_index(15) == 12u && w1.gate4_index(18) == 13u && w1.gate4_index(39) == 34u);
     CHECK(rp::raw_bytes(true) == rp::raw_bytes(false) + 64u);
 

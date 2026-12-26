@@ -88,7 +88,8 @@ inline pack::TensorBlock block_of(const pack::TensorEntry& e, int rank, int worl
     if (name == "wo_a.weight" && is(pack::DTYPE_F8_E4M3, tp::kOMidDim, tp::kGroupInDim)) {
         return rows(s.o_mid_first, s.o_mid, tp::kGroupInDim);
     }
-    if (name == "attn_sink" && (is(pack::DTYPE_F32, kNumHeads, 0u) || is(pack::DTYPE_BF16, kNumHeads, 0u))) {
+    const auto sink = [&is](uint32_t dtype) noexcept { return is(dtype, kNumHeads, 0u) || is(dtype, kNumHeads, 1u); }; // [64] or [64,1]
+    if (name == "attn_sink" && (sink(pack::DTYPE_F32) || sink(pack::DTYPE_BF16))) {
         return rows(s.head_first, s.heads, 1u);
     }
     if (name == "wo_b.weight" && is(pack::DTYPE_F8_E4M3, kHiddenSize, tp::kOMidDim)) {

@@ -640,13 +640,13 @@ bool Ds41ModelWeights::decode_or_bind_fp8(
             s_cols = static_cast<int>(cut->cols / 32u);
         }
         uint8_t* d_sc = nullptr;
+        owned_gpu_allocs_.push_back(nullptr); // may throw, so before the buffer exists; release() frees it, also after an error
         if (!check_cuda(cudaMalloc(&d_sc, decoded.size()), "cudaMalloc dense scale", err_out)) return false;
+        owned_gpu_allocs_.back() = d_sc;
         if (!check_cuda(cudaMemcpy(d_sc, decoded.data(), decoded.size(), cudaMemcpyHostToDevice),
                         "cudaMemcpy dense scale", err_out)) {
-            cudaFree(d_sc);
             return false;
         }
-        owned_gpu_allocs_.push_back(d_sc);
         out.scale        = d_sc;
         out.scale_rows   = s_rows;
         out.scale_cols   = s_cols;
