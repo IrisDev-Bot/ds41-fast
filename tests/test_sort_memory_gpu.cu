@@ -62,8 +62,12 @@ int main() {
     CHECK(all.size() >= 8);
     settle();
     { // 3.
-        const Result r = sort_free_memory(8 * kGib, 3500.0, Order::kTurns);
-        CHECK(r.state != State::kBroken);
+        Result r;
+        for (int go = 0; go < 3 && r.state != State::kSorted; ++go) { // taking what was just freed can last too long
+            if (go > 0) std::this_thread::sleep_for(std::chrono::seconds(8));
+            r = sort_free_memory(8 * kGib, 3500.0, Order::kTurns);
+            CHECK(r.state != State::kBroken);
+        }
         if (r.state != State::kSorted) { std::printf("3. cannot tell here (%s), run it again\n", r.why); return 3; }
         settle();
         double highest = 0.0;
