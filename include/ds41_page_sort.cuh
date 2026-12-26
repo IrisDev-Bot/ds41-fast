@@ -122,8 +122,8 @@ private:
         if (err_ != cudaSuccess || blocks_ <= 0) return false;
         const int warm = per_test == 2 ? kWarmUp : 1, all = tests + warm;
         host_.resize(static_cast<size_t>(all) * static_cast<size_t>(per_test));
-        for (int t = 0; t < all; ++t) { // the warm-up reads tests from the end of the list, they are far away from the first ones
-            const int from = t < warm ? (tests - 1 - t % tests) : t - warm;
+        for (int t = 0; t < all; ++t) { // the warm-up reads the tests that come after the first `warm` ones, the last of them first
+            const int from = t < warm ? (2 * warm - 1 - t) % tests : t - warm;
             for (int k = 0; k < per_test; ++k) {
                 const uint32_t p = pages[static_cast<size_t>(from) * static_cast<size_t>(per_test) + static_cast<size_t>(k)];
                 host_[static_cast<size_t>(t) * static_cast<size_t>(per_test) + static_cast<size_t>(k)] = p < n_ ? static_cast<uint32_t>(base_ + p) : known_[p - n_];
@@ -171,10 +171,12 @@ private:
     std::vector<unsigned long long> clocks_;
 };
 
-// Kind of each of the n_pages pages of 2 MiB at `base`: 1, 2 or kUnknown. The pages are mapped, in any order, and are only
-// read. With `known` the kinds get the numbers of those pages, else any. false: no two kinds, or an error, and every page is
-// kUnknown. Takes the whole memory bandwidth for 1 to 2 s: nothing else should read meanwhile. Below 1 MiB of GPU memory and
-// 20 MiB of host memory of its own, freed at the end. Prints one line.
+// Kind of each of the n_pages pages of 2 MiB at `base`: 1, 2 or kUnknown. The pages are mapped, in any order, and are only read.
+//   true                       sorted. With `known` the kinds have the numbers of those pages, else any
+//   true, report->one_kind     practically all pages are of one kind: all are 1, nothing has to be done
+//   false                      cannot tell (disturbed, no two kinds, out of time) or an error: all are kUnknown
+// Takes the whole memory bandwidth for 0.5 s (16 GiB) to 3 s (100 GiB): nothing else should read meanwhile. Below 1 MiB of GPU
+// memory and 20 MiB of host memory of its own, freed at the end. Prints one line.
 inline bool sort_pages(const void* base, size_t n_pages, double limit_ms, uint8_t* kinds, Report* report = nullptr, const Known* known = nullptr,
                        ReadShape shape = {}) {
     const auto start = std::chrono::steady_clock::now();

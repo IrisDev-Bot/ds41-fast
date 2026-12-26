@@ -98,7 +98,7 @@ int main(int argc, char** argv) {
     cudaDeviceProp prop{};
     CK(cudaGetDeviceProperties(&prop, 0));
     void* held = nullptr;
-    if (hold) { CK(cudaMalloc(&held, static_cast<size_t>(hold) << 30)); CK(cudaMemset(held, 1, static_cast<size_t>(hold) << 30)); }
+    if (hold) { CK(cudaMalloc(&held, static_cast<size_t>(hold) << 30)); CK(cudaMemset(held, 1, static_cast<size_t>(hold) << 30)); CK(cudaDeviceSynchronize()); }
     const size_t n = static_cast<size_t>(gib) * 512, total = n * ps::kPageBytes;
     CUmemAllocationProp ap{};
     ap.type = CU_MEM_ALLOCATION_TYPE_PINNED;
@@ -221,34 +221,48 @@ int main(int argc, char** argv) {
         std::printf("raw times written | %s\n", line);
         std::fclose(f);
     }
+    // 0: cannot tell, 1: sorted, 2: practically one kind, and a kernel of this file agrees
     const auto call = [&](const char* name, size_t from, size_t count, const ps::Known* known) {
         ps::Report r;
         const bool fine = ps::sort_pages(base + from * ps::kPageBytes, count, limit, kinds.data() + from, &r, known, shape);
         ps::print_line(line, sizeof line, r, fine);
         std::printf("%s: %s | %d tests, %d of them again\n", name, line, r.tests, r.again);
+        std::vector<uint32_t> all(count); for (size_t i = 0; i < count; ++i) all[i] = static_cast<uint32_t>(from + i);
+        const double gbps = quant(sets(all, 60), .5);
+        std::printf("    random sets of all pages of this call: %.1f GB/s\n", gbps);
         std::fflush(stdout);
-        return fine;
+        return !fine ? 0 : !r.one_kind ? 1 : gbps > 246.0 ? 2 : 0;
     };
-    const auto compare = [&](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) { // the numbers of two sortings may be swapped
+    const auto compare = [&](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b, size_t from, size_t to) { // the numbers of two sortings may be swapped
         size_t same = 0, both = 0;
-        for (size_t i = 0; i < n; ++i) if (a[i] && b[i]) { ++both; same += a[i] == b[i]; }
-        std::printf("    %.2f %% equal of %zu pages known in both\n", 100.0 * static_cast<double>(std::max(same, both - same)) / static_cast<double>(std::max<size_t>(1, both)), both);
-        return both < n * 95 / 100 ? 0.0 : static_cast<double>(std::max(same, both - same)) / static_cast<double>(both);
+        for (size_t i = from; i < to; ++i) if (a[i] && b[i]) { ++both; same += a[i] == b[i]; }
+        std::printf("    %.2f %% equal of %zu pages known in both, %zu asked\n", 100.0 * static_cast<double>(std::max(same, both - same)) / static_cast<double>(std::max<size_t>(1, both)), both, to - from);
+        return both * 100 < (to - from) * 95 ? 0.0 : static_cast<double>(std::max(same, both - same)) / static_cast<double>(both);
     };
-    bool sorted = call("one call", 0, n, nullptr);
-    if (sorted) judge(kinds);
+    const int whole = call("one call", 0, n, nullptr);
+    if (whole == 1) judge(kinds);
     first = kinds;
     const size_t cut_at = static_cast<size_t>(first_gib) * 512;
-    double equal = 0.0, right = 0.0;
-    if (call("first of two calls", 0, cut_at, nullptr)) {
-        ps::Known known;
+    double equal = 1.0, right = 1.0;
+    const int one = call("first of two calls", 0, cut_at, nullptr);
+    ps::Known known;
+    if (one == 1) {
         std::vector<uint32_t> order(cut_at); for (size_t i = 0; i < cut_at; ++i) order[i] = static_cast<uint32_t>(i);
         std::shuffle(order.begin(), order.end(), rng);
         for (const uint32_t p : order) if (kinds[p] && known.page[kinds[p] - 1].size() < 64) known.page[kinds[p] - 1].push_back(base + p * ps::kPageBytes);
-        const bool second = call("second, with known pages", cut_at, n - cut_at, &known);
-        if (second) { judge(kinds); if (sorted) equal = compare(first, kinds); }
-        sorted = sorted && second;
-    } else sorted = false;
+    }
+    const int two = call(one == 1 ? "second, with known pages" : "second, without known pages", cut_at, n - cut_at, one == 1 ? &known : nullptr);
+    const bool together = one == 1 && two == 1; // the numbers of both calls mean the same
+    if (together) judge(kinds);
+    // Every part that is sorted against another answer for it. A part of one kind has its own speed as the proof.
+    const auto against = [&](const std::vector<uint8_t>& other) {
+        double worst = 1.0;
+        if (together) return compare(kinds, other, 0, n);
+        if (one == 1) worst = std::min(worst, compare(kinds, other, 0, cut_at));
+        if (two == 1) worst = std::min(worst, compare(kinds, other, cut_at, n));
+        return worst;
+    };
+    if (whole == 1) equal = against(first);
 
     // The slow judge also runs if a sorting failed: then it tells whether there was something to find.
     t0 = std::chrono::steady_clock::now();
@@ -294,14 +308,21 @@ int main(int argc, char** argv) {
         std::vector<uint8_t> truth(n); size_t split = 0;
         for (size_t i = 0; i < n; ++i) { truth[i] = diff[i] > cut ? 1 : 2; split += (half[0][i] > cut) != (half[1][i] > cut); }
         std::printf("\n    its two halves differ in %.2f %% of the pages\n", 100.0 * static_cast<double>(split) / static_cast<double>(n));
-        const double own_gain = judge(truth);
-        if (own_gain < 1.05 || split > n / 50) std::printf("    it is not sure itself\n");
-        else if (sorted) { std::printf("    against the one call:\n"); right = compare(first, truth); std::printf("    against the two calls:\n"); right = std::min(right, compare(kinds, truth)); }
+        const double before = gain, own_gain = judge(truth);
+        gain = before; // that of the sortings
+        if (own_gain < 1.05 || split > n / 50) { std::printf("    it is not sure itself\n"); right = whole == 2 ? 1.0 : 0.0; }
+        else {
+            std::printf("    against the one call, then the two calls:\n");
+            right = whole == 1 ? compare(first, truth, 0, n) : whole == 2 ? 1.0 : 0.0;
+            right = std::min(right, against(truth));
+        }
         if (std::FILE* f = csv.empty() ? nullptr : std::fopen(csv.c_str(), "w")) { for (size_t i = 0; i < n; ++i) std::fprintf(f, "%zu,%d,%d,%d,%.3f,%.3f\n", i, first[i], kinds[i], truth[i], half[0][i], half[1][i]); std::fclose(f); }
     }
-    const bool pass = sorted && gain > 1.05 && equal > 0.99 && right > 0.99;
+    else { std::printf("    it has too few references of one kind\n"); right = whole == 2 ? 1.0 : 0.0; }
+    if (gain > 1e8) gain = 1.0; // nothing was sorted
+    const bool pass = whole && one && two && (whole == 2 || gain > 1.05) && equal > 0.99 && right > 0.99;
     CK(cudaStreamDestroy(st)); CK(cudaFree(at)); CK(cudaFree(sink));
     CU(cuMemUnmap(va, total)); CU(cuMemAddressFree(va, total)); if (held) CK(cudaFree(held));
-    std::printf("%s: smallest gain of a kind over all pages %.1f %%, equal answers of the two sortings %.2f %%, right after the slow judge %.2f %%\n", pass ? "PASS" : "FAIL", 100.0 * (gain - 1.0), 100.0 * equal, 100.0 * right);
+    std::printf("%s: answers %d %d %d (0 cannot tell, 1 sorted, 2 one kind), smallest gain of a kind over all pages %.1f %%, equal answers of the two sortings %.2f %%, right after the slow judge %.2f %%\n", pass ? "PASS" : "FAIL", whole, one, two, 100.0 * (gain - 1.0), 100.0 * equal, 100.0 * right);
     return pass ? 0 : 1;
 }
