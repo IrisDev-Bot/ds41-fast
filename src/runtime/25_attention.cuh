@@ -2274,10 +2274,16 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
             }
         }
     } else if (!ring_wait_l2pf_active && !force_prefill_kernels && M_q >= 2 && M_q <= 16 && env_l2pf() && s_aux_ != nullptr && weights_->world_size() > 1 && lw.wo_a.valid()) {
-        const size_t woa_bytes = std::min<size_t>(
-            static_cast<size_t>(lw.wo_a.rows) * lw.wo_a.cols, 1024ULL * 1024);
+        const void* woa_ptr = nullptr;
+        size_t woa_bytes = 0u;
+        if (!z2b_bridge_ || !z2b_bridge_->wo_a_prefetch_span(layer_id, M_q, kOLoraRank, 4096, o_groups_local,
+                                                             tp_shard.group_off(lw.attn_sharded_in_pack) * kOLoraRank, woa_ptr, woa_bytes)) {
+            woa_ptr   = lw.wo_a.weight;
+            woa_bytes = static_cast<size_t>(lw.wo_a.rows) * lw.wo_a.cols;
+        }
+        woa_bytes = std::min<size_t>(woa_bytes, 1024ULL * 1024);
         if (attn_l2pf_join_guard.fork()) {
-            rt_l2_prefetch_paced_kernel<<<1, 32, 0, s_aux_>>>(lw.wo_a.weight, woa_bytes, 16u);
+            rt_l2_prefetch_paced_kernel<<<1, 32, 0, s_aux_>>>(static_cast<const uint8_t*>(woa_ptr), woa_bytes, 16u);
         }
     }
     if (use_any_cqsp64) {
