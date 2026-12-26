@@ -293,8 +293,19 @@ $(BUILD)/bench_nvme_kv_interference: tests/bench_nvme_kv_interference.cpp includ
 $(BUILD)/test_nvme_kv_gpu: tests/test_nvme_kv_gpu.cu include/ds41_kv_layout.hpp include/ds41_nvme_kv_tier.hpp include/ds41_nvme_kv_store.hpp | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) $< -lpthread -o $@
 
-$(BUILD)/test_prefix_share_host: tests/test_prefix_share_host.cpp include/ds41_prefix_limits.hpp include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_spec.hpp include/ds41_config.h | $(BUILD)
-	$(CXX) $(CXXFLAGS) tests/test_prefix_share_host.cpp -o $@
+$(BUILD)/gen/finish_request.inc: src/engine/12_step_tp4.cuh tests/extract_methods.py | $(BUILD)
+	@mkdir -p $(@D)
+	python3 -B tests/extract_methods.py $< $@ 'ds41_status_t finish_request_tp4_locked('
+
+$(BUILD)/gen/inflight_holds.inc: src/engine/10_step_common.cuh tests/extract_methods.py | $(BUILD)
+	@mkdir -p $(@D)
+	python3 -B tests/extract_methods.py $< $@ 'inline bool has_numerical_fault(' 'inline bool fault_cleanup_pending_locked(' \
+		'inline bool resolve_inflight_holds_locked('
+
+PREFIX_SHARE_DEPS := tests/test_prefix_share_host.cpp $(BUILD)/gen/finish_request.inc $(BUILD)/gen/inflight_holds.inc include/ds41_prefix_cancel_park.hpp include/ds41_prefix_limits.hpp include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_numeric_guard.hpp include/ds41_spec.hpp include/ds41_config.h
+
+$(BUILD)/test_prefix_share_host: $(PREFIX_SHARE_DEPS) | $(BUILD)
+	$(CXX) $(CXXFLAGS) -I$(BUILD)/gen $< -o $@
 
 PREFIX_INFLIGHT_HOST_DEPS := tests/test_prefix_inflight_host.cpp include/ds41_prefix_cancel_park.hpp include/ds41_prefix_image.hpp include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_sched.hpp include/ds41_spec.hpp include/ds41_startup_agree.hpp include/ds41_kv_layout.hpp include/ds41_config.h
 $(BUILD)/test_prefix_inflight_host: $(PREFIX_INFLIGHT_HOST_DEPS) | $(BUILD)
@@ -1535,8 +1546,8 @@ $(ASAN_BUILD)/test_l20_ckpt_host: tests/test_l20_ckpt_host.cpp include/ds41_l20_
 $(ASAN_BUILD)/test_nvme_kv_host: tests/test_nvme_kv_host.cpp include/ds41_nvme_kv_tier.hpp include/ds41_nvme_kv_store.hpp include/ds41_kv_nvme_l2.hpp include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) -pthread tests/test_nvme_kv_host.cpp -o $@
 
-$(ASAN_BUILD)/test_prefix_share_host: tests/test_prefix_share_host.cpp include/ds41_prefix_limits.hpp include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_spec.hpp include/ds41_config.h | $(ASAN_BUILD)
-	$(CXX) $(ASAN_FLAGS) tests/test_prefix_share_host.cpp -o $@
+$(ASAN_BUILD)/test_prefix_share_host: $(PREFIX_SHARE_DEPS) | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) -I$(BUILD)/gen $< -o $@
 
 $(ASAN_BUILD)/test_prefix_inflight_host: $(PREFIX_INFLIGHT_HOST_DEPS) | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) $< -o $@

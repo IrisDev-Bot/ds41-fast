@@ -106,7 +106,8 @@ struct ActiveReq {
     // never batched with other requests), and its first chunk runs with the prefill kernels.
     bool micro_cont = false;
     bool resume_force_class = false;
-    // Validation builds only: a deliberately wrong (negative-control) resume never parks its slot.
+    // Never parks its slot and serves nobody else: it may have read a page of a request with a numerical fault. In
+    // validation builds also a deliberately wrong (negative-control) resume.
     bool resume_no_park = false;
     // DS41_PREFIX_CANCEL_PARK: lengths of the copied checkpoint snapshots that were still valid
     // right after a checkpoint adoption (0 = none). A cancel may re-park exactly these.

@@ -2157,11 +2157,22 @@ inline void drop_stuck_holds_locked(ds41_engine_t* engine, const std::vector<std
     }
 }
 
+// Did this request see a value that may come from cached KV state? A callback error or dead end of a grammar does not.
+inline bool has_numerical_fault(const ActiveReq& r) noexcept {
+    return r.faulted() && r.fault != ds41::numeric_guard::Fault::kGrammar;
+}
+// The step after a fault takes the suspect state out of the cache (finish_request_tp4_locked). Before that no
+// request may start from the cache or from a running one: a new one starts cold, a held one waits.
+inline bool fault_cleanup_pending_locked(const ds41_engine_t* engine) noexcept {
+    return std::any_of(engine->reqs.begin(), engine->reqs.end(), [](const auto& r) { return has_numerical_fault(r.second); });
+}
+
 // Rank 0, between two commands of a step: every held request whose leader completed a chunk or left
 // either attaches, waits on, or joins the prefill queue. Returns false only on a fatal error.
 inline bool resolve_inflight_holds_locked(ds41_engine_t* engine, const std::vector<uint64_t>& req_ids) {
     namespace pr = ds41::prefix_resume;
     if (!engine->prefix_inflight_share_enabled && !engine->prefix_split_enabled) return true; // nothing is ever held
+    if (fault_cleanup_pending_locked(engine)) return true; // an exact cache hit can fault right before this
     std::vector<std::pair<uint64_t, uint64_t>> held;         // admission order: (serial, request id)
     for (uint64_t id : req_ids) {
         const auto it = engine->reqs.find(id);

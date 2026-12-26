@@ -2526,6 +2526,7 @@ static ds41_status_t ds41_engine_submit_internal(
         const bool prefix_ok = !has_vision || engine->prefix_xmodal_enabled;
 
         std::lock_guard<std::mutex> lk(engine->mu);
+        const bool reuse_ok = prefix_ok && !fault_cleanup_pending_locked(engine);
         const uint64_t bcast_epoch_start = engine->cluster.ctrl_broadcast_epoch();
         bool vis_sync_lost = false;
         try {
@@ -2646,7 +2647,7 @@ static ds41_status_t ds41_engine_submit_internal(
 
         // DS41_NVME_KV: bring a stored conversation back as a parked slot if that beats everything
         // in memory. Salted namespaces never restore unsalted persistent NVMe records.
-        if (engine->nvme_kv && !has_vision && prompt_len > 0 &&
+        if (engine->nvme_kv && reuse_ok && !has_vision && prompt_len > 0 &&
             req_salt_id == 0ULL &&
             !nvme_kv_maybe_restore_locked(
                 engine, prompt_tokens, prompt_len, req_ns_id, req_glp_active, req_prompt, req_max_tok, kv_pool_tokens)) {
@@ -2679,7 +2680,7 @@ static ds41_status_t ds41_engine_submit_internal(
         // cold prefill would; otherwise the request takes a resume plan or prefills cold.
         ds41::ParkedSlotPrefixManager::MatchResult park_match{};
         ds41::prefix_resume::CkptGateResult park_gate{};
-        if (prefix_ok && engine->use_tp4_runtime && engine->prefix_park_enabled && prompt_len > 0 &&
+        if (reuse_ok && engine->use_tp4_runtime && engine->prefix_park_enabled && prompt_len > 0 &&
             prompt_len <= static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
             const ds41::prefix_resume::DispatchThresholds gate_disp =
                 prefix_dispatch_thresholds(engine, req_glp_active);
@@ -2752,7 +2753,7 @@ static ds41_status_t ds41_engine_submit_internal(
         ds41::prefix_resume::Plan resume_plan{};
         int32_t resume_donor = -1;
         bool resume_unsafe = false;
-        if (prefix_ok && engine->use_tp4_runtime && engine->prefix_park_enabled &&
+        if (reuse_ok && engine->use_tp4_runtime && engine->prefix_park_enabled &&
             engine->prefix_resume_level > 0 && engine->batch_invariant_exact && prompt_len > 0 &&
             prompt_len <= static_cast<size_t>(std::numeric_limits<int32_t>::max()) &&
             !(park_match.found && park_match.exact_full_prompt)) {
@@ -2810,7 +2811,7 @@ static ds41_status_t ds41_engine_submit_internal(
         // is an ordinary resume: same child slot, donor pin, KV budget and vote. If it is given up, the
         // replay plan it displaced is next.
         ds41::prefix_resume::ResumeFallbacks resume_fallbacks;
-        if (prefix_ok && img_marks.empty() && engine->l20_ckpt_enabled && prompt_len > 0 &&
+        if (reuse_ok && img_marks.empty() && engine->l20_ckpt_enabled && prompt_len > 0 &&
             prompt_len <= static_cast<size_t>(std::numeric_limits<int32_t>::max()) &&
             !(park_match.found && park_match.exact_full_prompt)) {
             const int32_t P = static_cast<int32_t>(prompt_len);
@@ -2832,7 +2833,7 @@ static ds41_status_t ds41_engine_submit_internal(
         // budget, but resolve_inflight_holds_locked keeps it out of the prefill queue. Either choice
         // first displaces the parked plan and gives it back if it cannot be admitted.
         ds41::prefix_resume::InflightChoice inflight{};
-        if (prefix_ok && prefix_inflight_active(engine) && !engine->reqs.empty() && prompt_len > 0 &&
+        if (reuse_ok && prefix_inflight_active(engine) && !engine->reqs.empty() && prompt_len > 0 &&
             prompt_len <= static_cast<size_t>(std::numeric_limits<int32_t>::max()) &&
             !(park_match.found && park_match.exact_full_prompt)) {
             namespace pr = ds41::prefix_resume;

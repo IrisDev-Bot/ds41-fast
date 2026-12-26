@@ -69,6 +69,7 @@ Each change was measured alone, so do not add them up. All are on by default. [T
 - **An interrupted start** no longer blocks the next one while it reads new Engram files.
 - **A drive that hangs** while the server stops can no longer write into memory that was already freed. Very unlikely, and also in v0.19.0.
 - **One Spark, memory runs out while a draft is prepared:** the engine now always stops with a final error, as the server already did. Before, a program that calls the library itself could try the step again and get other tokens.
+- **A [numerical fault](docs/running.md#numerical-faults)** removes the cached prompt it may have come from. A second chat that had started from the same prompt and was still running could bring it back into the cache. Very unlikely, and also in v0.19.0.
 - **Turning thinking off:** `"thinking": {"type": "disabled"}` and `chat_template_kwargs: {"thinking_mode": "chat"}` were ignored in chat completions and now work.
 
 ## v0.19.0 — 2026-12-25
