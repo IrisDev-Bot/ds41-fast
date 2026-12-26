@@ -2001,7 +2001,7 @@ $(BUILD)/test_dspark_m3_pdl_gpu: tests/test_dspark_m3_pdl_gpu.cu $(LIB_CUDA_HDRS
 test-dspark-m3-pdl-gpu: $(BUILD)/test_dspark_m3_pdl_gpu
 	./$<
 
-$(BUILD)/test_dense_one_copy_gpu: tests/test_dense_one_copy_gpu.cu $(LIB_CUDA_HDRS) | $(BUILD)
+$(BUILD)/test_dense_one_copy_gpu: tests/test_dense_one_copy_gpu.cu $(LIB_CUDA_HDRS) $(wildcard src/runtime/*.cuh) | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) -DDS41_CUDA_MALLOC_SLAB=1 $< -lcuda -lpthread -ldl -o $@
 
 LIB_CUDA_DEFS := -DDS41_CUDA_MALLOC_SLAB=1 -DDS41_USE_CUDART=1 -DDS41_ENABLE_CUDA_VMM=1

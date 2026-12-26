@@ -82,7 +82,7 @@ bool Ds41Tp4Runtime::dense_complete(std::string* err_out) const {
             const auto&          p = dense_one_->gpu.matrix(L, k);
             bool ok = w.packed_only ? z2b_bridge_ && p.bytes() == static_cast<uint64_t>(w.rows) * static_cast<uint64_t>(w.cols)
                                     : p.n == 0 && ds41::dense_one::is_set(w.weight);
-            for (int i = 0; i < p.n; ++i) ok = ok && z2b_bridge_->holds(p.block[static_cast<size_t>(i)].view);
+            for (int i = 0; i < p.n; ++i) ok = ok && z2b_bridge_->holds(L, ds41::dense_one::kMatrixKind[k], i == 1, p.block[static_cast<size_t>(i)].view);
             if (ok) continue;
             if (err_out) *err_out = "DS41_DENSE_ONE_COPY: " + std::string(ds41::dense_one::kind_name(k)) + " of layer " + std::to_string(L) + " is not in memory";
             return false;
@@ -95,7 +95,6 @@ bool Ds41Tp4Runtime::dense_complete(std::string* err_out) const {
 // expert slots are counted, so they get the difference.
 bool Ds41Tp4Runtime::init_dense_one_copy(std::string* err_out) {
     namespace one = ds41::dense_one;
-    using ds41::z2b::Z2bMatrixKind;
     if (!weights_->dense_store()) return true;
     const auto t0 = std::chrono::steady_clock::now();
     auto fail = [&](const char* why) {
@@ -104,6 +103,8 @@ bool Ds41Tp4Runtime::init_dense_one_copy(std::string* err_out) {
     };
     dense_one_ = std::make_unique<DenseOneCopy>();
     DenseOneCopy& d = *dense_one_;
+    d.raw.reserve(kNumLayers * one::kKinds); // no allocation is lost and no pointer stays if host memory runs out
+    d.raw_ids.reserve(kNumLayers * one::kKinds);
     d.store  = weights_->dense_store();
     if (d.store->started) return fail("the raw weights are gone, load the pack again");
     d.store->started = true;
@@ -111,46 +112,8 @@ bool Ds41Tp4Runtime::init_dense_one_copy(std::string* err_out) {
     if (layout.bytes == 0u) return fail("the pack has no matrices of the expected shape");
     if (!check_cuda(d.gpu.init(layout), "dense buffer", err_out)) return false;
 
-    struct Packer final : ds41::z2b::HostWeights {
-        DenseOneCopy& d;
-        uint32_t*     count  = nullptr; // differing words, on the GPU
-        uint64_t      raw_bytes = 0u;
-        uint32_t      matrices  = 0u;
-        explicit Packer(DenseOneCopy& c) : d(c) {}
-        static int kind_of(Z2bMatrixKind k) noexcept {
-            return k == Z2bMatrixKind::WqB ? one::kWqB : k == Z2bMatrixKind::WoA ? one::kWoA :
-                   k == Z2bMatrixKind::WoB ? one::kWoB : k == Z2bMatrixKind::SharedW2 ? one::kSharedW2 : -1;
-        }
-        Raw raw(int layer, Z2bMatrixKind kind) const noexcept override {
-            const auto* m = d.store->find(layer, kind_of(kind));
-            return m ? Raw{m->raw, static_cast<uint32_t>(m->block.rows), static_cast<uint32_t>(m->block.cols)} : Raw{};
-        }
-        bool packed(int layer, Z2bMatrixKind kind, uint64_t at, const ds41::z2b::Z2bView& view, const uint8_t* d_raw, cudaStream_t stream) noexcept override {
-            const int   k = kind_of(kind);
-            const auto* m = d.store->find(layer, k);
-            if (!m) return false;
-            auto&          p     = d.gpu.packed[static_cast<size_t>(layer)][static_cast<size_t>(k)];
-            const uint32_t row   = static_cast<uint32_t>(m->block.cols);
-            uint8_t* const out   = d.gpu.place(k) + at;
-            uint32_t       bad   = 1u;
-            if (p.n == 2 || at + static_cast<uint64_t>(view.N - 1u) * row + view.K > m->bytes() ||
-                one::launch_unpack(view, out, row, stream) != cudaSuccess ||
-                cudaMemsetAsync(count, 0, sizeof(uint32_t), stream) != cudaSuccess) return false;
-            one::count_differences_kernel<<<1024, 256, 0, stream>>>(reinterpret_cast<const uint4*>(out), row / 16u,
-                reinterpret_cast<const uint4*>(d_raw), view.K / 16u, view.N, count);
-            if (cudaGetLastError() != cudaSuccess || cudaMemcpyAsync(&bad, count, sizeof(bad), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
-                cudaStreamSynchronize(stream) != cudaSuccess || bad != 0u) return false;
-            p.block[static_cast<size_t>(p.n++)] = {view, at};
-            p.row_bytes = row;
-            if (p.bytes() < m->bytes()) return true; // the other half comes next
-            d.store->free_raw(layer, k);
-            raw_bytes += p.bytes();
-            ++matrices;
-            return true;
-        }
-    } packer(d);
-    if (!check_cuda(cudaMalloc(&packer.count, sizeof(uint32_t)), "dense check", err_out)) return false;
-    d.raw.push_back(packer.count);
+    one::Packer packer(*d.store, d.gpu);
+    if (!check_cuda(packer.init(), "dense check", err_out)) return false;
 
     auto zcfg = ds41::z2b::Z2bRuntimeConfig::from_env(min_free_ram_mib_);
     zcfg.dspark_enabled = zcfg.dspark_enabled && ds41::tp2_budget::env_z2b_mxfp8_for_world(weights_->world_size());
@@ -165,18 +128,8 @@ bool Ds41Tp4Runtime::init_dense_one_copy(std::string* err_out) {
     z2b_bridge_ = zb.release();
     const auto& stats = z2b_bridge_->stats();
 
-    // What stays raw gets its own memory and keeps its address.
     uint64_t left = 0u;
-    for (int L = 0; L < kNumLayers; ++L) {
-        for (int k = 0; k < one::kKinds; ++k) {
-            const auto* m = d.store->find(L, k);
-            if (!m || !m->raw) continue;
-            d.gpu.packed[static_cast<size_t>(L)][static_cast<size_t>(k)] = {}; // the bridge took the first half back
-            if (!check_cuda(one::place_raw(*d.store, L, k, d.raw), "dense raw", err_out)) return false;
-            d.raw_ids.push_back({L, k});
-            left += m->bytes();
-        }
-    }
+    if (!check_cuda(one::place_rest(*d.store, d.gpu, d.raw, d.raw_ids, left), "dense raw", err_out)) return false;
     constexpr double kMiB = 1048576.0;
     std::fprintf(stderr, "[ds41_dense] rank=%d one copy: %u matrices of %.1f MiB packed into %.1f MiB, every byte checked, %.1f MiB stay raw, "
                  "buffer %.1f MiB, %.2f s (%.2f s packing)\n", weights_->rank(), packer.matrices, static_cast<double>(packer.raw_bytes) / kMiB,

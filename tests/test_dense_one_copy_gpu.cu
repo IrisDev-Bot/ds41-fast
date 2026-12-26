@@ -296,97 +296,128 @@ struct Model {
     const LayerWeights&      layer(int L) const { return layers[size_t(L)]; }
     const Ds41DsparkWeights& dspark() const { return draft; }
 };
-struct Loaded final : z2b::HostWeights {
-    const Four* f[2];
-    int         stop; // the call that finds a difference
-    struct Seen { int layer; z2b::Z2bMatrixKind kind; z2b::Z2bView view; };
-    std::vector<Seen> seen;
-    Loaded(const Four& a, const Four& b, int stop_at) : f{&a, &b}, stop(stop_at) { seen.reserve(64); }
-    const Matrix& of(int L, z2b::Z2bMatrixKind k) const noexcept {
-        const Four& x = *f[L];
-        return k == z2b::Z2bMatrixKind::WqB ? x.qb : k == z2b::Z2bMatrixKind::WoA ? x.oa : k == z2b::Z2bMatrixKind::WoB ? x.ob : x.w2;
+// The product's packer, which finds a difference in one block.
+struct Broken final : one::Packer {
+    int left; // so many blocks are good
+    Broken(one::HostStore& s_, one::Unpacker& u, int good) : one::Packer(s_, u), left(good) {}
+    bool packed(int L, z2b::Z2bMatrixKind k, uint64_t at, const z2b::Z2bView& v, const uint8_t* raw, cudaStream_t st) noexcept override {
+        return left-- != 0 && one::Packer::packed(L, k, at, v, raw, st);
     }
-    Raw raw(int L, z2b::Z2bMatrixKind k) const noexcept override {
-        if (k == z2b::Z2bMatrixKind::IdxWqB) return {};
-        return {of(L, k).hw.data(), uint32_t(of(L, k).rows), uint32_t(of(L, k).cols)};
+};
+// One start of layers 0 and 1, from the loader's sink to the last raw matrix.
+struct Start {
+    Model               m;
+    one::HostStore      store;
+    one::Unpacker       u;
+    z2b::RuntimeBridge  zb;
+    std::vector<void*>  owned;
+    std::vector<one::Id> ids;
+    uint64_t            raw = 0u;
+    uint32_t            packed = 0u;
+    bool                ok = false;
+    const Four*         of[2];
+    static const Matrix& matrix(const Four& f, int k) { return k == one::kWqB ? f.qb : k == one::kWoA ? f.oa : k == one::kWoB ? f.ob : f.w2; }
+    static Fp8WeightView& view(LayerWeights& l, int k) { return k == one::kWqB ? l.wq_b : k == one::kWoA ? l.wo_a : k == one::kWoB ? l.wo_b : l.shared_w2; }
+
+    Start(const Four& a, const Four& b, int world, int rank, int good, const z2b::Z2bRuntimeConfig& z) : m{world, rank}, of{&a, &b} {
+        static const char* const kNames[] = {"attn.wq_b", "attn.wo_a", "attn.wo_b", "ffn.shared_experts.w2"};
+        for (int L = 0; L < 2; ++L) {
+            LayerWeights& lw = m.layers[size_t(L)];
+            lw.bound = true;
+            for (int k = 0; k < one::kKinds; ++k) {
+                const Matrix& w = matrix(*of[L], k);
+                pack::TensorEntry e{};
+                std::snprintf(e.name, sizeof(e.name), "layers.%d.%s.weight", L, kNames[k]);
+                e.dtype = pack::DTYPE_F8_E4M3; e.ndim = 2; e.shape[0] = uint64_t(w.rows); e.shape[1] = uint64_t(w.cols); e.data_nbytes = w.hw.size();
+                if (!store.wants(e) || !store.absorb(e, 0u, w.hw.data(), w.hw.size())) { std::fprintf(stderr, "the store refuses %s\n", e.name); std::exit(3); }
+                Fp8WeightView& v = view(lw, k);
+                v = w.raw();
+                v.weight = nullptr;
+                store.connect(L, k, {&v.weight, &v.packed_only});
+            }
+            lw.shared_w1 = of[L]->w2.raw();
+            std::swap(lw.shared_w1.rows, lw.shared_w1.cols);
+        }
+        store.loaded();
+        auto& d = m.draft.layers[0]; // the draft model packs in any case
+        m.draft.bound = d.bound = true;
+        m.draft.num_layers = 1;
+        d.wq_b = a.qb.raw(); d.wo_a = a.oa.raw(); d.wo_b = a.ob.raw();
+        owned.reserve(8); ids.reserve(8);
+        GPU(u.init(one::layout_of(store)));
+        Broken packer(store, u, good);
+        GPU(packer.init());
+        struct { int start_layer = 0, end_layer = 2; } cfg;
+        ok = zb.init_from_runtime_weights(m, cfg, H, kIndexHeads * kIndexHeadDim, Q, [](int) noexcept { return false; }, s, z, &packer);
+        packed = packer.matrices;
+        if (ok) GPU(one::place_rest(store, u, owned, ids, raw));
     }
-    bool packed(int L, z2b::Z2bMatrixKind k, uint64_t, const z2b::Z2bView& v, const uint8_t*, cudaStream_t) noexcept override {
-        if (int(seen.size()) == stop) return false;
-        seen.push_back({L, k, v});
-        return true;
+    ~Start() { for (void* p : owned) cudaFree(p); }
+    // Each matrix is packed as a whole, in memory and unpacks to its bytes, or it is raw with all of its bytes. -1: neither.
+    int kind_of_memory(int L, int k) {
+        const Matrix&        w = matrix(*of[L], k);
+        const Fp8WeightView& v = view(m.layers[size_t(L)], k);
+        const one::Packed&   p = u.matrix(L, k);
+        const uint8_t*       at = v.weight;
+        if (v.packed_only) {
+            for (int i = 0; i < p.n; ++i) if (!zb.holds(L, one::kMatrixKind[k], i == 1, p.block[size_t(i)].view)) return -1;
+            if (p.bytes() != w.hw.size() || at) return -1;
+            GPU(u.need(L, one::group_of(k), s));
+            u.launched(one::group_of(k), s);
+            at = u.place(k);
+        } else if (p.n != 0 || !at || zb.holds_any(L, one::kMatrixKind[k])) {
+            return -1;
+        }
+        Bytes got(w.hw.size());
+        GPU(cudaStreamSynchronize(s));
+        GPU(cudaMemcpy(got.data(), at, got.size(), cudaMemcpyDeviceToHost));
+        return got == w.hw ? int(v.packed_only) : -1;
     }
 };
 
 void start(const Four& a, const Four& b) {
-    const Four* const of[2] = {&a, &b};
-    struct { int start_layer = 0, end_layer = 2; } cfg;
     z2b::Z2bRuntimeConfig z{};
     z.min_free_ram_mib = 1024u;
-    const auto check = [&](bool ok, const char* what, int stop) {
-        if (!ok) { ++bad; std::printf("[FAIL] start: %s (difference at matrix %d)\n", what, stop); }
+    const auto check = [&](bool good, const char* what, int n) {
+        if (!good) { ++bad; std::printf("[FAIL] start: %s (%d)\n", what, n); }
     };
-    const auto model = [&](int world, int rank) {
-        Model m{world, rank};
-        for (int L = 0; L < 2; ++L) {
-            LayerWeights& lw = m.layers[size_t(L)];
-            lw.bound     = true;
-            lw.wq_b      = of[L]->qb.raw();
-            lw.wo_a      = of[L]->oa.raw();
-            lw.wo_b      = of[L]->ob.raw();
-            lw.shared_w2 = of[L]->w2.raw();
-            lw.shared_w1 = lw.shared_w2;
-            std::swap(lw.shared_w1.rows, lw.shared_w1.cols);
-            for (Fp8WeightView* v : {&lw.wq_b, &lw.wo_a, &lw.wo_b, &lw.shared_w2}) { v->weight = nullptr; v->packed_only = true; }
-        }
-        m.draft.bound = true;
-        m.draft.num_layers = 1;
-        auto& d = m.draft.layers[0];
-        d.bound = true;
-        d.wq_b  = a.qb.raw();
-        d.wo_a  = a.oa.raw();
-        d.wo_b  = a.ob.raw();
-        return m;
-    };
-    const auto init = [&](z2b::RuntimeBridge& zb, const Model& m, Loaded& h) {
-        return zb.init_from_runtime_weights(m, cfg, H, kIndexHeads * kIndexHeadDim, Q, [](int) noexcept { return false; }, s, z, &h);
-    };
-    for (const int stop : {-1, 0, 3, 7}) {
-        const Model m = model(1, 0);
-        Loaded      h(a, b, stop);
-        z2b::RuntimeBridge zb;
-        const bool ok = init(zb, m, h);
-        check(ok == (stop < 0), stop < 0 ? "all matrices are good, but it fails" : "a matrix differs, but the start goes on", stop);
-        if (stop < 0) check(h.seen.size() == 8u && zb.dspark_active(), "not all matrices are packed", stop);
-        for (const auto& x : h.seen) check(zb.holds(x.view) == ok, ok ? "a packed matrix is gone" : "a failed start keeps a matrix", stop);
+    for (const int good : {-1, 0, 3, 7}) {
+        Start t(a, b, 1, 0, good, z);
+        check(t.ok == (good < 0), good < 0 ? "all matrices are good, but it fails" : "a matrix differs, but the start goes on", good);
+        for (int i = 0; i < 8 && t.ok; ++i) check(t.kind_of_memory(i / 4, i % 4) == 1, "a matrix is not packed", i);
+        if (good < 0) check(t.packed == 8u && t.zb.dspark_active() && t.raw == 0u, "the counts are wrong", int(t.packed));
     }
     // Two nodes, and a limit between the two halves of one matrix: its first half packs, the second does not.
     int split = 0;
-    for (const auto kind : {z2b::Z2bMatrixKind::WqB, z2b::Z2bMatrixKind::WoA, z2b::Z2bMatrixKind::WoB}) {
+    for (int k = 0; k < one::kSharedW2; ++k) {
         double ratio[2];
         for (const int half : {0, 1}) {
-            const Matrix& w  = Loaded(a, b, -1).of(0, kind);
-            const bool    ob = kind == z2b::Z2bMatrixKind::WoB;
+            const Matrix& w  = Start::matrix(a, k);
+            const bool    ob = k == one::kWoB;
             Matrix        x(ob ? w.rows : w.rows / 2, ob ? w.cols / 2 : w.cols);
             x.cut(w, ob ? 0 : half * x.rows, ob ? half * x.cols : 0);
             ratio[half] = double(x.z.bytes) / double(x.hw.size() + x.hs.size());
         }
         z.max_size_ratio = (ratio[0] + ratio[1]) / 2;
-        const Model m = model(2, ratio[0] < ratio[1] ? 0 : 1);
-        Loaded      h(a, b, -1);
-        z2b::RuntimeBridge zb;
-        const bool ok = init(zb, m, h);
-        size_t held = 0;
-        for (size_t i = 0; i < h.seen.size(); ++i) {
-            const auto& x = h.seen[i];
-            const bool  own_only = std::count_if(h.seen.begin(), h.seen.end(), [&](const auto& y) { return y.layer == x.layer && y.kind == x.kind; }) == 1;
-            split += own_only;
-            held  += ok && !own_only;
-            check(zb.holds(x.view) == (ok && !own_only), own_only ? "one half stays packed next to a raw matrix" : "a packed matrix is gone", -1);
+        Start t(a, b, 2, ratio[0] < ratio[1] ? 0 : 1, -1, z);
+        check(t.ok, "one half does not pack, and the start fails", k);
+        if (!t.ok) continue;
+        check(t.kind_of_memory(0, k) == 0, "the matrix with one half that packs is not raw", k);
+        uint64_t raw = 0u, small = 0u;
+        uint32_t packed = 0u;
+        for (int i = 0; i < 8; ++i) {
+            const int how = t.kind_of_memory(i / 4, i % 4);
+            check(how >= 0, "a matrix is neither packed nor raw", i);
+            const Matrix& w = Start::matrix(*t.of[i / 4], i % 4);
+            if (how != 1) { raw += w.hw.size(); continue; }
+            ++packed;
+            small += w.hw.size() + w.hs.size();
         }
-        check(!ok || held > 0u, "active without a matrix", -1);
+        check(t.raw == raw && t.packed == packed && t.ids.size() == 8u - packed && t.zb.stats().raw_bytes_total == small, "the counts are wrong", k);
+        ++split;
+        std::printf("start: two nodes, limit %.5f: %u matrices packed, %u raw\n", z.max_size_ratio, packed, 8u - packed);
     }
-    check(split > 0, "no matrix had only one half that packs", -1);
-    std::printf("start: 4 starts of one node, 3 of two nodes, %d halves taken back\n", split);
+    check(split == 3, "not every split was tested", split);
 }
 
 int run(int argc, char** argv) {

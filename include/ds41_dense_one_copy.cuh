@@ -4,6 +4,7 @@
 #include "ds41_dense_one_copy.hpp"
 #include "ds41_z2b_mxfp8.hpp"
 #include "ds41_z2b_mxfp8_cuda.cuh"
+#include "ds41_z2b_runtime_bridge.cuh"
 
 #include <cuda_runtime.h>
 
@@ -65,7 +66,7 @@ __global__ void count_differences_kernel(const uint4* a, uint32_t stride, const 
     if (n != 0u) atomicAdd(count, n);
 }
 
-// A matrix that no packed kernel reads moves from host memory to the GPU and keeps its address there.
+// A matrix that no packed kernel reads moves from host memory to the GPU and keeps its address there. `owned` has room.
 inline cudaError_t place_raw(HostStore& store, int layer, int kind, std::vector<void*>& owned) {
     const HostStore::Matrix* m = store.find(layer, kind);
     void*                    p = nullptr;
@@ -171,5 +172,75 @@ private:
     uint8_t*                  buffer_ = nullptr;
     std::array<Part, kGroups> parts_{};
 };
+
+// The kinds in the order of Kind.
+inline constexpr z2b::Z2bMatrixKind kMatrixKind[kKinds] = {z2b::Z2bMatrixKind::WqB, z2b::Z2bMatrixKind::WoA, z2b::Z2bMatrixKind::WoB,
+                                                           z2b::Z2bMatrixKind::SharedW2};
+
+// Hands the raw weights in host memory to the encoder. What comes back is unpacked in the buffer and compared byte by byte.
+// Then the raw matrix is freed, with two blocks after the second one.
+class Packer : public z2b::HostWeights {
+public:
+    uint64_t raw_bytes = 0u; // of the matrices that are packed
+    uint32_t matrices  = 0u;
+
+    Packer(HostStore& store, Unpacker& gpu) : store_(store), gpu_(gpu) {}
+    virtual ~Packer() { if (count_) (void)cudaFree(count_); }
+    Packer(const Packer&)            = delete;
+    Packer& operator=(const Packer&) = delete;
+    cudaError_t init() { return cudaMalloc(&count_, sizeof(uint32_t)); }
+
+    Raw raw(int layer, z2b::Z2bMatrixKind kind) const noexcept override {
+        const auto* m = store_.find(layer, kind_of(kind));
+        return m ? Raw{m->raw, static_cast<uint32_t>(m->block.rows), static_cast<uint32_t>(m->block.cols)} : Raw{};
+    }
+    bool packed(int layer, z2b::Z2bMatrixKind kind, uint64_t at, const z2b::Z2bView& view, const uint8_t* d_raw, cudaStream_t stream) noexcept override {
+        const int   k = kind_of(kind);
+        const auto* m = store_.find(layer, k);
+        if (!m) return false;
+        Packed&        p   = gpu_.packed[static_cast<size_t>(layer)][static_cast<size_t>(k)];
+        const uint32_t row = static_cast<uint32_t>(m->block.cols);
+        uint8_t* const out = gpu_.place(k) + at;
+        uint32_t       bad = 1u;
+        if (p.n == 2 || at + static_cast<uint64_t>(view.N - 1u) * row + view.K > m->bytes() ||
+            launch_unpack(view, out, row, stream) != cudaSuccess || cudaMemsetAsync(count_, 0, sizeof(uint32_t), stream) != cudaSuccess) return false;
+        count_differences_kernel<<<1024, 256, 0, stream>>>(reinterpret_cast<const uint4*>(out), row / 16u,
+            reinterpret_cast<const uint4*>(d_raw), view.K / 16u, view.N, count_);
+        if (cudaGetLastError() != cudaSuccess || cudaMemcpyAsync(&bad, count_, sizeof(bad), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+            cudaStreamSynchronize(stream) != cudaSuccess || bad != 0u) return false;
+        p.block[static_cast<size_t>(p.n++)] = {view, at};
+        p.row_bytes = row;
+        if (p.bytes() < m->bytes()) return true; // the other half comes next
+        store_.free_raw(layer, k);
+        raw_bytes += p.bytes();
+        ++matrices;
+        return true;
+    }
+
+private:
+    static int kind_of(z2b::Z2bMatrixKind kind) noexcept {
+        for (int k = 0; k < kKinds; ++k) if (kMatrixKind[k] == kind) return k;
+        return -1;
+    }
+    HostStore& store_;
+    Unpacker&  gpu_;
+    uint32_t*  count_ = nullptr; // differing words, on the GPU
+};
+
+// After the packing: what did not pack goes to the GPU raw. `owned` and `ids` have room for all matrices.
+inline cudaError_t place_rest(HostStore& store, Unpacker& gpu, std::vector<void*>& owned, std::vector<Id>& ids, uint64_t& bytes) {
+    for (int L = 0; L < kNumLayers; ++L) {
+        for (int k = 0; k < kKinds; ++k) {
+            const auto* m = store.find(L, k);
+            if (!m || !m->raw) continue;
+            gpu.packed[static_cast<size_t>(L)][static_cast<size_t>(k)] = {}; // the bridge took the first half back
+            const uint64_t n = m->bytes();
+            if (const cudaError_t st = place_raw(store, L, k, owned); st != cudaSuccess) return st;
+            ids.push_back({L, k});
+            bytes += n;
+        }
+    }
+    return cudaSuccess;
+}
 
 } // namespace ds41::dense_one

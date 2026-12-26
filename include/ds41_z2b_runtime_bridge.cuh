@@ -296,7 +296,7 @@ struct RuntimeBridge {
             free_z2b_tensor(ls.idx_wq_b.dev);
         }
         layers_.clear();
-        for (auto& z : prefill_only_) free_z2b_tensor(z);
+        for (auto& z : prefill_only_) free_z2b_tensor(z.dev);
         prefill_only_.clear();
         destroy_dspark();
         if (d_woa_scratch_bf16_) { cudaFree(d_woa_scratch_bf16_); d_woa_scratch_bf16_ = nullptr; }
@@ -324,13 +324,20 @@ struct RuntimeBridge {
         stats_.dspark_z2b_bytes     = 0u;
     }
 
-    // Whether the blob of a main model matrix is still in memory.
-    bool holds(const Z2bView& v) const noexcept {
+    // Whether this blob of a main model matrix is still in memory. `other`: the half of the other node.
+    bool holds(int layer, Z2bMatrixKind kind, bool other, const Z2bView& v) const noexcept {
         const auto same = [&v](const Z2bDeviceTensor& t) noexcept { return t.valid() && t.view.panels == v.panels && t.view.N == v.N && t.view.K == v.K; };
-        for (const auto& ls : layers_) {
-            for (const MatrixSlot* s : {&ls.wo_b, &ls.wq_b, &ls.wo_a, &ls.shared_w2}) if (same(s->dev)) return true;
+        if (other) {
+            return std::any_of(prefill_only_.begin(), prefill_only_.end(), [&](const OtherHalf& h) noexcept {
+                return h.layer == layer && h.kind == kind && same(h.dev);
+            });
         }
-        return std::any_of(prefill_only_.begin(), prefill_only_.end(), same);
+        const MatrixSlot* const s = slot_of(layer, kind);
+        return s && same(s->dev);
+    }
+    bool holds_any(int layer, Z2bMatrixKind kind) const noexcept {
+        const MatrixSlot* const s = slot_of(layer, kind);
+        return (s && s->valid()) || std::any_of(prefill_only_.begin(), prefill_only_.end(), [&](const OtherHalf& h) noexcept { return h.layer == layer && h.kind == kind; });
     }
 
     bool active() const noexcept { return active_; }
@@ -607,15 +614,19 @@ struct RuntimeBridge {
 
             Z2bBlob blob;
             const auto t_enc0 = std::chrono::steady_clock::now();
-            const bool enc_ok = encode_mxfp8(
-                h_raw, h_s.data(), src.N, src.K, ScaleMode::Block32x32Raw8, enc_opts, blob);
+            bool enc_ok = false;
+            try {
+                enc_ok = encode_mxfp8(h_raw, h_s.data(), src.N, src.K, ScaleMode::Block32x32Raw8, enc_opts, blob);
+            } catch (...) { // no memory
+            }
             const auto t_enc1 = std::chrono::steady_clock::now();
             stats_.encode_ms += std::chrono::duration<double, std::milli>(t_enc1 - t_enc0).count();
 
             if (!enc_ok) {
                 return fail_closed("encode_mxfp8 error", src.layer_id, 0u);
             }
-            if (!blob.compressed) {
+            // In place of the raw weights only what is smaller, whatever DS41_Z2B_MAX_RATIO says.
+            if (!blob.compressed || (src.h_weight && blob.bytes.size() >= wb)) {
                 stats_.skipped_ratio++;
                 // Prefill needs the matrix raw then, so decode reads it raw too. Never one half packed next to a raw matrix.
                 if (src.prefill_only) take_back(src.layer_id, src.kind);
@@ -681,7 +692,7 @@ struct RuntimeBridge {
             stats_.raw_bytes_total += blob.stats.raw_total_bytes;
             stats_.z2b_bytes_total += slot.dev.bytes;
             if (src.prefill_only) {
-                prefill_only_.push_back(slot.dev);
+                prefill_only_.push_back({src.layer_id, src.kind, slot.dev});
                 continue;
             }
 
@@ -764,7 +775,7 @@ struct RuntimeBridge {
         cudaStream_t stream,
         Z2bRuntimeConfig zcfg = Z2bRuntimeConfig::from_env(),
         HostWeights* host = nullptr
-    ) noexcept {
+    ) noexcept try {
         if (!zcfg.enabled) {
             destroy();
             stats_ = Z2bBridgeStats{};
@@ -907,6 +918,10 @@ struct RuntimeBridge {
             (void)init_dspark_from_runtime_weights(weights, H, q_lora_rank, stream, zcfg);
         }
         return main_ok || dspark_active_;
+    } catch (...) {
+        std::fprintf(stderr, "[ds41_z2b] FAIL-CLOSED (no memory for the list of matrices)\n");
+        destroy();
+        return false;
     }
 
     // Pass 27C: Encode & GPU-verify DSpark 3-layer dense projections (`wq_b`, `wo_a`, `wo_b`, `shared_w2`).
@@ -1582,12 +1597,23 @@ struct RuntimeBridge {
     }
 
 private:
+    const MatrixSlot* slot_of(int layer, Z2bMatrixKind kind) const noexcept {
+        if (layer < 0 || static_cast<size_t>(layer) >= layers_.size()) return nullptr;
+        const LayerSlots& ls = layers_[static_cast<size_t>(layer)];
+        switch (kind) {
+            case Z2bMatrixKind::WqB:      return &ls.wq_b;
+            case Z2bMatrixKind::WoA:      return &ls.wo_a;
+            case Z2bMatrixKind::WoB:      return &ls.wo_b;
+            case Z2bMatrixKind::SharedW2: return &ls.shared_w2;
+            case Z2bMatrixKind::IdxWqB:   return &ls.idx_wq_b;
+        }
+        return nullptr;
+    }
     // One block of a matrix does not pack, so the block before it is not needed either.
     void take_back(int layer, Z2bMatrixKind kind) noexcept {
-        LayerSlots& ls = layers_[static_cast<size_t>(layer)];
-        const bool  qb = kind == Z2bMatrixKind::WqB, oa = kind == Z2bMatrixKind::WoA, ob = kind == Z2bMatrixKind::WoB;
-        MatrixSlot& s  = qb ? ls.wq_b : oa ? ls.wo_a : ob ? ls.wo_b : ls.shared_w2;
+        MatrixSlot& s = const_cast<MatrixSlot&>(*slot_of(layer, kind));
         if (!s.valid()) return;
+        const bool qb = kind == Z2bMatrixKind::WqB, oa = kind == Z2bMatrixKind::WoA, ob = kind == Z2bMatrixKind::WoB;
         --(qb ? stats_.encoded_wq_b : oa ? stats_.encoded_wo_a : ob ? stats_.encoded_wo_b : stats_.encoded_shared_w2);
         stats_.raw_bytes_total -= static_cast<size_t>(s.dev.hdr.N) * s.dev.hdr.K + raw_scale_byte_count(s.dev.hdr.N, s.dev.hdr.K, ScaleMode::Block32x32Raw8);
         stats_.z2b_bytes_total -= s.dev.bytes;
@@ -1596,7 +1622,8 @@ private:
     }
 
     std::vector<LayerSlots> layers_;
-    std::vector<Z2bDeviceTensor> prefill_only_; // the halves of the other node, DS41_DENSE_ONE_COPY
+    struct OtherHalf { int layer; Z2bMatrixKind kind; Z2bDeviceTensor dev; };
+    std::vector<OtherHalf>  prefill_only_; // the halves of the other node, DS41_DENSE_ONE_COPY
     std::vector<LayerSlots> dspark_layers_;
     __nv_bfloat16*          d_woa_scratch_bf16_ = nullptr;
     uint32_t*               d_woa_blk_ctr_      = nullptr;

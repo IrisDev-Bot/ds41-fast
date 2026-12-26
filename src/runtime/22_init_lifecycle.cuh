@@ -6,6 +6,8 @@
 // Ds41Tp4Runtime Implementation
 // ============================================================================
 
+Ds41Tp4Runtime::Ds41Tp4Runtime() = default;
+
 Ds41Tp4Runtime::~Ds41Tp4Runtime() {
     destroy();
 }

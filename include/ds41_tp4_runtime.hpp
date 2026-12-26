@@ -2622,7 +2622,7 @@ struct RuntimeOpProfile {
 // ============================================================================
 class Ds41Tp4Runtime {
 public:
-    Ds41Tp4Runtime() = default;
+    Ds41Tp4Runtime(); // in the library, where the types of all members are complete
     ~Ds41Tp4Runtime();
 
     Ds41Tp4Runtime(const Ds41Tp4Runtime&) = delete;
