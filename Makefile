@@ -163,7 +163,7 @@ test-host: $(BUILD)/test_tp_layout_host $(BUILD)/test_ring3_host $(BUILD)/test_m
 TP3_MOE_2WAVE_HOST_DEPS := tests/test_tp3_moe_2wave_host.cpp tests/ring3_fabric.hpp include/ds41_tp3_moe_2wave.hpp include/ds41_moe_w2_geom.hpp include/ds41_gpu_direct_ring.hpp include/ds41_rdma.hpp include/ds41_config.h
 $(BUILD)/test_tp3_moe_2wave_host: $(TP3_MOE_2WAVE_HOST_DEPS) $(BUILD)/host/src/gpu_direct_ring.o | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread $< $(BUILD)/host/src/gpu_direct_ring.o -o $@
-# DS41_TP3_VISION_ROCE. Runs shipped code: ClusterMesh::ring_bcast_root0_bytes and its kernels, cut out of the CUDA sources.
+# DS41_TP3_VISION_ROCE and DS41_TP2_VISION_ROCE. Runs shipped code: ClusterMesh::ring_bcast_root0_bytes and its kernels, cut out of the CUDA sources.
 TP3_VISION_ROCE_GEN := $(BUILD)/host/tp3_vision_roce
 TP3_VISION_ROCE_INCS := $(addprefix $(TP3_VISION_ROCE_GEN)/,tp3_vision_mesh_methods.inc tp3_vision_ring_kernels.inc tp3_vision_rx_kernels.inc)
 TP3_VISION_ROCE_HOST_DEPS := tests/test_tp3_vision_roce_host.cpp $(TP3_VISION_ROCE_INCS) tests/ring3_fabric.hpp include/ds41_vision_roce_bcast.hpp include/ds41_vision_inject.hpp include/ds41_tp3_moe_2wave.hpp include/ds41_tp_policy.hpp include/ds41_startup_agree.hpp include/ds41_gpu_direct_ring.hpp include/ds41_rdma.hpp include/ds41_config.h
@@ -1162,6 +1162,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_dspark_adapt_blk_host $(BUILD)/test_
 	./$(BUILD)/test_p42f_shortlist_cdfp16_host
 	./$(BUILD)/test_conc_unify_host
 	python3 -B tests/test_doc_links_host.py
+	sh tests/no_dev_switches.sh
 	./$(BUILD)/test_tp_layout_host
 	@for bin in $(TP1_HOST_BINS) $(TP2_HOST_BINS); do echo "==> $$bin"; "$$bin" || exit 1; done
 	./$(BUILD)/test_ring3_host
