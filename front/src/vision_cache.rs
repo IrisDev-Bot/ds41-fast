@@ -164,11 +164,16 @@ fn env_mib(name: &str, default: u64) -> u64 {
 }
 
 /// /proc/meminfo MemAvailable in bytes (None where it does not exist).
-fn mem_available() -> Option<u64> {
+pub fn mem_available() -> Option<u64> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     let line = text.lines().find(|l| l.starts_with("MemAvailable:"))?;
     let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
     Some(kib * 1024)
+}
+
+/// DS41_MIN_FREE_MIB in bytes.
+pub fn min_free_bytes() -> u64 {
+    env_mib("DS41_MIN_FREE_MIB", 8192) * MIB
 }
 
 pub fn global() -> &'static FeatureCache {
@@ -176,7 +181,7 @@ pub fn global() -> &'static FeatureCache {
     CACHE.get_or_init(|| {
         FeatureCache::new(
             env_mib("DS41_VISION_CACHE_MIB", 256).min(4096) * MIB,
-            env_mib("DS41_VISION_CACHE_RESERVE_MIB", env_mib("DS41_MIN_FREE_MIB", 8192) + 1024) * MIB,
+            env_mib("DS41_VISION_CACHE_RESERVE_MIB", min_free_bytes() / MIB + 1024) * MIB,
             env_mib("DS41_VISION_CACHE_VERIFY", 0) != 0,
             Box::new(mem_available),
         )

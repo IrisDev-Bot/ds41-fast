@@ -463,17 +463,18 @@ fn check_tool_outputs(items: &[&JsonVal], path: &dyn Fn(usize) -> String) -> Res
     Ok(())
 }
 
-struct Conversation {
+struct Conversation<'a> {
     messages: Vec<ChatMessage>,
     images: Vec<vision::PreparedImage>,
     image_tokens: u32,
     vision_enabled: bool,
+    disconnected: &'a dyn Fn() -> bool,
     /// The last message is an assistant turn that following assistant items extend.
     open_turn: bool,
     ignored_detail: bool,
 }
 
-impl Conversation {
+impl Conversation<'_> {
     fn push(&mut self, role: &str, blocks: Vec<ContentBlock>) {
         self.open_turn = role == "assistant";
         self.messages.push(ChatMessage { role: role.to_string(), blocks, ..Default::default() });
@@ -516,9 +517,10 @@ impl Conversation {
                         self.vision_enabled,
                         &mut self.images,
                         &mut self.image_tokens,
+                        self.disconnected,
                     );
                     blocks.extend(image.map_err(|e| {
-                        if e.contains("vision host memory budget exceeded") {
+                        if crate::vision::is_overload(&e) {
                             error("503 Service Unavailable", "server_error", Some(&path), None, &e)
                         } else {
                             invalid(&path, &e)
@@ -616,12 +618,13 @@ fn reasoning_text(item: &JsonVal, path: &str) -> Result<String, String> {
 }
 
 /// Render the conversation. `known` is the number of leading items that come from the store.
-fn build_conversation(
+fn build_conversation<'a>(
     items: Vec<&JsonVal>,
     known: usize,
     r: &Request,
     vision_enabled: bool,
-) -> Result<Conversation, String> {
+    disconnected: &'a dyn Fn() -> bool,
+) -> Result<Conversation<'a>, String> {
     let path = |i: usize| {
         if i < known { "previous_response_id".to_string() } else { format!("input[{}]", i - known) }
     };
@@ -640,6 +643,7 @@ fn build_conversation(
         images: Vec::new(),
         image_tokens: 0,
         vision_enabled,
+        disconnected,
         open_turn: false,
         ignored_detail: false,
     };
@@ -1085,6 +1089,7 @@ fn prepare(
     tokenizer: &BpeTokenizer1214,
     vision_enabled: bool,
     max_model_len: usize,
+    disconnected: &dyn Fn() -> bool,
 ) -> Result<Prepared, String> {
     let mut request = parse_request(root, store.enabled())?;
     let req_id = crate::NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
@@ -1104,7 +1109,7 @@ fn prepare(
     let mut items = history.items();
     let known = items.len();
     items.extend(request.input.iter());
-    let mut c = build_conversation(items, known, &request, vision_enabled)?;
+    let mut c = build_conversation(items, known, &request, vision_enabled, disconnected)?;
     if c.ignored_detail {
         request.ignored.push("input_image.detail".to_string());
     }
@@ -1261,8 +1266,8 @@ fn create<B: EngineBackend>(
     writer: &mut impl Write,
     disconnected: &dyn Fn() -> bool,
 ) -> Result<(), String> {
-    let p = prepare(root, store, tokenizer, backend.vision_enabled(), backend.max_model_len())?;
-    let Prepared { mut request, params, history, prompt, images } = p;
+    let p = prepare(root, store, tokenizer, backend.vision_enabled(), backend.max_model_len(), disconnected)?;
+    let Prepared { mut request, params, mut history, prompt, images } = p;
     let resolved_model = backend
         .model_catalog()
         .resolve(request.requested_model.as_deref())
@@ -1295,6 +1300,11 @@ fn create<B: EngineBackend>(
     let mut envelope = Envelope::new(&request, &params)?;
     let mut out = Output::new(&request)?;
     let mut usage = Usage { input: prompt.len(), ..Usage::default() };
+    if !envelope.store {
+        // Only the store needs them, and the request may wait for minutes.
+        request.input = Vec::new();
+        history = History::default();
+    }
     let mut stream = match backend.submit_request_full_cancellable(
         &params,
         prompt,
