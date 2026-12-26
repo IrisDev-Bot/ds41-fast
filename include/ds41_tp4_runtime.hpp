@@ -445,6 +445,10 @@ inline uint32_t solve_common_auto_total_slots(
     return total;
 }
 
+// `later_bytes`: what the start is known to take after the experts. `advice_headroom_mib`: what the automatic plan leaves
+// (auto_headroom_mib()). A start that is refused is told a setting that leaves as much, because it takes more than the known
+// part. That reserve belongs to the usual engine floor, a higher floor comes on top.
+inline constexpr uint64_t kAutoHeadroomFloorMiB = 3584ULL;
 inline bool check_tp2_mem_budget(
     uint64_t avail_mib,
     uint64_t min_free_ram_mib,
@@ -454,7 +458,9 @@ inline bool check_tp2_mem_budget(
     uint32_t requested_avg_cap,
     uint32_t* out_recommended_avg_cap = nullptr,
     std::string* err_out = nullptr,
-    uint64_t carveout_backed_bytes = 0ULL
+    uint64_t carveout_backed_bytes = 0ULL,
+    uint64_t later_bytes = 0ULL,
+    uint64_t advice_headroom_mib = 0ULL
 ) {
     if (out_recommended_avg_cap) *out_recommended_avg_cap = requested_avg_cap;
     if (avail_mib == 0ULL) return true; // /proc/meminfo unavailable (e.g. non-Linux host tests)
@@ -463,15 +469,16 @@ inline bool check_tp2_mem_budget(
     const uint64_t linux_resident_bytes = (resident_bytes > carveout_backed_bytes)
         ? (resident_bytes - carveout_backed_bytes)
         : 0ULL;
-    const uint64_t need_bytes = linux_resident_bytes + aux_bytes;
+    const uint64_t need_bytes = linux_resident_bytes + aux_bytes + later_bytes;
     const uint64_t need_mib = (need_bytes + (1ULL << 20) - 1ULL) >> 20;
     if (avail_mib >= floor_mib + need_mib) {
         return true;
     }
     const uint64_t aux_mib = (aux_bytes + (1ULL << 20) - 1ULL) >> 20;
-    const uint64_t budget_res_mib = (avail_mib > floor_mib + aux_mib)
-        ? (avail_mib - floor_mib - aux_mib)
-        : 0ULL;
+    const uint64_t later_mib  = (later_bytes + (1ULL << 20) - 1ULL) >> 20;
+    const uint64_t higher_mib = floor_mib > kAutoHeadroomFloorMiB ? floor_mib - kAutoHeadroomFloorMiB : 0ULL;
+    const uint64_t keep_mib   = std::max(floor_mib + later_mib, advice_headroom_mib + higher_mib) + aux_mib;
+    const uint64_t budget_res_mib = avail_mib > keep_mib ? avail_mib - keep_mib : 0ULL;
     const uint64_t per_avg_cap_bytes =
         static_cast<uint64_t>(ds41::tp2::kNumLayers) * std::max<uint64_t>(slot_bytes, 1ULL);
     const uint64_t total_budget_res_bytes = (budget_res_mib << 20) + carveout_backed_bytes;
@@ -484,8 +491,10 @@ inline bool check_tp2_mem_budget(
             total_budget_res_bytes / (static_cast<uint64_t>(ds41::tp2::kNumLayers) * raw_slot_bytes_of(slot_bytes)), ds41::tp2::kNumExperts);
         *err_out = "NVMe offload RAM budget exceeded: MemAvailable=" + std::to_string(avail_mib) +
                    " MiB < planned=" + std::to_string(need_mib) + " MiB + floor=" + std::to_string(floor_mib) +
-                   " MiB (requested " + std::to_string(requested_avg_cap) + " residents per layer" +
-                   "; set DS41_TP2_AVG_CAP=" + std::to_string(rec_setting) + " on ALL ranks)";
+                   " MiB (requested " + std::to_string(requested_avg_cap) + " residents per layer; " +
+                   (rec_setting == 0ULL ? "this rank has too little free RAM for the offload)"
+                                        : "this rank has room for DS41_TP2_AVG_CAP=" + std::to_string(rec_setting) +
+                                          ", set the smallest number that any rank names on ALL ranks)");
     }
     return false;
 }
@@ -2440,6 +2449,8 @@ struct EngramRuntimeProvider {
     std::function<bool(const EngramSeriesChunk* chunks, int n)> start_prefetch_series;
     // Bytes that the store leaves out of its buffers at startup, for chunks of this many rows. The expert slots get them.
     std::function<size_t(int max_prefill_chunk)> startup_spare_bytes;
+    // Bytes that it takes after the experts have their memory. auto_headroom_mib() was measured with them.
+    std::function<size_t(int max_prefill_chunk)> startup_bytes;
     std::function<void()> finish_prefetch;
     std::function<bool(c1_pipe::State&, engram_dpf::DsparkStreamMailbox*)> start_c1_prefetch;
 
