@@ -21,6 +21,8 @@ pub const DS41_CAP_GRAMMAR_MASK: u64 = 1u64 << 9;
 pub const DS41_CAP_VISION_ASYNC: u64 = 1u64 << 10;
 /// Engine supports per-request GLP enable/disable via `ds41_submit_opts_t::flags`.
 pub const DS41_CAP_PER_REQ_GLP: u64 = 1u64 << 11;
+/// The engine serves top_p, top_k and `Ds41SubmitOpts::min_p` at temperature > 0.
+pub const DS41_CAP_TOKEN_FILTER: u64 = 1u64 << 13;
 pub const DS41_REQ_FLAG_GLP_DISABLE: u8 = 1u8 << 0;
 pub const DS41_REQ_FLAG_GLP_ENABLE: u8 = 1u8 << 1;
 #[allow(dead_code)]
@@ -162,12 +164,13 @@ pub struct PromptLogprobsOutput {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Default, Debug, PartialEq)]
 pub struct Ds41SubmitOpts {
     pub cache_salt_hash: u64,
     pub ignore_eos: u8,
     pub flags: u8,
-    pub reserved: [u8; 6],
+    pub reserved: [u8; 2],
+    pub min_p: f32,
 }
 
 impl Ds41SubmitOpts {
@@ -175,7 +178,8 @@ impl Ds41SubmitOpts {
         self.cache_salt_hash == 0
             && self.ignore_eos == 0
             && self.flags == 0
-            && self.reserved == [0u8; 6]
+            && self.reserved == [0u8; 2]
+            && self.min_p == 0.0
     }
 }
 
@@ -186,6 +190,7 @@ const _: () = {
     assert!(std::mem::offset_of!(Ds41SubmitOpts, ignore_eos) == 8);
     assert!(std::mem::offset_of!(Ds41SubmitOpts, flags) == 9);
     assert!(std::mem::offset_of!(Ds41SubmitOpts, reserved) == 10);
+    assert!(std::mem::offset_of!(Ds41SubmitOpts, min_p) == 12);
 };
 
 #[repr(C)]
@@ -1037,6 +1042,10 @@ impl LoadedEngine {
 
     pub fn supports_per_req_glp(&self) -> bool {
         self.fn_submit_ex.is_some() && (self.info().capabilities & DS41_CAP_PER_REQ_GLP) != 0
+    }
+
+    pub fn supports_token_filters(&self) -> bool {
+        self.fn_submit_ex.is_some() && (self.info().capabilities & DS41_CAP_TOKEN_FILTER) != 0
     }
 
     /// `ds41_engine_submit_images`; writes each `result`. Only with `supports_image_refs()`.

@@ -1099,12 +1099,14 @@ fn prepare(
     store: &ResponseStore,
     tokenizer: &BpeTokenizer1214,
     vision_enabled: bool,
+    token_filters: bool,
     max_model_len: usize,
     disconnected: &dyn Fn() -> bool,
 ) -> Result<Prepared, String> {
     let mut request = parse_request(root, store.enabled())?;
     let req_id = crate::NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
     let mut params = crate::parse_chat_req_params(&request.chat, req_id)?;
+    crate::check_token_filters(token_filters, &params, &mut Default::default())?; // the endpoint has no min_p
     request.input.shrink_to_fit(); // the parser leaves room for more items
     let new = if request.store { waiting_bytes(&request.input) } else { 0 };
     // An earlier conversation needs a byte: it may leave the store meanwhile and counts in full then (`History::release`),
@@ -1287,7 +1289,7 @@ fn create<B: EngineBackend>(
     writer: &mut impl Write,
     disconnected: &dyn Fn() -> bool,
 ) -> Result<(), String> {
-    let p = prepare(root, store, tokenizer, backend.vision_enabled(), backend.max_model_len(), disconnected)?;
+    let p = prepare(root, store, tokenizer, backend.vision_enabled(), backend.token_filters(), backend.max_model_len(), disconnected)?;
     let Prepared { mut request, params, mut history, prompt, images, kept, kept_fields } = p;
     let resolved_model = backend
         .model_catalog()

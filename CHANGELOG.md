@@ -23,9 +23,11 @@ Both versions ran in turn on the same Sparks, with default settings and the GPU 
 ### Upgrade (v0.20.0)
 
 - Packs stay valid.
-- Update `ds41-serve` and `libds41_fast.so` together on all Sparks. v0.20.0 refuses older files (startup protocol 22 → **25**, C interface 3 → **4**).
+- Update `ds41-serve` and `libds41_fast.so` together on all Sparks. v0.20.0 refuses older files (startup protocol 22 → **26**, C interface 3 → **4**).
 - **With sparknet**, as on a ring of four Sparks: remove `SPARKNET_ROCE_QP_TIMEOUT=10` from your `cluster.conf` ([why](docs/running.md#two-to-four-sparks-set-a-longer-network-limit)).
 - **With `DS41_JSON_SCHEMA=1`:** a schema can no longer continue a text (`"wo_eos": true`) or answer a `task`. Such requests get HTTP `400`; before, the JSON could be broken.
+- **`/v1/messages` with `top_p` or `top_k` but no `temperature`** is now drawn at temperature 1, the default of that API. Before, the answer was the one of temperature 0. Send `"temperature": 0` to keep it.
+- A `min_p` that is not a number from 0 to 1 gets HTTP `400`. Before, the field was ignored.
 - Programs that use the C interface with grammars: [what changes](docs/tuning.md#ds41_json_schema).
 
 ### Faster (v0.20.0)
@@ -57,6 +59,7 @@ Each change was measured alone, so do not add them up. All are on by default. [T
 
 ### New (v0.20.0)
 
+- **`top_p`, `top_k` and `min_p` work with a temperature above 0,** on one to four Sparks and all endpoints (`/v1/responses` has only `top_p`). Before, such requests got HTTP `400`. The answer is exactly the one of a draw among the tokens that stay, for every seed. Steps without such a request do no extra work. [How it works](docs/tuning.md#top_p-top_k-and-min_p).
 - **More pictures:** up to 128 per request and 26,214 picture tokens, for example 40 of 1024×1024, about 20 new ones of that size at a time. Above a limit you get a clear error with the numbers. [Limits](docs/vision.md).
 - **JSON schemas cost less** (`DS41_JSON_SCHEMA=1`, off by default): 1 to 2% of the speed at temperature 0 instead of about 17% on two and 26% on three Sparks, and nothing measurable on one. [How it works](docs/tuning.md#ds41_json_schema).
 
