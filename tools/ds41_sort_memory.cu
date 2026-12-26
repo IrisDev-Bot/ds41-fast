@@ -4,7 +4,8 @@
 //
 // Takes the free memory but --leave GiB (6, at least 4), finds the two kinds of its pages, gives them back kind after kind and ends.
 // Start it when nothing else runs, before the server and not beside it. It takes 5 to 10 s and ends itself after 12 s. No root rights, no files, nothing is written, nothing stays behind if it is interrupted.
-// It stops at once if another process uses the GPU. Linux gives its file cache away for this, as it does for a server.
+// It changes nothing if another process uses the GPU before it starts or when it has taken the memory. In the 3 s of sorting after
+// that it does not look again, so start nothing meanwhile. Linux gives its file cache away for this, as it does for a server.
 //
 // Exit code: 0 done. 1 not done, everything is as before. 2 wrong argument. 3 nothing to do, one kind already.
 
