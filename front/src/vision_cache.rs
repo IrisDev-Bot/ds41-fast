@@ -173,7 +173,12 @@ pub fn mem_available() -> Option<u64> {
 
 /// DS41_MIN_FREE_MIB in bytes.
 pub fn min_free_bytes() -> u64 {
-    env_mib("DS41_MIN_FREE_MIB", 8192) * MIB
+    resolve_min_free_mib(env_mib("DS41_MIN_FREE_MIB", 0)).saturating_mul(MIB)
+}
+
+/// The floor that the engine uses (`resolve_min_free_ram_mib` in ds41_config.h): 0 = default, never below 3 GiB.
+fn resolve_min_free_mib(configured: u64) -> u64 {
+    if configured == 0 { 8192 } else { configured.max(3072) }
 }
 
 pub fn global() -> &'static FeatureCache {
@@ -415,6 +420,15 @@ mod tests {
         assert!(matches!(c.lookup(&ids[3]), Lookup::Known(_)));
         let off = cache(0, 0, &avail);
         assert!(off.output_buffer(1).is_none());
+    }
+
+    #[test]
+    fn the_memory_floor_is_that_of_the_engine() {
+        let engine = include_str!("../../include/ds41_config.h");
+        assert!(engine.contains("kHardMinFreeRamMiB = 8192;") && engine.contains("kMinAllowedFreeRamMiB = 3072;"));
+        for (set, used) in [(0, 8192), (1, 3072), (3071, 3072), (3072, 3072), (3584, 3584), (9000, 9000)] {
+            assert_eq!(resolve_min_free_mib(set), used, "DS41_MIN_FREE_MIB={set}");
+        }
     }
 
     #[test]
