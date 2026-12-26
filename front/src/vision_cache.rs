@@ -173,7 +173,7 @@ pub fn mem_available() -> Option<u64> {
 
 /// DS41_MIN_FREE_MIB in bytes.
 pub fn min_free_bytes() -> u64 {
-    resolve_min_free_mib(env_mib("DS41_MIN_FREE_MIB", 0)).saturating_mul(MIB)
+    resolve_min_free_mib(crate::env_u32("DS41_MIN_FREE_MIB", 0).into()) * MIB
 }
 
 /// The floor that the engine uses (`resolve_min_free_ram_mib` in ds41_config.h): 0 = default, never below 3 GiB.
