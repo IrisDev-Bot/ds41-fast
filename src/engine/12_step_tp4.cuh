@@ -661,6 +661,14 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     };
     const psl::DecoderCounts dec_counts = step_counts_answers(engine) ? count_decoders() : psl::DecoderCounts{};
     const int resident_decoders = dec_counts.live_streams;
+    // The most rows of a chunk beside an answer. Decoders that are counted for DS41_DECODE_SHARE only must not change the chunks,
+    // and DS41_PREFIX_RESUME=1 can only reuse full ones.
+    const int32_t cap_beside_answer =
+        policy_counts && slice.cfg.dual_regime.enabled && resident_decoders > 0 &&
+                engine->prefix_resume_level != ds41::prefix_resume::kLevelStrict
+            ? psl::plan_dual_regime_prefill(slice.cfg.dual_regime, resident_decoders, engine->max_prefill_chunk, /*next_layer=*/0,
+                                            engine->max_prefill_chunk, /*has_tail=*/true, slice.cfg.min_rows).chunk_cap
+            : INT32_MAX;
     bool slice_owner_cancelled = slice.active(); // with several prompts: all of them
     if (slice.active()) {
         for (const auto& p : slice.parts) {
@@ -1190,13 +1198,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             const bool was_resume_first = (r.resume_first_chunk > 0);
             // A chunk of the long rule (next_long_chunk) has more rows than a full one.
             int chunk_sel = std::min(sl.chunk_tokens, std::max(engine->max_prefill_chunk, sl.is_short ? 0 : chunks_of(r).long_rows));
-            // Decoders that are counted for DS41_DECODE_SHARE only must not change the chunks.
-            if (policy_counts && slice.cfg.dual_regime.enabled && resident_decoders > 0 && !was_resume_first && !sl.is_short) {
-                const auto dr_chunk = psl::plan_dual_regime_prefill(
-                    slice.cfg.dual_regime, resident_decoders, engine->max_prefill_chunk,
-                    0, chunk_sel, /*has_tail=*/true, slice.cfg.min_rows);
-                chunk_sel = std::min(chunk_sel, dr_chunk.chunk_cap);
-            }
+            if (!was_resume_first && !sl.is_short) chunk_sel = std::min(chunk_sel, cap_beside_answer);
             if (r.resume_first_chunk > 0) {
                 // DS41_PREFIX_RESUME: the first replay chunk stops on the cold chunk boundary so all
                 // later chunks are identical to a cold prefill's (see plan_cone). Retain
@@ -1260,7 +1262,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     pf_q, sl.request_id, engine->tp4_runtime.shared_prefill_max_parts(), engine->max_prefill_chunk,
                     eff_pf_short_thresh, engine->prefill_fairness, pf_order, [&](uint64_t id) {
                         const auto& q = engine->reqs.at(id);
-                        return can_share_pass(engine, q);
+                        return can_share_pass(engine, q, 0u, cap_beside_answer);
                     });
                 std::vector<int> rows;
                 for (const uint64_t id : shared) rows.push_back(next_rows(engine->reqs.at(id)));

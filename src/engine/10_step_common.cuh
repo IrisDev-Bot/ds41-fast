@@ -1758,12 +1758,13 @@ inline bool waits_for_prefill(const ActiveReq& q) noexcept {
     return !q.cancelled && !q.faulted() && !q.exact_prefix_hit_pending_sample && !q.inflight_hold.active() &&
            q.prefill_done < static_cast<int32_t>(q.prompt.size());
 }
-inline bool can_share_pass(const ds41_engine_t* engine, const ActiveReq& q, size_t arriving = 0u) noexcept {
+// `cap`: the most rows that a chunk has in this step (DS41_TP2_INTERLEAVE_CHUNK).
+inline bool can_share_pass(const ds41_engine_t* engine, const ActiveReq& q, size_t arriving = 0u, int32_t cap = INT32_MAX) noexcept {
     const int32_t left = static_cast<int32_t>(q.prompt.size()) - q.prefill_done;
     const int32_t end = q.prefill_done + std::min(left, engine->max_prefill_chunk);
     const ds41::ChunkRule rule = q.has_vision ? ds41::ChunkRule{} : text_chunks(engine, arriving);
     return waits_for_prefill(q) && !q.micro_cont && q.resume_first_chunk == 0 &&
-           ds41::next_chunk_is_usual(left, engine->max_prefill_chunk, rule) &&
+           ds41::next_chunk_is_usual(left, engine->max_prefill_chunk, rule, cap) &&
            !is_vision_chunk(engine, q, q.prefill_done, end);
 }
 

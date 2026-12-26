@@ -447,9 +447,10 @@ inline int32_t next_long_chunk(int32_t remaining, int32_t chunk, const ChunkRule
     return rest >= rule.even_rows || rest < kMinRest || even < rule.even_rows ? chunk : even;
 }
 // Is that a full chunk or the last one? Only such a chunk goes into a pass with those of other prompts, which takes no others
-// (DS41_PREFILL_SHARED). So a prompt has the same chunks in a pass as alone.
-inline bool next_chunk_is_usual(int32_t remaining, int32_t chunk, const ChunkRule& rule) noexcept {
-    return next_long_chunk(remaining, chunk, rule) == std::min(remaining, chunk);
+// (DS41_PREFILL_SHARED). So a prompt has the same chunks in a pass as alone. `cap`: the most rows beside an answer.
+inline bool next_chunk_is_usual(int32_t remaining, int32_t chunk, const ChunkRule& rule, int32_t cap = INT32_MAX) noexcept {
+    const int32_t alone = next_long_chunk(remaining, effective_prefill_chunk_cap(chunk, /*is_short=*/false), rule);
+    return std::min(alone, cap) == std::min(remaining, chunk);
 }
 
 // Traffic-invariant interleaved prefill scheduler:

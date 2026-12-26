@@ -875,6 +875,99 @@ static void sweep(int seeds) {
     }
 }
 
+// DS41_PREFILL_SHARED: a prompt has the same chunks in a pass with others as alone. The queue, the picks and the check
+// can_share_pass() are those of the engine, compiled against a stand-in.
+namespace share_pass {
+struct ActiveReq {
+    std::vector<int32_t> prompt;
+    int32_t prefill_done = 0, resume_first_chunk = 0;
+    bool cancelled = false, exact_prefix_hit_pending_sample = false, micro_cont = false, has_vision = false;
+    struct { bool active() const { return false; } } inflight_hold;
+    bool faulted() const { return false; }
+};
+struct ds41_engine_t {
+    std::map<uint64_t, ActiveReq> reqs;
+    ds41::ChunkRule prefill_chunks;
+    int32_t max_prefill_chunk = 16384;
+    bool offload = true;
+};
+inline bool nvme_offload_active_locked(const ds41_engine_t* e) noexcept { return e->offload; }
+inline bool is_vision_chunk(const ds41_engine_t*, const ActiveReq&, int32_t, int32_t) noexcept { return false; }
+#include "share_pass_host.inc"
+
+using Chunks = std::map<uint64_t, std::vector<int32_t>>;
+// Prefills all prompts with up to `parts` of them in a pass, and counts the prompts that joined one.
+static Chunks run(ds41_engine_t e, int parts, int32_t cap, int& joined) {
+    constexpr int32_t kShort = 2048;
+    const ds41::PrefillOrder order{true};
+    ds41::PrefillFairness fair;
+    std::map<uint64_t, uint32_t> turns;
+    Chunks out;
+    for (int step = 0; step < 1000; ++step) {
+        std::vector<ds41::PrefillQueueItem> queue;
+        for (auto& [id, q] : e.reqs) {
+            const int32_t total = static_cast<int32_t>(q.prompt.size());
+            if (waits_for_prefill(q)) queue.push_back({id, total - q.prefill_done, total, turns[id]++, 0, id, text_chunks(&e)});
+        }
+        const auto plan = ds41::plan_interleaved_prefill(queue, e.max_prefill_chunk, kShort, 1, &fair, order);
+        if (plan.empty()) return out;
+        const uint64_t leader = plan[0].request_id;
+        const int32_t chunk = plan[0].is_short ? plan[0].chunk_tokens : std::min(plan[0].chunk_tokens, cap);
+        const auto usual = [&](const ActiveReq& q) { return std::min(static_cast<int32_t>(q.prompt.size()) - q.prefill_done, e.max_prefill_chunk); };
+        std::vector<uint64_t> ids;
+        if (parts >= 2 && !plan[0].is_short && chunk == usual(e.reqs.at(leader))) {
+            ids = ds41::shared_prefill::pick_prompts(queue, leader, parts, e.max_prefill_chunk, kShort, fair, order,
+                                                     [&](uint64_t id) { return can_share_pass(&e, e.reqs.at(id), 0u, cap); });
+        }
+        if (ids.size() < 2u) ids.clear();
+        joined += static_cast<int>(ids.size());
+        const auto go = [&](uint64_t id, int32_t rows) {
+            out[id].push_back(rows), turns[id] = 0;
+            e.reqs.at(id).prefill_done += rows;
+        };
+        for (const uint64_t id : ids) go(id, usual(e.reqs.at(id)));
+        if (ids.empty()) go(leader, chunk);
+    }
+    CHECK(false); // somebody waits for ever
+    return out;
+}
+
+static void test() {
+    int joined = 0;
+    ds41_engine_t e;
+    e.prefill_chunks.even_rows = ds41::prefill_even_rows(nullptr, 2);
+    e.reqs[1].prompt.resize(4096), e.reqs[2].prompt.resize(24576); // the second one alone: 12,288 + 12,288
+    CHECK((run(e, 4, INT32_MAX, joined) == Chunks{{1, {4096}}, {2, {12288, 12288}}}) && joined == 0);
+    e.reqs[2].prompt.resize(30000); // the rest is long enough: a full chunk, which joins
+    CHECK((run(e, 4, INT32_MAX, joined) == Chunks{{1, {4096}}, {2, {16384, 13616}}}) && joined == 2);
+
+    std::mt19937 rng(7);
+    for (const int nodes : {1, 2}) {
+        for (const int32_t chunk : {16384, 16383, 8192}) {
+            for (const int32_t cap : {INT32_MAX, 4096}) { // DS41_TP2_INTERLEAVE_CHUNK=4096 beside an answer
+                joined = 0;
+                for (int i = 0; i < 300; ++i) {
+                    ds41_engine_t all;
+                    all.max_prefill_chunk = chunk;
+                    all.prefill_chunks.even_rows = ds41::prefill_even_rows(nullptr, nodes);
+                    Chunks alone;
+                    int none = 0;
+                    for (uint64_t id = 1; id <= 2u + rng() % 4u; ++id) {
+                        ds41_engine_t one = all;
+                        one.reqs.clear();
+                        one.reqs[id].prompt.resize(1u + rng() % (rng() % 2u ? 6000u : 60000u));
+                        all.reqs[id] = one.reqs[id];
+                        alone.merge(run(one, 4, cap, none));
+                    }
+                    CHECK(run(all, 4, cap, joined) == alone);
+                }
+                CHECK(joined > 0);
+            }
+        }
+    }
+}
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::strcmp(argv[1], "sweep") == 0) {
         sweep(argc > 2 ? std::atoi(argv[2]) : 12);
@@ -888,6 +981,7 @@ int main(int argc, char** argv) {
     test_budget();
     test_alone();
     test_long_chunk_then_company();
+    share_pass::test();
     test_model();
     test_batches();
     test_load();
