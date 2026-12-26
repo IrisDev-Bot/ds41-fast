@@ -284,7 +284,8 @@ ds41_status_t ds41_engine_submit_vl(
 //   - patches_f32: preprocessed patches; the ViT runs. If features_out is set, it receives the
 //     [span_len, 5120] BF16 rows.
 //   - neither: allowed if the image lies entirely inside the reused prefix. Otherwise the submit
-//     fails with DS41_ERR_IMAGE_DATA and result = DS41_IMAGE_NEEDED for every missing image.
+//     fails with DS41_ERR_IMAGE_DATA and result = DS41_IMAGE_NEEDED for every missing image,
+//     DS41_IMAGE_SKIPPED for every image inside the reused prefix (the next submit can leave out its pixels).
 // `source_id` identifies the pixels exactly: SHA-256 over the source bytes and the preprocessing
 // identity. It is compared, with position, length and grid, before a cached prefix is reused.
 // All-zero = unknown: the image never matches a cached one.

@@ -2535,7 +2535,7 @@ static ds41_status_t ds41_engine_submit_internal(
         auto admit_images = [&](int32_t start) -> ds41_status_t {
             bool have_data = true;
             for (size_t i = 0u; i < num_images; ++i) {
-                images[i].result = 0u;
+                images[i].result = image_needed(i, start) ? 0u : DS41_IMAGE_SKIPPED;
                 if (image_needed(i, start) && !images[i].patches_f32 && !images[i].features_bf16) {
                     images[i].result = DS41_IMAGE_NEEDED;
                     have_data = false;

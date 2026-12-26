@@ -399,6 +399,10 @@ impl PreparedImage {
         if !self.patches_f32.is_empty() {
             return Ok(());
         }
+        if self.raw.bytes.is_empty() {
+            // Its pixels were given back while the prefix held it (`release_pixels`), and now the prefix is gone: try again.
+            return Err(SubmitResolveError::Engine(ffi::DS41_ERR_ADMISSION));
+        }
         if disconnected() {
             return Err(SubmitResolveError::Disconnected);
         }
@@ -423,10 +427,14 @@ impl PreparedImage {
     /// Gives the pixels back that the engine was to compare with the features. The next `materialize_until` decodes them again.
     fn release_comparison(&mut self) {
         if self.features.is_some() && !self.patches_f32.is_empty() {
-            self.patches_f32 = Vec::new();
-            self._host_reservation = VisionHostGuard { counter: &OUTSTANDING_HOST_PATCH_BYTES, bytes: 0 };
+            self.release_pixels();
             self.result = ffi::DS41_IMAGE_NEEDED;
         }
+    }
+
+    fn release_pixels(&mut self) {
+        self.patches_f32 = Vec::new();
+        self._host_reservation = VisionHostGuard { counter: &OUTSTANDING_HOST_PATCH_BYTES, bytes: 0 };
     }
 
     pub fn ffi_ref(&mut self, verify: bool) -> ffi::Ds41ImageRef {
@@ -681,6 +689,8 @@ pub fn submit_resolving_with<T>(
         if rc != ffi::DS41_ERR_IMAGE_DATA {
             return Err(SubmitResolveError::Engine(rc));
         }
+        // The reused prefix holds these images: their pixels would only take the room of those that the engine asks for.
+        images.iter_mut().filter(|i| i.result == ffi::DS41_IMAGE_SKIPPED).for_each(PreparedImage::release_pixels);
         // The pixels that the next submit carries: with encoder jobs only those of cached images to compare.
         let carried = images.iter().filter(|i| {
             (encode.is_none() || i.features.is_some()) && (!i.patches_f32.is_empty() || i.result == ffi::DS41_IMAGE_NEEDED)

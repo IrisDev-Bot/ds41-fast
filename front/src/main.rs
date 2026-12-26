@@ -12574,11 +12574,60 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         let rc = vision::submit_resolving(&cache, vec![0], images, |p, mut imgs| {
             let have = imgs.iter().filter(|i| !i.patches_f32.is_empty()).count();
             decoded.push(have);
-            imgs.iter_mut().for_each(|i| i.result = ffi::DS41_IMAGE_SKIPPED);
+            imgs.iter_mut().for_each(|i| i.result = if i.patches_f32.is_empty() { ffi::DS41_IMAGE_SKIPPED } else { 0 });
             if have < 5 { imgs[75 - have].result = ffi::DS41_IMAGE_NEEDED; }
             (if have < 5 { ffi::DS41_ERR_IMAGE_DATA } else { ffi::DS41_OK }, (), p, imgs)
         });
         assert_eq!((rc, decoded), (Ok(()), vec![0, 1, 2, 3, 4, 5]));
+    }
+
+    /// The reused prefix holds 75 images that the server no longer knows, so they were decoded. They give their memory to the
+    /// new one instead of a 400, with and without encoder jobs. If the prefix goes away meanwhile, the client is asked to try again.
+    #[test]
+    fn decoded_images_in_the_prefix_make_room_for_new_ones() {
+        if std::env::var_os("OWN_TEST_PROCESS").is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::decoded_images_in_the_prefix_make_room_for_new_ones"])
+                .env("OWN_TEST_PROCESS", "1") // it needs the whole budget
+                .output().unwrap();
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let cache = vision_cache::FeatureCache::new(0, 0, false, Box::new(|| None));
+        cache.activate(b"w");
+        // `prefixes`: how many images the reused prefix holds in each attempt, as the engine sees it.
+        let run = |n: usize, encode: Option<&mut vision::EncodeFn>, prefixes: [usize; 3], name: &str| {
+            let images: Vec<_> = (0..n).map(|i| {
+                let raw = vision::parse_data_image_url(&tagged_png_url(&format!("{name}-{i}"))).unwrap();
+                vision::resolve_image(raw, &cache).unwrap()
+            }).collect();
+            assert_eq!(images.iter().filter(|i| i.patches_f32.is_empty()).count(), 1, "the last one waits as a file");
+            let mut attempts = prefixes.iter();
+            vision::submit_resolving_with(&cache, vec![0], images, None, &|| false, encode, |p, mut imgs| {
+                let prefix = *attempts.next().unwrap();
+                let mut rc = ffi::DS41_OK;
+                for (i, img) in imgs.iter_mut().enumerate() {
+                    let r = img.ffi_ref(false);
+                    img.result = if i < prefix { ffi::DS41_IMAGE_SKIPPED } else { 0 };
+                    if i >= prefix && r.patches_f32.is_null() && r.features_bf16.is_null() {
+                        img.result = ffi::DS41_IMAGE_NEEDED;
+                        rc = ffi::DS41_ERR_IMAGE_DATA;
+                    }
+                }
+                (rc, (), p, imgs)
+            })
+        };
+        let mut encode = |input: vision::EncodeInput| {
+            drop(input);
+            vision_cache::FeatureBuf::zeroed(184 * 5120).ok_or(vision::SubmitResolveError::Engine(ffi::DS41_ERR_OOM_FLOOR))
+        };
+        assert_eq!(run(76, None, [75, 75, 75], "a"), Ok(()));
+        assert_eq!(run(76, Some(&mut encode), [75, 75, 75], "b"), Ok(()));
+        // Three images: the engine asks for the third, which waits as a file, and the first two are given back.
+        let raw = vision::parse_data_image_url(&tagged_png_url("c-2")).unwrap();
+        cache.admit(cache.source_id(&raw), vision_cache::Grid { n_vit_h: 39, n_vit_w: 39, n_llm_h: 13, n_llm_w: 13, span_tokens: 184 }, None);
+        assert_eq!(run(3, None, [2, 0, 0], "c"), Err(vision::SubmitResolveError::Engine(ffi::DS41_ERR_ADMISSION)));
+        assert_eq!(vision::outstanding_vision_host_bytes(), 0);
     }
 
     #[test]
