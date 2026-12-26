@@ -16,7 +16,8 @@ namespace {
 
 void test_switch() {
     for (int w = 1; w <= 4; ++w) {
-        for (const char* v : {static_cast<const char*>(nullptr), "", "0", "3", "11", "on", " 1"}) CHECK(dv::parse_mode(v, w) == dv::Mode::Off);
+        for (const char* v : {static_cast<const char*>(nullptr), ""}) CHECK(dv::parse_mode(v, w) == (w <= 2 ? dv::Mode::On : dv::Mode::Off));
+        for (const char* v : {"0", "3", "11", "on", " 1"}) CHECK(dv::parse_mode(v, w) == dv::Mode::Off);
         CHECK(dv::parse_mode("1", w) == (w <= 3 ? dv::Mode::On : dv::Mode::Off));
         CHECK(dv::parse_mode("2", w) == (w <= 3 ? dv::Mode::Pick : dv::Mode::Off));
     }

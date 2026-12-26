@@ -456,10 +456,9 @@ std::vector<Row> table() {
         {"DS41_TP1_DSPARK_FAST_MOE", "1", kOn, [] { return b(ds41::dspark_moe_m3::env_tp1_dspark_fast_moe()); }},
         {"DS41_TP1_DSPARK_EXPERT_CACHE", "50", kOn, {}, "include/ds41_dspark_expert_store.hpp", "inline constexpr int kDefaultPercent = 50;"},
         {"DS41_DSPARK_MK_L2_KEEP_MIB", "20", kOn, {}, "include/ds41_dspark_fast_body.cuh", "inline constexpr int kDefaultMkL2KeepMib = 20;"},
-        {"DS41_DRAFT_VOCAB", "0", kOptIn, [] {
-            using ds41::draft_vocab::env_mode;
-            return b(env_mode(1) != ds41::draft_vocab::Mode::Off || env_mode(2) != ds41::draft_vocab::Mode::Off ||
-                     env_mode(3) != ds41::draft_vocab::Mode::Off); }},
+        {"DS41_DRAFT_VOCAB", "1", kOn, [] {
+            using ds41::draft_vocab::env_mode; using ds41::draft_vocab::Mode;
+            return env_mode(3) != Mode::Off || env_mode(4) != Mode::Off ? std::string("other") : b(env_mode(1) == Mode::On && env_mode(2) == Mode::On); }},
         {"DS41_TP2_COMPACT_SLOTS", "1", kOn, {}, "src/runtime/22_init_lifecycle.cuh", "!env_flag_default_on(\"DS41_TP2_COMPACT_SLOTS\")"},
         {"DS41_TP2_PREFILL_TMA", "1", kOn, [] {
              return b(ds41::tp2_prefill_tma::enabled_for(1152) && ds41::tp2_prefill_tma::enabled_for(2304));

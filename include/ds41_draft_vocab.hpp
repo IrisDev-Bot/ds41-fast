@@ -45,9 +45,12 @@ inline constexpr bool kept(int32_t id) noexcept {
 enum class Mode : uint8_t { Off, On, Pick };
 inline constexpr int kBlockLog2 = 6;
 
+// On by default with one and two nodes. With three the draft head reads another copy of the weights unless
+// DS41_DSPARK_HEAD_G16 and DS41_DSPARK_HEAD_BF16_REFINE are set, so there it needs "1". Four nodes: always off.
 inline constexpr Mode parse_mode(const char* v, int world_size) noexcept {
-    if (world_size < 1 || world_size > 3 || v == nullptr || v[0] == '\0' || v[1] != '\0') return Mode::Off;
-    return v[0] == '1' ? Mode::On : v[0] == '2' ? Mode::Pick : Mode::Off;
+    if (world_size < 1 || world_size > 3) return Mode::Off;
+    if (v == nullptr || v[0] == '\0') return world_size <= 2 ? Mode::On : Mode::Off;
+    return v[1] != '\0' ? Mode::Off : v[0] == '1' ? Mode::On : v[0] == '2' ? Mode::Pick : Mode::Off;
 }
 inline Mode env_mode(int world_size) noexcept { return parse_mode(std::getenv("DS41_DRAFT_VOCAB"), world_size); }
 
