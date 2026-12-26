@@ -18,13 +18,14 @@ Faster answers on one, two and three Sparks, no more long pauses on three, and m
 | 128K tokens | TBD-137 | TBD-237 | TBD-337 |
 | **Start of the server** | TBD-138 | TBD-238 | TBD-338 |
 
-Both versions ran in turn on the same Sparks, with default settings and the GPU clock capped at 2,200&nbsp;MHz. All results: [one](docs/tp1.md#results), [two](docs/tp2.md#results) and [three Sparks](docs/tp3.md#benchmarks).
+Both versions ran in turn on the same Sparks, with default settings and the GPU clock capped at 2,200&nbsp;MHz. All results: [one](docs/tp1.md#results), [two](docs/tp2.md#results) and [three Sparks](docs/tp3.md#benchmarks). **Four Sparks** are as fast as with v0.19.0: 104.8 and 104.9 against 104.7 and 104.8&nbsp;tok/s over all 30 prompts, prose 90.8 to 90.9 in all four runs.
 
 ### Upgrade (v0.20.0)
 
 - Packs stay valid.
 - Update `ds41-serve` and `libds41_fast.so` together on all Sparks. v0.20.0 refuses older files (startup protocol 22 → **25**, C interface 3 → **4**).
 - **With sparknet**, as on a ring of four Sparks: remove `SPARKNET_ROCE_QP_TIMEOUT=10` from your `cluster.conf` ([why](docs/running.md#two-to-four-sparks-set-a-longer-network-limit)).
+- **Chat streams send the token counts only on request**, as OpenAI does. If your program reads `usage` from a stream, let it send `"stream_options": {"include_usage": true}`.
 - **With `DS41_JSON_SCHEMA=1`:** a schema can no longer continue a text (`"wo_eos": true`) or answer a `task`. Such requests get HTTP `400`; before, the JSON could be broken.
 - Programs that use the C interface with grammars: [what changes](docs/tuning.md#ds41_json_schema).
 
@@ -65,11 +66,14 @@ Each change was measured alone, so do not add them up. All are on by default. [T
 - **Two to four Sparks, a short pause of the network** could stop the engine. The network card now keeps trying several times longer. Since v0.6.0.
 - **Three Sparks, long pauses with `DS41_PEERS` on Wi-Fi:** running chats no longer wait for that network when a conversation leaves the memory, the context memory grows or a picture is shared. With four long prompts 7 of 8 rounds had a pause above 1.6&nbsp;s, now none ([table](docs/tp3.md#control-traffic-over-the-cables)).
 - **Three and four Sparks, a long prompt that never started:** from about 17,000 tokens on (25,000 on three) it could wait without end while short prompts kept coming next to running answers. Now at most three rounds of short prompts go first. In v0.12.0 to v0.19.0, on three Sparks since v0.16.0.
+- **A full drive** could stop the engine while `/health` still said `ok`, because the log could not be written. Now the server goes on without that line. If its engine thread ends for another reason, `/health` turns to `503` and all requests get an error at once. A server can now also be stopped while the drive is full. Also in v0.19.0.
+- **Three Sparks, many long chats:** the context memory could grow until the watchdog stopped the server. It now stops growing 512&nbsp;MiB earlier, as on one and two Sparks.
 - **Three and four Sparks, too little free memory:** the start says so before it loads anything. If only the larger prompt chunks do not fit, it uses smaller ones and logs a warning.
 - **An interrupted start** no longer blocks the next one while it reads new Engram files.
 - **A drive that hangs** while the server stops can no longer write into memory that was already freed. Very unlikely, and also in v0.19.0.
 - **One Spark, memory runs out while a draft is prepared:** the engine now always stops with a final error, as the server already did. Before, a program that calls the library itself could try the step again and get other tokens.
-- **A [numerical fault](docs/running.md#numerical-faults)** removes the cached prompt it may have come from. A second chat that had started from the same prompt and was still running could bring it back into the cache. Very unlikely, and also in v0.19.0.
+- **A [numerical fault](docs/running.md#numerical-faults)** ends the request at once also with `DS41_END_EARLY=0`. If the cleanup after a fault fails halfway, the engine stops instead of going on.
+- **A [numerical fault](docs/running.md#numerical-faults)** also removes the cached prompt it may have come from. A second chat that had started from the same prompt and was still running could bring it back into the cache. Very unlikely, and also in v0.19.0.
 - **Turning thinking off:** `"thinking": {"type": "disabled"}` and `chat_template_kwargs: {"thinking_mode": "chat"}` were ignored in chat completions and now work.
 
 ## v0.19.0 — 2026-12-25
