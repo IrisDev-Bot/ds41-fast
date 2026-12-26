@@ -42,7 +42,6 @@
 
 namespace ds41::dense_one {
 
-inline constexpr bool kDefaultOn = false;
 inline constexpr int  kPackedPrefillRows = 48; // the packed kernels take no more
 
 enum Kind : int { kWqB, kWoA, kWoB, kSharedW2, kKinds };
@@ -57,11 +56,12 @@ struct Decision {
     const char* note = nullptr; // why a request has no effect
 };
 
-// `env` is DS41_DENSE_ONE_COPY. Prefill with several layers in work at a time (ping-pong, paired 32K) does not run with
-// NVMe expert offload, and one buffer would not be enough for it.
+// `env` is DS41_DENSE_ONE_COPY, on by default where it applies. Prefill with several layers in work at a time (ping-pong,
+// paired 32K) does not run with NVMe expert offload, and one buffer would not be enough for it.
 inline constexpr Decision decide(int world_size, bool nvme_offload, const char* env) noexcept {
-    if (!parse_bool_with_default(env, kDefaultOn)) return {};
-    if (world_size < 1 || world_size > 2) return {false, "applies to one and two nodes only"};
+    const bool small = world_size == 1 || world_size == 2;
+    if (!parse_bool_with_default(env, small && nvme_offload)) return {};
+    if (!small) return {false, "applies to one and two nodes only"};
     if (!nvme_offload) return {false, "needs the experts on the drive"};
     return {true, nullptr};
 }

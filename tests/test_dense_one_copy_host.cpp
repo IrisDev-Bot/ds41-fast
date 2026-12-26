@@ -38,11 +38,16 @@ pk::TensorEntry entry(const std::string& name, uint64_t rows, uint64_t cols, uin
 }
 
 void test_switch_and_names() {
-    CHECK(!one::decide(1, true, nullptr).on && !one::decide(1, true, "0").on);
-    CHECK(one::decide(1, true, "1").on && !one::decide(1, true, "1").note);
-    CHECK(one::decide(2, true, "1").on && !one::decide(2, true, nullptr).on);
-    for (const int world : {3, 4}) CHECK(!one::decide(world, true, "1").on && one::decide(world, true, "1").note);
-    CHECK(!one::decide(1, false, "1").on && one::decide(1, false, "1").note);
+    for (const int world : {1, 2}) {
+        CHECK(one::decide(world, true, nullptr).on && one::decide(world, true, "1").on && !one::decide(world, true, "0").on);
+        CHECK(!one::decide(world, true, nullptr).note && !one::decide(world, true, "1").note);
+        CHECK(!one::decide(world, false, nullptr).on && !one::decide(world, false, nullptr).note);
+        CHECK(!one::decide(world, false, "1").on && one::decide(world, false, "1").note);
+    }
+    for (const int world : {0, 3, 4}) {
+        CHECK(!one::decide(world, true, nullptr).on && !one::decide(world, true, nullptr).note);
+        CHECK(!one::decide(world, true, "1").on && one::decide(world, true, "1").note);
+    }
 
     CHECK(one::id_of("layers.0.attn.wq_b.weight").layer == 0 && one::id_of("layers.0.attn.wq_b.weight").kind == one::kWqB);
     CHECK(one::id_of("layers.39.attn.wo_a.weight").layer == 39 && one::id_of("layers.39.attn.wo_a.weight").kind == one::kWoA);
