@@ -256,6 +256,14 @@ struct PrefillOrder {
     }
 };
 
+// Once per step that encodes no images. `held` counts the decode-only steps in a row, which come before the turn of a long
+// prompt when the answers have little in reserve. That turn is not used up by them: otherwise three short prompts go first
+// again, the count starts again, and with short prompts always waiting the long one never runs.
+inline void note_prefill_hold(bool hold, int& held, PrefillOrder& order) noexcept {
+    held = hold ? held + 1 : 0;
+    if (hold) order.no_turn = true;
+}
+
 // Index of the prompt that runs next in `longs`, which is sorted by PrefillOrder's exact rules.
 // Aged prompts and prompts that others wait for keep their place in front.
 inline size_t first_long_prompt(const std::vector<PrefillQueueItem>& longs, const PrefillOrder& order) noexcept {
