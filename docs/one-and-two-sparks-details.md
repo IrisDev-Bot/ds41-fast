@@ -326,7 +326,7 @@ A prompt that would end in a short chunk is cut into even ones, for example 24K 
 
 Two Sparks · `DS41_PREFILL_LONG_ROWS=18432` · on
 
-Every chunk of a prompt reads the experts again. If chunks of up to 18,432 instead of 16,384 tokens save a chunk, a prompt that runs alone takes them, for example 17K + 17K for 34K tokens instead of three chunks. Same output bits. Measured at 2,200&nbsp;MHz, seconds to the first token:
+Every chunk of a prompt reads the experts again. If up to three chunks of up to 18,432 instead of 16,384 tokens at the end of a prompt save a chunk, a prompt that runs alone takes them, for example 16K + 18K for 34K tokens instead of three chunks. Same output bits. Measured at 2,200&nbsp;MHz, seconds to the first token:
 
 | New tokens | `0` | `18432` | |
 | ---: | ---: | ---: | ---: |

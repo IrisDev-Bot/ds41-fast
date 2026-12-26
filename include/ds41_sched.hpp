@@ -437,10 +437,14 @@ inline const char* long_chunk_blocker() noexcept {
     return nullptr;
 }
 
-// Rows of the next chunk of a long prompt that has `remaining` rows left. Every chunk reads the experts again, so if chunks
-// of up to `long_rows` rows make one chunk less, all of them are a little longer than a full one, and even. Otherwise, if
-// the rest behind the full chunks is shorter than `even_rows`, all rows go into the same number of even chunks, unless
-// those would be shorter than that as well.
+// So many chunks at the end of a prompt may be longer than a full one. On two nodes with 128K to 256K tokens a chunk that
+// starts between two multiples of a full one took about 20 to 50 ms more, so those before stay full.
+inline constexpr int32_t kLongChunksAtEnd = 3;
+
+// Rows of the next chunk of a long prompt that has `remaining` rows left. Every chunk reads the experts again, so if the
+// last one, two or three chunks can take in the rest behind the full ones with up to `long_rows` rows each, they do, as few
+// as possible and even. Otherwise, if the rest is shorter than `even_rows`, all rows go into the same number of even
+// chunks, unless those would be shorter than that as well.
 // That leaves the bits alone: from DS41_PREFIX_CLASS_MIN_M rows on the kernels give a row the same bits in every chunk,
 // which prefix resume rests on as well (ds41_prefix_resume.hpp). A shorter rest stays as it is.
 // The result depends on the prompt and the rule alone.
@@ -448,12 +452,14 @@ inline int32_t next_long_chunk(int32_t remaining, int32_t chunk, const ChunkRule
     constexpr int32_t kGranule = 128, kMinRest = 1025;
     if (remaining <= chunk) return remaining;
     const int32_t n = (remaining + chunk - 1) / chunk;
-    if (rule.long_rows > chunk) {
-        const int32_t fewer = (remaining + rule.long_rows - 1) / rule.long_rows;
-        if (fewer == 1) return remaining;
-        if (fewer < n) return std::min(rule.long_rows, ((remaining + fewer - 1) / fewer + kGranule - 1) / kGranule * kGranule);
-    }
     const int32_t rest = remaining - (n - 1) * chunk;
+    if (rule.long_rows > chunk) {
+        const int32_t more = rule.long_rows - chunk, last = (rest + more - 1) / more; // longer chunks that take in the rest
+        if (last <= std::min(n - 1, kLongChunksAtEnd)) {
+            if (last < n - 1) return chunk;
+            return last == 1 ? remaining : std::min(rule.long_rows, ((remaining + last - 1) / last + kGranule - 1) / kGranule * kGranule);
+        }
+    }
     const int32_t even = std::min(chunk, (remaining / n + kGranule - 1) / kGranule * kGranule);
     return rest >= rule.even_rows || rest < kMinRest || even < rule.even_rows ? chunk : even;
 }

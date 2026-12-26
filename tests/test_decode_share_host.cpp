@@ -765,7 +765,7 @@ static void test_alone() { // without a running answer nothing changes
             CHECK(on.chunks == off.chunks);
             // The simulation has to cut the prompt as the server does: two nodes with DS41_PREFILL_LONG_ROWS, one without.
             if (prompt == 18000) CHECK(off.chunks == (ranks == 2 ? std::vector<int>{18000} : std::vector<int>{16384, 1616}));
-            if (prompt == 70000 && ranks == 2) CHECK((off.chunks == std::vector<int>{17536, 17536, 17536, 17392}));
+            if (prompt == 70000 && ranks == 2) CHECK((off.chunks == std::vector<int>{16384, 17920, 17920, 17776}));
         }
     }
 }
