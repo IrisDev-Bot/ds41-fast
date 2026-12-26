@@ -2691,7 +2691,8 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     const uint64_t strip_ctr_bytes =
         ds41::tp2_split_moe::env_tp2_decode_stream() ? ds41::split_strips::kCounterWords * sizeof(uint32_t) : 0ULL;
     const uint64_t aux_tp2_bytes = aux_slots * slot_bytes + static_cast<uint64_t>(partials_bytes) + tma_bytes + counts_bytes +
-        strip_ctr_bytes + (prefill_stream ? tp2_guess_bytes() : 0ULL) + ds41::tp2::kPageBytes;
+        strip_ctr_bytes + (prefill_stream ? tp2_guess_bytes() : 0ULL) + ds41::tp2::kPageBytes +
+        ds41::router_pred::config_from_env(weights_->world_size()).extra_bytes();
     const uint64_t avail_mib = read_host_mem_available_mib_cqsp64();
 
     const uint32_t default_avg_cap = tp2_stage_a::resolve_offload_default_avg_cap(weights_->world_size());
@@ -2792,6 +2793,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     // and off. If the RAM does not hold them as well, the offload runs without it.
     cold_shield_cfg_ = ds41::cold_shield::config_from_env(weights_->world_size());
     tp2_router_pred_ = ds41::router_pred::config_from_env(weights_->world_size());
+    if (ds41::p20bd::env_cert_int8_router()) tp2_router_pred_.learn = false; // it leaves out scores that cannot win
     offload_doorbell_first_ = ds41::router_pred::doorbell_first_from(
         weights_->world_size(), std::getenv("DS41_OFFLOAD_DOORBELL_FIRST"));
     auto read_ahead  = tp2_stage_a::plan_read_ahead(
@@ -2960,8 +2962,12 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         !alloc_dev_z(&d_tp2_tok_cold_mask_,    mask_bytes, "d_tp2_tok_cold_mask") ||
         !alloc_dev_z(&d_tp2_partials_,         partials_bytes, "d_tp2_partials") ||
         (tp2_router_pred_.enabled &&
-         !alloc_dev_z(&d_tp2_pred_raw_, ds41::router_pred::kRawBytes,
+         !alloc_dev_z(&d_tp2_pred_raw_, ds41::router_pred::raw_bytes(tp2_router_pred_.one_kernel()),
                       "d_tp2_pred_raw")) ||
+        (tp2_router_pred_.gate4 &&
+         !alloc_dev_z(&d_tp2_pred_gate4_, tp2_router_pred_.gate4_layers() * ds41::guess_gate::kLayerBytes, "d_tp2_pred_gate4")) ||
+        (tp2_router_pred_.learn &&
+         !alloc_dev_z(&d_tp2_pred_correction_, sizeof(ds41::router_pred::Correction), "d_tp2_pred_correction")) ||
         !alloc_dev_z(&d_tp2_pf_ei_map_,        2u * static_cast<size_t>(kNumRoutedExperts) * sizeof(int32_t), "d_tp2_pf_ei_map") ||
         !alloc_dev_z(&d_tp2_pf_num_sub_,       2u * sizeof(int32_t), "d_tp2_pf_num_sub") ||
         !alloc_dev_z(&d_tp2_pf_slot_ptrs_,     2u * static_cast<size_t>(kNumRoutedExperts) * sizeof(uint8_t*), "d_tp2_pf_slot_ptrs") ||
@@ -3211,6 +3217,24 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         return false;
     }
 
+    if (d_tp2_pred_gate4_ != nullptr) {
+        for (int target = 1; target < kNumLayers; ++target) {
+            if (!tp2_router_pred_.predicts(target - 1, 1) || !weights_->has_layer(target) || !weights_->has_layer(target - 1)) continue;
+            const LayerWeights& to = weights_->layer(target);
+            const LayerWeights& from = weights_->layer(target - 1);
+            // Guesses only happen for bf16 gates (`usable` in launch_offload_router_pred).
+            if (to.ffn_gate_weight.dtype != ds41::pack::DTYPE_BF16) continue;
+            const bool norms = to.ffn_norm.dtype == ds41::pack::DTYPE_BF16 && from.ffn_norm.dtype == ds41::pack::DTYPE_BF16;
+            if (!check_cuda(ds41::guess_gate::launch_build(
+                                to.ffn_gate_weight.data, norms ? to.ffn_norm.data : nullptr, norms ? from.ffn_norm.data : nullptr,
+                                d_tp2_pred_gate4_ + tp2_router_pred_.gate4_index(target) * ds41::guess_gate::kLayerBytes, stream_),
+                            "4-bit router copy", err_out)) {
+                return false;
+            }
+        }
+        if (!check_cuda(cudaStreamSynchronize(stream_), "4-bit router copies", err_out)) return false;
+    }
+
     tp2_pf_tma_ready_ = init_tp2_prefill_tma(caps);
     // It needs the slots of the stream, and the seed's reason not to run on Mode B holds here too.
     tp2_idle_.init(is_mode_a && tp2_pf_stream_.ready() && ds41::tp2::is_co_routed(eviction)
@@ -3242,10 +3266,10 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
                  ds41::tp2::eviction_policy_name(eviction));
     if (tp2_proxy_.lookahead_enabled()) {
         std::fprintf(stderr,
-                     "[ds41_tp2] rank=%d next-layer read-ahead on: up to %u experts per layer, %llu MiB, w2=%d reach=%d first=%d tail=%d, guessed %s\n",
+                     "[ds41_tp2] rank=%d next-layer read-ahead on: up to %u experts per layer, %llu MiB, w2=%d reach=%d first=%d tail=%d gate4=%d learn=%d, guessed %s\n",
                      weights_->rank(), read_ahead.max_guesses, static_cast<unsigned long long>(ahead_bytes >> 20),
                      tp2_router_pred_.whole ? 1 : 0, tp2_router_pred_.two_layers ? 2 : 1, static_cast<int>(tp2_router_pred_.start),
-                     pcfg.lookahead_tail ? 1 : 0,
+                     pcfg.lookahead_tail ? 1 : 0, d_tp2_pred_gate4_ != nullptr ? 1 : 0, d_tp2_pred_correction_ != nullptr ? 1 : 0,
                      read_ahead.from_history ? "from past requests (DS41_TP2_LOOKAHEAD_MAX=0 turns it off)"
                                              : "by the router of the next layer (DS41_OFFLOAD_ROUTER_PRED=0 turns it off)");
     }
@@ -3378,6 +3402,8 @@ void Ds41Tp4Runtime::destroy_nvme_offload(bool preserve_gpu_bufs) noexcept {
     freep(d_tp2_tok_cold_mask_);
     freep(d_tp2_partials_);
     freep(d_tp2_pred_raw_);
+    freep(d_tp2_pred_gate4_);
+    freep(d_tp2_pred_correction_);
     freep(d_tp2_guess_eids_);
     freep(d_tp2_guess_rw_);
     freep(d_tp2_guess_blk_);

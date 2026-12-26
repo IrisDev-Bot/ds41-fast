@@ -238,14 +238,23 @@ bool Ds41Tp4Runtime::launch_offload_router_pred(
         aux_stream_used_ = true;
         launched         = true;
     }
+    // The small gate is scaled for the state of the layer right in front of `target`, so a second guess reads the full one.
     const auto guess = [&](int target, bool second) {
         const LayerWeights& w = weights_->layer(target);
+        ds41::router_pred::Extras extras{};
+        if (d_tp2_pred_gate4_ != nullptr && !second) {
+            extras.gate4 = d_tp2_pred_gate4_ + tp2_router_pred_.gate4_index(target) * ds41::guess_gate::kLayerBytes;
+        }
+        extras.correction  = d_tp2_pred_correction_;
+        extras.real_scores = d_router_raw_;
+        extras.run_key     = d_run_key_;
         return check_cuda(ds41::router_pred::launch_nvme_predict_next_layer_cold(
                               d_x_norm, static_cast<const __nv_bfloat16*>(w.ffn_gate_weight.data),
                               w.ffn_gate_bias.data, w.ffn_gate_bias.dtype,
                               &tp2_slot_table_dev_->hot_slot_ptrs[target][0], d_tp2_req_seq_, tp2_doorbell_dev_,
                               d_tp2_pred_raw_, target, M, w.shared_w1.rows, tp2_router_pred_.max_candidates, on,
-                              d_cold_shield_, second, tp2_router_pred_.start == ds41::router_pred::Start::Fused),
+                              d_cold_shield_, second, tp2_router_pred_.start == ds41::router_pred::Start::Fused,
+                              extras),
                           "next-layer router pred", err_out);
     };
     if (!guess(next, false)) return false;

@@ -5048,6 +5048,7 @@ private:
     const LctxQueryGroups* d_csa2_groups_ = nullptr;
     // Points into the decode slab during a pass that may be cut (DS41_TP2_COLD_SHIELD), else null.
     ds41::cold_shield::Rows* d_cold_shield_ = nullptr;
+    const uint64_t* d_run_key_ = nullptr; // into the decode slab as well, null without one
     uint64_t*      d_sample_seeds_  = nullptr; // [max_M]
     uint64_t*      d_sample_pos_    = nullptr; // [max_M]
     float*         d_sample_temps_  = nullptr; // [max_M]
@@ -5949,6 +5950,7 @@ private:
     std::array<ds41::tp2::Tp2HostNumaSlab, ds41::tp2::kPrefillScratchBanks> tp2_prefill_bank_slabs_{};
     ds41::tp2::Tp2HostNumaSlab tp2_pad_slab_{};
     ds41::router_pred::Config  tp2_router_pred_{};    // DS41_OFFLOAD_ROUTER_PRED*
+    ds41::router_pred::RunKey  tp2_run_key_{};
     bool                       offload_doorbell_first_ = false; // DS41_OFFLOAD_DOORBELL_FIRST
     bool                       offload_doorbell_first_ran_ = false; // a pass has taken it, and the log says so
     ds41::cold_shield::Config  cold_shield_cfg_{};    // DS41_TP2_COLD_SHIELD*, off without the offload
@@ -5989,7 +5991,9 @@ private:
     uint64_t*      d_tp2_step_id_dev_     = nullptr; // [1] cudaMalloc monotonic step_id (CUDA Graph safe!)
     uint8_t*       d_tp2_tok_cold_mask_   = nullptr; // [aligned(max_M, 4)]
     float*         d_tp2_partials_        = nullptr; // [tp2_partials_max_m_ * 6 * kHiddenSize]
-    float*         d_tp2_pred_raw_        = nullptr; // [router_pred::kRawBytes] next layer's router scores
+    float*         d_tp2_pred_raw_        = nullptr; // [router_pred::raw_bytes()] next layer's router scores
+    uint8_t*       d_tp2_pred_gate4_      = nullptr; // [guess_gate::kLayerBytes] per guessed layer, in order (DS41_OFFLOAD_ROUTER_PRED_GATE4)
+    ds41::router_pred::Correction* d_tp2_pred_correction_ = nullptr; // DS41_OFFLOAD_ROUTER_PRED_LEARN
     int32_t*       h_tp2_pf_num_active_   = nullptr; // pinned [1]
     int32_t*       h_tp2_pf_active_exp_   = nullptr; // pinned [384]
     int32_t*       h_tp2_pf_expert_offs_  = nullptr; // pinned [385]

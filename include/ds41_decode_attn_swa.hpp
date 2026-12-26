@@ -238,6 +238,7 @@ struct alignas(64) DecodeMetaSlab {
     float             sample_temps[kMaxM];
     ds41::runtime::LctxQueryGroups csa2_groups[ds41::runtime::kLctxMaxTiles]; // DS41_CSA2_SHARED_BIGM
     alignas(64) ds41::cold_shield::Rows cold_shield; // DS41_TP2_COLD_SHIELD; the GPU lowers `live` during the pass
+    uint64_t          run_key; // DS41_OFFLOAD_ROUTER_PRED_LEARN: router_pred::RunKey of this pass, 0 = no correction
     alignas(64) int32_t batch_win_prev[kMaxM * ds41::kSwaWindow];
 };
 
