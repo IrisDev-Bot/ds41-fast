@@ -2180,6 +2180,10 @@ bool Ds41Tp4Runtime::init(
                 dspark_mk_shortlist_1ag_ready_ = sl_ready && sl1ag_want;
             }
         }
+        if (!init_draft_vocab(err_out)) {
+            destroy();
+            return false;
+        }
     }
     // Pass 15J: Async pre-touch of the first 256 KV pool pages + slot-0 SWA ring at boot (<1 ms)
     // to prevent cold demand-paging faults on the very first PF_4K/PF_8K prefill!
@@ -4711,6 +4715,8 @@ void Ds41Tp4Runtime::destroy() {
         dspark_int4_hidden_   = 0;
         freep(d_dspark_mk_i8_w_);
         freep(d_dspark_mk_i8_sc_);
+        freep(draft_vocab_.block);
+        draft_vocab_           = {};
         dspark_mk_i8_src_      = nullptr;
         dspark_mk_i8_v_local_  = 0;
         dspark_mk_i8_d_mk_     = 0;

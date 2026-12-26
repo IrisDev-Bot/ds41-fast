@@ -961,6 +961,7 @@ inline bool preload_mode_b_residency_from_expb(
 #include "ds41_l2pf_windows.hpp"
 #include "ds41_lmhead_g16_rt.hpp"
 #include "ds41_dspark_head_g16.hpp"
+#include "ds41_draft_vocab.hpp"
 #include "ds41_mhc_sharded.hpp"
 #include "ds41_multislot_sync.hpp"
 #include "ds41_moe_tetris.hpp"
@@ -1343,6 +1344,10 @@ struct LmHeadG16View {
     const float*   bound2   = nullptr; // [vocab_local] the same for both planes
     int            vocab_local  = 0;       // 32,320 on four ranks; 43,104, 43,104, 43,072 on three
     int            vocab_offset = 0;
+    // DS41_DRAFT_VOCAB: row p of all four is row row_ids[p] of the shard, the rows of the smaller draft vocabulary come
+    // first. nullptr: rows in their own order.
+    const int32_t* row_ids    = nullptr;   // [vocab_local]
+    int            draft_rows = 0;
 
     bool valid() const noexcept {
         return coarse != nullptr && residual != nullptr && bound1 != nullptr && bound2 != nullptr &&
@@ -2648,6 +2653,14 @@ public:
     bool cert_int8_wide_fused() const noexcept { return cert_int8_wide_fused_; }
     bool dspark_m3_allow_m16() const noexcept { return dspark_m3_allow_m16_; }
     int  dspark_c16_blk() const noexcept { return dspark_c16_blk_; }
+    // DS41_DRAFT_VOCAB: the rows of the next target pass, and the whole text of a slot after it changed without one.
+    void follow_draft_vocab(int32_t slot, const std::vector<int32_t>& tokens) noexcept {
+        if (draft_vocab_.rows > 0 && slot >= 0) draft_vocab_follow_.follow(slot, tokens.data(), tokens.size(), kv_pool_.slot_reset_epoch(slot));
+    }
+    void note_draft_vocab(const int32_t* slot_ids, const int32_t* token_ids, const int32_t* positions, int count) noexcept {
+        if (draft_vocab_.rows > 0) draft_vocab_follow_.note(slot_ids, token_ids, positions, count, [&](int slot) { return kv_pool_.slot_reset_epoch(slot); });
+    }
+    int  last_draft_vocab_rows() const noexcept { return last_draft_vocab_rows_; } // rows of this rank the last draft chose from
     int  last_dspark_body_blk() const noexcept { return last_dspark_body_blk_; }
     bool reset_hfd_slot(int32_t slot_id);
     bool prime_hfd_slot(int32_t slot_id, const int32_t* h_prompt_tokens, int32_t num_tokens);
@@ -5160,6 +5173,21 @@ private:
     const float*     d_dspark_int4_rscale_  = nullptr; // aliased from active_dspark_int8_head()->row_scale
     int              dspark_int4_v_local_   = 0;
     int              dspark_int4_hidden_    = 0;
+    // DS41_DRAFT_VOCAB: the drafter leaves out the tokens of scripts that the text does not use.
+    bool init_draft_vocab(std::string* err_out);
+    // `token`: the last one of the text, at position `anchor`. It may not have been fed yet.
+    bool draft_vocab_fits(int slot, int token, int anchor) const noexcept {
+        return draft_vocab_.rows > 0 && ds41::draft_vocab::kept(token) &&
+               draft_vocab_follow_.small_ok(slot, anchor, kv_pool_.slot_reset_epoch(slot));
+    }
+    bool draft_vocab_small(const int32_t* slot_ids, const int32_t* tokens, const int32_t* anchor_positions,
+                           const ds41::SampleParams* sample_params, int B) const noexcept;
+    void count_draft_vocab(bool small) noexcept;
+    int  last_draft_vocab_rows_ = 0;
+    ds41::draft_vocab::Tables     draft_vocab_{};
+    ds41::draft_vocab::Follow     draft_vocab_follow_;
+    ds41::draft_vocab::Mode       draft_vocab_mode_ = ds41::draft_vocab::Mode::Off;
+    struct { uint64_t drafts = 0, small = 0, choices = 0; } draft_vocab_count_;
     // Pass 20A Opt 1: L2-resident per-row symmetric INT8 Markov-256 head (~8.4 MB/rank)
     int8_t*          d_dspark_mk_i8_w_      = nullptr; // [V_local, D_mk]
     float*           d_dspark_mk_i8_sc_     = nullptr; // [V_local]
@@ -5328,6 +5356,7 @@ private:
         float         dspark_mk_scale     = 1.0f;
         const int8_t* mk_i8_w             = nullptr;
         const float*  mk_i8_sc            = nullptr;
+        bool          small_vocab         = false; // DS41_DRAFT_VOCAB: the base logits and mk_i8_* have its rows
     };
     DsparkForkContCtx last_dspark_cont_ctx_{};
 
