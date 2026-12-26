@@ -140,8 +140,9 @@ inline bool cut_block32_scales(const TensorBlock& b, uint64_t s_rows, uint64_t s
 // the bytes of each layer that `external_sink` takes.
 struct SlabMemory {
     ds41::page_kinds::Slab (*alloc)(size_t bytes, const std::vector<ds41::page_kinds::Span>& spans, const ds41::page_kinds::LayerBytes& outside,
-                                    int rank) = nullptr;
+                                    uint64_t keep_free_mib, int rank) = nullptr;
     void (*release)(void* p) = nullptr;
+    uint64_t keep_free_mib = 0u;
 };
 
 struct PackLoadOptions {

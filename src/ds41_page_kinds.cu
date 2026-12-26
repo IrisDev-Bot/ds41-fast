@@ -171,6 +171,7 @@ std::vector<uint8_t> sorted_pages(Pages& mem, size_t n, size_t later, uint64_t k
     return kind;
 }
 
+size_t sum(const LayerBytes& b) noexcept { return std::accumulate(b.begin(), b.end(), size_t{0}); }
 double seconds_since(std::chrono::steady_clock::time_point t) { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count(); }
 
 // One large piece for each stretch of places that nobody reads. Their places go to `at`.
@@ -187,17 +188,18 @@ void take_cold(Pages& slab, const std::vector<int>& layer, uint64_t keep_free_mi
 
 // The weights. Sorts many more pages than it needs, gives each place that decode reads a page of the kind of its layer, keeps
 // pages for `later` bytes for take(), and gives the rest back.
-void build(Pages& slab, const std::vector<int>& layer, const LayerBytes& later, uint64_t keep_free_mib, int rank, const char* what, Store& s) {
+void build(Pages& slab, const std::vector<int>& layer, const LayerBytes& later, uint64_t keep_free_mib, int rank, Store& s) {
     const auto start = std::chrono::steady_clock::now();
     LayerBytes wanted = later;
     size_t     hot = 0u;
     for (const int l : layer) if (l != kCold) { wanted[static_cast<size_t>(l)] += kPageBytes; ++hot; }
-    const size_t least = hot + pages_for(std::accumulate(later.begin(), later.end(), size_t{0})), cold = layer.size() - hot;
-    const size_t n     = std::max(least, std::min(kPoolPages, room(cold, keep_free_mib)));
+    const size_t raw  = pages_for(sum(later)), least = hot + raw;
+    const size_t rest = layer.size() - hot + raw; // taken while the stock is still held
+    const size_t n    = std::max(least, std::min(kPoolPages, room(rest, keep_free_mib)));
     s.stock.reset();
     auto pool = std::make_unique<Pages>(on_this_gpu());
     page_sort::Report          r;
-    const std::vector<uint8_t> kind = sorted_pages(*pool, n, cold, keep_free_mib, r);
+    const std::vector<uint8_t> kind = sorted_pages(*pool, n, rest, keep_free_mib, r);
     Piles                      piles(kind, wanted);
 
     std::vector<size_t>               at;
@@ -220,8 +222,8 @@ void build(Pages& slab, const std::vector<int>& layer, const LayerBytes& later, 
     }
     take_cold(slab, layer, keep_free_mib, at);
     need(slab.map(at), "no mapping");
-    std::fprintf(stderr, "[ds41_memory] rank=%d %s: %zu MiB, %zu MiB of it sorted by the kind of the memory page, layers below %d have the first "
-                 "kind, %d have both | %d and %d pages were found, %d unclear, %zu wait for the packed weights | %.2f s\n", rank, what,
+    std::fprintf(stderr, "[ds41_memory] rank=%d weights: %zu MiB, %zu MiB of it sorted by the kind of the memory page, layers below %d have the first "
+                 "kind, %d have both | %d and %d pages were found, %d unclear, %zu wait for the packed weights | %.2f s\n", rank,
                  layer.size() * kPageBytes >> 20, hot * kPageBytes >> 20, piles.border, static_cast<int>(std::count(seen.begin(), seen.end(), 3u)),
                  r.pages[1], r.pages[2], r.pages[0], stock, seconds_since(start));
     if (stock == 0u) return;
@@ -229,33 +231,9 @@ void build(Pages& slab, const std::vector<int>& layer, const LayerBytes& later, 
     s.piles = std::move(piles);
 }
 
-// For each list GB/s of reading 128 of its pages together: the middle one of nine random sets. 0: it is too short, or an error.
-std::vector<double> speeds(page_sort::GpuReader& read, std::vector<std::vector<uint32_t>> lists) {
-    constexpr size_t kSets = 9u, kPages = 128u;
-    std::mt19937          rng(1u);
-    std::vector<uint32_t> sets;
-    for (auto& pages : lists) {
-        for (size_t s = 0; s < kSets && pages.size() >= kPages; ++s) {
-            std::shuffle(pages.begin(), pages.end(), rng);
-            sets.insert(sets.end(), pages.begin(), pages.begin() + kPages);
-        }
-    }
-    std::vector<float>  us(sets.size() / kPages);
-    std::vector<double> out(lists.size(), 0.0);
-    if (us.empty() || !read(sets.data(), static_cast<int>(us.size()), static_cast<int>(kPages), us.data())) return out;
-    auto at = us.begin();
-    for (size_t l = 0; l < lists.size(); ++l) {
-        if (lists[l].size() < kPages) continue;
-        std::nth_element(at, at + kSets / 2u, at + kSets);
-        out[l] = static_cast<double>(kPages * kPageBytes) / at[kSets / 2u] * 1e-3;
-        at += kSets;
-    }
-    return out;
-}
-
 // Runs `make` on new pages. Null if anything failed.
 template <class Make>
-std::unique_ptr<Pages> made(Store& s, int rank, const char* what, const Make& make) {
+std::unique_ptr<Pages> made(Store& s, int rank, const Make& make) {
     const char*            why = "no host memory";
     std::unique_ptr<Pages> mem;
     try {
@@ -268,26 +246,27 @@ std::unique_ptr<Pages> made(Store& s, int rank, const char* what, const Make& ma
     } catch (const std::exception&) {
     }
     mem.reset();
-    std::fprintf(stderr, "[ds41_memory] rank=%d %s: memory pages are not sorted by kind: %s%s\n", rank, what, why,
+    std::fprintf(stderr, "[ds41_memory] rank=%d weights: memory pages are not sorted by kind: %s%s\n", rank, why,
                  g_lost.load() ? ", and some of the memory could not be given back" : "");
     return nullptr;
 }
 
 } // namespace
 
-Slab alloc(size_t bytes, const std::vector<Span>& spans, const LayerBytes& later, uint64_t keep_free_mib, int rank, const char* what) {
+Slab alloc(size_t bytes, const std::vector<Span>& spans, const LayerBytes& later, uint64_t keep_free_mib, int rank) {
     Store& s = store();
     const std::lock_guard<std::mutex> hold(s.lock);
     Slab out;
     if (g_lost.load()) return {nullptr, true, false};
-    if (auto slab = made(s, rank, what, [&](Pages& mem) { build(mem, layers_of(bytes, spans), later, keep_free_mib, rank, what, s); })) {
+    if (auto slab = made(s, rank, [&](Pages& mem) { build(mem, layers_of(bytes, spans), later, keep_free_mib, rank, s); })) {
         out.p = slab->base();
         s.slabs.push_back(std::move(slab)); // made() has reserved the room
     }
     out.lost = g_lost.load();
-    uint64_t free_mib = 0u; // is there enough for the caller's cudaMalloc, which does not look?
-    out.full = out.p == nullptr && !(ds41::kv_vmm::read_proc_memavailable_mib_noalloc(free_mib) && free_mib >= keep_free_mib + (bytes >> 20));
-    if (out.full) std::fprintf(stderr, "[ds41_memory] rank=%d %s: %zu MiB do not fit, %llu MiB are free\n", rank, what, bytes >> 20, static_cast<unsigned long long>(free_mib));
+    uint64_t     free_mib = 0u; // is there enough for the caller's cudaMalloc, which does not look?
+    const size_t mib      = (bytes + sum(later)) >> 20;
+    out.full = out.p == nullptr && !(ds41::kv_vmm::read_proc_memavailable_mib_noalloc(free_mib) && free_mib >= keep_free_mib + mib);
+    if (out.full) std::fprintf(stderr, "[ds41_memory] rank=%d weights: %zu MiB do not fit, %llu MiB are free\n", rank, mib, static_cast<unsigned long long>(free_mib));
     return out;
 }
 
@@ -312,24 +291,49 @@ void release(void* p) {
     const std::lock_guard<std::mutex> hold(s.lock);
     const auto it = std::find_if(s.slabs.begin(), s.slabs.end(), [&](const auto& slab) { return p != nullptr && slab->base() == p; });
     if (it == s.slabs.end()) return;
+    s.stock.reset(); // of a start that failed before give_back_rest()
     if (!(*it)->close()) std::fprintf(stderr, "[ds41_memory] memory with sorted pages could not be given back\n");
     s.slabs.erase(it);
 }
 
 void log_speed(const std::vector<Span>& parts, int rank, const char* what) {
-    if (parts.empty()) return;
-    size_t first = ~size_t{0}, last = 0u; // pages
-    for (const Span& p : parts) first = std::min(first, p.at / kPageBytes), last = std::max(last, pages_for(p.at + p.bytes));
+    constexpr size_t kSets = 9u, kPages = 128u; // the middle one of nine random sets counts
     try {
-        std::vector<std::vector<uint32_t>> pages(parts.size());
-        for (size_t i = 0; i < parts.size(); ++i) {
-            for (size_t p = pages_for(parts[i].at); (p + 1u) * kPageBytes <= parts[i].at + parts[i].bytes; ++p) pages[i].push_back(static_cast<uint32_t>(p - first));
+        size_t first = ~size_t{0}, last = 0u, measured = 0u; // pages, parts
+        for (const Span& p : parts) first = std::min(first, p.at / kPageBytes), last = std::max(last, pages_for(p.at + p.bytes));
+        std::mt19937          rng(1u);
+        std::vector<uint32_t> pages, sets;
+        for (const Span& part : parts) {
+            pages.clear();
+            for (size_t p = pages_for(part.at); (p + 1u) * kPageBytes <= part.at + part.bytes; ++p) pages.push_back(static_cast<uint32_t>(p - first));
+            if (pages.size() < kPages) continue;
+            ++measured;
+            for (size_t s = 0; s < kSets; ++s) {
+                std::shuffle(pages.begin(), pages.end(), rng);
+                sets.insert(sets.end(), pages.begin(), pages.begin() + kPages);
+            }
         }
-        page_sort::GpuReader      read(reinterpret_cast<const void*>(first * kPageBytes), last - first);
-        const std::vector<double> v = speeds(read, std::move(pages));
-        std::fprintf(stderr, "[ds41_memory] rank=%d %s: random pages of one part read together at %.0f GB/s, %.0f in the slowest of %zu parts, %.0f in the fastest\n", rank, what,
-                     std::accumulate(v.begin(), v.end(), 0.0) / static_cast<double>(v.size()), *std::min_element(v.begin(), v.end()), v.size(), *std::max_element(v.begin(), v.end()));
-    } catch (const std::exception&) {
+        std::vector<float> us(measured * kSets);
+        bool               ok = measured != 0u;
+        if (ok) {
+            page_sort::GpuReader read(reinterpret_cast<const void*>(first * kPageBytes), last - first);
+            ok = read(sets.data(), static_cast<int>(us.size()), static_cast<int>(kPages), us.data());
+            read.close();
+            ok = ok && read.error() == cudaSuccess && *std::min_element(us.begin(), us.end()) > 0.f;
+        }
+        if (!ok) {
+            std::fprintf(stderr, "[ds41_memory] rank=%d %s: the speed of the memory could not be measured\n", rank, what);
+            return;
+        }
+        double total = 0.0, slowest = 1e9, fastest = 0.0;
+        for (auto at = us.begin(); at != us.end(); at += kSets) {
+            std::nth_element(at, at + kSets / 2u, at + kSets);
+            const double v = static_cast<double>(kPages * kPageBytes) / at[kSets / 2u] * 1e-3;
+            total += v, slowest = std::min(slowest, v), fastest = std::max(fastest, v);
+        }
+        std::fprintf(stderr, "[ds41_memory] rank=%d %s: random pages of one part read together at %.1f GB/s, %.1f in the slowest of %zu parts, %.1f in the fastest\n",
+                     rank, what, total / static_cast<double>(measured), slowest, measured, fastest);
+    } catch (const std::exception&) { // no host memory: it is only a log line
     }
 }
 
@@ -342,6 +346,7 @@ void log_speed(const void* from, size_t bytes, int rank, const char* what) {
 
 void   fail_after(int steps) { g_steps_left.store(steps); }
 void   fail_unmap() { g_fail_unmap.store(true); }
+bool   failed() { return g_steps_left.load() < 0 && !g_fail_unmap.load(); }
 size_t slabs_held() {
     Store& s = store();
     const std::lock_guard<std::mutex> hold(s.lock);

@@ -124,13 +124,13 @@ struct Slab {
 
 // `bytes` of device memory at one address range, mapped so that each layer of `spans` has pages of one kind. Leaves at least
 // keep_free_mib of the memory free, or takes nothing. The memory goes back with release(). Sorted pages for `later` bytes stay
-// for take().
-Slab alloc(size_t bytes, const std::vector<Span>& spans, const LayerBytes& later, uint64_t keep_free_mib, int rank, const char* what);
+// for take(). As many bytes more have to fit, because the raw weights of these pages wait in host memory.
+Slab alloc(size_t bytes, const std::vector<Span>& spans, const LayerBytes& later, uint64_t keep_free_mib, int rank);
 void release(void* p);
 
 // One page of 2 MiB for this layer, a CUmemGenericAllocationHandle that the caller gives back with cuMemRelease().
 bool take(int layer, unsigned long long& handle) noexcept;
-// Gives back what nobody took. False: some memory could not be given back, do not start.
+// Gives back what nobody took, as release() does. False: some memory could not be given back, do not start.
 bool give_back_rest() noexcept;
 
 // Logs how fast random pages of each part read together: Span::at is an address here. 258 GB/s: one kind, 235: both.
@@ -141,6 +141,7 @@ void log_speed(const void* from, size_t bytes, int rank, const char* what);
 // For tests: the next `steps` calls that take or map memory work, then one fails. Negative: none fails.
 void   fail_after(int steps);
 void   fail_unmap(); // the next one
+bool   failed();     // what the last of these two has asked for
 size_t slabs_held();
 
 } // namespace ds41::page_kinds

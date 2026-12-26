@@ -59,7 +59,7 @@ struct DeviceSlab {
     }
     bool alloc(size_t bytes, const SlabMemory& from, const std::vector<ds41::page_kinds::Span>& spans, const ds41::page_kinds::LayerBytes& outside, int rank) {
         if (from.alloc && from.release) {
-            const ds41::page_kinds::Slab slab = from.alloc(bytes, spans, outside, rank);
+            const ds41::page_kinds::Slab slab = from.alloc(bytes, spans, outside, from.keep_free_mib, rank);
             if (slab.lost || slab.full) return false;
             if (slab.p) {
                 p         = slab.p;
@@ -866,7 +866,8 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
                 if (is_skipped(idx)) {
                     tmp_skipped_bytes += e.data_nbytes;
                     if (const int l = read_in_layer(e); opts.slab_memory.alloc && external[idx] != 0u && l != ds41::page_kinds::kCold) {
-                        outside[static_cast<size_t>(l)] += static_cast<size_t>(!blocks.empty() && blocks[idx].set() ? block_bytes(idx) : e.data_nbytes);
+                        const TensorBlock b = opts.block_of ? opts.block_of(e, static_cast<int>(tmp_hdr.rank), static_cast<int>(tmp_hdr.world_size)) : TensorBlock{};
+                        outside[static_cast<size_t>(l)] += static_cast<size_t>(b.set() ? b.rows * b.cols * dtype_elem_bytes(e.dtype) : e.data_nbytes);
                     }
                     continue;
                 }

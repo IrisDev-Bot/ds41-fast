@@ -46,14 +46,16 @@ __global__ void read_set(const uint8_t* const* page, uint32_t* sink) {
         #pragma unroll
         for (int u = 0; u < 4; ++u) x ^= v[u].x ^ v[u].y ^ v[u].z ^ v[u].w;
     }
-    if (x == 0x9E3779B9u) *sink = x;
+    if (x == 0x9E3779B9u) atomicExch(sink, x);
 }
 // GB/s of random sets of `pages`, the mean of 40.
 static double set_speed(std::vector<const uint8_t*> pages) {
     static std::mt19937 rng(5);
     const uint8_t** d_page = nullptr;
     cudaEvent_t     ev[41];
+    uint32_t*       d_sink = nullptr;
     CK(cudaMalloc(&d_page, 41 * kSet * sizeof(void*)));
+    CK(cudaMalloc(&d_sink, 4));
     std::vector<const uint8_t*> sets;
     for (int i = 0; i < 41; ++i) {
         std::shuffle(pages.begin(), pages.end(), rng);
@@ -62,7 +64,8 @@ static double set_speed(std::vector<const uint8_t*> pages) {
     }
     CK(cudaMemcpy(d_page, sets.data(), sets.size() * sizeof(void*), cudaMemcpyHostToDevice));
     for (int i = 0; i < 41; ++i) { // the first one warms up
-        read_set<<<192, 256>>>(d_page + i * kSet, reinterpret_cast<uint32_t*>(d_page));
+        read_set<<<192, 256>>>(d_page + i * kSet, d_sink);
+        CK(cudaGetLastError());
         CK(cudaEventRecord(ev[i]));
     }
     CK(cudaDeviceSynchronize());
@@ -70,6 +73,7 @@ static double set_speed(std::vector<const uint8_t*> pages) {
     CK(cudaEventElapsedTime(&ms, ev[0], ev[40]));
     for (auto& e : ev) CK(cudaEventDestroy(e));
     CK(cudaFree(d_page));
+    CK(cudaFree(d_sink));
     return 40.0 * kSet * static_cast<double>(pk::kPageBytes) / ms * 1e-6;
 }
 static uint64_t free_mib() { uint64_t m = 0u; CHECK(ds41::kv_vmm::read_proc_memavailable_mib_noalloc(m)); return m; }
@@ -93,10 +97,13 @@ static void check_bytes(void* p, size_t bytes, uint32_t* d_wrong) {
     uint32_t wrong = 1u;
     CK(cudaMemset(d_wrong, 0, 4));
     count_wrong<<<192, 256>>>(static_cast<const uint32_t*>(p), probe / 4u, d_wrong);
+    CK(cudaGetLastError());
     CK(cudaMemcpy(&wrong, d_wrong, 4, cudaMemcpyDeviceToHost));
     CHECK(wrong == 0u);
     fill_words<<<192, 256>>>(static_cast<uint32_t*>(p), bytes / 4u); // finds two places on one page of memory
+    CK(cudaGetLastError());
     count_wrong<<<192, 256>>>(static_cast<const uint32_t*>(p), bytes / 4u, d_wrong);
+    CK(cudaGetLastError());
     CK(cudaMemcpy(&wrong, d_wrong, 4, cudaMemcpyDeviceToHost));
     CHECK(wrong == 0u);
     for (size_t at = 0; at < probe; at += step) {
@@ -137,7 +144,7 @@ int main() {
     const uint64_t before = free_mib();
     const auto refused = [](pk::Slab slab) { return slab.p == nullptr && !slab.lost && !slab.full && pk::slabs_held() == 0u; };
     {
-        const pk::Slab slab = pk::alloc(size_t{1} << 40, {{0u, size_t{1} << 40, 0}}, nothing, kKeepMiB, 0, "too large");
+        const pk::Slab slab = pk::alloc(size_t{1} << 40, {{0u, size_t{1} << 40, 0}}, nothing, kKeepMiB, 0);
         CHECK(slab.p == nullptr && !slab.lost && slab.full && pk::slabs_held() == 0u);
         // Every step can fail: a page, the addresses, a mapping, the access, each of it for the sorting and for the slab.
         const size_t          small = size_t{4} << 30, half = size_t{1} << 30;
@@ -146,20 +153,27 @@ int main() {
         const int             enough = 2 * pool + hot + 6;
         for (const int steps : {0, 1, 700, pool, pool + 1, pool + 500, 2 * pool + 1, 2 * pool + 2, 2 * pool + 3, 2 * pool + 4, 2 * pool + 500, enough - 2, enough - 1}) {
             pk::fail_after(steps);
-            CHECK(refused(pk::alloc(small, two, later, kKeepMiB, 0, "made to fail")));
+            CHECK(refused(pk::alloc(small, two, later, kKeepMiB, 0)));
+            CHECK(pk::failed()); // else the sorting has said no before
             unsigned long long h = 0u;
             CHECK(!pk::take(0, h));
         }
         pk::fail_after(enough);
-        const pk::Slab ok = pk::alloc(small, two, nothing, kKeepMiB, 0, "just enough steps");
+        const pk::Slab ok = pk::alloc(small, two, nothing, kKeepMiB, 0);
         CHECK(ok.p != nullptr);
         pk::release(ok.p);
+        // A start that fails after the slab: with it the pages for take() go back.
         pk::fail_after(-1);
+        const pk::Slab whole = pk::alloc(small, two, later, kKeepMiB, 0);
+        CHECK(whole.p != nullptr);
+        pk::release(whole.p);
+        unsigned long long h = 0u;
+        CHECK(!pk::take(0, h));
     }
     std::printf("free memory after the refused slabs: %+lld MiB\n", static_cast<long long>(free_mib()) - static_cast<long long>(before));
     CHECK(free_mib() + 256u > before);
 
-    void* const p = pk::alloc(w.bytes, w.spans, later, kKeepMiB, 0, "weights").p;
+    void* const p = pk::alloc(w.bytes, w.spans, later, kKeepMiB, 0).p;
     CHECK(p != nullptr);
     if (p != nullptr) {
         check_bytes(p, w.bytes, d_wrong);
@@ -204,9 +218,10 @@ int main() {
     const uint64_t free_now = free_mib();
     const std::vector<pk::Span> all{{0u, size_t{4} << 30, 0}};
     pk::fail_unmap();
-    CHECK(pk::alloc(size_t{4} << 30, all, nothing, kKeepMiB, 0, "left").lost);
+    CHECK(pk::alloc(size_t{4} << 30, all, nothing, kKeepMiB, 0).lost);
+    CHECK(pk::failed());
     CHECK(free_mib() + 3500u < free_now); // no second try: the pages are still held
-    CHECK(pk::alloc(size_t{4} << 30, all, nothing, kKeepMiB, 0, "after it").lost);
+    CHECK(pk::alloc(size_t{4} << 30, all, nothing, kKeepMiB, 0).lost);
     CHECK(!pk::give_back_rest());
     std::printf("%s test_page_kinds_gpu\n", g_fail == 0 ? "PASS" : "FAIL");
     return g_fail == 0 ? 0 : 1;

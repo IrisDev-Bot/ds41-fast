@@ -128,8 +128,7 @@ public:
             size_t more = (end - mapped_ + page_ - 1u) / page_ * page_;
             CUmemGenericAllocationHandle h = 0u;
             if (pages_.size() == pages_.capacity() || !take_pages(layer, more, h)) return nullptr;
-            const bool sorted = more == page_kinds::kPageBytes && from_stock_;
-            pages_.push_back({h, more});
+            pages_.push_back({h, more, from_stock_});
             const bool on = cuMemMap(base_ + mapped_, more, 0u, h, 0u) == CUDA_SUCCESS;
             if (!on || cuMemSetAccess(base_ + mapped_, more, &access_, 1u) != CUDA_SUCCESS) {
                 if ((!on || cuMemUnmap(base_ + mapped_, more) == CUDA_SUCCESS) && cuMemRelease(h) == CUDA_SUCCESS) pages_.pop_back();
@@ -137,7 +136,6 @@ public:
                 return nullptr;
             }
             mapped_ += more;
-            if (sorted) sorted_ += more;
         }
         end_ = end;
         return reinterpret_cast<void*>(base_ + used_);
@@ -151,12 +149,19 @@ public:
     const void* data() const noexcept { return reinterpret_cast<const void*>(base_); }
     size_t bytes() const noexcept { return mapped_; } // memory, whole pages
     size_t used() const noexcept { return used_; }
-    size_t sorted() const noexcept { return sorted_; } // DS41_PAGE_KINDS: of this in pages of the kind of the layer
+    size_t sorted() const noexcept { // DS41_PAGE_KINDS: of used() in pages of the kind of the layer
+        size_t at = 0u, n = 0u;
+        for (const Pages& p : pages_) {
+            if (p.from_stock && at < used_) n += std::min(p.bytes, used_ - at);
+            at += p.bytes;
+        }
+        return n;
+    }
     bool   lost() const noexcept { return lost_; } // memory could not be given back: do not start
 
 private:
     static constexpr size_t kAlign = 4096u;
-    struct Pages { CUmemGenericAllocationHandle handle; size_t bytes; };
+    struct Pages { CUmemGenericAllocationHandle handle; size_t bytes; bool from_stock; };
 
     // Whole pages for `bytes` bytes that a blob of `layer` is the first to reach. With DS41_PAGE_KINDS it is one page of the
     // kind of this layer, and `bytes` tells so. The handle goes back with cuMemRelease().
@@ -185,7 +190,6 @@ private:
     CUdeviceptr         base_ = 0u;
     size_t              page_ = 0u, size_ = 0u, mapped_ = 0u, used_ = 0u, end_ = 0u;
     std::vector<Pages>  pages_;
-    size_t              sorted_ = 0u;
     bool                from_stock_ = false; // the last page came from there
     bool                lost_ = false;
 };
