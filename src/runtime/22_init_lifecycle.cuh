@@ -2843,9 +2843,9 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     // The slabs below take nearly every free 2 MiB page of the node. The pages for what comes later are set aside first:
     // the staging slabs, the context memory that is not mapped yet and the buffers of the first requests.
     struct HeldPages {
-        Ds41KvPool& pool;
-        ~HeldPages() { pool.vmm_drop_held_pages(); }
-    } held_pages{kv_pool_};
+        Ds41Tp4Runtime& rt;
+        ~HeldPages() { if (!rt.teardown_quarantined_) rt.kv_pool_.vmm_drop_held_pages(); }
+    } held_pages{*this};
     if (const uint64_t first_use_mib = tp2_stage_a::resolve_clamped_u32_env(
             std::getenv("DS41_TP2_HOLD_MIB"), tp2_stage_a::kDefaultHoldMiB, 0u, 8192u);
         first_use_mib != 0ULL && kv_pool_.vmm_enabled()) {
@@ -2867,8 +2867,9 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         // (`caps[l] * resident_slot_bytes`), suballocating from GB10 Display Carve-Out FIRST when a layer
         // fits in remaining carve-out capacity, and falling back to standard `cudaMalloc` otherwise.
         struct SortedPages {
-            ~SortedPages() { (void)ds41::page_kinds::give_back_rest(); }
-        } sorted_pages;
+            Ds41Tp4Runtime& rt;
+            ~SortedPages() { if (!ds41::page_kinds::give_back_rest()) rt.mark_teardown_quarantined(); } // the GPU may not answer any more
+        } sorted_pages{*this};
         if (sort_slots && !ds41::page_kinds::hold_free(min_free_ram_mib_, weights_->rank())) {
             if (err_out) *err_out = "DS41_PAGE_KINDS: memory could not be given back";
             return false;
