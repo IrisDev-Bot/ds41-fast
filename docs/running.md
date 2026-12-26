@@ -213,7 +213,7 @@ Copy the template once and set `DS41_HOSTS`, `DS41_PEERS` and `DS41_VERBS`. What
 | :--- | :--- | :--- | :--- |
 | [Four, switched](tp4.md#network-settings) | RoCE addresses | Two devices | |
 | [Four in a ring](switchless-ring.md#configure-and-launch) | Management-LAN addresses | Leave as it is | `DS41_SPARKNET_MAP` in `DS41_ENV` |
-| [Three in a ring](tp3.md#settings) | Management-LAN addresses | Four devices | |
+| [Three in a ring](tp3.md#settings) | [Tailscale](tp3.md#control-traffic-over-the-cables) or management-LAN addresses | Four devices | |
 | [Three, switched](tp3.md#behind-a-switch) | RoCE addresses | Two devices | `DS41_TP3_SWITCHED=1` |
 | [Two, one cable](tp2.md#configure-and-start) | Cable or management-LAN addresses | Two devices, four with a second cable | |
 | [One](tp1.md#configure-and-start) | None | None | |
@@ -419,6 +419,8 @@ Prompts are byte-identical, control tokens included, to the official DeepSeek-V4
 | `POST /v1/completions` | OpenAI text completion of a raw `prompt` (string or token IDs), streaming and not. `n` and `best_of` must be `1` |
 | `echo: true, logprobs: 1` | Prompt scoring on `/v1/completions`: returns the log probability of every prompt token. Non-streaming, `max_tokens` `0` or `1`. A scoring request waits until running generations finish, and new requests queue behind it until it has run |
 | `logprobs` on `/v1/chat/completions` | Not supported: the field is ignored, and the answer has no log probabilities |
+| `top_p`, `top_k` | Only `top_p: 1` and `top_k: 0` or `-1` when `temperature` is above 0. Anything else gets HTTP 400 |
+| `frequency_penalty`, `presence_penalty`, `repetition_penalty` on `/v1/chat/completions` | Not supported: the fields are ignored |
 | `POST /tokenize` | `{"prompt": "...", "add_special_tokens": false}` returns `tokens`, `count` and `max_model_len` |
 | `POST /detokenize` | `{"tokens": [...]}` returns the text as `prompt` |
 | `cache_salt` | String up to 4,096 bytes. Requests with different salts never share a cached prefix. OpenAI endpoints only |

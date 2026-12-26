@@ -268,6 +268,40 @@ inline W1Plan wqb_full_plan(int M, Span qa, Span kv, Span wqb, size_t unit) noex
     return {p.s0, p.s1, as_rows(qa)};
 }
 
+// ---- DS41_GAP_L2PF ----
+// Behind the experts and behind the attention, DRAM is almost idle until the next kernel reads weights: with one node in
+// the mHC steps, with more also in the combine and the AllReduce. The windows above fill only the waits themselves, about
+// 5 us each with two nodes. There the weights that the next kernels read can come into L2:
+//   1  behind the experts: wq_a and wkv of the next layer, then the start of its wq_b. Behind the last layer the start of
+//      the LM head.
+//   2  behind the attention: the router gate
+inline constexpr unsigned kGapExperts  = 1u;
+inline constexpr unsigned kGapAttn     = 2u;
+inline constexpr int      kGapMaxM     = 16;
+inline constexpr size_t   kGapWqbBytes = 10u << 20;
+// Blocks of the prefetch kernel, each loads about 58 GB/s. Four ask for more than DRAM delivers. Then the requests pile
+// up, and small kernels and the data of the other node wait behind them. Only wq_b takes four: what waits beside it is
+// one short gather, and wq_b itself is the next large read.
+inline constexpr int      kGapQaWkvCtas = 3;
+inline constexpr int      kGapWqbCtas   = 4;
+inline constexpr int      kGapGateCtas  = 2;
+
+// "0" to "3" as asked for, both parts with two nodes and none with other numbers if unset or empty, anything else 0.
+inline constexpr unsigned parse_gap(const char* v, bool two_nodes) noexcept {
+    if (v == nullptr || v[0] == '\0') return two_nodes ? kGapExperts | kGapAttn : 0u;
+    return v[0] >= '0' && v[0] <= '3' && v[1] == '\0' ? static_cast<unsigned>(v[0] - '0') : 0u;
+}
+// Read at every start of a runtime, nothing is kept from an earlier one.
+inline unsigned gap_mask(bool two_nodes) noexcept { return parse_gap(std::getenv("DS41_GAP_L2PF"), two_nodes); }
+inline constexpr bool gap_on(unsigned mask, unsigned bit, int M) noexcept {
+    return (mask & bit) != 0u && M >= 1 && M <= kGapMaxM;
+}
+// The bf16 router gate, one row per expert. Empty if the tensor is smaller than the router needs.
+inline constexpr Span gate_span(const void* gate, int rows, int cols, int experts, int hidden) noexcept {
+    if (gate == nullptr || experts <= 0 || hidden <= 0 || rows < experts || cols != hidden) return {};
+    return {gate, static_cast<size_t>(experts) * static_cast<size_t>(hidden) * 2u};
+}
+
 // W4 order: gate first (bf16 [384, H]), then shared_w1. Falls back to the
 // current shared_w1 + shared_w3 pair when the gate is missing.
 inline SpanPair attn_ar_spans(bool gate_first,

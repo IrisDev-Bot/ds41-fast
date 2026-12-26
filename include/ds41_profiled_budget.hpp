@@ -330,6 +330,24 @@ inline float accept_probability(float pi, float conf, float temperature, int dep
     return 1.0f / (1.0f + std::exp(-x));
 }
 
+// The same estimate for the draft tree of one sampled request: p1 becomes accept_probability(), and the two runner-ups
+// keep their shares of what p1 leaves. In place; a draft without a usable input stays as it is. So do the drafts behind
+// the drafter's block: the fit has none of them, and there it is too sure of itself (seventh draft: 0.94, right 0.72).
+inline void blend_tree_probs(int k, float temperature, const float* conf, double* p1, double* p2, double* p3) noexcept {
+    if (!conf || !p1) return;
+    for (int j = 0; j < std::min(k, kDsparkBlockSize); ++j) {
+        const double p = p1[j];
+        if (!std::isfinite(p) || p < 0.0 || !std::isfinite(conf[j]) || conf[j] < 0.0f) continue;
+        const double q    = accept_probability(static_cast<float>(p), conf[j], temperature, j);
+        const double left = 1.0 - q;
+        const double part = left / std::max(1e-6, 1.0 - p);
+        const double s    = p2 ? std::min(left, std::max(0.0, p2[j]) * part) : 0.0;
+        if (p2) p2[j] = s;
+        if (p3) p3[j] = std::min(left - s, std::max(0.0, p3[j]) * part);
+        p1[j] = q;
+    }
+}
+
 struct Plan {
     std::vector<int> drafts;       // rows to verify per request, beyond its root
     int   rows     = 0;            // Q

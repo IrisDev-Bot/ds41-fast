@@ -28,7 +28,7 @@ void check_layout() {
         const auto pk = kv_pool_layout(16, t, 40, MiB, true);
         const auto ab = kv_pool_layout(16, t, 40, MiB, false);
         const size_t reserve = 16 * 4 * 64;
-        const size_t metadata = 16 * 5996672;
+        const size_t metadata = 16 * 6283392; // 40 KiB per ring slot and request slot: 16 ring slots, for copies of up to 15 tokens
         assert(pk.pages_per_slot == 16384 && pk.pages == ab.pages);
         assert(pk.comp == 0 && pk.idx == 0);
         assert(pk.comp_fp4 == t * 720 + reserve * 288);
@@ -39,7 +39,7 @@ void check_layout() {
         assert(ab.bytes() == 4090 * t + reserve * 1636 + metadata);
         const double ratio = double(ab.bytes() - metadata) / (pk.bytes() - metadata);
         assert(std::abs(ratio - 4.596) < 0.0005);
-        if (t == 4 * MiB) assert(pk.bytes() <= 3.6 * GiB && ab.bytes() == 17257351168ull);
+        if (t == 4 * MiB) assert(pk.bytes() <= 3.6 * GiB && ab.bytes() == 17261938688ull);
         if (t == 16 * MiB) assert(pk.bytes() <= 14.1 * GiB);
         std::printf("  %zu tokens: packed=%zu (%.4f GiB) legacy=%zu bytes\n",
                     t, pk.bytes(), double(pk.bytes()) / GiB, ab.bytes());

@@ -2215,11 +2215,7 @@ inline bool resolve_inflight_holds_locked(ds41_engine_t* engine, const std::vect
                     r.share_link = {c.slot_id, engine->parked_mgr.parked_serial(c.slot_id),
                                     pr::shared_prefix_tokens(c.plan.keep_len)};
                 }
-                if (r.has_vision && !r.vis_positions.empty() &&
-                    static_cast<uint32_t>(r.prefill_done) > r.vis_positions.back()) {
-                    r.vis_embeds.reset();
-                    r.vis_positions.clear();
-                }
+                r.drop_passed_images();
                 engine->metrics.prefix_cache_hits++;
                 engine->prefix_resume_hits++;
                 engine->prefix_resume_saved_tokens += static_cast<uint64_t>(c.plan.replay_start);
@@ -2378,9 +2374,47 @@ inline bool share_child_from_parked_lockstep_locked(
     return true;
 }
 
-inline bool evict_parked_slot_lockstep_locked(ds41_engine_t* engine, int32_t slot_id) {
+// The votes behind a pool command, for the transactions in ds41_kv_vmm.hpp. They do not wait for a draft that is already queued.
+struct KvVmmRing {
+    ds41_engine_t* engine;
+    bool vote(bool yes, bool* all_yes) noexcept { return engine->tp4_runtime.vote_all_ranks(yes, all_yes, /*work_queued=*/true); }
+    void set_wait_ms(int64_t ms) noexcept { engine->cluster.set_host_wait_ms(ms); }
+};
+
+// Every rank, behind its own part of an eviction with a tx_id: the GPU has finished the reset, then all ranks vote on the ring
+// whether it worked and whether a worker is short of memory. DS41_PEERS may be a Wi-Fi network: with 64 slots in use each
+// new prompt evicts a parked one, and waited there for a round trip, 0.05 to 0.4 s, or for a lost packet.
+inline bool kv_vmm_evict_vote_locked(ds41_engine_t* engine, bool local_ok) noexcept {
+    if (kv_vmm_is_faulted(engine)) local_ok = false;
+    if (nvme_kv_gpu_sync_lost(engine->nvme_kv)) {
+        if (engine->use_tp4_runtime && engine->tp4_runtime.is_initialized()) engine->tp4_runtime.mark_teardown_quarantined();
+        local_ok = false;
+    }
+    if (local_ok && engine->use_tp4_runtime && engine->tp4_runtime.is_initialized() &&
+        cudaStreamSynchronize(engine->tp4_runtime.stream()) != cudaSuccess) {
+        engine->tp4_runtime.mark_teardown_quarantined();
+        local_ok = false;
+    }
+    const bool is_coord = engine->cfg.rank == 0;
+    const bool pressed = !is_coord &&
+        kv_vmm_local_pressure_flag(engine, ds41::resolve_min_free_ram_mib(engine->cfg.min_free_ram_mib)) != 0u;
+    bool worker_press = false;
+    if (!ds41::kv_vmm::run_ring_probe(local_ok, pressed, KvVmmRing{engine}, &worker_press)) {
+        latch_kv_vmm_fatal_locked(engine, "evict vote or local reset failed");
+        return false;
+    }
+    if (is_coord) {
+        engine->cluster.note_collective_sync();
+        if (worker_press) engine->kv_vmm_worker_pressure = true;
+    }
+    return true;
+}
+
+// `more_follow`: the caller evicts another slot right behind this one, and the ranks vote once, behind the last. For callers that
+// know it beforehand (free slots for forks). An admission looks after each eviction whether the prompt fits now, and votes each time.
+inline bool evict_parked_slot_lockstep_locked(ds41_engine_t* engine, int32_t slot_id, bool more_follow = false) {
     if (slot_id < 0 || static_cast<size_t>(slot_id) >= engine->slot_in_use.size()) return true;
-    const bool vmm_ack = engine->kv_vmm_enabled && engine->cluster.is_active() && engine->cfg.rank == 0;
+    const bool vmm_ack = !more_follow && engine->kv_vmm_enabled && engine->cluster.is_active() && engine->cfg.rank == 0;
     uint32_t tx_id = 0u;
     std::chrono::steady_clock::time_point deadline{};
     if (vmm_ack) {
@@ -2439,38 +2473,10 @@ inline bool evict_parked_slot_lockstep_locked(ds41_engine_t* engine, int32_t slo
     bool local_ok = false;
     try {
         local_ok = run_local_evict();
-        // Establish GPU completion of the slot reset BEFORE voting success in the ack barrier!
-        if (local_ok && engine->use_tp4_runtime && engine->tp4_runtime.is_initialized()) {
-            if (cudaStreamSynchronize(engine->tp4_runtime.stream()) != cudaSuccess) {
-                engine->tp4_runtime.mark_teardown_quarantined();
-                local_ok = false;
-            }
-        }
     } catch (...) {
         local_ok = false;
     }
-    const uint64_t floor_mib = ds41::resolve_min_free_ram_mib(engine->cfg.min_free_ram_mib);
-    const uint8_t local_press = kv_vmm_local_pressure_flag(engine, floor_mib);
-    bool worker_press = false;
-    const bool ack_ok = ds41::kv_vmm::run_coord_ack_barrier(
-        tx_id,
-        engine->cluster.num_workers(),
-        local_ok,
-        local_press,
-        [&](int w, const ds41::kv_vmm::WireVmmMsg& m) noexcept {
-            return engine->cluster.vmm_send_worker(w, m, deadline);
-        },
-        [&](int w, ds41::kv_vmm::WireVmmMsg& m) noexcept {
-            return engine->cluster.vmm_recv_worker(w, m, deadline);
-        },
-        &worker_press);
-    if (!ack_ok) {
-        latch_kv_vmm_fatal_locked(engine, "evict completion ack or local reset failed");
-        return false;
-    }
-    engine->cluster.note_collective_sync();
-    if (worker_press) engine->kv_vmm_worker_pressure = true;
-    return true;
+    return kv_vmm_evict_vote_locked(engine, local_ok);
 }
 
 // Reset `slot_id` in lockstep across all ranks, using the worker-acknowledged VMM eviction
@@ -2481,45 +2487,6 @@ inline bool reset_slot_vmm_ack_or_lockstep_locked(ds41_engine_t* engine, int32_t
         return evict_parked_slot_lockstep_locked(engine, slot_id);
     }
     return reset_slot_lockstep_locked(engine, slot_id);
-}
-
-inline bool kv_vmm_worker_evict_ack_locked(
-    ds41_engine_t* engine,
-    uint32_t tx_id,
-    bool local_ok,
-    std::chrono::steady_clock::time_point deadline
-) noexcept {
-    if (!engine || tx_id == 0u || !engine->cluster.is_active()) return local_ok;
-    if (engine->kv_vmm_enabled && nvme_kv_gpu_sync_lost(engine->nvme_kv)) {
-        if (engine->use_tp4_runtime && engine->tp4_runtime.is_initialized()) {
-            engine->tp4_runtime.mark_teardown_quarantined();
-        }
-        local_ok = false;
-    }
-    // Establish GPU completion of the worker's slot reset BEFORE acknowledging success!
-    if (local_ok && engine->use_tp4_runtime && engine->tp4_runtime.is_initialized()) {
-        if (cudaStreamSynchronize(engine->tp4_runtime.stream()) != cudaSuccess) {
-            engine->tp4_runtime.mark_teardown_quarantined();
-            local_ok = false;
-        }
-    }
-    const uint64_t floor_mib = ds41::resolve_min_free_ram_mib(engine->cfg.min_free_ram_mib);
-    const uint8_t local_press = kv_vmm_local_pressure_flag(engine, floor_mib);
-    const bool ok = ds41::kv_vmm::run_worker_ack_barrier(
-        tx_id,
-        local_ok && !kv_vmm_is_faulted(engine),
-        local_press,
-        [&](const ds41::kv_vmm::WireVmmMsg& m) noexcept {
-            return engine->cluster.vmm_send_coord(m, deadline);
-        },
-        [&](ds41::kv_vmm::WireVmmMsg& m) noexcept {
-            return engine->cluster.vmm_recv_coord(m, deadline);
-        });
-    if (!ok) {
-        latch_kv_vmm_fatal_locked(engine, "worker evict ack failed");
-        return false;
-    }
-    return true;
 }
 
 // Verified all-rank parked-slot eviction (broadcasts CMD_EVICT_PARKED with kEvictFlagVerifiedVote,
@@ -2597,62 +2564,61 @@ inline void reserve_active_kv_budget_locked(
     }
 }
 
-// Execute a broadcasted CMD_KV_VMM_SYNC on every rank using the fail-stop Rank-0 coordinated
-// TCP protocol with monotonic tx_id, single absolute deadline, and worker pressure reporting.
+inline uint64_t image_reserve_mib_locked(const ds41_engine_t* engine) noexcept; // 10d_image_rows.cuh
+
+// Every rank, behind a CMD_KV_VMM_SYNC: its part of the growth, shrink or probe, and the votes about it on the ring.
 // Returns false ONLY on a fatal error (which permanently latches engine, pool, and mesh).
 inline bool kv_vmm_apply_sync_locked(
     ds41_engine_t* engine,
     const WireKvVmmCmd& cmd,
     const std::vector<int32_t>& slabs,
-    bool* committed_out = nullptr,
-    std::chrono::steady_clock::time_point deadline =
-        std::chrono::steady_clock::now() + std::chrono::milliseconds(ds41::kv_vmm::kDefaultTxTimeoutMs)
+    bool* committed_out = nullptr
 ) {
+    using ds41::kv_vmm::MapResult;
+    using ds41::kv_vmm::ShrinkValResult;
+    using ds41::kv_vmm::TxOutcome;
     if (committed_out) *committed_out = false;
     if (!engine) return false;
 
     const bool is_coord = (engine->cfg.rank == 0) || !engine->cluster.is_active();
+    // A rank with a fault still votes, with a no, so that the others stop now and not after the longest wait.
     const bool already_faulted = kv_vmm_is_faulted(engine) ||
                                  !engine->use_tp4_runtime || !engine->tp4_runtime.is_initialized() ||
                                  !engine->tp4_runtime.kv_pool().vmm_enabled() ||
                                  cmd.n_slabs != slabs.size();
-
-    // Coordinator refuses immediately if already faulted; workers that already received a valid
-    // transaction participate with a negative vote when the control socket is still open so peers
-    // abort cleanly instead of timing out, then poison and fail. The ring probe has already reached the
-    // workers here, and they are in the vote: rank 0 joins it with a no.
-    if (is_coord && already_faulted && cmd.op != kKvVmmOpProbeRing) {
-        latch_kv_vmm_fatal_locked(engine, "coord sync called on faulted engine");
-        return false;
-    }
-
     auto* pool = (engine->use_tp4_runtime && engine->tp4_runtime.is_initialized())
         ? &engine->tp4_runtime.kv_pool() : nullptr;
-    const cudaStream_t st = (engine->use_tp4_runtime && engine->tp4_runtime.is_initialized())
-        ? engine->tp4_runtime.stream() : nullptr;
+    const cudaStream_t st = pool ? engine->tp4_runtime.stream() : nullptr;
     // Enforce the stricter of coordinator and rank-local MemAvailable floor so no worker can
     // approve growth or suppress pressure below its own configured RAM floor!
     const uint64_t local_floor_mib = ds41::resolve_min_free_ram_mib(engine->cfg.min_free_ram_mib);
     const uint64_t eff_floor_mib = std::max(cmd.floor_mib, local_floor_mib);
-    const uint8_t local_press = kv_vmm_local_pressure_flag(engine, eff_floor_mib);
-    const int n_workers = engine->cluster.num_workers();
+    // Rank 0 asks about the workers only.
+    const bool pressed = !is_coord && kv_vmm_local_pressure_flag(engine, eff_floor_mib) != 0u;
+    bool worker_press = false;
+    KvVmmRing ring{engine};
+    const auto confirmed = [&] {
+        if (!is_coord) return;
+        engine->cluster.note_collective_sync();
+        engine->kv_vmm_worker_pressure = worker_press;
+    };
+    const auto do_unmap = [&]() noexcept -> bool {
+        if (!pool) return false;
+        if (nvme_kv_gpu_sync_lost(engine->nvme_kv)) {
+            engine->tp4_runtime.mark_teardown_quarantined();
+            return false;
+        }
+        if (!engine->tp4_runtime.sync_all_streams_for_vmm_unmap()) return false;
+        try {
+            return pool->vmm_unmap_slabs(slabs, st);
+        } catch (...) {
+            return false;
+        }
+    };
 
-    auto send_w = [&](int w, const ds41::kv_vmm::WireVmmMsg& m) noexcept {
-        return engine->cluster.vmm_send_worker(w, m, deadline);
-    };
-    auto recv_w = [&](int w, ds41::kv_vmm::WireVmmMsg& m) noexcept {
-        return engine->cluster.vmm_recv_worker(w, m, deadline);
-    };
-    auto send_c = [&](const ds41::kv_vmm::WireVmmMsg& m) noexcept {
-        return engine->cluster.vmm_send_coord(m, deadline);
-    };
-    auto recv_c = [&](ds41::kv_vmm::WireVmmMsg& m) noexcept {
-        return engine->cluster.vmm_recv_coord(m, deadline);
-    };
-
-    if (cmd.op == kKvVmmOpProbe || cmd.op == kKvVmmOpProbeRing) {
+    if (cmd.op == kKvVmmOpProbe) {
         // No growth is under way here, so pages that were kept for its next try are in the way.
-        const size_t kept = !already_faulted && cmd.op == kKvVmmOpProbe ? pool->vmm_held_pages() : 0u;
+        const size_t kept = already_faulted ? 0u : pool->vmm_held_pages();
         const bool ready = !already_faulted && (kept == 0u || pool->vmm_drop_held_pages());
         if (kept != 0u) {
             size_t avail_mib = 0u;
@@ -2660,68 +2626,36 @@ inline bool kv_vmm_apply_sync_locked(
             std::fprintf(stderr, "[ds41_kv_vmm] rank=%u tx=%u gave back %zu pages kept for a growth that was given up (MemAvailable=%zu MiB)\n",
                          engine->cfg.rank, cmd.tx_id, kept, avail_mib);
         }
-        bool worker_press = false;
-        // Ring votes do not wait for a draft that is already queued. Rank 0 asks about the workers only.
-        const auto vote = [&](bool vote_yes, bool* all_yes) noexcept {
-            return engine->tp4_runtime.vote_all_ranks(vote_yes, all_yes, /*work_queued=*/true);
-        };
-        const bool ok = cmd.op == kKvVmmOpProbeRing
-            ? ds41::kv_vmm::run_ring_probe(ready, !is_coord && local_press != 0u, vote, &worker_press)
-            : is_coord
-            ? ds41::kv_vmm::run_coord_ack_barrier(
-                  cmd.tx_id, n_workers, ready, local_press, send_w, recv_w, &worker_press)
-            : ds41::kv_vmm::run_worker_ack_barrier(
-                  cmd.tx_id, ready, local_press, send_c, recv_c);
-        if (!ok || !ready) {
+        if (!ds41::kv_vmm::run_ring_probe(ready, pressed, ring, &worker_press)) {
             latch_kv_vmm_fatal_locked(engine, "pressure probe failed");
             return false;
         }
-        if (is_coord) {
-            engine->cluster.note_collective_sync();
-            engine->kv_vmm_worker_pressure = worker_press;
-        }
+        confirmed();
         if (committed_out) *committed_out = true;
         return true;
     }
 
     if (cmd.op == kKvVmmOpGrow) {
         const auto grow_t0 = std::chrono::steady_clock::now();
-        auto do_map = [&]() noexcept -> ds41::kv_vmm::MapResult {
-            if (!pool) return ds41::kv_vmm::MapResult::kFatal;
+        auto do_map = [&]() noexcept -> MapResult {
+            if (already_faulted) return MapResult::kFatal;
             try {
-                return pool->vmm_map_slabs(slabs, eff_floor_mib, st,
+                return pool->vmm_map_slabs(slabs, eff_floor_mib + (is_coord ? image_reserve_mib_locked(engine) : 0u), st,
                                            grow_t0 + std::chrono::milliseconds(ds41::kv_vmm::kGrowMapMs));
             } catch (...) {
-                return ds41::kv_vmm::MapResult::kFatal;
+                return MapResult::kFatal;
             }
         };
-        auto do_rb = [&]() noexcept -> bool {
-            if (!pool) return false;
-            if (!engine->tp4_runtime.sync_all_streams_for_vmm_unmap()) return false;
-            try {
-                return pool->vmm_unmap_slabs(slabs, st);
-            } catch (...) {
-                return false;
-            }
-        };
-        bool worker_press = false;
-        const auto outcome = is_coord
-            ? ds41::kv_vmm::run_coord_grow_transaction(
-                  cmd.tx_id, n_workers, local_press, do_map, do_rb, send_w, recv_w, &worker_press)
-            : ds41::kv_vmm::run_worker_grow_transaction(
-                  cmd.tx_id, already_faulted, local_press, do_map, do_rb, send_c, recv_c);
-        if (outcome == ds41::kv_vmm::GrowVoteOutcome::kFatal || already_faulted) {
+        const TxOutcome outcome = ds41::kv_vmm::run_ring_grow(pressed, do_map, do_unmap, ring, &worker_press);
+        if (outcome == TxOutcome::kFatal) {
             latch_kv_vmm_fatal_locked(engine, "grow transaction failed");
             return false;
         }
-        if (is_coord) {
-            engine->cluster.note_collective_sync();
-            engine->kv_vmm_worker_pressure = worker_press;
-        }
+        confirmed();
         const double grow_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - grow_t0).count();
         size_t post_avail = 0u;
         (void)read_proc_memavailable_mib(post_avail);
-        if (outcome == ds41::kv_vmm::GrowVoteOutcome::kCommitted) {
+        if (outcome == TxOutcome::kCommitted) {
             if (committed_out) *committed_out = true;
             std::fprintf(stderr,
                 "[ds41_kv_vmm] rank=%u tx=%u grow +%zu slabs -> mapped=%d/%d slabs (%.1f/%.1f MiB, MemAvailable=%zu MiB, %.0f ms)\n",
@@ -2741,9 +2675,8 @@ inline bool kv_vmm_apply_sync_locked(
 
     if (cmd.op == kKvVmmOpShrink) {
         const size_t before_bytes = pool ? pool->vmm_state().physical_mapped_bytes() : 0u;
-        auto do_val = [&]() noexcept -> ds41::kv_vmm::ShrinkValResult {
-            using ds41::kv_vmm::ShrinkValResult;
-            if (!pool || kv_vmm_is_faulted(engine)) {
+        auto do_val = [&]() noexcept -> ShrinkValResult {
+            if (already_faulted || kv_vmm_is_faulted(engine)) {
                 if (pool && nvme_kv_gpu_sync_lost(engine->nvme_kv)) pool->set_vmm_gpu_sync_lost();
                 return ShrinkValResult::kFatal;
             }
@@ -2751,34 +2684,13 @@ inline bool kv_vmm_apply_sync_locked(
                 ? ShrinkValResult::kValid
                 : ShrinkValResult::kRejectClean;
         };
-        auto do_unmap = [&]() noexcept -> bool {
-            if (!pool) return false;
-            if (nvme_kv_gpu_sync_lost(engine->nvme_kv)) {
-                engine->tp4_runtime.mark_teardown_quarantined();
-                return false;
-            }
-            if (!engine->tp4_runtime.sync_all_streams_for_vmm_unmap()) return false;
-            try {
-                return pool->vmm_unmap_slabs(slabs, st);
-            } catch (...) {
-                return false;
-            }
-        };
-        bool worker_press = false;
-        const auto outcome = is_coord
-            ? ds41::kv_vmm::run_coord_shrink_transaction(
-                  cmd.tx_id, n_workers, local_press, do_val, do_unmap, send_w, recv_w, &worker_press)
-            : ds41::kv_vmm::run_worker_shrink_transaction(
-                  cmd.tx_id, already_faulted, local_press, do_val, do_unmap, send_c, recv_c);
-        if (outcome == ds41::kv_vmm::ShrinkVoteOutcome::kFatal || already_faulted) {
+        const TxOutcome outcome = ds41::kv_vmm::run_ring_shrink(pressed, do_val, do_unmap, ring, &worker_press);
+        if (outcome == TxOutcome::kFatal) {
             latch_kv_vmm_fatal_locked(engine, "shrink transaction failed");
             return false;
         }
-        if (is_coord) {
-            engine->cluster.note_collective_sync();
-            engine->kv_vmm_worker_pressure = worker_press;
-        }
-        if (outcome == ds41::kv_vmm::ShrinkVoteOutcome::kCommitted) {
+        confirmed();
+        if (outcome == TxOutcome::kCommitted) {
             const size_t after_bytes = pool->vmm_state().physical_mapped_bytes();
             const double freed_mib = static_cast<double>(before_bytes > after_bytes ? (before_bytes - after_bytes) : 0u) / 1048576.0;
             size_t post_avail = 0u;
@@ -2851,7 +2763,7 @@ inline bool ensure_kv_vmm_pages_lockstep_locked(
                 latch_kv_vmm_fatal_locked(engine, op == kKvVmmOpGrow ? "grow broadcast failed" : "release broadcast failed");
                 return false;
             }
-            return kv_vmm_apply_sync_locked(engine, cmd, slabs, committed, deadline);
+            return kv_vmm_apply_sync_locked(engine, cmd, slabs, committed);
         }
         ds41::kv_vmm::GrowTry grow(int pages, int headroom) {
             using ds41::kv_vmm::GrowTry;
@@ -2950,8 +2862,7 @@ inline bool kv_vmm_shrink_tick_locked(ds41_engine_t* engine, bool force_now = fa
     }
 
     // Periodically poll workers' MemAvailable pressure (every 2s when idle, 10s when active)
-    // so a worker experiencing memory pressure triggers emergency shrink. The active probe stays off
-    // TCP: over Wi-Fi a lost packet would stall the decode step.
+    // so a worker experiencing memory pressure triggers emergency shrink.
     const int64_t probe_interval_ms = idle ? 2000 : 10000;
     if (engine->cluster.is_active() && !local_pressure &&
         pool.vmm_state().mapped_slabs() > 1 && probe_has_reclaimable &&
@@ -2961,7 +2872,7 @@ inline bool kv_vmm_shrink_tick_locked(ds41_engine_t* engine, bool force_now = fa
         auto& empty_slabs = engine->kv_vmm_scratch_slabs;
         empty_slabs.clear();
         WireKvVmmCmd pcmd{};
-        pcmd.op = idle ? kKvVmmOpProbe : kKvVmmOpProbeRing;
+        pcmd.op = kKvVmmOpProbe;
         pcmd.n_slabs = 0u;
         pcmd.tx_id = engine->alloc_kv_vmm_tx_id();
         pcmd.flags = 0u;
@@ -2972,7 +2883,7 @@ inline bool kv_vmm_shrink_tick_locked(ds41_engine_t* engine, bool force_now = fa
             latch_kv_vmm_fatal_locked(engine, "pressure probe broadcast failed");
             return false;
         }
-        if (!kv_vmm_apply_sync_locked(engine, pcmd, empty_slabs, nullptr, p_deadline)) {
+        if (!kv_vmm_apply_sync_locked(engine, pcmd, empty_slabs)) {
             return false;
         }
     }
@@ -3001,26 +2912,30 @@ inline bool kv_vmm_shrink_tick_locked(ds41_engine_t* engine, bool force_now = fa
             return false;
         }
     }
-    return kv_vmm_apply_sync_locked(engine, cmd, slabs, nullptr, deadline);
+    return kv_vmm_apply_sync_locked(engine, cmd, slabs);
 }
 
-// Rank 0, after an image was refused for lack of RAM: on an idle server parked prompts must not keep out the vision
-// weights. kEnough: the same request can be tried again.
+// Rank 0, after an image was refused for lack of RAM: parked prompts must not keep it out. kEnough: it can be tried again.
 inline ds41::kv_vmm::MakeRoom make_room_for_vision_locked(ds41_engine_t* engine, uint64_t need_avail_mib) {
     using ds41::kv_vmm::MakeRoom;
     if (!engine->kv_vmm_enabled || engine->cfg.rank != 0 || !engine->use_tp4_runtime ||
-        !engine->tp4_runtime.is_initialized() || !engine->reqs.empty() || engine->slice.active()) {
+        !engine->tp4_runtime.is_initialized() || engine->slice.active()) {
         return MakeRoom::kShort;
     }
     auto& pool = engine->tp4_runtime.kv_pool();
     const auto& vmm = pool.vmm_state();
     if (!pool.vmm_enabled() || pool.has_active_fork() || vmm.mapped_slabs() <= 1) return MakeRoom::kShort;
-    // One slab always stays mapped. The request itself may map one more and the headroom.
+    // One slab always stays mapped, and so does the context of the running requests. The request itself may map one more and
+    // the headroom.
+    ds41::KvAdmissionBudget active;
+    for (const auto& [_, q] : engine->reqs) active.reserve(&pool, -1, q.prompt.size(), q.params.max_tokens);
+    const int slab_pages = std::max(1, pool.mapped_pages() / vmm.mapped_slabs());
+    const int kept_slabs = std::max(1, (active.pages + slab_pages - 1) / slab_pages);
     const uint64_t slab_mib = (vmm.physical_mapped_bytes() / static_cast<size_t>(vmm.mapped_slabs())) >> 20;
     const uint64_t spare_mib = slab_mib * static_cast<uint64_t>(pool.vmm_config().headroom_slabs + 1) + 32u;
     int dropped = 0;
     const MakeRoom r = ds41::kv_vmm::make_room_idle(
-        need_avail_mib, spare_mib, slab_mib * static_cast<uint64_t>(vmm.mapped_slabs() - 1),
+        need_avail_mib, spare_mib, slab_mib * static_cast<uint64_t>(std::max(0, vmm.mapped_slabs() - kept_slabs)),
         [](uint64_t& mib) {
             size_t v = 0u;
             const bool known = read_proc_memavailable_mib(v);

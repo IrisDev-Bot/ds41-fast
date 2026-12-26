@@ -7,11 +7,15 @@
 
 #if defined(__linux__)
 #include <csignal>
+#include <linux/fiemap.h>
+#include <linux/fs.h>
 #include <linux/io_uring.h>
 #include <pthread.h>
 #include <sched.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/sysmacros.h>
 #include <sys/uio.h>
 #endif
 
@@ -1019,6 +1023,51 @@ int open_experts_file_direct(
     bool* out_o_direct_active
 ) noexcept {
     return open_expb_fd_readonly(path, /*use_o_direct=*/true, allow_buffered_fallback, out_o_direct_active);
+}
+
+DriveCommandMap read_drive_command_map(int fd) {
+    DriveCommandMap map{};
+#if defined(__linux__)
+    struct stat st{};
+    if (fd < 0 || ::fstat(fd, &st) != 0) return map;
+    for (const char* disk : {"", "/.."}) { // the file system is on a whole drive, or on a partition of it
+        char path[96];
+        std::snprintf(path, sizeof(path), "/sys/dev/block/%u:%u%s/queue/max_sectors_kb", major(st.st_dev), minor(st.st_dev), disk);
+        std::FILE* const f = std::fopen(path, "re");
+        if (f == nullptr) continue;
+        unsigned kib = 0u;
+        if (std::fscanf(f, "%u", &kib) == 1 && kib >= kPageBytes / 1024u && kib <= kMaxSqeBytes / 1024u) {
+            map.command_bytes = kib * 1024u;
+        }
+        std::fclose(f);
+        break;
+    }
+
+    constexpr uint32_t kBatch = 256u;
+    std::vector<uint64_t> raw((sizeof(struct fiemap) + kBatch * sizeof(struct fiemap_extent)) / sizeof(uint64_t) + 1u);
+    auto* const fm = reinterpret_cast<struct fiemap*>(raw.data());
+    uint64_t at = 0ULL;
+    for (bool last = false; !last;) {
+        std::fill(raw.begin(), raw.end(), 0ULL);
+        fm->fm_start        = at;
+        fm->fm_length       = FIEMAP_MAX_OFFSET - at;
+        fm->fm_extent_count = kBatch;
+        if (::ioctl(fd, FS_IOC_FIEMAP, fm) != 0) {
+            map.borders.clear(); // a file system without this call
+            return map;
+        }
+        if (fm->fm_mapped_extents == 0u) break;
+        for (uint32_t i = 0u; i < fm->fm_mapped_extents; ++i) {
+            const struct fiemap_extent& e = fm->fm_extents[i];
+            if (e.fe_logical > 0ULL) map.borders.push_back(e.fe_logical);
+            at   = e.fe_logical + e.fe_length;
+            last = (e.fe_flags & FIEMAP_EXTENT_LAST) != 0u;
+        }
+    }
+#else
+    (void)fd;
+#endif
+    return map;
 }
 
 } // namespace ds41::tp2

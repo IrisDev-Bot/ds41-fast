@@ -477,7 +477,7 @@ bool Ds41KvPool::init(int max_slots, int kv_pool_tokens, int num_layers, int max
             d_idx_k_pool_    = reinterpret_cast<__nv_bfloat16*>(vmm_cuda_->va[3]);
         }
 #endif
-        // Fixed (non-paged) buffers stay regular cudaMalloc (~365 MiB total at 64 slots)
+        // Fixed (non-paged) buffers stay regular cudaMalloc (~383 MiB total at 64 slots)
         if (!alloc_z(&d_win_ring_, layout.win) ||
             !alloc_z(&d_page_tables_, layout.tables) ||
             !alloc_z(&d_carry_ckv_, layout.carry) ||
@@ -817,7 +817,7 @@ bool Ds41KvPool::reset_slot(int slot_id, cudaStream_t stream) {
 }
 
 bool Ds41KvPool::snapshot_slot_for_spec(int slot_id, int max_draft_k, cudaStream_t stream) {
-    if (slot_id < 0 || slot_id >= max_slots_ || max_draft_k < 0 || max_draft_k > kMaxSpecK) return false;
+    if (slot_id < 0 || slot_id >= max_slots_ || max_draft_k < 0 || max_draft_k > kv_layout::kMaxCopyK) return false;
     const int base_pos = slot_seq_len_[slot_id];
     const int snap_cnt = std::min(kMaxSpecSnapRing, max_draft_k + 1);
 

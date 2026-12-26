@@ -4471,9 +4471,11 @@ inline cudaError_t launch_rides_shared_w1w3_plus_router_p15s(
 //   - SM_CTAS: CTAs per SM that must fit, which caps the registers (4: 128, 5: 96).
 //   - SH_COLS: columns per shared tile. 16 halves the shared CTAs and doubles the MMA warps.
 //     Every output is one MMA chain over K in the same order, so the bits do not depend on either.
+//   - LAST: empty, or one object that the last router CTA to arrive calls once all scores are written:
+//     `last(scores, M, tid, smem)`, with its arrival counter in `last.arrive`. Not with FUSE_TOPK_CSR.
 // ============================================================================
 template <int M_SMEM, int K_STEP = 16, int STAGES = 2, bool USE_PDL = true, bool FUSE_TOPK_CSR = true,
-          int SM_CTAS = (M_SMEM <= 32 ? 4 : 3), int SH_COLS = 8>
+          int SM_CTAS = (M_SMEM <= 32 ? 4 : 3), int SH_COLS = 8, class... LAST>
 __global__ __launch_bounds__(128, SM_CTAS)
 void rt_binv_cosched_shared_w1w3_plus_router_p17e_kernel(
     const uint8_t* __restrict__ A_fp8, const uint8_t* __restrict__ A_scale,
@@ -4491,11 +4493,12 @@ void rt_binv_cosched_shared_w1w3_plus_router_p17e_kernel(
     int32_t* __restrict__ expert_rows, float* __restrict__ pair_rw,
     int32_t* __restrict__ tok_to_pairs, uint8_t* __restrict__ pair_slot,
     int32_t* __restrict__ out_num_active, uint32_t* __restrict__ out_work_ctr,
-    int M, int K
+    int M, int K, LAST... last
 ) {
     static_assert(M_SMEM == 8 || M_SMEM == 16 || M_SMEM == 32 || M_SMEM == 48);
     static_assert(!USE_PDL || M_SMEM <= 32, "PDL must be compiled OUT for M >= 33");
     static_assert(K_STEP == 8 || K_STEP == 16);
+    static_assert(sizeof...(LAST) == 0 || (sizeof...(LAST) == 1 && !FUSE_TOPK_CSR && !USE_PDL));
     static_assert(STAGES == 2 || STAGES == 3);
     static_assert(SH_COLS == 8 || (SH_COLS == 16 && M_SMEM <= 32), "16 columns x 48 rows need more than four warps");
     constexpr int T_M         = (M_SMEM <= 16) ? 1 : (M_SMEM / 16);
@@ -4668,6 +4671,13 @@ void rt_binv_cosched_shared_w1w3_plus_router_p17e_kernel(
         }
 
         if constexpr (!FUSE_TOPK_CSR) {
+            if constexpr (sizeof...(LAST) > 0) {
+                __threadfence();
+                __syncthreads();
+                if (tid == 0) sm_is_last = (detail::last_arrival(last.arrive, static_cast<uint32_t>(kRouterCtas)) || ...) ? 1 : 0;
+                __syncthreads();
+                if (sm_is_last) (last(router_raw_out, M, tid, reinterpret_cast<uint32_t*>(&sm)), ...);
+            }
             detail::pdl_launch_dependents<USE_PDL>();
             return;
         } else {
@@ -4942,6 +4952,7 @@ void rt_binv_cosched_shared_w1w3_plus_router_p17e_kernel(
     detail::pdl_launch_dependents<USE_PDL>();
 }
 
+template <class... LAST>
 inline cudaError_t launch_binv_cosched_shared_w1w3_plus_router_gemv_p17e(
     const uint8_t* A_fp8, const uint8_t* A_sc,
     const uint8_t* W1_fp8, const uint8_t* W1_sc,
@@ -4952,11 +4963,12 @@ inline cudaError_t launch_binv_cosched_shared_w1w3_plus_router_gemv_p17e(
     float* router_raw_out,
     int M, int K, cudaStream_t stream,
     int pdl_override = -1, int one_wave_override = -1, bool router_only = false,
-    unsigned m32_pdl = m32_fast::router_pdl_mask()
+    unsigned m32_pdl = m32_fast::router_pdl_mask(), LAST... last // see the kernel; up to 16 rows, no PDL
 ) {
     const BinvCoschedGridSpec spec = compute_binv_cosched_grid(M, I_shared, K);
     if (!spec.valid) return cudaErrorInvalidValue;
     const bool use_pdl = router_pdl_enabled(M, pdl_override, m32_fast::kRouterGridPdl, m32_pdl);
+    if (sizeof...(LAST) > 0 && (use_pdl || M > 16)) return cudaErrorInvalidValue;
     const CoschedGrid layout = binv_cosched_grid_for(
         spec, one_wave_override < 0 ? router_one_wave_mask() : static_cast<unsigned>(one_wave_override));
     const dim3 grid(static_cast<unsigned int>(router_only ? spec.router_ctas : binv_cosched_ctas(spec, layout)));
@@ -4967,7 +4979,7 @@ inline cudaError_t launch_binv_cosched_shared_w1w3_plus_router_gemv_p17e(
         constexpr int ST = decltype(st_tag)::value;
         constexpr int SM = decltype(sm_tag)::value;
         constexpr int CO = decltype(cols_tag)::value;
-        if constexpr (MS <= 32) { // 17..32 rows: DS41_ROUTER_SHARED_M32_PDL bit 1
+        if constexpr (MS <= 32 && sizeof...(LAST) == 0) { // 17..32 rows: DS41_ROUTER_SHARED_M32_PDL bit 1
             if (use_pdl) {
                 return detail::launch_pdl_kernel<true>(
                     grid, dim3(128), 0, stream,
@@ -4982,12 +4994,14 @@ inline cudaError_t launch_binv_cosched_shared_w1w3_plus_router_gemv_p17e(
                     static_cast<int32_t*>(nullptr), static_cast<uint32_t*>(nullptr), M, K);
             }
         }
-        rt_binv_cosched_shared_w1w3_plus_router_p17e_kernel<MS, KS, ST, false, false, SM, CO><<<grid, 128, 0, stream>>>(
-            A_fp8, A_sc, W1_fp8, W1_sc, W3_fp8, W3_sc, scratch_gu, blk_arrive_ctr,
-            sh_out_fp8, sh_out_sc, I_shared, X_bf16, W_router,
-            nullptr, 0u, router_raw_out,
-            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-            nullptr, nullptr, nullptr, nullptr, M, K);
+        if constexpr (MS <= 16 || sizeof...(LAST) == 0) {
+            rt_binv_cosched_shared_w1w3_plus_router_p17e_kernel<MS, KS, ST, false, false, SM, CO><<<grid, 128, 0, stream>>>(
+                A_fp8, A_sc, W1_fp8, W1_sc, W3_fp8, W3_sc, scratch_gu, blk_arrive_ctr,
+                sh_out_fp8, sh_out_sc, I_shared, X_bf16, W_router,
+                nullptr, 0u, router_raw_out,
+                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                nullptr, nullptr, nullptr, nullptr, M, K, last...);
+        }
         return cudaPeekAtLastError();
     };
 
@@ -5016,15 +5030,16 @@ inline cudaError_t launch_binv_cosched_shared_w1w3_plus_router_gemv_p17e(
 // The router half of the launch above, for up to 32 rows: the same kernel with a grid of its first 48 CTAs.
 // A CTA takes its role from its index, so none of them touches the shared expert and its pointers stay null.
 // `I_shared` picks the same instance as the full grid does, so the scores have the same bits.
+template <class... LAST>
 inline cudaError_t launch_binv_router_only_gemv_p17e(
     const __nv_bfloat16* X_bf16, const __nv_bfloat16* W_router, float* router_raw_out,
     int M, int I_shared, int K, cudaStream_t stream,
-    int pdl_override = -1, int one_wave_override = -1, unsigned m32_pdl = m32_fast::router_pdl_mask()
+    int pdl_override = -1, int one_wave_override = -1, unsigned m32_pdl = m32_fast::router_pdl_mask(), LAST... last
 ) {
     if (M > 32) return cudaErrorInvalidValue;
     return launch_binv_cosched_shared_w1w3_plus_router_gemv_p17e(
         nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-        I_shared, X_bf16, W_router, router_raw_out, M, K, stream, pdl_override, one_wave_override, /*router_only=*/true, m32_pdl);
+        I_shared, X_bf16, W_router, router_raw_out, M, K, stream, pdl_override, one_wave_override, /*router_only=*/true, m32_pdl, last...);
 }
 
 inline cudaError_t launch_binv_cosched_shared_w1w3_plus_router_p17e(

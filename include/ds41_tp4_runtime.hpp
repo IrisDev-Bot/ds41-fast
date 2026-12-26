@@ -1135,6 +1135,8 @@ struct Fp8WeightView {
     int            scale_rows = 0;
     int            scale_cols = 0;
     uint64_t       scale_nbytes = 0u;
+    // Some columns of a wider matrix. The kernels stay those of the whole matrix, which gives the same bits.
+    bool           cut_cols = false;
 
     bool valid() const noexcept { return weight != nullptr && scale != nullptr && rows > 0 && cols > 0; }
 };
@@ -1647,6 +1649,10 @@ public:
     bool prepare_fork_slots(int src_slot, int num_forks, const int* fork_slots, int base_pos, const int* j_stars, cudaStream_t stream, const int* fork_lens = nullptr);
     bool finish_fork_slots(int src_slot, int winner_idx, cudaStream_t stream, int win_fork_kv_len = 1, bool device_committed = false);
     bool has_active_fork() const noexcept { return num_active_forks_ > 0; }
+    // Rows from `pos` on are drafts that may be taken back.
+    bool spec_armed(int slot, int pos) const noexcept {
+        return slot_snap_valid_[static_cast<size_t>(slot)] != 0u && slot_snap_base_pos_[static_cast<size_t>(slot)] == pos;
+    }
     int  num_active_forks() const noexcept { return num_active_forks_; }
     int  fork_src_slot(int idx = 0) const noexcept {
         return (idx >= 0 && idx < num_active_forks_) ? forks_[static_cast<size_t>(idx)].src_slot : -1;
@@ -4265,6 +4271,10 @@ private:
     // DS41_TP3_QTAIL_HEADS: what rank 2 reads of `wq_b` after the slice in wq_b_slice_span. Empty elsewhere.
     l2pf_windows::Span qtail_rest_span(const LayerWeights& lw, int M) const;
     l2pf_windows::Span engram_wkv_head_span(const LayerWeights& lw, int M) const;
+    // The matrix that the router of this layer reads first on this rank. `rank2_routes`: ds41::tp3_rank2::router_pass().
+    l2pf_windows::Span router_gate_span(const LayerWeights& lw, int M, bool rank2_routes) const;
+    // `behind`: an event on stream_ to start behind, or null for the end of stream_ now.
+    bool launch_gap_l2pf(unsigned bit, int layer_id, int M, std::string* err_out, cudaEvent_t behind = nullptr);
     l2pf_windows::Span lm_head_first_span(int M, bool needs_all_logits) const;
     bool run_moe_sublayer(
         int layer_id,
@@ -4490,6 +4500,8 @@ private:
     cudaEvent_t             ev_dspark_mhc_done_  = nullptr; // Pass 17F.1: mHC-behind-AR completion sync
     cudaEvent_t             ev_shared_done_ = nullptr;
     cudaEvent_t             ev_l2pf_trigger_ = nullptr;
+    cudaEvent_t             ev_gap_l2pf_     = nullptr; // DS41_GAP_L2PF: the end of the resident experts
+    unsigned                gap_l2pf_        = 0u;      // its parts that are on
     cudaEvent_t             ev_aux_idle_ = nullptr;
     // Lazily allocated on first prefill_slice_point() so C=1 and disabled slicing create 0 events.
     cudaEvent_t             ev_slice_join_comm_    = nullptr; // A13: pre-park event join for comm_stream_
@@ -5688,6 +5700,7 @@ private:
         bool force_prefill_kernels,
         const std::function<bool()>& start_shared,  // DS41_OFFLOAD_DOORBELL_FIRST, else it does nothing
         const std::function<bool()>& finish_shared, // starts it as well if nobody has
+        bool shared_beside,                         // it runs on s_aux_, not on stream_ in finish_shared()
         const __nv_bfloat16* d_x_norm,
         float* d_moe_out,
         const ds41::tp2_split_moe::Tp2CombineTx& moe_tx, // on(): the decode split sends its sum itself, d_moe_out stays as it is
@@ -5980,7 +5993,7 @@ private:
     uint64_t*      d_tp2_step_id_dev_     = nullptr; // [1] cudaMalloc monotonic step_id (CUDA Graph safe!)
     uint8_t*       d_tp2_tok_cold_mask_   = nullptr; // [aligned(max_M, 4)]
     float*         d_tp2_partials_        = nullptr; // [tp2_partials_max_m_ * 6 * kHiddenSize]
-    float*         d_tp2_pred_raw_        = nullptr; // [router_pred::kMaxRows, 384] next layer's router scores
+    float*         d_tp2_pred_raw_        = nullptr; // [router_pred::kRawBytes] next layer's router scores
     int32_t*       h_tp2_pf_num_active_   = nullptr; // pinned [1]
     int32_t*       h_tp2_pf_active_exp_   = nullptr; // pinned [384]
     int32_t*       h_tp2_pf_expert_offs_  = nullptr; // pinned [385]

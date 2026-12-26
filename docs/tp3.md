@@ -40,7 +40,7 @@ Copy [`scripts/cluster3.conf.example`](../scripts/cluster3.conf.example) to `clu
 | Setting | Three Sparks in a ring |
 | :--- | :--- |
 | `DS41_HOSTS` | Three SSH aliases. Three hosts select TP=3 |
-| `DS41_PEERS` | The three **management-LAN** addresses, for handshakes and control traffic. A cable address does not work, because only one of the other two Sparks can reach it |
+| `DS41_PEERS` | Three addresses at which the Sparks reach each other, for handshakes and control traffic. Best are the **Tailscale** addresses, see [below](#control-traffic-over-the-cables). Management-LAN addresses work too. A cable address needs a route, because only one of the other two Sparks reaches it directly |
 | `DS41_VERBS` | Four devices: two of the cable to the next rank, then two of the cable to the previous rank. Cabled the other way round? Swap the two pairs |
 | `DS41_KV_TOKENS` | `8388608`. This reserves 7&nbsp;GiB of address space, not memory: the [elastic KV pool](tuning.md) maps about 356&nbsp;MiB at the start, grows on demand and stops where less than `DS41_MIN_FREE_MIB` (`3072`) would stay free. How much of the pool fits therefore depends on `MemAvailable`. With `DS41_KV_VMM=0` all of it is allocated at the start, so go back to `2097152` there |
 | `DS41_ENGRAM_CACHE_MIB` | `2048`. The start holds back 4&nbsp;GiB for the KV pool and 4&nbsp;GiB as a floor, so the cache gets its full size from 10,240&nbsp;MiB `MemAvailable` on (`hard_clamped=0` in the log). Three-node starts so far had 10,899 to 13,779&nbsp;MiB. Raise it only after checking this |
@@ -81,6 +81,16 @@ These switches matter only with three Sparks, or work differently there:
 | `DS41_DECODE_ATTN_HEAD_SPLIT` | `auto` | From 8 rows on, ranks 0 and 1 run their 24 heads as two overlapping blocks of 16. `8` runs three blocks of 8 instead |
 
 The [tuning reference](tuning.md) says more about most of them.
+
+### Control traffic over the cables
+
+With Tailscale on all three Sparks, use their `100.x.y.z` addresses in `DS41_PEERS`. Tailscale finds the cables by itself. Check it on each Spark, the answer must name a cable address:
+
+```bash
+tailscale ping spark-02     # pong from spark-02 (100.x.y.z) via 10.12.2.2:41641 in 1ms
+```
+
+This matters most when the management network is Wi-Fi. Up to v0.19.0, new prompts and running answers waited for it whenever all 64 slots held conversations or the KV pool grew. Four prompts of 15K tokens, one second apart, paused for up to 3.9&nbsp;s; with the Tailscale addresses the same version stayed at 1.5&nbsp;s. Newer versions send only pictures, log probabilities of a prompt and the steps of a JSON schema this way.
 
 ### Behind a switch
 
@@ -175,7 +185,7 @@ Measured on three NVIDIA DGX Sparks in a switchless 200G RoCE ring (`v0.16.0`, b
 | Suite | Result |
 | :--- | :--- |
 | **`speedbench` quick** (`30/30` valid, `2/2` sentinels identical) | **87.1&nbsp;tok/s** geomean (`88.0` median, **144.4&nbsp;ms** TTFT): agentic `103.6`, code `99.8`, structured `96.9`, longctx `88.7`, prose `73.9`, multilingual `73.1`&nbsp;tok/s |
-| **`sparkDash` concurrent decode** | C1 `69.9` · C4 `122.8` · C8 `163.6`&nbsp;tok/s |
+| **`sparkDash` concurrent decode** | C1 `69.9` · C4 `122.8` · C8 `163.6` · C32 `324.9` (two runs) · **C64 `450.6`** (median of three: `425.4` right after a start, `450.6`, `452.7`)&nbsp;tok/s |
 | **`sparkDash` cold prefill**, tokens / TTFT | 32K `13,790` · 64K `14,449` · 128K `14,472` · 256K `14,503`&nbsp;tok/s (net of 124.4&nbsp;ms: `14,551` · `14,856` · `14,674` · `14,604`) |
 
 ### `sparkDash`, `speedbench`, `RealMark` and Vision (`v0.16.0`)

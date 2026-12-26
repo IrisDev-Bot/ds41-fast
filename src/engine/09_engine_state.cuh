@@ -215,6 +215,8 @@ struct ds41_engine_t {
     ds41::c1::TreePlantIdTable c1_tree_plant_id{};
     ds41::c1::C1AdaptConfig c1_adapt_cfg{}; // v0.11.0 C=1 adaptive depth (K5..8) + indexed PLD (default ON) + spec stats
     ds41::c1::C1SpecStats   c1_spec_stats{};
+    ds41::edit_copy::Config edit_copy_cfg{}; // DS41_EDIT_COPY, rank 0
+    ds41_tokenizer_t        tokenizer{};     // set by the server
     ds41::spec_trace::Tracer spec_trace; // DS41_SPEC_TRACE, rank 0, test only
     void log_c1_spec_stats(const char* tag) const noexcept {
         if (!c1_adapt_cfg.spec_stats || cfg.rank != 0) return;
@@ -453,6 +455,7 @@ struct ds41_engine_t {
     bool                            has_all_bias_vl = false;
     bool                            vision_offload_lazy = false;
     uint64_t                        vision_refused_need_mib = 0u; // MemAvailable that the last refused image needed
+    ImageNeed                       image_submit_need; // of the request that ds41_engine_submit_image_source() admits right now
     uint32_t                        vision_idle_unload_sec = ds41::vision_offload::kDefaultIdleUnloadSec;
     std::chrono::steady_clock::time_point vision_last_used_tp{};
     bool                            vision_has_last_used = false;

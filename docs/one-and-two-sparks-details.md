@@ -134,6 +134,10 @@ Two Sparks · `DS41_ATTN_L2PF_MB=12`, `DS41_ATTN_L2PF_CTAS=4`, `DS41_ATTN_L2PF_L
 
 While a decode step computes attention, memory is mostly idle. In that time the GPU now loads the first 12&nbsp;MiB of the weights it needs next into its L2 cache instead of 2&nbsp;MiB. With one chat at 2,200&nbsp;MHz and temperature 0, ten prose prompts went from 43.6 to 44.3&nbsp;tok/s (+1.7%) and four code prompts from 61.6 to 62.4&nbsp;tok/s (+1.3%). One answer behind a prompt of 60K tokens was 1.8% faster, one behind 119K tokens 2.6%. That is one start with the new setting between two with the old one, which gave the same prose speed within 0.1%. With 8 chats it changes nothing measurable, because most of their steps have more than 12 rows, and there this prefetch is off. Same output bits. One, three and four Sparks keep 2&nbsp;MiB.
 
+One Spark · `DS41_ATTN_L2PF_LATE_JOIN=1` · on
+
+The next part of the attention no longer waits for these 2&nbsp;MiB. With one chat at 2,200&nbsp;MHz and temperature 0, a decode step of ten prose prompts took 94.5 instead of 95.4&nbsp;ms, and one of six code prompts 154.4 instead of 155.0&nbsp;ms (two starts each). Same output bits.
+
 ### More chats at once
 
 Two Sparks · `DS41_TP2_PREFILL_BANK_SLOTS=48` · on
@@ -204,7 +208,8 @@ One and two Sparks
 - 1,968&nbsp;MiB of display memory outside Linux RAM on a Spark without a desktop session (`DS41_GB10_DISPLAY_CARVEOUT=1`). Without it the engine starts as usual.
 - The work buffers of prefill are only as large as one or two Sparks need (`DS41_SCRATCH_FIT=1`, on), and the memory that this frees holds more experts. On one Spark the buffers are 1,008&nbsp;MiB smaller with 16K chunks, and about 70 more experts stay in memory, also while a prompt is read. Same output bits.
 - Vision weights are loaded when an image arrives and dropped after 60&nbsp;s (`DS41_TP2_VISION_OFFLOAD=1`, `DS41_VISION_IDLE_UNLOAD_SEC`).
-- `embed.weight` stays on the SSD with 16,384 rows in RAM, which frees 1,102.5&nbsp;MiB (`DS41_OFFLOAD_EMBED`, on with one Spark, opt-in with two).
+- `embed.weight` stays on the SSD with 16,384 rows in RAM, which frees 1,102.5&nbsp;MiB (`DS41_OFFLOAD_EMBED=1`, on).
+- With two Sparks, each loads only its own half of the attention matrices of the decoder layers, which frees 1,288&nbsp;MiB per Spark (`DS41_SHARD_ATTN_DECODER=1`, on).
 
 ### Experts in the prefill workspace
 
@@ -307,7 +312,7 @@ A prompt that would end in a short chunk is cut into even ones, for example 24K 
 
 One Spark · `DS41_TP1_LAYER_MAJOR=1` · on
 
-Up to four chunks of one prompt go through the first 20 layers together and read the missing experts of each layer once, so a 64K prompt reads those of these layers once instead of four times. Same output as chunk by chunk. Prompts of one chunk (16,384 tokens) run as before. Measured on one Spark:
+Up to four chunks of one prompt go through the first 20 layers together and read the missing experts of each layer once, so a 64K prompt reads those of these layers once instead of four times. A longer prompt gets as few reads as possible, each for about the same number of chunks: 128K is read as 4 + 4 chunks, 80K as 3 + 2. Same output as chunk by chunk. Prompts of one chunk (16,384 tokens) run as before. Measured on one Spark:
 
 | Prompt | Chunk by chunk | Shared reads |
 | :--- | ---: | ---: |
@@ -316,7 +321,7 @@ Up to four chunks of one prompt go through the first 20 layers together and read
 | Repeated benchmark prompt, 128K | 3,692&nbsp;tok/s | 3,864&nbsp;tok/s |
 | Ordinary text, 31,470 tokens | 1,259&nbsp;tok/s | 1,561&nbsp;tok/s |
 
-A short last chunk of up to 2,541 tokens goes along as well and shares the reads of all 40 layers (`DS41_TP1_LAYER_MAJOR_TAIL=1`, on with one Spark). Time to the first token with ordinary text, one run each: 13.0 to 13.4&nbsp;s instead of 18.1 to 20.5&nbsp;s at 17,000 to 18,900 tokens, and 15.9 to 17.2&nbsp;s instead of 21.1 to 22.7&nbsp;s at 33,384 to 34,000 tokens.
+A short last chunk of 2 to 2,541 tokens goes along with up to four full chunks and shares the reads of all 40 layers (`DS41_TP1_LAYER_MAJOR_TAIL=1`, on with one Spark). In a longer prompt it goes along with the last two to four: seven full chunks and a short one are read as 4 chunks, then 3 and the short one. A last chunk of a single token runs alone. Time to the first token with ordinary text, one run each: 13.0 to 13.4&nbsp;s instead of 18.1 to 20.5&nbsp;s at 17,000 to 18,900 tokens, and 15.9 to 17.2&nbsp;s instead of 21.1 to 22.7&nbsp;s at 33,384 to 34,000 tokens.
 
 ### One pass of the matrix kernels for several chunks
 

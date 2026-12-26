@@ -352,6 +352,17 @@ int main() {
             c[3].binary_digest_u64 = d_rev14;
             assert_fails_with(c, "rank 3", "binary_digest_u64");
         }
+        // v0.19.0 (22) takes back 8 drafts, this build 15.
+        const uint64_t d_rev22 = ds41::startup_runtime_config_digest_u64(
+            true, true, true, 96, 1.0, true, true, true, 4096,
+            true, 0, true, true, 7, 1, /*proto_rev=*/22ULL, true, 640, 65536ULL);
+        CHECK(d_ref != d_rev22);
+        {
+            auto c = make_cluster(true);
+            for (auto& r : c) r.binary_digest_u64 = d_ref;
+            c[1].binary_digest_u64 = d_rev22;
+            assert_fails_with(c, "rank 1", "binary_digest_u64");
+        }
 
         // Pass 15 Grand Wire collective/spec flags fail closed on any rank mismatch
         const uint64_t d_pdl_off = ds41::startup_runtime_config_digest_u64(
@@ -816,6 +827,27 @@ int main() {
         check_mutation_rejects([](auto& s) { s.min_m = 4096; }, 2);
         check_mutation_rejects([](auto& s) { s.min_k = 2048; }, 3);
         ++g_tests_run;
+    }
+
+    // A rank with the files of an older protocol revision is refused with two, three and four Sparks, whichever rank it is.
+    {
+        const auto digest = [](uint64_t rev) {
+            return ds41::startup_runtime_config_digest_u64(
+                true, true, true, 96, 1.0, true, true, true, 4096, true, 0, true, true, 7, 1, rev, true, 640, 65536ULL);
+        };
+        for (uint32_t world = 2u; world <= 4u; ++world) {
+            for (uint32_t old_rank = 0u; old_rank <= world; ++old_rank) { // == world: none is old
+                auto c = make_cluster(true);
+                for (uint32_t r = 0u; r < world; ++r) {
+                    c[r].world_size = world;
+                    c[r].binary_digest_u64 = digest(ds41::kStartupProtocolRev - (r == old_rank ? 1ULL : 0ULL));
+                }
+                std::string err;
+                CHECK(ds41::verify_cluster_agreement(c.data(), static_cast<int>(world), &err) == (old_rank == world));
+                CHECK(old_rank == world || err.find("binary_digest_u64") != std::string::npos);
+                ++g_tests_run;
+            }
+        }
     }
 
     std::printf("PASS: test_startup_agree_host (%d test cases, sizeof(StartupAgreement)=%zu)\n",

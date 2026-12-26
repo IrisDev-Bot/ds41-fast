@@ -4,6 +4,9 @@
 // (DS41_OFFLOAD_ROUTER_PRED_REACH=2). After each, the hint in the doorbell must be what `predict_host` and
 // `merge_hint` make of the same scores: also when one of the layers has no guess and an old hint is still there.
 //
+// Every other trial lets the last CTA of the router kernel pick (DS41_OFFLOAD_ROUTER_PRED_FIRST=2): same hint, same scores, and
+// its counter is back at 0.
+//
 // DS41_OFFLOAD_DOORBELL_FIRST: at the expert widths of one and two nodes, the router alone and the shared expert alone
 // leave the same bytes as their common grid, for 1 to 32 rows.
 
@@ -150,7 +153,8 @@ int main() {
     CU(cudaMalloc(&d_x, x.size() * 2));
     CU(cudaMalloc(&d_gate, gate.size() * 2));
     CU(cudaMalloc(&d_bias, bias.size() * 4));
-    CU(cudaMalloc(&d_raw, size_t(rp::kMaxRows) * E * 4));
+    CU(cudaMalloc(&d_raw, rp::kRawBytes));
+    CU(cudaMemset(d_raw, 0, rp::kRawBytes));
     CU(cudaMalloc(&d_hot, size_t(2) * E * 8));
     CU(cudaMalloc(&d_seq, 8));
     CU(cudaMalloc(&d_shield, sizeof(*d_shield)));
@@ -165,6 +169,7 @@ int main() {
     uint64_t seq = 100u, line = 0u;
     for (int trial = 0; trial < 1500; ++trial) {
         const int      M = 1 + trial % rp::kMaxRows;
+        const bool     fused = (trial / rp::kMaxRows) % 2 == 1; // both ways see every row count
         const uint32_t K = 1u + uint32_t(rng() % rp::kMaxCandidates);
         for (int i = 0; i < M * H; ++i) x[size_t(i)] = __float2bfloat16(gauss(rng));
         // From no expert to every expert in RAM, for each of the two layers.
@@ -191,10 +196,13 @@ int main() {
             const uint64_t before = db->prefetch_seq;
             CU(rp::launch_nvme_predict_next_layer_cold(d_x, d_gate + size_t(l) * E * H, d_bias + size_t(l) * E,
                                                        ds41::pack::DTYPE_F32, d_hot + size_t(l) * E, d_seq, db, d_raw,
-                                                       kL + 1 + l, M, I, K, st, d_shield, /*second=*/l == 1));
+                                                       kL + 1 + l, M, I, K, st, d_shield, /*second=*/l == 1, fused));
             CU(cudaStreamSynchronize(st));
             std::vector<float> raw(size_t(M) * E);
             CU(cudaMemcpy(raw.data(), d_raw, raw.size() * 4, cudaMemcpyDeviceToHost));
+            uint32_t arrived = 1u;
+            CU(cudaMemcpy(&arrived, d_raw + size_t(rp::kMaxRows) * E, 4, cudaMemcpyDeviceToHost));
+            CHECK(arrived == 0u);
             guess[l] = rp::predict_host(raw.data(), bias.data() + size_t(l) * E, M, K,
                                         [&](uint16_t e) { return hot[size_t(l) * E + e] != nullptr; }, shield);
             CHECK(db->prefetch_seq == before + (guess[l].count > 0u ? 2u : 0u));

@@ -330,7 +330,7 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
 }
 
 l2pf_windows::Span Ds41Tp4Runtime::lm_head_first_span(int M, bool needs_all_logits) const {
-    if (!l2pf_windows::w1_tail(M)) return {};
+    if (!l2pf_windows::w1_tail(M) && !l2pf_windows::gap_on(gap_l2pf_, l2pf_windows::kGapExperts, M)) return {};
     using ds41::lmhead_g16::HeadPath;
     const int V_local = weights_->head_weight().rows;
     switch (lm_head_path(M, needs_all_logits)) {
@@ -1349,7 +1349,8 @@ bool Ds41Tp4Runtime::forward_tokens(
     }
     const bool is_prefill_chunk =
         (M > 1) && (last_only_head || !do_head || (prompt_total_len > 0u) ||
-                    (contiguous_single_slot && (positions[0] == 0 || M > kMaxSpecK + 1)));
+                    (contiguous_single_slot && !(M <= kv_layout::kMaxCopyK + 1 && kv_pool_.spec_armed(slot_ids[0], positions[0])) &&
+                     (positions[0] == 0 || M > kMaxSpecK + 1)));
     const bool auto_seed_dspark_win =
         has_dspark() && effective_dspark_win_kv() && (is_prefill_chunk || all_slots_unique);
 

@@ -228,20 +228,24 @@ bool Ds41Tp4Runtime::launch_offload_router_pred(
                ds41::decode_fused::compute_binv_cosched_grid(M, w.shared_w1.rows, kHiddenSize).valid;
     };
     if (!usable(weights_->layer(next))) return true;
-    if (!check_cuda(cudaEventRecord(tp2_promo_ev_[0], stream_), "router pred fork record", err_out) ||
-        !check_cuda(cudaStreamWaitEvent(s_aux_, tp2_promo_ev_[0], 0), "router pred fork wait", err_out)) {
-        return false;
+    // In front of the resident experts the order of `stream_` joins the guess: `launched` stays false.
+    const cudaStream_t on = tp2_router_pred_.start == ds41::router_pred::Start::Front ? stream_ : s_aux_;
+    if (on == s_aux_) {
+        if (!check_cuda(cudaEventRecord(tp2_promo_ev_[0], stream_), "router pred fork record", err_out) ||
+            !check_cuda(cudaStreamWaitEvent(s_aux_, tp2_promo_ev_[0], 0), "router pred fork wait", err_out)) {
+            return false;
+        }
+        aux_stream_used_ = true;
+        launched         = true;
     }
-    aux_stream_used_ = true;
-    launched         = true;
     const auto guess = [&](int target, bool second) {
         const LayerWeights& w = weights_->layer(target);
         return check_cuda(ds41::router_pred::launch_nvme_predict_next_layer_cold(
                               d_x_norm, static_cast<const __nv_bfloat16*>(w.ffn_gate_weight.data),
                               w.ffn_gate_bias.data, w.ffn_gate_bias.dtype,
                               &tp2_slot_table_dev_->hot_slot_ptrs[target][0], d_tp2_req_seq_, tp2_doorbell_dev_,
-                              d_tp2_pred_raw_, target, M, w.shared_w1.rows, tp2_router_pred_.max_candidates, s_aux_,
-                              d_cold_shield_, second),
+                              d_tp2_pred_raw_, target, M, w.shared_w1.rows, tp2_router_pred_.max_candidates, on,
+                              d_cold_shield_, second, tp2_router_pred_.start == ds41::router_pred::Start::Fused),
                           "next-layer router pred", err_out);
     };
     if (!guess(next, false)) return false;
@@ -322,6 +326,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
     bool force_prefill_kernels,
     const std::function<bool()>& start_shared,
     const std::function<bool()>& finish_shared,
+    bool shared_beside,
     const __nv_bfloat16* d_x_norm,
     float* d_moe_out,
     const ds41::tp2_split_moe::Tp2CombineTx& moe_tx,
@@ -420,6 +425,9 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
                 "tp2 decode_phase_a_hot_slots", err_out)) {
             return false;
         }
+        // DS41_GAP_L2PF: with the shared expert on s_aux_ these were the last weights that stream_ reads in this layer.
+        const bool gap_here = shared_beside && l2pf_windows::gap_on(gap_l2pf_, l2pf_windows::kGapExperts, M);
+        if (gap_here && !check_cuda(cudaEventRecord(ev_gap_l2pf_, stream_), "gap l2pf behind the experts", err_out)) return false;
         const bool is_mode_a =
             (tp2_pool_backing_.mode == ds41::tp2::PoolBackingMode::HybridCudaMallocHostNuma);
         const auto promo_cfg = ds41::tp2_split_moe::plan_tp2_promote_launch(
@@ -510,6 +518,8 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
             }
             tp2_promo_held_ = hold;
             if (last_layer && !tp2_promote_held(/*pass_ends=*/true, err_out)) return false;
+            // Behind the record above, or the join of the router prediction below would wait for it.
+            if (!launch_gap_l2pf(l2pf_windows::kGapExperts, layer_id, M, err_out, gap_here ? ev_gap_l2pf_ : nullptr)) return false;
             if (!check_cuda(ds41::tp2_split_moe::launch_tp2_canonical_combine_f32(
                     run_shared ? d_shared_out_ : nullptr, d_tp2_partials_, d_moe_out,
                     M, H, stream_, /*discard_partials_l2=*/true, tp2_gpu_fault_dev_,
@@ -2133,7 +2143,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 layer_id, M, H, I_rank, d_act_fp8_, d_act_scale_,
                 routed_eids, routed_rw, num_active,
                 run_shared, sp_active, force_prefill_kernels,
-                start_shared, finish_shared, d_x_in, d_moe_out, moe_tx, one_w2, err_out)) {
+                start_shared, finish_shared, /*shared_beside=*/wide_sh, d_x_in, d_moe_out, moe_tx, one_w2, err_out)) {
             return false;
         }
         shared_out_scope.restore();
@@ -3514,6 +3524,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         if (sp_active) {
             return finish_sp_moe_rs();
         }
+        if (!force_prefill_kernels && !launch_gap_l2pf(l2pf_windows::kGapExperts, layer_id, M, err_out)) return false;
         arm_next_layer_wait_l2pf(lpt_dmr_1w_armed ? p38a::Direct :
             ((use_lpt_wormhole_2w || use_mesh3_2wave || use_wormhole_w2) ? p38a::Waves : 0u));
         if (use_lpt_wormhole_2w || use_mesh3_2wave) {

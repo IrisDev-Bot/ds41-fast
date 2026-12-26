@@ -2256,7 +2256,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                 layer_id, M_q, kHiddenSize, o_mid_local_dim, wob_col_off_pf,
                 wob_pf_ptr, wob_pf_bytes)) {
             wob_is_z2b = true;
-        } else if (line_l2pf && lw.wo_b.valid() && lw.wo_b.rows == kHiddenSize && lw.wo_b.cols == o_mid_local_dim) {
+        } else if (line_l2pf && lw.wo_b.valid() && lw.wo_b.rows == kHiddenSize && lw.wo_b.cols == o_mid_local_dim && !lw.wo_b.cut_cols) {
             wob_pf_ptr   = lw.wo_b.weight;
             wob_pf_bytes = static_cast<size_t>(lw.wo_b.rows) * lw.wo_b.cols;
         }
@@ -2622,10 +2622,10 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
         rt_rope_tail64_bf16_kernel<<<dim3(H_local, M_q), 32, 0, stream_>>>(
             d_o_local_, d_pos_q, freqs32, M_q, H_local, kHeadDim, true);
     }
-    // One node joins the side stream of the attention-window L2PF before `wo_a`, two nodes only with DS41_ATTN_L2PF_LATE_JOIN=0.
-    // Three and four nodes join it at the end of the segment (rejoin_aux_stream_checked): an event wait here would delay
-    // `wo_a` until the prefetch is done and keep it from overlapping the flash attention (PDL).
-    if (!attn_l2pf_join_guard.join_or_defer(/*join_now=*/tp_policy_.nvme_offload && !ds41::p20bd::env_attn_l2pf_late_join(tp_policy_.long_core_l2pf))) {
+    // The side stream of the attention-window L2PF is joined at the end of the segment (rejoin_aux_stream_checked): an event
+    // wait here would delay `wo_a` until the prefetch is done and keep it from overlapping the flash attention (PDL).
+    // One and two nodes still wait here with DS41_ATTN_L2PF_LATE_JOIN=0.
+    if (!attn_l2pf_join_guard.join_or_defer(/*join_now=*/tp_policy_.nvme_offload && !ds41::p20bd::env_attn_l2pf_late_join())) {
         if (err_out) *err_out = "attn_window_l2pf side-stream join failed";
         return false;
     }
@@ -3049,29 +3049,18 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
             : 0u;
         // DS41_L2PF_WINDOWS bit 2 (W4): router gate first (the router CTAs are the co-scheduled grid's
         // long pole), then shared_w1. Without the bit, or without a bf16 gate: shared_w1 + shared_w3.
-        // With the certified INT8 router (opt-in) the screen reads the INT8 matrix, not the bf16 gate.
-        const bool gate_first = l2pf_windows::attn_ar_gate(M_q) && lw.ffn_gate_weight.valid() &&
-            lw.ffn_gate_weight.dtype == ds41::pack::DTYPE_BF16;
-        const bool cert_screen = gate_first && ds41::p20bd::env_cert_int8_router() &&
-            M_q <= ds41::p20bd::env_cert_int8_router_max_m() && lw.cert_router.valid();
-        const void*  gate_ptr = cert_screen ? static_cast<const void*>(lw.cert_router.w_int8) : lw.ffn_gate_weight.data;
-        const size_t gate_bytes = !gate_first ? 0u
-            : cert_screen ? static_cast<size_t>(lw.cert_router.rows) * static_cast<size_t>(lw.cert_router.cols)
-                          : static_cast<size_t>(lw.ffn_gate_weight.rows) * static_cast<size_t>(lw.ffn_gate_weight.cols) * 2u;
         namespace rr = ds41::tp3_rank2;
-        if (rr::router_pass(tp3_router_rank2_rows_, M_q, sp_active, force_prefill_kernels, vis_chunk_active_)) {
-            // Only rank 2 reads the gate here, always the bf16 one, and it has room for all three spans.
+        const bool rank2_routes = rr::router_pass(tp3_router_rank2_rows_, M_q, sp_active, force_prefill_kernels, vis_chunk_active_);
+        const auto gate = l2pf_windows::attn_ar_gate(M_q) ? router_gate_span(lw, M_q, rank2_routes) : l2pf_windows::Span{};
+        if (rank2_routes) {
+            // Only rank 2 reads the gate here, and it has room for all three spans.
             const auto pf = l2pf_windows::attn_ar_router_rank2_plan(
-                weights_->rank() == rr::kRouterRank,
-                gate_first ? l2pf_windows::Span{lw.ffn_gate_weight.data,
-                                 static_cast<size_t>(lw.ffn_gate_weight.rows) * static_cast<size_t>(lw.ffn_gate_weight.cols) * 2u}
-                           : l2pf_windows::Span{},
-                {lw.shared_w1.weight, sh1_bytes}, {sh3_ptr, sh3_bytes});
+                weights_->rank() == rr::kRouterRank, gate, {lw.shared_w1.weight, sh1_bytes}, {sh3_ptr, sh3_bytes});
             comm_.set_next_l2_prefetch(pf.s0.ptr, pf.s0.bytes, pf.s1.ptr, pf.s1.bytes);
             if (pf.s2.ptr != nullptr && comm_.set_next_l2_prefetch_third) comm_.set_next_l2_prefetch_third(pf.s2);
         } else {
             const auto pf = l2pf_windows::attn_ar_spans(
-                gate_first, gate_ptr, gate_bytes,
+                gate.valid(), gate.ptr, gate.bytes,
                 lw.shared_w1.weight, sh1_bytes, sh3_ptr, sh3_bytes);
             comm_.set_next_l2_prefetch(pf.s0.ptr, pf.s0.bytes, pf.s1.ptr, pf.s1.bytes);
         }

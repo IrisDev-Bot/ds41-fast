@@ -309,9 +309,12 @@ bool Ds41Tp4Runtime::init(
     aux_stream_used_ = false;
     aux_stream_drain_failed_ = false;
     forward_is_prefill_ = false;
+    gap_l2pf_ = ds41::l2pf_windows::gap_mask(tp_policy_.gap_l2pf);
     if (!check_cuda(cudaEventCreateWithFlags(&ev_moe_in_ready_, cudaEventDisableTiming), "ev_moe_in_ready", err_out) ||
         !check_cuda(cudaEventCreateWithFlags(&ev_shared_done_, cudaEventDisableTiming), "ev_shared_done", err_out) ||
         !check_cuda(cudaEventCreateWithFlags(&ev_l2pf_trigger_, cudaEventDisableTiming), "ev_l2pf_trigger", err_out) ||
+        ((gap_l2pf_ & ds41::l2pf_windows::kGapExperts) != 0u &&
+         !check_cuda(cudaEventCreateWithFlags(&ev_gap_l2pf_, cudaEventDisableTiming), "ev_gap_l2pf", err_out)) ||
         !check_cuda(cudaEventCreateWithFlags(&ev_aux_idle_, cudaEventDisableTiming), "ev_aux_idle", err_out) ||
         !check_cuda(cudaEventCreateWithFlags(&ev_dspark_mhc_start_, cudaEventDisableTiming), "ev_dspark_mhc_start", err_out) ||
         !check_cuda(cudaEventCreateWithFlags(&ev_dspark_mhc_done_, cudaEventDisableTiming), "ev_dspark_mhc_done", err_out)) {
@@ -1670,6 +1673,12 @@ bool Ds41Tp4Runtime::init(
                 std::fprintf(stderr, "[ds41_tp4] rank=%d WARNING: DS41_C1_RDMA_STRIPE=1 takes the same AllReduce and "
                              "ignores the third span (no wq_b tail)\n", weights_->rank());
         }
+        // DS41_GAP_L2PF: silent when off.
+        if (gap_l2pf_ != 0u) {
+            using namespace ds41::l2pf_windows;
+            std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_GAP_L2PF=%u: behind the experts %d, behind the attention %d, up to %d rows\n",
+                         weights_->rank(), gap_l2pf_, (gap_l2pf_ & kGapExperts) ? 1 : 0, (gap_l2pf_ & kGapAttn) ? 1 : 0, kGapMaxM);
+        }
         // DS41_TP3_WQB_FULL_L2PF (default 1): three ranks only, silent with four.
         if (ds41::l2pf_windows::wqb_full_on(true, weights_->world_size(), ds41::l2pf_windows::kWqbFullMinM)) {
             using namespace ds41::l2pf_windows;
@@ -2955,7 +2964,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         !alloc_dev_z(&d_tp2_tok_cold_mask_,    mask_bytes, "d_tp2_tok_cold_mask") ||
         !alloc_dev_z(&d_tp2_partials_,         partials_bytes, "d_tp2_partials") ||
         (tp2_router_pred_.enabled &&
-         !alloc_dev_z(&d_tp2_pred_raw_, static_cast<size_t>(ds41::router_pred::kMaxRows) * kNumRoutedExperts * sizeof(float),
+         !alloc_dev_z(&d_tp2_pred_raw_, ds41::router_pred::kRawBytes,
                       "d_tp2_pred_raw")) ||
         !alloc_dev_z(&d_tp2_pf_ei_map_,        2u * static_cast<size_t>(kNumRoutedExperts) * sizeof(int32_t), "d_tp2_pf_ei_map") ||
         !alloc_dev_z(&d_tp2_pf_num_sub_,       2u * sizeof(int32_t), "d_tp2_pf_num_sub") ||
@@ -3060,6 +3069,10 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     ds41::tp2::Tp2NvmeEngineConfig dec_ucfg{};
     dec_ucfg.enable_apst_keepalive = true;
     dec_ucfg.apst_keepalive_ms     = ds41::tp2::kApstKeepaliveMs; // 7 ms
+    dec_ucfg.drive                 = ds41::tp2::read_drive_command_map(tp2_experts_fd_);
+    std::fprintf(stderr, "[ds41_tp2_nvme] rank=%d reads: at most %u KiB per drive command, expert file in %zu extents%s\n",
+                 weights_->rank(), dec_ucfg.drive.command_bytes / 1024u, dec_ucfg.drive.borders.size() + 1u,
+                 dec_ucfg.align_bytes > 0u ? ", aligned" : "");
     const bool ahead_tail = ds41::tp2::resolve_read_ahead_tail(std::getenv("DS41_OFFLOAD_READ_AHEAD_TAIL"));
     if (ahead_tail) dec_ucfg.read_ahead_chunks = ds41::tp2::kReadAheadTailChunks;
     if (!tp2_uring_.init(dec_ucfg,
@@ -3084,6 +3097,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     if (pf_banks.borrowed > 0u) pf_bufs.push_back({tp2_staging_slab_.data(), tp2_staging_slab_.requested_bytes()});
     ds41::tp2::Tp2NvmeEngineConfig pf_ucfg{};
     pf_ucfg.enable_apst_keepalive = false;
+    pf_ucfg.drive                 = dec_ucfg.drive;
     if (prefill_stream) {
         pf_ucfg.read_ahead_chunk_bytes = ds41::tp2::kStreamChunkBytes;
         pf_ucfg.read_ahead_chunks      = ds41::tp2::kStreamWindowBytes / ds41::tp2::kStreamChunkBytes;
@@ -3233,9 +3247,9 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
                  ds41::tp2::eviction_policy_name(eviction));
     if (tp2_proxy_.lookahead_enabled()) {
         std::fprintf(stderr,
-                     "[ds41_tp2] rank=%d next-layer read-ahead on: up to %u experts per layer, %llu MiB, w2=%d reach=%d tail=%d, guessed %s\n",
+                     "[ds41_tp2] rank=%d next-layer read-ahead on: up to %u experts per layer, %llu MiB, w2=%d reach=%d first=%d tail=%d, guessed %s\n",
                      weights_->rank(), read_ahead.max_guesses, static_cast<unsigned long long>(ahead_bytes >> 20),
-                     tp2_router_pred_.whole ? 1 : 0, tp2_router_pred_.two_layers ? 2 : 1,
+                     tp2_router_pred_.whole ? 1 : 0, tp2_router_pred_.two_layers ? 2 : 1, static_cast<int>(tp2_router_pred_.start),
                      pcfg.lookahead_tail ? 1 : 0,
                      read_ahead.from_history ? "from past requests (DS41_TP2_LOOKAHEAD_MAX=0 turns it off)"
                                              : "by the router of the next layer (DS41_OFFLOAD_ROUTER_PRED=0 turns it off)");
@@ -3938,7 +3952,7 @@ bool Ds41Tp4Runtime::prewarm_prefill_cublaslt(std::string* err_out) {
             entries.push_back({lw.idx_wq_b.weight, lw.idx_wq_b.scale, kIndexHeads * kIndexHeadDim, kQLoraRank, 0});
             sb_entries.push_back({lw.idx_wq_b.weight, lw.idx_wq_b.scale, kIndexHeads * kIndexHeadDim, kQLoraRank, 0, /*out_bf16=*/true});
         }
-        if (lw.wo_b.valid() && lw.wo_b.cols == o_mid_local_dim) {
+        if (lw.wo_b.valid() && lw.wo_b.cols == o_mid_local_dim && !lw.wo_b.cut_cols) {
             sb_entries.push_back({lw.wo_b.weight, lw.wo_b.scale, H, o_mid_local_dim, 0, /*out_bf16=*/false});
         }
         if (lw.shared_w2.valid() && lw.shared_w2.rows == H && (lw.shared_w2.cols & 31) == 0) {
@@ -4743,6 +4757,7 @@ void Ds41Tp4Runtime::destroy() {
     destroy_ev(ev_moe_in_ready_);
     destroy_ev(ev_shared_done_);
     destroy_ev(ev_l2pf_trigger_);
+    destroy_ev(ev_gap_l2pf_);
     destroy_ev(ev_aux_idle_);
     for (auto& seg : embed_stage_segs_) destroy_ev(seg.uploaded);
     destroy_prefill_slice_events(preserve_gpu_bufs);
