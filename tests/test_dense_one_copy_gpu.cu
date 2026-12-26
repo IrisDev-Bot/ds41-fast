@@ -365,6 +365,7 @@ struct Start {
         ok = zb.init_from_runtime_weights(m, cfg, H, kIndexHeads * kIndexHeadDim, Q, [](int) noexcept { return false; }, s, z, &packer);
         packed = packer.matrices;
         std::memcpy(drops, packer.drops, sizeof(drops));
+        ok = ok || (packed == 0u && !zb.stats().disabled_by_error); // as the runtime: nothing was worth packing, all stay raw
         if (ok) GPU(one::place_rest(store, u, owned, ids, raw));
     }
     ~Start() { for (void* p : owned) cudaFree(p); }
