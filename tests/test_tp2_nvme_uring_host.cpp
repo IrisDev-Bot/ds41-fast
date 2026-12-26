@@ -30,6 +30,9 @@
 #include <tuple>
 #include <vector>
 
+#include <fcntl.h>
+#include <filesystem>
+#include <fstream>
 #include <unistd.h>
 
 namespace {
@@ -326,6 +329,71 @@ private:
     std::atomic<bool>                      w2_released_{false};
 };
 
+// Aligned reads are the default on one node, but only for a file that lies on a drive like the measured one. Everything
+// else gets the plain reads and a reason for the log. The drives are made of files, laid out as the kernel shows them.
+void test_aligned_reads_choice() {
+    namespace fs = std::filesystem;
+    char name[] = "/tmp/ds41_sys_XXXXXX";
+    URING_CHECK(::mkdtemp(name) != nullptr);
+    const fs::path sys = name;
+    fs::create_directories(sys / "dev/block");
+    unsigned next = 0u;
+    const auto drive = [&](const std::string& disk, const std::string& partition, const std::string& max_kib, const std::string& start) {
+        const fs::path dir = sys / "devices" / disk;
+        fs::create_directories(dir / "queue");
+        std::ofstream(dir / "queue/max_sectors_kb") << max_kib << "\n";
+        if (!partition.empty()) {
+            fs::create_directories(dir / partition);
+            std::ofstream(dir / partition / "partition") << "2\n";
+            std::ofstream(dir / partition / "start") << start << "\n";
+        }
+        fs::create_directory_symlink(fs::path("../../devices") / disk / partition, sys / "dev/block" / ("259:" + std::to_string(next)));
+        DriveCommandMap map{};
+        const uint64_t at = read_block_device(sys.string(), 259u, next++, map);
+        map.blocks_fit = file_blocks_fit({{0u, 131072u * 5u, 1u << 20}}, at);
+        return map;
+    };
+    const auto reason = [](const DriveCommandMap& map) {
+        const char* why = nullptr;
+        const uint32_t align = resolve_aligned_reads(1, nullptr, map, &why);
+        URING_CHECK(align == (why == nullptr ? kAlignedReadBytes : 0u));
+        URING_CHECK(resolve_aligned_reads(1, "", map) == align);
+        for (const int world : {1, 2}) { // a value decides alone; without one, only one node is on
+            URING_CHECK(resolve_aligned_reads(world, "1", map) == kAlignedReadBytes && resolve_aligned_reads(world, "0", map) == 0u);
+        }
+        const char* two = "";
+        URING_CHECK(resolve_aligned_reads(2, nullptr, map, &two) == 0u && two == nullptr);
+        return std::string(why == nullptr ? "" : why);
+    };
+    const auto has = [](const std::string& text, const char* part) { return text.find(part) != std::string::npos; };
+
+    // A Spark: partition 2 of an NVMe drive, on a whole 128 KiB of it. And a file system on the whole drive.
+    URING_CHECK(reason(drive("nvme0n1", "nvme0n1p2", "128", "612352")).empty());
+    URING_CHECK(reason(drive("nvme1n1", "", "128", "")).empty());
+    // A partition that starts at 4 KiB times an odd number: no block of the file is a block of the drive.
+    URING_CHECK(has(reason(drive("nvme2n1", "nvme2n1p1", "128", "2056")), "whole 128 KiB"));
+    // Commands of another size.
+    const DriveCommandMap large = drive("nvme3n1", "nvme3n1p1", "512", "2048");
+    URING_CHECK(large.command_bytes == 512u * 1024u && has(reason(large), "commands of 128 KiB"));
+    const DriveCommandMap small = drive("nvme4n1", "nvme4n1p1", "64", "2048");
+    URING_CHECK(small.command_bytes == 64u * 1024u && has(reason(small), "commands of 128 KiB"));
+    // RAID, LVM or encryption, SATA or USB, a file system in a file.
+    for (const char* disk : {"md0", "dm-0", "sda", "loop0"}) URING_CHECK(has(reason(drive(disk, "", "128", "")), "local NVMe"));
+    // A network share, FUSE or btrfs: the device number of the file has no entry.
+    DriveCommandMap share{};
+    URING_CHECK(read_block_device(sys.string(), 0u, 45u, share) == 0u && share.command_bytes == kMdtsBytes);
+    share.blocks_fit = true;
+    URING_CHECK(has(reason(share), "local NVMe"));
+    fs::remove_all(sys);
+
+    // How much of the file has to fit, and a file system that does not say where the file lies.
+    URING_CHECK(!file_blocks_fit({}, 0u));
+    URING_CHECK(file_blocks_fit({{0u, 0u, 3u << 20}, {3u << 20, (9u << 20) + kPageBytes, 1u << 20}}, 0u));
+    URING_CHECK(!file_blocks_fit({{0u, 0u, 1u << 20}, {1u << 20, (9u << 20) + kPageBytes, 3u << 20}}, 0u));
+    URING_CHECK(file_blocks_fit({{kPageBytes, 7u * 131072u, 1u << 20}}, kPageBytes)); // the partition makes up for it
+    URING_CHECK(!file_blocks_fit({{0u, 0u, 1u << 20, false}}, 0u));
+}
+
 void test_suite_1_large_role_and_env_override() {
     std::printf("[Suite 1] StripePolicy::LargeRole default, kRingEntries=1024 & env override...\n");
 
@@ -480,10 +548,16 @@ void test_suite_1_large_role_and_env_override() {
         URING_CHECK(std::is_sorted(found.borders.begin(), found.borders.end()));
         for (const uint64_t b : found.borders) URING_CHECK(b > 0ULL && b < data.size());
         const DriveCommandMap none = read_drive_command_map(-1);
-        URING_CHECK(none.command_bytes == kMdtsBytes && none.borders.empty());
+        URING_CHECK(none.command_bytes == kMdtsBytes && none.borders.empty() && !none.one_nvme && !none.blocks_fit);
+        // Whatever drive or share this machine has: a clear answer, and with plain reads a reason.
+        const char* why = nullptr;
+        const uint32_t align = resolve_aligned_reads(1, nullptr, found, &why);
+        URING_CHECK(align == (found.one_nvme && found.blocks_fit && found.command_bytes == kMdtsBytes ? kMdtsBytes : 0u));
+        URING_CHECK((why == nullptr) == (align > 0u));
         ::close(fd);
         ::unlink(name);
     }
+    test_aligned_reads_choice();
 
     // Backwards compatibility: Mdts128K (3 x 72 = 216 SQEs) & Adaptive (3 x 8 = 24 SQEs)
     URING_CHECK(plan_expert_read_sqes(pf_ops, 3u, 14u, StripePolicy::Mdts128K, kMdtsBytes,
@@ -1181,11 +1255,7 @@ void test_suite_5_read_window() {
     // Aligned reads (DS41_OFFLOAD_ALIGNED_READS): same bytes, W13 not reported too early, and every command of 128 KiB
     // but the first and the last of a read is one whole block. Also with a part already read ahead, in the window, and
     // in the single-phase reads of a prefill bank.
-    ::setenv("DS41_OFFLOAD_ALIGNED_READS", "1", 1);
-    URING_CHECK(Tp2NvmeEngineConfig{}.align_bytes == kAlignedReadBytes);
-    ::setenv("DS41_OFFLOAD_ALIGNED_READS", "10", 1);
-    URING_CHECK(Tp2NvmeEngineConfig{}.align_bytes == 0u);
-    ::unsetenv("DS41_OFFLOAD_ALIGNED_READS");
+    URING_CHECK(Tp2NvmeEngineConfig{}.align_bytes == 0u); // the runtime sets it
     for (const uint64_t slot : {kW1Slot, kW2Slot}) {
         for (const uint32_t n : {1u, 2u, 3u, kMax}) {
             for (const uint32_t ready : {0u, 512u * 1024u, 3u * kPageBytes, static_cast<uint32_t>(slot) - kPageBytes}) {
@@ -1223,6 +1293,7 @@ void test_suite_5_read_window() {
                         const bool last = std::any_of(r.ops.begin(), r.ops.end(), [&, end = off + len](const ExpertReadOp& op) {
                             return end == op.file_offset + op.byte_len;
                         });
+                        URING_CHECK(off % kPageBytes == 0u && len % kPageBytes == 0u); // also right for a drive with 4 KiB sectors
                         URING_CHECK(first || off % kAlignedReadBytes == 0u);
                         URING_CHECK(last || (off + len) % kAlignedReadBytes == 0u);
                         URING_CHECK(off % kAlignedReadBytes == 0u || len <= kAlignedReadBytes - off % kAlignedReadBytes);

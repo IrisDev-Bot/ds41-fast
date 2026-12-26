@@ -982,6 +982,8 @@ inline constexpr uint32_t nvme_commands(uint32_t bytes, uint32_t mdts_bytes) noe
 struct DriveCommandMap {
     uint32_t              command_bytes = kMdtsBytes;
     std::vector<uint64_t> borders;
+    bool                  one_nvme   = false; // the file system is on one NVMe drive: no RAID, share or other kind of drive
+    bool                  blocks_fit = false; // 128 KiB blocks of the file are 128 KiB blocks of the drive, see file_blocks_fit()
 
     uint32_t commands(uint64_t file_offset, uint32_t bytes) const noexcept {
         uint32_t       n   = 0u;
@@ -994,6 +996,22 @@ struct DriveCommandMap {
         return n + nvme_commands(static_cast<uint32_t>(end - at), command_bytes);
     }
 };
+
+// A piece of the file that lies in one place of the block device.
+struct FileExtent {
+    uint64_t file_offset   = 0ULL;
+    uint64_t device_offset = 0ULL;
+    uint64_t bytes         = 0ULL;
+    bool     known         = true; // false: the file system does not say where, or the bytes there are encoded
+};
+
+// Whether more than half of the file has its 128 KiB blocks on 128 KiB blocks of the drive. ext4 on a Spark: 427 of 432
+// extents. The device starts at byte `device_start` of the drive (a partition).
+bool file_blocks_fit(const std::vector<FileExtent>& extents, uint64_t device_start) noexcept;
+
+// Fills `command_bytes` and `one_nvme` from <sys>/dev/block/<major>:<minor>, a drive or a partition of it. Returns the
+// first byte of the partition. No entry there, as for a network share: nothing changes.
+uint64_t read_block_device(const std::string& sys, unsigned dev_major, unsigned dev_minor, DriveCommandMap& map);
 
 // Asks the kernel about the file and its drive. Needs no root. What it cannot find out keeps the default.
 DriveCommandMap read_drive_command_map(int fd);
@@ -1027,9 +1045,10 @@ inline uint32_t append_irq_pads(
     return pads;
 }
 
-// DS41_OFFLOAD_ALIGNED_READS=1, opt-in: experts start at any 4 KiB of the file, and the kernel cuts a read into commands
-// of 128 KiB from its start, so every command touches two blocks of the drive. With `1` the first request of a read is
-// short and ends on a whole block of 128 KiB; all commands after it are whole blocks. The bytes read stay the same.
+// DS41_OFFLOAD_ALIGNED_READS=1, the default at W=1: experts start at any 4 KiB of the file, and the kernel cuts a read
+// into commands of 128 KiB from its start, so every command touches two blocks of the drive. With `1` the first request of
+// a read is short and ends on a whole block of 128 KiB; all commands after it are whole blocks. The bytes read stay the
+// same, and every request is still a multiple of 4 KiB, so what takes the plain reads takes these too.
 // A demand read of decode then does two more things. Its first piece of 1 MiB goes out before the rest is even handed to
 // the kernel. And its last commands are requests of their own, so the engine sees how many are left: when the drive's
 // timer ran out in the middle, its groups of eight no longer end with the last command, and more pad reads fill them up.
@@ -1038,8 +1057,25 @@ inline constexpr uint32_t kReadStartBytes   = 1024u * 1024u;
 inline constexpr uint32_t kReadTailCommands = 48u; // six groups; pads sent for the last one alone would come too late
 inline constexpr uint32_t kReadTailLeast    = 10u;
 
-inline uint32_t resolve_aligned_reads(const char* env) noexcept {
-    return env != nullptr && env[0] == '1' && env[1] == '\0' ? kAlignedReadBytes : 0u;
+// Why this file gets plain reads by default; nullptr if it lies on a drive like the measured one.
+inline const char* plain_reads_reason(const DriveCommandMap& drive) noexcept {
+    if (!drive.one_nvme) return "the file is not on one local NVMe drive";
+    if (drive.command_bytes != kAlignedReadBytes) return "the drive does not take commands of 128 KiB";
+    if (!drive.blocks_fit) return "the file does not lie on whole 128 KiB of the drive, or the file system does not say";
+    return nullptr;
+}
+
+// Block size of aligned reads, 0 for plain reads. A value in the environment decides alone, also on another drive.
+// `why_plain` is set if they would be on by default and the drive or the file speaks against it.
+inline uint32_t resolve_aligned_reads(
+    int world_size, const char* env, const DriveCommandMap& drive, const char** why_plain = nullptr
+) noexcept {
+    if (why_plain != nullptr) *why_plain = nullptr;
+    if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0 ? kAlignedReadBytes : 0u;
+    if (world_size != 1) return 0u;
+    const char* const why = plain_reads_reason(drive);
+    if (why_plain != nullptr) *why_plain = why;
+    return why == nullptr ? kAlignedReadBytes : 0u;
 }
 
 // Bytes from `file_offset` to the next whole block; 0 on a block, or without aligned reads (`align` 0).
@@ -1618,7 +1654,7 @@ struct Tp2NvmeEngineConfig {
     uint32_t           read_ahead_chunks          = kReadAheadMaxChunks; // up to kReadAheadLane
     bool               read_ahead_budget          = true;
     bool               read_window                = resolve_read_window(std::getenv("DS41_OFFLOAD_READ_WINDOW"));
-    uint32_t           align_bytes                = resolve_aligned_reads(std::getenv("DS41_OFFLOAD_ALIGNED_READS"));
+    uint32_t           align_bytes                = 0u; // resolve_aligned_reads()
 };
 
 struct Tp2NvmeEngineStats {
