@@ -215,6 +215,9 @@ inline bool nvme_offload_fault_vote_locked(
             "(fwd_ok=%d, local_offload_fault=%d, vote_ok=%d, all_ok=%d); latching terminal fault\n",
             engine->cfg.rank, fwd_ok ? 1 : 0, local_offload_fault ? 1 : 0,
             vote_ok ? 1 : 0, all_ok ? 1 : 0);
+        char why[512];
+        engine->tp4_runtime.nvme_fault_report(why, sizeof(why));
+        if (why[0] != '\0') std::fprintf(stderr, "[ds41_engine] rank=%u %s\n", engine->cfg.rank, why);
         engine->fatal_faulted = true;
         engine->terminal_fault = true;
         if (engine->cluster.is_active()) {

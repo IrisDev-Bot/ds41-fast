@@ -53,7 +53,7 @@ bool Ds41Tp4Runtime::run_engram_layer(
         if (!ahead && !run_engram_wkv_proj(d_rows_src, lw.engram.wkv, M, /*sp_active=*/false, err_out)) {
             return false;
         }
-        launch_gate(d_h4, ahead && bit == 2u ? d_engram_kv_l14_ : d_engram_kv_, M, nullptr, nullptr);
+        launch_gate(d_h4, !ahead ? d_engram_kv_ : bit == 1u ? d_engram_kv_l1_ : d_engram_kv_l14_, M, nullptr, nullptr);
         return check_cuda(cudaGetLastError(), "run_engram_layer_prestaged", err_out);
     }
 
