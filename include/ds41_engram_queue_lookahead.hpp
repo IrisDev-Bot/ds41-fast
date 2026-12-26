@@ -61,8 +61,10 @@ inline Next pick(const std::vector<Prompt>& waiting, const Turn& now, PrefillFai
     queue.reserve(waiting.size());
     for (const auto& p : waiting) queue.push_back(p.item);
     const auto plan = plan_interleaved_prefill(queue, now.max_chunk, now.short_thresh, now.max_short, &fairness, order);
-    if (plan.empty() || plan[0].is_short) return {}; // short prompts run batched
+    if (plan.empty()) return {};
     const int32_t rows = plan[0].chunk_tokens;
+    // Several short prompts run batched. One alone does not: with packed short prefill it has up to 2,048 rows.
+    if (plan[0].is_short && (plan.size() > 1u || rows <= prefill_short_prompt_threshold(true))) return {};
     if (rows < kMinRows) return {};
     if (now.others_decode && static_cast<int64_t>(rows) > static_cast<int64_t>(now.rows) * kMaxRowsPerCurrentRow) return {};
     for (const auto& p : waiting) {
