@@ -19,7 +19,9 @@
 
 #include <cuda.h>
 
+#include <algorithm>
 #include <memory>
+#include <random>
 
 namespace ds41::sort_memory {
 
@@ -137,6 +139,31 @@ inline size_t pages_for(size_t bytes) noexcept { return (bytes + page_sort::kPag
 inline cudaError_t malloc_on_pages(void** p, size_t bytes, const CUmemGenericAllocationHandle* pages, size_t n, size_t* given) {
     for (*given = 0; *given < n; ++*given) if (cuMemRelease(pages[*given]) != CUDA_SUCCESS) return cudaErrorUnknown;
     return cudaMalloc(p, bytes);
+}
+
+// GB/s of three random sets of 128 pages in [p, p + bytes): 254 to 259 if they are of one kind, 235 if both are mixed. 5 ms. For
+// the log: more than page_sort::kOneKind (248) counts as one kind. Not in the first seconds after pages went back, the driver
+// still cleans them and everything reads slower. 0: cannot tell. The GPU has to be idle. Below 256 MiB there is no answer.
+inline double memory_speed(const void* p, size_t bytes) {
+    const size_t first = pages_for(reinterpret_cast<size_t>(p)), end = (reinterpret_cast<size_t>(p) + bytes) / page_sort::kPageBytes;
+    constexpr size_t kSets = 3, kSet = 128;
+    if (end < first + kSet) return 0.0;
+    try {
+        auto reader = std::make_unique<page_sort::GpuReader>(reinterpret_cast<const void*>(first * page_sort::kPageBytes), end - first);
+        std::mt19937 rng(static_cast<uint32_t>(first));
+        std::vector<uint32_t> list(kSets * kSet);
+        for (size_t i = 0; i < list.size(); ++i) { // one page of every 128th part, so that none comes twice in a set
+            const size_t from = i % kSet * (end - first) / kSet, to = (i % kSet + 1) * (end - first) / kSet;
+            list[i] = static_cast<uint32_t>(from + rng() % (to - from));
+        }
+        for (size_t k = 0; k < kSets; ++k) std::shuffle(list.begin() + static_cast<std::ptrdiff_t>(k * kSet), list.begin() + static_cast<std::ptrdiff_t>((k + 1) * kSet), rng);
+        float us[kSets] = {};
+        const bool ok = (*reader)(list.data(), static_cast<int>(kSets), static_cast<int>(kSet), us);
+        reader->close();
+        const bool fine = ok && reader->error() == cudaSuccess;
+        if (reader->broken()) (void)reader.release();
+        return fine ? static_cast<double>(list.size() * page_sort::kPageBytes) / (us[0] + us[1] + us[2]) * 1e-3 : 0.0;
+    } catch (const std::bad_alloc&) { return 0.0; }
 }
 
 // The free memory of a Spark, sorted by kind and held page by page. For programs of their own; an engine that counts its free
