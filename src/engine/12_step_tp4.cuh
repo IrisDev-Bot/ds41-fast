@@ -6138,10 +6138,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                                      sds.use_block_verify ? nullptr : fout.sampled.data() + sds.batch_offset, // no schema there
                                      std::min({sds.rows(), live_rows, r.params.max_tokens - r.generated}), first_draft);
                 }
-                // The last rows of the pass belong to the forks. No request with a schema has them.
-                const size_t sampled_rows = std::min(fout.sampled.size(), static_cast<size_t>(live_rows));
+                // The last rows of the pass belong to the forks, and the cold shield keeps them. No request with a schema has them.
                 for (size_t b = static_cast<size_t>(total_verify_rows - fork_total_rows);
-                     engine->redraw_test && b < std::min(v_slots.size(), sampled_rows); ++b) {
+                     engine->redraw_test && b < std::min(v_slots.size(), fout.sampled.size()); ++b) {
                     dsc.test_rows.push_back({v_sps[b].seed, static_cast<int32_t>(b), v_slots[b], v_positions[b], v_sps[b].temperature});
                     dsc.test_want.push_back(&fout.sampled[b]);
                 }
