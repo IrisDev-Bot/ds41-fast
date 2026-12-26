@@ -16,6 +16,7 @@
 #include <new>
 #include <numeric>
 #include <random>
+#include <thread>
 
 namespace ds41::page_kinds {
 namespace {
@@ -121,7 +122,6 @@ struct Store {
     std::unique_ptr<sort_memory::SortedMemory> held; // from hold_free() to give_back_rest()
     int                                 from_held = 0; // allocations right after enough pages of one kind went back from there
     bool                                one_kind = false, declined = false; // what hold_free() has found
-    uint64_t                            keep_free_mib = 0u; // from hold_free() to give_back_rest(), for device_malloc()
 };
 // Never destroyed: at the end of the process the GPU may still read. In static memory, because take() must not throw.
 Store& store() noexcept {
@@ -308,9 +308,15 @@ Slab alloc(size_t bytes, const std::vector<Span>& spans, const LayerBytes& later
         s.slabs.push_back(std::move(slab)); // made() has reserved the room
     }
     out.lost = g_lost.load();
-    uint64_t     free_mib = 0u; // is there enough for the caller's cudaMalloc, which does not look?
+    // Is there enough for the caller's cudaMalloc, which does not look? What has just gone back is seen some seconds later.
+    uint64_t     free_mib = 0u;
     const size_t mib      = (bytes + sum(later)) >> 20;
-    out.full = out.p == nullptr && !(ds41::kv_vmm::read_proc_memavailable_mib_noalloc(free_mib) && free_mib >= keep_free_mib + mib);
+    const auto   full     = [&] { return !(ds41::kv_vmm::read_proc_memavailable_mib_noalloc(free_mib) && free_mib >= keep_free_mib + mib); };
+    out.full = out.p == nullptr && !out.lost && full();
+    for (int i = 0; i < 100 && out.full; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        out.full = full();
+    }
     if (out.full) std::fprintf(stderr, "[ds41_memory] rank=%d weights: %zu MiB do not fit, %llu MiB are free\n", rank, mib, static_cast<unsigned long long>(free_mib));
     return out;
 }
@@ -342,7 +348,6 @@ bool give_back_rest() noexcept {
     Store& s = store();
     const std::lock_guard<std::mutex> hold(s.lock);
     s.stock.reset();
-    s.keep_free_mib = 0u;
     if (s.held) (void)s.held->end();
     if (held_well(s)) s.held.reset();
     return !g_lost.load();
@@ -355,7 +360,6 @@ bool hold_free(uint64_t keep_free_mib, int rank) noexcept {
     s.from_held     = 0;
     s.one_kind      = false;
     s.declined      = false;
-    s.keep_free_mib = keep_free_mib;
     s.held.reset(new (std::nothrow) sort_memory::SortedMemory);
     if (!s.held) return true;
     using sort_memory::State;
@@ -373,14 +377,9 @@ bool device_malloc(void** p, size_t bytes) noexcept {
     Store& s = store();
     const std::lock_guard<std::mutex> hold(s.lock);
     if (g_lost.load()) return false;
-    const size_t held_mib = s.held ? s.held->held_bytes() >> 20 : 0u, mib = pages_for(bytes) * (kPageBytes >> 20);
-    // The caller has counted the memory before the sorting, and cudaMalloc does not look. Somebody else may have taken some.
-    uint64_t free_mib = 0u;
-    if (s.keep_free_mib != 0u && !(ds41::kv_vmm::read_proc_memavailable_mib_noalloc(free_mib) && free_mib + held_mib >= s.keep_free_mib + mib)) {
-        std::fprintf(stderr, "[ds41_memory] %zu MiB do not fit any more, %llu MiB are free and %zu held\n", mib, static_cast<unsigned long long>(free_mib), held_mib);
-        return false;
-    }
-    if (held_mib == 0u) return cudaMalloc(p, bytes) == cudaSuccess;
+    // No look at the free memory: the caller has counted it, as without sorting. About 1 GiB is still missing right after the
+    // sorting, with the driver and in the lists that the kernel keeps for each CPU.
+    if (!s.held || s.held->held_bytes() == 0u) return cudaMalloc(p, bytes) == cudaSuccess;
     const int         missed = s.held->not_exchanged();
     const cudaError_t e      = s.held->malloc(p, bytes);
     s.from_held += e == cudaSuccess && s.held->not_exchanged() == missed;
