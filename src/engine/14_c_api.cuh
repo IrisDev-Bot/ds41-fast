@@ -745,8 +745,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             ds41::runtime::EngramRuntimeProvider engram_prov = eng->engram_store.make_provider();
 
             std::string rt_err;
-            // Two nodes that pack their matrices at different speeds have not lost each other (5 s otherwise).
-            const bool packs = cfg->world_size == 2u && eng->tp4_weights.dense_store() != nullptr;
+            // Nodes that pack their matrices at different speeds have not lost each other (5 s otherwise).
+            const bool packs = eng->tp4_weights.dense_store() != nullptr;
             if (packs) eng->cluster.set_host_wait_ms(60000);
             const bool rt_ok = eng->tp4_runtime.init(&eng->tp4_weights, fcfg, comm_hooks, engram_prov, &rt_err);
             if (packs) eng->cluster.set_host_wait_ms(0);
