@@ -32,7 +32,10 @@ inline cudaError_t build(
     }
     uint8_t* block = nullptr;
     cudaError_t st = cudaMalloc(&block, Tables::bytes(rows, D_mk));
-    if (st != cudaSuccess) return st;
+    if (st != cudaSuccess) {
+        (void)cudaGetLastError(); // the caller goes on without these tables, nobody else shall find this error
+        return st;
+    }
     auto* sc = reinterpret_cast<float*>(block + static_cast<size_t>(rows) * D_mk);
     dvoc_gather_kernel<<<1024, 32, 0, stream>>>(reinterpret_cast<const uint4*>(mk_w), mk_sc, row_scale, row_ids, rows, D_mk / 16,
                                                 reinterpret_cast<uint4*>(block), sc, sc + rows);

@@ -835,6 +835,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     }
     const int V_draft   = small_vocab ? draft_vocab_.rows : V_local;
     last_draft_vocab_rows_ = V_draft;
+    count_draft_vocab(small_vocab);
     const int draft_off = small_vocab ? 0 : vocab_off; // the partial records count from 0, see RowMap
     const ds41::dspark_p17f::RowMap draft_rows{weights_->lmhead_g16().row_ids, vocab_off};
     const bool mtp2_prune_active =

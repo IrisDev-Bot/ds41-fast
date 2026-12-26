@@ -5181,12 +5181,13 @@ private:
                draft_vocab_follow_.small_ok(slot, anchor, kv_pool_.slot_reset_epoch(slot));
     }
     bool draft_vocab_small(const int32_t* slot_ids, const int32_t* tokens, const int32_t* anchor_positions,
-                           const ds41::SampleParams* sample_params, int B) noexcept;
+                           const ds41::SampleParams* sample_params, int B) const noexcept;
+    void count_draft_vocab(bool small) noexcept;
     int  last_draft_vocab_rows_ = 0;
     ds41::draft_vocab::Tables     draft_vocab_{};
     ds41::draft_vocab::Follow     draft_vocab_follow_;
     ds41::draft_vocab::Mode       draft_vocab_mode_ = ds41::draft_vocab::Mode::Off;
-    uint64_t draft_vocab_drafts_ = 0, draft_vocab_small_drafts_ = 0, draft_vocab_choices_ = 0; // DS41_DRAFT_VOCAB=2
+    struct { uint64_t drafts = 0, small = 0, choices = 0; } draft_vocab_count_;
     // Pass 20A Opt 1: L2-resident per-row symmetric INT8 Markov-256 head (~8.4 MB/rank)
     int8_t*          d_dspark_mk_i8_w_      = nullptr; // [V_local, D_mk]
     float*           d_dspark_mk_i8_sc_     = nullptr; // [V_local]
