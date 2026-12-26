@@ -1,7 +1,7 @@
 // Dense decode kernels on the packed (Z2B) weights against the raw FP8 kernels of the engine, with real matrices and
 // cold L2. One Spark holds every matrix whole, two Sparks half of it, which gives the shapes of both.
 //
-//   bench_packed_dense_gpu --weights dense8.bin [--copies 8] [--rows 1,2,3,4,6,12,16,17,...,56] [--sparks 1] [--reps 7] [--kinds wob,sw2,wqb,woa,chain]
+//   bench_packed_dense_gpu --weights dense8.bin [--copies 8] [--rows 1,2,3,4,6,12,16,17,...,56] [--sparks 1] [--reps 7] [--kinds wob,sw2,wqb,woa,chain,unpack]
 //
 // dense8.bin holds, layer after layer, wq_b, wo_a, wo_b and shared W2, weights then scales, in the shape of one Spark.
 // Every arm must give the bytes of the raw kernel, for every copy, with and without PDL. A chain is the four matrices of
@@ -23,6 +23,38 @@
 
 #define GPU(...) do { const cudaError_t e_ = (__VA_ARGS__); if (e_ != cudaSuccess) { \
     std::fprintf(stderr, "line %d: %s\n", __LINE__, cudaGetErrorString(e_)); std::exit(2); } } while (0)
+
+namespace ds41::z2b {
+// The boot-time verifier with a store in place of the comparison: packed weights back to raw FP8. The scales of the
+// packed form are the raw ones already.
+__global__ __launch_bounds__(128) void bench_unpack_kernel(Z2bView W, uint8_t* __restrict__ out) {
+    __shared__ uint32_t sm_ring[kGroupsPerRowTile][kRingWords];
+    const uint32_t warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u, g = lane >> 2u, t = lane & 3u;
+    const uint32_t r8 = blockIdx.x, P = W.K >> 6u, grp = r8 * kGroupsPerRowTile + warp;
+    const uint64_t pol = ptx::evict_first_pol();
+    uint32_t p0 = 0u, p1 = 0u;
+    group_panels(P, warp, p0, p1);
+    if (p0 >= p1) return;
+    const uint32_t* rpan = W.panels + static_cast<size_t>(r8) * P * kPanelWords;
+    dev::RingEscReader es;
+    es.begin(sm_ring[warp], W.esc, __ldg(W.boff + grp), __ldg(W.boff + grp + 1u), lane, pol);
+    uint32_t cur = 0u;
+    uint8_t* const row = out + static_cast<size_t>(r8 * 8u + g) * W.K + 4u * t;
+    const auto put = [&](uint32_t q, const Words4& w) {
+        *reinterpret_cast<uint32_t*>(row + q * 64u) = w.x;       *reinterpret_cast<uint32_t*>(row + q * 64u + 16u) = w.y;
+        *reinterpret_cast<uint32_t*>(row + q * 64u + 32u) = w.z; *reinterpret_cast<uint32_t*>(row + q * 64u + 48u) = w.w;
+    };
+    for (uint32_t p = p0; p < p1; p += 2u) {
+        dev::PanelPairRegs pr;
+        pr.template load<true>(rpan, p, p1, P, lane, pol);
+        const bool v1 = p + 1u < p1;
+        Words4 w0, w1;
+        pr.decode(es, cur, v1, W.t0, lane, pol, w0, w1);
+        put(p, w0);
+        if (v1) put(p + 1u, w1);
+    }
+}
+} // namespace ds41::z2b
 
 namespace {
 using namespace ds41;
@@ -187,6 +219,20 @@ cudaError_t tide4(const uint8_t* a, const uint8_t* sa, const z2b::Z2bView& w, fl
     return pdl ? go(std::integral_constant<int, 16>{}, std::true_type{}) : go(std::integral_constant<int, 16>{}, std::false_type{});
 }
 
+// The same kernel with RoPE for wq_b, with room for more escape words than the 640 of the shipped launcher.
+template <uint32_t CAP, int OCC>
+cudaError_t rope4(const uint8_t* a, const uint8_t* sa, const z2b::Z2bView& w, BF* out, int m, const int32_t* pos, const float* freq, bool pdl) {
+    if (m > 16 || w.max_rowtile_words > CAP) return cudaErrorNotSupported;
+    const auto go = [&](auto mt, auto p) {
+        constexpr int MT = decltype(mt)::value; constexpr bool P = decltype(p)::value;
+        return z2b::ptx::launch_pdl_if(P, dim3(w.N / 32), dim3(128), 0u, s,
+            z2b::z2b_mxfp8_decode_tide_sma_kernel<true, 4, MT, CAP, OCC, false, 1, kHeadDim, P>,
+            a, sa, w, static_cast<void*>(out), uint32_t(m), w.N, w.K, 0u, w.N, 0u, pos, freq, static_cast<uint32_t*>(nullptr), static_cast<uint32_t*>(nullptr), kNoSink);
+    };
+    if (m <= 8) return pdl ? go(std::integral_constant<int, 8>{}, std::true_type{}) : go(std::integral_constant<int, 8>{}, std::false_type{});
+    return pdl ? go(std::integral_constant<int, 16>{}, std::true_type{}) : go(std::integral_constant<int, 16>{}, std::false_type{});
+}
+
 // One warp per CTA, the escape words of the tile at once.
 cudaError_t bulk1(const uint8_t* a, const uint8_t* sa, const z2b::Z2bView& w, float* out, int m, bool pdl) {
     if (w.max_rowtile_words > z2b::kBulkRowTileHugeWords || m > 48) return cudaErrorNotSupported;
@@ -212,7 +258,7 @@ std::vector<int> ints(const char* a) { std::vector<int> v; for (const char* p = 
 } // namespace
 
 int main(int argc, char** argv) {
-    const char* file = nullptr; int copies = 8, reps = 7; std::vector<int> ms{1, 2, 3, 4, 5, 6, 8, 12, 16, 17, 24, 32, 33, 48, 49, 56}, sparks{1}; std::string kinds = "wob,sw2,wqb,woa,chain";
+    const char* file = nullptr; int copies = 8, reps = 7; std::vector<int> ms{1, 2, 3, 4, 5, 6, 8, 12, 16, 17, 24, 32, 33, 48, 49, 56}, sparks{1}; std::string kinds = "wob,sw2,wqb,woa,chain,unpack";
     for (int i = 1; i + 1 < argc; i += 2) {
         const std::string o = argv[i];
         if (o == "--weights") file = argv[i + 1]; else if (o == "--copies") copies = std::atoi(argv[i + 1]); else if (o == "--rows") ms = ints(argv[i + 1]);
@@ -247,6 +293,7 @@ int main(int argc, char** argv) {
         Part pq("wq_b", qb, nq, Q), pa("wo_a", oa, grp * OR, GK), pb("wo_b", ob, H, kb), p2("shared W2", w2, H, ks);
         const auto raw_q = [&](int c, int m, bool p) { return df::launch_wq_b_rope_p12(aq.p, saq.p, qb.W(c), qb.S(c), oq.p, m, nq, Q, 0, pos.p, freq.p, s, pdl_of(m, p)); };
         const auto z_q   = [&](int c, int m, bool p) { return z2b::launch_z2b_rope_bf16_decode<kHeadDim>(aq.p, saq.p, pq.z[c].view, oq.p, m, pos.p, freq.p, p, true, s); };
+        const auto q_best = [&](int c, int m, bool p) { const cudaError_t e = z_q(c, m, p); return refused(e) ? rope4<1280u, 4>(aq.p, saq.p, pq.z[c].view, oq.p, m, pos.p, freq.p, p) : e; };
         const auto raw_a = [&](int c, int m, bool p) { return df::launch_wo_a_fp8_p12(ao.p, sao.p, oa.W(c), oa.S(c), om.p, som.p, m, OR, GK, grp, 0, s, pdl_of(m, p)); };
         const auto z_a   = [&](int c, int m, bool p) { return z2b::launch_z2b_wo_a_fp8_decode(ao.p, sao.p, pa.z[c].view, scratch.p, ctr.p, om.p, som.p, m, OR, grp, p, s); };
         const auto raw_b = [&](int c, int m, bool p) { return df::launch_wo_b_p12(ab.p, sab.p, ob.W(c), ob.S(c), fb.p, m, H, kb, 0, 8 * OR, s, pdl_of(m, p)); };
@@ -262,7 +309,7 @@ int main(int argc, char** argv) {
         const auto mb = [](double r, double c) { return r * c * (1 + 1. / 1024) / 1e6; };
         if (want("wob")) suite("wo_b" + on, {{"raw", raw_b}, {"packed, as shipped", z_b}, {"packed, bulk or shipped", b_best}, {"packed, tide 4 warps", b_tide}}, outb, mb(H, kb), copies, ms, reps);
         if (want("sw2")) suite("shared W2" + on, {{"raw", raw_2}, {"packed, as shipped", z_2}, {"packed, linear", l_2}, {"packed, tide 4 warps", t_2}}, out2, mb(H, ks), copies, ms, reps);
-        if (want("wqb")) suite("wq_b with RoPE" + on, {{"raw", raw_q}, {"packed", z_q}}, outq, mb(nq, Q), copies, ms, reps);
+        if (want("wqb")) suite("wq_b with RoPE" + on, {{"raw", raw_q}, {"packed, as shipped", z_q}, {"packed, repaired", q_best}}, outq, mb(nq, Q), copies, ms, reps);
         if (want("woa")) suite("wo_a with FP8 output" + on, {{"raw", raw_a}, {"packed", z_a}}, outa, mb(grp * OR, GK), copies, ms, reps);
         if (want("chain")) {
             const auto one = [](auto f, auto raw, int c, int m, bool p) { const cudaError_t e = f(c, m, p); return refused(e) ? raw(c, m, p) : e; };
@@ -273,9 +320,29 @@ int main(int argc, char** argv) {
                 return one(t, raw_2, c, m, p); }; };
             std::vector<Out> all; for (auto* o : {&outq, &outa, &outb, &out2}) all.insert(all.end(), o->begin(), o->end());
             suite("all four" + on, {{"raw", chain(raw_q, raw_a, raw_b, raw_2)}, {"wo_b as shipped", chain(raw_q, raw_a, z_b, raw_2)}, {"wo_b and wo_a", chain(raw_q, z_a, b_best, raw_2)},
-                {"all, shipped kernels", chain(z_q, z_a, z_b, z_2)}, {"all, repaired", chain(z_q, z_a, b_best, l_2)}},
+                {"all, shipped kernels", chain(z_q, z_a, z_b, z_2)}, {"all, repaired", chain(q_best, z_a, b_best, l_2)}},
                 all, mb(nq, Q) + mb(grp * OR, GK) + mb(H, kb) + mb(H, ks), copies, ms, reps);
         }
+    }
+    if (want("unpack")) { // a prefill pass unpacks every layer into the same buffer before the raw kernels read it
+        Part pq("wq_b", qb, qb.rows, qb.cols), pa("wo_a", oa, oa.rows, oa.cols), pb("wo_b", ob, ob.rows, ob.cols), p2("shared W2", w2, w2.rows, w2.cols);
+        struct Item { Part* part; const Matrix* raw; size_t at; } items[] = {{&pq, &qb, 0}, {&pa, &oa, qb.wb()}, {&pb, &ob, qb.wb() + oa.wb()}, {&p2, &w2, qb.wb() + oa.wb() + ob.wb()}};
+        const size_t total = qb.wb() + oa.wb() + ob.wb() + w2.wb();
+        Buf<uint8_t> lent(total);
+        const auto layer = [&](int c) { for (auto& i : items) { z2b::bench_unpack_kernel<<<i.part->rows / 8, 128, 0, s>>>(i.part->z[c].view, lent.p + i.at); GPU(cudaGetLastError()); } };
+        Bytes got(total);
+        for (int c = 0; c < copies; ++c) {
+            GPU(cudaMemsetAsync(lent.p, 0xa5, total, s)); layer(c); GPU(cudaStreamSynchronize(s)); GPU(cudaMemcpy(got.data(), lent.p, total, cudaMemcpyDeviceToHost));
+            for (auto& i : items) if (std::memcmp(got.data() + i.at, i.raw->hw.data() + i.raw->wb() * c, i.raw->wb())) { ++bad; std::printf("[FAIL] unpacked bytes differ, copy %d\n", c); }
+        }
+        cudaEvent_t t0, t1; GPU(cudaEventCreate(&t0)); GPU(cudaEventCreate(&t1));
+        std::vector<double> t;
+        for (int r = -2; r < reps; ++r) {
+            hold<<<1, 1, 0, s>>>(100000ull);
+            GPU(cudaEventRecord(t0, s)); for (int l = 0; l < Layers; ++l) layer(l % copies); GPU(cudaEventRecord(t1, s)); GPU(cudaEventSynchronize(t1));
+            float f; GPU(cudaEventElapsedTime(&f, t0, t1)); if (r >= 0) t.push_back(f);
+        }
+        std::printf("\nunpack all four matrices of 40 layers: %.2f ms per pass, %.0f us per layer of %.1f MB raw\n", median(t), median(t) * 1000. / Layers, total / 1e6);
     }
     std::puts(bad ? "FAIL: bytes differ" : "PASS: every arm gives the bytes of the raw kernels");
     return bad ? 1 : 0;
