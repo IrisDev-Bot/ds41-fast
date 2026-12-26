@@ -247,7 +247,7 @@ void build(Pages& slab, const std::vector<int>& layer, const LayerBytes& later, 
         at.push_back(p);
         seen[static_cast<size_t>(layer[p])] |= kind[page];
     }
-    take_cold(slab, layer, keep_free_mib, at); // first, so that little of the unsorted memory is left for the blocks
+    if (blocks != 0u) take_cold(slab, layer, keep_free_mib, at); // first, so that little of the unsorted memory is left for the blocks
     const size_t          other = take_blocks(slab, layer, *pool, piles, keep_free_mib, at);
     std::array<size_t, 3> keep{};
     for (int l = 0; l < kLayers; ++l) keep[piles.kind_for(l)] += later[static_cast<size_t>(l)];
@@ -257,6 +257,7 @@ void build(Pages& slab, const std::vector<int>& layer, const LayerBytes& later, 
         for (; piles.page[k].size() > stay; piles.page[k].pop_back()) need(pool->give_back(piles.page[k].back()), "no way back");
         stock += piles.page[k].size();
     }
+    if (blocks == 0u) take_cold(slab, layer, keep_free_mib, at);
     need(slab.map(at), "no mapping");
     uint64_t   after = 0u;
     const bool known = ds41::kv_vmm::read_proc_memavailable_mib_noalloc(after); // only for the log

@@ -269,14 +269,19 @@ int main() {
         go(q != nullptr, "slab with experts");
         check_bytes(q, 40u * kLayer, d_wrong);
         std::this_thread::sleep_for(std::chrono::seconds(10)); // the driver still cleans what went back
-        const auto page_of = [&](int l, size_t at) { return pages_of(q, (static_cast<size_t>(l) * kLayer + at) / pk::kPageBytes + 1u, 64u); };
+        const auto some = [&](int l, size_t from, size_t bytes) { // 64 whole pages, spread over this part of a layer
+            std::vector<const uint8_t*> v;
+            const size_t first = (static_cast<size_t>(l) * kLayer + from) / pk::kPageBytes + 1u, n = bytes / pk::kPageBytes - 1u;
+            for (size_t i = 0; i < 64u; ++i) v.push_back(static_cast<const uint8_t*>(q) + (first + i * n / 64u) * pk::kPageBytes);
+            return v;
+        };
         int mixed = 0;
         for (int l = 0; l < 40; ++l) { // half of the pages from the weights, half from the experts
-            const double v = set_speed(both(page_of(l, 0u), page_of(l, kHot + kExperts / 2u)));
+            const double v = set_speed(both(some(l, 0u, kHot), some(l, kHot, kExperts)));
             std::printf("%s%.1f", l == 0 ? "weights with the experts of each layer, GB/s: " : l % 20 == 0 ? "\n  " : " ", v);
             mixed += v < 245.0;
         }
-        const double wrong = set_speed(both(page_of(0, 0u), page_of(39, kHot + kExperts / 2u)));
+        const double wrong = set_speed(both(some(0, 0u, kHot), some(39, kHot, kExperts)));
         std::printf("\n%d layers have both kinds, weights of the first with the experts of the last layer: %.1f GB/s\n", mixed, wrong);
         CHECK(one_kind || (mixed <= 2 && wrong < 245.0)); // the one at the border, and other free memory may get into the first piece
         pk::release(q);
