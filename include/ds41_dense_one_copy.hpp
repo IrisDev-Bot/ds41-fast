@@ -134,6 +134,12 @@ inline Id id_of(std::string_view name) noexcept {
 }
 inline Id id_of(const pack::TensorEntry& e) noexcept { return id_of(std::string_view(e.name, strnlen(e.name, sizeof(e.name)))); }
 
+// MemAvailable was `before` in front of the packing and is `after` behind it, all in MiB. How much of the `freed` memory does
+// it not show yet? `used`: what the packing has taken.
+constexpr uint64_t unseen_mib(uint64_t before, uint64_t freed, uint64_t used, uint64_t after) noexcept {
+    return before != 0u && after != 0u && before + freed > used + after ? std::min(before + freed - used - after, freed) : 0u;
+}
+
 // Free memory in the lists that the kernel keeps for each CPU. The next allocation can have it, but MemAvailable leaves it
 // out. After the packing that is up to 770 MiB, and it takes minutes until the lists are short again.
 inline uint64_t cpu_list_mib(const char* zoneinfo = "/proc/zoneinfo") noexcept {

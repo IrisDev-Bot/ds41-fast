@@ -3,6 +3,8 @@
 #error "src/runtime/21b_dense_one_copy.cuh must only be included from src/ds41_tp4_runtime.cu"
 #endif
 
+static uint64_t read_host_mem_available_mib_cqsp64() noexcept; // 22_init_lifecycle.cuh
+
 struct Ds41Tp4Runtime::DenseOneCopy {
     ds41::dense_one::HostStore* store = nullptr;
     ds41::dense_one::Unpacker   gpu;
@@ -10,7 +12,7 @@ struct Ds41Tp4Runtime::DenseOneCopy {
     std::vector<void*>          raw;          // and their memory
     uint64_t in_decode  = 0u;
     uint64_t lists_mib  = 0u; // cpu_list_mib() before the packing
-    uint64_t freed_mib  = 0u; // host memory of the raw matrices
+    uint64_t unseen_mib = 0u; // freed, and not in MemAvailable right after the packing
 
     ~DenseOneCopy() {
         if (store) show_all(false);
@@ -94,12 +96,11 @@ bool Ds41Tp4Runtime::dense_complete(std::string* err_out) const {
     return true;
 }
 
-// What the packing has given back and MemAvailable does not show yet: the growth of the kernel's lists, at most what was
-// freed. Each node adds its own number before the nodes agree on the smallest count of slots.
+// What the packing has given back and MemAvailable does not show yet: at most the growth of the kernel's lists. Each node adds its own number before the nodes agree on the smallest count of slots.
 uint64_t Ds41Tp4Runtime::dense_free_mib() const noexcept {
     if (!dense_one_ || dense_one_->lists_mib == 0u) return 0u;
     const uint64_t now = ds41::dense_one::cpu_list_mib();
-    const uint64_t mib = std::min(now > dense_one_->lists_mib ? now - dense_one_->lists_mib : 0u, dense_one_->freed_mib);
+    const uint64_t mib = std::min(now > dense_one_->lists_mib ? now - dense_one_->lists_mib : 0u, dense_one_->unseen_mib);
     std::fprintf(stderr, "[ds41_dense] rank=%d %llu MiB more are free than MemAvailable says\n", weights_->rank(), static_cast<unsigned long long>(mib));
     return mib;
 }
@@ -126,6 +127,7 @@ bool Ds41Tp4Runtime::init_dense_one_copy(std::string* err_out) {
         dense_one_.reset();
         return true;
     }
+    const uint64_t before_mib = read_host_mem_available_mib_cqsp64();
     if (!check_cuda(d.gpu.init(layout), "dense buffer", err_out)) return false;
 
     d.lists_mib = one::cpu_list_mib();
@@ -147,10 +149,11 @@ bool Ds41Tp4Runtime::init_dense_one_copy(std::string* err_out) {
 
     uint64_t left = 0u;
     if (!check_cuda(one::place_rest(*d.store, d.gpu, d.raw, d.raw_ids, left), "dense raw", err_out)) return false;
-    d.freed_mib = (packer.raw_bytes + left) >> 20;
 #ifdef __GLIBC__
     (void)::malloc_trim(0u); // the encoder's memory
 #endif
+    d.unseen_mib = one::unseen_mib(before_mib, packer.raw_bytes >> 20, (std::max<uint64_t>(stats.z2b_bytes_total, d.gpu.blobs.bytes()) + d.gpu.bytes()) >> 20,
+                                   read_host_mem_available_mib_cqsp64());
     constexpr double kMiB = 1048576.0;
     std::fprintf(stderr, "[ds41_dense] rank=%d one copy: %u matrices of %.1f MiB packed into %.1f MiB, every byte checked, %.1f MiB stay raw, "
                  "buffer %.1f MiB, %.2f s (%.2f s packing)\n", weights_->rank(), packer.matrices, static_cast<double>(packer.raw_bytes) / kMiB,

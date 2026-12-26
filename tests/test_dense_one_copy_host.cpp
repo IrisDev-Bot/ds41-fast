@@ -73,6 +73,11 @@ void test_cpu_lists() {
     CHECK(one::cpu_list_mib(path.c_str()) == 1536u * static_cast<uint64_t>(::sysconf(_SC_PAGESIZE)) >> 20);
     (void)::unlink(path.c_str());
     CHECK(one::cpu_list_mib(path.c_str()) == 0u);
+    // 4930 MiB freed, 4533 taken: 397 more are free. MemAvailable shows 300 less than before, so 697 are missing in it.
+    static_assert(one::unseen_mib(100000u, 4930u, 4533u, 99700u) == 697u);
+    static_assert(one::unseen_mib(100000u, 4930u, 4533u, 100500u) == 0u); // it shows more than that, from somebody else
+    static_assert(one::unseen_mib(0u, 4930u, 4533u, 100u) == 0u && one::unseen_mib(100000u, 4930u, 4533u, 0u) == 0u); // not read
+    static_assert(one::unseen_mib(100000u, 30u, 20u, 50000u) == 30u); // somebody else took memory: not more than was freed
 }
 
 struct FakeSink final : pk::ExternalTensorSink {
