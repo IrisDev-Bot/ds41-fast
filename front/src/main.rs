@@ -1462,18 +1462,22 @@ fn json_bool_or(root: &JsonVal, key: &str, default: bool) -> bool {
     root.get(key).and_then(JsonVal::as_bool).unwrap_or(default)
 }
 
-/// Whether the request leaves thinking on. Off: `enable_thinking` or `thinking` is false, `thinking` is
-/// {"type": "disabled"}, or `chat_template_kwargs` says one of these or `thinking_mode: "chat"`.
 fn thinking_allowed(root: &JsonVal) -> bool {
-    let allows = |fields: &JsonVal| {
-        json_bool_or(fields, "enable_thinking", true)
-            && json_bool_or(fields, "thinking", true)
-            && fields.get("thinking").and_then(|t| t.get("type")).and_then(JsonVal::as_str) != Some("disabled")
-    };
-    allows(root)
+    json_bool_or(root, "enable_thinking", true)
+        && json_bool_or(root, "thinking", true)
         && root.get("chat_template_kwargs").is_none_or(|kwargs| {
-            allows(kwargs) && kwargs.get("thinking_mode").and_then(JsonVal::as_str) != Some("chat")
+            json_bool_or(kwargs, "enable_thinking", true)
+                && json_bool_or(kwargs, "thinking", true)
         })
+}
+
+/// The other ways to turn thinking off in chat completions: `thinking: {"type": "disabled"}`, at the top level or
+/// in `chat_template_kwargs`, and `thinking_mode: "chat"` in the latter.
+fn thinking_disabled(root: &JsonVal) -> bool {
+    let is = |v: Option<&JsonVal>, text: &str| v.and_then(JsonVal::as_str) == Some(text);
+    let disabled = |fields: &JsonVal| is(fields.get("thinking").and_then(|t| t.get("type")), "disabled");
+    disabled(root)
+        || root.get("chat_template_kwargs").is_some_and(|k| disabled(k) || is(k.get("thinking_mode"), "chat"))
 }
 
 fn parse_seed(value: &str) -> Option<u64> {
@@ -1593,7 +1597,7 @@ fn parse_chat_req_params(root: &JsonVal, req_id: u64) -> Result<ffi::Ds41ReqPara
         Some("max") => 100,
         _ => integer("reasoning_effort", 75, 0, 100)?,
     };
-    let reasoning_effort = if thinking_allowed(root) { reasoning_effort } else { 0 };
+    let reasoning_effort = if thinking_allowed(root) && !thinking_disabled(root) { reasoning_effort } else { 0 };
     Ok(ffi::Ds41ReqParams {
         request_id: req_id,
         seed,
@@ -11608,6 +11612,15 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             let p = parse_chat_req_params(&parse_json(&format!("{{{fields}}}")).unwrap(), 611).unwrap();
             assert_eq!(p.thinking_mode != 0, on, "{fields}");
             assert_eq!(p.reasoning_effort > 0, on, "{fields}");
+        }
+        // /v1/messages goes by its own `thinking` field; of the others only the booleans count there, as before
+        for (kwargs, expected) in [
+            (r#"{"thinking_mode":"chat"}"#, (true, 100)),
+            (r#"{"thinking":{"type":"disabled"}}"#, (true, 100)),
+            (r#"{"enable_thinking":false}"#, (false, 0)),
+        ] {
+            let body = format!(r#"{{"thinking":{{"type":"adaptive"}},"output_config":{{"effort":"max"}},"chat_template_kwargs":{kwargs}}}"#);
+            assert_eq!(anthropic_thinking_config(&parse_json(&body).unwrap()), expected, "{kwargs}");
         }
 
         // 6. Literal <｜deepseek_image｜> in text no longer errors, and empty billing-header block dropped cleanly

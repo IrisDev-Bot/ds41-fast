@@ -14,7 +14,7 @@ Measured at 2,200&nbsp;MHz, each change alone, so do not add them up. All are on
 - **Better reads from the SSD (`DS41_OFFLOAD_ALIGNED_READS`):** a step takes 1.5% less time on prose, 3% on code and with four chats. Two Sparks: about 0.7% on prose and 0.9% on code.
 - **Better plan for drafts (`DS41_SAMPLED_STREAM_PLAN`):** prose +2.0% with a temperature above 0. Two Sparks: +1.5%.
 - **Work that starts earlier (`DS41_ATTN_L2PF_LATE_JOIN`, `DS41_OFFLOAD_ROUTER_PRED_FIRST`):** 1.0% and 0.6% less time per step on prose.
-- **Lighter drafts (`DS41_DRAFT_VOCAB`):** English prose takes about 1% less time per step on one and two Sparks; text in other scripts drafts as before.
+- **Lighter drafts (`DS41_DRAFT_VOCAB`):** English prose takes about 1% less time per step on one and two Sparks.
 
 **Two Sparks**
 
