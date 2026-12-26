@@ -81,7 +81,7 @@ public:
         prop.location.id = dev;
         if (cuMemGetAllocationGranularity(&least, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS || least != page_sort::kPageBytes) return no();
         handles_.reserve(most);
-        if (cuMemAddressReserve(&base_, most * page_sort::kPageBytes, 0, 0, 0) != CUDA_SUCCESS) return no();
+        if (cuMemAddressReserve(&base_, most * page_sort::kPageBytes, page_sort::kPageBytes, 0, 0) != CUDA_SUCCESS) return no();
         reserved_ = most * page_sort::kPageBytes;
         while (handles_.size() < most) {
             if (handles_.size() % kLookEvery == 0) { // with access given first: page and access tables cost 3 % on top
