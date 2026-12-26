@@ -363,7 +363,7 @@ A prompt that would end in a short chunk is cut into even ones, for example 24K 
 
 Two Sparks · `DS41_PREFILL_LONG_ROWS=18432` · on
 
-Every chunk of a prompt reads the experts again. If chunks of up to 18,432 instead of 16,384 tokens save a chunk, a prompt that runs alone takes them, for example 17K + 17K for 34K tokens instead of three chunks. Same output bits. Measured at 2,200&nbsp;MHz, seconds to the first token:
+Every chunk of a prompt reads the experts again. If up to three chunks of up to 18,432 instead of 16,384 tokens at the end of a prompt save a chunk, a prompt that runs alone takes them, for example 16K + 18K for 34K tokens instead of three chunks. Same output bits. Measured at 2,200&nbsp;MHz, seconds to the first token:
 
 | New tokens | `0` | `18432` | |
 | ---: | ---: | ---: | ---: |
@@ -371,7 +371,7 @@ Every chunk of a prompt reads the experts again. If chunks of up to 18,432 inste
 | 32,000 | 5.36 | 5.37 | same |
 | 36,500 | 6.35 | 5.79 | -9% |
 
-Two starts each, new prompts. Lengths that need as many chunks as before do not change, for example 13K, 32K, 65K and 130K. Longer prompts gain less, because one chunk is a smaller part of them.
+Two starts each, new prompts; `0` is off. Measured before the longer chunks moved to the end of the prompt; these three lengths are cut as before. Lengths that need as many chunks as before do not change, for example 13K, 32K, 65K and 130K. Longer prompts gain less, because one chunk is a smaller part of them.
 
 The cost: a request that arrives while such a chunk runs waits for its end, on average over all moments up to 0.3&nbsp;s longer than before. As soon as another request is there, the next chunk has the usual size again. The larger buffers take the place of about 50 of 10,965 experts per Spark. Answers did not get measurably slower: prose +0.2%, code +0.1%, and two starts with the same setting differ by up to 0.4%.
 

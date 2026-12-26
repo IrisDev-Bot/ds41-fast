@@ -254,7 +254,7 @@ public:
     const Packed& matrix(int layer, int kind) const noexcept { return packed[static_cast<size_t>(layer)][static_cast<size_t>(kind)]; }
 
     // Unpacks one part of `layer` on `stream`, unless it is there. The caller launches its kernels on the same stream and
-    // then calls launched().
+    // then calls launched(). Or it launches nothing, and a later need() finds the layer unpacked.
     cudaError_t need(int layer, int group, cudaStream_t stream) {
         Part&                   p   = parts_[static_cast<size_t>(group)];
         cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;

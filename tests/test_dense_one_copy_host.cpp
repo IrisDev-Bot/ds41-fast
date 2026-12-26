@@ -288,6 +288,10 @@ void test_order() {
         o.end(&tag[0], false);
     }
     CHECK(n == 1 && o.held() == 4 && o.begin(5, &tag[0], false).unpack);
+    // Layer 5 is unpacked early and unread. Another stream waits for that, whether it reads layer 5 or unpacks another one.
+    one::BufferOwner p = o;
+    const auto       same = o.begin(5, &tag[1], false), other = p.begin(6, &tag[1], false);
+    CHECK(same.wait_unpack && !same.unpack && !same.wait_readers && other.wait_unpack && other.unpack && !other.wait_readers);
 }
 
 } // namespace

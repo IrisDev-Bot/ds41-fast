@@ -11,6 +11,7 @@
 #endif
 #include "ds41_prefill_paired_32k.hpp"
 #include "ds41_prefill_slice.hpp"
+#include "ds41_prefix_resume.hpp"
 #include "ds41_sched.hpp"
 
 #include <algorithm>
@@ -517,33 +518,65 @@ static void test_even_chunks() {
     CHECK(ds41::prefill_even_rows(nullptr, 2, /*full_only=*/true) == 0 && ds41::prefill_even_rows("10240", 2, true) == 0);
 }
 
-// DS41_PREFILL_LONG_ROWS: a longer chunk is only taken if that makes one chunk less, all others stay as they are.
+// DS41_PREFILL_LONG_ROWS: the last one to three chunks are longer if that makes one chunk less, all others stay as they are.
 static void test_long_chunks() {
-    constexpr int32_t C = 16384, L = ds41::kLongChunkRows, kEven = ds41::kPrefillEvenRowsTp2;
+    constexpr int32_t C = 16384, L = ds41::kLongChunkRows, kEven = ds41::kPrefillEvenRowsTp2, kMore = L - C;
     const ds41::ChunkRule today{kEven}, rule{kEven, L};
+    const auto cut = [&](int32_t left, const ds41::ChunkRule& r) {
+        std::vector<int32_t> rows;
+        for (; left > 0; left -= rows.back()) rows.push_back(ds41::next_long_chunk(left, C, r));
+        return rows;
+    };
     int64_t saved = 0;
-    for (int32_t total = 1; total <= 327680; total += total < 70000 ? 1 : 37) {
-        const int32_t n = (total + C - 1) / C, fewer = (total + L - 1) / L;
-        int32_t count = 0;
-        for (int32_t left = total; left > 0; ++count) {
-            const int32_t rows = ds41::next_long_chunk(left, C, rule);
-            CHECK(rows > 0 && rows <= L && rows <= left && (rows == left || rows % 128 == 0));
-            if (fewer == n) {
-                CHECK(rows == ds41::next_long_chunk(left, C, today));
-            } else {
-                CHECK(count > 0 || rows > C); // the first one is longer than a full one
-            }
+    for (int32_t total = 1; total <= 327680; total += total < 90000 ? 1 : 37) {
+        const int32_t n = (total + C - 1) / C, rest = total - (n - 1) * C, last = (rest + kMore - 1) / kMore;
+        const bool fewer = n > 1 && last <= std::min(n - 1, 3);
+        const auto rows = cut(total, rule);
+        const auto count = static_cast<int32_t>(rows.size());
+        CHECK(count == n - (fewer ? 1 : 0));
+        if (!fewer) CHECK(rows == cut(total, today));
+        int32_t left = total;
+        for (int32_t i = 0; i < count; ++i) {
+            const int32_t m = rows[static_cast<size_t>(i)];
+            CHECK(m > 0 && m <= L && m <= left && (m == left || m % 128 == 0));
+            if (fewer) CHECK(i < count - last ? m == C : m > C); // so all chunks before the longer ones start on the grid
+            if (fewer && i >= count - last) CHECK(m <= rows[static_cast<size_t>(count - last)]);
             ds41::PrefillQueueItem item{7, left, total};
             item.chunks = rule;
             const auto plan = ds41::plan_interleaved_prefill({item}, C, 512, 4);
-            CHECK(plan.size() == 1u && (plan[0].is_short || plan[0].chunk_tokens == rows));
-            left -= rows;
+            CHECK(plan.size() == 1u && (plan[0].is_short || plan[0].chunk_tokens == m));
+            left -= m;
         }
-        CHECK(count == fewer);
-        saved += n - fewer;
+        saved += n - count;
     }
     CHECK(saved > 0);
-    CHECK(ds41::next_long_chunk(17000, C, rule) == 17000 && ds41::next_long_chunk(34000, C, rule) == 17024);
+    using Rows = std::vector<int32_t>;
+    const auto full_then = [&](size_t n, Rows end) { Rows r(n, C); r.insert(r.end(), end.begin(), end.end()); return r; };
+    // The lengths of the prefill benchmark: a rest of a few rows goes into the last chunk.
+    CHECK(cut(16405, rule) == Rows{16405} && cut(32786, rule) == full_then(1, {16402}) && cut(65556, rule) == full_then(3, {16404}));
+    CHECK(cut(131092, rule) == full_then(7, {16404}) && cut(262161, rule) == full_then(15, {16401}));
+    // Real prompts: 33K, 34K, 36.5K, 50.5K, 70K and one of 256K with a longer rest.
+    CHECK(cut(32996, rule) == full_then(1, {16612}) && cut(34000, rule) == full_then(1, {17616}));
+    CHECK(cut(36507, rule) == (Rows{18304, 18203}) && cut(50506, rule) == full_then(2, {17738}));
+    CHECK(cut(70001, rule) == full_then(1, {17920, 17920, 17777}) && cut(267144, rule) == full_then(13, {18176, 18048, 17928}));
+    // Behind a cached beginning only the rows that are left count: 70,000 tokens, of which 32,768 or 33,000 are there.
+    CHECK(cut(70000 - 32768, rule) == cut(37232, today) && cut(70000 - 33000, rule) == cut(37000, today));
+    CHECK(cut(70000 - 33280, rule) == (Rows{18432, 18288}) && cut(131092 - 16384, rule) == full_then(6, {16404}));
+    CHECK(cut(131092 - 20000, rule) == cut(111092, today)); // 6 x 16,384 + 12,788: nothing to save
+    // Behind a checkpoint the server cuts the first chunk to what checkpoint_gate() allows, and the rule sees the rest.
+    const auto behind = [&](int32_t prompt, int32_t cached) {
+        namespace pr = ds41::prefix_resume;
+        pr::Provenance made;
+        made.relaxed_end = cached;
+        const auto gate = pr::checkpoint_gate(0, cached, prompt, C, made, pr::with_class_min({}, 1025)); // DS41_PREFIX_CLASS_MIN_M as shipped
+        CHECK(gate.allowed() && gate.first_chunk > 0);
+        Rows r{std::min(gate.first_chunk, ds41::next_long_chunk(prompt - cached, C, rule))};
+        const auto rest = cut(prompt - cached - r[0], rule);
+        r.insert(r.end(), rest.begin(), rest.end());
+        return r;
+    };
+    CHECK(behind(70000, 33280) == (Rows{3952, 16384, 16384}));
+    CHECK(behind(100353, 34816) == (Rows{13108, 16384, 18048, 17997})); // the last two take the rest in
     for (const char* unset : {static_cast<const char*>(nullptr), ""}) CHECK(ds41::prefill_long_rows(unset, 2, C) == L && ds41::prefill_long_rows(unset, 2, 8192) == 0);
     for (const char* off : {"0", "16384", "-1", "9000"}) CHECK(ds41::prefill_long_rows(off, 2, C) == 0);
     CHECK(ds41::prefill_long_rows("1", 2, C) == L && ds41::prefill_long_rows("99999", 2, C) == L);
