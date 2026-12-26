@@ -795,7 +795,7 @@ l2pf_windows::Span Ds41Tp4Runtime::router_gate_span(const LayerWeights& lw, int 
     if (!rank2_routes && ds41::p20bd::env_cert_int8_router() && M <= ds41::p20bd::env_cert_int8_router_max_m() && lw.cert_router.valid()) {
         return {lw.cert_router.w_int8, static_cast<size_t>(lw.cert_router.rows) * static_cast<size_t>(lw.cert_router.cols)};
     }
-    return {gate.data, static_cast<size_t>(gate.rows) * static_cast<size_t>(gate.cols) * sizeof(__nv_bfloat16)};
+    return l2pf_windows::gate_span(gate.data, gate.rows, gate.cols, kNumRoutedExperts, kHiddenSize);
 }
 
 // DS41_GAP_L2PF: what the next kernels read comes into L2 on s_aux_ while the mHC steps and the collectives leave DRAM
@@ -815,7 +815,7 @@ bool Ds41Tp4Runtime::launch_gap_l2pf(unsigned bit, int layer_id, int M, std::str
         s[0] = router_gate_span(weights_->layer(layer_id), M,
                                 ds41::tp3_rank2::router_pass(tp3_router_rank2_rows_, M, false, false, vis_chunk_active_));
     } else if (const int next = layer_id + 1; next >= cfg_.end_layer) {
-        s[0] = l2pf_head_span_;
+        if (mhc_side_decode_scope_) s[0] = l2pf_head_span_; // set by the decode segment that runs now
     } else if (weights_->has_layer(next) && !is_engram_layer(next)) {
         const LayerWeights& lw = weights_->layer(next);
         size_t unit = 0u;

@@ -309,10 +309,12 @@ bool Ds41Tp4Runtime::init(
     aux_stream_used_ = false;
     aux_stream_drain_failed_ = false;
     forward_is_prefill_ = false;
+    gap_l2pf_ = ds41::l2pf_windows::gap_mask(tp_policy_.gap_l2pf);
     if (!check_cuda(cudaEventCreateWithFlags(&ev_moe_in_ready_, cudaEventDisableTiming), "ev_moe_in_ready", err_out) ||
         !check_cuda(cudaEventCreateWithFlags(&ev_shared_done_, cudaEventDisableTiming), "ev_shared_done", err_out) ||
         !check_cuda(cudaEventCreateWithFlags(&ev_l2pf_trigger_, cudaEventDisableTiming), "ev_l2pf_trigger", err_out) ||
-        !check_cuda(cudaEventCreateWithFlags(&ev_gap_l2pf_, cudaEventDisableTiming), "ev_gap_l2pf", err_out) ||
+        ((gap_l2pf_ & ds41::l2pf_windows::kGapExperts) != 0u &&
+         !check_cuda(cudaEventCreateWithFlags(&ev_gap_l2pf_, cudaEventDisableTiming), "ev_gap_l2pf", err_out)) ||
         !check_cuda(cudaEventCreateWithFlags(&ev_aux_idle_, cudaEventDisableTiming), "ev_aux_idle", err_out) ||
         !check_cuda(cudaEventCreateWithFlags(&ev_dspark_mhc_start_, cudaEventDisableTiming), "ev_dspark_mhc_start", err_out) ||
         !check_cuda(cudaEventCreateWithFlags(&ev_dspark_mhc_done_, cudaEventDisableTiming), "ev_dspark_mhc_done", err_out)) {
@@ -1672,7 +1674,6 @@ bool Ds41Tp4Runtime::init(
                              "ignores the third span (no wq_b tail)\n", weights_->rank());
         }
         // DS41_GAP_L2PF: silent when off.
-        gap_l2pf_ = ds41::l2pf_windows::gap_mask(tp_policy_.gap_l2pf);
         if (gap_l2pf_ != 0u) {
             using namespace ds41::l2pf_windows;
             std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_GAP_L2PF=%u: behind the experts %d, behind the attention %d, up to %d rows\n",

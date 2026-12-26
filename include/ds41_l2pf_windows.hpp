@@ -291,12 +291,15 @@ inline constexpr unsigned parse_gap(const char* v, bool two_nodes) noexcept {
     if (v == nullptr || v[0] == '\0') return two_nodes ? kGapExperts | kGapAttn : 0u;
     return v[0] >= '0' && v[0] <= '3' && v[1] == '\0' ? static_cast<unsigned>(v[0] - '0') : 0u;
 }
-inline unsigned gap_mask(bool two_nodes) noexcept {
-    static const char* const v = std::getenv("DS41_GAP_L2PF");
-    return parse_gap(v, two_nodes);
-}
+// Read at every start of a runtime, nothing is kept from an earlier one.
+inline unsigned gap_mask(bool two_nodes) noexcept { return parse_gap(std::getenv("DS41_GAP_L2PF"), two_nodes); }
 inline constexpr bool gap_on(unsigned mask, unsigned bit, int M) noexcept {
     return (mask & bit) != 0u && M >= 1 && M <= kGapMaxM;
+}
+// The bf16 router gate, one row per expert. Empty if the tensor is smaller than the router needs.
+inline constexpr Span gate_span(const void* gate, int rows, int cols, int experts, int hidden) noexcept {
+    if (gate == nullptr || experts <= 0 || hidden <= 0 || rows < experts || cols != hidden) return {};
+    return {gate, static_cast<size_t>(experts) * static_cast<size_t>(hidden) * 2u};
 }
 
 // W4 order: gate first (bf16 [384, H]), then shared_w1. Falls back to the

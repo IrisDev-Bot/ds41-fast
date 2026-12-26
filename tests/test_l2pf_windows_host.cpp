@@ -10,6 +10,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 #include <vector>
 
 namespace {
@@ -236,6 +237,22 @@ void test_gap() {
         }
         for (const char* v : {"4", "-1", "a", "1 ", "03", "33"}) CHECK(parse_gap(v, two) == 0u);
     }
+    // A second start in the same process sees the environment of that moment and its own node count.
+    const char* const old = std::getenv("DS41_GAP_L2PF");
+    const std::string keep = old != nullptr ? old : "";
+    unsetenv("DS41_GAP_L2PF");
+    CHECK(gap_mask(true) == 3u && gap_mask(false) == 0u);
+    setenv("DS41_GAP_L2PF", "0", 1);
+    CHECK(gap_mask(true) == 0u);
+    setenv("DS41_GAP_L2PF", "1", 1);
+    CHECK(gap_mask(true) == 1u && gap_mask(false) == 1u);
+    if (old != nullptr) setenv("DS41_GAP_L2PF", keep.c_str(), 1); else unsetenv("DS41_GAP_L2PF");
+    // The gate comes whole or not at all.
+    const int gate = 0;
+    CHECK(gate_span(&gate, 384, 5120, 384, 5120).ptr == &gate && gate_span(&gate, 384, 5120, 384, 5120).bytes == 384u * 5120u * 2u);
+    CHECK(gate_span(&gate, 400, 5120, 384, 5120).bytes == 384u * 5120u * 2u);
+    CHECK(!gate_span(&gate, 383, 5120, 384, 5120).valid() && !gate_span(&gate, 384, 4096, 384, 5120).valid());
+    CHECK(!gate_span(nullptr, 384, 5120, 384, 5120).valid() && !gate_span(&gate, 0, 0, 384, 5120).valid());
 }
 
 // DS41_L2PF_W1_WQB_TAIL: gate, spans and their order, on the TP4 shapes.
