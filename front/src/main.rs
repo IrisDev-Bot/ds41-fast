@@ -3299,6 +3299,7 @@ fn driver_loop(
                 while let Some(job) = pending_submits.pop_back() {
                     guard.submits.push_front(job);
                 }
+                queued_submits.store(guard.submits.len() as u64, Ordering::Relaxed);
                 queue.pending.store(true, Ordering::Release);
                 continue;
             }
@@ -12073,17 +12074,22 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         };
         std::thread::scope(|s| {
             // While the first scoring runs, a second one and a generation come. The driver takes both together.
-            let first = s.spawn(|| driver.eval_prompt_logprobs(vec![10, 20], false, LONG, &|| gone.load(Ordering::Acquire)).is_err());
+            let first = s.spawn(|| driver.eval_prompt_logprobs(vec![10, 20], false, LONG, &|| gone.load(Ordering::Acquire)));
             wait_for("the first scoring runs", || waiting(0, 0));
-            let second = s.spawn(|| driver.eval_prompt_logprobs(vec![10, 20], false, LONG, &|| false).is_err());
-            let answer = s.spawn(|| driver.submit(&short_req(2, 3), vec![0, 42]).is_ok());
+            let runs = || driver.inbox.inbox.lock().unwrap().scoring.clone().unwrap();
+            let first_runs = runs();
+            let second = s.spawn(|| driver.eval_prompt_logprobs(vec![10, 20], false, LONG, &|| false));
+            let answer = s.spawn(|| driver.submit_once(&short_req(2, 3), vec![0, 42], Vec::new(), ffi::Ds41SubmitOpts::default(), None).2);
             wait_for("both wait", || waiting(1, 1));
             gone.store(true, Ordering::Release);
-            wait_for("the second scoring runs", || waiting(0, 0));
+            wait_for("the second scoring runs", || !Arc::ptr_eq(&first_runs, &runs()));
             driver.shutdown();
             engine.mock_steps(u32::MAX);
-            assert!(first.join().unwrap() && second.join().unwrap());
-            assert!(!answer.join().unwrap(), "the engine took a new request during the stop");
+            assert_eq!(first.join().unwrap().err(), Some(GenerationError::Disconnected));
+            assert_eq!(second.join().unwrap().err(), Some(GenerationError::EngineError(ffi::DS41_ERR_CANCELLED)));
+            // The driver's own answer brings the prompt back; the one that stands in for a lost answer does not.
+            let answer = answer.join().unwrap();
+            assert_eq!((answer.rc, answer.prompt_ids), (ffi::DS41_ERR_INTERNAL, vec![0, 42]), "taken by the engine, or lost");
         });
     }
 
