@@ -39,7 +39,7 @@ This guide builds the CUDA library and Rust frontend once, packs the model, and 
 
 **No repacking is needed.** Keep your existing packs and Engram tables. Only `ds41-serve` and `libds41_fast.so` change.
 
-**v0.20.0 has startup protocol revision 24.** Upgrade all ranks together: the launcher checks binary hashes across all nodes, and a cluster that mixes v0.20.0 with an older version refuses to start.
+**v0.20.0 has startup protocol revision 25.** Upgrade all ranks together: the launcher checks binary hashes across all nodes, and a cluster that mixes v0.20.0 with an older version refuses to start.
 
 **Always update both files together, on every node.** Nothing checks that the two match each other: an older `ds41-serve` starts with a newer library without any warning, but then lacks newer features such as the SSE keepalive and cached-token reporting. The launcher only compares each file across the nodes.
 
@@ -402,7 +402,7 @@ Prompts are byte-identical, control tokens included, to the official DeepSeek-V4
 | `user` message with tool results and `<system-reminder>` text only | Treated as a tool-loop continuation rather than a new user turn, so active reasoning and KV prefix continuity are preserved even when tools are omitted; blank text or any non-reminder user text still starts a new user turn |
 | `tool_choice` `required` / `any` / a named tool | One instruction line after the tool schemas; a named tool also hides the other schemas. This guides the model and is not enforced: no token mask is built for tools, with any `tool_choice` and with any value of `DS41_JSON_SCHEMA`. So a reply can come without a call, or with arguments that do not fit the tool's schema, and the client has to check them. The engine decodes such a request like any other |
 | Conversation ends with an assistant message (or holds only a system message) | A new assistant turn is opened after it. To continue the message instead, set `"wo_eos": true` on it (OpenAI endpoint) |
-| OpenAI `response_format` at the top level | With `DS41_JSON_SCHEMA=0` (default): ignored on `/v1/chat/completions`, and a `text.format` other than `text` is rejected with HTTP `400` on `/v1/responses`. With `DS41_JSON_SCHEMA=1`: `json_schema` and `json_object` are enforced during decoding. Such a request takes its whole batch out of the captured CUDA graph, so it also slows down normal chats in the same step ([details](tuning.md#server-api)). The official format also takes `response_format` as a field of a system message, which is supported |
+| OpenAI `response_format` at the top level | With `DS41_JSON_SCHEMA=0` (default): ignored on `/v1/chat/completions`, and a `text.format` other than `text` is rejected with HTTP `400` on `/v1/responses`. With `DS41_JSON_SCHEMA=1`: `json_schema` and `json_object` are enforced during decoding, at nearly the speed of an answer without a schema ([details](tuning.md#server-api)). The official format also takes `response_format` as a field of a system message, which is supported |
 | Anthropic `input_schema` tools | Written as an OpenAI function: `name`, `description`, `parameters`. Other tool fields are dropped |
 | Anthropic text after a `tool_use` block | All text first, then the calls |
 | Anthropic `redacted_thinking`, `is_error` | Dropped |
@@ -429,7 +429,7 @@ Prompts are byte-identical, control tokens included, to the official DeepSeek-V4
 
 ## Numerical faults
 
-If NaN or Inf appears in a request's hidden state, logits or KV state, the engine stops that request instead of sampling from it. Other requests continue.
+If NaN or Inf appears in a request's hidden state, logits or KV state, or its last hidden state is all zeros, the engine stops that request instead of sampling from it. Other requests continue.
 
 - **OpenAI:** HTTP 500 with `error.code = "numerical_fault"`. In a stream: an `error` event and no `[DONE]`.
 - **Anthropic:** HTTP 500 or an `error` event of type `api_error` whose message starts with `numerical fault`.

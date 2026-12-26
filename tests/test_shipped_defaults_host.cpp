@@ -92,6 +92,7 @@
 #include "ds41_router_l2_prefetch.hpp"
 #include "ds41_scratch_arena.hpp"
 #include "ds41_sched.hpp"
+#include "ds41_grammar_mask.hpp"
 #include "ds41_engram_queue_lookahead.hpp"
 #include "ds41_spec.hpp"
 #include "ds41_sync_opt.hpp"
@@ -587,6 +588,7 @@ std::vector<Row> table() {
         {"DS41_TRACE_DUMP_PATH", "0", kTest, {}, "include/ds41_res16_adapter.hpp", "std::getenv(\"DS41_TRACE_DUMP_PATH\")"},
         {"DS41_SPEC_TRACE", "0", kTest, {}, "include/ds41_spec_trace.hpp", "std::getenv(\"DS41_SPEC_TRACE\")"},
         {"DS41_SPEC_TRACE_ROOT", "0", kTest, {}, "include/ds41_spec_trace.hpp", "std::getenv(\"DS41_SPEC_TRACE_ROOT\")"},
+        {"DS41_REDRAW_TEST", "0", kTest, [] { return b(ds41::grammar::env_redraw_test()); }},
         {"DS41_W4_PRUNE_STATS", "0", kTest, [] { return b(ds41::routing::env_w4_prune_stats_enabled()); }},
         {"DS41_C1_SPEC_STATS", "0", kTest, [] { return b(ds41::c1::C1AdaptConfig::from_env().spec_stats); }},
     };

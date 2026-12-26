@@ -133,7 +133,9 @@ inline constexpr uint32_t kStartupFlagsValidMask =
 // and the evictions of parked prompts.
 // 24: a pass may hold 15 drafts (kMaxCopyK). An older rank refuses more than 8, and takes 10 to 16 rows for a chunk of the
 // prompt.
-inline constexpr uint64_t kStartupProtocolRev = 24ULL;
+// 25: CMD_GRAMMAR_MASK holds the rows whose token a JSON schema refused, and the ranks draw them again after the pass. An older
+// rank expects the masks of all rows before the pass.
+inline constexpr uint64_t kStartupProtocolRev = 25ULL;
 
 // DS41_DSPARK_MOE_M3_PDL & frozen DSpark control startup agreement tag (folded into
 // StartupAgreement proto_fields via FNV-1a). Unconditionally folds the requested flag and

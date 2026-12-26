@@ -6,7 +6,7 @@ Faster answers on one and two Sparks, no more long pauses on three, and more pic
 
 ### Faster (v0.20.0)
 
-Measured at 2,200&nbsp;MHz, each change alone, so do not add them up. All are on by default. [Every setting](docs/tuning.md).
+Measured at 2,200&nbsp;MHz, each change alone, so do not add them up. All are on by default unless noted. [Every setting](docs/tuning.md).
 
 **One Spark**
 
@@ -24,6 +24,10 @@ Measured at 2,200&nbsp;MHz, each change alone, so do not add them up. All are on
 - **Pictures over the cable (`DS41_TP2_VISION_ROCE`):** running answers wait less for a new picture when `DS41_PEERS` is a slow network.
 - **No work behind the end of an answer:** 25&nbsp;ms less per answer, 3% of a short tool call.
 
+**Three Sparks**
+
+- **JSON schemas (`DS41_JSON_SCHEMA=1`, off by default):** 94 instead of 70 tokens per second at temperature 0 and 88 instead of 66 at 1, for the same answers. That is about 2% less than without a schema. [How it works](docs/tuning.md#ds41_json_schema).
+
 ### Fixed (v0.20.0)
 
 - **Three Sparks:** running chats no longer pause for the management network when a conversation is evicted, the context memory grows or a picture arrives. With `DS41_PEERS` on Wi-Fi, 7 of 8 rounds of four staggered 15K prompts had a pause above 1.6&nbsp;s with v0.19.0, and none of 8 with v0.20.0. [More](docs/tp3.md).
@@ -38,7 +42,7 @@ Measured at 2,200&nbsp;MHz, each change alone, so do not add them up. All are on
 ### Upgrade (v0.20.0)
 
 - Packs stay valid.
-- The startup protocol goes from 22 to **24**: update `ds41-serve` and `libds41_fast.so` together on all Sparks.
+- The startup protocol goes from 22 to **25**: update `ds41-serve` and `libds41_fast.so` together on all Sparks.
 
 ## v0.19.0 — 2026-12-25
 

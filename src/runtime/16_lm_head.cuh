@@ -14,6 +14,7 @@ __global__ void rt_lm_head_local_argmax_kernel(
     double* __restrict__ out_best_score,    // [M_chunk]
     int32_t* __restrict__ out_best_id,      // [M_chunk]
     int M_chunk, int V_local, int vocab_offset,
+    const __nv_bfloat16* __restrict__ hidden = nullptr,        // [M_chunk, H]: input of the head, a row of zeros is a fault
     const uint32_t* __restrict__ grammar_masks = nullptr,      // [M_chunk, grammar_vocab_words]
     const uint8_t* __restrict__ grammar_row_active = nullptr,  // [M_chunk]
     int grammar_vocab_words = 0
@@ -43,6 +44,11 @@ __global__ void rt_lm_head_local_argmax_kernel(
     double best_s = -1e300;
     int32_t best_id = vocab_offset;
     bool bad = false; // any NaN/Inf logit in this row (numerical quarantine)
+    if (hidden != nullptr) {
+        bool nonzero = false;
+        for (int k = tid; k < kHiddenSize; k += blockDim.x) nonzero |= __bfloat162float(hidden[static_cast<size_t>(m) * kHiddenSize + k]) != 0.0f;
+        bad = __syncthreads_or(nonzero ? 1 : 0) == 0;
+    }
     if (greedy) {
         for (int v = tid; v < V_local; v += blockDim.x) {
             float lv = row[v];
