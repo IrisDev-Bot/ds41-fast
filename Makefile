@@ -1971,7 +1971,7 @@ $(BUILD)/bench_page_sort_gpu: tests/bench_page_sort_gpu.cu include/ds41_page_sor
 	$(NVCC) $(NVCC_FLAGS) $< -lcuda -o $@
 
 bench-page-sort-gpu: $(BUILD)/bench_page_sort_gpu
-	./$(BUILD)/bench_page_sort_gpu --slow 8
+	./$(BUILD)/bench_page_sort_gpu --gib 16 --slow 8
 
 $(BUILD)/bench_packed_dense_gpu: tests/bench_packed_dense_gpu.cu include/ds41_z2b_mxfp8.cuh include/ds41_z2b_mxfp8.hpp include/ds41_z2b_mxfp8_cuda.cuh include/ds41_decode_fused.cuh | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) -Xptxas=-v,--warn-on-spills $< -lcuda -lpthread -ldl -o $@

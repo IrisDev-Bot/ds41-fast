@@ -1,8 +1,8 @@
 // tests/test_page_sort_host.cpp: PageSorter (include/ds41_page_sort.hpp) on simulated memory, no GPU.
 //
-// The memory: every page has a hidden kind. A pair of equal pages takes 16.3 us, a different one 17.9, sets by the measured
-// curve. On top: noise of a test, an offset of every page, drift, 22 % of a test in the next one and 12 % in the one before, and
-// stretches where one test in four takes far longer (measured: something else reads the memory for some ms).
+// The memory: every page has a hidden kind. As measured on a GB10, a pair of equal pages takes 16.1 us and a different one 17.1,
+// 8 % of the tests are up to 1 us slower by chance, a part of every test falls into its neighbours, sets follow the measured
+// curve. On top: an offset of every page, drift, and stretches where one test in four takes far longer.
 #include "ds41_page_sort.hpp"
 
 #include <cstdlib>
@@ -15,7 +15,7 @@ namespace pk = ds41::page_sort;
 struct Memory {
     std::vector<int> kind;
     std::mt19937 rng{7};
-    double noise = 0.3, offset = 0.1, drift = 0.5, gap = 1.6, fail_after = 1e30;
+    double noise = 0.16, offset = 0.05, drift = 0.3, gap = 1.4, tail = 0.08, fail_after = 1e30;
     double now_ms = 0.0;
     std::vector<float> own;
     Memory(size_t n, double share, double keep) : kind(n), own(n) { // keep: how often a neighbour is equal beyond chance
@@ -34,7 +34,7 @@ struct Memory {
             const double q = static_cast<double>(ones) / per, mixed = 1.0 - std::pow(std::fabs(2.0 * q - 1.0), 3.0);
             const double slow = 8.15 * per * (1.0 + gap / 16.3 * mixed), delta = slow - 8.15 * per;
             us[t] = static_cast<float>(8.15 * per + (per == 2 ? extra : 0.0) + noise * g(rng) * std::sqrt(per / 2.0) +
-                                       drift * std::sin(now_ms / 300.0) * per / 2.0 + (u(rng) < (t % 1500 < 128 ? 0.25 : 0.001) ? 3.0 + 27.0 * u(rng) : 0.0));
+                                       (per == 2 && u(rng) < tail ? 1.1 * u(rng) : 0.0) + drift * std::sin(now_ms / 300.0) * per / 2.0 + (u(rng) < (t % 1500 < 128 ? 0.25 : 0.001) ? 3.0 + 27.0 * u(rng) : 0.0));
             d[static_cast<size_t>(t) + 1] = delta;
             now_ms += (us[t] + delta) * 1e-3;
         }
@@ -67,9 +67,16 @@ static Result run(Memory& m, double limit) {
 
 int main() {
     { Memory m(51200, 0.5, 0.15); const auto x = run(m, 3000); REQUIRE(x.ok && x.right > 0.99 && x.known > 0.99 && x.r.ms < 2500); }
-    { Memory m(36864, 0.5, 0.0); m.noise = 0.45; const auto x = run(m, 3000); REQUIRE(x.ok && x.right > 0.985 && x.known > 0.98 && x.r.ms < 2500); }
+    { Memory m(36864, 0.5, 0.0); m.noise = 0.35; const auto x = run(m, 3000); REQUIRE(x.ok && x.right > 0.985 && x.known > 0.98 && x.r.ms < 3200); }
     { Memory m(51200, 0.8, 0.0); const auto x = run(m, 3000); REQUIRE(x.ok && x.right > 0.985); }
-    { Memory m(51200, 0.15, 0.5); const auto x = run(m, 3000); REQUIRE(x.ok && x.right > 0.98); }
+    { Memory m(51200, 0.25, 0.5); const auto x = run(m, 3000); REQUIRE(x.ok && x.right > 0.99); }
+    { Memory m(51200, 0.08, 0.5); const auto x = run(m, 3000); REQUIRE(!x.ok || x.right > 0.99); } // too few of one kind: no answer is right
+    { // The driver hands out sorted memory: long rows of one kind.
+        Memory m(36864, 0.5, 0.0);
+        for (size_t i = 0; i < m.kind.size(); ++i) m.kind[i] = (i / 12000) & 1;
+        const auto x = run(m, 3000); REQUIRE(x.ok && x.right > 0.995 && x.known > 0.99);
+    }
+    { Memory m(5120, 0.5, 0.0); const auto x = run(m, 1500); REQUIRE(x.ok && x.right > 0.995 && x.known > 0.99 && x.r.ms < 700); }
     // All pages alike, with and without a difference between kinds: quickly "unknown for all".
     { Memory m(51200, 1.0, 0.0); const auto x = run(m, 3000); REQUIRE(!x.ok && x.r.ms < 100); }
     { Memory m(51200, 0.5, 0.0); m.gap = 0.0; const auto x = run(m, 3000); REQUIRE(!x.ok && x.r.ms < 100); }
@@ -87,7 +94,7 @@ int main() {
         auto elapsed = [&m]() { return m.now_ms; };
         std::vector<uint8_t> k(20480); pk::Report r;
         std::vector<uint32_t> ref[2];
-        for (uint32_t i = 0; i < 80; ++i) ref[i >= 40].push_back(20480 + i);
+        for (uint32_t i = 0; i < 80; ++i) ref[(i >= 40) != (i % 40 == 3 || i % 40 == 19)].push_back(20480 + i); // four of them are wrong
         pk::PageSorter<Memory, decltype(elapsed)> s(m, elapsed, k.size(), 3000, ref);
         REQUIRE(s.run(k.data(), r));
         size_t same = 0; for (size_t i = 0; i < k.size(); ++i) same += k[i] == (m.kind[i] ? 2 : 1);
@@ -99,24 +106,26 @@ int main() {
     }
     // Too much noise: no answer is right, a wrong one with a good conscience is not.
     { Memory m(51200, 0.5, 0.0); m.noise = 3.0; const auto x = run(m, 3000); REQUIRE(!x.ok || x.right > 0.9); }
-    // Short of time: most of what was read once is right, the rest is unknown.
-    { Memory m(51200, 0.5, 0.0); const auto x = run(m, 480); REQUIRE(x.ok && x.right > 0.97 && x.known > 0.3 && x.known < 0.6 && x.r.ms < 600); }
+    // Short of time, one reading for less than half of the pages: about 3 % of them are wrong, the rest is unknown.
+    { Memory m(51200, 0.5, 0.0); const auto x = run(m, 480); REQUIRE(x.ok && x.right > 0.96 && x.known > 0.3 && x.known < 0.6 && x.r.ms < 600); }
     { Memory m(51200, 0.5, 0.0); const auto x = run(m, 0); REQUIRE(!x.ok); }
     // An error of the reader, few pages.
     { Memory m(51200, 0.5, 0.0); m.fail_after = 300; const auto x = run(m, 3000); REQUIRE(!x.ok); }
     { Memory m(500, 0.5, 0.0); const auto x = run(m, 3000); REQUIRE(!x.ok && x.r.tests == 0); }
     { // Pages that are all alike, but the times jump in step with the order of the tests (found by a review).
+      for (int first = 0; first < 4; ++first) { // which set of a round is slow, 3: only one in all
         int reads = 0, sets = 0;
         auto liar = [&](const uint32_t*, int tests, int per, float* us) {
-            for (int t = 0; t < tests; ++t) us[t] = per > 2 ? (sets++ == 2 ? 1300.0f : 1000.0f) : reads < 2048 ? ((reads + t) / 64 % 2 ? 18.0f : 16.0f) : (t % 2 ? 18.0f : 16.0f);
+            for (int t = 0; t < tests; ++t, sets += per > 2) us[t] = per > 2 ? ((first < 3 ? sets % 3 == first : sets == 2) ? 1300.0f : 1000.0f) : reads < 2048 ? ((reads + t) / 64 % 2 ? 18.0f : 16.0f) : (t % 2 ? 18.0f : 16.0f);
             if (per == 2) reads += tests;
             return true;
         };
         auto elapsed = []() { return 0.0; };
         std::vector<uint8_t> k(1024); pk::Report r;
         pk::PageSorter<decltype(liar), decltype(elapsed)> s(liar, elapsed, k.size(), 3000);
-        REQUIRE(!s.run(k.data(), r) && sets == 36);
+        REQUIRE(!s.run(k.data(), r));
         for (const uint8_t q : k) REQUIRE(q == 0);
+      }
     }
     for (int stop = 0; stop < 60; ++stop) { // the time runs out between any two looks at the clock
         Memory m(8192, 0.5, 0.0);

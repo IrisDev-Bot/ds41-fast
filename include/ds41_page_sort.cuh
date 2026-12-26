@@ -8,6 +8,8 @@
 
 #include <cuda_runtime.h>
 
+#include <new>
+
 namespace ds41::page_sort {
 
 inline constexpr uint32_t kRowBytes = 2048; // one warp: 32 threads, 4 loads of 16 bytes
@@ -15,14 +17,15 @@ inline constexpr uint32_t kRowBytes = 2048; // one warp: 32 threads, 4 loads of 
 struct ReadShape {
     uint32_t warps       = 4;      // per block, one block per SM: enough for the full bandwidth, more only blur the borders
     uint32_t rows        = 1024;   // rows of a page that a test reads, a power of two up to 1,024
-    uint32_t mul         = 0x9Bu;  // odd: order of the rows in a page
+    uint32_t mul         = 511u;   // odd: order of the rows in a page. 511 shows the kinds twice as clearly as 1 does
+    uint32_t shift       = 0u;     // the second page of a pair is this many rows ahead
 };
 
 // Reads `tests` lists of `per_test` pages back to back. pages: address / 2 MiB. Row r of all tests goes to the warp that
 // takes number r.
 // sum[t]: the clocks of all warps when they first took a row of test t or later.
 __global__ void read_tests_kernel(const uint32_t* __restrict__ pages, uint32_t tests, uint32_t log_pages,
-                                  uint32_t log_rows, uint32_t mul, uint32_t* next, unsigned long long* sum, unsigned long long* span, uint32_t* sink) {
+                                  uint32_t log_rows, uint32_t mul, uint32_t shift, uint32_t* next, unsigned long long* sum, unsigned long long* span, uint32_t* sink) {
     const uint32_t lane = threadIdx.x & 31u, total = tests << (log_pages + log_rows);
     const bool     lead = lane == 0u, timer = lead && blockIdx.x == 0 && threadIdx.x == 0;
     unsigned long long ns = 0;
@@ -45,7 +48,7 @@ __global__ void read_tests_kernel(const uint32_t* __restrict__ pages, uint32_t t
     while (i < total) {
         const uint32_t in = i & ((1u << (log_pages + log_rows)) - 1u), k = in & ((1u << log_pages) - 1u);
         const uint32_t page = pages[((i >> (log_pages + log_rows)) << log_pages) + k];
-        const uint32_t row  = ((in >> log_pages) * mul) & 1023u;
+        const uint32_t row  = ((in >> log_pages) * mul + k * shift) & 1023u;
         const uint4* p = reinterpret_cast<const uint4*>(static_cast<size_t>(page) * kPageBytes + static_cast<size_t>(row) * kRowBytes) + lane;
         uint4 v[4];
         #pragma unroll
@@ -102,7 +105,13 @@ public:
 
 private:
     static uint32_t log2_of(uint32_t v) noexcept { uint32_t l = 0; while ((2u << l) <= v) ++l; return l; }
-    bool note(cudaError_t e) noexcept { if (e != cudaSuccess && err_ == cudaSuccess) err_ = e; return e == cudaSuccess; }
+    // Keeps the first error and takes it off the thread: the caller goes on without kinds, a later check must not find it.
+    bool note(cudaError_t e) noexcept {
+        if (e == cudaSuccess) return true;
+        if (err_ == cudaSuccess) err_ = e;
+        (void)cudaGetLastError();
+        return false;
+    }
 
     bool launch(const uint32_t* pages, int tests, int per_test, float* us) {
         if (err_ != cudaSuccess || blocks_ <= 0) return false;
@@ -130,7 +139,7 @@ private:
         if (!note(cudaMemsetAsync(sum_, 0, (sums + 32) * sizeof(unsigned long long), stream_)) ||
             !note(cudaMemcpyAsync(pages_, host_.data(), need * sizeof(uint32_t), cudaMemcpyHostToDevice, stream_))) return false;
         read_tests_kernel<<<blocks_, 32 * shape.warps, 0, stream_>>>(pages_, static_cast<uint32_t>(all), log2_of(static_cast<uint32_t>(per_test)),
-                                                                    log2_of(per_test == 2 ? shape.rows : 1024u), shape.mul, next, sum_, span, sink);
+                                                                    log2_of(per_test == 2 ? shape.rows : 1024u), shape.mul, shape.shift, next, sum_, span, sink);
         clocks_.resize(sums + 2);
         if (!note(cudaGetLastError()) ||
             !note(cudaMemcpyAsync(clocks_.data(), sum_, clocks_.size() * sizeof(unsigned long long), cudaMemcpyDeviceToHost, stream_)) ||
@@ -159,21 +168,34 @@ private:
 
 // Kind of each of the n_pages pages of 2 MiB at `base`: 1, 2 or kUnknown. The pages are mapped, in any order, and are only
 // read. With `known` the kinds get the numbers of those pages, else any. false: no two kinds, or an error, and every page is
-// kUnknown. Takes the whole memory bandwidth for 1 to 2 s: nothing else should read meanwhile. Below 1 MiB of memory of its
-// own, freed at the end. Prints one line.
-inline bool sort_pages(const void* base, size_t n_pages, double limit_ms, uint8_t* kinds, Report* report = nullptr, const Known* known = nullptr) {
+// kUnknown. Takes the whole memory bandwidth for 1 to 2 s: nothing else should read meanwhile. Below 1 MiB of GPU memory and
+// 20 MiB of host memory of its own, freed at the end. Prints one line.
+inline bool sort_pages(const void* base, size_t n_pages, double limit_ms, uint8_t* kinds, Report* report = nullptr, const Known* known = nullptr,
+                       ReadShape shape = {}) {
     const auto start = std::chrono::steady_clock::now();
     auto elapsed = [start]() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(); };
-    GpuReader reader(base, n_pages);
-    std::vector<uint32_t> numbers[2];
-    if (known) for (int k = 0; k < 2; ++k) for (const uint8_t* p : known->page[k]) numbers[k].push_back(reader.number(p));
     Report r;
-    PageSorter<GpuReader, decltype(elapsed)> sorter(reader, elapsed, n_pages, limit_ms, known ? numbers : nullptr);
-    const bool ok = sorter.run(kinds, r);
+    bool ok = false;
+    cudaError_t error = cudaPeekAtLastError(); // an error from before is not ours: it stays, and nothing is read
+    if (error != cudaSuccess) r.why = "an earlier CUDA error";
+    else try {
+        GpuReader reader(base, n_pages);
+        reader.shape = shape;
+        std::vector<uint32_t> numbers[2];
+        if (known) for (int k = 0; k < 2; ++k) for (const uint8_t* p : known->page[k]) numbers[k].push_back(reader.number(p));
+        PageSorter<GpuReader, decltype(elapsed)> sorter(reader, elapsed, n_pages, limit_ms, known ? numbers : nullptr,
+                                                       static_cast<uint64_t>(start.time_since_epoch().count()));
+        ok = sorter.run(kinds, r);
+        error = reader.error();
+    } catch (const std::bad_alloc&) { ok = false; r.why = "no host memory"; }
+    if (!ok) {
+        std::fill(kinds, kinds + n_pages, kUnknown);
+        r.pages[0] = static_cast<int>(n_pages); r.pages[1] = r.pages[2] = 0;
+        r.ms = elapsed();
+    }
     char line[512];
     print_line(line, sizeof line, r, ok);
-    std::fprintf(stderr, "[ds41_pages] %s%s%s\n", line, reader.error() != cudaSuccess ? " | " : "",
-                 reader.error() != cudaSuccess ? cudaGetErrorString(reader.error()) : "");
+    std::fprintf(stderr, "[ds41_pages] %s%s%s\n", line, error != cudaSuccess ? " | " : "", error != cudaSuccess ? cudaGetErrorString(error) : "");
     if (report) *report = r;
     return ok;
 }
