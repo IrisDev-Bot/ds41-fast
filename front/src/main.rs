@@ -11907,19 +11907,21 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
 
     #[test]
     fn vision_async_decode_goes_on_during_an_encode_and_rows_are_exact() {
-        // One unit per step, 5 ms of real time each: the encode takes over 100 steps.
-        let (engine, driver) =
-            vision_async_driver(ffi::MockVision { unit_us: 40_000, sleep_us: 5_000, ..Default::default() });
+        // One unit per step: the encode takes over 100 steps. It stands still after the first one.
+        let (engine, driver) = vision_async_driver(ffi::MockVision { unit_us: 40_000, ..Default::default() });
+        engine.mock_steps(1);
         std::thread::scope(|s| {
             let image = s.spawn(|| image_request(&driver, 1, "async-exact", LONG, &|| false));
             let units = || engine.vision_poll(1, &mut []).map(|st| (st.units_done, st.units_total));
-            wait_for("the job runs", || matches!(units(), Ok((1.., _))));
-            let before = units().unwrap().0;
+            wait_for("the job runs", || matches!(units(), Ok((1, _))));
             let rx = driver.submit(&short_req(2, 8), vec![0, 10, 11]).unwrap();
+            // Each of the next eight steps brings a token and a unit.
+            engine.mock_steps(8);
             assert_eq!(read_all(&rx).unwrap(), 8);
-            let (after, total) = units().expect("the encode is still running");
-            assert!(before < after && after < total, "{before} {after} {total}");
+            let (done, total) = units().expect("the encode is still running");
+            assert!(done == 9 && total > 100, "{done} {total}");
             assert!(cached_rows("async-exact").is_none(), "partial rows must not be visible");
+            engine.mock_steps(u32::MAX);
             assert_eq!(image.join().unwrap().unwrap(), 3);
         });
         assert_eq!(engine.vision_poll(1, &mut []).err(), Some(ffi::DS41_ERR_NOT_FOUND), "job given back");
@@ -11947,15 +11949,17 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
 
     #[test]
     fn vision_async_disconnect_and_timeout_end_the_job() {
-        let (engine, driver) =
-            vision_async_driver(ffi::MockVision { unit_us: 40_000, sleep_us: 20_000, ..Default::default() });
-        let running = |job: u64| engine.vision_poll(job, &mut []).is_ok();
-        let gone = image_request(&driver, 1, "async-gone", LONG, &|| running(1));
+        let (engine, driver) = vision_async_driver(ffi::MockVision { unit_us: 40_000, ..Default::default() });
+        let units = |job: u64| engine.vision_poll(job, &mut []).map(|st| st.units_done);
+        engine.mock_steps(3);
+        let gone = image_request(&driver, 1, "async-gone", LONG, &|| units(1) == Ok(3));
         assert!(matches!(gone, Err(GenerationError::Disconnected)), "{gone:?}");
-        wait_for("job 1 ends", || !running(1));
+        wait_for("job 1 ends", || units(1).is_err());
+        engine.mock_steps(3);
         let late = image_request(&driver, 2, "async-gone", Duration::from_millis(600), &|| false);
         assert!(matches!(late, Err(GenerationError::TimedOut)), "{late:?}");
-        wait_for("job 2 ends", || !running(2));
+        wait_for("job 2 ends", || units(2).is_err());
+        engine.mock_steps(u32::MAX);
         assert!(cached_rows("async-gone").is_none());
         let rx = driver.submit(&short_req(3, 2), vec![0, 10, 11]).unwrap();
         assert_eq!(read_all(&rx).unwrap(), 2);
@@ -12012,11 +12016,11 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
 
     #[test]
     fn vision_async_shutdown_answers_waiting_images() {
-        let (engine, driver) =
-            vision_async_driver(ffi::MockVision { unit_us: 40_000, sleep_us: 20_000, ..Default::default() });
+        let (engine, driver) = vision_async_driver(ffi::MockVision { unit_us: 40_000, ..Default::default() });
+        engine.mock_steps(1);
         std::thread::scope(|s| {
             let image = s.spawn(|| image_request(&driver, 1, "async-shutdown", LONG, &|| false));
-            wait_for("the job runs", || engine.vision_poll(1, &mut []).is_ok());
+            wait_for("the job runs", || engine.vision_poll(1, &mut []).is_ok_and(|st| st.units_done == 1));
             driver.shutdown();
             let r = image.join().unwrap();
             assert!(matches!(r, Err(GenerationError::EngineError(ffi::DS41_ERR_INTERNAL))), "{r:?}");
@@ -12297,9 +12301,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             return;
         }
         const MIB: usize = 1 << 20;
-        // An image makes every step take 0.4 s, for a minute, so the answer below runs until it is dropped.
-        let slow = ffi::MockVision { unit_us: 40_000, sleep_us: 400_000, ..Default::default() };
-        let (engine, driver) = vision_async_driver(slow);
+        let (engine, driver) = vision_async_driver(ffi::MockVision::default());
         let cache = vision_cache::global();
         // Two images of 8 MiB that are known, but not cached.
         let fill = 8 * MIB - vision::decode_base64(&tiny_valid_png_base64()).unwrap().len();
@@ -12319,25 +12321,20 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         prompt.extend(std::iter::repeat_n(encoding1214::IMAGE_TOKEN_ID, 184));
         prompt.extend([20, 30]);
 
-        // Runs `work` while every new request has to wait, until `work` calls its argument.
+        // Runs `work` while every new request has to wait, until `work` calls its argument: behind the answer of an engine
+        // that stands still, and behind a prompt that waits for its log probabilities.
         let waiting_room = |work: &dyn Fn(&dyn Fn())| {
-            let stop = AtomicBool::new(false);
-            assert_eq!(engine.mock_vision_async(&slow), ffi::DS41_OK);
+            engine.mock_steps(0);
             std::thread::scope(|s| {
-                let image = s.spawn(|| image_request(&driver, 1, "limit", LONG, &|| stop.load(Ordering::Acquire)));
-                wait_for("the image runs", || (1..999).any(|job| engine.vision_poll(job, &mut []).is_ok()));
-                let endless = ffi::Ds41SubmitOpts { ignore_eos: 1, ..Default::default() };
-                let answer = std::cell::Cell::new(Some(driver.submit_request_ex(&short_req(2, 100_000), vec![0, 42], endless).unwrap()));
+                let answer = driver.submit(&short_req(2, 3), vec![0, 42]).unwrap();
                 let scoring = s.spawn(|| driver.eval_prompt_logprobs(vec![10, 20], false, LONG, &|| false).is_ok());
                 wait_for("scoring waits", || !driver.inbox.inbox.lock().unwrap().prompt_logprobs.is_empty());
                 work(&|| {
                     assert!(!scoring.is_finished());
-                    stop.store(true, Ordering::Release);
-                    drop(answer.take());
-                    wait_for("the image is stopped", || image.is_finished());
-                    engine.mock_vision_async(&ffi::MockVision::default());
+                    engine.mock_steps(u32::MAX);
                 });
-                assert!(scoring.join().unwrap() && image.join().unwrap().is_err());
+                assert_eq!(read_all(&answer).unwrap(), 3);
+                assert!(scoring.join().unwrap());
             });
         };
 
@@ -12557,24 +12554,20 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     /// /health_generate waits ten seconds at most, also for its place behind a prompt that waits for its log probabilities.
     #[test]
     fn the_health_probe_does_not_wait_longer_than_its_limit() {
-        // An image makes every step take 50 ms, so the answer below runs through the whole test.
-        let (engine, driver) = vision_async_driver(ffi::MockVision { unit_us: 40_000, sleep_us: 50_000, ..Default::default() });
-        let stop = AtomicBool::new(false);
+        let (engine, driver) = vision_async_driver(ffi::MockVision::default());
+        engine.mock_steps(0); // the answer below does not go on
         std::thread::scope(|s| {
-            let image = s.spawn(|| image_request(&driver, 1, "probe", LONG, &|| stop.load(Ordering::Acquire)));
-            wait_for("the image runs", || engine.vision_poll(1, &mut []).is_ok());
-            let endless = ffi::Ds41SubmitOpts { ignore_eos: 1, ..Default::default() };
-            let answer = driver.submit_request_ex(&short_req(2, 100_000), vec![0, 42], endless).unwrap();
+            let answer = driver.submit(&short_req(2, 3), vec![0, 42]).unwrap();
             let scoring = s.spawn(|| driver.eval_prompt_logprobs(vec![10, 20], false, LONG, &|| false).is_ok());
             wait_for("scoring waits", || !driver.inbox.inbox.lock().unwrap().prompt_logprobs.is_empty());
             let t0 = Instant::now();
             assert!(!generates_a_token(&driver, Duration::from_millis(300), &|| false));
             assert!((Duration::from_millis(300)..Duration::from_secs(10)).contains(&t0.elapsed()), "{:?}", t0.elapsed());
             assert!(!generates_a_token(&driver, LONG, &|| true) && t0.elapsed() < Duration::from_secs(20), "client gone");
-            assert!(!scoring.is_finished() && !image.is_finished());
-            stop.store(true, Ordering::Release);
-            drop(answer);
-            assert!(scoring.join().unwrap() && image.join().unwrap().is_err());
+            assert!(!scoring.is_finished());
+            engine.mock_steps(u32::MAX);
+            assert_eq!(read_all(&answer).unwrap(), 3);
+            assert!(scoring.join().unwrap());
             assert!(generates_a_token(&driver, LONG, &|| false));
         });
         driver.shutdown();
