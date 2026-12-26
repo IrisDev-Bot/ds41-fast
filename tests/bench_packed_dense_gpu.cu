@@ -76,7 +76,7 @@ struct Part {
     int rows, cols, copies;
     Buf<uint8_t> w, sw;
     std::vector<z2b::Z2bDeviceTensor> z;
-    unsigned words = 0;
+    std::string words; // per copy
     Part(const char* name, const Matrix& m, int r, int c) : rows(r), cols(c), copies(m.copies), w(size_t(r) * c * m.copies), sw(size_t(r) * c / 1024 * m.copies), z(m.copies) {
         double bits = 0;
         for (int i = 0; i < copies; ++i) {
@@ -89,9 +89,9 @@ struct Part {
             GPU(z2b::upload_z2b_tensor(b, z[i]));
             uint32_t e = 1; GPU(z2b::verify_z2b_roundtrip_gpu(z[i].view, W(i), S(i), s, &e));
             if (e) { std::printf("%s copy %d: %u weights differ after unpacking\n", name, i, e); std::exit(4); }
-            bits += b.stats.bits_per_weight / copies; words = std::max(words, b.hdr.max_rowtile_words);
+            bits += b.stats.bits_per_weight / copies; words += " " + std::to_string(b.hdr.max_rowtile_words);
         }
-        std::printf("%-12s %5d x %4d  %.3f bits per weight, most escape words per row tile %u\n", name, r, c, bits, words);
+        std::printf("%-12s %5d x %4d  %.3f bits per weight, most escape words per row tile, by copy:%s\n", name, r, c, bits, words.c_str());
     }
     ~Part() { for (auto& t : z) z2b::free_z2b_tensor(t); }
     uint8_t* W(int c) { return w.p + size_t(rows) * cols * c; }
@@ -100,6 +100,7 @@ struct Part {
 
 struct Arm { std::string name; std::function<cudaError_t(int copy, int m, bool pdl)> go; };
 struct Out { void* p; size_t row; };
+bool refused(cudaError_t e) { if (e != cudaErrorNotSupported && e != cudaErrorInvalidValue) return false; (void)cudaGetLastError(); return true; }
 
 Bytes read(const std::vector<Out>& outs, int m) {
     GPU(cudaStreamSynchronize(s));
@@ -113,11 +114,14 @@ void suite(const std::string& title, std::vector<Arm> arms, const std::vector<Ou
     { Arm again = arms[0]; again.name = "raw again"; arms.push_back(again); }
     std::printf("\n== %s: %.1f MB raw per launch\n", title.c_str(), mb);
     for (int m : ms) {
+        // A kernel may refuse single matrices (too many escape words): the engine takes the raw one there, and so does the arm.
+        const auto go = [&](const Arm* a, int copy, bool pdl) { const cudaError_t e = a->go(copy, m, pdl); return refused(e) ? arms[0].go(copy, m, pdl) : e; };
         std::vector<const Arm*> use;
         for (auto& a : arms) {
-            const cudaError_t e = a.go(0, m, true); (void)cudaGetLastError();
-            if (e == cudaSuccess) use.push_back(&a);
-            else std::printf("M=%2d        %-22s refused (%s), the engine takes the raw kernel\n", m, a.name.c_str(), cudaGetErrorName(e));
+            int no = 0;
+            for (int c = 0; c < copies; ++c) { const cudaError_t e = a.go(c, m, true); if (refused(e)) ++no; else GPU(e); }
+            if (no < copies) use.push_back(&a);
+            if (no) std::printf("M=%2d        %-22s refused for %d of %d matrices, raw there\n", m, a.name.c_str(), no, copies);
         }
         if (use.empty() || use[0] != &arms[0]) { std::printf("M=%2d raw refused\n", m); ++bad; continue; }
         GPU(cudaStreamSynchronize(s));
@@ -125,7 +129,7 @@ void suite(const std::string& title, std::vector<Arm> arms, const std::vector<Ou
             Bytes ref;
             for (auto* a : use) {
                 for (auto& o : outs) GPU(cudaMemsetAsync(o.p, a == use[0] ? 0x5a : 0xa5, o.row * m, s));
-                GPU(a->go(copy, m, pdl));
+                GPU(go(a, copy, pdl));
                 Bytes got = read(outs, m);
                 if (a == use[0]) { ref = std::move(got); continue; }
                 size_t d = 0; for (size_t i = 0; i < got.size(); ++i) d += got[i] != ref[i];
@@ -137,7 +141,7 @@ void suite(const std::string& title, std::vector<Arm> arms, const std::vector<Ou
             for (auto* a : use) {
                 cudaGraph_t g; cudaGraphExec_t e;
                 GPU(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
-                for (int l = 0; l < Layers; ++l) GPU(a->go(l % copies, m, pdl));
+                for (int l = 0; l < Layers; ++l) GPU(go(a, l % copies, pdl));
                 GPU(cudaStreamEndCapture(s, &g)); GPU(cudaGraphInstantiate(&e, g, 0)); GPU(cudaGraphDestroy(g));
                 ex.push_back(e);
             }
@@ -249,23 +253,27 @@ int main(int argc, char** argv) {
         const auto z_b   = [&](int c, int m, bool p) { z2b::Z2bDecodeLaunchConfig cfg{}; cfg.enable_pdl = p; return z2b::launch_linear_z2b_mxfp8_decode(ab.p, sab.p, pb.z[c].view, fb.p, m, cfg, s); };
         const auto b_bulk = [&](int c, int m, bool p) { return bulk1(ab.p, sab.p, pb.z[c].view, fb.p, m, p); };
         const auto b_tide = [&](int c, int m, bool p) { return W == 1 ? tide4<2816u, 4>(ab.p, sab.p, pb.z[c].view, fb.p, m, p) : tide4<1600u, 4>(ab.p, sab.p, pb.z[c].view, fb.p, m, p); };
+        const auto b_best = [&](int c, int m, bool p) { const cudaError_t e = b_bulk(c, m, p); return refused(e) ? z_b(c, m, p) : e; };
         const auto raw_2 = [&](int c, int m, bool p) { return df::launch_shared_w2_p12(a2.p, sa2.p, p2.W(c), p2.S(c), f2.p, m, H, ks, 0, ks, s, pdl_of(m, p)); };
         const auto z_2   = [&](int c, int m, bool p) { return z2b::launch_z2b_shared_w2_decode(a2.p, sa2.p, p2.z[c].view, f2.p, m, p, true, nullptr, nullptr, kNoSink, s); };
         const auto l_2   = [&](int c, int m, bool p) { z2b::Z2bDecodeLaunchConfig cfg{}; cfg.enable_pdl = p; return z2b::launch_linear_z2b_mxfp8_decode(a2.p, sa2.p, p2.z[c].view, f2.p, m, cfg, s); };
         const auto t_2   = [&](int c, int m, bool p) { return W == 1 ? tide4<896u, 4>(a2.p, sa2.p, p2.z[c].view, f2.p, m, p) : tide4<448u, 4>(a2.p, sa2.p, p2.z[c].view, f2.p, m, p); };
         const std::vector<Out> outq{{oq.p, size_t(nq) * 2}}, outa{{om.p, size_t(grp) * OR}, {som.p, size_t(grp) * OR / 32}}, outb{{fb.p, size_t(H) * 4}}, out2{{f2.p, size_t(H) * 4}};
         const auto mb = [](double r, double c) { return r * c * (1 + 1. / 1024) / 1e6; };
-        if (want("wob")) suite("wo_b" + on, {{"raw", raw_b}, {"packed, as shipped", z_b}, {"packed, bulk 1 warp", b_bulk}, {"packed, tide 4 warps", b_tide}}, outb, mb(H, kb), copies, ms, reps);
+        if (want("wob")) suite("wo_b" + on, {{"raw", raw_b}, {"packed, as shipped", z_b}, {"packed, bulk or shipped", b_best}, {"packed, tide 4 warps", b_tide}}, outb, mb(H, kb), copies, ms, reps);
         if (want("sw2")) suite("shared W2" + on, {{"raw", raw_2}, {"packed, as shipped", z_2}, {"packed, linear", l_2}, {"packed, tide 4 warps", t_2}}, out2, mb(H, ks), copies, ms, reps);
         if (want("wqb")) suite("wq_b with RoPE" + on, {{"raw", raw_q}, {"packed", z_q}}, outq, mb(nq, Q), copies, ms, reps);
         if (want("woa")) suite("wo_a with FP8 output" + on, {{"raw", raw_a}, {"packed", z_a}}, outa, mb(grp * OR, GK), copies, ms, reps);
         if (want("chain")) {
+            const auto one = [](auto f, auto raw, int c, int m, bool p) { const cudaError_t e = f(c, m, p); return refused(e) ? raw(c, m, p) : e; };
             const auto chain = [&](auto q, auto a, auto b, auto t) { return [=](int c, int m, bool p) {
-                for (cudaError_t e : {q(c, m, p), a(c, m, p), b(c, m, p), t(c, m, p)}) if (e != cudaSuccess) return e;
-                return cudaSuccess; }; };
+                if (const cudaError_t e = one(q, raw_q, c, m, p)) return e;
+                if (const cudaError_t e = one(a, raw_a, c, m, p)) return e;
+                if (const cudaError_t e = one(b, raw_b, c, m, p)) return e;
+                return one(t, raw_2, c, m, p); }; };
             std::vector<Out> all; for (auto* o : {&outq, &outa, &outb, &out2}) all.insert(all.end(), o->begin(), o->end());
-            suite("all four" + on, {{"raw", chain(raw_q, raw_a, raw_b, raw_2)}, {"wo_b as shipped", chain(raw_q, raw_a, z_b, raw_2)}, {"wo_b and wo_a", chain(raw_q, z_a, b_bulk, raw_2)},
-                {"wo_b, wo_a, wq_b", chain(z_q, z_a, b_bulk, raw_2)}, {"all packed, tide", chain(z_q, z_a, b_tide, t_2)}, {"all packed, bulk", chain(z_q, z_a, b_bulk, l_2)}},
+            suite("all four" + on, {{"raw", chain(raw_q, raw_a, raw_b, raw_2)}, {"wo_b as shipped", chain(raw_q, raw_a, z_b, raw_2)}, {"wo_b and wo_a", chain(raw_q, z_a, b_best, raw_2)},
+                {"all, shipped kernels", chain(z_q, z_a, z_b, z_2)}, {"all, repaired", chain(z_q, z_a, b_best, l_2)}},
                 all, mb(nq, Q) + mb(grp * OR, GK) + mb(H, kb) + mb(H, ks), copies, ms, reps);
         }
     }
