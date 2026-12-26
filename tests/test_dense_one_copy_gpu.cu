@@ -365,7 +365,7 @@ struct Start {
         ok = zb.init_from_runtime_weights(m, cfg, H, kIndexHeads * kIndexHeadDim, Q, [](int) noexcept { return false; }, s, z, &packer);
         packed = packer.matrices;
         std::memcpy(drops, packer.drops, sizeof(drops));
-        ok = ok || (packed == 0u && !zb.stats().disabled_by_error); // as the runtime: nothing was worth packing, all stay raw
+        ok = packer.right(ok, zb.stats().disabled_by_error);
         if (ok) GPU(one::place_rest(store, u, owned, ids, raw));
     }
     ~Start() { for (void* p : owned) cudaFree(p); }
@@ -432,12 +432,16 @@ void start(const Four& a, const Four& b) {
             small += w.hw.size() + w.hs.size();
         }
         const size_t blobs = t.zb.stats().z2b_bytes_total; // a half that is not needed leaves no hole
-        check(t.u.blobs.used() >= blobs && t.u.blobs.used() < blobs + 16u * 4096u, "the packed matrices do not lie one behind the other", k);
+        check(t.u.blobs.bytes() == 0u || (t.u.blobs.used() >= blobs && t.u.blobs.used() < blobs + 16u * 4096u), "the packed matrices do not lie one behind the other", k);
         check(t.raw == raw && t.packed == packed && t.ids.size() == 8u - packed && t.zb.stats().raw_bytes_total == small, "the counts are wrong", k);
         ++split;
         std::printf("start: two nodes, limit %.5f: %u matrices packed, %u raw\n", z.max_size_ratio, packed, 8u - packed);
     }
     check(split == 3, "not every split was tested", split);
+    z.max_size_ratio = 0.1; // nothing packs that well
+    Start t(a, b, 1, 0, -1, z);
+    check(t.ok && t.packed == 0u && t.ids.size() == 8u, "nothing packs, and the start is not right", int(t.packed));
+    for (int i = 0; i < 8 && t.ok; ++i) check(t.kind_of_memory(i / 4, i % 4) == 0, "nothing packs, and a matrix is not raw", i);
 }
 
 int run(int argc, char** argv) {

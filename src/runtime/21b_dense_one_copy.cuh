@@ -140,11 +140,10 @@ bool Ds41Tp4Runtime::init_dense_one_copy(std::string* err_out) {
     const bool some  = zb->init_from_runtime_weights(*weights_, cfg_, kHiddenSize, kIndexHeads * kIndexHeadDim, kQLoraRank,
                                                      [](int L) noexcept { return is_index_source_layer(L); }, stream_, zcfg, &packer);
     const auto stats = zb->stats();
-    // Without an error nothing was worth packing, or there is too little memory for it. Then all matrices stay raw.
-    if (some ? packer.matrices == 0u : stats.disabled_by_error || packer.matrices != 0u) {
+    if (!packer.right(some, stats.disabled_by_error)) {
         return fail("the matrices could not be packed, start with DS41_DENSE_ONE_COPY=0");
     }
-    if (some) z2b_bridge_ = zb.release();
+    if (some) z2b_bridge_ = zb.release(); else d.gpu.close();
 
     uint64_t left = 0u;
     if (!check_cuda(one::place_rest(*d.store, d.gpu, d.raw, d.raw_ids, left), "dense raw", err_out)) return false;
