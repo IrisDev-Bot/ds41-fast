@@ -40,6 +40,7 @@ Thank you to the DGX Spark builders who published their code, notes and measurem
 - **RadixAttention (SGLang)** — Prefix-tree KV sharing design, studied in the standalone `include/ds41_kv_database.hpp`.
 - **Suffix automata and corpus suffix trees** — Exact prompt and context n-gram drafting (`include/ds41_stochastic_sam.hpp`, `include/ds41_corpus_suffix.hpp`).
 - **DeepSelect** ([`deepseek-ai/DeepSelect`](https://github.com/deepseek-ai/DeepSelect), MIT, © 2025 DeepSeek) — Filtering candidates early and refining only the survivors in shared memory, adapted to the CSA2 candidate and L20 block selectors (`include/ds41_csa2_longctx.cuh`). No code copied.
+- **Databricks Dolly 15k** ([`databricks/databricks-dolly-15k`](https://huggingface.co/datasets/databricks/databricks-dolly-15k), CC BY-SA 3.0) — 141 of its questions are among the prompts behind the four numbers of `DS41_SAMPLED_SIBLING` (`tools/fit_draft_sibling.py`). None of its text is in this repository.
 - **Directional ablation ([Arditi et al.](https://arxiv.org/abs/2406.11717))** — Inference-time residual-stream projection, the basis for GLP steering (`src/ds41_glp.cpp`).
 
 ## Benchmarking, Evaluation & Runtime Stack
