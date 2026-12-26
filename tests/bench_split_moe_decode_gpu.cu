@@ -343,6 +343,7 @@ static int run(int argc, char** argv) {
     });
 
     int bad = 0;
+    long compared = 0;
     const auto check_promoted = [&] { // the promoted slots hold the expert that the proxy named last
         CK(cudaDeviceSynchronize());
         for (int v = 0; v < kVictims && drive; ++v) {
@@ -502,6 +503,9 @@ static int run(int argc, char** argv) {
 
         struct Arm { std::string name; std::function<void(int, cudaStream_t)> layer; bool compare; };
         std::vector<Arm> arms;
+        const auto wanted = [&](const Arm& a) {
+            return (only.empty() || a.name.find(only) != std::string::npos) && (skip.empty() || a.name.find(skip) == std::string::npos);
+        };
         int in_wait = 0; // DS41_TP2_PROMO_IN_WAIT, while an arm is captured
         auto csr_of = [&](int l, cudaStream_t st) {
             CK(sp::launch_tp2_split_hot_cold_csr(
@@ -653,7 +657,7 @@ static int run(int argc, char** argv) {
         }, true});
         for (const char* n : {"stage stream 1", "csr+W13+W2 stream 1", "X6 and late promo", "X4 all three"}) {
             const auto it = std::find_if(arms.begin(), arms.end(), [&](const Arm& a) { return a.name == n; });
-            if (it == arms.end()) continue;
+            if (it == arms.end() || !ds41::split_strips::supports(kI, M, kH)) continue; // else the kernels without the prefetch run
             const Arm of = *it;
             arms.push_back({of.name + " + L2PF", [&l2pf, of](int l, cudaStream_t s) { l2pf = true; of.layer(l, s); l2pf = false; }, of.compare});
         }
@@ -678,8 +682,7 @@ static int run(int argc, char** argv) {
             // An arm depends on the one before it, so that must change. The first one of all is the reference.
             if (r > 0 || seed != 0) std::shuffle(order.begin() + (r == 0), order.end(), dice);
             for (const size_t a : order) {
-                if (!only.empty() && arms[a].name.find(only) == std::string::npos && (a != 0 || r > 0)) continue;
-                if (!skip.empty() && arms[a].name.find(skip) != std::string::npos) continue;
+                if (!wanted(arms[a]) && (a != 0 || r > 0)) continue; // the reference always runs once
                 if (arms[a].compare) CK(cudaMemset(d_out.p, 0xFF, d_out.n * sizeof(float)));
                 CK(cudaMemset(d_part.p, 0xFF, d_part.n * sizeof(float))); // nobody may use the partials of the arm before
                 CK(cudaMemset(d_act.p, 0x7F, d_act.n));
@@ -708,7 +711,7 @@ static int run(int argc, char** argv) {
                         size_t live = 0;
                         for (float v : ref) live += v == v && v != 0.0f;
                         if (live < ref.size() * 9 / 10) { std::printf("REFERENCE IS EMPTY: %zu of %zu\n", live, ref.size()); bad = 1; }
-                    } else if (std::memcmp(ref.data(), out.data(), out.size() * sizeof(float)) != 0) {
+                    } else if (compared += a != 0; std::memcmp(ref.data(), out.data(), out.size() * sizeof(float)) != 0) {
                         std::printf("BYTES DIFFER: %s at M=%d, repetition %d\n", arms[a].name.c_str(), M, r);
                         bad = 1;
                     }
@@ -744,7 +747,7 @@ static int run(int argc, char** argv) {
         std::fflush(stdout);
         const auto keep_ref = std::make_shared<const std::vector<float>>(ref);
         for (size_t a = 0; a < exec.size(); ++a) {
-            if (mix > 0 && arms[a].name[0] == 'X') steps.push_back({M, arms[a].name, exec[a], keep_ref, tables0});
+            if (mix > 0 && arms[a].name[0] == 'X' && wanted(arms[a])) steps.push_back({M, arms[a].name, exec[a], keep_ref, tables0});
             else CK(cudaGraphExecDestroy(exec[a]));
         }
         for (cudaStream_t x : {st, aux, side}) CK(cudaStreamDestroy(x));
@@ -780,6 +783,7 @@ static int run(int argc, char** argv) {
         CK(cudaStreamDestroy(st));
     }
     if (ctrl->fault != 0) { std::printf("RING FAULT\n"); bad = 1; }
+    if (compared == 0) { std::printf("NOTHING COMPARED\n"); bad = 1; }
     CK(cudaFreeHost(ctrl)); CK(cudaFreeHost(tx_buf));
     stop = true;
     proxy.join();
