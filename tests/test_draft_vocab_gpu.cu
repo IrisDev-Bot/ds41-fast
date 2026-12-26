@@ -500,8 +500,8 @@ void check_rollout(Chain& c, const __nv_bfloat16* x, int rounds) {
                     const ptrdiff_t i = c.at(j, w, rows) + r - c.packets;
                     const Cand &a = t[0][static_cast<size_t>(i)], &b = t[1][static_cast<size_t>(i)];
                     ++steps;
-                    for (int k = 0; k < k_local; ++k) {
-                        other_ids += a.id[k] != b.id[k] || a.id[k] < s.first || a.id[k] >= s.first + s.V;
+                    for (int k = 0; k < static_cast<int>(std::size(a.id)); ++k) { // a rank sends k_local candidates, the rest is empty
+                        other_ids += a.id[k] != b.id[k] || (k < k_local ? a.id[k] < s.first || a.id[k] >= s.first + s.V : a.id[k] >= 0);
                         other_bits += !same(a.v[k], b.v[k]);
                     }
                     if (std::isfinite(a.res_lse) && std::isfinite(b.res_lse)) worst = std::max(worst, static_cast<double>(std::fabs(a.res_lse - b.res_lse)));

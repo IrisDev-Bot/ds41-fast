@@ -57,15 +57,15 @@ inline constexpr bool in_turn(Mode mode, int32_t position, uint64_t seed) noexce
 }
 
 // Order of the rows of a shard in its 4-bit plane: first the kept rows, then the dropped ones, both ascending, so that
-// equal scores keep their order. Whole tiles of kept rows: the last one is filled up with the lowest dropped rows. Empty if
-// the shard is not part of this vocabulary or has nothing to drop.
+// equal scores keep their order. Whole tiles of kept rows: the last one is filled up with the last dropped rows, which are
+// rare tokens. Empty if the shard is not part of this vocabulary or has nothing to drop.
 inline std::vector<int32_t> shard_order(int first_id, int rows, int& kept_rows) {
     std::vector<int32_t> out;
     kept_rows = 0;
     if (first_id < 0 || rows <= 0 || rows % kTile != 0 || first_id > kIds - rows) return out;
     std::vector<uint8_t> in(static_cast<size_t>(rows));
     for (int v = 0; v < rows; ++v) kept_rows += in[static_cast<size_t>(v)] = kept(first_id + v);
-    for (int v = 0; v < rows && kept_rows % kTile != 0; ++v) if (!in[static_cast<size_t>(v)]) { in[static_cast<size_t>(v)] = 1; ++kept_rows; }
+    for (int v = rows - 1; v >= 0 && kept_rows % kTile != 0; --v) if (!in[static_cast<size_t>(v)]) { in[static_cast<size_t>(v)] = 1; ++kept_rows; }
     if (kept_rows == 0 || kept_rows == rows) { kept_rows = 0; return out; }
     out.reserve(in.size());
     for (const uint8_t want : {1, 0}) for (int v = 0; v < rows; ++v) if (in[static_cast<size_t>(v)] == want) out.push_back(v);

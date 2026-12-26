@@ -3403,7 +3403,7 @@ inline void launch_dspark_asym_lse_final_pack_p17f(
     const float* d_temps = nullptr,
     int j = 0,
     int k_race_local = 0,
-    const RowMap* map = nullptr // one and two nodes, without the race
+    const RowMap* map = nullptr // up to three nodes, without the race
 ) {
     if (map != nullptr) {
         const auto launch = [&](auto k) {
@@ -3412,7 +3412,8 @@ inline void launch_dspark_asym_lse_final_pack_p17f(
                 d_part_top12, d_out_top12, bc, n_ctas, pack_offset, nullptr, nullptr, nullptr, 0, *map);
         };
         if (k_local >= 12) launch(std::integral_constant<int, 12>{});
-        else launch(std::integral_constant<int, 4>{});
+        else if (k_local == 4) launch(std::integral_constant<int, 4>{});
+        else launch(std::integral_constant<int, 2>{});
         return;
     }
     const bool use_hyb = (k_race_local > 0 && d_seeds != nullptr && d_seq_pos_base != nullptr && d_temps != nullptr);
