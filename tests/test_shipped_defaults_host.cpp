@@ -59,6 +59,7 @@
 #include "ds41_dspark_wait_l2pf.hpp"
 #include "ds41_lmhead_g16_rt.hpp"
 #include "ds41_mhc_behind_ar.hpp"
+#include "ds41_page_kinds.hpp"
 #include "ds41_offload_step_price.hpp"
 #include "ds41_shared_prefill.hpp"
 #include "ds41_decode_share.hpp"
@@ -317,6 +318,10 @@ std::vector<Row> table() {
             // On at one and two nodes.
             const auto on = [](int w) { return ds41::dense_one::decide(w, true, std::getenv("DS41_DENSE_ONE_COPY")).on; };
             return on(3) || on(4) || on(1) != on(2) ? "other" : b(on(1)); }},
+        {"DS41_PAGE_KINDS", "2", kOn, [] {
+            // On at one and two nodes.
+            const auto value = [](int w) { return ds41::page_kinds::switch_from_env(w).value; };
+            return value(3) != -1 || value(4) != -1 || value(1) != value(2) ? "other" : n(value(1)); }},
         {"DS41_SHARD_ATTN_DECODER", "1", kOn, [] {
              return b(ds41::attn_shard_load::decide(2, std::getenv("DS41_SHARD_ATTN_DECODER"), false).on);
          }},

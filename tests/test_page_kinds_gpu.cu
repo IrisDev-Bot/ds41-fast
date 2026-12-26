@@ -234,7 +234,8 @@ int main() {
         const uint64_t   was   = free_mib();
         go(pk::hold_free(std::max<uint64_t>(kKeepMiB, was - (uint64_t{50} << 10)), 0), "hold_free"); // 50 GiB, the test needs 60 free
         const bool sorted = pk::held_mib() != 0u;
-        one_kind = one_kind || !sorted;
+        CHECK(sorted || pk::one_kind()); // else the log tells why not
+        one_kind = one_kind || pk::one_kind();
         void* slab[8] = {};
         for (void*& q : slab) go(pk::device_malloc(&q, kSlab), "device_malloc");
         go(pk::give_back_rest(), "give_back_rest");

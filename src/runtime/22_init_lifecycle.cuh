@@ -2851,7 +2851,9 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         struct SortedPages {
             ~SortedPages() { (void)ds41::page_kinds::give_back_rest(); }
         } sorted_pages;
-        if (ds41::page_kinds::slots_too(std::getenv("DS41_PAGE_KINDS")) && !ds41::page_kinds::hold_free(min_free_ram_mib_, weights_->rank())) {
+        const bool sort_slots = ds41::page_kinds::switch_from_env(weights_->world_size()).slots();
+        // The budget above counts bytes, device_malloc() whole pages of 2 MiB.
+        if (sort_slots && !ds41::page_kinds::hold_free(min_free_ram_mib_ - 2u * ds41::tp2::kNumLayers, weights_->rank())) {
             if (err_out) *err_out = "DS41_PAGE_KINDS: memory could not be given back";
             return false;
         }
@@ -2882,7 +2884,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
             if (err_out) *err_out = "DS41_PAGE_KINDS: memory could not be given back";
             return false;
         }
-        if (ds41::page_kinds::slots_too(std::getenv("DS41_PAGE_KINDS"))) {
+        if (sort_slots) {
             std::fprintf(stderr, "[ds41_memory] rank=%d expert slots: %d of %td slabs came right after enough pages of one kind went back\n", weights_->rank(), ds41::page_kinds::sorted_mallocs(),
                          std::count(tp2_resident_from_carveout_.begin(), tp2_resident_from_carveout_.end(), false));
         }
@@ -3186,7 +3188,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     tp2_residency_digest_u64_ = ds41::tp2_ws::fold_split(tp2_residency_digest_u64_, tp2_pool_backing_.loan_count);
     const double preload_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pre0).count();
     // Not right after the slabs were allocated: for some seconds the driver still cleans what went back.
-    if (is_mode_a && std::getenv("DS41_PAGE_KINDS")) {
+    if (is_mode_a && ds41::page_kinds::switch_from_env(weights_->world_size()).speeds()) {
         std::vector<ds41::page_kinds::Span> layers;
         for (uint32_t l = 0u; l < ds41::tp2::kNumLayers; ++l) {
             if (!tp2_resident_cuda_ptrs_[l] || tp2_resident_from_carveout_[l]) continue;

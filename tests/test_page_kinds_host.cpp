@@ -18,11 +18,13 @@ using namespace ds41::page_kinds;
 constexpr size_t P = kPageBytes;
 
 void test_switch() {
-    CHECK(!enabled(nullptr));
-    CHECK(!enabled(""));
-    CHECK(!enabled("0"));
-    CHECK(enabled("1"));
-    CHECK(enabled("2") && !slots_too("2") && slots_too("1") && !slots_too("0") && !slots_too(nullptr) && !enabled("3"));
+    const auto is = [](Switch s, bool weights, bool slots, bool speeds) { return s.weights() == weights && s.slots() == slots && s.speeds() == speeds; };
+    for (const int world : {1, 2, 3, 4}) {
+        CHECK(is(switch_of(nullptr, world), world <= 2, false, world <= 2));
+        CHECK(is(switch_of("0", world), false, false, true) && is(switch_of("", world), false, false, true) && is(switch_of("3", world), false, false, true));
+        CHECK(is(switch_of("1", world), true, true, true) && is(switch_of("2", world), true, false, true));
+        CHECK(is(switch_of("-1", world), false, false, false));
+    }
 }
 
 void test_layers_of() {

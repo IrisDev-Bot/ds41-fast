@@ -125,7 +125,8 @@ bool Ds41Tp4Runtime::init_dense_one_copy(std::string* err_out) {
         dense_one_.reset();
         return true;
     }
-    const uint64_t before_mib = read_host_mem_available_mib_cqsp64();
+    uint64_t before_mib = read_host_mem_available_mib_cqsp64();
+    if (before_mib != 0u) before_mib += ds41::page_kinds::held_mib(); // sorted pages for the packed matrices
     d.unseen.lists            = one::cpu_list_mib();
     if (!check_cuda(d.gpu.init(layout), "dense buffer", err_out)) return false;
 
@@ -145,7 +146,7 @@ bool Ds41Tp4Runtime::init_dense_one_copy(std::string* err_out) {
         std::fprintf(stderr, "[ds41_memory] rank=%d packed weights: %zu MiB of sorted pages for %llu MiB\n", weights_->rank(),
                      d.gpu.blobs.sorted() >> 20, static_cast<unsigned long long>(stats.z2b_bytes_total >> 20));
     }
-    if (std::getenv("DS41_PAGE_KINDS") && !ds41::page_kinds::log_speed(d.gpu.blobs.four_layers(), weights_->rank(), "packed weights")) {
+    if (ds41::page_kinds::switch_from_env(weights_->world_size()).speeds() && !ds41::page_kinds::log_speed(d.gpu.blobs.four_layers(), weights_->rank(), "packed weights")) {
         mark_teardown_quarantined();
         return fail("the GPU does not answer");
     }

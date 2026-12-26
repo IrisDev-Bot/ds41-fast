@@ -29,10 +29,17 @@ inline constexpr size_t kHandleBytes = size_t{64} << 10; // kernel memory for on
 // So many pages are sorted for the weights, 40 GiB. Linux may hand out long stretches of one kind, few pages can all be equal.
 inline constexpr size_t kPoolPages = 20480u;
 
-// DS41_PAGE_KINDS=1: the dense weights, the matrices of the draft model and the expert slots of each layer. 2, only to compare:
-// not the slots. 0: off, but the log tells how fast the memory of the weights and experts reads. Unset: off.
-inline bool enabled(const char* env) noexcept { return env != nullptr && (std::atoi(env) == 1 || std::atoi(env) == 2); }
-inline bool slots_too(const char* env) noexcept { return env != nullptr && std::atoi(env) == 1; }
+// DS41_PAGE_KINDS. 2, with one and two nodes on by default: the dense weights and the matrices of the draft model. 1: the expert
+// slots of each layer, too. 0: off, but the log tells how fast the memory of the weights and experts reads. Unset with more
+// nodes: off, without that.
+struct Switch {
+    int value = -1;
+    bool weights() const noexcept { return value == 1 || value == 2; }
+    bool slots() const noexcept { return value == 1; }
+    bool speeds() const noexcept { return value >= 0; }
+};
+inline Switch switch_of(const char* env, int world_size) noexcept { return {env ? std::atoi(env) : world_size <= 2 ? 2 : -1}; }
+inline Switch switch_from_env(int world_size) noexcept { return switch_of(std::getenv("DS41_PAGE_KINDS"), world_size); }
 
 // A part of a slab that decode steps read together.
 struct Span {
@@ -143,7 +150,8 @@ bool hold_free(uint64_t keep_free_mib, int rank) noexcept;
 // False: no memory, or do not start. After hold_free() also if less than keep_free_mib would stay free.
 bool device_malloc(void** p, size_t bytes) noexcept;
 int  sorted_mallocs() noexcept; // since hold_free(): how many came right after enough pages of one kind went back
-size_t held_mib() noexcept;     // 0 after hold_free(): the memory is not sorted, or of one kind anyway
+bool one_kind() noexcept;       // hold_free() found practically no pages of the other kind and holds nothing
+size_t held_mib() noexcept;     // what waits for take() or device_malloc()
 
 // Logs how fast random pages of each part read together: Span::at is an address here. 258 GB/s: one kind, 235: both. False: the
 // GPU does not answer, do not start.
