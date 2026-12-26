@@ -2944,7 +2944,8 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
 
     tp2_promo_late_  = ds41::tp2_split_moe::promo_stream_on(is_mode_a, weights_->world_size(), std::getenv("DS41_TP2_PROMO_STREAM"));
     tp2_cold_beside_ = ds41::tp2_split_moe::cold_beside_on(is_mode_a, weights_->world_size(), std::getenv("DS41_TP2_COLD_BESIDE"));
-    tp2_promo_in_wait_ = ds41::tp2_split_moe::promo_in_wait_level(tp2_promo_late_, tp2_cold_beside_, std::getenv("DS41_TP2_PROMO_IN_WAIT"));
+    tp2_promo_in_wait_ = ds41::tp2_split_moe::promo_in_wait_level(tp2_promo_late_, tp2_cold_beside_, weights_->world_size(),
+                                                                  std::getenv("DS41_TP2_PROMO_IN_WAIT"));
     tp2_engram_in_wait_ = ds41::early_work::engram_in_wait_level(weights_->world_size(), ds41::early_work::mask(),
                                                                  std::getenv("DS41_TP2_ENGRAM_IN_WAIT"));
     if (!alloc_dev_z(&d_tp2_work_ctrs_,     12u * sizeof(uint32_t), "d_tp2_work_ctrs") ||
