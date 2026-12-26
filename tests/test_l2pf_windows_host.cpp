@@ -220,7 +220,7 @@ void test_post_cursor() {
     }
 }
 
-// DS41_GAP_L2PF: on with two nodes, with one only if asked for, never with more, small passes only.
+// DS41_GAP_L2PF: both parts unless asked for otherwise, small passes only.
 void test_gap() {
     for (int M = 0; M <= 64; ++M) {
         for (unsigned bit : {kGapExperts, kGapAttn}) {
@@ -228,24 +228,22 @@ void test_gap() {
             CHECK(gap_on(3u, bit, M) == (M >= 1 && M <= 16));
         }
     }
-    for (int w = 1; w <= 4; ++w) CHECK(ds41::tp::tp_feature_policy(w).gap_l2pf == (w == 2));
-    for (bool two : {false, true}) {
-        CHECK(parse_gap(nullptr, two) == (two ? 3u : 0u) && parse_gap("", two) == (two ? 3u : 0u));
-        for (unsigned n = 0; n <= 3; ++n) {
-            const char v[2] = {char('0' + n), '\0'};
-            CHECK(parse_gap(v, two) == n);
-        }
-        for (const char* v : {"4", "-1", "a", "1 ", "03", "33"}) CHECK(parse_gap(v, two) == 0u);
+    for (int w = 1; w <= 4; ++w) CHECK(ds41::tp::tp_feature_policy(w).gap_l2pf_no_miss == (w == 1));
+    CHECK(parse_gap(nullptr) == 3u && parse_gap("") == 3u);
+    for (unsigned n = 0; n <= 3; ++n) {
+        const char v[2] = {char('0' + n), '\0'};
+        CHECK(parse_gap(v) == n);
     }
-    // A second start in the same process sees the environment of that moment and its own node count.
+    for (const char* v : {"4", "-1", "a", "1 ", "03", "33"}) CHECK(parse_gap(v) == 0u);
+    // A second start in the same process sees the environment of that moment.
     const char* const old = std::getenv("DS41_GAP_L2PF");
     const std::string keep = old != nullptr ? old : "";
     unsetenv("DS41_GAP_L2PF");
-    CHECK(gap_mask(true) == 3u && gap_mask(false) == 0u);
+    for (int w = 1; w <= 4; ++w) CHECK(gap_mask(ds41::tp::tp_feature_policy(w).nvme_offload) == (w <= 2 ? 3u : 0u));
     setenv("DS41_GAP_L2PF", "0", 1);
-    CHECK(gap_mask(true) == 0u);
+    for (int w = 1; w <= 4; ++w) CHECK(gap_mask(ds41::tp::tp_feature_policy(w).nvme_offload) == (w <= 2 ? 0u : 0u));
     setenv("DS41_GAP_L2PF", "1", 1);
-    CHECK(gap_mask(true) == 1u && gap_mask(false) == 1u);
+    for (int w = 1; w <= 4; ++w) CHECK(gap_mask(ds41::tp::tp_feature_policy(w).nvme_offload) == (w <= 2 ? 1u : 0u));
     if (old != nullptr) setenv("DS41_GAP_L2PF", keep.c_str(), 1); else unsetenv("DS41_GAP_L2PF");
     // The gate comes whole or not at all.
     const int gate = 0;

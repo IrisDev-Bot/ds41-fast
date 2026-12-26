@@ -293,6 +293,18 @@ inline bool env_tp2_decode_stream() noexcept {
     return on;
 }
 
+// DS41_TP2_STREAM_L2PF: while a block of that one launch multiplies a piece of W1 and W3, its next piece comes into the L2.
+inline constexpr bool kTp2StreamL2pfDefault = true;
+
+inline bool parse_tp2_stream_l2pf_env(const char* v) noexcept {
+    return v == nullptr || v[0] == '\0' ? kTp2StreamL2pfDefault : v[0] != '0';
+}
+
+inline bool env_tp2_stream_l2pf() noexcept {
+    static const bool on = parse_tp2_stream_l2pf_env(std::getenv("DS41_TP2_STREAM_L2PF"));
+    return on;
+}
+
 // Mode A vs Mode B promotion epilogue launch plan (100% CUDA-Graph safe).
 struct Tp2PromoteLaunchConfig {
     bool is_mode_a      = false;
@@ -4131,8 +4143,9 @@ inline cudaError_t launch_tp2_decode_phase_a_hot_slots(
     bool is_cold = false,
     uint32_t* d_fault_out = nullptr,
     bool decode_stream = env_tp2_decode_stream(),
-    uint32_t* d_strip_ctrs = nullptr // [split_strips::kCounterWords], cleared by the CSR step; null: no single launch
+    uint32_t* d_strip_ctrs = nullptr, // [split_strips::kCounterWords], cleared by the CSR step; null: no single launch
     // The single launch also needs d_fault_out: a wait that runs out leaves its work undone and must be able to say so.
+    bool stream_l2pf = env_tp2_stream_l2pf()
 ) noexcept {
     if (!offload_width_supported(inter_rank)) return cudaErrorInvalidValue;
     const OffloadBlobOffsets blob_offs = make_offload_blob_offsets(inter_rank, H);
@@ -4142,7 +4155,7 @@ inline cudaError_t launch_tp2_decode_phase_a_hot_slots(
         return ds41::split_strips::launch_split_experts(
             {d_x_fp8, d_x_scale, d_expert_rows, d_pair_rw, d_pair_slot, d_expert_offs, d_active_exp, d_hot_ei_map, d_num_hot,
              d_hot_slot_ptrs, d_act_fp8, d_act_scale, d_partials, d_work_ctrs, d_strip_ctrs, d_fault_out, blob_offs},
-            sm_count, stream);
+            sm_count, stream, stream_l2pf);
     }
     auto dispatch = [&](auto is_cold_tag, auto dev_tbl_tag) -> cudaError_t {
         constexpr bool kIsCold = decltype(is_cold_tag)::value;
