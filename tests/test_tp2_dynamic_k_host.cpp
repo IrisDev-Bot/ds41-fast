@@ -748,6 +748,7 @@ void test_sampled_stream_plan() {
                 const auto prices = base.for_step(0.06, 1, 1, false);
                 const bool sampled_plan = prices.stream_prices;
                 CHECK(sampled_plan == on);
+                // Corrected here at both sizes, also where the engine does not (two nodes from 0.95 on): the text may never depend on it.
                 if (sampled_plan) budget::blend_tree_probs(5, 1.0f, conf, p, q, r, arm == 2);
                 ds41::routing::Planner planner{};
                 planner.prepare(5, p, q, r, ds41::joint_survival::Model{});
