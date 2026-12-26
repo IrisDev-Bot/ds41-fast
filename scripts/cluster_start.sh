@@ -266,9 +266,9 @@ if [[ "$DS41_VISION" == 0 && -n "$DS41_VISION_PACK" ]]; then
 fi
 
 DS41_MIN_FREE_MIB="${DS41_MIN_FREE_MIB:-3072}"
-# One and two nodes run close to the floor. There the engine stops growing KV before the watchdog has to act.
+# One to three nodes run close to the floor. There the engine stops growing KV before the watchdog has to act.
 ENGINE_FLOOR_MARGIN_MIB=0
-if nvme_offload_world; then ENGINE_FLOOR_MARGIN_MIB=512; fi
+if (( WORLD_SIZE < 4 )); then ENGINE_FLOOR_MARGIN_MIB=512; fi
 DS41_PREBOOT_COMPACT="${DS41_PREBOOT_COMPACT:-1}"
 DS41_VERIFY_ENGRAM="${DS41_VERIFY_ENGRAM:-1}"
 DS41_CUDA_LIB_DIR_EXPLICIT=0

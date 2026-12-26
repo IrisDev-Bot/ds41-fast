@@ -819,8 +819,8 @@ class LauncherTests(unittest.TestCase):
         self.assertIn('>>"$LOG"\n      kill -TERM "$PID"', start_src)
 
     def test_engine_floor_above_watchdog_floor(self):
-        """One and two nodes: the engine stops growing 512 MiB above the floor of the watchdog. Others: same floor."""
-        for hosts, engine in (("spark-01", 3584), ("spark-01 spark-02", 3584), ("a b c", 3072), ("a b c d", 3072)):
+        """One to three nodes: the engine stops growing 512 MiB above the floor of the watchdog. Four: same floor."""
+        for hosts, engine in (("spark-01", 3584), ("spark-01 spark-02", 3584), ("a b c", 3584), ("a b c d", 3072)):
             out = self.invoke(config=f"DS41_HOSTS=({hosts})\n")
             self.assertEqual(out.count(f"DS41_MIN_FREE_MIB={engine} "), len(hosts.split()))
             self.assertIn("MemAvailable>=3072 MiB", out)
