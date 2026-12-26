@@ -81,7 +81,7 @@ pub fn pixels_can_fit<'a>(images: impl Iterator<Item = &'a PreparedImage>) -> Re
 
 pub fn never_fit_text(rc: i32) -> Option<String> {
     let (need, cap) = (IMAGES_NEVER_FIT.saturating_sub(rc), MAX_OUTSTANDING_VISION_HOST_BYTES >> 20);
-    (need > 0).then(|| format!("the images of this request that are not cached need {need} MiB, the server takes {cap} MiB at a time: send fewer or smaller ones"))
+    (need > 0).then(|| format!("the pixels of the images in this request need {need} MiB, the server takes {cap} MiB at a time: send fewer or smaller ones"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -407,8 +407,19 @@ impl PreparedImage {
         }
         self.patches_f32 = p.patches_f32;
         self._host_reservation = p._host_reservation;
-        self.raw = KeptFile::none();
+        if self.features.is_none() {
+            self.raw = KeptFile::none();
+        }
         Ok(())
+    }
+
+    /// Gives the pixels back that the engine was to compare with the features. The next `materialize_until` decodes them again.
+    fn release_comparison(&mut self) {
+        if self.features.is_some() && !self.patches_f32.is_empty() {
+            self.patches_f32 = Vec::new();
+            self._host_reservation = VisionHostGuard { counter: &OUTSTANDING_HOST_PATCH_BYTES, bytes: 0 };
+            self.result = ffi::DS41_IMAGE_NEEDED;
+        }
     }
 
     pub fn ffi_ref(&mut self, verify: bool) -> ffi::Ds41ImageRef {
@@ -419,7 +430,7 @@ impl PreparedImage {
                 self.patches_f32.as_ptr()
             },
             // Left out while `raw` waits: so the engine asks for the pixels, unless the prefix holds the image.
-            features_bf16: self.features.as_ref().filter(|_| self.raw.bytes.is_empty()).map_or(std::ptr::null(), |f| f.as_ptr()),
+            features_bf16: self.features.as_ref().filter(|_| self.raw.bytes.is_empty() || !self.patches_f32.is_empty()).map_or(std::ptr::null(), |f| f.as_ptr()),
             features_out: self.features_out.as_mut().map_or(std::ptr::null_mut(), FeatureBuf::as_mut_ptr),
             source_id: self.source_id,
             n_vit_h: self.n_vit_h,
@@ -668,7 +679,11 @@ pub fn submit_resolving_with<T>(
             (encode.is_none() || i.features.is_some()) && (!i.patches_f32.is_empty() || i.result == ffi::DS41_IMAGE_NEEDED)
         });
         pixels_can_fit(carried).map_err(SubmitResolveError::Engine)?;
-        // Another ask means that the reusable prefix shrank in between (the donor was evicted).
+        // Another ask means that the reusable prefix shrank in between (the donor was evicted). Then an encoder job may need
+        // the room of the images that were decoded for the last attempt, to compare them.
+        if encode.is_some() && images.iter().any(|i| i.result == ffi::DS41_IMAGE_NEEDED && i.features.is_none()) {
+            images.iter_mut().for_each(PreparedImage::release_comparison);
+        }
         let mut needed: Vec<_> = images.iter_mut().filter(|i| i.result == ffi::DS41_IMAGE_NEEDED).collect();
         // An encoder job gives the memory of its image back, so images that hold some go before those that need it,
         // and those to compare, which keep it, go last.

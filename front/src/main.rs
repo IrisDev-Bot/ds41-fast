@@ -12124,7 +12124,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         };
         let tok = default_fallback_tokenizer();
         let chat = |b: &str| handle_chat_completions(&engine, tok, b, &|| false);
-        let text = "the images of this request that are not cached need 260 MiB, the server takes 256 MiB at a time";
+        let text = "the pixels of the images in this request need 260 MiB, the server takes 256 MiB at a time";
         let (many, one) = (body("never", 76), body("later", 1)); // 3.41 MiB each
         for _ in 0..2 {
             let r = chat(&many);
@@ -12191,17 +12191,19 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         // DS41_VISION_CACHE_VERIFY=1: cached images bring their pixels, 75 of them at most. Without the ones in the prefix.
         let verify = vision_cache::FeatureCache::new(1 << 30, 0, true, Box::new(|| None));
         verify.activate(b"w");
+        let images_grid = vision_cache::Grid { n_vit_h: 39, n_vit_w: 39, n_llm_h: 13, n_llm_w: 13, span_tokens: 184 };
         for i in 0..77 {
             let raw = vision::parse_data_image_url(&tagged_png_url(&format!("many-{i}"))).unwrap();
-            let grid = vision_cache::Grid { n_vit_h: 39, n_vit_w: 39, n_llm_h: 13, n_llm_w: 13, span_tokens: 184 };
             // The last one is known, but no longer cached.
-            verify.admit(verify.source_id(&raw), grid, if i < 76 { vision_cache::FeatureBuf::zeroed(184 * 5120) } else { None });
+            verify.admit(verify.source_id(&raw), images_grid, if i < 76 { vision_cache::FeatureBuf::zeroed(184 * 5120) } else { None });
         }
-        // `submit` as the engine does it, with the first `prefix` images in the prefix.
-        let compare = |ids: std::ops::Range<usize>, prefix: usize, encode: Option<&mut vision::EncodeFn>| {
-            let images: Vec<_> = ids.map(|i| image(&verify, i)).collect();
-            let cached = images.iter().filter(|i| i.features.is_some()).count();
+        // `submit` as the engine does it, with the first images in the prefix: `prefixes` for one attempt after the other.
+        let compare_shrinking = |ids: &[usize], prefixes: &[usize], encode: Option<&mut vision::EncodeFn>| {
+            let images: Vec<_> = ids.iter().map(|&i| image(&verify, i)).collect();
+            let cached: Vec<_> = images.iter().map(|i| i.features.is_some()).collect();
+            let mut attempts = prefixes.iter().chain(std::iter::repeat(prefixes.last().unwrap()));
             vision::submit_resolving_with(&verify, vec![0], images, None, &|| false, encode, |p, mut imgs| {
+                let prefix = *attempts.next().unwrap();
                 let mut rc = ffi::DS41_OK;
                 for (i, img) in imgs.iter_mut().enumerate() {
                     let r = img.ffi_ref(true);
@@ -12211,10 +12213,13 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
                         rc = ffi::DS41_ERR_IMAGE_DATA;
                     }
                     let both = !r.patches_f32.is_null() && !r.features_bf16.is_null() && r.flags & ffi::DS41_IMAGE_FLAG_VERIFY != 0;
-                    assert!(rc != ffi::DS41_OK || both == (prefix..cached).contains(&i), "image {i} is compared");
+                    assert!(rc != ffi::DS41_OK || both == (i >= prefix && cached[i]), "image {i} is compared");
                 }
                 (rc, (), p, imgs)
             })
+        };
+        let compare = |ids: std::ops::Range<usize>, prefix: usize, encode: Option<&mut vision::EncodeFn>| {
+            compare_shrinking(&ids.collect::<Vec<_>>(), &[prefix], encode)
         };
         assert_eq!((compare(0..75, 0, None), compare(0..76, 1, None)), (Ok(()), Ok(())));
         assert!(vision::never_fit_text(compare(0..76, 0, None).unwrap_err().rc()).unwrap().contains("need 260 MiB"));
@@ -12228,6 +12233,11 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         // Encoder jobs run first and give the memory back: one next to 75 cached images, then 75 next to a cached one.
         assert_eq!(compare(1..77, 0, Some(&mut encode)), Ok(()));
         assert_eq!(compare(76..152, 0, Some(&mut encode)), Ok(()));
+        // The new image was in the prefix when the 75 others were decoded, and is not any more: they make room for its job.
+        let ids: Vec<_> = std::iter::once(300).chain(0..75).collect();
+        let known = vision::parse_data_image_url(&tagged_png_url("many-300")).unwrap();
+        verify.admit(verify.source_id(&known), images_grid, None);
+        assert_eq!(compare_shrinking(&ids, &[1, 0], Some(&mut encode)), Ok(()));
     }
 
     /// Many requests that wait, each with the file of an image that the server has seen before or with an input that
