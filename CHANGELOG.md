@@ -27,6 +27,7 @@ Measured at 2,200&nbsp;MHz, each change alone, so do not add them up. All are on
 
 - **Three Sparks:** running chats no longer pause for the management network when a conversation is evicted, the context memory grows or a picture arrives. With `DS41_PEERS` on Wi-Fi, 7 of 8 rounds of four staggered 15K prompts had a pause above 1.6&nbsp;s with v0.19.0, and none of 8 with v0.20.0. [More](docs/tp3.md).
 - **A drive that hangs:** a read that never comes back while the server stops can no longer write into memory that was already freed. Very unlikely, and also in v0.19.0.
+- **One Spark, memory runs out while a draft is prepared:** the engine now always stops with a final error, as the server already did. Before, a program that calls the library itself could try the step again and get other tokens.
 
 ### New (v0.20.0)
 
