@@ -9,7 +9,7 @@
 //! comparing token IDs.
 
 use crate::vision::{count_kept, VisionHostReservation};
-use crate::JsonVal;
+use crate::{vision_cache, JsonVal};
 use std::collections::HashMap;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -184,11 +184,14 @@ impl Inner {
 pub struct ResponseStore {
     limits: StoreLimits,
     inner: Mutex<Inner>,
+    /// Is less memory free than the engine needs to grow (`DS41_MIN_FREE_MIB`)?
+    little_memory: fn() -> bool,
 }
 
 impl ResponseStore {
     pub fn new(limits: StoreLimits) -> Self {
-        Self { limits, inner: Mutex::new(Inner::default()) }
+        let little_memory = || vision_cache::mem_available().is_some_and(|free| free < vision_cache::min_free_bytes());
+        Self { limits, inner: Mutex::new(Inner::default()), little_memory }
     }
 
     pub fn limits(&self) -> &StoreLimits {
@@ -228,16 +231,20 @@ impl ResponseStore {
         if !self.fits(&history, body.len()) {
             return;
         }
+        let little_memory = (self.little_memory)();
         let mut g = self.lock();
         let mut dropped = self.expire(&mut g, now);
         dropped.extend(g.remove(id));
+        // With little memory a store above a quarter of its size does not grow: the oldest responses make room. Only the
+        // newest one stays in any case, so a single long conversation still grows.
+        let limit = if little_memory { g.bytes.max(self.limits.max_bytes / 4) } else { self.limits.max_bytes };
         g.tick += 1;
         let (new, kept) = history.retain();
         g.bytes += body.len() + new;
         let tick = g.tick;
         g.entries.insert(id.to_string(), Entry { body, history, last_used: now, tick });
         // The new response is the most recent one and fits on its own, so it is never the victim.
-        while g.entries.len() > self.limits.max_responses || g.bytes > self.limits.max_bytes {
+        while g.entries.len() > self.limits.max_responses || (g.bytes > limit && g.entries.len() > 1) {
             let Some(oldest) = g.entries.iter().min_by_key(|(_, e)| e.tick).map(|(id, _)| id.clone()) else {
                 break;
             };
@@ -297,11 +304,8 @@ mod tests {
     use super::*;
 
     fn store(max_responses: usize, max_bytes: usize, ttl_secs: u64) -> ResponseStore {
-        ResponseStore::new(StoreLimits {
-            max_responses,
-            max_bytes,
-            ttl: (ttl_secs > 0).then(|| Duration::from_secs(ttl_secs)),
-        })
+        let limits = StoreLimits { max_responses, max_bytes, ttl: (ttl_secs > 0).then(|| Duration::from_secs(ttl_secs)) };
+        ResponseStore { little_memory: || false, ..ResponseStore::new(limits) }
     }
 
     fn turn(text: &str) -> Vec<JsonVal> {
@@ -403,6 +407,24 @@ mod tests {
         assert!(!st.fits(&History::default().append(turn(&"y".repeat(4000))), 10));
         st.insert("big", body(&"y".repeat(4000)), History::default());
         assert!(st.get("big").is_none() && st.get("b").is_some());
+    }
+
+    #[test]
+    fn with_little_memory_only_a_small_store_grows() {
+        let mut st = store(100, 4000, 0);
+        let add = |st: &ResponseStore, ids: &str| ids.chars().for_each(|id| st.insert(&id.to_string(), body(&"x".repeat(500)), History::default()));
+        let ids = |st: &ResponseStore| { let mut ids: Vec<_> = st.lock().entries.keys().cloned().collect(); ids.sort(); ids.concat() };
+        st.little_memory = || true;
+        add(&st, "abc"); // a quarter is always there
+        assert_eq!((ids(&st).as_str(), st.usage()), ("bc", (2, 1000)));
+        st.little_memory = || false;
+        add(&st, "def");
+        assert_eq!((ids(&st).as_str(), st.usage()), ("bcdef", (5, 2500)));
+        st.little_memory = || true;
+        add(&st, "g"); // it stays as large as it is
+        assert_eq!((ids(&st).as_str(), st.usage()), ("cdefg", (5, 2500)));
+        st.insert("large", body(&"x".repeat(3000)), History::default()); // the newest one stays, whatever its size
+        assert_eq!((ids(&st).as_str(), st.usage()), ("large", (1, 3000)));
     }
 
     #[test]
