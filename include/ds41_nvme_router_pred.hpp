@@ -13,7 +13,8 @@
 //
 // This header holds the rules that the kernel (`ds41_nvme_router_pred.cuh`) and its host twin share.
 //
-//   DS41_OFFLOAD_ROUTER_PRED       1 = on, 0 = off. Default: on at W=1, off at W=2. No effect at W >= 3.
+//   DS41_OFFLOAD_ROUTER_PRED       1 = on, 0 = off, 2 = at W=2 only while experts are missing, see GuessSwitch. Default: 1 at
+//                                  W=1, 2 at W=2. No effect at W >= 3.
 //   DS41_OFFLOAD_ROUTER_PRED_K     experts per layer to read ahead, 1..6. Default: 5 at W=1, 3 at W=2
 //   DS41_OFFLOAD_ROUTER_PRED_SKIP  layers that do not predict, as "a-b,c" (default "0-1,15-16")
 //   DS41_OFFLOAD_ROUTER_PRED_REACH 1 = the next layer only. 2 = the places of K that it leaves free go to guesses for the
@@ -23,9 +24,10 @@
 //   DS41_OFFLOAD_ROUTER_PRED_FIRST 0 = the guess is two kernels on the side stream. The scores are there 31 us after the
 //                                  request, but the pick then finds the GPU full of resident experts and waits until they
 //                                  are done, about 0.8 ms. 1 = both kernels in front of the resident experts. 2 = the
-//                                  last block of the score kernel picks, so nothing waits. Default: 2 at W=1, 0 at W=2
+//                                  last block of the score kernel picks, so nothing waits. Default: 2, but 0 at W=2 with
+//                                  DS41_OFFLOAD_ROUTER_PRED=1
 //   DS41_OFFLOAD_ROUTER_PRED_GATE4 1 = guess with a 4-bit copy of the routers (ds41_guess_gate.hpp), about 39 MB for all of them,
-//                                  one kernel that picks itself. Default: 0
+//                                  one kernel that picks itself. Default: 0, but 1 at W=2 with DS41_OFFLOAD_ROUTER_PRED=2
 //   DS41_OFFLOAD_ROUTER_PRED_LEARN 1 = one node: add to a guess how far the last guesses of this layer were off, see Correction.
 //                                  Default: 0
 //   DS41_OFFLOAD_DOORBELL_FIRST    see doorbell_first_from() below
