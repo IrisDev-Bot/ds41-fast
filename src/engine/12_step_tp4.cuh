@@ -5848,9 +5848,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             if (pipe && !glp_decode_mixed && binv_exact && use_gumbel_top8_step && !keep_logits_eff && !any_grammar_verify && !dp &&
                 !ds41::p36a::profile_requested(std::getenv("DS41_DECODE_STAGE_PROF")) &&
                 dec_slots.size() == 1 && B_snap == 1 && neural_slot_ids.size() == 1 &&
-                !dec_slots[0].use_block_verify) {
-                // 8-row GPU pipeline cannot commit 9 primary rows (K=8), nor count a draft without a row: bypass cleanly.
-                if (dec_slots[0].k_slot >= ds41::c1_pipe::kTile || total_verify_rows > ds41::c1_pipe::kTile || dec_slots[0].end_draft) {
+                !dec_slots[0].use_block_verify && !dec_slots[0].end_draft) {
+                // 8-row GPU pipeline cannot commit 9 primary rows (K=8): bypass cleanly.
+                if (dec_slots[0].k_slot >= ds41::c1_pipe::kTile || total_verify_rows > ds41::c1_pipe::kTile) {
                     if (engine->c1_adapt_cfg.spec_stats) {
                         ++engine->c1_spec_stats.k8_pipe_bypassed;
                     }
@@ -6522,7 +6522,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     accepted_primary = accepted_drafts;
                 }
                 // The draft of the cut row counts only if the request got as far as its token.
-                if (emitted <= accepted_primary) cut_hit = 0;
+                if (emitted <= accepted_primary) cut_hit = end_hit = 0;
                 const int32_t hits = accepted_primary + cut_hit;
                 r.last_prefix_hits = hits;
                 // Audit #3 P1-06 + Pass 28A: Commit exact number of consumed fork KV rows
