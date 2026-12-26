@@ -119,14 +119,14 @@ public:
         base_ = 0u;
         return false;
     }
-    // The place for the next piece. A second call without keep() gives the same place again.
-    void* next(size_t bytes) noexcept {
+    // The place for the next piece, which belongs to `layer`. A second call without keep() gives the same place again.
+    void* next(int layer, size_t bytes) noexcept {
         const size_t end = used_ + bytes;
         if (base_ == 0u || bytes == 0u || end > size_) return nullptr;
         if (end > mapped_) {
             const size_t more = (end - mapped_ + page_ - 1u) / page_ * page_;
             CUmemGenericAllocationHandle h = 0u;
-            if (pages_.size() == pages_.capacity() || cuMemCreate(&h, more, &prop_, 0u) != CUDA_SUCCESS) return nullptr;
+            if (pages_.size() == pages_.capacity() || !take_pages(layer, more, h)) return nullptr;
             if (cuMemMap(base_ + mapped_, more, 0u, h, 0u) != CUDA_SUCCESS || cuMemSetAccess(base_ + mapped_, more, &access_, 1u) != CUDA_SUCCESS) {
                 (void)cuMemUnmap(base_ + mapped_, more);
                 (void)cuMemRelease(h);
@@ -145,6 +145,10 @@ private:
     static constexpr size_t kAlign = 4096u;
     struct Pages { CUmemGenericAllocationHandle handle; size_t bytes; };
 
+    // Whole pages for `bytes` bytes that a blob of `layer` is the first to reach. The handle goes back with cuMemRelease().
+    bool take_pages(int /*layer*/, size_t bytes, CUmemGenericAllocationHandle& h) const noexcept {
+        return cuMemCreate(&h, bytes, &prop_, 0u) == CUDA_SUCCESS;
+    }
     void close() noexcept {
         if (base_ == 0u) return;
         (void)cudaDeviceSynchronize(); // cudaFree waits for the kernels, cuMemUnmap does not
@@ -265,7 +269,7 @@ public:
         (void)gpu_.blobs.open(bytes, 2u * kNumLayers * kKinds);
         return cudaMalloc(&count_, sizeof(uint32_t));
     }
-    void* room(size_t bytes) noexcept override { return gpu_.blobs.next(bytes); }
+    void* room(int layer, size_t bytes) noexcept override { return gpu_.blobs.next(layer, bytes); }
 
     Raw raw(int layer, z2b::Z2bMatrixKind kind) const noexcept override {
         const auto* m = store_.find(layer, kind_of(kind));

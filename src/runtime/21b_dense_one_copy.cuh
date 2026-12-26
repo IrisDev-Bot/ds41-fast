@@ -122,7 +122,10 @@ bool Ds41Tp4Runtime::init_dense_one_copy(std::string* err_out) {
     if (d.store->started) return fail("the raw weights are gone, load the pack again");
     d.store->started = true;
     const one::Layout layout = one::layout_of(*d.store);
-    if (layout.bytes == 0u) return fail("the pack has no matrices of the expected shape");
+    if (layout.bytes == 0u) { // no matrix of the expected shape in the pack, and so none that the loader left out
+        dense_one_.reset();
+        return true;
+    }
     if (!check_cuda(d.gpu.init(layout), "dense buffer", err_out)) return false;
 
     d.lists_mib = one::cpu_list_mib();
@@ -137,7 +140,7 @@ bool Ds41Tp4Runtime::init_dense_one_copy(std::string* err_out) {
     if (!zb->init_from_runtime_weights(*weights_, cfg_, kHiddenSize, kIndexHeads * kIndexHeadDim, kQLoraRank,
                                        [](int L) noexcept { return is_index_source_layer(L); }, stream_, zcfg, &packer) ||
         packer.matrices == 0u) {
-        return fail("the matrices could not be packed, start without it");
+        return fail("the matrices could not be packed, start with DS41_DENSE_ONE_COPY=0");
     }
     z2b_bridge_ = zb.release();
     const auto& stats = z2b_bridge_->stats();
