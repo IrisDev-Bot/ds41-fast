@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <type_traits>
@@ -27,6 +28,14 @@ namespace ds41::grammar {
 inline constexpr int32_t kAdvanceContinue = 0;
 inline constexpr int32_t kAdvanceComplete = 1;
 inline constexpr int32_t kAdvanceDeadEnd  = -1;
+
+inline bool env_redraw_test() noexcept { const char* v = std::getenv("DS41_REDRAW_TEST"); return v && std::strcmp(v, "1") == 0; }
+
+// Can a pass have rows to draw again? The server gives the engine a grammar only with DS41_JSON_SCHEMA=1 (front/src/json_schema.rs).
+inline bool env_masked_draws() noexcept {
+    const char* v = std::getenv("DS41_JSON_SCHEMA");
+    return (v && std::strcmp(v, "1") == 0) || env_redraw_test();
+}
 
 // Number of uint32_t bitmask words required for `vocab_size` tokens.
 DS41_GM_HD constexpr uint32_t vocab_words(int32_t vocab_size) noexcept {

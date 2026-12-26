@@ -65,7 +65,11 @@ struct Head {
     }
     void bf16(int M) {
         launch_linear_dense<false, 0>(X, W, pack::DTYPE_BF16, logits, M, V, K, 1.0f, nullptr, 0);
+#ifdef QUARANTINE_BASELINE
+        rt_lm_head_local_argmax_kernel<<<M, 256>>>(logits, seeds, pos, temps, score, id, M, V, 0);
+#else
         rt_lm_head_local_argmax_kernel<<<M, 256>>>(logits, seeds, pos, temps, score, id, M, V, 0, X);
+#endif
     }
 };
 
@@ -443,7 +447,11 @@ int run(bool bench) {
         rt_lm_head_pack_arg_cands_kernel<<<1, 32>>>(h.score, h.id, d_loc, 8);
     }, 1000));
     std::printf("time bf16 argmax M=8 %.2f us\n", time_us([&] {
+#ifdef QUARANTINE_BASELINE
         rt_lm_head_local_argmax_kernel<<<8, 256>>>(h.logits, h.seeds, h.pos, h.temps, h.score, h.id, 8, V, 0); }, 100));
+#else
+        rt_lm_head_local_argmax_kernel<<<8, 256>>>(h.logits, h.seeds, h.pos, h.temps, h.score, h.id, 8, V, 0, h.X); }, 100));
+#endif
     for (const int rows : {8, L}) std::printf("time latent norm rows=%d %.3f us\n", rows, time_us([&] {
 #ifdef QUARANTINE_BASELINE
         rt_rmsnorm_bf16_inplace_kernel<<<rows, 256>>>(d_lat, d_nw, pack::DTYPE_BF16, rows, D, kRmsNormEps);

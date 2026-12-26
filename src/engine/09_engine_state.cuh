@@ -218,6 +218,7 @@ struct ds41_engine_t {
     ds41::edit_copy::Config edit_copy_cfg{}; // DS41_EDIT_COPY, rank 0
     ds41_tokenizer_t        tokenizer{};     // set by the server
     ds41::spec_trace::Tracer spec_trace; // DS41_SPEC_TRACE, rank 0, test only
+    bool redraw_test = false;            // DS41_REDRAW_TEST, rank 0, test only
     void log_c1_spec_stats(const char* tag) const noexcept {
         if (!c1_adapt_cfg.spec_stats || cfg.rank != 0) return;
         c1_spec_stats.log_summary(tag);
@@ -419,6 +420,9 @@ struct ds41_engine_t {
         ds41::grammar::MaskedRedraw<ds41::runtime::TokenSampleOutput> grammar_redraw;
         int    redrawn   = 0;   // of the last redraw_refused_locked(): rows, and the time for their masks and draws
         double redraw_ms = 0.0;
+        std::vector<ds41::grammar::MaskedRow> test_rows; // DS41_REDRAW_TEST: rows of the pass
+        std::vector<const ds41::runtime::TokenSampleOutput*> test_want; // and what it drew, nullptr where another way verifies
+        uint64_t test_equal = 0u;
 
         void reserve_for(size_t max_slots, size_t max_rows) {
             const size_t s = std::max<size_t>(max_slots, 32u);

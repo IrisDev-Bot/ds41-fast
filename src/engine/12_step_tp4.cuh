@@ -230,10 +230,52 @@ inline bool check_sampled_row(ActiveReq& r, uint64_t id, const ds41::runtime::To
     return !r.faulted();
 }
 
+// Draws up to kMaxMaskedRows rows of the last pass again on every rank, each with its mask.
+inline bool draw_masked_locked(ds41_engine_t* engine, const ds41::grammar::MaskedRow* rows, int n, const uint32_t* masks,
+                               ds41::runtime::TokenSampleOutput* out) {
+    std::string err;
+    if (!engine->cluster.broadcast_masked_rows(rows, n, masks, ds41::grammar::vocab_words(ds41::kVocabSize)) ||
+        !engine->tp4_runtime.sample_rows_masked(rows, n, masks, out, &err)) {
+        std::fprintf(stderr, "[ds41_engine] rank=0 masked draw failed: %s\n", err.empty() ? "command not sent" : err.c_str());
+        return false;
+    }
+    engine->cluster.note_collective_sync();
+    return true;
+}
+
+// DS41_REDRAW_TEST=1: every row of the pass, drawn again with a mask that allows all tokens, gives the same token and score.
+inline bool redraw_test_locked(ds41_engine_t* engine) {
+    constexpr int kRows = ds41::grammar::kMaxMaskedRows;
+    static const std::vector<uint32_t> all(size_t{kRows} * ds41::grammar::vocab_words(ds41::kVocabSize), ~0u);
+    auto& dsc = engine->decode_scratch;
+    for (size_t off = 0; off < dsc.test_rows.size(); off += kRows) {
+        const int n = static_cast<int>(std::min<size_t>(kRows, dsc.test_rows.size() - off));
+        ds41::runtime::TokenSampleOutput got[kRows];
+        if (!draw_masked_locked(engine, dsc.test_rows.data() + off, n, all.data(), got)) return false;
+        for (int i = 0; i < n; ++i) {
+            const auto* want = dsc.test_want[off + static_cast<size_t>(i)];
+            if (!want || (want->faulted() && got[i].faulted())) continue;
+            if (want->token_id != got[i].token_id || std::memcmp(&want->best_score, &got[i].best_score, sizeof(double)) != 0) {
+                const auto& r = dsc.test_rows[off + static_cast<size_t>(i)];
+                std::fprintf(stderr, "[ds41_engine] FATAL redraw test: slot=%d pos=%d row=%d T=%g: token %d score %.17g, drawn again %d %.17g\n",
+                             r.slot, r.position, r.batch_row, r.temperature, want->token_id, want->best_score, got[i].token_id, got[i].best_score);
+                return false;
+            }
+            if (++dsc.test_equal % 1000u == 0u) {
+                std::fprintf(stderr, "[ds41_engine] redraw test: %llu rows the same\n", static_cast<unsigned long long>(dsc.test_equal));
+            }
+        }
+    }
+    dsc.test_rows.clear();
+    dsc.test_want.clear();
+    return true;
+}
+
 // Replaces every sampled token of `paths` (decode_scratch.grammar_paths) that a grammar refuses by the masked draw of the same
 // row. Must be the last collective of the pass: the workers draw when the command reaches them, after everything else that
 // belongs to the pass.
 inline bool redraw_refused_locked(ds41_engine_t* engine) {
+    if (engine->redraw_test && !redraw_test_locked(engine)) return false;
     constexpr uint32_t words = ds41::grammar::vocab_words(ds41::kVocabSize);
     const auto t0 = std::chrono::steady_clock::now();
     auto& paths   = engine->decode_scratch.grammar_paths;
@@ -241,14 +283,7 @@ inline bool redraw_refused_locked(ds41_engine_t* engine) {
     redrawn = 0;
     const bool ok = engine->decode_scratch.grammar_redraw.run(paths, words, [&](
             const ds41::grammar::MaskedRow* rows, int n, const uint32_t* masks, ds41::runtime::TokenSampleOutput* out) {
-        std::string err;
-        if (!engine->cluster.broadcast_masked_rows(rows, n, masks, words) ||
-            !engine->tp4_runtime.sample_rows_masked(rows, n, masks, out, &err)) {
-            std::fprintf(stderr, "[ds41_engine] rank=0 masked draw failed: %s\n", err.empty() ? "command not sent" : err.c_str());
-            return false;
-        }
-        engine->cluster.note_collective_sync();
-        return true;
+        return draw_masked_locked(engine, rows, n, masks, out);
     }, &redrawn);
     engine->decode_scratch.redraw_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     for (const auto& p : paths) {
@@ -264,8 +299,13 @@ inline bool redraw_refused_locked(ds41_engine_t* engine) {
 // `rows`: the samples of `r`, the first one in row `batch_row` of the pass (-1: the last token of the slot) at `position`.
 inline void add_grammar_path(ds41_engine_t* engine, uint64_t id, const ActiveReq& r, int32_t batch_row, int32_t position,
                              ds41::runtime::TokenSampleOutput* rows, int32_t num_rows, const int32_t* drafts) {
+    auto& dsc = engine->decode_scratch;
+    for (int32_t j = 0; engine->redraw_test && j < num_rows; ++j) {
+        dsc.test_rows.push_back({r.params.seed, batch_row < 0 ? -1 : batch_row + j, r.slot_id, position + j, r.params.temperature});
+        dsc.test_want.push_back(rows ? rows + j : nullptr);
+    }
     if (!r.grammar.active() || r.faulted()) return;
-    auto& p    = engine->decode_scratch.grammar_paths.emplace_back();
+    auto& p    = dsc.grammar_paths.emplace_back();
     p.request  = id;
     p.grammar  = &r.grammar;
     p.rows     = rows;
@@ -279,7 +319,11 @@ inline bool redraw_first_token_locked(ds41_engine_t* engine, uint64_t id, const 
                                       ds41::runtime::TokenSampleOutput& row) {
     engine->decode_scratch.grammar_paths.clear();
     add_grammar_path(engine, id, r, /*batch_row=*/-1, static_cast<int32_t>(r.prompt.size()) - 1, &row, 1, nullptr);
-    return redraw_refused_locked(engine);
+    const int32_t drawn = row.token_id;
+    if (!redraw_refused_locked(engine)) return false;
+    const auto& dsc = engine->decode_scratch;
+    if (r.grammar.active()) engine->spec_trace.first_token(id, drawn, row.token_id, dsc.redrawn, dsc.redraw_ms);
+    return true;
 }
 
 // Advances a request's committed grammar state on one emitted token (including EOS so unarmed
@@ -2488,7 +2532,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 trace.fwd1   = trace_fwd1;
                 trace.redrawn   = dsc.redrawn;
                 trace.redraw_ms = dsc.redraw_ms;
-                if (!rq.faulted()) trace.emitted.assign(1u, fout.sampled[0].token_id);
+                if (!rq.faulted() && !fout.sampled[0].faulted()) trace.emitted.assign(1u, fout.sampled[0].token_id);
                 const auto st = engine->tp4_runtime.nvme_offload_stats();
                 engine->spec_trace.write(trace, st.total_lookups, st.total_cold_misses, st.total_nvme_wait_ns);
             } else if (engine->spec_trace.on()) {
@@ -2501,7 +2545,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 trace.requests.resize(static_cast<size_t>(M));
                 for (int i = 0; i < M; ++i) {
                     trace.requests[static_cast<size_t>(i)].req     = decode_ids[static_cast<size_t>(i)];
-                    trace.requests[static_cast<size_t>(i)].emitted = engine->reqs.at(decode_ids[static_cast<size_t>(i)]).faulted() ? 0 : 1;
+                    trace.requests[static_cast<size_t>(i)].emitted =
+                        engine->reqs.at(decode_ids[static_cast<size_t>(i)]).faulted() || fout.sampled[static_cast<size_t>(i)].faulted() ? 0 : 1;
                 }
                 const auto st = engine->tp4_runtime.nvme_offload_stats();
                 engine->spec_trace.write(trace, st.total_lookups, st.total_cold_misses, st.total_nvme_wait_ns);
@@ -6077,7 +6122,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 }
             }
 
-            if (any_grammar_verify) {
+            if (any_grammar_verify || engine->redraw_test) {
                 auto& drafts = dsc.grammar_drafts;
                 drafts.clear();
                 drafts.reserve(static_cast<size_t>(total_verify_rows)); // the paths point into it
@@ -6087,7 +6132,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     const int32_t* first_draft = drafts.data() + drafts.size();
                     for (int j = 0; j + 1 < sds.rows(); ++j) drafts.push_back(sds.draft_token_at(j, draft_toks, max_k_neural));
                     add_grammar_path(engine, sds.req_id, r, sds.batch_offset, sds.base_pos,
-                                     fout.sampled.data() + sds.batch_offset,
+                                     sds.use_block_verify ? nullptr : fout.sampled.data() + sds.batch_offset, // no schema there
                                      std::min({sds.rows(), live_rows, r.params.max_tokens - r.generated}), first_draft);
                 }
                 if (!redraw_refused_locked(engine)) return DS41_ERR_INTERNAL;
@@ -6248,7 +6293,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     }
                 }
                 // Pass 23A: Opt-in unbiased global 4-rank `DS41TRC2` trace dump (`DS41_TRACE_DUMP_PATH`, strictly OFF by default!)
-                if (engine->trace_dump_enabled && engine->trace_dump_file.is_open() && trace.redrawn == 0 && // it reuses the logits
+                if (engine->trace_dump_enabled && engine->trace_dump_file.is_open() &&
                     !sds.used_copy_draft && sds.neural_idx >= 0 && sds.k_slot > 0 && !trace_dspark_x_norm.empty()) {
                     const uint64_t step_id = ++engine->trace_dump_step;
                     const int blk_cap = engine->tp4_runtime.last_dspark_x_stride();

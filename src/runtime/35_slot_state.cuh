@@ -1170,7 +1170,7 @@ bool Ds41Tp4Runtime::sample_rows_masked(
     if (!initialized_ || !rows || !masks || !out || n <= 0 || n > MaskedDrawInput::kRows) return fail("invalid arguments");
     const auto& fnw = weights_->final_norm();
     const auto& hw  = weights_->head_weight();
-    if (!cfg_.run_lm_head || !fnw.valid() || !hw.valid() || !d_masked_ || !h_masked_ || n > logits_buf_rows_) return fail("no head");
+    if (!cfg_.run_lm_head || !fnw.valid() || !hw.valid() || !masked_draws_ready()) return fail("no head or no buffers");
     if (teardown_quarantined()) return fail("runtime quarantined after a lost GPU fence");
     constexpr uint32_t kWords = ds41::grammar::vocab_words(kVocabSize);
     const int pass_rows = std::min(dspark_last_batch_m_, dspark_max_tap_rows_);
@@ -1185,12 +1185,6 @@ bool Ds41Tp4Runtime::sample_rows_masked(
         for (int s = 0; s < kHcMult; ++s) in.pre_mix[i][s] = s == 0 ? 1.0f : 0.0f;
     }
     std::memcpy(in.masks, masks, static_cast<size_t>(n) * kWords * sizeof(uint32_t));
-    // Both read d_logits_local_: the update of the draft weights on its own stream, and a fork that goes on.
-    if (hfd_upd_pending_ && ev_hfd_upd_done_ != nullptr) {
-        if (!check_cuda(cudaStreamWaitEvent(stream_, ev_hfd_upd_done_, 0), "wait HFD before a masked draw", err_out)) return false;
-        hfd_upd_pending_ = false;
-    }
-    last_dspark_cont_ctx_.valid = false;
 
     TcDecodeGemvScopeGuard tc_gemv_guard(freeze_tc_decode_gemv(), tc_decode_gemv_, batch_invariant_exact_);
     const int V_local = hw.rows;
@@ -1208,11 +1202,11 @@ bool Ds41Tp4Runtime::sample_rows_masked(
         rt_mhc_pre_mix_rmsnorm_kernel<<<n, 256, 0, stream_>>>(
             &d_masked_->h4[0][0][0], &d_masked_->in.pre_mix[0][0], fnw.data, fnw.dtype, &d_masked_->x_norm[0][0],
             n, kHiddenSize, kRmsNormEps);
-        if (!check_cuda(launch_linear_dense<false, 0>(&d_masked_->x_norm[0][0], hw.data, hw.dtype, d_logits_local_,
+        if (!check_cuda(launch_linear_dense<false, 0>(&d_masked_->x_norm[0][0], hw.data, hw.dtype, d_masked_logits_,
                                                       n, V_local, kHiddenSize, 1.0f, nullptr, stream_),
                         "masked draw head", err_out)) return false;
         rt_lm_head_local_argmax_kernel<true><<<n, 256, 0, stream_>>>(
-            d_logits_local_, d_masked_->in.seeds, d_masked_->in.pos, d_masked_->in.temps, d_masked_->scores, d_masked_->ids,
+            d_masked_logits_, d_masked_->in.seeds, d_masked_->in.pos, d_masked_->in.temps, d_masked_->scores, d_masked_->ids,
             n, V_local, weights_->head_vocab_offset(), &d_masked_->x_norm[0][0], d_masked_->in.masks, d_masked_->in.active, static_cast<int>(kWords));
         rt_lm_head_pack_arg_cands_kernel<<<1, 32, 0, stream_>>>(d_masked_->scores, d_masked_->ids, h_masked_->best, n);
         return check_cuda(cudaGetLastError(), "masked draw kernels", err_out);

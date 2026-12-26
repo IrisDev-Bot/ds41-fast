@@ -1159,6 +1159,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             // Pass 23A: Opt-in Rank-0 global 4-rank `DS41TRC2` live trace collector (`DS41_TRACE_DUMP_PATH`, strictly OFF by default!)
             // Opened BEFORE StartupAgreement so optional trace I/O never runs between collective startup phases.
             if (cfg->rank == 0u) eng->spec_trace.open_from_env();
+            eng->redraw_test = cfg->rank == 0u && ds41::grammar::env_redraw_test();
             if (cfg->rank == 0u) {
                 try {
                     const std::string tpath = ds41::res16::env_trace_dump_path();
@@ -1377,6 +1378,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                         eng->tp4_runtime.dspark_moe_m3_pdl_layer_geometry_digest()),
                     // CMD_GRAMMAR_MASK = 24 + BlockVerifySlotReq layout check (independent FNV field).
                     static_cast<uint64_t>(sizeof(ds41::runtime::Ds41Tp4Runtime::BlockVerifySlotReq)),
+                    // Every rank draws masked rows again, so all of them need the buffers (DS41_JSON_SCHEMA).
+                    eng->tp4_runtime.masked_draws_ready() ? 1ULL : 0ULL,
                 };
                 if (eng->tp4_runtime.dspark_moe_m3_pdl_requested() && cfg->rank == 0u) {
                     const uint32_t elig_mask = eng->tp4_runtime.dspark_moe_m3_pdl_eligible_layer_mask();
@@ -4677,7 +4680,9 @@ ds41_status_t ds41_engine_set_request_grammar(
     if (!engine) return DS41_ERR_INVALID_ARG;
     try {
         std::lock_guard<std::mutex> lk(engine->mu);
-        if (!engine->use_tp4_runtime && hooks != nullptr) {
+        if (hooks != nullptr && (!engine->use_tp4_runtime || !engine->tp4_runtime.masked_draws_ready())) {
+            std::fprintf(stderr, "[ds41_engine] JSON schema refused: needs DS41_JSON_SCHEMA=1 at the start, and not both "
+                                 "DS41_BATCH_INVARIANT_EXACT=0 and DS41_TC_DECODE_GEMV=0\n");
             return DS41_ERR_INVALID_ARG;
         }
         auto it = engine->reqs.find(request_id);

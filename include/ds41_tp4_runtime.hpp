@@ -2636,6 +2636,11 @@ public:
 
     bool is_initialized() const noexcept { return initialized_; }
     bool has_dspark() const noexcept { return initialized_ && weights_ && weights_->has_dspark(); }
+    // Can sample_rows_masked() repeat a draw? Its buffers are allocated at the start, only with grammar::env_masked_draws(). With both
+    // of these switches off the dense head adds in another order than the 4-bit head, and a repeated draw could have another winner.
+    bool masked_draws_ready() const noexcept {
+        return d_masked_ && d_masked_logits_ && h_masked_ && (batch_invariant_exact_ > 0 || tc_decode_gemv_);
+    }
     bool hfd_enabled() const noexcept { return hfd_bank_ != nullptr && hfd_cfg_.enabled; }
     bool pb_cert_ready() const noexcept { return pb_cert_ready_; }
     bool pf_scratch_enabled() const noexcept { return pf_scratch_enabled_; }
@@ -5549,7 +5554,7 @@ private:
     int32_t*                             h_pbc_any_uncert_      = nullptr; // pinned [1]
     PbCertStepTelemetry                  last_pb_cert_tel_{};
 
-    // Scratch of sample_rows_masked(). Its logits go to d_logits_local_, which nothing reads any more at that time.
+    // Scratch of sample_rows_masked(), apart from everything a pass or a drafter uses: their logits stay readable after a redraw.
     struct MaskedDrawInput {
         static constexpr int kRows = ds41::grammar::kMaxMaskedRows;
         uint64_t seeds[kRows];
@@ -5570,8 +5575,9 @@ private:
         MaskedDrawInput            in;
         DistributedArgmaxCandidate best[MaskedDrawInput::kRows];
     };
-    MaskedDrawDevice* d_masked_ = nullptr;
-    MaskedDrawHost*   h_masked_ = nullptr; // pinned
+    MaskedDrawDevice* d_masked_        = nullptr;
+    float*            d_masked_logits_ = nullptr; // [kRows, head_rows]
+    MaskedDrawHost*   h_masked_        = nullptr; // pinned
 
     // NVMe Expert Offload of W <= 2 (Mode A Hybrid cudaMalloc+HOST_NUMA default; Mode B Direct-VMM fallback)
     bool init_nvme_offload(std::string* err_out);
