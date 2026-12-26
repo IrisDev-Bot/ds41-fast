@@ -4867,12 +4867,20 @@ fn anthropic_input_usage_fields(prompt_tokens: usize, cached_tokens: usize) -> S
     )
 }
 
+/// The end of a chat stream. `head` is what all its chunks begin with. The usage comes in a chunk without choices, like from
+/// OpenAI: only if the client asks for it, because many programs read `choices[0]` of every chunk.
+fn chat_stream_end(head: &str, finish_reason: &str, usage: Option<String>) -> String {
+    let usage = usage.map_or(String::new(), |u| format!("data: {{{head},\"choices\":[],\"usage\":{u}}}\n\n"));
+    format!("data: {{{head},\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{finish_reason}\"}}]}}\n\n{usage}data: [DONE]\n\n")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn format_openai_chat_response_with_stop(
     req_id: u64,
     created: u64,
     model_id: &str,
     stream: bool,
+    include_usage: bool,
     prompt_tokens: usize,
     cached_tokens: usize,
     completion_tokens: usize,
@@ -4909,16 +4917,11 @@ fn format_openai_chat_response_with_stop(
                  \"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":{tc_json}}},\"finish_reason\":null}}]}}\n\n"
             ));
         }
-        sse.push_str(&format!(
-            "data: {{\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_esc}\",\
-             \"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{finish_reason}\"}}]}}\n\n"
+        sse.push_str(&chat_stream_end(
+            &format!("\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_esc}\""),
+            finish_reason,
+            include_usage.then(|| openai_usage_json(prompt_tokens, completion_tokens, cached_tokens, Some(reasoning_tokens))),
         ));
-        sse.push_str(&format!(
-            "data: {{\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_esc}\",\
-             \"choices\":[],\"usage\":{}}}\n\n",
-            openai_usage_json(prompt_tokens, completion_tokens, cached_tokens, Some(reasoning_tokens))
-        ));
-        sse.push_str("data: [DONE]\n\n");
         format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             sse.len(), sse
@@ -4963,6 +4966,7 @@ fn format_openai_chat_response(
         created,
         DEFAULT_MODEL_ID,
         stream,
+        false,
         prompt_tokens,
         0,
         completion_tokens,
@@ -5500,6 +5504,7 @@ fn handle_parsed_chat<B: EngineBackend>(
         Err(resp) => return resp,
     };
     let stream = json_bool_or(&root, "stream", false);
+    let include_usage = parse_stream_include_usage(&root) == Ok(true);
     let tools_enabled = request_has_tools_enabled(&root);
     let stop_sequences = match parse_openai_stop_sequences(&root) {
         Ok(s) => s,
@@ -5605,6 +5610,7 @@ fn handle_parsed_chat<B: EngineBackend>(
         created,
         &resolved_model.model_id,
         stream,
+        include_usage,
         prompt_len,
         cached_prompt_tokens(gen.prefix, prompt_len),
         gen.completion_tokens,
@@ -6126,6 +6132,7 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
         return;
     }
 
+    let include_usage = parse_stream_include_usage(&root) == Ok(true);
     let resolved_model = match resolve_openai_model(&backend.model_catalog(), &root) {
         Ok(m) => m,
         Err(resp) => {
@@ -6425,13 +6432,10 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
     } else {
         "length"
     };
-    let tail = format!(
-        "data: {{\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_esc}\",\
-         \"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{finish_reason}\"}}]}}\n\n\
-         data: {{\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_esc}\",\
-         \"choices\":[],\"usage\":{}}}\n\n\
-         data: [DONE]\n\n",
-        openai_usage_json(prompt_len, completion_tokens, cached_tokens, Some(reasoning.count))
+    let tail = chat_stream_end(
+        &format!("\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_esc}\""),
+        finish_reason,
+        include_usage.then(|| openai_usage_json(prompt_len, completion_tokens, cached_tokens, Some(reasoning.count))),
     );
     let _ = write_sse_frame(tcp, &tail);
 }
@@ -13780,7 +13784,7 @@ sys.stdout.buffer.write(out.tobytes())
     const ANTH_JSON_REQ: &str = "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n\
         {\"model\":\"x\",\"stream\":false,\"max_tokens\":64,\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"hi there\"}]}";
     const OAI_STREAM_REQ: &str = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n\
-        {\"model\":\"x\",\"stream\":true,\"max_tokens\":64,\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"hi there\"}]}";
+        {\"model\":\"x\",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":64,\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"hi there\"}]}";
     const OAI_JSON_REQ: &str = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n\
         {\"model\":\"x\",\"stream\":false,\"max_tokens\":64,\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"hi there\"}]}";
 
@@ -13822,7 +13826,7 @@ sys.stdout.buffer.write(out.tobytes())
             let backend = ScriptedBackend::from_token_chunks(chunks);
             let req = format!(
                 "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n\
-                 {{\"stream\":{stream},\"max_tokens\":512,\"temperature\":0,\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}]{extra}}}"
+                 {{\"stream\":{stream},\"max_tokens\":512,\"temperature\":0,\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}]{extra},\"stream_options\":{{\"include_usage\":true}}}}"
             );
             let mut out = Vec::new();
             assert!(try_serve_openai_chat_live(&backend, default_fallback_tokenizer(), &req, &mut out, &|| false));
@@ -13931,6 +13935,41 @@ sys.stdout.buffer.write(out.tobytes())
         let root = parse_json(json.split_once("\r\n\r\n").unwrap().1).unwrap();
         assert_eq!(usage_num(&root, &["usage", "input_tokens"]), 3);
         assert_eq!(usage_num(&root, &["usage", "cache_read_input_tokens"]), p - 3);
+    }
+
+    /// Both ways to answer a stream.
+    #[test]
+    fn a_chat_stream_has_a_chunk_without_choices_only_on_request() {
+        let n = default_fallback_tokenizer().encode_prompt(&generated(&"Hello there".to_string())).len() + 1; // and the end token
+        let read = |options: &str| {
+            let body = format!(r#"{{"stream":true,"max_tokens":512{options},"messages":[{{"role":"user","content":"hi"}}]}}"#);
+            let mut live = Vec::new();
+            let req = format!("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n{body}");
+            assert!(try_serve_openai_chat_live(&scripted_hello(None, None), default_fallback_tokenizer(), &req, &mut live, &|| false));
+            let whole = handle_chat_completions(&scripted_hello(None, None), default_fallback_tokenizer(), &body, &|| false);
+            [String::from_utf8(live).unwrap(), whole].map(|raw| {
+                let chunks: Vec<_> = sse_payloads(&raw).into_iter().map(|(_, d)| d).collect();
+                assert_eq!(chunks.last().map(String::as_str), Some("[DONE]"), "{raw}");
+                chunks[..chunks.len() - 1].iter().map(|d| {
+                    let v = parse_json(d).unwrap();
+                    let choice = v.get("choices").and_then(JsonVal::as_arr).unwrap().first().cloned();
+                    let end = choice.as_ref().and_then(|c| c.get("finish_reason")).and_then(JsonVal::as_str).map(str::to_string);
+                    (choice.is_some(), end, v.get("usage").map(|u| usage_num(u, &["completion_tokens"])))
+                }).collect::<Vec<_>>()
+            })
+        };
+        for options in ["", r#","stream_options":null"#, r#","stream_options":{}"#, r#","stream_options":{"include_usage":false}"#,
+                        r#","stream_options":{"include_usage":"yes"}"#] {
+            for chunks in read(options) {
+                let (last, others) = chunks.split_last().unwrap();
+                assert_eq!(last, &(true, Some("stop".to_string()), None), "{options}");
+                assert!(!others.is_empty() && others.iter().all(|c| c == &(true, None, None)), "{options}: {others:?}");
+            }
+        }
+        for chunks in read(r#","stream_options":{"include_usage":true}"#) {
+            assert_eq!(chunks[chunks.len() - 2..], [(true, Some("stop".to_string()), None), (false, None, Some(n))]);
+            assert!(chunks[..chunks.len() - 2].iter().all(|c| c == &(true, None, None)));
+        }
     }
 
     #[test]
