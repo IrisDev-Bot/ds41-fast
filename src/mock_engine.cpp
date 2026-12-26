@@ -367,9 +367,15 @@ ds41_status_t ds41_engine_prompt_logprobs_ex(
         if (prompt_tokens[i] < 0 || prompt_tokens[i] >= ds41::kVocabSize) return DS41_ERR_INVALID_ARG;
     }
     try {
-        std::lock_guard<std::mutex> lk(engine->mu);
+        std::unique_lock<std::mutex> lk(engine->mu);
         if (!engine->reqs.empty()) return DS41_ERR_ADMISSION;
         if (should_cancel && should_cancel(cancel_user) != 0) return DS41_ERR_CANCELLED;
+        while (engine->steps == 0u) { // ds41_mock_steps(0): a long prompt, which can end between two chunks
+            lk.unlock();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            if (should_cancel && should_cancel(cancel_user) != 0) return DS41_ERR_CANCELLED;
+            lk.lock();
+        }
         const float glp_lp_delta = req_glp.glp_active ? -0.11f : 0.0f;
         const int32_t glp_tok_shift = req_glp.glp_active ? 17 : 0;
         out_logprobs[0] = std::numeric_limits<float>::quiet_NaN();

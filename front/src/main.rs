@@ -2086,6 +2086,8 @@ struct DriverInbox {
     cancels: VecDeque<u64>,
     prompt_logprobs: VecDeque<PromptLogprobsJob>,
     encodes: VecDeque<vision::EncodeRequest>,
+    /// Cancels the scoring that the engine works on, or worked on last.
+    scoring: Option<Arc<AtomicBool>>,
     shutdown: bool,
     faulted_rc: Option<i32>,
 }
@@ -2848,6 +2850,9 @@ impl EngineDriver {
             let queue = &self.inbox;
             let mut guard = queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
             guard.shutdown = true;
+            if let Some(cancelled) = &guard.scoring {
+                cancelled.store(true, Ordering::Release); // or the join below waits for the whole prompt
+            }
             queue.pending.store(true, Ordering::Release);
             queue.wake.notify_one();
         }
@@ -3121,6 +3126,7 @@ fn driver_loop(
                 cancels: std::mem::take(&mut guard.cancels),
                 prompt_logprobs: std::mem::take(&mut guard.prompt_logprobs),
                 encodes: std::mem::take(&mut guard.encodes),
+                scoring: None,
                 shutdown: guard.shutdown,
                 faulted_rc: guard.faulted_rc,
             }
@@ -3228,6 +3234,13 @@ fn driver_loop(
                 scoring_waiting_for_drain = true;
                 pending_prompt_logprobs.push_front(lp_job);
                 break;
+            }
+            {
+                let mut guard = queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.shutdown {
+                    lp_job.cancelled.store(true, Ordering::Release); // the engine returns at once
+                }
+                guard.scoring = Some(Arc::clone(&lp_job.cancelled));
             }
             let res = engine.prompt_logprobs_ex_cancellable(
                 &lp_job.prompt_ids,
@@ -12032,6 +12045,27 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         });
         assert_eq!(engine.vision_poll(1, &mut []).err(), Some(ffi::DS41_ERR_NOT_FOUND));
         assert!(cached_rows("async-shutdown").is_none());
+    }
+
+    #[test]
+    fn a_stop_ends_the_scoring_that_runs() {
+        let engine = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 4).unwrap());
+        let driver = EngineDriver::with_coalesce_us(Arc::clone(&engine), 0);
+        engine.mock_steps(0); // the prompt is so long that it does not end by itself
+        std::thread::scope(|s| {
+            let scoring = s.spawn(|| driver.eval_prompt_logprobs(vec![10, 20, 30], false, LONG, &|| false));
+            wait_for("scoring runs", || driver.inbox.inbox.lock().unwrap().scoring.is_some());
+            let stop = s.spawn(|| driver.shutdown());
+            let t0 = Instant::now();
+            while !stop.is_finished() && t0.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let stopped = stop.is_finished();
+            engine.mock_steps(u32::MAX);
+            assert!(stopped, "the stop waited for the whole prompt");
+            let r = scoring.join().unwrap();
+            assert!(matches!(r, Err(GenerationError::EngineError(ffi::DS41_ERR_CANCELLED))), "{:?}", r.err());
+        });
     }
 
     /// A known image without cached features is decoded only when the engine asks for it.
