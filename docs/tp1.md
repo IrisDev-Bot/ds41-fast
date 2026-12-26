@@ -68,7 +68,7 @@ curl -fsS http://127.0.0.1:8199/v1/chat/completions \
 
 The example file works without changes if the build is in `~/ds41-run` and the pack in `~/models/ds41-pack-tp1`. To start a Spark from another computer, put its SSH name into `DS41_HOSTS`.
 
-A start takes 98&nbsp;s. The first start takes longer, because it also compares the Engram tables with their checksums. The log is `~/.cache/ds41-fast-cluster/rank0.log`, and a good start ends with `READY engine='ds41-fast-sm121a-v0.6-tp1'`. To stop, run `scripts/cluster_stop.sh --config cluster.conf`.
+A start takes about 55&nbsp;s. The first start takes longer, because it also compares the Engram tables with their checksums. The log is `~/.cache/ds41-fast-cluster/rank0.log`, and a good start ends with `READY engine='ds41-fast-sm121a-v0.6-tp1'`. To stop, run `scripts/cluster_stop.sh --config cluster.conf`.
 
 The server listens on `127.0.0.1:8199` only and has no authentication. To use it from another computer, forward the port: `ssh -N -L 8199:127.0.0.1:8199 your-spark`.
 
