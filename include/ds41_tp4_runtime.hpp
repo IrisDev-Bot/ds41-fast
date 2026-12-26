@@ -94,8 +94,11 @@ inline constexpr uint64_t kDefaultAutoHeadroomMiB       = 8704ULL;
 inline constexpr uint64_t kTwoNodeAutoHeadroomMiB       = 9728ULL;
 // DS41_TP2_HOLD_MIB: free 2 MiB pages kept away from the experts at the start, for the buffers of the first requests.
 inline constexpr uint32_t kDefaultHoldMiB               = 1024u;
-inline constexpr uint64_t auto_headroom_mib(int world_size) noexcept {
-    return world_size == 2 ? kTwoNodeAutoHeadroomMiB : kDefaultAutoHeadroomMiB;
+// One node with sorted expert slots (DS41_PAGE_KINDS=1) leaves this much more. In 11 starts 59 +- 336 MiB less were free with
+// them than without while the server ran.
+inline constexpr uint64_t kSortedSlotsHeadroomMiB       = 128ULL;
+inline constexpr uint64_t auto_headroom_mib(int world_size, bool sorted_slots = false) noexcept {
+    return world_size == 2 ? kTwoNodeAutoHeadroomMiB : kDefaultAutoHeadroomMiB + (world_size == 1 && sorted_slots ? kSortedSlotsHeadroomMiB : 0ULL);
 }
 
 // Resolves `rank{r}.experts.bin` path from env override (`DS41_TP2_EXPERTS_BIN`) or

@@ -316,6 +316,7 @@ static void test_stage_a_gates_and_env_resolution() {
         const uint32_t auto_cap = sa::compute_auto_tp2_avg_cap(101000ULL, 3072ULL, aux_b, 0ULL, slot_b);
         REQ_CHECK(auto_cap == 255u);
         static_assert(sa::auto_headroom_mib(1) == 8704ULL && sa::auto_headroom_mib(2) == 9728ULL);
+        static_assert(sa::auto_headroom_mib(1, true) == 8832ULL && sa::auto_headroom_mib(2, true) == 9728ULL && sa::auto_headroom_mib(4, true) == 8704ULL);
         // Two nodes leave 1 GiB more: three places of 9 MiB per layer fewer.
         REQ_CHECK(auto_cap - sa::compute_auto_tp2_avg_cap(101000ULL, 3072ULL, aux_b, 0ULL, slot_b, sa::auto_headroom_mib(2)) <= 3u);
         const uint64_t auto_res_b = static_cast<uint64_t>(auto_cap) * 40ULL * slot_b;
