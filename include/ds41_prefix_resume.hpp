@@ -519,6 +519,11 @@ inline bool micro_cont_requested_in_env() noexcept {
     const char* e = std::getenv("DS41_PREFIX_MICRO_CONT");
     return e && *e && std::strcmp(e, "0") != 0;
 }
+// Exactly "1": also in a configuration that was never compared with a cold prefill (micro_cont_tail_ok).
+inline bool micro_cont_one_in_env() noexcept {
+    const char* e = std::getenv("DS41_PREFIX_MICRO_CONT");
+    return e && std::strcmp(e, "1") == 0;
+}
 // What the toggle needs: prefix parking, and kernels whose per-row results do not depend on the
 // chunk size (BINV exact math, CED with the exact trim).
 //

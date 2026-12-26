@@ -280,7 +280,12 @@ static void test_toggle_and_images() {
     REQUIRE(pr::micro_cont_enabled_from_env() && pr::micro_cont_requested_in_env());
     setenv("DS41_PREFIX_MICRO_CONT", "0", 1);
     REQUIRE(!pr::micro_cont_enabled_from_env() && !pr::micro_cont_requested_in_env());
+    for (const char* v : {"", "0", "1", "false", "off", "true", "2", "1 "}) { // words that leave it on do not ask for more than the default
+        setenv("DS41_PREFIX_MICRO_CONT", v, 1);
+        REQUIRE(pr::micro_cont_one_in_env() == !std::strcmp(v, "1"));
+    }
     unsetenv("DS41_PREFIX_MICRO_CONT");
+    REQUIRE(!pr::micro_cont_one_in_env());
     // Parking, BINV exact math and the exact CED trim are needed. DS41_PREFILL_CUBLASLT is not asked.
     REQUIRE(pr::micro_cont_supported(true, true, true));
     REQUIRE(!pr::micro_cont_supported(false, true, true) && !pr::micro_cont_supported(true, false, true));

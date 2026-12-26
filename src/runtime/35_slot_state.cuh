@@ -726,7 +726,7 @@ bool Ds41Tp4Runtime::micro_cont_runtime_ready() const noexcept {
     };
     const bool sp = prefix_resume_dispatch_thresholds().sp_min_m != std::numeric_limits<int32_t>::max();
     const int  world = weights_ ? static_cast<int>(weights_->world_size()) : 0;
-    const bool tail = ds41::prefix_resume::micro_cont_tail_ok(world, ced_cyclic4_on(), ds41::prefix_resume::micro_cont_requested_in_env());
+    const bool tail = ds41::prefix_resume::micro_cont_tail_ok(world, ced_cyclic4_on(), ds41::prefix_resume::micro_cont_one_in_env());
     const bool ced_exact = on("DS41_CED_PREFILL") && on("DS41_CED_EXACT_TRIM") && cfg_.start_layer == 0 &&
                            cfg_.end_layer == kNumLayers;
     const bool ranks = weights_ && ds41::prefix_resume::micro_cont_ranks_ok(world, sp, tail);
