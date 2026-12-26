@@ -48,29 +48,30 @@ __global__ void read_set(const uint8_t* const* page, uint32_t* sink) {
     }
     if (x == 0x9E3779B9u) atomicExch(sink, x);
 }
-// GB/s of random sets of `pages`, the mean of 40.
+// GB/s of random sets of `pages`, the mean of 40. As many go before them: after a pause the GPU needs some time to reach its clock.
 static double set_speed(std::vector<const uint8_t*> pages) {
     static std::mt19937 rng(5);
     const uint8_t** d_page = nullptr;
-    cudaEvent_t     ev[41];
+    constexpr int   kWarm = 40, kAll = kWarm + 41;
+    cudaEvent_t     ev[kAll];
     uint32_t*       d_sink = nullptr;
-    CK(cudaMalloc(&d_page, 41 * kSet * sizeof(void*)));
+    CK(cudaMalloc(&d_page, kAll * kSet * sizeof(void*)));
     CK(cudaMalloc(&d_sink, 4));
     std::vector<const uint8_t*> sets;
-    for (int i = 0; i < 41; ++i) {
+    for (int i = 0; i < kAll; ++i) {
         std::shuffle(pages.begin(), pages.end(), rng);
         sets.insert(sets.end(), pages.begin(), pages.begin() + kSet);
         CK(cudaEventCreate(&ev[i]));
     }
     CK(cudaMemcpy(d_page, sets.data(), sets.size() * sizeof(void*), cudaMemcpyHostToDevice));
-    for (int i = 0; i < 41; ++i) { // the first one warms up
+    for (int i = 0; i < kAll; ++i) {
         read_set<<<192, 256>>>(d_page + i * kSet, d_sink);
         CK(cudaGetLastError());
         CK(cudaEventRecord(ev[i]));
     }
     CK(cudaDeviceSynchronize());
     float ms = 0.f;
-    CK(cudaEventElapsedTime(&ms, ev[0], ev[40]));
+    CK(cudaEventElapsedTime(&ms, ev[kWarm], ev[kAll - 1]));
     for (auto& e : ev) CK(cudaEventDestroy(e));
     CK(cudaFree(d_page));
     CK(cudaFree(d_sink));
@@ -202,6 +203,10 @@ int main() {
         const void* const q0 = reinterpret_cast<const void*>(at);
         const double same = set_speed(both(pages_of(q0, 0u, 128u), pages_of(p, 0u, 128u))), other = set_speed(both(pages_of(q0, 128u, 128u), pages_of(p, 0u, 128u)));
         std::printf("stock, GB/s: pages for layer 0 with the first layers %.1f, pages for layer 39 with the first layers %.1f\n", same, other);
+        const size_t half = 128u * pk::kPageBytes, from = static_cast<size_t>(at);
+        pk::log_speed({{from, half, 0}}, 0, "stock, layer 0");
+        pk::log_speed({{from + half, half, 39}}, 0, "stock, layer 39");
+        pk::log_speed({{from + half / 2u, half, 0}}, 0, "stock, half of each");
         CHECK(same > 1.04 * other);
         CK(cudaDeviceSynchronize());
         if (cuMemUnmap(at, 256u * pk::kPageBytes) != CUDA_SUCCESS) { std::fprintf(stderr, "cuMemUnmap failed\n"); std::_Exit(2); }
