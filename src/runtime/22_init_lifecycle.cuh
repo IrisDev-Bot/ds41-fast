@@ -2885,7 +2885,11 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
                 if (!tp2_resident_cuda_ptrs_[l] || tp2_resident_from_carveout_[l]) continue;
                 layers.push_back({reinterpret_cast<size_t>(tp2_resident_cuda_ptrs_[l]), static_cast<size_t>(caps[l]) * static_cast<size_t>(resident_slot_bytes), static_cast<int>(l)});
             }
-            ds41::page_kinds::log_speed(layers, weights_->rank(), "expert slots");
+            std::fprintf(stderr, "[ds41_memory] rank=%d expert slots: %d of %zu slabs on pages of one kind\n", weights_->rank(), ds41::page_kinds::sorted_mallocs(), layers.size());
+            if (!ds41::page_kinds::log_speed(layers, weights_->rank(), "expert slots")) {
+                if (err_out) *err_out = "DS41_PAGE_KINDS: the GPU does not answer";
+                return false;
+            }
         }
     } else {
         for (uint32_t l = 0u; l < ds41::tp2::kNumLayers; ++l) {

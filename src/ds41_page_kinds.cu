@@ -119,6 +119,7 @@ struct Store {
     std::unique_ptr<Pages>              stock; // sorted pages for take()
     Piles                               piles; // of the stock
     std::unique_ptr<sort_memory::SortedMemory> held; // from hold_free() to give_back_rest()
+    int                                 from_held = 0; // allocations that got all their pages from there
 };
 // Never destroyed: at the end of the process the GPU may still read. In static memory, because take() must not throw.
 Store& store() noexcept {
@@ -158,6 +159,9 @@ size_t room(size_t later, uint64_t keep_free_mib) {
     return free_mib <= taken ? 0u : static_cast<size_t>(((free_mib - taken) << 20) / (kPageBytes + kHandleBytes));
 }
 
+constexpr const char* kUnclear = "more than 2 % of the pages are unclear";
+bool too_many_unclear(const page_sort::Report& r, size_t n) noexcept { return static_cast<size_t>(r.pages[0]) * 50u > n; }
+
 // Takes n pages with a handle each and finds their kinds. `later`: pages that the caller takes afterwards.
 std::vector<uint8_t> sorted_pages(Pages& mem, size_t n, size_t later, uint64_t keep_free_mib, page_sort::Report& r) {
     need(n >= static_cast<size_t>(page_sort::kMinPages), "too few pages to sort");
@@ -173,7 +177,7 @@ std::vector<uint8_t> sorted_pages(Pages& mem, size_t n, size_t later, uint64_t k
     if (r.broken) mem.abandon(); // the GPU may still read
     need(mem.unmap(), "no way back");
     need(ok, r.why && *r.why ? r.why : "two kinds could not be shown");
-    need(static_cast<size_t>(r.pages[0]) * 50u <= n, "more than 2 % of the pages are unclear");
+    need(!too_many_unclear(r, n), kUnclear);
     return kind;
 }
 
@@ -314,17 +318,31 @@ bool hold_free(uint64_t keep_free_mib, int rank) noexcept {
     if (g_lost.load()) return false;
     s.held.reset(new (std::nothrow) sort_memory::SortedMemory);
     if (!s.held) return true;
+    s.from_held = 0;
+    using sort_memory::State;
     const sort_memory::Result r = s.held->take(static_cast<size_t>(keep_free_mib) << 20, kSortMs);
+    const char* why = r.state == State::kSorted && too_many_unclear(r.sort, r.pages) ? kUnclear : r.why;
+    if (r.state == State::kSorted && *why) (void)s.held->end();
     std::fprintf(stderr, "[ds41_memory] rank=%d expert slots: %zu MiB of pages %s%s\n", rank, r.pages * kPageBytes >> 20,
-                 r.state == sort_memory::State::kSorted ? "sorted by kind" : r.state == sort_memory::State::kNotNeeded ? "are of one kind" : "not sorted by kind: ", r.why);
+                 r.state == State::kNotNeeded ? "are of one kind" : r.state == State::kSorted && !*why ? "sorted by kind" : "not sorted by kind: ", why);
     return held_well(s);
 }
 
 bool device_malloc(void** p, size_t bytes) noexcept {
     Store& s = store();
     const std::lock_guard<std::mutex> hold(s.lock);
-    const cudaError_t e = s.held ? s.held->malloc(p, bytes) : cudaMalloc(p, bytes);
+    if (g_lost.load()) return false;
+    if (!s.held || s.held->held_bytes() == 0u) return cudaMalloc(p, bytes) == cudaSuccess;
+    const int         missed = s.held->not_exchanged();
+    const cudaError_t e      = s.held->malloc(p, bytes);
+    s.from_held += e == cudaSuccess && s.held->not_exchanged() == missed;
     return held_well(s) && e == cudaSuccess;
+}
+
+int sorted_mallocs() noexcept {
+    Store& s = store();
+    const std::lock_guard<std::mutex> hold(s.lock);
+    return s.from_held;
 }
 
 void release(void* p) {
@@ -337,7 +355,7 @@ void release(void* p) {
     s.slabs.erase(it);
 }
 
-void log_speed(const std::vector<Span>& parts, int rank, const char* what) {
+bool log_speed(const std::vector<Span>& parts, int rank, const char* what) {
     constexpr size_t kSets = 9u, kPages = 128u; // the middle one of nine random sets counts
     try {
         size_t first = ~size_t{0}, last = 0u, measured = 0u; // pages, parts
@@ -357,14 +375,18 @@ void log_speed(const std::vector<Span>& parts, int rank, const char* what) {
         std::vector<float> us(measured * kSets);
         bool               ok = measured != 0u;
         if (ok) {
-            page_sort::GpuReader read(reinterpret_cast<const void*>(first * kPageBytes), last - first);
-            ok = read(sets.data(), static_cast<int>(us.size()), static_cast<int>(kPages), us.data());
-            read.close();
-            ok = ok && read.error() == cudaSuccess && *std::min_element(us.begin(), us.end()) > 0.f;
+            auto read = std::make_unique<page_sort::GpuReader>(reinterpret_cast<const void*>(first * kPageBytes), last - first);
+            ok = (*read)(sets.data(), static_cast<int>(us.size()), static_cast<int>(kPages), us.data());
+            read->close();
+            ok = ok && read->error() == cudaSuccess && *std::min_element(us.begin(), us.end()) > 0.f;
+            if (read->broken()) {
+                (void)read.release(); // the GPU may still use it
+                g_lost.store(true);
+            }
         }
         if (!ok) {
             std::fprintf(stderr, "[ds41_memory] rank=%d %s: the speed of the memory could not be measured\n", rank, what);
-            return;
+            return !g_lost.load();
         }
         double total = 0.0, slowest = 1e9, fastest = 0.0;
         for (auto at = us.begin(); at != us.end(); at += kSets) {
@@ -376,13 +398,14 @@ void log_speed(const std::vector<Span>& parts, int rank, const char* what) {
                      rank, what, total / static_cast<double>(measured), slowest, measured, fastest);
     } catch (const std::exception&) { // no host memory: it is only a log line
     }
+    return !g_lost.load();
 }
 
-void log_speed(const void* from, size_t bytes, int rank, const char* what) {
+bool log_speed(const void* from, size_t bytes, int rank, const char* what) {
     constexpr size_t  kPart = 256u * kPageBytes;
     std::vector<Span> parts;
     for (size_t at = 0; at + kPart <= bytes; at += kPart) parts.push_back({reinterpret_cast<size_t>(from) + at, kPart, kCold});
-    log_speed(parts, rank, what);
+    return log_speed(parts, rank, what);
 }
 
 void   fail_after(int steps) { g_steps_left.store(steps); }

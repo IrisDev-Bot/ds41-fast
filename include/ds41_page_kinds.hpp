@@ -141,11 +141,13 @@ bool give_back_rest() noexcept;
 // not start.
 bool hold_free(uint64_t keep_free_mib, int rank) noexcept;
 bool device_malloc(void** p, size_t bytes) noexcept; // false: no memory, or do not start
+int  sorted_mallocs() noexcept; // since hold_free(): how many got all their pages from there
 
-// Logs how fast random pages of each part read together: Span::at is an address here. 258 GB/s: one kind, 235: both.
-void log_speed(const std::vector<Span>& parts, int rank, const char* what);
+// Logs how fast random pages of each part read together: Span::at is an address here. 258 GB/s: one kind, 235: both. False: the
+// GPU does not answer, do not start.
+bool log_speed(const std::vector<Span>& parts, int rank, const char* what);
 // The same for each 512 MiB of a long range.
-void log_speed(const void* from, size_t bytes, int rank, const char* what);
+bool log_speed(const void* from, size_t bytes, int rank, const char* what);
 
 // For tests: the next `steps` calls that take or map memory work, then one fails. Negative: none fails.
 void   fail_after(int steps);
