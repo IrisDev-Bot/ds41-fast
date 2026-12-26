@@ -401,10 +401,12 @@ inline int32_t prefill_long_rows(const char* v, int world_size, int32_t chunk) n
 
 // Longer chunks run only with the shipped value of every setting that they rest on, unset or written out. The first three
 // lines let a row get the same bits in chunks of all lengths, the fourth keeps the buffers as small as they were measured,
-// the last needs full chunks. Known before the ranks agree on the size, so nobody makes room for chunks that never come.
+// the fifth needs full chunks. The last is set by the launcher: with a fixed number of experts, which is also what unset
+// means, nothing makes room for the larger buffers, and a start that just fitted would fail. Known before the ranks agree on the size, so nobody makes room for chunks that never come.
 struct LongChunkSetting {
     const char* name;
     const char* shipped; // with two nodes
+    bool        unset_ok = true;
 };
 inline constexpr LongChunkSetting kLongChunkSettings[] = {
     {"DS41_BATCH_INVARIANT_EXACT", "1"}, {"DS41_SP_PREFILL", "1"}, {"DS41_SP_MIN_M", "640"},
@@ -412,12 +414,13 @@ inline constexpr LongChunkSetting kLongChunkSettings[] = {
     {"DS41_CED_PREFILL", "1"}, {"DS41_CED_EXACT_TRIM", "1"},
     {"DS41_PF_SCRATCH", "1"}, {"DS41_SCRATCH_FIT", "1"}, {"DS41_PREFILL_SHARED", "0"},
     {"DS41_PREFIX_RESUME", "2"}, {"DS41_TP2_PREFILL_LAYER_MAJOR", "0"},
+    {"DS41_TP2_AVG_CAP", "auto", false},
 };
 // The first setting with another value, null if there is none.
 inline const char* long_chunk_blocker() noexcept {
     for (const auto& s : kLongChunkSettings) {
         const char* v = std::getenv(s.name);
-        if (v != nullptr && v[0] != '\0' && std::strcmp(v, s.shipped) != 0) return s.name;
+        if (v == nullptr || v[0] == '\0' ? !s.unset_ok : std::strcmp(v, s.shipped) != 0) return s.name;
     }
     return nullptr;
 }

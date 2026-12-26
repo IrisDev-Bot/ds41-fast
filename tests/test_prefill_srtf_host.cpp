@@ -552,18 +552,22 @@ static void test_long_chunks() {
 // Longer chunks need the shipped value of the settings that they rest on.
 static void test_long_chunk_settings() {
     for (const auto& s : ds41::kLongChunkSettings) unsetenv(s.name);
+    CHECK(ds41::long_chunk_blocker() != nullptr && std::strcmp(ds41::long_chunk_blocker(), "DS41_TP2_AVG_CAP") == 0); // unset = a fixed number
+    setenv("DS41_TP2_AVG_CAP", "auto", 1); // as the launcher does
     CHECK(ds41::long_chunk_blocker() == nullptr);
     for (const auto& s : ds41::kLongChunkSettings) {
-        for (const char* same : {"", s.shipped}) {
-            setenv(s.name, same, 1);
-            CHECK(ds41::long_chunk_blocker() == nullptr);
-        }
-        for (const char* other : {"-1", "2048", "yes", std::strcmp(s.shipped, "0") == 0 ? "1" : "0"}) {
+        setenv(s.name, "", 1);
+        CHECK(ds41::long_chunk_blocker() == (s.unset_ok ? nullptr : s.name));
+        setenv(s.name, s.shipped, 1);
+        CHECK(ds41::long_chunk_blocker() == nullptr);
+        for (const char* other : {"-1", "272", "2048", "yes", std::strcmp(s.shipped, "0") == 0 ? "1" : "0"}) {
             setenv(s.name, other, 1);
             CHECK(ds41::long_chunk_blocker() == s.name);
         }
-        unsetenv(s.name);
+        if (s.unset_ok) unsetenv(s.name);
+        else setenv(s.name, s.shipped, 1);
     }
+    unsetenv("DS41_TP2_AVG_CAP");
 }
 
 // Short prompts keep coming next to an answer that has little in reserve. Returns the steps in which the long prompt ran, with
