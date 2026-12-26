@@ -249,7 +249,8 @@ int main() {
         const uint64_t   was   = free_mib();
         go(pk::hold_free(kKeepMiB, 0), "hold_free");
         const bool sorted = pk::held_mib() != 0u;
-        g_declined += !sorted && !pk::one_kind();
+        CHECK(sorted || pk::one_kind() || pk::hold_declined());
+        g_declined += pk::hold_declined();
         one_kind = one_kind || pk::one_kind();
         void* slab[8] = {};
         for (void*& q : slab) go(pk::device_malloc(&q, kSlab), "device_malloc");

@@ -252,9 +252,9 @@ int main(int argc, char** argv) {
     t0 = std::chrono::steady_clock::now();
     ps::GpuReader reader(base, n);
     reader.shape = shape;
-    const Signs own = find_signs(reader);
+    const Signs signs = find_signs(reader);
     std::vector<uint32_t> ref[2];
-    for (size_t i = 0; i < own.page.size(); ++i) ref[own.side[i]].push_back(own.page[i]);
+    for (size_t i = 0; i < signs.page.size(); ++i) ref[signs.side[i]].push_back(signs.page[i]);
     std::printf("slow judge: %zu and %zu references of its own\n", ref[0].size(), ref[1].size());
     if (ref[0].size() >= 16 && ref[1].size() >= 16) {
         const size_t passes = static_cast<size_t>(2 * slow);

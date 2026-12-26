@@ -217,6 +217,7 @@ inline bool sort_pages(const void* base, size_t n_pages, double limit_ms, uint8_
         r.pages[0] = static_cast<int>(n_pages); r.pages[1] = r.pages[2] = 0;
         r.one_kind = false;
     }
+    r.call_failed = error != cudaSuccess;
     r.ms = passed();
     char line[512];
     print_line(line, sizeof line, r, ok);

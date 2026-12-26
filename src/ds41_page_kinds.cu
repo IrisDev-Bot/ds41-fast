@@ -120,7 +120,7 @@ struct Store {
     Piles                               piles; // of the stock
     std::unique_ptr<sort_memory::SortedMemory> held; // from hold_free() to give_back_rest()
     int                                 from_held = 0; // allocations right after enough pages of one kind went back from there
-    bool                                one_kind = false; // what hold_free() has found
+    bool                                one_kind = false, declined = false; // what hold_free() has found
     uint64_t                            keep_free_mib = 0u; // from hold_free() to give_back_rest(), for device_malloc()
 };
 // Never destroyed: at the end of the process the GPU may still read. In static memory, because take() must not throw.
@@ -178,7 +178,7 @@ std::vector<uint8_t> sorted_pages(Pages& mem, size_t n, size_t later, uint64_t k
     const bool ok = page_sort::sort_pages(mem.base(), n, kSortMs, kind.data(), &r);
     if (r.broken) mem.abandon(); // the GPU may still read
     need(mem.unmap(), "no way back");
-    need(ok, r.why && *r.why ? r.why : "two kinds could not be shown", true);
+    need(ok, r.why && *r.why ? r.why : "two kinds could not be shown", !r.call_failed);
     need(!too_many_unclear(r, n), kUnclear, true);
     return kind;
 }
@@ -354,6 +354,7 @@ bool hold_free(uint64_t keep_free_mib, int rank) noexcept {
     if (g_lost.load()) return false;
     s.from_held     = 0;
     s.one_kind      = false;
+    s.declined      = false;
     s.keep_free_mib = keep_free_mib;
     s.held.reset(new (std::nothrow) sort_memory::SortedMemory);
     if (!s.held) return true;
@@ -362,6 +363,7 @@ bool hold_free(uint64_t keep_free_mib, int rank) noexcept {
     const char* why = r.state == State::kSorted && too_many_unclear(r.sort, r.pages) ? kUnclear : r.why;
     if (r.state == State::kSorted && *why) (void)s.held->end();
     s.one_kind = r.state == State::kNotNeeded;
+    s.declined = *why && r.state != State::kBroken && !r.call_failed;
     std::fprintf(stderr, "[ds41_memory] rank=%d expert slots: %zu MiB of pages %s%s\n", rank, r.pages * kPageBytes >> 20,
                  r.state == State::kNotNeeded ? "are of one kind" : r.state == State::kSorted && !*why ? "sorted by kind" : "not sorted by kind: ", why);
     return held_well(s);
@@ -391,6 +393,12 @@ size_t held_mib() noexcept {
     size_t bytes = s.held ? s.held->held_bytes() : 0u;
     if (s.stock) for (const auto& pages : s.piles.page) bytes += pages.size() * kPageBytes;
     return bytes >> 20;
+}
+
+bool hold_declined() noexcept {
+    Store& s = store();
+    const std::lock_guard<std::mutex> hold(s.lock);
+    return s.declined;
 }
 
 bool one_kind() noexcept {

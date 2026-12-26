@@ -89,6 +89,7 @@ struct Report {
     bool        one_kind  = false;        // practically all pages are of one kind, nothing to sort
     bool        broken    = false;        // the GPU did not say that it is done with the pages, or did not take memory back: end the process, do not unmap or free the pages
     const char* why       = "";           // why there are no kinds, empty if there are
+    bool        call_failed = false;      // and it is a CUDA call that failed, not the measurement that cannot tell
 };
 
 // One line for the log, so that it shows on every machine whether the sorting worked.

@@ -162,6 +162,7 @@ bool hold_free(uint64_t keep_free_mib, int rank) noexcept;
 bool device_malloc(void** p, size_t bytes) noexcept;
 int  sorted_mallocs() noexcept; // since hold_free(): how many came right after enough pages of one kind went back
 bool one_kind() noexcept;       // hold_free() found practically no pages of the other kind and holds nothing
+bool hold_declined() noexcept;  // hold_free() holds nothing for another reason, and no call failed
 size_t held_mib() noexcept;     // what waits for take() or device_malloc()
 
 // Logs how fast random pages of each part read together: Span::at is an address here. 258 GB/s: one kind, 235: both. False: the

@@ -37,6 +37,7 @@ enum class State {
 struct Result {
     State       state = State::kNotDone;
     const char* why = "";
+    bool        call_failed = false; // kNotDone because a call failed. Else the memory was too small or in use, or the kinds could not be told
     size_t      pages = 0;
     size_t      available = 0; // bytes that were free while the pages were taken
     double      take_ms = 0.0, give_ms = 0.0;
@@ -68,7 +69,7 @@ public:
 
     // Up to `most` pages, fewer if less than `floor` bytes of memory would stay available. Returns why not, or an empty text.
     const char* take(size_t most, size_t floor, double limit_ms) {
-        const char* const no = "the driver did not give the pages";
+        const auto no = [this]() { failed_ = true; return "the driver did not give the pages"; };
         const auto start = std::chrono::steady_clock::now();
         const auto late = [&]() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() > limit_ms; };
         CUdevice dev = 0;
@@ -76,27 +77,27 @@ public:
         prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
         prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
         size_t least = 0;
-        if (cuCtxGetDevice(&dev) != CUDA_SUCCESS) return no;
+        if (cuCtxGetDevice(&dev) != CUDA_SUCCESS) return no();
         prop.location.id = dev;
-        if (cuMemGetAllocationGranularity(&least, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS || least != page_sort::kPageBytes) return no;
+        if (cuMemGetAllocationGranularity(&least, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS || least != page_sort::kPageBytes) return no();
         handles_.reserve(most);
-        if (cuMemAddressReserve(&base_, most * page_sort::kPageBytes, 0, 0, 0) != CUDA_SUCCESS) return no;
+        if (cuMemAddressReserve(&base_, most * page_sort::kPageBytes, 0, 0, 0) != CUDA_SUCCESS) return no();
         reserved_ = most * page_sort::kPageBytes;
         while (handles_.size() < most) {
             if (handles_.size() % kLookEvery == 0) { // with access given first: page and access tables cost 3 % on top
-                if (!open_to_gpu(dev)) return no;
+                if (!open_to_gpu(dev)) return no();
                 if (available_bytes() < floor + std::min(kLookEvery, most - handles_.size()) * (page_sort::kPageBytes + kTableBytes)) break;
                 if (late()) return kLate;
             }
             CUmemGenericAllocationHandle h = 0;
             const CUresult e = cuMemCreate(&h, page_sort::kPageBytes, &prop, 0);
             if (e == CUDA_ERROR_OUT_OF_MEMORY) break;
-            if (e != CUDA_SUCCESS) return no;
+            if (e != CUDA_SUCCESS) return no();
             handles_.push_back(h);
-            if (cuMemMap(base_ + mapped_, page_sort::kPageBytes, 0, h, 0) != CUDA_SUCCESS) return no;
+            if (cuMemMap(base_ + mapped_, page_sort::kPageBytes, 0, h, 0) != CUDA_SUCCESS) return no();
             mapped_ += page_sort::kPageBytes;
         }
-        if (!open_to_gpu(dev)) return no;
+        if (!open_to_gpu(dev)) return no();
         if (late()) return kLate;
         return handles_.size() * 10 >= most * 9 ? "" : "only a part of the free memory could be taken"; // sorting a part leaves the rest as it was
     }
@@ -112,6 +113,7 @@ public:
 
     const void* base() const noexcept { return reinterpret_cast<const void*>(base_); }
     size_t size() const noexcept { return handles_.size(); }
+    bool   call_failed() const noexcept { return failed_; } // take() was refused by the driver
 
 private:
     static constexpr const char* kLate = "taking the pages took too long"; // the memory is in small pieces
@@ -128,6 +130,7 @@ private:
     }
     CUdeviceptr base_ = 0;
     size_t      mapped_ = 0, open_ = 0, reserved_ = 0;
+    bool        failed_ = false;
     std::vector<CUmemGenericAllocationHandle> handles_;
 };
 
@@ -203,6 +206,7 @@ public:
             result_.available = available_bytes();
             result_.pages = pages_->size();
             if (!*why && !page_sort::sort_pages(pages_->base(), pages_->size(), limit_ms, kinds.data(), &result_.sort, nullptr, {}, enough, &leave_)) why = result_.sort.why;
+            result_.call_failed = pages_->call_failed() || result_.sort.call_failed;
             if (result_.sort.broken) return broken("the GPU does not answer");
             const auto done = std::chrono::steady_clock::now();
             if (!pages_->unmap()) return broken("the driver did not unmap the memory");
