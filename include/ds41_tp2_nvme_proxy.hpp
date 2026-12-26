@@ -1278,7 +1278,7 @@ private:
             op.dst         = slot_ref_address(backing_.probation_slot_ptr(static_cast<uint32_t>(ps))) + p.submitted;
             // No chunk crosses from W13 to W2: the W13 signal of a demand read must not wait for W2 bytes.
             const uint32_t end = p.submitted < la_bytes_ ? la_bytes_ : job.bytes;
-            op.byte_len    = std::min<uint32_t>(kReadAheadChunkBytes, end - p.submitted);
+            op.byte_len    = std::min<uint32_t>(engine_->read_ahead_chunk_len(op.file_offset), end - p.submitted);
             op.buf_index   = backing_.probation_buf_idx;
             op.slot_tag    = static_cast<uint32_t>(ps);
             if (!(tail != nullptr ? tail->start(op) : engine_->try_read_ahead(op))) {
