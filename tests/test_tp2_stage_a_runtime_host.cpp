@@ -61,7 +61,7 @@ static ds41::StartupAgreement make_base_agreement(uint8_t world_size) {
     a.max_graph_m        = 64u;
     a.max_model_len      = 32768u;
     a.kv_pool_tokens     = 32768u;
-    a.reserved           = 0u;
+    a.settings           = 0u;
     a.flags              = ds41::STARTUP_FLAG_REUSE_EXACT | ds41::STARTUP_FLAG_EMBED_REPLICATED;
     a.engram_meta_digest = 0x1122334455667788ULL;
     a.pack_digest_u64    = 0x2233445566778899ULL;

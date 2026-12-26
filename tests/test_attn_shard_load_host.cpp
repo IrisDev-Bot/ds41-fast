@@ -67,16 +67,18 @@ std::vector<Spec> attn(const std::string& layer) {
     return {
         {p + "attn_sink", DTYPE_F32, 64u, 0u},
         {p + "wq_b.weight", DTYPE_F8_E4M3, 32768u, 1280u},
-        {p + "wq_b.weight_scale", DTYPE_F8_E8M0, 1024u, 40u},
+        {p + "wq_b.scale", DTYPE_F8_E8M0, 1024u, 40u},
         {p + "wo_a.weight", DTYPE_F8_E4M3, 8192u, 4096u},
-        {p + "wo_a.weight_scale", DTYPE_F8_E8M0, 256u, 128u},
+        {p + "wo_a.scale", DTYPE_F8_E8M0, 256u, 128u},
         {p + "wo_b.weight", DTYPE_F8_E4M3, 5120u, 8192u},
-        {p + "wo_b.weight_scale", DTYPE_F8_E8M0, 160u, 256u},
+        {p + "wo_b.scale", DTYPE_F8_E8M0, 160u, 256u},
     };
 }
 
 // The layout of pack/ds41_pack.py: tensors at 256-byte boundaries, so they span the 16 MiB windows at odd places.
-void write_pack(const std::string& path, uint32_t rank, uint32_t world, const std::vector<Spec>& specs) {
+// `changed` names a tensor of other weights.
+void write_pack(const std::string& path, uint32_t rank, uint32_t world, const std::vector<Spec>& specs,
+                const std::string& changed = {}) {
     std::FILE* f = std::fopen(path.c_str(), "wb");
     CHECK(f != nullptr);
     PackHeader h{};
@@ -106,7 +108,7 @@ void write_pack(const std::string& path, uint32_t rank, uint32_t world, const st
         e.data_nbytes = e.logical_nbytes = s.rows * (s.cols ? s.cols : 1u) * elem_bytes(s.dtype);
         std::vector<uint8_t> data(e.data_nbytes);
         for (size_t i = 0; i < data.size(); i += 8u) {
-            const uint64_t v = mix((uint64_t{t + 1u} << 40) ^ i);
+            const uint64_t v = mix((uint64_t{t + 1u} << 40) ^ i) + (s.name == changed);
             std::memcpy(data.data() + i, &v, std::min<size_t>(8u, data.size() - i));
         }
         CHECK(std::fwrite(data.data(), 1, data.size(), f) == data.size());
@@ -216,6 +218,26 @@ void test_load() {
     }
 }
 
+// The start check compares the whole tensors of the file. The switch on one node only is no other pack, and other weights
+// of the decoder attention are one, also when both nodes cut it.
+void test_digest() {
+    const std::vector<Spec> specs = attn("layers.20");
+    const TempFile file;
+    write_pack(file.path, 0u, 2u, specs);
+    PackVmmLoader whole, cut;
+    CHECK(whole.load_file(file.path, PackLoadOptions{}) && cut.load_file(file.path, cut_options()) && cut.cut_payload_bytes() != 0u);
+    CHECK(whole.replicated_weights_digest() == replicated_weights_digest(whole.entries().data(), whole.entries().size()));
+    CHECK(cut.replicated_weights_digest() == whole.replicated_weights_digest() && cut.replicated_weights_digest() != 0u);
+    for (const auto& s : specs) {
+        const TempFile other_file;
+        write_pack(other_file.path, 1u, 2u, specs);
+        PackVmmLoader peer, other;
+        CHECK(peer.load_file(other_file.path, cut_options()) && peer.replicated_weights_digest() == cut.replicated_weights_digest());
+        write_pack(other_file.path, 1u, 2u, specs, s.name);
+        CHECK(other.load_file(other_file.path, cut_options()) && other.replicated_weights_digest() != cut.replicated_weights_digest());
+    }
+}
+
 void test_sharded_pack_stays() {
     // A pack that holds this rank's heads only: the shapes do not match, so nothing is cut twice.
     const TempFile file;
@@ -242,7 +264,7 @@ void test_names() {
     CHECK(cuts("layers.39.attn.wo_b.weight", DTYPE_F8_E4M3, 5120u, 8192u));
     CHECK(cuts("mtp.0.attn.wo_a.weight", DTYPE_F8_E4M3, 8192u, 4096u));
     for (const char* other : {"layers.0.attn.wq_b.weight", "layers.19.attn.wq_b.weight", "layers.2.attn.wq_b.weight",
-                              "layers.20.attn.wq_b.weight_scale", "layers.20.attn.idx_wq_b.weight", "layers..attn.wq_b.weight",
+                              "layers.20.attn.wq_b.scale", "layers.20.attn.idx_wq_b.weight", "layers..attn.wq_b.weight",
                               "layers.20.ffn.wq_b.weight", "vision.layers.20.attn.wq_b.weight", "mtp.attn.wq_b.weight", ""}) {
         CHECK(!cuts(other, DTYPE_F8_E4M3, 32768u, 1280u));
     }
@@ -304,6 +326,13 @@ void test_policy() {
     CHECK(as::decide(2, nullptr, false).on == as::kDefaultOn && as::decide(2, "", false).on == as::kDefaultOn);
     CHECK(!as::decide(2, "1", true).on && as::decide(2, "1", true).note);
     CHECK(!as::decide(2, nullptr, true).on && !as::decide(2, nullptr, true).note);
+    // What the start check compares. Without settings of its own, a node has the zero of an older version.
+    for (const int world : {1, 2, 3, 4}) {
+        for (const char* v : {static_cast<const char*>(nullptr), "", "1"}) CHECK(as::startup_settings(world, v, false, false) == 0u);
+        CHECK(as::startup_settings(world, "0", false, false) == (world == 2 ? ds41::STARTUP_SETTING_ATTN_DECODER_WHOLE : 0u));
+        CHECK(as::startup_settings(world, nullptr, false, true) == (world == 2 ? ds41::STARTUP_SETTING_DEC_CQSP64_TP2 : 0u));
+        CHECK(as::startup_settings(world, nullptr, true, false) == ds41::STARTUP_SETTING_DEC_CQSP64_OFF);
+    }
 
     // What the cut leaves passes the runtime's own check of a layer.
     for (int rank = 0; rank < 2; ++rank) {
@@ -329,6 +358,7 @@ int main() {
     test_scales();
     test_sharded_pack_stays();
     test_load();
+    test_digest();
     std::printf("[PASS] attention shard load: %d checks\n", g_checks);
     return 0;
 }

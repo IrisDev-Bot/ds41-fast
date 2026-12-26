@@ -1237,8 +1237,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 uint64_t pack_agree_h = 14695981039346656037ULL;
                 pack_agree_h = fnv1a_update(pack_agree_h, hdr.checkpoint_sha256, sizeof(hdr.checkpoint_sha256));
                 pack_agree_h = fnv1a_update(pack_agree_h, &num_tensors, sizeof(num_tensors));
-                const auto& pack_table = eng->vmm_loader.entries();
-                const uint64_t pack_weights = ds41::pack::replicated_weights_digest(pack_table.data(), pack_table.size());
+                const uint64_t pack_weights = eng->vmm_loader.replicated_weights_digest();
                 pack_agree_h = fnv1a_update(pack_agree_h, &pack_weights, sizeof(pack_weights));
 
                 ds41::StartupAgreement local_agree{};
@@ -1262,7 +1261,6 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 if (shard_qkv)                     local_agree.flags |= ds41::STARTUP_FLAG_SHARD_QKV;
                 if (shard_main_proj)               local_agree.flags |= ds41::STARTUP_FLAG_SHARD_MAIN_PROJ;
                 if (eng->spec_gcouple > 0.0)       local_agree.flags |= ds41::STARTUP_FLAG_SPEC_GCOUPLE;
-                local_agree.reserved          = 0ULL;
                 local_agree.pack_digest_u64   = pack_agree_h;
                 if (eng->glp_file.enabled) {
                     local_agree.flags          |= ds41::STARTUP_FLAG_GLP_ENABLED;
@@ -1601,6 +1599,11 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 slice_caps.profile_step   = eng->prefill_prof.enabled;
                 slice_caps.profile_ops    = eng->profile_ops_enabled;
                 slice_caps.dspark_c16_blk = eng->dspark_c16_blk;
+                // Named in the message when the ranks differ. DS41_OFFLOAD_EMBED is not among them: a rank reads its rows
+                // from the SSD without the others, and all agree on the smallest expert cache.
+                local_agree.settings = ds41::attn_shard_load::startup_settings(
+                    static_cast<int>(cfg->world_size), std::getenv("DS41_SHARD_ATTN_DECODER"), !slice_caps.dec_cqsp64,
+                    ds41::attn_shard_load::dec_cqsp64_requested());
                 local_agree.binary_digest_u64 = ds41::prefill_slice::fold_startup_digest(
                     local_agree.binary_digest_u64, slice_caps);
                 if (eng->tp4_runtime.paired_32k_enabled()) {

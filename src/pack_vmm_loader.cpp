@@ -507,6 +507,9 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
             tmp_external_bytes += tmp_entries[i].data_nbytes;
         }
 
+        // Before a cut changes the shapes, by which the digest tells whole tensors.
+        const uint64_t tmp_digest = ds41::pack::replicated_weights_digest(tmp_entries.data(), tmp_entries.size());
+
         // Tensors of which this rank keeps only one block.
         std::vector<TensorBlock> blocks;
         for (size_t i = 0; opts.block_of && i < tmp_entries.size(); ++i) {
@@ -1140,6 +1143,7 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
         skipped_payload_bytes_ = tmp_skipped_bytes;
         external_payload_bytes_ = tmp_external_bytes;
         cut_payload_bytes_ = tmp_cut_bytes;
+        replicated_weights_digest_ = tmp_digest;
         skipped_verified_tensors_ = tmp_skipped_verified;
         loaded_path_ = path;
 
