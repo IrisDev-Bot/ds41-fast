@@ -7,7 +7,7 @@
 //
 //   bench_split_moe_decode_gpu [--width 1152|2304] [--reps N] [--rows 2,3,4,5] [--experts 10,13,16,19] [--cold N]
 //                              [--pool SLOTS] [--shared N] [--only TEXT] [--miss LAYERS] [--drive W13_US,W2_US] [--eager 1] [--side 1|2] [--pieces 5,13]
-//                              [--mix STEPS] [--attention MB]
+//                              [--mix STEPS] [--attention MB] [--skip TEXT] [--seed N]
 //
 // "stream N" is DS41_TP2_DECODE_STREAM=N, "+ L2PF" the arm of the same name with DS41_TP2_STREAM_L2PF=1. --pool 1 leaves the weights in the L2 and so shows the arithmetic alone.
 // "pieces N" runs the same rows in passes of at most N rows: a row must not depend on how many others run beside it.
@@ -30,7 +30,8 @@
 // step before has left. In the engine too the row counts share them: a step of 39 rows and the grid can stand between
 // two steps of the other order.
 //
-// Every variant must give the output bytes of the first one, in every repetition. Exit code: 0 = same bytes, 1 = different, 2 = CUDA error.
+// Every variant must give the output bytes of the first one, in every repetition. Exit code: 0 = same bytes, 1 = different, 2 = CUDA error,
+// 3 = a kernel reported a fault, for example a wait that ran out: it names the arm and ends.
 
 #include "ds41_config.h"
 #include "ds41_decode_fused.cuh"
@@ -213,7 +214,8 @@ static int run(int argc, char** argv) {
     constexpr size_t kRaw = kSlot.raw.slot_bytes;
     int reps = 15, cold = 0, shared = 0, miss = kLayers, w13_us = -1, w2_us = 0, eager = 0, beside = 0, mix = 0, attention = 0, pool = kI == 1152 ? 520 : 300;
     std::vector<int> rows_list = {2, 3, 4, 5}, u_list = {10, 13, 16, 19}, pieces = {5, 13};
-    std::string only;
+    std::string only, skip;
+    unsigned seed = 12345u; // of the order of the arms
     auto ints = [](const char* s) { std::vector<int> v; for (const char* p = s; *p;) { v.push_back(std::atoi(p)); while (*p && *p != ',') ++p; if (*p) ++p; } return v; };
     for (int i = 1; i + 1 < argc; ++i) {
         if (!std::strcmp(argv[i], "--reps")) reps = std::atoi(argv[++i]);
@@ -229,6 +231,8 @@ static int run(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--mix")) mix = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--attention")) attention = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--eager")) eager = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--skip")) skip = argv[++i];
+        else if (!std::strcmp(argv[i], "--seed")) seed = static_cast<unsigned>(std::atoi(argv[++i]));
         else if (!std::strcmp(argv[i], "--drive")) { const auto v = ints(argv[++i]); w13_us = v.at(0); w2_us = v.at(1); }
     }
     cudaDeviceProp prop{};
@@ -653,7 +657,9 @@ static int run(int argc, char** argv) {
             const Arm of = *it;
             arms.push_back({of.name + " + L2PF", [&l2pf, of](int l, cudaStream_t s) { l2pf = true; of.layer(l, s); l2pf = false; }, of.compare});
         }
-        if (drive) arms.erase(arms.begin() + 2, std::find_if(arms.begin(), arms.end(), [](const Arm& a) { return a.name[0] == 'X'; })); // not made for a drive
+        if (drive) { // these are not made for a drive. "csr" ones never promote, and the proxy would wait for that for good
+            arms.erase(std::remove_if(arms.begin(), arms.end(), [](const Arm& a) { return a.name.rfind("csr", 0) == 0 || a.name.rfind("pieces", 0) == 0; }), arms.end());
+        }
         std::vector<cudaGraphExec_t> exec(arms.size());
         for (size_t a = 0; a < arms.size(); ++a) {
             CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
@@ -667,11 +673,13 @@ static int run(int argc, char** argv) {
         std::vector<float> ref;
         std::vector<size_t> order(arms.size());
         for (size_t a = 0; a < order.size(); ++a) order[a] = a;
-        std::mt19937 dice(12345u);
+        std::mt19937 dice(seed);
         for (int r = 0; r < reps + 2; ++r) {
-            if (r > 0) std::shuffle(order.begin(), order.end(), dice); // an arm depends on the one before it, so that must change
+            // An arm depends on the one before it, so that must change. The first one of all is the reference.
+            if (r > 0 || seed != 0) std::shuffle(order.begin() + (r == 0), order.end(), dice);
             for (const size_t a : order) {
                 if (!only.empty() && arms[a].name.find(only) == std::string::npos && (a != 0 || r > 0)) continue;
+                if (!skip.empty() && arms[a].name.find(skip) != std::string::npos) continue;
                 if (arms[a].compare) CK(cudaMemset(d_out.p, 0xFF, d_out.n * sizeof(float)));
                 CK(cudaMemset(d_part.p, 0xFF, d_part.n * sizeof(float))); // nobody may use the partials of the arm before
                 CK(cudaMemset(d_act.p, 0x7F, d_act.n));
@@ -684,6 +692,14 @@ static int run(int argc, char** argv) {
                 else       CK(cudaGraphLaunch(exec[a], st));
                 CK(cudaStreamSynchronize(st));
                 const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+                if (*h_fault != 0 || db->fault != 0) { // it stays set, and every later pass would be zeros
+                    std::printf("FAULT %u, doorbell %u: first seen behind %s at M=%d, repetition %d, after %.0f us; request %llu, done %llu, promoted %llu of %llu\n",
+                                *h_fault, static_cast<unsigned>(db->fault), arms[a].name.c_str(), M, r, us, static_cast<unsigned long long>(db->req_seq),
+                                static_cast<unsigned long long>(db->done_seq), static_cast<unsigned long long>(db->promo_done_seq),
+                                static_cast<unsigned long long>(db->out_promo_seq));
+                    std::fflush(stdout);
+                    std::_Exit(3);
+                }
                 if (r >= 2) t[a].push_back(us);
                 if (arms[a].compare) {
                     const std::vector<float> out = d_out.down(n_out);
