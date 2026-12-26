@@ -50,7 +50,7 @@ __global__ void read_set(const uint8_t* const* page, uint32_t* sink) {
 }
 // GB/s of random sets of `pages`, the mean of 40. As many go before them: after a pause the GPU needs some time to reach its clock.
 static double set_speed(std::vector<const uint8_t*> pages) {
-    static std::mt19937 rng(5);
+    std::mt19937    rng(5); // the same pages in every call
     const uint8_t** d_page = nullptr;
     constexpr int   kWarm = 40, kAll = kWarm + 41;
     cudaEvent_t     ev[kAll];
