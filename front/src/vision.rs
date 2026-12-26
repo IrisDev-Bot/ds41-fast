@@ -268,8 +268,8 @@ pub fn reserve_kept(need: usize) -> Result<VisionHostReservation, String> {
             Ok(_) => {
                 let mib = |b: usize| b.div_ceil(1 << 20);
                 return Err(format!(
-                    "{BUDGET_EXCEEDED}: waiting requests hold {} MiB of images and long inputs, this one needs {} MiB, the limit is {} MiB now; try again later or send less",
-                    mib(held), mib(need), mib(limit)
+                    "{BUDGET_EXCEEDED}: waiting requests hold {} MiB of images and long inputs, this one needs {} MiB, the limit is {} MiB now; {}",
+                    mib(held), mib(need), mib(limit), if need > limit { "the input is too large, send less" } else { "try again later or send less" }
                 ));
             }
         }

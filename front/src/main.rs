@@ -12375,6 +12375,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             assert!(stored > 0);
         }));
         assert_eq!(vision::kept_file_bytes(), 0);
+        assert!(vision::reserve_kept(256 * MIB + 1).unwrap_err().ends_with("the input is too large, send less"));
 
         // The time is over while a large input waits.
         waiting_room(&|open| {
