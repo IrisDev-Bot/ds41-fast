@@ -83,8 +83,9 @@ int main() {
     settle();
     { // 4. too little memory for it, and a limit that nobody can keep
         SortedMemory m, late;
-        const Result full = m.take(before, 3500.0), slow = late.take(before - 20 * kGib, 0.0);
+        const Result full = m.take(before, 3500.0);
         CHECK(full.state == State::kNotDone && !full.call_failed && m.held_bytes() == 0);
+        const Result slow = late.take(before - 20 * kGib, 0.0);
         CHECK(slow.state == State::kNotDone && !slow.call_failed && late.held_bytes() == 0);
         void* p = nullptr;
         CHECK(m.malloc(&p, kGib) == cudaSuccess && late.malloc(&all[0], kGib) == cudaSuccess && m.not_exchanged() == 0);
