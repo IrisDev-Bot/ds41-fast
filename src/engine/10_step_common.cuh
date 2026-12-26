@@ -391,6 +391,7 @@ inline bool exec_finish_fork_locked(ds41_engine_t* engine, const WireForkCmd& fc
         // Clear any discarded primary-suffix KV fault (>= pos_s) while preserving sticky faults
         // in the retained prefix (< pos_s)!
         engine->tp4_runtime.clear_rolled_back_slot_fault(fc.src_slot, pos_s);
+        engine->tp4_runtime.note_draft_vocab(&fc.src_slot, &w_alt, &pos_s, 1); // it was fed in the slot of the fork
         if (w_row >= 0) {
             std::string terr;
             if (!engine->tp4_runtime.commit_slot_tap_from_batch(

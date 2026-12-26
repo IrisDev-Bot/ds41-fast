@@ -1676,13 +1676,18 @@ void Ds41Tp4Runtime::init_draft_vocab() {
                  static_cast<double>(dv::Tables::bytes(draft_vocab_.rows, D_mk)) / (1 << 20));
 }
 
-// True if no request of the batch has fed a token of another script lately.
+void Ds41Tp4Runtime::note_draft_vocab(const int32_t* slot_ids, const int32_t* token_ids, const int32_t* positions, int count) noexcept {
+    draft_vocab_follow_.note(slot_ids, token_ids, positions, count, [&](int slot) { return kv_pool_.slot_reset_epoch(slot); });
+}
+
+// True if no request of the batch has fed a token of another script lately. A draft that is queued behind the target pass
+// has only the anchor of that pass.
 bool Ds41Tp4Runtime::draft_vocab_small(const int32_t* slot_ids, const int32_t* anchor_positions,
                                        const ds41::SampleParams* sample_params, int B) const noexcept {
-    if (draft_vocab_.rows == 0 || B <= 0 ||
-        !ds41::draft_vocab::in_turn(draft_vocab_mode_, anchor_positions[0], sample_params ? sample_params[0].seed : 0u)) return false;
+    if (draft_vocab_.rows == 0 || B <= 0) return false;
     for (int b = 0; b < B; ++b) {
-        if (!draft_vocab_follow_.small_ok(slot_ids[b], anchor_positions[b], kv_pool_.slot_reset_epoch(slot_ids[b]))) return false;
+        if (!ds41::draft_vocab::in_turn(draft_vocab_mode_, anchor_positions[b], sample_params ? sample_params[b].seed : 0u) ||
+            !draft_vocab_follow_.small_ok(slot_ids[b], anchor_positions[b], kv_pool_.slot_reset_epoch(slot_ids[b]))) return false;
     }
     return true;
 }

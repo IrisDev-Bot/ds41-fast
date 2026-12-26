@@ -440,10 +440,8 @@ void check_rollout(Chain& c, const __nv_bfloat16* x, int rounds) {
                         other_ids += a.id[k] != b.id[k] || a.id[k] < s.first || a.id[k] >= s.first + s.V;
                         other_bits += !same(a.v[k], b.v[k]);
                     }
-                    if (!same(a.res_lse, b.res_lse)) {
-                        if (std::isfinite(a.res_lse) && std::isfinite(b.res_lse)) worst = std::max(worst, static_cast<double>(std::fabs(a.res_lse - b.res_lse)));
-                        else ++not_finite;
-                    }
+                    if (std::isfinite(a.res_lse) && std::isfinite(b.res_lse)) worst = std::max(worst, static_cast<double>(std::fabs(a.res_lse - b.res_lse)));
+                    else ++not_finite;
                     wrong |= std::memcmp(a.id, t[2][static_cast<size_t>(i)].id, sizeof(int32_t) * static_cast<size_t>(k_local)) != 0;
                 }
             }
@@ -484,13 +482,13 @@ void timing(const Shard& s, const __nv_bfloat16* x, uint4* flush, int reps) {
         }
         double med[2][3];
         for (int a = 0; a < 2; ++a) for (int i = 0; i < 3; ++i) { std::sort(t[a][i].begin(), t[a][i].end()); med[a][i] = t[a][i][t[a][i].size() / 2]; }
-        std::printf("time, us: node %d of %d, 5 draft rows, %d paired: head %7.1f -> %7.1f, rollout %6.1f -> %6.1f, both %7.1f -> %7.1f (%.1f)\n", s.rank,
+        std::printf("time, us: rows of node %d of %d, reducer of one node, 5 draft rows, %d paired: head %7.1f -> %7.1f, rollout %6.1f -> %6.1f, both %7.1f -> %7.1f (%.1f)\n", s.rank,
                     s.world, paired, med[0][0], med[1][0], med[0][1], med[1][1], med[0][2], med[1][2], med[1][2] - med[0][2]);
     }
 }
 
 int run(int argc, char** argv) { // [rounds of comparisons] [repetitions of a time]
-    const int rounds = argc > 1 ? std::atoi(argv[1]) : 12, reps = argc > 2 ? std::atoi(argv[2]) : 40;
+    const int rounds = std::max(1, argc > 1 ? std::atoi(argv[1]) : 12), reps = std::max(1, argc > 2 ? std::atoi(argv[2]) : 40);
     CUDA(cudaStreamCreateWithFlags(&S, cudaStreamNonBlocking));
     cudaDeviceProp prop{};
     CUDA(cudaGetDeviceProperties(&prop, 0));
