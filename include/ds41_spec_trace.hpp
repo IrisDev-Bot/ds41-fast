@@ -111,7 +111,8 @@ public:
         have_end_ = false;
     }
 
-    // The token behind the prompt of a request with a JSON schema: what the pass drew, what the request got (-1: a fault), and the redraw.
+    // The token behind the prompt of a request with a JSON schema: what the pass drew, what is left after the redraw (-1: a fault), and
+    // the redraw. The request can still fail behind this token, if the schema has no way to go on.
     void first_token(uint64_t req, int32_t drawn, int32_t got, int redrawn, double redraw_ms) {
         if (!f_) return;
         std::fprintf(f_, "{\"first\":%llu,\"tok\":[%d,%d],\"rd\":[%d,%.3f]}\n", static_cast<unsigned long long>(req), drawn, got,
