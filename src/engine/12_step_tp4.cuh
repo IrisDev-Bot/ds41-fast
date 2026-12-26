@@ -4334,7 +4334,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 int32_t k_dual_conf_limit = k_neural_c1;
                 if (sampled_plan) {
                     ds41::profiled_budget::blend_tree_probs(k_neural_c1, r0_mut.params.temperature, c1_confs,
-                                                            oco_p1, oco_p2, use_third ? oco_p3 : nullptr);
+                                                            oco_p1, oco_p2, use_third ? oco_p3 : nullptr,
+                                                            step_tree_cost_v2.sampled_sibling);
                 } else if (engine->c1_dual_conf_cfg.temp_eligible(r0_mut.params.temperature) && k_neural_c1 >= 2) {
                     bool dcc_invalid = false;
                     k_dual_conf_limit = ds41::routing::dual_conf_prefix_limit(
