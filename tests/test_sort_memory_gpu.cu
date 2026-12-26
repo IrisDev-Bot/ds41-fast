@@ -70,7 +70,7 @@ int main() {
         for (void*& p : all) p = nullptr;
         for (size_t i = 0; i < 8; ++i) CHECK(cudaMalloc(&all[i], 3 * kGib) == cudaSuccess);
         for (size_t i = 4; i < 8; ++i) { bool broken = false; const double g = memory_speed(all[i], 3 * kGib, &broken); CHECK(g > 0.0 && !broken); highest = std::max(highest, g); } // the first ones may get unsorted memory
-        const double share = static_cast<double>(std::min(r.sort.pages[1], r.sort.pages[2])) / static_cast<double>(r.sort.pages[1] + r.sort.pages[2]);
+        const double share = static_cast<double>(std::min(r.sort.pages[1], r.sort.pages[2])) / static_cast<double>(r.pages);
         std::printf("3. kinds in turn, %.0f %% of the rarer one: the fastest of four slabs reads at %.1f GB/s\n", share * 100.0, highest);
         if (share < 0.3) { std::printf("3. cannot tell here, too few pages of one kind\n"); return 3; }
         CHECK(highest < ds41::page_sort::kOneKind);
