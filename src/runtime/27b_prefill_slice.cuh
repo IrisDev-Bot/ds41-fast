@@ -444,8 +444,8 @@ bool Ds41Tp4Runtime::prefill_slice_point(
 
     const bool verify = (prefill_slice_test_ & ps::kTestChecksum) != 0;
     const bool poison = (prefill_slice_test_ & ps::kTestPoison) != 0;
-    uint8_t* const park = reinterpret_cast<uint8_t*>(d_h4_b_) + static_cast<size_t>(ps::kReservedRows) * ps::kH4RowBytes;
     const size_t cap = ps::parking_bytes(cfg_.max_batch_tokens);
+    uint8_t* const park = cap == 0u ? nullptr : reinterpret_cast<uint8_t*>(d_h4_b_) + static_cast<size_t>(ps::kReservedRows) * ps::kH4RowBytes;
     auto overlap = [&](const PrefillLiveRegion& r) -> size_t {
         if (poison) return r.bytes;
         return ps::overlap_bytes(static_cast<size_t>(static_cast<const uint8_t*>(r.ptr) - static_cast<const uint8_t*>(r.base)),
