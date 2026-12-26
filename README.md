@@ -30,7 +30,7 @@ TP is the number of Sparks that share the model. Build and APIs are the same eve
 - **Fast:** 108&nbsp;tok/s on average for one stream and up to 553&nbsp;tok/s across 64 streams on four Sparks, with or without a switch. One stream gets 87&nbsp;tok/s on three, 52&nbsp;tok/s on two and 19&nbsp;tok/s on one
 - **Prefix caching:** on four Sparks, a short new turn on a 64K conversation gets its first token in 628&nbsp;ms instead of 4,229&nbsp;ms, and cached prompts replay in 4–14&nbsp;ms
 - **Long context:** up to 1M tokens per request, up to 128K tokens per answer, 64 request slots (one and two Sparks: 16)
-- **Vision:** PNG and JPEG input, up to 32 images (16,384 image tokens) per request, with 3.55× faster tensor-core image attention and nothing extra to download
+- **Vision:** PNG and JPEG input, up to 128 images (26,214 image tokens) per request, with 3.55× faster tensor-core image attention and nothing extra to download
 - **Three APIs:** OpenAI `/v1/chat/completions` and [`/v1/responses`](docs/running.md#responses-api), Anthropic `/v1/messages` (works with Claude Code), with live streaming of thinking, text and tool calls
 
 Everything above is on by default. Optional: [turn vision off](docs/vision.md#enable-or-disable-vision), [steer with a GLP vector or serve stock + Weightless side by side](docs/glp.md#serving-stock-and-weightless-glp-simultaneously---glp-dual-model), or [change any setting](docs/tuning.md).

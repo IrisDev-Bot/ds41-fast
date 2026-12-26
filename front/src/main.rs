@@ -11997,6 +11997,78 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         assert_eq!(cache.held_bytes(), 0);
     }
 
+    /// Known images: nothing is decoded, so only the limits decide.
+    #[test]
+    fn image_limits_of_a_request() {
+        let cache = vision_cache::global();
+        cache.activate(b"test-weights");
+        let parse = |shapes: &[(u32, u32)]| {
+            let blocks: Vec<String> = shapes.iter().enumerate().map(|(i, &(n_llm_h, n_llm_w))| {
+                let url = tagged_png_url(&format!("limits-{n_llm_h}-{n_llm_w}-{i}"));
+                let grid = vision_cache::Grid {
+                    n_vit_h: n_llm_h * 3, n_vit_w: n_llm_w * 3, n_llm_h, n_llm_w, span_tokens: vision::num_image_tokens(n_llm_h, n_llm_w),
+                };
+                cache.admit(cache.source_id(&vision::parse_data_image_url(&url).unwrap()), grid, None);
+                format!(r#"{{"type":"image_url","image_url":{{"url":"{url}"}}}}"#)
+            }).collect();
+            let body = format!(r#"{{"messages":[{{"role":"user","content":[{}]}}]}}"#, blocks.join(","));
+            parse_chat_messages_with_images(&parse_json(&body).unwrap(), true)
+                .map(|(_, images)| images.iter().map(|i| i.span_tokens).sum::<u32>())
+        };
+        assert_eq!(parse(&[(13, 13); 128]), Ok(128 * 184));
+        assert_eq!(parse(&[(13, 13); 129]).unwrap_err(), "too many images in request (max 128)");
+        let mut shapes = vec![(1, 1021); 25]; // 1,024 tokens each
+        shapes.push((17, 35)); // 614
+        assert_eq!(parse(&shapes), Ok(26_214));
+        shapes[25] = (1, 612); // 615
+        assert_eq!(parse(&shapes).unwrap_err(), "total image tokens (26215) exceeds per-request limit (26214)");
+    }
+
+    /// 127 images in the conversation and a new one: patches only for the new one, if either the prefix or the encoded images
+    /// are still there.
+    #[test]
+    fn old_images_of_a_long_conversation_need_no_patches() {
+        let load = || {
+            let cfg = ffi::EngineLoadConfig { max_slots: 4, enable_vision: true, ..Default::default() };
+            ffi::LoadedEngine::load_with_cfg(default_lib_path(), &cfg).unwrap()
+        };
+        // The images of a request with `n` of them that had patches.
+        let ask = |engine: &ffi::LoadedEngine, cache: &vision_cache::FeatureCache, n: usize| {
+            let mut prompt = vec![0];
+            let images = (0..n).map(|i| {
+                let raw = vision::parse_data_image_url(&tagged_png_url(&format!("history-{i}"))).unwrap();
+                let mut img = vision::resolve_image(raw, cache).unwrap();
+                img.span_start = prompt.len() as u32;
+                prompt.extend(std::iter::repeat_n(encoding1214::IMAGE_TOKEN_ID, img.span_tokens as usize));
+                prompt.push(20);
+                img
+            }).collect();
+            let mut decoded = 0;
+            let rc = vision::submit_resolving(cache, prompt, images, |p, mut imgs| {
+                decoded = decoded.max(imgs.iter().filter(|i| !i.patches_f32.is_empty()).count());
+                let id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
+                let (rc, _) = engine_submit(engine, &short_req(id, 1), &p, &mut imgs, &ffi::Ds41SubmitOpts::default());
+                (rc, (), p, imgs)
+            });
+            assert_eq!(rc, Ok(()));
+            while engine.metrics().active_slots > 0 {
+                engine.step(&mut std::array::from_fn::<_, 8, _>(|_| ffi::Ds41StepToken::default())).unwrap();
+            }
+            decoded
+        };
+        // No encoded images are kept, as on one Spark: the prefix alone is enough.
+        let bare = vision_cache::FeatureCache::new(0, 0, false, Box::new(|| None));
+        // With them the prefix is not needed: the default of DS41_VISION_CACHE_MIB holds as many as a request may have.
+        let kept = vision_cache::FeatureCache::new(256 << 20, 0, false, Box::new(|| None));
+        assert!(u64::from(vision::MAX_VISION_TOKENS_PER_REQUEST) * 10_240 <= 256 << 20);
+        for cache in [&bare, &kept] {
+            cache.activate(b"w");
+            let engine = load();
+            assert_eq!([30, 60, 90, 120, 127, 128].map(|n| ask(&engine, cache, n)), [30, 30, 30, 30, 7, 1]);
+        }
+        assert_eq!(ask(&load(), &kept, 128), 0, "without the prefix");
+    }
+
     #[test]
     fn test_v07_vision_decode_grid_encoding_and_http_e2e() {
         let png_b64 = tiny_valid_png_base64();
