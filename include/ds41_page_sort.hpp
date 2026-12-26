@@ -87,7 +87,7 @@ struct Report {
     int         tests     = 0;
     int         again     = 0;            // tests after the first pass
     bool        one_kind  = false;        // practically all pages are of one kind, nothing to sort
-    bool        gpu_lost  = false;        // the GPU did not say that it is done with the pages: never unmap or free them
+    bool        broken    = false;        // the GPU did not say that it is done with the pages, or did not take memory back: end the process, do not unmap or free the pages
     const char* why       = "";           // why there are no kinds, empty if there are
 };
 
@@ -486,7 +486,7 @@ private:
             if (const char* why = check_known(r)) return fail(r, why);
         } else {
             const char* why = find_references(r);
-            if (why && elapsed_() < limit_) why = find_references(r); // once more with other pages, the first ones may have been read at a bad moment
+            if (why && !error_ && elapsed_() < limit_) why = find_references(r); // once more with other pages, the first ones may have been read at a bad moment
             if (why) return fail(r, why);
             if (ref_[0].size() < ref_[1].size()) std::swap(ref_[0], ref_[1]); // kind 1 is the one with more references
         }

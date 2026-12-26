@@ -4,10 +4,11 @@
 // allocation. --sort: puts the free memory in order first, in the same process (include/ds41_sort_memory.cuh), as a server would.
 // Without it: what the processes before have left, for example tools/ds41_sort_memory.
 //
-//   bench_memory_order_gpu [--slabs "43x420,10x1830+4+1,..."] [--sort ab|ba|turns] [--leave GiB] [--seed N] [--csv file]
+//   bench_memory_order_gpu [--slabs "1x9000,9x1830+4+1,..."] [--sort ab|ba|turns] [--leave GiB] [--seed N] [--csv file]
 //
-// --slabs in MiB: 43 times 420, then 10 times the group 1830, 4 and 1 and so on. That is about one Spark: weights, then one slab
-// of experts a layer (40 of 106 to 216 slots, 90 GiB), with small allocations in between. Leaves --leave GiB (6).
+// --slabs in MiB: 1 times 9000, then ... 9 times the group 1830, 4 and 1 and so on. The default is made up after a server on one
+// Spark: weights, draft experts, scratch, held pages, then one slab of experts a layer (106 to 216 slots), all with cudaMalloc.
+// The small allocations in between are not in the server, they are there to see what they do. Leaves --leave GiB (6).
 // Exit code: 0 measured, 1 not measured or cannot tell the kinds, 2 error.
 
 #include "ds41_sort_memory.cuh"
@@ -16,7 +17,7 @@
 struct Slab { const uint8_t* p; size_t bytes, first, pages; double gbps; };
 
 int main(int argc, char** argv) {
-    std::string slabs = "43x420,10x1830+4+1,18x2210+4+1,9x2500+4+1,3x3730+4+1", sort, csv; double leave = 6.0; int seed = 1;
+    std::string slabs = "1x9000,1x3242,1x1588,6x450,1x3000,9x1830+4+1,18x2210+4+1,9x2500+4+1,3x3730+4+1", sort, csv; double leave = 6.0; int seed = 1;
     for (int i = 1; i + 1 < argc; i += 2) {
         if (!std::strcmp(argv[i], "--slabs")) slabs = argv[i + 1];
         else if (!std::strcmp(argv[i], "--sort")) sort = argv[i + 1];
@@ -79,6 +80,7 @@ int main(int argc, char** argv) {
     const bool ok = sorter.run(kinds.data(), r);
     char line[512]; ps::print_line(line, sizeof line, r, ok);
     std::printf("%s\n", line);
+    if (reader.broken()) { std::printf("the GPU does not answer\n"); std::fflush(stdout); std::_Exit(2); }
     if (reader.error() != cudaSuccess) { std::printf("CUDA error %s\n", cudaGetErrorString(reader.error())); return 2; }
     const bool known = ok && !r.one_kind;
     std::printf("large allocations in their order, share of kind 1 in %% and GB/s:\n   ");
@@ -97,9 +99,10 @@ int main(int argc, char** argv) {
     }
     std::printf("\nRESULT speed of the %d large allocations: %.1f GB/s over all bytes (%.1f to %.1f)\n", large, bytes / std::max(1e-9, time), quant(gbps, 0.0), quant(gbps, 1.0));
     if (!known) { std::printf("RESULT %s\n", r.one_kind ? "practically one kind everywhere" : "KINDS NOT KNOWN"); return ok ? 0 : 1; }
-    size_t small = 0, main_small = 0; // smaller allocations: 512 pages in a row at a time
+    size_t small = 0, main_small = 0; // smaller allocations: 512 pages in a row at a time, if 90 % of them are known
     std::vector<uint8_t> rest; for (const Slab& s : got) if (s.gbps == 0.0) rest.insert(rest.end(), kinds.begin() + static_cast<std::ptrdiff_t>(s.first), kinds.begin() + static_cast<std::ptrdiff_t>(s.first + s.pages));
-    for (size_t i = 0; i < rest.size(); i += 512) { size_t c[3] = {0, 0, 0}; for (size_t k = i; k < std::min(rest.size(), i + 512); ++k) ++c[rest[k]]; small += c[1] + c[2]; main_small += std::max(c[1], c[2]); }
+    for (size_t i = 0; i < rest.size(); i += 512) { size_t c[3] = {0, 0, 0}; for (size_t k = i; k < std::min(rest.size(), i + 512); ++k) ++c[rest[k]]; if (c[0] * 10 <= c[1] + c[2] + c[0]) { small += c[1] + c[2]; main_small += std::max(c[1], c[2]); } }
+    if (seen == 0) { std::printf("RESULT KINDS NOT KNOWN\n"); return 1; }
     size_t equal[2] = {0, 0}, pairs[2] = {0, 0}; const size_t far[2] = {1, 1024};
     double mean = 0.0; size_t have = 0; for (const uint8_t k : kinds) if (k) { ++have; mean += k == 1; } mean /= static_cast<double>(std::max<size_t>(1, have));
     double corr[2] = {0.0, 0.0};
@@ -108,10 +111,16 @@ int main(int argc, char** argv) {
         corr[d] /= std::max(1e-9, mean * (1.0 - mean)) * static_cast<double>(std::max<size_t>(1, pairs[d]));
     }
     std::printf("RESULT kinds of %d large allocations: %d are 95 %% or more of one kind, mean purity %.1f %%, lowest %.1f %%, main kind changes %d times"
-                " | smaller ones: %zu pages, purity in pieces of 1 GiB %.1f %% | neighbours equal %.1f %%, correlation %.2f at 1 page, %.2f at 1024\n",
+                " | smaller ones: %zu pages known, purity in pieces of 1 GiB %.1f %% (0 pages: nothing to say) | neighbours equal %.1f %%, correlation %.2f at 1 page, %.2f at 1024\n",
                 seen, pure95, 100.0 * sum / std::max(1, seen), 100.0 * lowest, changes, small,
                 100.0 * static_cast<double>(main_small) / static_cast<double>(std::max<size_t>(1, small)),
                 100.0 * static_cast<double>(equal[0]) / static_cast<double>(std::max<size_t>(1, pairs[0])), corr[0], corr[1]);
-    if (std::FILE* f = csv.empty() ? nullptr : std::fopen(csv.c_str(), "w")) { for (size_t i = 0; i < n; ++i) std::fprintf(f, "%zu,%d,%d\n", i, owner[i], kinds[i]); std::fclose(f); }
+    if (!csv.empty()) {
+        std::FILE* f = std::fopen(csv.c_str(), "w");
+        bool written = f != nullptr;
+        for (size_t i = 0; written && i < n; ++i) written = std::fprintf(f, "%zu,%d,%d\n", i, owner[i], kinds[i]) > 0;
+        if (f && std::fclose(f) != 0) written = false;
+        if (!written) { std::printf("%s not written\n", csv.c_str()); return 2; }
+    }
     return seen == large ? 0 : 1;
 }

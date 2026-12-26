@@ -181,6 +181,7 @@ int main(int argc, char** argv) {
         Recorder rec{{base, n}, f}; rec.reader.shape = shape; ps::Report r;
         ps::PageSorter<Recorder, decltype(elapsed)> sorter(rec, elapsed, n, limit);
         const bool fine = sorter.run(kinds.data(), r);
+        if (rec.reader.broken()) { std::printf("the GPU does not answer\n"); std::fflush(stdout); std::_Exit(2); }
         ps::print_line(line, sizeof line, r, fine);
         std::printf("raw times written | %s\n", line);
         std::fclose(f);
@@ -191,6 +192,7 @@ int main(int argc, char** argv) {
         const bool fine = ps::sort_pages(base + from * ps::kPageBytes, count, limit, kinds.data() + from, &r, known, shape);
         ps::print_line(line, sizeof line, r, fine);
         std::printf("%s: %s | %d tests, %d of them again\n", name, line, r.tests, r.again);
+        if (r.broken) { std::fflush(stdout); std::_Exit(2); } // nothing may touch the pages or the GPU any more
         std::vector<uint32_t> all(count); for (size_t i = 0; i < count; ++i) all[i] = static_cast<uint32_t>(from + i);
         const double gbps = quant(sets(all, 60), .5);
         std::printf("    random sets of all pages of this call: %.1f GB/s\n", gbps);

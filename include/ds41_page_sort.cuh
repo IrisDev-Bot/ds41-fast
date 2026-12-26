@@ -8,6 +8,7 @@
 
 #include <cuda_runtime.h>
 
+#include <memory>
 #include <new>
 
 namespace ds41::page_sort {
@@ -72,23 +73,23 @@ public:
             note(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking)) && note(cudaEventCreate(&from_)) && note(cudaEventCreate(&to_))) blocks_ = prop.multiProcessorCount;
     }
     ~GpuReader() { close(); }
-    // Gives everything back. An error of it counts like one of a kernel, so call it before error(). If the GPU does not say that
-    // it is done, everything stays as it is until the process ends.
+    // Gives everything back. An error of it counts like one of a kernel, so call it before error(). If broken() then, the GPU may
+    // still use what this object has, host memory too: it must stay until the process ends.
     void close() noexcept {
         blocks_ = 0;
-        if (lost_ || (stream_ && !wait())) return;
-        if (pages_) note(cudaFree(pages_));
-        if (sum_) note(cudaFree(sum_));
-        if (from_) note(cudaEventDestroy(from_));
-        if (to_) note(cudaEventDestroy(to_));
-        if (stream_) note(cudaStreamDestroy(stream_));
+        if (broken_ || (stream_ && !wait())) return;
+        if (pages_) gone(cudaFree(pages_));
+        if (sum_) gone(cudaFree(sum_));
+        if (from_) gone(cudaEventDestroy(from_));
+        if (to_) gone(cudaEventDestroy(to_));
+        if (stream_) gone(cudaStreamDestroy(stream_));
         pages_ = nullptr; sum_ = nullptr; from_ = nullptr; to_ = nullptr; stream_ = nullptr; room_ = 0;
     }
     GpuReader(const GpuReader&) = delete;
     GpuReader& operator=(const GpuReader&) = delete;
 
     cudaError_t error() const noexcept { return err_; }
-    bool gpu_lost() const noexcept { return lost_; }
+    bool broken() const noexcept { return broken_; }
 
     // The number of a known page.
     uint32_t number(const uint8_t* page) {
@@ -114,7 +115,8 @@ private:
         (void)cudaGetLastError();
         return false;
     }
-    bool wait() noexcept { const bool done = note(cudaStreamSynchronize(stream_)); lost_ = lost_ || !done; return done; }
+    bool gone(cudaError_t e) noexcept { const bool ok = note(e); broken_ = broken_ || !ok; return ok; }
+    bool wait() noexcept { return gone(cudaStreamSynchronize(stream_)); }
 
     bool launch(const uint32_t* pages, int tests, int per_test, float* us) {
         if (err_ != cudaSuccess || blocks_ <= 0) return false;
@@ -130,7 +132,7 @@ private:
         const size_t sums = static_cast<size_t>(kPassTests + kWarmUp + 1), need = host_.size();
         clocks_.resize(sums); // before the launch: it can throw
         if (need > room_) {
-            if (pages_ && !note(cudaFree(pages_))) { pages_ = nullptr; return false; }
+            if (pages_ && !gone(cudaFree(pages_))) return false;
             pages_ = nullptr; room_ = 0;
             if (!note(cudaMalloc(&pages_, need * sizeof(uint32_t)))) return false;
             room_ = need;
@@ -163,7 +165,7 @@ private:
     std::vector<uint32_t> known_;
     cudaStream_t        stream_ = nullptr;
     cudaEvent_t         from_ = nullptr, to_ = nullptr; // around the kernel
-    bool                lost_   = false; // the GPU did not say that it is done
+    bool                broken_ = false;
     cudaError_t         err_    = cudaSuccess;
     int                 blocks_ = 0;
     uint32_t*           pages_  = nullptr;
@@ -177,7 +179,7 @@ private:
 //   true                       sorted. With `known` the kinds have the numbers of those pages, else any
 //   true, report->one_kind     practically all pages are of one kind: all are 1, nothing has to be done
 //   false                      cannot tell (disturbed, no two kinds, out of time) or an error: all are kUnknown
-// report->gpu_lost: the GPU did not answer any more and may still read the pages. Leave them mapped and end the process.
+// report->broken: the GPU did not answer any more and may still read the pages. Leave them mapped and end the process.
 // `go_on` is asked between the launches, false ends the sorting as if the time was over.
 // Takes the whole memory bandwidth for 0.5 s (16 GiB) to 3 s (100 GiB): nothing else should read meanwhile. Below 1 MiB of GPU
 // memory and 20 MiB of host memory of its own, freed at the end. Prints one line.
@@ -190,21 +192,26 @@ inline bool sort_pages(const void* base, size_t n_pages, double limit_ms, uint8_
     Report r;
     bool ok = false;
     cudaError_t error = cudaPeekAtLastError(); // an error from before is not ours: it stays, and nothing is read
+    std::unique_ptr<GpuReader> gpu;
     if (error != cudaSuccess) r.why = "an earlier CUDA error";
     else try {
-        GpuReader reader(base, n_pages);
+        gpu = std::make_unique<GpuReader>(base, n_pages);
+        GpuReader& reader = *gpu;
         reader.shape = shape;
         std::vector<uint32_t> numbers[2];
         if (known) for (int k = 0; k < 2; ++k) for (const uint8_t* p : known->page[k]) numbers[k].push_back(reader.number(p));
         PageSorter<GpuReader, decltype(elapsed)> sorter(reader, elapsed, n_pages, limit_ms, known ? numbers : nullptr,
                                                        static_cast<uint64_t>(start.time_since_epoch().count()));
         ok = sorter.run(kinds, r);
-        reader.close();
-        r.gpu_lost = reader.gpu_lost();
-        error = reader.error(); // a GPU fault stays on the device, the next CUDA call of the caller reports it too
-        if (error != cudaSuccess) { ok = false; r.why = "a CUDA error"; }
-        else if (stopped) { ok = false; r.why = "stopped from outside"; }
+        if (stopped) { ok = false; r.why = "stopped from outside"; }
     } catch (const std::bad_alloc&) { ok = false; r.why = "no host memory"; }
+    if (gpu) {
+        gpu->close();
+        error = gpu->error(); // a GPU fault stays on the device, the next CUDA call of the caller reports it too
+        if (error != cudaSuccess) { ok = false; r.why = "a CUDA error"; }
+        r.broken = gpu->broken();
+        if (r.broken) (void)gpu.release();
+    }
     if (!ok) {
         std::fill(kinds, kinds + n_pages, kUnknown);
         r.pages[0] = static_cast<int>(n_pages); r.pages[1] = r.pages[2] = 0;

@@ -50,6 +50,7 @@ inline size_t available_bytes() {
 
 inline constexpr size_t kSpareBytes = size_t{512} << 20; // not taken either: tables of the driver, the sorting itself, what others need meanwhile
 inline constexpr size_t kLookEvery  = 64;                // pages between two looks at the free memory
+inline constexpr double kTakeMs     = 4000.0;            // longest time to take the pages, 100 GiB need 2,000
 
 // Pages of 2 MiB, mapped one after the other in one address range. What could not be given back stays noted.
 class Pages {
@@ -58,33 +59,38 @@ public:
     Pages(const Pages&) = delete;
     Pages& operator=(const Pages&) = delete;
 
-    // Up to `most` pages, fewer if less than `floor` bytes of memory would stay available. false: a driver error.
-    bool take(size_t most, size_t floor) {
+    // Up to `most` pages, fewer if less than `floor` bytes of memory would stay available. Returns why not, or an empty text.
+    const char* take(size_t most, size_t floor, double limit_ms) {
+        const char* const no = "the driver did not give the pages";
+        const auto start = std::chrono::steady_clock::now();
         CUdevice dev = 0;
         CUmemAllocationProp prop{};
         prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
         prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
         size_t least = 0;
-        if (cuCtxGetDevice(&dev) != CUDA_SUCCESS) return false;
+        if (cuCtxGetDevice(&dev) != CUDA_SUCCESS) return no;
         prop.location.id = dev;
-        if (cuMemGetAllocationGranularity(&least, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS || least != page_sort::kPageBytes) return false;
+        if (cuMemGetAllocationGranularity(&least, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS || least != page_sort::kPageBytes) return no;
         handles_.reserve(most);
-        if (cuMemAddressReserve(&base_, most * page_sort::kPageBytes, 0, 0, 0) != CUDA_SUCCESS) return false;
+        if (cuMemAddressReserve(&base_, most * page_sort::kPageBytes, 0, 0, 0) != CUDA_SUCCESS) return no;
         reserved_ = most * page_sort::kPageBytes;
         while (handles_.size() < most) {
-            if (handles_.size() % kLookEvery == 0 && available_bytes() < floor + kLookEvery * page_sort::kPageBytes) break;
+            if (handles_.size() % kLookEvery == 0) {
+                if (available_bytes() < floor + kLookEvery * page_sort::kPageBytes) break;
+                if (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() > limit_ms) return "taking the pages took too long"; // memory in pieces
+            }
             CUmemGenericAllocationHandle h = 0;
             const CUresult e = cuMemCreate(&h, page_sort::kPageBytes, &prop, 0);
             if (e == CUDA_ERROR_OUT_OF_MEMORY) break;
-            if (e != CUDA_SUCCESS) return false;
+            if (e != CUDA_SUCCESS) return no;
             handles_.push_back(h);
-            if (cuMemMap(base_ + mapped_, page_sort::kPageBytes, 0, h, 0) != CUDA_SUCCESS) return false;
+            if (cuMemMap(base_ + mapped_, page_sort::kPageBytes, 0, h, 0) != CUDA_SUCCESS) return no;
             mapped_ += page_sort::kPageBytes;
         }
         CUmemAccessDesc access{};
         access.location = prop.location;
         access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-        return mapped_ == 0 || cuMemSetAccess(base_, mapped_, &access, 1) == CUDA_SUCCESS;
+        return mapped_ == 0 || cuMemSetAccess(base_, mapped_, &access, 1) == CUDA_SUCCESS ? "" : no;
     }
 
     // Back to the driver in this order (every page once). false: something is still there, and stays until the process ends.
@@ -124,8 +130,8 @@ inline Result sort_free_memory(size_t leave_bytes, double limit_ms, Order order,
         pages = std::make_unique<Pages>();
         auto t = now();
         if (most < static_cast<size_t>(page_sort::kMinPages)) r.why = "too little free memory";
-        else if (!pages->take(most, floor)) r.why = "the driver did not give the pages";
-        else if (go_on && !go_on()) r.why = "somebody else uses the GPU";
+        else r.why = pages->take(most, floor, kTakeMs);
+        if (!*r.why && go_on && !go_on()) r.why = "somebody else uses the GPU";
         r.take_ms = ms(t);
         r.pages = pages->size();
         if (!*r.why && !page_sort::sort_pages(pages->base(), pages->size(), limit_ms, kinds.data(), &r.sort, nullptr, {}, enough, &leave_bytes)) r.why = r.sort.why;
@@ -141,7 +147,7 @@ inline Result sort_free_memory(size_t leave_bytes, double limit_ms, Order order,
             const int first = order == Order::kOneThenTwo ? 1 : 2;
             for (const int k : {first, 0, 3 - first}) back.insert(back.end(), list[k].begin(), list[k].end()); // the unknown ones at the border
         }
-        if (r.sort.gpu_lost) { r.state = State::kBroken; r.why = "the GPU does not answer"; }
+        if (r.sort.broken) { r.state = State::kBroken; r.why = "the GPU does not answer"; }
         else if (!pages->give_back(back)) { r.state = State::kBroken; r.why = "the driver did not take the memory back"; }
         else r.state = sorted ? State::kSorted : !*r.why ? State::kNotNeeded : State::kNotDone;
         r.give_ms = ms(t);

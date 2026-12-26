@@ -6,7 +6,7 @@
 // Start it when nothing else runs, before the server and not beside it. It takes 5 to 10 s and ends itself after 12 s. No root rights, no files, nothing is written, nothing stays behind if it is interrupted.
 // It stops at once if another process uses the GPU. Linux gives its file cache away for this, as it does for a server.
 //
-// Exit code: 0 done, or nothing to do. 1 not done, everything is as before. 2 wrong argument.
+// Exit code: 0 done. 1 not done, everything is as before. 2 wrong argument. 3 nothing to do, one kind already.
 
 #include "ds41_sort_memory.cuh"
 
@@ -21,7 +21,7 @@
 
 // Is this the only process on the GPU? Prints the others.
 static bool alone() {
-    std::FILE* p = popen("timeout 3 nvidia-smi --query-compute-apps=pid,name --format=csv,noheader 2>/dev/null", "r");
+    std::FILE* p = popen("timeout -k 1 3 nvidia-smi --query-compute-apps=pid,name --format=csv,noheader 2>/dev/null", "r");
     if (!p) return false;
     char line[256];
     bool ok = true;
@@ -60,5 +60,5 @@ int main(int argc, char** argv) {
     if (!alone()) return 1;
     if (cudaSetDevice(0) != cudaSuccess) { std::fprintf(stderr, "no CUDA device\n"); return 1; }
     const Result r = sort_free_memory(static_cast<size_t>(leave * 1073741824.0), 3500.0, order, alone);
-    return r.state == State::kSorted || r.state == State::kNotNeeded ? 0 : 1;
+    return r.state == State::kSorted ? 0 : r.state == State::kNotNeeded ? 3 : 1;
 }
