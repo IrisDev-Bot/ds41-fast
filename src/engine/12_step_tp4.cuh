@@ -5432,8 +5432,10 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 dec_slots[0].sam_chain_tokens.clear();
             }
 
-            // No row reads a drafted end of the answer (ds41_draft_end.hpp).
-            const bool end_rows_cut = binv_exact && engine->spec_verify_policy == ds41::bverify::SpecVerifyPolicy::Gumbel &&
+            // No row reads a drafted end of the answer (ds41_draft_end.hpp). Only with experts on NVMe: otherwise a row
+            // costs 2 to 3 ms, and with many requests the pass would leave the row counts that have a graph.
+            const bool end_rows_cut = nvme_offload_active_locked(engine) && binv_exact &&
+                                      engine->spec_verify_policy == ds41::bverify::SpecVerifyPolicy::Gumbel &&
                                       !(profiled_budget_step && engine->profiled_budget_cfg.sweep);
             for (auto& sds : dec_slots) {
                 if (!end_rows_cut || sds.use_block_verify || engine->reqs.at(sds.req_id).ignore_eos) continue;
