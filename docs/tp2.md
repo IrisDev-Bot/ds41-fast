@@ -120,7 +120,7 @@ DS41_VERBS=rocep1s0f0:3,roceP2p1s0f0:3                  # device:GID index
 ```
 
 - **`DS41_HOSTS`** are SSH names. The Spark that you start from needs SSH without a password to both, also to itself.
-- **`DS41_PEERS`** is for the handshake, control messages and pictures. Use the addresses of the cable, because running answers wait while a picture is sent. Those of the management network work too, but over Wi-Fi this wait can take seconds. All other model data goes over the devices in `DS41_VERBS`.
+- **`DS41_PEERS`** is for the handshake and control messages. Use the addresses of the cable; those of the management network work too. All model data goes over the devices in `DS41_VERBS`. Pictures do too, unless you switch that off (`DS41_TP2_VISION_ROCE=0`) or the two GPUs cannot use the cable directly; then they go to these addresses.
 
 A start takes 75&nbsp;s. The first start takes longer, because it also compares the Engram tables with their checksums. The logs are `~/.cache/ds41-fast-cluster/rank<r>.log` on each Spark. After a good start both end with `READY engine='ds41-fast-sm121a-v0.6-tp2'` and have the same `residency_digest`. To stop, run `scripts/cluster_stop.sh --config cluster.conf`.
 
@@ -207,6 +207,7 @@ The defaults are good values for two Sparks, and the launcher sets the same ones
 | `DS41_PREFIX_SPLIT` | `0` | `1` computes the shared beginning of new conversations only once |
 | `DS41_VISION` | `1` | `0` turns images off and saves 211&nbsp;MiB |
 | `DS41_TP2_VISION_OFFLOAD` | `1` | Loads the vision weights when an image arrives and drops them after `DS41_VISION_IDLE_UNLOAD_SEC` (`60`) seconds without one |
+| `DS41_TP2_VISION_ROCE` | `1` | Pictures go to the other Spark over the cable. `0` sends them to its address in `DS41_PEERS`: same answers, but running answers wait longer for a new picture if that network is slow |
 | `DS41_OFFLOAD_EMBED` | `1` | Leaves the word embeddings on the SSD, which frees 1.08&nbsp;GiB for experts |
 | `DS41_SHARD_ATTN_DECODER` | `1` | Loads only this Spark's half of the attention matrices of layers 20 to 39 and of the draft layers, which frees 1.26&nbsp;GiB for experts. No effect with `DS41_DEC_CQSP64=1` |
 | `DS41_MIN_FREE_MIB` | `3072` | The engine is stopped below this much free memory |
