@@ -330,10 +330,6 @@ impl PreparedImage {
         })
     }
 
-    fn has_pixels(&self) -> bool {
-        !self.patches_f32.is_empty() || self.features.is_some()
-    }
-
     /// Decode and preprocess a deferred image now.
     fn materialize(&mut self) -> Result<(), String> {
         if !self.patches_f32.is_empty() {
@@ -590,7 +586,8 @@ pub fn submit_resolving_with<T>(
     mut encode: Option<&mut EncodeFn>,
     mut submit: impl FnMut(Vec<i32>, Vec<PreparedImage>) -> (i32, T, Vec<i32>, Vec<PreparedImage>),
 ) -> Result<T, SubmitResolveError> {
-    for attempt in 0..3 {
+    // Every failed attempt gets pixels for at least one more image.
+    for _ in 0..=images.len() {
         for img in &mut images {
             img.withhold_patches = encode.is_some() && img.features.is_none();
             if img.withhold_patches {
@@ -622,16 +619,16 @@ pub fn submit_resolving_with<T>(
         if rc != ffi::DS41_ERR_IMAGE_DATA {
             return Err(SubmitResolveError::Engine(rc));
         }
-        let needed = images.iter().filter(|i| !i.patches_f32.is_empty() || i.result == ffi::DS41_IMAGE_NEEDED);
-        let bytes: usize = needed.map(|i| i.n_vit_h as usize * i.n_vit_w as usize * VISION_PATCH_DIM * 4).sum();
+        let held = images.iter().filter(|i| !i.patches_f32.is_empty() || i.result == ffi::DS41_IMAGE_NEEDED);
+        let bytes: usize = held.map(|i| i.n_vit_h as usize * i.n_vit_w as usize * VISION_PATCH_DIM * 4).sum();
         if encode.is_none() && bytes > MAX_OUTSTANDING_VISION_HOST_BYTES {
             return Err(SubmitResolveError::Engine(IMAGES_NEVER_FIT - bytes.div_ceil(1 << 20) as i32));
         }
-        // First ask: decode what is needed. A second ask means the reusable prefix shrank in
-        // between (the donor was evicted): decode everything.
-        for img in images.iter_mut().filter(|i| {
-            (!i.has_pixels() || i.withhold_patches) && (attempt > 0 || i.result == ffi::DS41_IMAGE_NEEDED)
-        }) {
+        // Another ask means that the reusable prefix shrank in between (the donor was evicted).
+        let mut needed: Vec<_> = images.iter_mut().filter(|i| i.result == ffi::DS41_IMAGE_NEEDED).collect();
+        // An encoder job gives the memory of its image back, so images that hold some go before those that need it.
+        needed.sort_by_key(|i| i.patches_f32.is_empty());
+        for img in needed {
             if disconnected() {
                 return Err(SubmitResolveError::Disconnected);
             }
