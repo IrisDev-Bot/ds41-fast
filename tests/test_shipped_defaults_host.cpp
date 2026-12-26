@@ -408,7 +408,10 @@ std::vector<Row> table() {
         {"DS41_OFFLOAD_ROUTER_PRED_W2", "1", kOn, [] {
              // On at one node only.
              return b(ds41::router_pred::config_from_env(1).whole && !ds41::router_pred::config_from_env(2).whole); }},
-        {"DS41_OFFLOAD_ROUTER_PRED_FIRST", "0", kOptIn, [] { return n(static_cast<int>(ds41::router_pred::config_from_env(1).start)); }},
+        {"DS41_OFFLOAD_ROUTER_PRED_FIRST", "2", kOn, [] {
+            // On at one node only.
+            const auto start = [](int w) { return static_cast<int>(ds41::router_pred::config_from_env(w).start); };
+            return start(2) == 0 && start(3) == 0 && start(4) == 0 ? n(start(1)) : std::string("on at more than one node"); }},
         {"DS41_OFFLOAD_ROUTER_PRED_GATE4", "0", kOptIn, [] { return b(ds41::router_pred::config_from_env(1).gate4); }},
         {"DS41_OFFLOAD_ROUTER_PRED_LEARN", "0", kOptIn, [] { return b(ds41::router_pred::config_from_env(1).learn); }},
         {"DS41_OFFLOAD_DOORBELL_FIRST", "1", kOn, [] {
