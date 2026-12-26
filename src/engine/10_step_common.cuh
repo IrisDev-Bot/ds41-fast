@@ -2400,8 +2400,10 @@ inline bool kv_vmm_evict_vote_locked(ds41_engine_t* engine, bool local_ok) noexc
         local_ok = false;
     }
     const bool is_coord = engine->cfg.rank == 0;
-    const bool pressed = !is_coord &&
-        kv_vmm_local_pressure_flag(engine, ds41::resolve_min_free_ram_mib(engine->cfg.min_free_ram_mib)) != 0u;
+    const auto pressed = [&]() noexcept {
+        return !is_coord &&
+            kv_vmm_local_pressure_flag(engine, ds41::resolve_min_free_ram_mib(engine->cfg.min_free_ram_mib)) != 0u;
+    };
     bool worker_press = false;
     if (!ds41::kv_vmm::run_ring_probe(local_ok, pressed, KvVmmRing{engine}, &worker_press)) {
         latch_kv_vmm_fatal_locked(engine, "evict vote or local reset failed");
@@ -2596,7 +2598,7 @@ inline bool kv_vmm_apply_sync_locked(
     const uint64_t local_floor_mib = ds41::resolve_min_free_ram_mib(engine->cfg.min_free_ram_mib);
     const uint64_t eff_floor_mib = std::max(cmd.floor_mib, local_floor_mib);
     // Rank 0 asks about the workers only.
-    const bool pressed = !is_coord && kv_vmm_local_pressure_flag(engine, eff_floor_mib) != 0u;
+    const auto pressed = [&]() noexcept { return !is_coord && kv_vmm_local_pressure_flag(engine, eff_floor_mib) != 0u; };
     bool worker_press = false;
     KvVmmRing ring{engine};
     const auto confirmed = [&] {

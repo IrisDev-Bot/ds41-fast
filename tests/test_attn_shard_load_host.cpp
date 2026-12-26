@@ -182,6 +182,10 @@ void test_load() {
     add(attn("layers.20"));
     add({{"layers.20.attn.wkv_b.weight", DTYPE_F8_E4M3, 8192u, 1280u}});
     add(attn("mtp.2"));
+    std::vector<Spec> column = attn("layers.21"); // the same sink as a matrix of one column
+    column[0].dtype = DTYPE_BF16;
+    column[0].cols  = 1u;
+    add(column);
 
     for (int rank = 0; rank < 2; ++rank) {
         const TempFile file;
@@ -191,8 +195,9 @@ void test_load() {
         CHECK(whole.cut_payload_bytes() == 0u && whole.block_of(&entry(whole, "layers.20.attn.wq_b.weight")) == nullptr);
         check_layer(whole, cut, "layers.20", rank);
         check_layer(whole, cut, "mtp.2", rank);
-        // Two layers of 56 MiB. A sink takes one 64 KiB page either way.
-        CHECK(cut.cut_payload_bytes() == 2u * (56u << 20));
+        check_layer(whole, cut, "layers.21", rank);
+        // Three layers of 56 MiB. A sink takes one 64 KiB page either way.
+        CHECK(cut.cut_payload_bytes() == 3u * (56u << 20));
 
         size_t cuts = 0;
         for (const auto& a : whole.entries()) {
@@ -201,7 +206,7 @@ void test_load() {
             CHECK(a.data_nbytes == b.data_nbytes && a.shape[0] == b.shape[0] && a.shape[1] == b.shape[1]);
             CHECK(std::memcmp(whole.tensor_data(&a), cut.tensor_data(&b), a.data_nbytes) == 0);
         }
-        CHECK(cuts == 8u);
+        CHECK(cuts == 12u);
 
         // The digest of the KV files adds up the same with and without the switch, once a section is skipped anyway.
         PackLoadOptions skip{};
@@ -269,6 +274,10 @@ void test_names() {
         CHECK(!cuts(other, DTYPE_F8_E4M3, 32768u, 1280u));
     }
     CHECK(!cuts("layers.20.attn.wq_b.weight", DTYPE_BF16, 32768u, 1280u));
+    for (const uint32_t dtype : {DTYPE_F32, DTYPE_BF16}) {
+        CHECK(cuts("layers.20.attn.attn_sink", dtype, 64u, 0u) && cuts("layers.20.attn.attn_sink", dtype, 64u, 1u));
+        CHECK(!cuts("layers.20.attn.attn_sink", dtype, 32u, 1u) && !cuts("layers.20.attn.attn_sink", dtype, 64u, 2u));
+    }
 }
 
 // Any window size and any block give the bytes of a plain two-dimensional copy.
