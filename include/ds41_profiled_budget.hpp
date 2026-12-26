@@ -364,7 +364,7 @@ inline void blend_tree_probs(int k, float temperature, const float* conf, double
         double       t    = p3 ? std::max(0.0, p3[j]) * part : 0.0;
         if (fit_sibling && s > 0.0) {
             const double fitted = left * sibling_probability(s / left, conf[j], temperature);
-            t *= fitted / s;
+            t = fitted * (t / s);
             s = fitted;
         }
         if (p2) p2[j] = s;

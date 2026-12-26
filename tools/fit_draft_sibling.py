@@ -11,6 +11,9 @@ The numbers in the engine come from a rows.tsv of 282 prompts: 141 questions of 
 for prose and 141 own templates for thinking, code and agentic text. Prompts close to a public benchmark were dropped
 before, and no private chat is in it. The capture holds the scores of drafter and model at every position. The shared
 random numbers were drawn again, for temperatures of 0.5 to 1.2 and for the candidate lists of one and of two nodes.
+
+A trace holds the candidates of the drafter. After a rejected draft the engine can still change them with what the rows
+behind it predicted (DS41_WRONG_PATH_REUSE), so a few rows of a trace differ from what the planner saw.
 """
 import hashlib
 import json
@@ -46,8 +49,9 @@ def rows_of_trace(path):
                 continue
             o = json.loads(re.sub(r"\bnan\b", "NaN", line))
             if "prompt" in o and o["T"] > 0:
-                requests[o["req"]] = (o, [])
-                order.append(o["req"])
+                if o["req"] not in requests:  # the head comes again when requests take turns
+                    requests[o["req"]] = (o, [])
+                    order.append(o["req"])
             elif o.get("r") in requests and "e" in o:
                 requests[o["r"]][1].append(o)
     for r in order:
@@ -89,16 +93,18 @@ def engine_numbers():
 
 def main(paths):
     rows = [r for p in paths for r in (rows_of_table(p) if p.endswith(".tsv") else rows_of_trace(p))]
+    rows = [r for r in rows if np.isfinite(r[1:]).all() and r[1] > 0 and r[2] >= 0 and r[3] > 0 and r[4] >= 0]  # as in the engine
     if len(rows) < 100:
         sys.exit("only %d wrong first drafts, too few for a fit" % len(rows))
     group = np.array([r[0] for r in rows])
     t, p1, p2, conf, y = (np.array([float(r[i]) for r in rows]) for i in range(1, 6))
     x, share = features(t, p1, p2, conf)
     half = np.array([int(hashlib.md5(g.encode()).hexdigest()[:6], 16) % 2 for g in group])
+    if len(set(half)) < 2:
+        sys.exit("too few prompts: every fit is checked with the other half of them")
     other = np.zeros(len(y))
     for h in (0, 1):
-        if (half == h).any() and (half != h).any():
-            other[half == h] = sigmoid(x[half == h] @ fit(x[half != h], y[half != h]))
+        other[half == h] = sigmoid(x[half == h] @ fit(x[half != h], y[half != h]))
     now = sigmoid(x @ engine_numbers())
     loss = lambda p, m: -np.mean(np.log(np.clip(np.where(y[m] > 0, p[m], 1 - p[m]), 1e-9, 1)))
     print("%d wrong first drafts, %d prompts" % (len(y), len(set(group))))

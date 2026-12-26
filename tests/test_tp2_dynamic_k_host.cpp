@@ -717,13 +717,13 @@ void test_sampled_stream_plan() {
         for (int t = 0; t < kVocab; ++t) z[t] = static_cast<float>((prev * 17 + t * 7 + pos * 3) % 13) / 3.0f;
         return ds41::sample_token_exact(z, kVocab, static_cast<uint64_t>(pos), {seed, 1.0f, 1.0f, 0});
     };
-    int steps_on = 0, no_draft = 0, saved = 0, other_plan = 0;
+    int steps_on = 0, no_draft = 0, saved = 0, other_plan = 0, other_sibling = 0;
     for (const int w : {1, 2}) for (uint64_t seed = 1; seed <= 40; ++seed) {
-        const bool fit_sibling = seed % 2 == 0; // DS41_SAMPLED_SIBLING
         std::vector<int> plain;
         for (int prev = 0, pos = 0; pos < kTokens; ++pos) plain.push_back(prev = target(prev, pos, seed));
-        std::vector<int> shape[2];
-        for (const bool on : {false, true}) {
+        std::vector<int> shape[3];
+        for (const int arm : {0, 1, 2}) { // without the plan, with it, and with DS41_SAMPLED_SIBLING too
+            const bool on = arm > 0;
             const auto base = config(w, on ? "1" : "0");
             ds41::c1::TreeRenewalState state{};
             state.reset(base.for_step(-1.0, 1, 1, false));
@@ -748,7 +748,7 @@ void test_sampled_stream_plan() {
                 const auto prices = base.for_step(0.06, 1, 1, false);
                 const bool sampled_plan = prices.stream_prices;
                 CHECK(sampled_plan == on);
-                if (sampled_plan) budget::blend_tree_probs(5, 1.0f, conf, p, q, r, fit_sibling);
+                if (sampled_plan) budget::blend_tree_probs(5, 1.0f, conf, p, q, r, arm == 2);
                 ds41::routing::Planner planner{};
                 planner.prepare(5, p, q, r, ds41::joint_survival::Model{});
                 planner.budget  = {8, 1, sampled_plan ? 0 : 1};
@@ -763,22 +763,23 @@ void test_sampled_stream_plan() {
                     if (k >= plan.K) break;
                     if (draft[k] != next) {
                         if (plan.F && plan.fork_depth[0] == k && plan.fork_rank[0] == 1 && sibling[k] == next) {
-                            text.push_back(target(next, pos + k + 1, seed)); ++emitted; saved += on;
+                            text.push_back(target(next, pos + k + 1, seed)); ++emitted; saved += arm == 1;
                         }
                         break;
                     }
                     prev = next;
                 }
                 state.observe_step(prices, emitted, plan.expected_emit, plan.expected_ms, true);
-                shape[on].push_back(plan.K * 10 + plan.F);
-                if (on) { ++steps_on; no_draft += plan.K == 0; }
+                shape[arm].push_back(plan.K * 10 + plan.F);
+                if (arm == 1) { ++steps_on; no_draft += plan.K == 0; }
             }
             text.resize(kTokens);
             CHECK(text == plain);
         }
         other_plan += shape[0] != shape[1];
+        other_sibling += shape[1] != shape[2];
     }
-    CHECK(other_plan == 80 && no_draft > steps_on / 100 && saved > 0);
+    CHECK(other_plan == 80 && other_sibling == 80 && no_draft > steps_on / 100 && saved > 0);
     std::printf("  80 texts of %d tokens equal plain sampling; with the switch %d of %d steps check no draft, %d siblings used\n",
                 kTokens, no_draft, steps_on, saved);
 
@@ -834,6 +835,15 @@ void test_sampled_sibling() {
     CHECK(budget::sibling_probability(0.5, 0.5, 0.1) == budget::sibling_probability(0.5, 0.5, 0.5)); // no fit beyond the ends
     CHECK(budget::sibling_probability(0.5, 0.5, 1.2) == budget::sibling_probability(0.5, 0.5, 5.0));
     CHECK(std::fabs(budget::sibling_probability(0.5, 0.5, 1.0) - 1.0 / (1.0 + std::exp(0.473))) < 1e-12);
+    {   // a second candidate that is next to impossible, without and with a third one
+        const float conf = 0.5f;
+        double p = 1.0, q = std::exp(-740.0), r = 0.0;
+        budget::blend_tree_probs(1, 0.001f, &conf, &p, &q, &r, true);
+        CHECK(q > 0.0 && q < 1.0 && r == 0.0);
+        p = 0.5, q = std::exp(-740.0), r = 0.4;
+        budget::blend_tree_probs(1, 0.001f, &conf, &p, &q, &r, true);
+        CHECK(q > 0.0 && r >= 0.0 && p + q + r <= 1.0 + 1e-12);
+    }
 
     // In the plan: the first candidate as without it, the second one by the fit, the third keeps its ratio to the second.
     SplitMix64 rng(21);
