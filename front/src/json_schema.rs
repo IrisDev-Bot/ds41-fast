@@ -2693,31 +2693,41 @@ fn trie_insert(nodes: &mut Vec<TrieNode>, bytes: &[u8], tid: u32) {
     nodes[cur].tokens.push(tid);
 }
 
-/// What a token does inside a JSON string, from a character boundary and with no length limit near.
-#[derive(PartialEq, Eq)]
+/// What a token does inside a JSON string, from a character boundary on.
 enum InString {
-    Stays,
+    /// It stays inside, if the string has room for this many characters more (a character that it only starts counts).
+    Stays(u64),
     Closes,
     Refused,
 }
 
 fn in_string(bytes: &[u8]) -> InString {
-    let mut mode = StrMode::Normal;
+    let (mut mode, mut chars, mut room) = (StrMode::Normal, 0u64, 0u64);
     for &b in bytes {
         mode = match step_str_byte(mode, b) {
             Ok(StrStep::Close) => return InString::Closes,
-            Ok(StrStep::Continue { next, .. } | StrStep::Char { next, .. }) => next,
+            Ok(StrStep::Continue { next, .. }) => {
+                room = chars + 1;
+                next
+            }
+            Ok(StrStep::Char { next, .. }) => {
+                chars += 1;
+                room = chars;
+                next
+            }
             Err(()) => return InString::Refused,
         };
     }
-    InString::Stays
+    InString::Stays(room)
 }
 
 pub struct VocabTrie {
     nodes: Vec<TrieNode>,
     /// The tokens that stay inside a string, as a bitmask, and a trie of those that close it. Together they are all
-    /// that can be allowed there, so the mask of a string state does not walk the whole vocabulary.
+    /// that can be allowed there, so the mask of a string state does not walk the whole vocabulary. `string_room` has the
+    /// characters that the first ones need below a length limit, the longest first.
     string_stays: Vec<u32>,
+    string_room: Vec<(u64, u32)>,
     string_closes: Vec<TrieNode>,
     id_to_bytes: HashMap<u32, Vec<u8>>,
     #[allow(dead_code)]
@@ -2740,7 +2750,7 @@ impl VocabTrie {
     ) -> Self {
         let mut nodes = vec![TrieNode::default()];
         let mut string_closes = vec![TrieNode::default()];
-        let mut stays: Vec<u32> = Vec::new();
+        let mut string_room: Vec<(u64, u32)> = Vec::new();
         let mut id_to_bytes = HashMap::with_capacity(tokens.len());
         let mut max_id = vocab_size;
         let mut max_tok_bytes = 1u64;
@@ -2755,7 +2765,7 @@ impl VocabTrie {
             max_tok_bytes = max_tok_bytes.max(bytes.len() as u64);
             trie_insert(&mut nodes, &bytes, tid);
             match in_string(&bytes) {
-                InString::Stays => stays.push(tid),
+                InString::Stays(room) => string_room.push((room, tid)),
                 InString::Closes => trie_insert(&mut string_closes, &bytes, tid),
                 InString::Refused => {}
             }
@@ -2763,7 +2773,8 @@ impl VocabTrie {
         }
         let words = vocab_words(max_id);
         let mut string_stays = vec![0u32; words];
-        for tid in stays {
+        string_room.sort_unstable_by(|a, b| b.cmp(a));
+        for &(_, tid) in &string_room {
             string_stays[(tid >> 5) as usize] |= 1u32 << (tid & 31);
         }
         let mut unarmed = vec![0xFFFF_FFFFu32; words];
@@ -2780,6 +2791,7 @@ impl VocabTrie {
         Self {
             nodes,
             string_stays,
+            string_room,
             string_closes,
             id_to_bytes,
             vocab_size: max_id,
@@ -3000,14 +3012,14 @@ impl SchemaMask {
         Some((key, cached))
     }
 
-    /// Inside a string, at a character boundary, no token reaches the length limit: `string_stays` and `string_closes` say all.
-    fn in_open_string(&self, m: &Machine) -> bool {
+    /// Inside a string, at a character boundary: how many characters may follow. None anywhere else.
+    fn string_room(&self, m: &Machine) -> Option<u64> {
         match m.stack.last() {
-            Some(&Frame::Str { si, mode: StrMode::Normal, len }) => self.compiled.table[si as usize]
-                .max_len
-                .is_none_or(|mx| len.saturating_add(self.vocab.max_tok_bytes) <= mx),
-            Some(Frame::ObjKeyAny { mode: StrMode::Normal, .. }) => true,
-            _ => false,
+            Some(&Frame::Str { si, mode: StrMode::Normal, len }) => {
+                Some(self.compiled.table[si as usize].max_len.map_or(u64::MAX, |mx| mx.saturating_sub(len)))
+            }
+            Some(Frame::ObjKeyAny { mode: StrMode::Normal, .. }) => Some(u64::MAX),
+            _ => None,
         }
     }
 
@@ -3040,8 +3052,12 @@ impl SchemaMask {
             Some((_, Some(cached))) => return cached,
             Some((key, None)) => key,
         };
-        let (mut bits, nodes) = if self.in_open_string(&canon_key) {
-            (self.vocab.string_stays.clone(), &self.vocab.string_closes)
+        let (mut bits, nodes) = if let Some(room) = self.string_room(&canon_key) {
+            let mut bits = self.vocab.string_stays.clone();
+            for &(_, tid) in self.vocab.string_room.iter().take_while(|&&(need, _)| need > room) {
+                bits[(tid as usize) >> 5] &= !(1u32 << (tid & 31));
+            }
+            (bits, &self.vocab.string_closes)
         } else {
             (vec![0u32; self.vocab.words()], &self.vocab.nodes)
         };
@@ -4177,6 +4193,8 @@ mod tests {
     const MASK_CASES: &[(&str, &str)] = &[
         (r#"{"type":"string"}"#, "\"ab\\n\\u00e9\\ud83d\\ude00\u{e9}\u{1F600} x\""),
         (r#"{"type":"string","maxLength":9}"#, "\"abcdefghi\""),
+        (r#"{"type":"string","maxLength":3}"#, "\"\\n\u{e9}\u{1F600}\""),
+        (r#"{"type":"array","items":{"type":"string","maxLength":2}}"#, "[\"\\ud83d\\ude00\\u00e9\",\"\"]"),
         (r#"{"type":"string","minLength":4,"maxLength":40}"#, "\"abcdefghijabcdefghijabcdefghijabcdefghij\""),
         (r#"{"type":"object","properties":{"name":{"type":"string"},"k":{"type":"integer","minimum":3,"maximum":14}},"required":["name","k"],"additionalProperties":false}"#, "{\"name\":\"ab\", \"k\":12}"),
         (r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}"#, "{\"other\": [1, true, {\"x\":null}],\"name\":\"ab\"}"),
@@ -4223,7 +4241,7 @@ mod tests {
                 let m = sm.mask_state(st).unwrap().0;
                 let t = std::time::Instant::now();
                 let any = sm.allows_any(st);
-                one += t.elapsed().as_secs_f64();
+                let t_any = t.elapsed().as_secs_f64();
                 let t = std::time::Instant::now();
                 let mask = sm.allowed(st);
                 let t_new = t.elapsed().as_secs_f64();
@@ -4236,15 +4254,16 @@ mod tests {
                 if sm.can_eos(st) {
                     full[0] |= 2;
                 }
-                if sm.in_open_string(&m) {
+                if sm.string_room(&m).is_some() {
                     old += t.elapsed().as_secs_f64();
                     new += t_new;
+                    one += t_any;
                     steps += 1;
                 }
                 assert!(*mask == full && any, "{schema} after {:?}", &doc[..n]);
             }
             if steps > 0 {
-                println!("{schema}: {steps} string states, mask {:.2} ms, over the whole vocabulary {:.2} ms, any token {:.4} ms", 1e3 * new / steps as f64, 1e3 * old / steps as f64, 1e3 * one / doc.len() as f64);
+                println!("{schema}: {steps} string states, mask {:.2} ms, over the whole vocabulary {:.2} ms, any token {:.4} ms", 1e3 * new / steps as f64, 1e3 * old / steps as f64, 1e3 * one / steps as f64);
             }
         }
     }
