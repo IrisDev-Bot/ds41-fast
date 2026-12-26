@@ -66,9 +66,9 @@ void test_one_source() {
     CHECK(is(plan(2, "1"), 3u, false) && is(plan(2, "1", "4"), 3u, false)); // The router wins
     CHECK(is(plan(1, "0", "2"), 2u, true) && is(plan(2, nullptr, "0"), 0u, false));
     // Both sources, one per decode pass: room for the longer list. One node has only the router.
-    CHECK(is(plan(2, "2"), 4u, true) && is(plan(2, "2", "1"), 3u, true) && is(plan(2, "2", "0"), 3u, false));
-    CHECK(is(plan(2, "2", nullptr, false), 3u, false) && is(plan(1, "2"), 5u, false));
-    CHECK(plan(2, "2").history_max == 4u && plan(2, "2", "1").history_max == 1u); // its own limit stays
+    CHECK(is(plan(2, "2"), 4u, true) && is(plan(2, "2", "1"), 3u, true) && is(plan(2, "2", "0"), 0u, false));
+    CHECK(is(plan(2, "2", nullptr, false), 0u, false) && is(plan(1, "2"), 5u, false));
+    CHECK(plan(2, nullptr).history_max == 4u && plan(2, "2").history_max == 4u && plan(2, "2", "1").history_max == 1u); // its own limit stays
     CHECK(is(plan(2, nullptr, nullptr, false), 0u, false) && is(plan(2, "1", nullptr, false), 3u, false)); // Mode B
     CHECK(probation_slots_for(ds41::router_pred::kMaxCandidates) == kProbationSlots);
 }

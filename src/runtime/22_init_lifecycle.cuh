@@ -2826,7 +2826,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         weights_->world_size(), std::getenv("DS41_OFFLOAD_DOORBELL_FIRST"));
     auto read_ahead  = tp2_stage_a::plan_read_ahead(
         tp2_router_pred_, std::getenv("DS41_TP2_LOOKAHEAD_MAX"), is_mode_a, weights_->world_size());
-    if (read_ahead.history_max == 0u) tp2_router_pred_.by_misses = false; // one way to guess is left: the router
+    if (read_ahead.max_guesses == 0u) tp2_router_pred_ = ds41::router_pred::Config{};
     const uint64_t ahead_bytes = static_cast<uint64_t>(read_ahead.slots()) * slot_bytes;
     if (ahead_bytes > 0ULL &&
         !tp2_stage_a::check_tp2_mem_budget(
@@ -3335,7 +3335,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
                      weights_->rank(), read_ahead.max_guesses, static_cast<unsigned long long>(ahead_bytes >> 20),
                      tp2_router_pred_.whole ? 1 : 0, tp2_router_pred_.two_layers ? 2 : 1, static_cast<int>(tp2_router_pred_.start),
                      pcfg.lookahead_tail ? 1 : 0, d_tp2_pred_gate4_ != nullptr ? 1 : 0, d_tp2_pred_correction_ != nullptr ? 1 : 0,
-                     tp2_router_pred_.by_misses    ? "by the router of the next layer while experts are missing, else from past requests (DS41_OFFLOAD_ROUTER_PRED=0: only those)"
+                     tp2_router_pred_.by_misses    ? "by the router of the next layer while experts are missing, else from past requests (DS41_OFFLOAD_ROUTER_PRED=0: only those, DS41_TP2_LOOKAHEAD_MAX=0 turns it off)"
                      : read_ahead.history_max > 0u ? "from past requests (DS41_TP2_LOOKAHEAD_MAX=0 turns it off)"
                                              : "by the router of the next layer (DS41_OFFLOAD_ROUTER_PRED=0 turns it off)");
     }

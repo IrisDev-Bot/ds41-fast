@@ -515,13 +515,16 @@ void test_config() {
     }
     CHECK(!w1.predicts(-1, 1) && !w1.predicts(64, 1));
     CHECK(!cfg(1, "0").enabled && cfg(1, "").enabled && cfg(1, "1").enabled);
-    CHECK(!cfg(2, nullptr).enabled && !cfg(2, "").enabled && !cfg(2, "0").enabled && cfg(2, "1").enabled);
-    CHECK(!cfg(2, nullptr).predicts(5, 1));
-    CHECK(!cfg(3, "1").enabled && !cfg(4, "1").enabled); // all experts in RAM
+    CHECK(cfg(2, nullptr).enabled && cfg(2, "").enabled && !cfg(2, "0").enabled && !cfg(2, "x").enabled && cfg(2, "1").enabled);
+    CHECK(!cfg(2, "0").predicts(5, 1) && cfg(2, nullptr).predicts(5, 1));
+    CHECK(!cfg(3, "1").enabled && !cfg(4, "1").enabled && !cfg(3, nullptr).enabled && !cfg(4, nullptr).enabled); // all experts in RAM
 
-    // 2 on two nodes: the small gates and one kernel by default. One node knows only on and off.
-    const rp::Config sw = cfg(2, "2");
-    CHECK(sw.enabled && sw.by_misses && sw.gate4 && sw.start == rp::Start::Fused && sw.max_candidates == 3u && !sw.whole);
+    // 2, the default on two nodes: the small gates and one kernel. One node knows only on and off.
+    for (const char* on : {static_cast<const char*>(nullptr), "", "2"}) {
+        const rp::Config sw = cfg(2, on);
+        CHECK(sw.enabled && sw.by_misses && sw.gate4 && sw.start == rp::Start::Fused && sw.max_candidates == 3u && !sw.whole);
+    }
+    CHECK(!cfg(1, nullptr).by_misses && !cfg(1, nullptr).gate4);
     CHECK(!cfg(2, "1").by_misses && !cfg(2, "1").gate4 && !cfg(1, "2").by_misses && cfg(1, "2").enabled && !cfg(3, "2").enabled);
     CHECK(!rp::resolve_config(2, "2", nullptr, nullptr, nullptr, nullptr, nullptr, "0").gate4);
 
@@ -548,7 +551,7 @@ void test_config() {
     for (const char* v : {"DS41_OFFLOAD_ROUTER_PRED", "DS41_OFFLOAD_ROUTER_PRED_K", "DS41_OFFLOAD_ROUTER_PRED_SKIP"}) {
         ::unsetenv(v);
     }
-    CHECK(rp::config_from_env(1).enabled && !rp::config_from_env(2).enabled);
+    CHECK(rp::config_from_env(1).enabled && rp::config_from_env(2).by_misses);
 
     // Two layers ahead needs both layers, and there is no layer behind the last one. Only the exact values count.
     CHECK(!w1.two_layers && w1.whole && !w1.predicts_second(5, 1));
@@ -570,7 +573,7 @@ void test_config() {
     // and it moves nothing else.
     const auto start = [](int w, const char* on, const char* v) { return rp::resolve_config(w, on, nullptr, nullptr, nullptr, nullptr, v); };
     CHECK(w1.start == rp::Start::Fused && rp::config_from_env(1).start == rp::Start::Fused);
-    CHECK(rp::config_from_env(2).start == rp::Start::Beside && start(2, "1", nullptr).start == rp::Start::Beside);
+    CHECK(rp::config_from_env(2).start == rp::Start::Fused && start(2, "1", nullptr).start == rp::Start::Beside);
     for (const char* bad : {"3", "11", "21", "00", "-1", "", " ", "x"}) {
         CHECK(start(1, "1", bad).start == rp::Start::Fused && start(2, "1", bad).start == rp::Start::Beside);
     }

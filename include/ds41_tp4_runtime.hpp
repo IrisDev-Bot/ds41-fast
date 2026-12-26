@@ -679,9 +679,9 @@ inline bool build_mode_a_registered_buffers(
 }
 
 // Next-layer read-ahead has one source of guesses at a time: the router of the next layer on the GPU
-// (`DS41_OFFLOAD_ROUTER_PRED`, on by default on one node), else the requests the proxy has served
-// (`DS41_TP2_LOOKAHEAD_MAX`, Mode A, on by default on two nodes). The reads and their memory are the same for both.
-// With `by_misses` both are there and every decode pass has one of them (ds41::router_pred::GuessSwitch).
+// (`DS41_OFFLOAD_ROUTER_PRED=1`, the default on one node), else the requests the proxy has served
+// (`DS41_TP2_LOOKAHEAD_MAX`, Mode A). The reads and their memory are the same for both. With `by_misses`, the default on
+// two nodes, both are there and every decode pass has one of them (ds41::router_pred::GuessSwitch).
 struct ReadAheadPlan {
     uint32_t max_guesses = 0u; // Experts per layer, 0 = off
     uint32_t history_max = 0u; // ... of a guess from past requests, 0 = the router guesses
@@ -692,7 +692,7 @@ inline ReadAheadPlan plan_read_ahead(const ds41::router_pred::Config& router, co
                                      bool is_mode_a, int world_size) noexcept {
     if (router.enabled && !router.by_misses) return {router.max_candidates, 0u};
     const uint32_t n = ds41::tp2::resolve_lookahead_max(env_lookahead_max, is_mode_a, world_size);
-    return {router.by_misses ? std::max(n, router.max_candidates) : n, n};
+    return {router.by_misses && n > 0u ? std::max(n, router.max_candidates) : n, n}; // DS41_TP2_LOOKAHEAD_MAX=0 turns off both
 }
 
 // Read-ahead memory: registers the slab with the decode ring and hands its slots to the proxy.

@@ -136,8 +136,9 @@ inline Config resolve_config(int world_size, const char* on, const char* k, cons
     const auto is_one = [](const char* v) noexcept { return v != nullptr && v[0] == '1' && v[1] == '\0'; };
     Config c{};
     if (!ds41::tp::uses_nvme_offload(world_size)) return c;
-    c.enabled = (on != nullptr && on[0] != '\0') ? std::atoi(on) != 0 : world_size == 1;
-    c.by_misses = c.enabled && world_size == 2 && std::atoi(on) == 2;
+    const int mode = (on != nullptr && on[0] != '\0') ? std::atoi(on) : world_size;
+    c.enabled   = mode != 0;
+    c.by_misses = mode == 2 && world_size == 2;
     c.max_candidates = default_candidates(world_size);
     if (k != nullptr && k[0] >= '1' && k[0] <= static_cast<char>('0' + kMaxCandidates) && k[1] == '\0') {
         c.max_candidates = static_cast<uint32_t>(k[0] - '0');
@@ -178,7 +179,7 @@ inline Config config_from_env(int world_size) noexcept {
 }
 
 // ---------------------------------------------------------------------------
-// DS41_OFFLOAD_ROUTER_PRED=2, two nodes: who guesses in the next decode pass
+// DS41_OFFLOAD_ROUTER_PRED=2, the default on two nodes: who guesses in the next decode pass
 //
 // The router of the next layer finds experts that no earlier request has read, the guess from past requests does not. But
 // it costs a kernel per layer, also in a step that finds all its experts in RAM. So the router guesses only while steps
