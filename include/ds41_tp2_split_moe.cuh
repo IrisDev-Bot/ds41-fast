@@ -294,7 +294,7 @@ inline bool env_tp2_decode_stream() noexcept {
 }
 
 // DS41_TP2_STREAM_L2PF: while a block of that one launch multiplies a piece of W1 and W3, its next piece comes into the L2.
-inline constexpr bool kTp2StreamL2pfDefault = false;
+inline constexpr bool kTp2StreamL2pfDefault = true;
 
 inline bool parse_tp2_stream_l2pf_env(const char* v) noexcept {
     return v == nullptr || v[0] == '\0' ? kTp2StreamL2pfDefault : v[0] != '0';
