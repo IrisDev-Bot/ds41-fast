@@ -2251,6 +2251,31 @@ inline cudaError_t verify_z2b_roundtrip_gpu(
     return cudaSuccess;
 }
 
+// Which matrices the kernels for 1 to 16 rows can read. The escape words of a row tile must fit into the shared memory of
+// a block. The launchers, the check at the start and the prefetch of the next weights all ask here: a prefetch of packed
+// bytes for a kernel that then reads the raw ones only costs. Above 16 rows every matrix goes (through a ring if it must).
+// The larger limits hold for the sizes of one and two nodes only. Three and four nodes keep their kernels.
+static constexpr uint32_t kRopeWords      = 640u;
+static constexpr uint32_t kRopeWideWords  = 1280u; // wq_b with 32 or 64 heads, 20 KiB per block
+static constexpr uint32_t kSharedW2Words  = 320u;
+static constexpr uint32_t kWoaWords       = 1600u;
+
+inline bool rope_takes(const Z2bView& W, uint32_t M) noexcept {
+    return M > 16u || W.max_rowtile_words <= (W.N >= 16384u ? kRopeWideWords : kRopeWords);
+}
+// More words than the shared kernel takes: one warp per block (launch_linear_z2b_mxfp8_decode), which cannot signal.
+inline bool shared_w2_one_warp(const Z2bView& W, uint32_t M) noexcept {
+    return M <= 16u && W.K >= 1152u && W.max_rowtile_words > kSharedW2Words;
+}
+inline bool shared_w2_takes(const Z2bView& W, uint32_t M) noexcept {
+    return M > 16u || W.max_rowtile_words <= kSharedW2Words || shared_w2_one_warp(W, M);
+}
+inline bool wo_a_takes(const Z2bView& W, uint32_t M) noexcept { return M > 16u || W.max_rowtile_words <= kWoaWords; }
+// wo_b with 4,096 or 8,192 columns: the escape words of a tile at once, where the kernels below would use the ring.
+inline bool linear_reads_huge_tile(const Z2bView& W) noexcept {
+    return W.K >= 4096u && W.max_rowtile_words > kBulkRowTileLargeWords && W.max_rowtile_words <= kBulkRowTileHugeWords;
+}
+
 struct Z2bDecodeLaunchConfig {
     bool     out_bf16     = false;  // false => float32 output, true => bfloat16 output
     bool     enable_pdl   = true;   // PDL is automatically compiled OUT & ignored for M >= 17!
@@ -2409,6 +2434,21 @@ inline cudaError_t dispatch_z2b_small_m(
     const bool can_coop4    = (W.max_group_words <= kBulkGroupMaxWords) && (max_gp > 0u) && (max_gp <= kCoop4MaxGroupPanels);
     const bool can_rt_small = (W.max_rowtile_words <= kBulkRowTileSmallWords);
     const bool can_rt_large = (W.max_rowtile_words <= kBulkRowTileLargeWords);
+
+    if constexpr (!OUT_BF16 && FMT == 2) {
+        if (force_mode < 0 && linear_reads_huge_tile(W)) {
+            static const bool c3 = []() {
+                ptx::prefer_max_shared(z2b_mxfp8_decode_seq16_kernel<OUT_BF16, 1, M_LE_8, USE_PDL, 3, FMT>);
+                return true;
+            }();
+            (void)c3;
+            return ptx::launch_pdl_if(
+                USE_PDL && use_pdl_runtime, dim3(N_per_group >> 3u, 1u, groups), dim3(32u), 0u, stream,
+                z2b_mxfp8_decode_seq16_kernel<OUT_BF16, 1, M_LE_8, USE_PDL, 3, FMT>,
+                A_fp8, A_scale, W, C_out, M, N_per_group, a_stride, a_grp_off, c_stride, c_grp_off, wh_sink,
+                static_cast<const int32_t*>(nullptr), static_cast<const float*>(nullptr), 0u);
+        }
+    }
 
     // For M = 9..16 with medium/large N: shared-smA all-warp T_M=1 avoids 16x A __ldg/warp
     // while retaining full PDL overlap!
@@ -2637,6 +2677,8 @@ inline cudaError_t launch_z2b_rope_bf16_decode(
     if ((W.N & 31u) != 0u || (W.K & 127u) != 0u) return cudaErrorInvalidValue;
     if (((reinterpret_cast<uintptr_t>(A_scale) | reinterpret_cast<uintptr_t>(W.scale)) & 3u) != 0u) return cudaErrorInvalidValue;
 
+    if (!rope_takes(W, M)) return cudaErrorNotSupported;
+
     const dim3 grid(W.N >> 5u, 1u, 1u);
     if (M <= 16u) {
         const bool use_m8  = tide_m8 && (M <= 8u);
@@ -2667,6 +2709,16 @@ inline cudaError_t launch_z2b_rope_bf16_decode(
                     A_fp8, A_scale, W, static_cast<void*>(C_out), M, W.N, W.K, 0u, W.N, 0u,
                     positions, freqs32, static_cast<uint32_t*>(nullptr), static_cast<uint32_t*>(nullptr),
                     ds41::wormhole::WormholeEpilogueSink{});
+            }
+            if constexpr (HEAD_DIM == 512) { // not the indexer
+                if (W.max_rowtile_words <= kRopeWideWords) {
+                    return ptx::launch_pdl_if(
+                        PDL, grid, dim3(128u), 0u, stream,
+                        z2b_mxfp8_decode_tide_sma_kernel<true, 4, MT, kRopeWideWords, 4, false, 1, HEAD_DIM, PDL>,
+                        A_fp8, A_scale, W, static_cast<void*>(C_out), M, W.N, W.K, 0u, W.N, 0u,
+                        positions, freqs32, static_cast<uint32_t*>(nullptr), static_cast<uint32_t*>(nullptr),
+                        ds41::wormhole::WormholeEpilogueSink{});
+                }
             }
             return cudaErrorNotSupported;
         };
@@ -2732,6 +2784,7 @@ inline cudaError_t launch_z2b_wo_a_fp8_decode(
     if (W.panel_layout != static_cast<uint32_t>(PanelLayout::WeftPairInterleaved) ||
         W.scale_mode != static_cast<uint32_t>(ScaleMode::Block32x32Raw8)) return cudaErrorInvalidValue;
     if (((reinterpret_cast<uintptr_t>(A_scale) | reinterpret_cast<uintptr_t>(W.scale)) & 3u) != 0u) return cudaErrorInvalidValue;
+    if (!wo_a_takes(W, M)) return cudaErrorNotSupported;
 
     const dim3 grid(N_per_group >> 3u, 1u, groups);
     const uint32_t a_stride = groups * W.K;
@@ -2817,8 +2870,9 @@ inline cudaError_t launch_z2b_shared_w2_decode(
     if (W.panel_layout != static_cast<uint32_t>(PanelLayout::WeftPairInterleaved) ||
         W.scale_mode != static_cast<uint32_t>(ScaleMode::Block32x32Raw8)) return cudaErrorInvalidValue;
     if ((W.N & 31u) != 0u || (W.K & 63u) != 0u) return cudaErrorInvalidValue;
+    if (!shared_w2_takes(W, M)) return cudaErrorNotSupported;
 
-    if (M <= 16u) {
+    if (M <= 16u && !shared_w2_one_warp(W, M)) {
         const dim3 grid(W.N >> 5u, 1u, 1u);
         const bool is_odd_p = (((W.K >> 6u) & 1u) != 0u);
         const bool use_m8   = tide_m8 && (M <= 8u);
@@ -2864,7 +2918,7 @@ inline cudaError_t launch_z2b_shared_w2_decode(
     if ((done_flag != nullptr) != (done_arrive_ctr != nullptr)) return cudaErrorInvalidValue;
     Z2bDecodeLaunchConfig cfg{};
     cfg.out_bf16        = false;
-    cfg.enable_pdl      = false;
+    cfg.enable_pdl      = enable_pdl && M <= 16u;
     cfg.groups          = 1u;
     cfg.wh_sink         = wh_sink;
     cfg.done_arrive_ctr = done_arrive_ctr;
