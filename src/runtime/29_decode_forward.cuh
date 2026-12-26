@@ -1039,7 +1039,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                 t.head_ns * 0.001, draft ? d.body_ms * 1000 : 0, draft ? d.head_ms * 1000 : 0,
                 draft ? d.prep_ms * 1000 : 0, draft ? d.roll_ms * 1000 : 0,
                 draft ? d.attn_ms * 1000 : 0, draft ? d.moe_ms * 1000 : 0,
-                draft ? d.ar_ms * 1000 : 0, draft ? d.host_steps : 0u, draft ? d.vocab_rows : 0);
+                draft ? d.ar_ms * 1000 : 0, draft ? d.host_steps : 0u, draft ? last_draft_vocab_rows_ : 0);
             if (p38a::detail() && t.valid) {
                 p38a::Trace trace;
                 for (int l = cfg_.start_layer; l < cfg_.end_layer; ++l) trace.add(h_stage_stamps_, l);
@@ -1337,7 +1337,7 @@ bool Ds41Tp4Runtime::forward_tokens(
     last_draft_sparse_valid_ = false;
     last_draft_sparse_K_     = 0;
     last_dspark_cont_ctx_.valid = false;
-    draft_vocab_follow_.note(slot_ids, token_ids, positions, M);
+    draft_vocab_follow_.note(slot_ids, token_ids, positions, M, [&](int slot) { return kv_pool_.slot_reset_epoch(slot); });
     // Classify batch for official 128-token DSpark SWA KV cache auto-seeding:
     //   - `is_prefill_chunk`: prefill chunk (never speculative verify where rejected rows must not write!)
     //   - `all_slots_unique`: single-row decode or multi-slot non-spec decode (every row is committed!)

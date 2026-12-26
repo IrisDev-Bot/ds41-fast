@@ -4041,6 +4041,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 trace.source = neural ? 'n'
                     : !s0.used_copy_draft ? '-' : ds41::c1::copy_letter(s0.draft_source);
                 trace.drafted = std::min(neural ? max_k_neural : s0.k_slot, ds41::spec_trace::kMaxK);
+                trace.vocab   = neural ? engine->tp4_runtime.last_draft_vocab_rows() : 0;
                 for (int j = 0; j < trace.drafted; ++j) {
                     // `draft_token_at` needs `k_neural`, which is set further down.
                     trace.draft[j] = neural ? draft_toks[static_cast<size_t>(j)] : s0.draft_token_at(j, draft_toks, max_k_neural);

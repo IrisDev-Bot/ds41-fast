@@ -826,13 +826,13 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         use_fused_markov_argmax_eff_r16 && mk_i8_w != nullptr && mk_i8_w == d_dspark_mk_i8_w_ && hybrid_k_race == 0 &&
         !need_draft_logits_buf && !use_causal_refiner && !use_mk_shortlist_1ag && !use_gumbel_1ag &&
         !res16_active && !hfd_active && !p25b_sp_eff &&
-        draft_vocab_small(slot_ids, anchor_positions, B);
+        draft_vocab_small(slot_ids, anchor_positions, sample_params, B);
     if (small_vocab) {
         mk_i8_w  = draft_vocab_.mk_w;
         mk_i8_sc = draft_vocab_.mk_sc;
     }
     const int V_draft   = small_vocab ? draft_vocab_.rows : V_local;
-    if (h_dspark_stamps_) dspark_profile_.vocab_rows = V_draft;
+    last_draft_vocab_rows_ = V_draft;
     const int draft_off = small_vocab ? 0 : vocab_off; // the partial records count from 0, see RowMap
     const ds41::dspark_p17f::RowMap draft_rows{draft_vocab_.row_ids, vocab_off};
     const bool mtp2_prune_active =

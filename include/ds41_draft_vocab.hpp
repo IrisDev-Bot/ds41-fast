@@ -40,18 +40,20 @@ inline constexpr bool kept(int32_t id) noexcept {
     return id < 0 || id >= kIds || (kKeptBits[id >> 5] >> (id & 31) & 1u) != 0u;
 }
 
-// Off, on, or on in every other block of 64 positions: an A/B inside one text, with the same prompt, seed and server.
-enum class Mode : uint8_t { Off, On, Alternate };
+// Pick: a comparison inside one server. The lowest two bits of the seed of a request choose: 0 and 1 take turns in blocks
+// of 64 positions (1 swaps the blocks), 2 is the smaller vocabulary, 3 the whole one.
+enum class Mode : uint8_t { Off, On, Pick };
 inline constexpr int kBlockLog2 = 6;
 
 inline constexpr Mode parse_mode(const char* v, int world_size) noexcept {
     if (!tp::uses_nvme_offload(world_size) || v == nullptr || v[0] == '\0' || v[1] != '\0') return Mode::Off;
-    return v[0] == '1' ? Mode::On : v[0] == '2' ? Mode::Alternate : Mode::Off;
+    return v[0] == '1' ? Mode::On : v[0] == '2' ? Mode::Pick : Mode::Off;
 }
 inline Mode env_mode(int world_size) noexcept { return parse_mode(std::getenv("DS41_DRAFT_VOCAB"), world_size); }
 
-inline constexpr bool in_turn(Mode mode, int32_t position) noexcept {
-    return mode == Mode::On || (mode == Mode::Alternate && (position >> kBlockLog2 & 1) == 0);
+inline constexpr bool in_turn(Mode mode, int32_t position, uint64_t seed) noexcept {
+    const uint64_t block = (seed & 2u) != 0u ? 0u : static_cast<uint64_t>(position) >> kBlockLog2;
+    return mode == Mode::On || (mode == Mode::Pick && ((block ^ seed) & 1u) == 0u);
 }
 
 // The kept rows of a shard, ascending, so that equal scores keep their order. Whole tiles: the last ones are filled up
@@ -84,27 +86,30 @@ struct Tables {
 // Per slot: the position of the last dropped token among the rows it fed to the target.
 class Follow {
 public:
-    void reset(int slots) { last_.assign(static_cast<size_t>(std::max(slots, 0)), kNone); }
+    void reset(int slots) { last_.assign(static_cast<size_t>(std::max(slots, 0)), Last{}); }
 
-    void note(const int32_t* slots, const int32_t* tokens, const int32_t* positions, int rows) noexcept {
-        if (last_.empty()) return;
+    // `epoch_of(slot)` counts the requests of a slot. No tokens (a forward pass over embeddings): nothing to learn.
+    template <class EpochOf>
+    void note(const int32_t* slots, const int32_t* tokens, const int32_t* positions, int rows, EpochOf&& epoch_of) noexcept {
+        if (last_.empty() || slots == nullptr || tokens == nullptr || positions == nullptr) return;
         for (int m = 0; m < rows; ++m) {
             if (kept(tokens[m]) || slots[m] < 0 || static_cast<size_t>(slots[m]) >= last_.size()) continue;
-            last_[static_cast<size_t>(slots[m])] = positions[m];
+            last_[static_cast<size_t>(slots[m])] = {epoch_of(slots[m]), positions[m], true};
         }
     }
 
     // `position`: of the last known token. Rejected drafts were fed too, so the remembered position can lie ahead of it.
-    // Far away on either side it belongs to an earlier request of the slot or to an earlier part of the text.
-    bool small_ok(int32_t slot, int32_t position) const noexcept {
+    // Far away on either side it belongs to another part of the text.
+    bool small_ok(int32_t slot, int32_t position, uint64_t epoch) const noexcept {
         if (slot < 0 || static_cast<size_t>(slot) >= last_.size()) return false;
-        const int64_t back = static_cast<int64_t>(position) - last_[static_cast<size_t>(slot)];
-        return back <= -kWindow || back >= kWindow;
+        const Last& l = last_[static_cast<size_t>(slot)];
+        const int64_t back = static_cast<int64_t>(position) - l.position;
+        return !l.any || l.epoch != epoch || back <= -kWindow || back >= kWindow;
     }
 
 private:
-    static constexpr int32_t kNone = -(1 << 30);
-    std::vector<int32_t> last_;
+    struct Last { uint64_t epoch = 0; int32_t position = 0; bool any = false; };
+    std::vector<Last> last_;
 };
 
 } // namespace ds41::draft_vocab

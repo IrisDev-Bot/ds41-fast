@@ -17,11 +17,15 @@ void test_switch() {
     for (int w = 1; w <= 4; ++w) {
         for (const char* v : {static_cast<const char*>(nullptr), "", "0", "3", "11", "on", " 1"}) CHECK(dv::parse_mode(v, w) == dv::Mode::Off);
         CHECK(dv::parse_mode("1", w) == (w <= 2 ? dv::Mode::On : dv::Mode::Off));
-        CHECK(dv::parse_mode("2", w) == (w <= 2 ? dv::Mode::Alternate : dv::Mode::Off));
+        CHECK(dv::parse_mode("2", w) == (w <= 2 ? dv::Mode::Pick : dv::Mode::Off));
     }
     for (int p : {0, 63, 64, 127, 128, 1 << 20}) {
-        CHECK(!dv::in_turn(dv::Mode::Off, p) && dv::in_turn(dv::Mode::On, p));
-        CHECK(dv::in_turn(dv::Mode::Alternate, p) == (p / 64 % 2 == 0));
+        for (uint64_t seed : {uint64_t{0}, uint64_t{7}, ~uint64_t{0}}) {
+            CHECK(!dv::in_turn(dv::Mode::Off, p, seed) && dv::in_turn(dv::Mode::On, p, seed));
+        }
+        const bool even = p / 64 % 2 == 0;
+        CHECK(dv::in_turn(dv::Mode::Pick, p, 100) == even && dv::in_turn(dv::Mode::Pick, p, 101) == !even);
+        CHECK(dv::in_turn(dv::Mode::Pick, p, 102) && !dv::in_turn(dv::Mode::Pick, p, 103));
     }
 }
 
@@ -67,19 +71,25 @@ void test_rows() {
 void test_follow() {
     const int32_t latin = 100, other = 303;
     dv::Follow f;
-    CHECK(!f.small_ok(0, 5)); // before reset: whole vocabulary
+    uint64_t epoch = 7;
+    const auto epoch_of = [&](int) { return epoch; };
+    CHECK(!f.small_ok(0, 5, 7)); // before reset: whole vocabulary
     f.reset(2);
-    CHECK(f.small_ok(0, 0) && f.small_ok(1, 1 << 20) && !f.small_ok(2, 0) && !f.small_ok(-1, 0));
+    CHECK(f.small_ok(0, 0, 7) && f.small_ok(1, 1 << 20, 7) && f.small_ok(1, 0, 0) && !f.small_ok(2, 0, 7) && !f.small_ok(-1, 0, 7));
     const int32_t slots[] = {0, 1, 1}, tokens[] = {latin, other, latin}, pos[] = {999, 1000, 1001};
-    f.note(slots, tokens, pos, 3);
-    CHECK(f.small_ok(0, 1000) && !f.small_ok(1, 1000) && !f.small_ok(1, 999 + dv::kWindow) && f.small_ok(1, 1000 + dv::kWindow));
-    CHECK(!f.small_ok(1, 996));                   // rows ahead of the anchor were rejected drafts
-    CHECK(f.small_ok(1, 1000 - dv::kWindow));     // a new request in the slot
+    f.note(slots, nullptr, pos, 3, epoch_of); // a pass over embeddings has no tokens
+    CHECK(f.small_ok(1, 1000, 7));
+    f.note(slots, tokens, pos, 3, epoch_of);
+    CHECK(f.small_ok(0, 1000, 7) && !f.small_ok(1, 1000, 7) && !f.small_ok(1, 999 + dv::kWindow, 7));
+    CHECK(f.small_ok(1, 1000 + dv::kWindow, 7));
+    CHECK(!f.small_ok(1, 996, 7));                // rows ahead of the anchor were rejected drafts
+    CHECK(f.small_ok(1, 1000 - dv::kWindow, 7));
+    CHECK(f.small_ok(1, 1000, 8));                // the next request in the slot
     const int32_t bad[] = {5}, one[] = {other}, p[] = {7};
-    f.note(bad, one, p, 1); // a slot out of range is ignored
-    CHECK(f.small_ok(0, 7));
+    f.note(bad, one, p, 1, epoch_of); // a slot out of range is ignored
+    CHECK(f.small_ok(0, 7, 7));
     f.reset(2);
-    CHECK(f.small_ok(1, 1000));
+    CHECK(f.small_ok(1, 1000, 7));
 }
 
 } // namespace

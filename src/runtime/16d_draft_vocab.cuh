@@ -53,14 +53,15 @@ inline cudaError_t build(
     uint8_t* mk = block + static_cast<size_t>(n) * g16::kRowBytes;
     auto*    sc = reinterpret_cast<float*>(mk + static_cast<size_t>(n) * D_mk);
     auto*    ids = reinterpret_cast<int32_t*>(sc + 2 * static_cast<size_t>(n));
-    st = cudaMemcpy(ids, rows.data(), static_cast<size_t>(n) * sizeof(int32_t), cudaMemcpyHostToDevice);
+    st = cudaMemcpyAsync(ids, rows.data(), static_cast<size_t>(n) * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
     if (st == cudaSuccess) {
         dvoc_gather_kernel<<<n / g16::kTileRows, 256, 0, stream>>>(
             reinterpret_cast<const uint4*>(coarse), reinterpret_cast<const uint4*>(mk_w), mk_sc, row_scale, ids, D_mk,
             reinterpret_cast<uint4*>(block), reinterpret_cast<uint4*>(mk), sc, sc + n);
         st = cudaGetLastError();
     }
-    if (st == cudaSuccess) st = cudaStreamSynchronize(stream);
+    const cudaError_t done = cudaStreamSynchronize(stream); // `rows` may still be read, also after an error
+    if (st == cudaSuccess) st = done;
     if (st != cudaSuccess) {
         (void)cudaFree(block);
         return st;
