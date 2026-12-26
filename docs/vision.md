@@ -177,6 +177,8 @@ An agent that adds, replaces or removes a screenshot keeps the cached text befor
 
 To check, send four batches of eight images twice in the same order. Change the text **before** the first image on each request and keep the image bytes identical. Compare the counters below before and after the second pass. `cached` counts feature hits, `encoded` counts new encodes, and `skipped` means the prefix already covered the image. If all the images were skipped, the test only measured prefix reuse.
 
+[Run the synthetic example](../tools/bench_vision_cache.py) with `python3 tools/bench_vision_cache.py --port 8199` on rank 0 of an **isolated**, freshly started vision server. Substitute its loopback port. Run once per cache size with other settings fixed. The two JSON lines report cold and replay counters, end-of-pass feature memory in MiB and summed request times in seconds. Exact hit counts depend on memory pressure and eviction order.
+
 **Observability.** One engine log line per image request: `prefix_images req=... images= skipped= cached= encoded= reused= cap=`. `/metrics`: `ds41_vision_images_total{result="skipped|cached|encoded"}`, `ds41_vision_cache_bytes`, `ds41_vision_cache_images`, `ds41_vision_cache_evictions_total`, `ds41_vision_late_decodes_total`.
 
 ## Guardrails & Limits
