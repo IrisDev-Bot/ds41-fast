@@ -10,9 +10,9 @@ This page keeps **measurements on real hardware** (Blackwell GB10) apart from **
 | :--- | :--- |
 | TP=4 Switched, v0.15.0 | [SparkModelBench and `sparkDash`](tp4.md#results). Everything below that names no other topology was measured on this one too |
 | TP=4 Switchless Ring, v0.18.0 | [SparkModelBench, `sparkDash`, `speedbench`, `RealMark` and Vision](switchless-ring.md#benchmarks) |
-| TP=3 Switchless Ring, v0.16.0 | [SparkModelBench, `sparkDash`, `speedbench` and `RealMark`](tp3.md#benchmarks) |
-| TP=2, v0.19.0 | [`speedbench`, `sparkDash` and SparkModelBench](tp2.md#results) |
-| TP=1, v0.19.0 | [`speedbench`, `sparkDash` and SparkModelBench](tp1.md#results) |
+| TP=3 Switchless Ring, v0.20.0 | [`speedbench` and `sparkDash`](tp3.md#benchmarks); SparkModelBench and `RealMark` from v0.16.0 |
+| TP=2, v0.20.0 | [`speedbench` and `sparkDash`](tp2.md#results); SparkModelBench from v0.19.0 |
+| TP=1, v0.20.0 | [`speedbench` and `sparkDash`](tp1.md#results); SparkModelBench from v0.19.0 |
 
 The tables on this page were not measured again for v0.15.0, so each one names its release. They use the [example configuration](../scripts/cluster.conf.example) with no GLP vector, and prefix caching is off (`DS41_PREFIX_PARK=0`) except in the prefix caching table.
 
@@ -82,7 +82,7 @@ How it works, and when a prefix is reused: [prefix caching](running.md#multi-tur
 ## How `sparkDash` measures
 
 - **Decode** uses prose, `temperature=1.0`, thinking on and `max_tokens=400`.
-- **Prefill** uses cold, unique, synthetic prompts. The rate is tokens / (TTFT − overhead), where the overhead is the median time to first token of three very short prompts: about 0.1&nbsp;s on three and four Sparks, but 0.33&nbsp;s on two and 1.27&nbsp;s on one, which read experts from the SSD even for a short prompt. So on one and two Sparks this net rate is higher than tokens / TTFT, most of all for short prompts; the pages for [one](tp1.md) and [two](tp2.md) Sparks give both. The TTFT column is the full measured time.
+- **Prefill** uses cold, unique, synthetic prompts. The rate is tokens / (TTFT − overhead), where the overhead is the median time to first token of three very short prompts: about 0.1&nbsp;s on three and four Sparks, but 0.33&nbsp;s on two and 1.27&nbsp;s on one (v0.19.0), which read experts from the SSD even for a short prompt. So on one and two Sparks this net rate is higher than tokens / TTFT, most of all for short prompts; the pages for [one](tp1.md) and [two](tp2.md) Sparks give both. The TTFT column is the full measured time.
 
 ---
 

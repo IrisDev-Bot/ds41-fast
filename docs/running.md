@@ -41,7 +41,7 @@ This guide builds the CUDA library and Rust frontend once, packs the model, and 
 
 **v0.20.0 has startup protocol revision 25.** Upgrade all ranks together: the launcher checks binary hashes across all nodes, and a cluster that mixes v0.20.0 with an older version refuses to start.
 
-**Always update both files together, on every node.** Nothing checks that the two match each other: an older `ds41-serve` starts with a newer library without any warning, but then lacks newer features such as the SSE keepalive and cached-token reporting. The launcher only compares each file across the nodes.
+**Always update both files together, on every node.** v0.20.0 refuses to run with the server or the library of an older version. Two versions with the same number of the C interface, such as v0.18.0 and v0.19.0, can start together, and nothing says that they do not match. The launcher only compares each file across the nodes.
 
 1. Stop the cluster: `scripts/cluster_stop.sh --config cluster.conf`
 2. Check out the new release and run the [build step](#1-build-on-gb10) on rank 0 (four Sparks in a ring: rebuild with `SPARKNET_DIR`, see the [ring guide](switchless-ring.md#build)).
