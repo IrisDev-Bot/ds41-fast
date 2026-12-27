@@ -7360,8 +7360,8 @@ fn handle_completion_prompt_logprobs<B: EngineBackend>(
                 return None;
             }
             return Some(http_json_error(
-                "504 Gateway Timeout",
-                r#"{"error":{"message":"prompt logprobs cancelled","type":"server_error","code":"timeout"}}"#,
+                "503 Service Unavailable",
+                r#"{"error":{"message":"prompt logprobs cancelled","type":"server_error","code":"cancelled"}}"#,
             ));
         }
         Err(GenerationError::TimedOut) => {
@@ -16222,6 +16222,28 @@ sys.stdout.buffer.write(out.tobytes())
             let r = handle_http_with_driver(&drv, &tok, &http_post("/v1/completions", bad));
             assert!(r.starts_with("HTTP/1.1 400 Bad Request"), "{bad} => {r}");
         }
+    }
+
+    #[test]
+    fn a_cancelled_scoring_is_not_a_timeout() {
+        struct ScoreFailed(bool);
+        impl EngineBackend for ScoreFailed {
+            fn max_model_len(&self) -> usize { 1024 }
+            fn submit_request<'a>(&'a self, _: &ffi::Ds41ReqParams, _: Vec<i32>) -> Result<StepRecv<'a>, i32> { unreachable!() }
+            fn metrics_snapshot(&self) -> ffi::Ds41Metrics { ffi::Ds41Metrics::default() }
+            fn eval_prompt_logprobs(&self, _: Vec<i32>, _: bool, _: Duration, _: &dyn Fn() -> bool) -> PromptLogprobsResult {
+                Err(if self.0 { GenerationError::TimedOut } else { GenerationError::EngineError(ffi::DS41_ERR_CANCELLED) })
+            }
+        }
+        let score = |timeout, gone| handle_completion_prompt_logprobs(
+            &ScoreFailed(timeout), default_fallback_tokenizer(), 1, "test", ffi::Ds41SubmitOpts::default(),
+            vec![10, 20], true, true, false, false, &[], &|| gone,
+        );
+        assert!(score(false, true).is_none());
+        let late = score(true, false).unwrap();
+        assert!(late.starts_with("HTTP/1.1 504 ") && late.contains(r#""code":"timeout""#), "{late}");
+        let stopped = score(false, false).unwrap();
+        assert!(stopped.starts_with("HTTP/1.1 503 ") && stopped.contains(r#""code":"cancelled""#), "{stopped}");
     }
 
     #[test]
