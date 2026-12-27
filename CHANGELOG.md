@@ -46,7 +46,7 @@ Each change was measured alone, so do not add them up. All are on by default. [T
 - **All answers:** the same two changes take about 3% and, on prose, 1.1 to 1.6% off a step.
 - **Edits, tools and structured text:** 5.0% faster at temperature 0, code 4.6%.
 - **New prompts:** a step takes 0.7% less time on prose and 1.5% on code, because the right experts are read ahead.
-- **Long prompts:** some need [one chunk less](docs/one-and-two-sparks-details.md#one-chunk-less), so the first token of 17K new tokens comes 25% sooner. OPEN-2
+- **Long prompts:** some need [one chunk less](docs/one-and-two-sparks-details.md#one-chunk-less), so the first token of 17K new tokens comes 25% sooner. `sparkDash` prompts of 4K to 256K tokens take about as long as with v0.19.0: from 2.7% less at 16K to 1.6% more at 256K.
 - **Smaller changes:** weights loaded while the Sparks exchange data, and better drafts with a temperature above 0.
 
 **Three Sparks**
