@@ -191,7 +191,7 @@ What a server does with none of these set (`0` also stands for unset, except whe
 | `DS41_SYNC_ASYNC_CKPT` | `0` | opt-in | Overlaps deferred prompt-end checkpoint D2H on a dedicated copy stream behind Step #1 draft |
 | `DS41_SYNC_BATCH_PREFIX_SAMPLE` | `0` | opt-in | Batches exact full-prompt prefix-cache hit sampling into one control command and sync |
 | `DS41_DECODE_BLOCKING_SYNC` | `0` | opt-in | Uses `cudaEventBlockingSync` on targeted long decode/draft host output completion events |
-| `DS41_IGNORE_TOP_P` | `0` | off | `1` = the server ignores `top_p` and `top_k` of a request instead of refusing them with HTTP 400. For programs that always send them. The answers are those of `top_p: 1`, so they vary a little more than the program asked for |
+| `DS41_IGNORE_TOP_P` | `0` | off | `1` = the server ignores valid values of `top_p` and `top_k` instead of refusing them with HTTP 400, for programs that always send them. It always draws with `top_p: 1` and `top_k: 0`. A request to `/v1/messages` with a filter and no `temperature` then gets temperature 1 instead of 0 |
 | `DS41_JSON_SCHEMA` | `0` | opt-in | Enables constrained `response_format` / `text.format` (`json_schema` / `json_object`) grammar enforcement |
 | `DS41_MHC_SIDE_STREAM_PREFILL` | `0` | opt-in | mHC side stream in prefill |
 | `DS41_C1_TREE_COST_V2` | `1` | on | Measured v0.8.0 C1 tree cost curve and bias-corrected closed-loop hurdle |

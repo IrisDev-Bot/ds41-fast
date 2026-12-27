@@ -58,7 +58,7 @@ Each change was measured alone, so do not add them up. All are on by default. [T
 
 ### New (v0.20.0)
 
-- **`top_p` and `top_k`:** programs such as OpenCode always send them, and a request with a temperature above 0 then got HTTP 400. With `DS41_IGNORE_TOP_P=1` in `DS41_ENV` the server ignores both ([what it does](docs/running.md#completions-tokenizer-and-request-options)). Off by default, because the answers are then those of `top_p: 1`.
+- **`top_p` and `top_k`:** programs such as OpenCode always send them, and a request with a temperature above 0 then got HTTP 400. With `DS41_IGNORE_TOP_P=1` in `DS41_ENV` the server ignores both ([what it does](docs/running.md#completions-tokenizer-and-request-options)). Off by default, because it then always draws with `top_p: 1` and `top_k: 0`.
 - **More pictures:** up to 128 per request and 26,214 picture tokens, for example 40 of 1024×1024, about 20 new ones of that size at a time. Above a limit you get a clear error with the numbers. [Limits](docs/vision.md).
 - **JSON schemas cost less** (`DS41_JSON_SCHEMA=1`, off by default): 1 to 2% of the speed at temperature 0 instead of about 17% on two and 26% on three Sparks, and nothing measurable on one. [How it works](docs/tuning.md#ds41_json_schema).
 

@@ -1551,7 +1551,7 @@ fn parse_chat_req_params(root: &JsonVal, req_id: u64) -> Result<ffi::Ds41ReqPara
 }
 
 /// `DS41_IGNORE_TOP_P=1`: requests are served as if they had not sent `top_p` and `top_k`. For programs that always send them.
-fn ignore_top_p() -> bool {
+pub(crate) fn ignore_top_p() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS41_IGNORE_TOP_P").is_ok_and(|v| v.trim() == "1"))
 }

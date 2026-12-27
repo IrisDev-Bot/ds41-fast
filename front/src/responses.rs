@@ -146,7 +146,7 @@ fn only_fields(path: &str, v: &JsonVal, known: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_request(root: JsonVal, store_enabled: bool) -> Result<Request, String> {
+fn parse_request(root: JsonVal, store_enabled: bool, ignore_top_p: bool) -> Result<Request, String> {
     let JsonVal::Obj(entries) = root else {
         return Err(invalid("body", "Expected a JSON object"));
     };
@@ -215,6 +215,8 @@ fn parse_request(root: JsonVal, store_enabled: bool) -> Result<Request, String> 
                 chat.push(("max_completion_tokens".to_string(), value));
             }
             "temperature" | "top_p" | "seed" => chat.push((key, value)),
+            // Not a field of this API. The check of its value and the rest are in `parse_chat_req_params`.
+            "top_k" if ignore_top_p => chat.push((key, value)),
             "metadata" => {
                 let JsonVal::Obj(pairs) = &value else {
                     return Err(invalid(&key, "Expected an object of strings"));
@@ -1102,7 +1104,7 @@ fn prepare(
     max_model_len: usize,
     disconnected: &dyn Fn() -> bool,
 ) -> Result<Prepared, String> {
-    let mut request = parse_request(root, store.enabled())?;
+    let mut request = parse_request(root, store.enabled(), crate::ignore_top_p())?;
     let req_id = crate::NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
     let mut params = crate::parse_chat_req_params(&request.chat, req_id)?;
     request.input.shrink_to_fit(); // the parser leaves room for more items
