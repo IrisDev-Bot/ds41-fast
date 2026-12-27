@@ -142,7 +142,9 @@ inline constexpr uint32_t kStartupFlagsValidMask =
 // 25: CMD_GRAMMAR_MASK holds the rows whose token a JSON schema refused, and the ranks draw them again after the pass. An older
 // rank expects the masks of all rows before the pass.
 // 26: CMD_GRAMMAR_MASK without masks brings the logits of the rows to rank 0. An older rank ends on it.
-inline constexpr uint64_t kStartupProtocolRev = 26ULL;
+// 27: before a picture goes over the ring, before the forward behind it, before a shared encode and before the log
+// probabilities of a prompt, all ranks vote that they have the command. An older rank would wait for the data instead.
+inline constexpr uint64_t kStartupProtocolRev = 27ULL;
 
 // DS41_DSPARK_MOE_M3_PDL & frozen DSpark control startup agreement tag (folded into
 // StartupAgreement proto_fields via FNV-1a). Unconditionally folds the requested flag and

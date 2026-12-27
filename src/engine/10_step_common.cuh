@@ -2407,6 +2407,21 @@ struct KvVmmRing {
     void set_wait_ms(int64_t ms) noexcept { engine->cluster.set_host_wait_ms(ms); }
 };
 
+// Every rank has a command that always goes over TCP: a picture, the forward behind it, a shared encode or the log
+// probabilities of a prompt. On a Wi-Fi network TCP can stop for seconds, while the ring gives up after 5 s. So all ranks
+// meet here, over the cables, before anything waits on the ring. `tcp_picture`: rank 0
+// sends the picture itself over TCP, to one worker after another, and the first one waits here for the others.
+inline bool late_command_vote_locked(ds41_engine_t* engine, bool tcp_picture = false) noexcept {
+    if (!engine->cluster.is_active()) return true;
+    bool all = false;
+    engine->cluster.set_host_wait_ms(tcp_picture ? ds41::vision_roce::kVisionLegacyStagedForwardDeadlineMs
+                                                 : ds41::vision_roce::kVisionStagedForwardDeadlineMs);
+    const bool ok = engine->tp4_runtime.vote_all_ranks(true, &all, /*work_queued=*/true) && all;
+    engine->cluster.set_host_wait_ms(0);
+    if (!ok) std::fprintf(stderr, "[ds41_engine] rank=%u: not every rank has the command of rank 0\n", engine->cfg.rank);
+    return ok;
+}
+
 // Every rank, behind its own part of an eviction with a tx_id: the GPU has finished the reset, then all ranks vote on the ring
 // whether it worked and whether a worker is short of memory. DS41_PEERS may be a Wi-Fi network: with 64 slots in use each
 // new prompt evicts a parked one, and waited there for a round trip, 0.05 to 0.4 s, or for a lost packet.

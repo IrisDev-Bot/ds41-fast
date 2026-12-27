@@ -3563,13 +3563,15 @@ static ds41_status_t ds41_engine_submit_internal(
                         if (vplan.use_roce()) {
                             tx_ok = engine->cluster.broadcast_vision_encode_roce_meta(
                                         grid.n_vit_h, grid.n_vit_w, enc_seq, patch_bytes, vplan) &&
+                                    late_command_vote_locked(engine) &&
                                     engine->cluster.ring_bcast_root0_bytes(
                                         d_patches, nullptr, vplan.total_bytes, vplan.chunk_cap_bytes,
                                         vs, enc_seq, nullptr);
                         } else {
                             tx_ok = engine->cluster.broadcast_vision_encode(
                                 grid.n_vit_h, grid.n_vit_w, enc_seq,
-                                engine->rank0_vis_patch_bf16_host.data(), patch_bytes);
+                                engine->rank0_vis_patch_bf16_host.data(), patch_bytes) &&
+                                    late_command_vote_locked(engine, /*tcp_picture=*/true);
                         }
                         if (!tx_ok) {
                             std::fprintf(stderr, "[ds41_engine] submit_vl TP4 broadcast_vision_encode image[%zu] failed\n", i);
@@ -4460,7 +4462,8 @@ ds41_status_t ds41_engine_prompt_logprobs_ex(
                 chunk_lps.resize(static_cast<size_t>(chunk));
                 if (engine->cluster.is_active()) {
                     if (!engine->cluster.broadcast_prompt_logprobs(
-                            slot_id, target_ids.data(), chunk, sample_last, score_last_row)) {
+                            slot_id, target_ids.data(), chunk, sample_last, score_last_row) ||
+                        !late_command_vote_locked(engine)) {
                         return fail_fatal();
                     }
                 }

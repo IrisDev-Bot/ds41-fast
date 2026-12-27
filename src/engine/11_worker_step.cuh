@@ -171,7 +171,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
     // for CMD_FORWARD, or an orphaned vision flag without a parked slice). Once a sliced vision
     // prefill has synchronized and parked (slice.active()), its vision payload is already
     // consumed at layer 0, so decode interleaving or healthy shutdown flushes (up to 60s) must
-    // not trip the 5s staged-transfer watchdog; unexpected EOF still fails closed below.
+    // not trip the staged-transfer watchdog; unexpected EOF still fails closed below.
     const bool incomplete_vis_tx =
         staged_vis_active || (engine->slice.has_vision_roce_tx && !engine->slice.active());
     const bool active_vis_is_roce = staged_vis_active
@@ -322,6 +322,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                 engine->worker_vis_positions = vpos;
                 if (!engine->worker_vis_slab.alloc(nbytes) ||
                     !engine->worker_vis_rx_comp.ensure_alloc() ||
+                    !late_command_vote_locked(engine) ||
                     !engine->cluster.ring_bcast_root0_bytes(
                         nullptr, engine->worker_vis_slab.ptr, nbytes,
                         static_cast<size_t>(whdr.chunk_cap_bytes), engine->tp4_runtime.stream(),
@@ -390,6 +391,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
             }
             cudaStream_t vs = engine->tp4_runtime.stream();
             const bool is_roce_patches = (ehdr.flags & ds41::vision_tp::kVisionEncodeFlagRoce) != 0u;
+            if (!late_command_vote_locked(engine, /*tcp_picture=*/!is_roce_patches)) return DS41_ERR_INTERNAL;
             if (is_roce_patches) {
                 const ds41::vision_roce::WireVisionRoceHeader whdr = engine->cluster.last_worker_vis_encode_roce_hdr();
                 if (!engine->cluster.ring_bcast_root0_bytes(
@@ -951,6 +953,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                 engine->worker_staged_vis_seq = 0u;
                 engine->worker_staged_vis_is_roce = false;
                 vis_tx_guard.armed = true;
+                if (!late_command_vote_locked(engine)) return DS41_ERR_INTERNAL;
             } else if (engine->worker_staged_vis_seq != 0u) {
                 std::fprintf(stderr,
                     "[ds41_engine] worker rank=%u FATAL: stale staged vision_chunk_seq=%u on non-vision CMD_FORWARD\n",
@@ -1371,6 +1374,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
             const int M = static_cast<int>(token_ids.size());
             const bool sample_last = (fwd_flags & 1u) != 0u;
             const bool score_last_row = (fwd_flags & 2u) != 0u;
+            if (!late_command_vote_locked(engine)) return DS41_ERR_INTERNAL;
             bool numerical_fault = false;
             std::string lperr;
             if (!engine->tp4_runtime.compute_chunk_prompt_logprobs(

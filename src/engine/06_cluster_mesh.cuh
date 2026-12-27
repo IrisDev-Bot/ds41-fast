@@ -2441,7 +2441,7 @@ public:
             send_len = tx_sync_buf_.size();
         }
         // Always enforce a finite deadline on TCP control transmission (default 15s, preserving
-        // explicit caller deadlines such as 180s legacy vision fanout or 5s RoCE vision meta) so
+        // explicit caller deadlines such as 180s legacy vision fanout or 30s RoCE vision meta) so
         // automatic TCP fallback, prerequisite truncate flushes, and slice resumes can never hang!
         const auto eff_tx_dl = deadline
             ? *deadline
@@ -2814,7 +2814,8 @@ public:
 
         if (force_tcp) {
             const auto tx_dl = std::chrono::steady_clock::now() +
-                std::chrono::milliseconds(ds41::kv_vmm::kDefaultTxTimeoutMs);
+                std::chrono::milliseconds(has_vis_seq ? int64_t{ds41::vision_roce::kVisionStagedForwardDeadlineMs}
+                                                      : ds41::kv_vmm::kDefaultTxTimeoutMs);
             if (!broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(), /*force_tcp=*/true, &tx_dl)) return false;
         } else if (!broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(), /*force_tcp=*/false,
                                           /*deadline=*/nullptr, /*allow_burst=*/true)) {
@@ -4772,7 +4773,7 @@ public:
                     ? ds41::ctrl::TcpBufferedByteReader(ctrl_rx_buf_, rank0_ctrl_fd_, worker_cmd_deadline_)
                     : ds41::ctrl::make_framed_tcp_reader(
                           ctrl_rx_buf_, rank0_ctrl_fd_, has_abs_deadline, abs_deadline,
-                          ds41::vision_roce::kVisionStagedForwardDeadlineMs,
+                          ds41::vision_roce::kHeaderDeadlineMs,
                           sizeof(StepCmdHeader));
                 StepCmdHeader hdr{};
                 if (!reader.read_exact(&hdr, sizeof(hdr))) {
@@ -4788,8 +4789,8 @@ public:
                     return WorkerPollStatus::Error;
                 }
                 // Once the 20-byte header is intact, select a bounded opcode-specific body deadline
-                // (60s for legacy TCP vision payloads even when VMM is enabled, 5s for RoCE vision
-                // metadata, 15s for all other control commands) tightened against any genuinely
+                // (60s for legacy TCP vision payloads even when VMM is enabled, 30s for RoCE vision
+                // metadata and the forward of a picture chunk, 15s for all other control commands) tightened against any genuinely
                 // earlier active transaction deadline (`has_abs_deadline`). A DS41_VISION_DP worker
                 // gets the full fanout budget: rank 0 sends the patches to one worker after another.
                 const int64_t body_timeout_ms =
@@ -4799,7 +4800,8 @@ public:
                      (hdr.op == CMD_VISION_ENCODE && hdr.flags == ds41::vision_tp::kVisionEncodeFlagNone))
                         ? static_cast<int64_t>(ds41::vision_roce::kVisionLegacyPayloadDeadlineMs)
                     : ((hdr.op == CMD_VISION_CHUNK && hdr.prompt_total_len == ds41::vision_roce::kVisionRoceWireMagic) ||
-                       (hdr.op == CMD_VISION_ENCODE && (hdr.flags & ds41::vision_tp::kVisionEncodeFlagRoce) != 0u))
+                       (hdr.op == CMD_VISION_ENCODE && (hdr.flags & ds41::vision_tp::kVisionEncodeFlagRoce) != 0u) ||
+                       (hdr.op == CMD_FORWARD && (hdr.flags & kFwdFlagHasVisionChunk) != 0u))
                         ? static_cast<int64_t>(ds41::vision_roce::kVisionStagedForwardDeadlineMs)
                         : ds41::kv_vmm::kDefaultTxTimeoutMs;
                 const auto cmd_body_dl =

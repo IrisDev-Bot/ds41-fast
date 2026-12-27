@@ -1742,8 +1742,13 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     chunk, chunk < engine->tp4_runtime.pingpong_min_rows() || cur_vis_class,
                     static_cast<int>(engine->cfg.world_size)) : 0;
             if (!engine->engram_store.resume_parked_lookahead(r.slot_id, r.prefill_done, chunk)) return DS41_ERR_INTERNAL;
-            engine->engram_store.start_prefetch_for_batch(
-                slot_ids.data(), token_ids.data(), positions.data(), chunk, pf_pp_ma > 0, pf_pp_ma);
+            // With pictures the ranks vote before the forward. These reads may use the same links, so they start behind the vote.
+            const bool reads_behind_vote = cur_vis_class && engine->cluster.is_active();
+            const auto start_reads = [&] {
+                engine->engram_store.start_prefetch_for_batch(
+                    slot_ids.data(), token_ids.data(), positions.data(), chunk, pf_pp_ma > 0, pf_pp_ma);
+            };
+            if (!reads_behind_vote) start_reads();
             ExternalEngramStore::PrefetchScopeGuard pf_guard{&engine->engram_store};
             if (engine->cluster.is_active()) pf_guard.enable_nonblocking_abort();
 
@@ -1849,6 +1854,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                             chunk_vis_is_roce = true;
                             vis_tx_guard.active = true;
                             if (!engine->cluster.broadcast_vision_chunk_roce_meta(h_pos, cnt, chunk_vis_seq, vplan) ||
+                                !late_command_vote_locked(engine) ||
                                 !engine->cluster.ring_bcast_root0_bytes(
                                     d_sub, nullptr, vplan.total_bytes, vplan.chunk_cap_bytes,
                                     engine->tp4_runtime.stream(), chunk_vis_seq, nullptr)) {
@@ -1927,7 +1933,14 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     return DS41_ERR_INTERNAL;
                 }
                 if (pf_prof) pf_prof->ctrl_bcast_ms += StepProfileStats::ms_since(tb);
+                if (chunk_vis_seq != 0u && !late_command_vote_locked(engine)) {
+                    engine->cluster.abort_after_vision_fault();
+                    engine->tp4_runtime.set_next_vision_inject(nullptr);
+                    engine->tp4_runtime.set_next_vision_class(false);
+                    return DS41_ERR_INTERNAL;
+                }
             }
+            if (reads_behind_vote) start_reads();
 
             ds41::runtime::ForwardOutput fout{};
             fout.lm_head_last_row_only = is_final_prefill_chunk && !suffix_replay_plan.eligible;

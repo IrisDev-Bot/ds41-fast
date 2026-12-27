@@ -52,7 +52,9 @@ inline constexpr bool     kDefaultTp2VisionRoce          = true;
 inline constexpr uint32_t kVisionRoceWireMagic           = 0x56524331u; // "VRC1"
 inline constexpr uint32_t kVisionRoceMaxRows             = 16384u;      // Matches CMD_VISION_CHUNK wire cap
 inline constexpr uint32_t kVisionRoceMaxChunks                 = 64u;
-inline constexpr uint32_t kVisionStagedForwardDeadlineMs       = 5000u;   // Bounded wait for RoCE staged/suspended CMD_FORWARD
+// How long a picture command or the forward behind it may be late. Both use TCP, and DS41_PEERS may be a Wi-Fi network.
+inline constexpr uint32_t kVisionStagedForwardDeadlineMs       = 30000u;
+inline constexpr uint32_t kHeaderDeadlineMs                    = 5000u; // the rest of a header without the KV pool
 inline constexpr uint32_t kVisionLegacyPayloadDeadlineMs       = 60000u;  // Bounded per-rank TCP receive budget for legacy vision payload
 inline constexpr uint32_t kVisionLegacyStagedForwardDeadlineMs = 180000u; // Complete serialized 3-rank legacy fanout budget (3 * 60s)
 inline constexpr size_t   kVisionRowBytesBf16            = static_cast<size_t>(ds41::kHiddenSize) * sizeof(uint16_t);
