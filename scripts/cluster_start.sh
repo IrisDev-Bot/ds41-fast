@@ -4,7 +4,7 @@
 # Usage:
 #   scripts/cluster_start.sh [options]
 #
-# The number of DS41_HOSTS selects the mode: 4 hosts = TP=4, 3 hosts = TP=3 (experimental), 2 hosts = TP=2, 1 host = TP=1.
+# The number of DS41_HOSTS selects the mode: 4 hosts = TP=4, 3 hosts = TP=3, 2 hosts = TP=2, 1 host = TP=1.
 # A single host that is this machine (localhost, 127.0.0.1 or its `hostname -s`) runs without SSH.
 #
 # Options:
@@ -18,7 +18,7 @@
 #   --max-slots N         Maximum concurrent request slots 1..64 (default: 64, TP=1 and 2: 16).
 #   --port PORT           Rank-0 loopback HTTP port strictly bound to 127.0.0.1 (default: 8199).
 #   --vision              Enable native 1214 Vision on all ranks (zero-copy from rank0.ds41; default ON).
-#   --no-vision           Disable native 1214 Vision on all ranks (text-only; saves 211.3 MiB workspace).
+#   --no-vision           Disable native 1214 Vision on all ranks (text-only; saves 211.3 MiB with 3 and 4 nodes).
 #   --vision-pack FILE    Optional external vision_1214.ds41 override on rank 0 (requires vision enabled).
 #   --dry-run             Validate settings and print the exact remote commands without running SSH.
 #   -h, --help            Show this help text.
