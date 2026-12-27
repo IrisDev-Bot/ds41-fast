@@ -1403,8 +1403,11 @@ fn create<B: EngineBackend>(
         Err(e) if !out.streaming => {
             return Err(error("500 Internal Server Error", "server_error", None, Some(e.code()), &e.message()));
         }
-        Err(e @ GenerationError::GrammarFault) => Status::Failed(e.code(), e.message()),
-        Err(e) => Status::Failed("server_error", e.message()),
+        Err(e) => {
+            out.close_text("incomplete"); // what was sent so far gets its end, and a place in `output`
+            let code = if matches!(e, GenerationError::GrammarFault) { e.code() } else { "server_error" };
+            Status::Failed(code, e.message())
+        }
     };
 
     let full = if envelope.store && matches!(status, Status::Completed | Status::Incomplete) {

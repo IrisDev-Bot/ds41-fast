@@ -502,12 +502,20 @@ fn parallel_tool_calls_false_stops_after_one_call() {
 
 #[test]
 fn engine_failure_mid_stream_ends_with_response_failed() {
-    let b = Backend::new(&[("a</think>b", 1)]);
+    let b = Backend::new(&[("some words</think>and more", 1)]);
     b.runs.lock().unwrap()[0].insert(1, Err(-6));
     let st = new_store();
     let ev = events(&b, &st, r#"{"input":"hi","stream":true}"#);
     let (name, data) = ev.last().unwrap();
     assert_eq!(name, "response.failed");
+    // Every item that was opened is closed and listed.
+    let count = |name: &str| ev.iter().filter(|(n, _)| n == name).count();
+    assert!(count("response.output_item.added") > 0);
+    assert_eq!(count("response.output_item.added"), count("response.output_item.done"));
+    assert_eq!(count("response.content_part.added"), count("response.content_part.done"));
+    let items = output(data.get("response").unwrap());
+    assert_eq!(items.len(), count("response.output_item.done"));
+    assert_eq!(text(items.last().unwrap(), "status"), "incomplete");
     assert_eq!(text(data.get("response").unwrap().get("error").unwrap(), "code"), "server_error");
     assert!(st.history(text(data.get("response").unwrap(), "id")).is_none());
 }
