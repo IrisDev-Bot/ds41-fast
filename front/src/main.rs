@@ -1625,12 +1625,24 @@ fn parse_chat_req_params(root: &JsonVal, req_id: u64) -> Result<ffi::Ds41ReqPara
     };
     let completion_limit = max_tok_clamped("max_completion_tokens", DEFAULT_MAX_TOKENS)?;
     let max_tokens = max_tok_clamped("max_tokens", completion_limit)?;
-    let reasoning_effort = match root.get("reasoning_effort").and_then(JsonVal::as_str) {
-        Some("none") => 0,
-        Some("minimal" | "low") => 50,
-        Some("medium" | "high" | "xhigh") => 75,
-        Some("max") => 100,
-        _ => integer("reasoning_effort", 75, 0, 100)?,
+    let effort = |fields: &JsonVal| match fields.get("reasoning_effort") {
+        Some(JsonVal::Num(n)) => n.parse::<i32>().ok().filter(|v| (0..=100).contains(v)),
+        Some(v) => match v.as_str()? {
+            "none" => Some(0),
+            "minimal" | "low" => Some(50),
+            "medium" | "high" | "xhigh" => Some(75),
+            "max" => Some(100),
+            _ => None,
+        },
+        None => None,
+    };
+    let reasoning_effort = match effort(root) {
+        Some(v) => v,
+        // The field itself wins. In `chat_template_kwargs` a value that is not known does not count.
+        None => {
+            let default = root.get("chat_template_kwargs").and_then(effort).unwrap_or(75);
+            integer("reasoning_effort", default, 0, 100)?
+        }
     };
     let reasoning_effort = if thinking_allowed(root) && !thinking_disabled(root) { reasoning_effort } else { 0 };
     Ok(ffi::Ds41ReqParams {
@@ -11987,6 +11999,32 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             let root = parse_json(&format!(r#"{{"reasoning_effort":"{val}"}}"#)).unwrap();
             let p = parse_chat_req_params(&root, 610).unwrap();
             assert_eq!((p.reasoning_effort, p.thinking_mode), (exp_effort, exp_think), "val={val}");
+        }
+
+        // The same values in chat_template_kwargs. The field at the top level wins, and an unknown value counts only there.
+        for (fields, exp_effort) in [
+            (r#""chat_template_kwargs":{"reasoning_effort":"none"}"#, 0),
+            (r#""chat_template_kwargs":{"reasoning_effort":"low"}"#, 50),
+            (r#""chat_template_kwargs":{"reasoning_effort":"max"}"#, 100),
+            (r#""chat_template_kwargs":{"reasoning_effort":30}"#, 30),
+            (r#""chat_template_kwargs":{"reasoning_effort":0}"#, 0),
+            (r#""reasoning_effort":null,"chat_template_kwargs":{"reasoning_effort":"max"}"#, 100),
+            (r#""reasoning_effort":"low","chat_template_kwargs":{"reasoning_effort":"max"}"#, 50),
+            (r#""reasoning_effort":"max","chat_template_kwargs":{"reasoning_effort":"none"}"#, 100),
+            (r#""reasoning_effort":20,"chat_template_kwargs":{"reasoning_effort":"max"}"#, 20),
+            (r#""enable_thinking":false,"chat_template_kwargs":{"reasoning_effort":"max"}"#, 0),
+            (r#""chat_template_kwargs":{"thinking":false,"reasoning_effort":"max"}"#, 0),
+            (r#""chat_template_kwargs":{"reasoning_effort":"huge"}"#, 75),
+            (r#""chat_template_kwargs":{"reasoning_effort":101}"#, 75),
+            (r#""chat_template_kwargs":{"reasoning_effort":null}"#, 75),
+            (r#""chat_template_kwargs":{}"#, 75),
+        ] {
+            let p = parse_chat_req_params(&parse_json(&format!("{{{fields}}}")).unwrap(), 612).unwrap();
+            assert_eq!((p.reasoning_effort, p.thinking_mode), (exp_effort, u8::from(exp_effort > 0)), "{fields}");
+        }
+        for value in [r#""huge""#, "101", "-1", "1.5", "true"] {
+            let body = format!(r#"{{"reasoning_effort":{value},"chat_template_kwargs":{{"reasoning_effort":"low"}}}}"#);
+            assert!(parse_chat_req_params(&parse_json(&body).unwrap(), 613).is_err(), "{value}");
         }
 
         // Every way to turn thinking off, and fields that look like one but leave it on
