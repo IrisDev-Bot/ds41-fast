@@ -685,6 +685,20 @@ fail() { echo "FAIL $HOST_S: $*"; exit 1; }
 '"$REMOTE_LIB"'
 LOG="$RUN_DIR/rank$RANK.log"
 WD_TAG="ds41-fast-watchdog-rank$RANK"
+log_end() {
+  [ -f "$LOG" ] && [ ! -L "$LOG" ] || return 0
+  tail -c 2048 <"$LOG" | tail -n 5 | LC_ALL=C tr -cd "\11\12\40-\176" | tr "\n" "|"
+}
+exit_note() {
+  local lines
+  if [ "$PSTATE" = stale ] && [ "$PF_GEN" = "$GEN_ID" ]; then
+    lines="$(log_end)"
+    # Another launch rotates the log under the same name.
+    if [ -n "$lines" ] && read_pidfile "$PID_FILE" && [ "$PF_GEN" = "$GEN_ID" ]; then
+      printf " (%s)" "$lines"
+    fi
+  fi
+}
 avail_mib() { awk "/^MemAvailable:/{print int(\$2/1024)}" /proc/meminfo; }
 acquire_rank_lock() {
   command -v flock >/dev/null || fail "flock (util-linux) not installed"
@@ -1005,7 +1019,7 @@ RUN_ENV+=(${ENV_WORDS[@]+"${ENV_WORDS[@]}"})
 : >"$LOG" # the server appends like the watchdog does, or it would write over the WATCHDOG_KILL line
 setsid env -u DS41_CUDA_LIB_DIR -u DS41_VISION_PACK "${RUN_ENV[@]}" "$BIN" --lib "$LIB" --rank "$RANK" --world-size "$WORLD_SIZE" --pack "$PACK_DIR/rank$RANK.ds41" --max-slots "$MAX_SLOTS" ${NET_ARGS[@]+"${NET_ARGS[@]}"} ${EXTRA_TOK[@]+"${EXTRA_TOK[@]}"} ${EXTRA_VIS[@]+"${EXTRA_VIS[@]}"} ${EXTRA_GLP[@]+"${EXTRA_GLP[@]}"} "$@" >>"$LOG" 2>&1 </dev/null 9>&- &
 PID=$!
-START="$(proc_start "$PID")" || fail "rank $RANK exited immediately: $(tail -n 5 "$LOG" | tr "\n" "|")"
+START="$(proc_start "$PID")" || fail "rank $RANK exited immediately: $(log_end)"
 # Before anything can wait or fail: without this file the stop script would not find the server.
 write_pidfile "$PID_FILE" "$PID" "$START" "$GEN_ID" "$BIN" || { [ "$(proc_start "$PID" || true)" = "$START" ] && kill -KILL "$PID" 2>/dev/null; fail "cannot write $PID_FILE"; }
 end=$((SECONDS + 10)); ok=0
@@ -1017,7 +1031,7 @@ done
 if [ "$ok" != 1 ]; then
   [ "$(proc_start "$PID" || true)" = "$START" ] && kill -KILL "$PID" 2>/dev/null
   unlink_owned_pidfile "$PID_FILE" "$PID" "$START" "$GEN_ID" "$BIN"
-  fail "rank $RANK did not start (pid $PID): $(tail -n 5 "$LOG" | tr "\n" "|")"
+  fail "rank $RANK did not start (pid $PID): $(log_end)"
 fi
 setsid bash -c "$WD_BODY" "$WD_TAG" "$PID" "$START" "$FLOOR_MIB" "$LOG" >/dev/null 2>&1 </dev/null 9>&- &
 WPID=$!
@@ -1040,7 +1054,7 @@ echo "LAUNCHED rank=$RANK gen=$GEN_ID pid=$PID watchdog=$WPID log=$LOG"
 READY_SCRIPT='RUN_DIR_IN="$1"; RANK=0; GEN_ID="$2"; HTTP_HOST="$3"; PORT="$4"; MAXT="$5"
 '"$PRELUDE"'
 run_dir_ok || { echo DEAD; exit 0; }
-pid_state "$PID_FILE"; [ "$PSTATE" = running ] && [ "$PF_GEN" = "$GEN_ID" ] || { echo DEAD; exit 0; }
+pid_state "$PID_FILE"; [ "$PSTATE" = running ] && [ "$PF_GEN" = "$GEN_ID" ] || { echo "DEAD$(exit_note)"; exit 0; }
 curl -s -o /dev/null -w "%{http_code}\n" --max-time "$MAXT" "http://$HTTP_HOST:$PORT/health_generate" || echo 000
 '
 
@@ -1048,7 +1062,7 @@ ALIVE_SCRIPT='RUN_DIR_IN="$1"; RANK="$2"; GEN_ID="$3"
 '"$PRELUDE"'
 run_dir_ok || { echo "missing $RUN_DIR"; exit 1; }
 pid_state "$PID_FILE"
-if [ "$PSTATE" != running ]; then echo "ds41-serve exited; see $LOG"; exit 1; fi
+if [ "$PSTATE" != running ]; then echo "ds41-serve exited$(exit_note); see $LOG"; exit 1; fi
 if [ "$PF_GEN" != "$GEN_ID" ]; then echo "rank $RANK replaced by generation ${PF_GEN:-legacy} (expected $GEN_ID)"; exit 1; fi
 echo "OK MemAvailable=$(avail_mib) MiB"
 '
@@ -1184,7 +1198,10 @@ while :; do
   maxt=$(( left < 15 ? left : 15 ))
   code="$(remote "${HOSTS[0]}" "$READY_SCRIPT" "$DS41_RUN_DIR" "$LAUNCH_GEN_ID" "$HTTP_BIND_HOST" "$DS41_PORT" "$maxt" 2>/dev/null | tail -n 1)" || code="ssh-failed"
   [[ "$code" == 200 ]] && break
-  if [[ "$code" == DEAD ]]; then echo "$(rank_label 0): ds41-serve exited" >&2; rc=1; break; fi
+  if [[ "$code" == DEAD || "$code" == "DEAD "* ]]; then
+    echo "$(rank_label 0): ds41-serve exited${code#DEAD}" >&2
+    code=DEAD; rc=1; break
+  fi
   sleep 2
 done
 

@@ -553,6 +553,37 @@ class LauncherTests(unittest.TestCase):
             self.assertEqual(re.findall(r"^.*WARNING: .*memory.*$", result.stderr, re.M),
                              ["rank 1 (b): WARNING: free memory & more: 100 % 'reported' $HOME\\n"])
 
+    def test_exit_while_waiting_for_health(self):
+        # The launch replies, but the server has already gone by a later check.
+        fake = FAKE_SSH.replace('case "$script" in', r"""
+case "$script" in
+  *'GEN_ID="$3"; BIN_IN'*)
+    echo "999999999 123 ${OTHER:-$6}" >run/rank0.pid; echo server >>run/rank0.pid
+    echo "LAUNCHED rank=0 gen=$6 pid=11 watchdog=12 log=x" ;;
+  *'MAXT="$5"'*|*'echo "OK MemAvailable='*)
+    if [[ "$CHECK" = ready && "$script" != *'MAXT="$5"'* ]]; then echo OK
+    else bash "${@:2}" <<<"$script"; fi ;;
+""")
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work)
+            (path / "run").mkdir(mode=0o700)
+            (path / "run/rank0.log").write_text("old line\n" + "x" * 10000 + "\nlast error\x1b[0m\n")
+            (path / "fake").write_text(fake)
+            (path / "stat").write_text(STUBS["stat"])
+            (path / "stat").chmod(0o755)
+            env = {k: v for k, v in os.environ.items() if not k.startswith("DS41_")}
+            env.update(DS41_HOSTS="node0", DS41_RUN_DIR="run", DS41_SSH="bash fake", PATH=f"{path}:{env['PATH']}")
+            for check, other in (("alive", ""), ("ready", ""), ("alive", "older"), ("ready", "older")):
+                with self.subTest(check=check, other=other):
+                    result = subprocess.run(["bash", START], cwd=work, capture_output=True, text=True, timeout=15,
+                                            env={**env, "CHECK": check, "OTHER": other})
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("rolling back generation", result.stderr)
+                    self.assertEqual(result.stderr.count("last error"), int(not other), result.stderr[-500:])
+                    self.assertNotIn("old line", result.stderr)
+                    self.assertNotIn("\x1b", result.stderr)
+                    self.assertLess(len(result.stderr), 4096)
+
     def test_engram_exports_must_agree(self):
         good, other = "0x00000000000000aa ok(sha256)", "0x00000000000000bb ok(unchanged)"
         for states, passes in (([good, good, good], True), ([good, other, good], False),
