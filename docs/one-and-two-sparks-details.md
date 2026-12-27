@@ -155,6 +155,12 @@ One and two Sparks
 
 The kernel that waits for the SSD reads the copy orders once and puts them into GPU memory for all blocks of the copy, so that these do not read them from CPU memory one after the other. A copy uses 32 blocks. The copied bytes are the same.
 
+### Experts that stay where they were read
+
+One Spark · `DS41_TP1_ROTATE_SLOTS=8` · on
+
+Eight places per layer lie in memory that the SSD can write. A new expert stays where it was read, and an older one that is not needed moves out of its way while the GPU waits for the SSD. Over 30 prompts one chat went from 21.6 to 21.8&nbsp;tok/s (+0.9%, two starts each, same output). It needs compact expert files and no limit for locked memory (`ulimit -l`: `unlimited`). If something is missing, the start says so and experts are copied to their places as before. `0` switches it off.
+
 ### Early copies
 
 One Spark · `DS41_TP2_EARLY_PROMOTE=1` · on

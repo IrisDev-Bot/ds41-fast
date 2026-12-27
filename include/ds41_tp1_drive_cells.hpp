@@ -23,7 +23,7 @@ namespace ds41::tp2 {
 
 inline constexpr uint32_t kRotateSlotsMax = 16u;
 
-inline constexpr uint32_t kRotateSlotsDefault = 0u;
+inline constexpr uint32_t kRotateSlotsDefault = 8u; // one node, +0.9 % tokens per second
 
 inline uint32_t rotate_limit(const char* env, uint32_t limit) noexcept {
     uint32_t n = 0u;
@@ -34,7 +34,7 @@ inline uint32_t rotate_limit(const char* env, uint32_t limit) noexcept {
     return n;
 }
 
-// DS41_TP1_ROTATE_SLOTS: how many resident slots of each layer the drive can write. 0 and any other number of nodes than one: none.
+// DS41_TP1_ROTATE_SLOTS: how many resident slots of each layer the drive can write, 8 if unset. 0 and any other number of nodes than one: none.
 inline uint32_t rotate_slots_from_env(int world_size, const char* env) noexcept {
     if (world_size != 1) return 0u;
     if (env == nullptr || env[0] == '\0') return kRotateSlotsDefault;

@@ -548,7 +548,7 @@ std::vector<Row> table() {
         {"DS41_TP2_EARLY_PROMOTE", "1", kOn, {}, "include/ds41_tp2_split_moe.cuh", ": world_size == 1;"}, // off at two nodes
         {"DS41_TP2_PROMO_STREAM", "1", kOn, [] { return up_to_two_nodes([](int w) { return ds41::tp2_split_moe::promo_stream_on(true, w, std::getenv("DS41_TP2_PROMO_STREAM")); }); }},
         {"DS41_TP2_COLD_BESIDE", "1", kOn, [] { return up_to_two_nodes([](int w) { return ds41::tp2_split_moe::cold_beside_on(true, w, std::getenv("DS41_TP2_COLD_BESIDE")); }); }},
-        {"DS41_TP1_ROTATE_SLOTS", "0", kOptIn, [] {
+        {"DS41_TP1_ROTATE_SLOTS", "8", kOn, [] {
              // At one node only.
              const auto slots = [](int w) { return ds41::tp2::rotate_slots_from_env(w, std::getenv("DS41_TP1_ROTATE_SLOTS")); };
              return slots(2) != 0u || slots(4) != 0u ? std::string("other") : n(slots(1));

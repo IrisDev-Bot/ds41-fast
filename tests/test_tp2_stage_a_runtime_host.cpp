@@ -1251,7 +1251,7 @@ static void test_ewma_fault_propagation_and_arbiter() {
     REQ_CHECK(arb.kv_l2_writes_allowed());
 }
 
-// Finding 2: with DS41_TP1_ROTATE_SLOTS off or unset, the memory plan and page hold at the
+// With DS41_TP1_ROTATE_SLOTS=0, the memory plan and page hold at the
 // read-ahead refusal threshold must match the release on both 1 and 2 Sparks.
 static void test_rotation_off_read_ahead_threshold() {
     namespace sa  = ds41::runtime::tp2_stage_a;
@@ -1265,7 +1265,7 @@ static void test_rotation_off_read_ahead_threshold() {
 
     for (const int world : {1, 2}) {
         for (const char* env : {static_cast<const char*>(nullptr), "", "0"}) {
-            REQ_CHECK(tp2::rotate_slots_from_env(world, env) == 0u);
+            REQ_CHECK(tp2::rotate_slots_from_env(world, env) == (world == 1 && (!env || !env[0]) ? 8u : 0u)); // unset: on with one node
         }
         const uint64_t slot        = tp2::compact_slot_layout(world == 1 ? 2304u : 1152u).stride_bytes;
         const uint32_t avg_cap     = world == 1 ? 110u : 250u;
@@ -1319,7 +1319,7 @@ static void test_rotation_off_read_ahead_threshold() {
     std::printf("  rotation-off read-ahead threshold: 1 and 2 Sparks match release hold calculation\n");
 }
 
-// Finding 4: failed slab cleanup must quarantine without discarding handles, stop startup naming DS41_TP1_ROTATE_SLOTS,
+// Failed slab cleanup must quarantine without discarding handles, stop startup naming DS41_TP1_ROTATE_SLOTS,
 // and clean fallback must refresh MemAvailable before retrying.
 static void test_writable_slab_fallback_and_cleanup() {
     namespace sa  = ds41::runtime::tp2_stage_a;

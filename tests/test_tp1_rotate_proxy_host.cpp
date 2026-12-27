@@ -1148,7 +1148,7 @@ void test_stream_and_switch() {
     renew_stream_slots(table, 3u, 4u, now);
     CHECK(differ() == std::vector<size_t>{2u * (3u + 2u) + 1u} && now[11].ptr == homes.data() + 11u * bytes && now[11].buf_index == 9u);
 
-    CHECK(rotate_slots_from_env(1, nullptr) == 0u && rotate_slots_from_env(1, "") == 0u && rotate_slots_from_env(1, "0") == 0u);
+    CHECK(rotate_slots_from_env(1, nullptr) == 8u && rotate_slots_from_env(1, "") == 8u && rotate_slots_from_env(1, "0") == 0u);
     CHECK(rotate_slots_from_env(1, "8") == 8u && rotate_slots_from_env(1, "99") == kRotateSlotsMax && rotate_slots_from_env(1, "-3") == 0u);
     CHECK(rotate_slots_from_env(1, "8x") == 0u && rotate_slots_from_env(1, " 8") == 0u);
     CHECK(rotate_slots_from_env(1, "1000000000000000000000000") == kRotateSlotsMax);
