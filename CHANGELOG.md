@@ -64,6 +64,8 @@ Each change was measured alone, so do not add them up. All are on by default. [T
 
 ### Fixed (v0.20.0)
 
+- **Spaces and new lines at both ends of an answer** arrive now. Before, the server cut them, so pasted code lost the indentation of its first line.
+- **Many large requests with new pictures at once:** waiting requests no longer keep a second copy of their pictures and have a common memory limit. Above it a request gets HTTP 503 or 529 and can be sent again. Before, 80 requests with 15&nbsp;MiB each could take more than 4&nbsp;GiB on the first Spark.
 - **Two to four Sparks, a short pause of the network** could stop the engine. The network card now keeps trying several times longer. Since v0.6.0.
 - **Three Sparks, long pauses with `DS41_PEERS` on Wi-Fi:** running chats no longer wait for that network when a conversation leaves the memory, the context memory grows or a picture is shared. With four long prompts 7 of 8 rounds had a pause above 1.6&nbsp;s, now none ([table](docs/tp3.md#control-traffic-over-the-cables)).
 - **Three and four Sparks, a long prompt that never started:** from about 17,000 tokens on (25,000 on three) it could wait without end while short prompts kept coming next to running answers. Now at most three rounds of short prompts go first. In v0.12.0 to v0.19.0, on three Sparks since v0.16.0.
