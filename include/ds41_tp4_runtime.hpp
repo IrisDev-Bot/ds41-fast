@@ -413,12 +413,15 @@ struct AutoSlotBudget {
 
     // The layers outside the display carve-out stay within the RAM budget. Which layers fit into the carve-out
     // depends on their caps, so each total is planned on its own: a smaller one can need more RAM.
-    bool fits(uint32_t total, ds41::tp2_budget::CapProfile profile) const noexcept {
+    bool fits(uint32_t total, ds41::tp2_budget::CapProfile profile, uint32_t slots_outside = 0u) const noexcept {
         std::array<uint32_t, ds41::tp2::kNumLayers> caps{};
         uint32_t mn = 0u;
         uint32_t mx = 0u;
-        return compute_stage_a_layer_caps_for_total(total, caps, mn, mx, min_layer_cap, profile) &&
-               total <= max_total(plan_carveout_resident_bytes(caps, slot_bytes, carveout_remaining_bytes));
+        if (!compute_stage_a_layer_caps_for_total(total, caps, mn, mx, min_layer_cap, profile)) return false;
+        if (ds41::tp2::rotate_slots_fit(slots_outside, mn)) { // else the server runs without them
+            for (uint32_t& c : caps) c -= slots_outside;
+        }
+        return total <= max_total(plan_carveout_resident_bytes(caps, slot_bytes, carveout_remaining_bytes));
     }
 };
 static_assert(sizeof(AutoSlotBudget) == 6u * sizeof(uint64_t) + 2u * sizeof(uint32_t));
@@ -433,14 +436,15 @@ inline uint32_t solve_auto_total_slots(
     uint32_t min_layer_cap,
     uint32_t fallback_avg_cap,
     ds41::tp2_budget::CapProfile profile = ds41::tp2_budget::CapProfile::Entropy,
-    uint64_t target_headroom_mib = kDefaultAutoHeadroomMiB
+    uint64_t target_headroom_mib = kDefaultAutoHeadroomMiB,
+    uint32_t slots_outside = 0u
 ) noexcept {
     const AutoSlotBudget b{avail_mib, min_free_ram_mib, aux_bytes, carveout_remaining_bytes, slot_bytes,
                            target_headroom_mib, min_layer_cap, fallback_avg_cap};
     const uint32_t ram_only = b.max_total(0ULL);
     if (avail_mib == 0ULL) return ram_only;
     for (uint32_t total = b.max_total(carveout_remaining_bytes); total > ram_only; --total) {
-        if (b.fits(total, profile)) return total;
+        if (b.fits(total, profile, slots_outside)) return total;
     }
     return ram_only;
 }
@@ -451,28 +455,29 @@ inline uint32_t solve_auto_total_slots(
 inline uint32_t solve_common_auto_total_slots(
     const AutoSlotBudget* ranks,
     int world_size,
-    ds41::tp2_budget::CapProfile profile = ds41::tp2_budget::CapProfile::Entropy
+    ds41::tp2_budget::CapProfile profile = ds41::tp2_budget::CapProfile::Entropy,
+    uint32_t slots_outside = 0u
 ) noexcept {
+    // Rotation is local to one rank. Keep the two-rank budget message unchanged.
+    if (world_size != 1) slots_outside = 0u;
     uint32_t total    = std::numeric_limits<uint32_t>::max();
     uint32_t ram_only = total;
     for (int r = 0; r < world_size; ++r) {
         const AutoSlotBudget& b = ranks[r];
         total = std::min(total, solve_auto_total_slots(
             b.avail_mib, b.min_free_ram_mib, b.aux_bytes, b.carveout_remaining_bytes, b.slot_bytes,
-            b.min_layer_cap, b.fallback_avg_cap, profile, b.target_headroom_mib));
+            b.min_layer_cap, b.fallback_avg_cap, profile, b.target_headroom_mib, slots_outside));
         ram_only = std::min(ram_only, b.max_total(0ULL));
     }
     while (total > ram_only && !std::all_of(ranks, ranks + world_size, [&](const AutoSlotBudget& b) noexcept {
-               return b.fits(total, profile);
+               return b.fits(total, profile, slots_outside);
            })) {
         --total;
     }
     return total;
 }
 
-// `later_bytes`: what the start is known to take after the experts. `advice_headroom_mib`: what the automatic plan leaves
-// (auto_headroom_mib()). A start that is refused is told a setting that leaves as much, because it takes more than the known
-// part. That reserve belongs to the usual engine floor, a higher floor comes on top.
+// `later_bytes`: what the start is known to take after the experts. `advice_headroom_mib`: reserve at the usual floor.
 inline bool check_tp2_mem_budget(
     uint64_t avail_mib,
     uint64_t min_free_ram_mib,
@@ -817,6 +822,7 @@ inline bool preload_residency_from_expb(
     ccfg.prefill_chunk_m         = prefill_chunk_m;
     ccfg.world_size              = expb_idx.hdr.world_size;
     ccfg.expert_slot_bytes       = backing.resident_slot_stride(); // part of the cross-rank startup digest
+    ccfg.writable_slots          = backing.writable_slots();
     set_staging_agreement(ccfg, backing);
     ccfg.boot_meta_digest        = compute_expb_boot_meta_digest(expb_idx);
 
@@ -835,7 +841,7 @@ inline bool preload_residency_from_expb(
             const uint32_t batch = std::min<uint32_t>(max_batch, cap - s);
             for (uint32_t i = 0u; i < batch; ++i) {
                 const uint32_t slot = s + i;
-                const uint16_t eid  = expb_idx.eid_of_disk_slot[l][slot];
+                const uint16_t eid  = expb_idx.eid_of_disk_slot[l][ds41::tp2::boot_rank_of_slot(slot, cap, ccfg.writable_slots)];
                 uint8_t* read_dst   = read_dst_fn(l, slot, i);
                 uint8_t* res_dst    = backing.resident_slot_ptr(l, slot);
                 if (!read_dst || !res_dst || eid >= ds41::tp2::kNumExperts) {
@@ -854,7 +860,7 @@ inline bool preload_residency_from_expb(
             }
             for (uint32_t i = 0u; i < batch; ++i) {
                 const uint32_t slot = s + i;
-                const uint16_t eid  = expb_idx.eid_of_disk_slot[l][slot];
+                const uint16_t eid  = expb_idx.eid_of_disk_slot[l][ds41::tp2::boot_rank_of_slot(slot, cap, ccfg.writable_slots)];
                 uint8_t* res_dst    = backing.resident_slot_ptr(l, slot);
                 if (!ds41::tp2::write_resident_slot(
                         res_dst, static_cast<const uint8_t*>(ops[i].dst), slot_bytes, commit_slot_fn)) {
@@ -899,14 +905,21 @@ inline bool preload_mode_a_residency_from_expb(
         return false;
     }
     const uint32_t max_batch = std::min<uint32_t>(backing.demand_staging_slots, 16u);
+    // DS41_TP1_ROTATE_SLOTS: a slot that the drive can write is read in place. If a ring does not know that memory, it is a slot as
+    // the others, and `copy_to_resident` has to reach it, too.
+    const uint32_t in_place = backing.cells != nullptr && backing.cells->may_swap() ? backing.writable_slots() : 0u;
     return preload_residency_from_expb(
         expb_idx, layer_caps, prefill_chunk_m,
         ds41::tp2::PoolBackingMode::HybridCudaMallocHostNuma, max_batch,
         uring, backing, split_table, cache_dir, out_residency_digest_u64,
-        [&](uint32_t, uint32_t, uint32_t i) noexcept { return backing.demand_staging_ptr(i); },
-        [&](uint32_t, uint32_t, uint32_t) noexcept { return backing.demand_staging_buf_idx; },
+        [&](uint32_t l, uint32_t slot, uint32_t i) noexcept {
+            return slot < in_place ? backing.resident_slot_ptr(l, slot) : backing.demand_staging_ptr(i);
+        },
+        [&](uint32_t l, uint32_t slot, uint32_t i) noexcept {
+            return slot < in_place ? backing.cells->home(l, slot).buf : backing.demand_staging_buf(i);
+        },
         [&](uint8_t* res_dst, const uint8_t* stg_src, size_t bytes) {
-            return copy_to_resident(res_dst, stg_src, bytes);
+            return res_dst == stg_src || copy_to_resident(res_dst, stg_src, bytes);
         },
         err_out, eviction);
 }
@@ -5731,6 +5744,7 @@ private:
         return w;
     }
     bool resolve_tp2_compact_slots(bool is_mode_a, bool& out_compact, uint32_t& out_loan, bool& out_large_banks, std::string* err_out);
+    bool alloc_writable_slabs(uint32_t slots_per_layer, uint64_t slot_bytes);
     void destroy_nvme_offload(bool preserve_gpu_bufs) noexcept;
     bool init_tp2_display_carveout(int cuda_device) noexcept;
     // Latches an NVMe fault for the GPU and stops the transport, so that the peer rank fails too instead of waiting.
@@ -6020,6 +6034,8 @@ private:
     bool                       offload_doorbell_first_ran_ = false; // a pass has taken it, and the log says so
     ds41::cold_shield::Config  cold_shield_cfg_{};    // DS41_TP2_COLD_SHIELD*, off without the offload
     ds41::tp2::Tp2HostNumaSlab tp2_probation_slab_{}; // W13 bytes read ahead for the next layer
+    std::vector<ds41::tp2::Tp2HostNumaSlab> tp2_writable_slabs_; // DS41_TP1_ROTATE_SLOTS
+    ds41::tp2::DriveCells      tp2_drive_cells_{};
     ds41::tp2::Tp2ExpertCacheDir         tp2_cache_dir_{};
     ds41::tp2::NvmeArbiter               tp2_arbiter_{};
     ds41::tp2::Tp2NvmeUringEngine        tp2_uring_{};

@@ -1054,6 +1054,13 @@ TP2_HOST_BINS := \
 	$(BUILD)/test_tp2_prefill_waves_host \
 	$(BUILD)/test_tp2_prefill_stream_host \
 	$(BUILD)/test_tp2_expert_cache_host \
+	$(BUILD)/test_tp1_rotate_model_host \
+	$(BUILD)/test_tp1_rotate_model_211_host \
+	$(BUILD)/test_tp1_rotate_model_122_host \
+	$(BUILD)/test_tp1_rotate_model_222_host \
+	$(BUILD)/test_block_judge_host \
+	$(BUILD)/test_tp1_drive_cells_host \
+	$(BUILD)/test_tp1_rotate_proxy_host \
 	$(BUILD)/test_tp2_dynamic_k_host
 
 # Next-layer expert predictor, for both offload worlds. In the W=1 suite, where the predictor is on by default.
@@ -1147,6 +1154,25 @@ $(BUILD)/test_tp2_prefill_stream_host: tests/test_tp2_prefill_stream_host.cpp $(
 $(BUILD)/test_tp2_prefill_waves_host: tests/test_tp2_prefill_waves_host.cpp $(BUILD)/host/src/tp2_expert_offload.o include/ds41_tp2_one_w2.hpp include/ds41_prefill_w2_direct_mr_plan.hpp include/ds41_tp2_prefill_tma.hpp include/ds41_tp2_compact_slot.hpp include/ds41_prefill_w1w3_tiled.cuh include/ds41_tp2_prefill_wave_lm.cuh include/ds41_tp2_prefill_stream.hpp include/ds41_tp2_nvme_proxy.hpp include/ds41_tp2_expert_cache.hpp include/ds41_tp2_split_moe.cuh include/ds41_tp2_doorbell_abi.hpp include/ds41_prefix_resume.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread $< $(BUILD)/host/src/tp2_expert_offload.o -o $@
 
+$(BUILD)/test_tp1_rotate_model_host: tests/test_tp1_rotate_model_host.cpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+# The same model with more drive-writable slots, normal slots and read-ahead positions per layer.
+$(BUILD)/test_tp1_rotate_model_211_host: MODEL_SIZE = -DMODEL_D=2 -DMODEL_C=1 -DMODEL_A=1
+$(BUILD)/test_tp1_rotate_model_122_host: MODEL_SIZE = -DMODEL_D=1 -DMODEL_C=2 -DMODEL_A=2
+$(BUILD)/test_tp1_rotate_model_222_host: MODEL_SIZE = -DMODEL_D=2 -DMODEL_C=2 -DMODEL_A=2
+$(BUILD)/test_tp1_rotate_model_211_host $(BUILD)/test_tp1_rotate_model_122_host $(BUILD)/test_tp1_rotate_model_222_host: tests/test_tp1_rotate_model_host.cpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) $(MODEL_SIZE) $< -o $@
+
+$(BUILD)/test_tp1_rotate_proxy_host: tests/test_tp1_rotate_proxy_host.cpp tests/tp2_sim_pool.hpp $(BUILD)/host/src/tp2_expert_offload.o include/ds41_tp2_compact_slot.hpp include/ds41_tp2_experts_format.hpp include/ds41_tp1_drive_cells.hpp include/ds41_tp2_nvme_proxy.hpp include/ds41_tp2_cross_layer_lookahead.hpp include/ds41_tp2_nvme_uring.hpp include/ds41_nvme_router_pred.hpp include/ds41_tp2_split_moe.cuh include/ds41_tp4_runtime.hpp include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) -pthread $< $(BUILD)/host/src/tp2_expert_offload.o -o $@
+
+$(BUILD)/test_tp1_drive_cells_host: tests/test_tp1_drive_cells_host.cpp include/ds41_tp1_drive_cells.hpp include/ds41_tp2_expert_cache.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) -I. $< -o $@
+
+$(BUILD)/test_block_judge_host: tests/test_block_judge_host.cpp tests/block_judge.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) -I. $< -o $@
+
 $(BUILD)/test_tp2_expert_cache_host: tests/test_tp2_expert_cache_host.cpp include/ds41_tp2_expert_cache.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
@@ -1236,6 +1262,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_superbatch_host $(BUILD)/test_dspark
 	./$(BUILD)/test_conc_unify_host
 	python3 -B tests/test_doc_links_host.py
 	sh tests/no_dev_switches.sh
+	bash tests/test_drive_memlock.sh
 	./$(BUILD)/test_tp_layout_host
 	@for bin in $(TP1_HOST_BINS) $(TP2_HOST_BINS); do echo "==> $$bin"; "$$bin" || exit 1; done
 	./$(BUILD)/test_ring3_host
@@ -2208,6 +2235,15 @@ $(BUILD)/test_mhc_sharded_gpu: tests/test_mhc_sharded_gpu.cu tests/mhc_gpu_fixtu
 .PHONY: test-mhc-sharded-gpu
 test-mhc-sharded-gpu: $(BUILD)/test_mhc_sharded_gpu
 	./$<
+
+# The drive writes over blocks that the GPU wrote before (DS41_TP1_ROTATE_SLOTS). One Spark with the experts file of one rank,
+# which is only read, 11 GB of free memory, no model. DRIVE_OVER_GPU_ARGS="--seconds 240".
+.PHONY: test-drive-over-gpu-write-gpu
+$(BUILD)/test_drive_over_gpu_write_gpu: tests/test_drive_over_gpu_write_gpu.cu tests/block_judge.hpp $(BUILD)/tp2_expert_offload.o $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $< $(BUILD)/tp2_expert_offload.o -lcuda -lpthread -ldl -o $@
+
+test-drive-over-gpu-write-gpu: $(BUILD)/test_drive_over_gpu_write_gpu
+	./$(BUILD)/test_drive_over_gpu_write_gpu $(DRIVE_OVER_GPU_ARGS)
 
 .PHONY: test-early-work-gpu
 $(BUILD)/test_early_work_gpu: tests/test_early_work_gpu.cu $(BUILD)/ds41_tp4_runtime.o $(BUILD)/ds41_page_kinds.o $(BUILD)/tp2_expert_offload.o $(LIB_CUDA_HDRS) | $(BUILD)

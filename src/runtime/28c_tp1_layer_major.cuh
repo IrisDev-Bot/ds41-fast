@@ -222,10 +222,10 @@ struct Ds41Tp4Runtime::Tp1LmOps {
             const auto at = [&](auto*& ptr, ds41::tp1_lm::Buffer b) {
                 const auto& p = loan.at[static_cast<size_t>(s)][static_cast<size_t>(b)];
                 if (p.layer < 0) return; // stays the one of the runtime
-                const auto l = static_cast<size_t>(p.layer);
-                const uint64_t first = rt.tp2_cache_dir_.layer(static_cast<uint32_t>(p.layer)).base_cap(); // without the loan
+                const auto l = static_cast<uint32_t>(p.layer);
+                const uint32_t first = rt.tp2_cache_dir_.layer(l).base_cap(); // without the loan
                 ptr = reinterpret_cast<std::remove_reference_t<decltype(ptr)>>(
-                    rt.tp2_resident_cuda_ptrs_[l] + first * rt.tp2_pool_backing_.resident_slot_stride() + p.offset);
+                    rt.tp2_pool_backing_.fixed_slot_address(l, first) + p.offset);
             };
             Tp1LmFrame& f = frames[static_cast<size_t>(s)];
             f.h4_b   = rt.d_h4_b_;

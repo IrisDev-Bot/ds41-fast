@@ -4594,30 +4594,7 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
             };
 
             // Quiesce any trailing decode doorbell & GPU staging release before touching prefill banks.
-            if (!tp2_finish_broken_pass(err_out)) return fail_tp2_lm();
-            {
-                const uint64_t req_s = tp2_doorbell_host_->load_req_seq_acquire();
-                const uint64_t t0_ns = ds41::tp2::steady_now_ns();
-                while (tp2_doorbell_host_->load_done_seq_acquire() < req_s) {
-                    if (nvme_offload_is_faulted()) { poison_nvme_offload(); return fail_tp2_lm(); }
-                    if (ds41::tp2::steady_now_ns() - t0_ns > 5000000000ULL) {
-                        if (tp2_gpu_fault_host_) __atomic_fetch_or(tp2_gpu_fault_host_, ds41::tp2::kTp2FaultTimeout, __ATOMIC_RELEASE);
-                        poison_nvme_offload();
-                        return fail_tp2_lm();
-                    }
-                    ds41::tp2::cpu_relax();
-                }
-                const uint64_t ptgt = ds41::tp2::abi_host_load_acquire_u64(&tp2_doorbell_host_->out_promo_seq);
-                while (tp2_doorbell_host_->load_promo_done_seq_acquire() < ptgt) {
-                    if (nvme_offload_is_faulted()) { poison_nvme_offload(); return fail_tp2_lm(); }
-                    if (ds41::tp2::steady_now_ns() - t0_ns > 5000000000ULL) {
-                        if (tp2_gpu_fault_host_) __atomic_fetch_or(tp2_gpu_fault_host_, ds41::tp2::kTp2FaultTimeout, __ATOMIC_RELEASE);
-                        poison_nvme_offload();
-                        return fail_tp2_lm();
-                    }
-                    ds41::tp2::cpu_relax();
-                }
-            }
+            if (!tp2_quiesce_decode(err_out)) return fail_tp2_lm();
 
             tp2_begin_seed_chunk(slot_ids, positions, M_pair);
 
