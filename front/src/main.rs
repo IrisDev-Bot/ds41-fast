@@ -962,7 +962,7 @@ fn parse_image_block_to_prepared(item: &JsonVal, request: &vision::Preparing) ->
                         .ok_or_else(|| "base64 image source missing 'media_type'".to_string())?;
                     if !vision::is_supported_media_type(media_type) {
                         return Err(format!(
-                            "unsupported image media_type '{media_type}' (expected image/png or image/jpeg)"
+                            "unsupported image media_type '{media_type}' (expected image/png, image/jpeg, image/jpg or image/webp)"
                         ));
                     }
                     source
@@ -991,7 +991,7 @@ fn add_image(
     request: &vision::Preparing,
     prepare: impl FnOnce() -> Result<vision::PreparedImage, String>,
 ) -> Result<encoding1214::ContentBlock, String> {
-    // Reject BEFORE base64 decoding / C stb_image when vision is disabled (--no-vision).
+    // Reject before decoding when vision is disabled.
     if !vision_enabled {
         return Err("vision is disabled; restart without --no-vision".to_string());
     }
@@ -8763,6 +8763,9 @@ fn peer_closed(stream: &TcpStream) -> bool {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() == 2 && args[1] == "--decode-webp" {
+        vision::webp::worker();
+    }
     let cli = match parse_cli_args(&args) {
         Ok(c) => c,
         Err(err) => {

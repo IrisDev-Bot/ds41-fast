@@ -531,6 +531,45 @@ fn engine_failure_mid_stream_ends_with_response_failed() {
 }
 
 #[test]
+fn webp_on_every_image_route() {
+    use crate::vision::webp::tests::{available, ANIMATION, LOSSLESS, PNG};
+    let check = |file: &[u8], label: &str, status: &str, detail: &str| {
+        let b = Backend::new(&[("ok</think>yes", 1); 3]);
+        let data = crate::tests::to_base64(file);
+        let url = format!("data:{label};base64,{data}");
+        let chat = format!(r#"{{"messages":[{{"role":"user","content":[{{"type":"image_url","image_url":{{"url":"{url}"}}}}]}}]}}"#);
+        let messages = format!(r#"{{"max_tokens":8,"messages":[{{"role":"user","content":[{{"type":"image","source":{{"type":"base64","media_type":"{label}","data":"{data}"}}}}]}}]}}"#);
+        let responses = format!(r#"{{"input":[{{"role":"user","content":[{{"type":"input_image","image_url":"{url}"}}]}}]}}"#);
+        let send = |path: &str, body: &str| {
+            let req = format!("POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n{body}");
+            crate::handle_http_with_backend(&b, tokenizer(), false, &req, &|| false)
+        };
+        for reply in [
+            send("/v1/chat/completions", &chat),
+            send("/v1/messages", &messages),
+            send("/v1/messages/count_tokens", &messages),
+            http(&b, &new_store(), "POST", ROUTE, &responses),
+        ] {
+            assert!(reply.starts_with(status) && reply.contains(detail), "{reply}");
+        }
+        if status.ends_with("200") {
+            assert_eq!(*b.images.lock().unwrap(), [1, 1, 1]);
+        }
+    };
+    // The label must be allowed. The bytes choose the decoder.
+    check(PNG, "image/webp", "HTTP/1.1 200", "");
+    check(PNG, "image/gif", "HTTP/1.1 400", "image/webp");
+    check(ANIMATION, "image/webp", "HTTP/1.1 400", "animated WebP");
+    check(&LOSSLESS[..30], "image/webp", "HTTP/1.1 400", "truncated WebP");
+    if available() {
+        check(LOSSLESS, "image/webp", "HTTP/1.1 200", "");
+        check(LOSSLESS, "image/png", "HTTP/1.1 200", "");
+    } else {
+        check(LOSSLESS, "image/webp", "HTTP/1.1 400", "libwebp7");
+    }
+}
+
+#[test]
 fn images_in_history_and_tool_outputs_render_like_a_full_resend() {
     const PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
     let b = Backend::new(&[(CALLS, 1), ("k</think>a dot", 1), ("k</think>a dot", 1)]);
