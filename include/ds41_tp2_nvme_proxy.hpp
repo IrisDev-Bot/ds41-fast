@@ -434,6 +434,18 @@ public:
         la_bytes_   = static_cast<uint32_t>(blob_form_.valid() ? blob_form_.w13_block_bytes : backing_.slot_bytes);
         la_whole_   = cfg_.lookahead_whole && la_bytes_ < backing_.slot_bytes;
 
+        // A bitmap names each expert at most once. Overflow reads still need a destination.
+        const uint32_t max_reads = backing_.mode == PoolBackingMode::HybridCudaMallocHostNuma
+            ? static_cast<uint32_t>(std::min<uint64_t>(kNumExperts,
+                  uint64_t{backing_.demand_staging_slots} + backing_.overflow_staging_total_slots)) : kNumExperts;
+        if (!engine_->reserve_decode(backing_.slot_bytes, max_reads)) return false;
+        demand_.hot_eids.reserve(kNumExperts);
+        demand_.hot_slots.reserve(kNumExperts);
+        demand_.cold_eids.reserve(kNumExperts);
+        demand_.admissions.reserve(kNumExperts);
+        demand_ops_.reserve(max_reads);
+        la_results_.reserve(kReadAheadLane);
+
         probation_.assign(lookahead_enabled_ ? backing_.probation_slots : 0u, ProbationEntry{});
         probation_tick_  = 0ULL;
         set_lookahead_plan_locked(LookaheadPlan{});
@@ -481,7 +493,31 @@ public:
         last_seq_.store(doorbell_->load_done_seq_acquire(), std::memory_order_release);
         last_pf_seq_ = abi_host_load_acquire_u64(&doorbell_->prefetch_seq);
         running_.store(true, std::memory_order_release);
-        worker_ = std::thread([this]() { proxy_loop(); });
+        worker_ = std::thread([this]() {
+            try {
+                proxy_loop();
+            } catch (...) {
+                // Nothing may be served again. Cancel DMA before waking either wait.
+                // A producer can be halfway through posting a request when we fail.
+                std::unique_lock<std::mutex> lk(io_mu_);
+                engine_->force_fault(NvmeFaultCode::Aborted);
+                latch_proxy_fault_locked(engine_->last_fault_code());
+                if (demand_.active) {
+                    const uint32_t layer = demand_.layer;
+                    if (split_table_) split_table_->clear_layer_cold_staging(layer);
+                    if (slot_table_) {
+                        for (const auto& a : demand_.admissions) slot_table_->clear_entry(layer, a.expert_id);
+                    }
+                    cache_->abort_reservation_invalidate_victims(demand_);
+                }
+                lk.unlock();
+                do {
+                    const uint64_t req = doorbell_->load_req_seq_acquire();
+                    if (req > doorbell_->load_done_seq_acquire()) publish_done_seq_locked(req);
+                    std::this_thread::sleep_for(std::chrono::microseconds(100));
+                } while (!stop_flag_.load(std::memory_order_acquire));
+            }
+        });
         return true;
     }
 
@@ -1495,7 +1531,7 @@ private:
             }
         }
 
-        LayerReservation res{};
+        LayerReservation& res = demand_;
         const bool res_ok = cache_->reserve_decode_bitmap(layer, active_bm, res, admit_cold);
         if (!res_ok) {
             const NvmeFaultCode fc = res.needs_scratch_subpass ? NvmeFaultCode::OverCap : NvmeFaultCode::Aborted;
@@ -1564,12 +1600,14 @@ private:
 
         // Allocate staging / destination slots FIRST (waiting on `promo_done_seq` before
         // reusing any staging or overflow slot so DMA never overwrites an in-flight expert!).
-        std::vector<ExpertReadOp> nvme_ops;
-        nvme_ops.reserve(nm);
-        std::vector<uint8_t*> dst_ptrs(nm, nullptr); // slot references
-        std::vector<uint16_t> dst_buf_idxs(nm, backing_.demand_staging_buf_idx);
-        std::vector<int16_t>  st_slots(nm, -1);
-        std::vector<int32_t>  pb_slots(nm, -1); // probation slot whose bytes serve this miss
+        auto& nvme_ops = demand_ops_;
+        nvme_ops.clear();
+        std::array<uint8_t*, kNumExperts> dst_ptrs;
+        std::array<uint16_t, kNumExperts> dst_buf_idxs;
+        std::array<int16_t, kNumExperts>  st_slots;
+        std::array<int32_t, kNumExperts>  pb_slots;
+        std::fill_n(st_slots.begin(), nm, int16_t{-1});
+        std::fill_n(dst_buf_idxs.begin(), nm, backing_.demand_staging_buf_idx);
         uint32_t              tmp_cursor    = staging_cursor_;
         uint32_t              n_staged      = 0u;
         bool                  used_overflow = false;
@@ -1751,35 +1789,32 @@ private:
         // DS41_OFFLOAD_READ_AHEAD_TAIL: the guesses for the next layer go out behind the last bytes of this read. The
         // history has all it needs by then, and a hint of the GPU mostly is there: it follows this same request.
         bool planned = false;
+        auto tail = [&](Tp2NvmeUringEngine::TailLane& lane) {
+            if (!planned) {
+                planned = true;
+                plan_from_history_locked(layer, active_bm, res.cold_eids);
+            }
+            (void)pump_lookahead_locked(req_seq, &lane);
+        };
+        // Both callbacks run synchronously. A reference fits in std::function without a heap allocation.
         std::function<void(Tp2NvmeUringEngine::TailLane&)> read_ahead_at_tail;
-        if (lookahead_enabled_ && cfg_.lookahead_tail) {
-            read_ahead_at_tail = [&](Tp2NvmeUringEngine::TailLane& lane) {
-                if (!planned) {
-                    planned = true;
-                    plan_from_history_locked(layer, active_bm, res.cold_eids);
-                }
-                (void)pump_lookahead_locked(req_seq, &lane);
-            };
-        }
+        if (lookahead_enabled_ && cfg_.lookahead_tail) read_ahead_at_tail = std::ref(tail);
 
         bool w13_published = false;
         if (!nvme_ops.empty()) {
             const uint64_t io_t0 = steady_now_ns();
             uint64_t w13_ns = 0ULL;
             if (role_major_) {
+                auto ready = [&]() noexcept {
+                    // After all W13 completions and the DMA fence. W2 may still be in flight.
+                    w13_ns = steady_now_ns() - io_t0;
+                    publish_cold_ptrs_for_w13();
+                    publish_w13_done_seq_locked(req_seq);
+                    w13_published = true;
+                    ++stats_.w13_early_wakeups;
+                };
                 io_ok = engine_->read_experts_role_major_sync(
-                    nvme_ops.data(),
-                    static_cast<uint32_t>(nvme_ops.size()),
-                    [&]() noexcept {
-                        // All Role-0 W13 CQEs complete & fenced with `dmb osh`!
-                        // Publish cold pointers & release `w13_done_seq` IMMEDIATELY so GPU
-                        // overlaps Cold W13+SwiGLU with Role-1 W2 NVMe DMA!
-                        w13_ns = steady_now_ns() - io_t0;
-                        publish_cold_ptrs_for_w13();
-                        publish_w13_done_seq_locked(req_seq);
-                        w13_published = true;
-                        ++stats_.w13_early_wakeups;
-                    },
+                    nvme_ops.data(), static_cast<uint32_t>(nvme_ops.size()), std::ref(ready),
                     static_cast<uint32_t>(blob_form_.w13_block_bytes),
                     static_cast<uint32_t>(blob_form_.w2_block_bytes),
                     read_ahead_at_tail);
@@ -1990,6 +2025,8 @@ private:
     bool                  copies_may_wait_ = false; // a request came from a pass that may hold copies back
 
     uint32_t                    staging_cursor_ = 0u;
+    LayerReservation            demand_;
+    std::vector<ExpertReadOp>    demand_ops_;
     std::vector<uint64_t>       staging_slot_seq_;
     uint64_t                    last_promo_seq_      = 0ULL;
     uint64_t                    overflow_in_use_seq_ = 0ULL;

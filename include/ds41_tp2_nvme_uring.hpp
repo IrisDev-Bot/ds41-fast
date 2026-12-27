@@ -1162,25 +1162,39 @@ inline bool plan_expert_read_sqes(
 
 // Cuts the end of the last reads into single commands, until there are `commands` of them.
 inline void split_read_tail(std::vector<UringReadSqe>& sqes, uint32_t commands) {
-    std::vector<UringReadSqe> tail; // last command first
-    while (!sqes.empty() && tail.size() < commands) {
-        UringReadSqe& s = sqes.back();
-        const uint32_t cut = (s.len - 1u) / kMdtsBytes * kMdtsBytes; // the kernel cuts it there too
+    // Count the extra entries, then expand from the end. No temporary vector in a read.
+    const size_t end = sqes.size();
+    size_t first = end, extra = 0u;
+    uint32_t prefix = 0u;
+    while (first && commands) {
+        const uint32_t n = 1u + (sqes[--first].len - 1u) / kMdtsBytes;
+        const uint32_t take = std::min(n, commands);
+        prefix = (n - take) * kMdtsBytes;
+        extra += std::min(take, n - 1u);
+        commands -= take;
+    }
+    if (!extra) return;
+    size_t out = end + extra;
+    sqes.resize(out);
+    for (size_t i = end; i > first;) {
+        UringReadSqe s = sqes[--i];
         const uint32_t gen = user_data_gen(s.user_data);
-        UringReadSqe last  = s;
-        last.file_offset += cut;
-        last.dst          = static_cast<uint8_t*>(s.dst) + cut;
-        last.len          = s.len - cut;
-        last.user_data    = encode_user_data(gen, last.len);
-        tail.push_back(last);
-        if (cut == 0u) {
-            sqes.pop_back();
-        } else {
-            s.len       = cut;
-            s.user_data = encode_user_data(gen, cut);
+        const uint32_t left = (i == first) ? prefix : 0u;
+        while (s.len > left) {
+            const uint32_t cut = (s.len - 1u) / kMdtsBytes * kMdtsBytes;
+            UringReadSqe& tail = sqes[--out];
+            tail = s;
+            tail.file_offset += cut;
+            tail.dst = static_cast<uint8_t*>(s.dst) + cut;
+            tail.len -= cut;
+            tail.user_data = encode_user_data(gen, tail.len);
+            s.len = cut;
+        }
+        if (left) {
+            s.user_data = encode_user_data(gen, left);
+            sqes[--out] = s;
         }
     }
-    sqes.insert(sqes.end(), tail.rbegin(), tail.rend());
 }
 
 // Makes the first piece of kReadStartBytes a request of its own. Returns how many requests to send at once: up to it.
@@ -1392,6 +1406,7 @@ public:
         data_fd_          = data_fd;
         registered_files_ = (data_fd >= 0);
         open_             = true;
+        cq_queue_.reserve(cfg.ring_entries);
         cq_queue_.clear();
         return true;
     }
@@ -1902,6 +1917,31 @@ public:
         explicit TailLane(Tp2NvmeUringEngine& engine) noexcept : engine_(engine) {}
         Tp2NvmeUringEngine& engine_;
     };
+
+    // The proxy has one demand request at a time. Even with the small stripes, each
+    // role fits in one slot plus a partial first block, the cut tail and the start.
+    // Called at startup only, before this ring handles a decode request.
+    bool reserve_decode(uint64_t bytes, uint32_t count) {
+        std::lock_guard<std::mutex> lk(io_mu_);
+        if (!backend_ || !bytes || bytes > kMaxSqeBytes || count > kNumExperts) return false;
+        const size_t depth = backend_->ring_entries();
+        const uint32_t stripe = cfg_.stripe_policy == StripePolicy::LargeRole ? kMaxSqeBytes : cfg_.mdts_bytes;
+        size_t one = (bytes + stripe - 1u) / stripe;
+        if (cfg_.align_bytes) {
+            // A nonstandard stripe can cross another block after the first cut.
+            one += 1u;
+            if (stripe < bytes && stripe % cfg_.align_bytes != 0u) one += bytes / cfg_.align_bytes;
+        }
+        const size_t role = one * count + kReadTailCommands + 1u;
+        sorted_ops_scratch_.reserve(count);
+        w13_ops_scratch_.reserve(count);
+        w2_ops_scratch_.reserve(count);
+        sqe_scratch_.reserve(role + kIrqModulus);
+        w2_sqe_scratch_.reserve(role);
+        wave_scratch_.reserve(std::max(depth, 2u * role) + kIrqModulus);
+        cqe_scratch_.reserve(depth);
+        return true;
+    }
 
     // Role-Major Two-Phase Pipelined Read (`W13` -> `on_w13_ready` -> `W2`; 6 + 3 MiB at W=2, 12 + 6 MiB at W=1):
     //   Credit: Christopher Owen (`spark-ds41f` `_reader.c` ABI v5).

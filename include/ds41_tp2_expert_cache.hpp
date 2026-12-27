@@ -964,7 +964,13 @@ public:
         LayerReservation& res,
         bool admit_cold = true
     ) {
-        res = LayerReservation{};
+        // The proxy keeps these four lists for the next layer.
+        res.hot_eids.clear();
+        res.hot_slots.clear();
+        res.cold_eids.clear();
+        res.admissions.clear();
+        res.generation = 0ULL;
+        res.active = res.needs_scratch_subpass = false;
         res.layer = layer_idx_;
         if (has_pending_) return false;
         settle_step();
