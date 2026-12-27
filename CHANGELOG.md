@@ -68,7 +68,7 @@ Each change was measured alone, so do not add them up. All are on by default. [T
 - **Three and four Sparks, a long prompt that never started:** from about 17,000 tokens on (25,000 on three) it could wait without end while short prompts kept coming next to running answers. Now at most three rounds of short prompts go first. In v0.12.0 to v0.19.0, on three Sparks since v0.16.0.
 - **A full drive** could stop the engine while `/health` still said `ok`, because the log could not be written. Now the server goes on without that line. If its engine thread ends for another reason, `/health` turns to `503` and all requests get an error at once. A server can now also be stopped while the drive is full. Also in v0.19.0.
 - **Three Sparks, many long chats:** the context memory could grow until the watchdog stopped the server. It now stops growing 512&nbsp;MiB earlier, as on one and two Sparks.
-- **Three and four Sparks, too little free memory:** if the pack cannot fit, the start says so before it loads anything. If only the larger prompt chunks do not fit, it uses smaller ones and logs a warning.
+- **Three and four Sparks, too little free memory:** if the pack cannot fit, the start says so before it loads the model. If only the larger prompt chunks do not fit, it uses smaller ones and logs a warning.
 - **An interrupted start** no longer blocks the next one while it reads new Engram files.
 - **A drive that hangs** while the server stops can no longer write into memory that was already freed. Very unlikely, and also in v0.19.0.
 - **One Spark, memory runs out while a draft is prepared:** the engine now always stops with a final error, as the server already did. Before, a program that calls the library itself could try the step again and get other tokens.
