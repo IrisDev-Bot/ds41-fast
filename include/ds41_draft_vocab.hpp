@@ -60,12 +60,20 @@ inline constexpr Mode parse_mode(const char* v, int world_size) noexcept {
 inline Mode env_mode(int world_size) noexcept { return parse_mode(std::getenv("DS41_DRAFT_VOCAB"), world_size); }
 
 // Where the kept rows of the draft head come from. Plane: the first rows of the 4-bit plane of the target, which then has
-// another order. Packed: copies of the drafter's own head. A 4-bit draft head that refines from Packed7 has neither.
+// another order. Packed: copies of the drafter's own head. A 4-bit draft head that refines from Packed7 has neither, and
+// none has it on four nodes: the 4-bit kernels for that shard size read the plane in the order of the ids only.
 enum class Form : uint8_t { None, Plane, Packed };
 inline constexpr Form form_of(Mode mode, int world_size, bool draft_head_g16, bool refine_from_bf16) noexcept {
     if (mode == Mode::Off) return Form::None;
-    if (world_size <= 2 || (draft_head_g16 && refine_from_bf16)) return Form::Plane;
+    if (world_size <= 2 || (world_size == 3 && draft_head_g16 && refine_from_bf16)) return Form::Plane;
     return draft_head_g16 ? Form::None : Form::Packed;
+}
+
+// Startup agreement, so that all ranks have the same setting. Off leaves the digest unchanged. A rank without memory for
+// its copies still starts: it reads all rows, and the packets do not change.
+inline constexpr uint64_t fold_startup_agreement(uint64_t digest, Mode mode) noexcept {
+    if (mode == Mode::Off) return digest;
+    return (digest ^ (0x4456434200000000ULL | static_cast<uint64_t>(mode))) * 1099511628211ULL; // "DVCB", mode
 }
 
 inline constexpr bool in_turn(Mode mode, int32_t position, uint64_t seed) noexcept {

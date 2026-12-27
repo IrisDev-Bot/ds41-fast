@@ -38,11 +38,15 @@ void test_form() {
     using dv::Mode;
     for (int w = 1; w <= 4; ++w) for (const bool g16 : {false, true}) for (const bool bf16 : {false, true}) {
         CHECK(dv::form_of(Mode::Off, w, g16, bf16) == Form::None);
-        const Form want = w <= 2 || (g16 && bf16) ? Form::Plane : g16 ? Form::None : Form::Packed;
+        const Form want = w <= 2 || (w == 3 && g16 && bf16) ? Form::Plane : g16 ? Form::None : Form::Packed;
+        // The kernels for the shard of four nodes refuse a plane in another order, so the target could not read it.
+        CHECK(want != Form::Plane || ds41::tp::vocab_range(0, w).size() != static_cast<size_t>(g16::kVocabLocal));
         for (const Mode m : {Mode::On, Mode::Pick}) CHECK(dv::form_of(m, w, g16, bf16) == want);
     }
     CHECK(dv::form_of(dv::parse_mode(nullptr, 4), 4, false, false) == Form::None); // the default on four nodes
     CHECK(!dv::PackedTables{}.valid());
+    const uint64_t d = 0x123456789ABCDEFULL, on = dv::fold_startup_agreement(d, Mode::On), pick = dv::fold_startup_agreement(d, Mode::Pick);
+    CHECK(dv::fold_startup_agreement(d, Mode::Off) == d && on != d && pick != d && on != pick);
 }
 
 void test_ids() {

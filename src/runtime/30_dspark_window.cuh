@@ -1649,7 +1649,8 @@ bool Ds41Tp4Runtime::ensure_dspark_mk_int8_head(
     return true;
 }
 
-// DS41_DRAFT_VOCAB. Local to a rank: without it the drafter reads all rows, and the other ranks do not notice.
+// DS41_DRAFT_VOCAB. The startup agreement compares the setting. The rest is local to a rank: without memory its drafter
+// reads all rows, and the other ranks do not notice.
 bool Ds41Tp4Runtime::init_draft_vocab(std::string* err_out) {
     namespace dv = ds41::draft_vocab;
     const dv::Mode mode = dv::env_mode(weights_->world_size());
@@ -1659,7 +1660,8 @@ bool Ds41Tp4Runtime::init_draft_vocab(std::string* err_out) {
     if (dv::form_of(mode, weights_->world_size(), dspark_head_g16_, dspark_head_bf16_refine_) == dv::Form::Packed) {
         return init_draft_vocab_packed(mode, err_out);
     }
-    const char* why = g16_view.row_ids == nullptr ? "it needs DS41_LMHEAD_G16"
+    const char* why = weights_->world_size() == 4 ? "with four nodes it needs DS41_DSPARK_HEAD_G16=0"
+        : g16_view.row_ids == nullptr ? "it needs DS41_LMHEAD_G16"
         : !dspark_head_g16_ || !dspark_head_bf16_refine_ || !owned_dspark_int8_head_.row_scale ? "it needs DS41_DSPARK_HEAD_G16 and DS41_DSPARK_HEAD_BF16_REFINE"
         : !dspark_mk_int8_ready_ || dspark_mk_i8_v_local_ != shard || D_mk % 16 != 0 ? "it needs the INT8 Markov table, 16 columns or a multiple"
         : gumbel_top8_cfg_.hybrid_toprace ? "it does not work with DS41_HYBRID_TOPRACE" : nullptr;
