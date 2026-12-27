@@ -420,7 +420,7 @@ Prompts are byte-identical, control tokens included, to the official DeepSeek-V4
 | `echo: true, logprobs: 1` | Prompt scoring on `/v1/completions`: returns the log probability of every prompt token. Non-streaming, `max_tokens` `0` or `1`. A scoring request waits until running generations finish, and new requests queue behind it until it has run |
 | `logprobs` on `/v1/chat/completions` | Not supported: the field is ignored, and the answer has no log probabilities |
 | Turn thinking off | On `/v1/chat/completions`, any of: `reasoning_effort: "none"`, `enable_thinking: false`, `thinking: false`, `thinking: {"type": "disabled"}`. `chat_template_kwargs` takes the last three too, and `thinking_mode: "chat"` |
-| `top_p`, `top_k` | Only `top_p: 1` and `top_k: 0` or `-1` when `temperature` is above 0. Anything else gets HTTP 400. Prompt scoring takes any valid value and ignores it |
+| `top_p`, `top_k` | Only `top_p: 1` and `top_k: 0` or `-1` when `temperature` is above 0. Anything else gets HTTP 400. If your program always sends them (OpenCode, Vibe), start the server with `DS41_IGNORE_TOP_P=1` in `DS41_ENV`: it then answers as if they had not been sent. Prompt scoring takes any valid value and ignores it |
 | `frequency_penalty`, `presence_penalty`, `repetition_penalty` on `/v1/chat/completions` | Not supported: the fields are ignored |
 | `stream_options: {"include_usage": true}` | On `/v1/chat/completions` and `/v1/completions`: a stream ends with one more chunk that has the token usage and an empty `choices` list, as in the OpenAI API. Without it a stream has no usage |
 | `POST /tokenize` | `{"prompt": "...", "add_special_tokens": false}` returns `tokens`, `count` and `max_model_len` |

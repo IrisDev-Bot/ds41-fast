@@ -1547,6 +1547,16 @@ fn image_error_anthropic(err: &str) -> String {
 
 // Validate before tokenization and admission, regardless of the response transport.
 fn parse_chat_req_params(root: &JsonVal, req_id: u64) -> Result<ffi::Ds41ReqParams, String> {
+    parse_chat_req_params_with(root, req_id, ignore_top_p())
+}
+
+/// `DS41_IGNORE_TOP_P=1`: requests are served as if they had not sent `top_p` and `top_k`. For programs that always send them.
+fn ignore_top_p() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS41_IGNORE_TOP_P").is_ok_and(|v| v.trim() == "1"))
+}
+
+fn parse_chat_req_params_with(root: &JsonVal, req_id: u64, ignore_top_p: bool) -> Result<ffi::Ds41ReqParams, String> {
     let invalid = |key: &str, message: &str| sampling_error(key, message, "invalid_parameter");
     let number = |key: &str, default: f64| match root.get(key) {
         None | Some(JsonVal::Null) => Ok(default),
@@ -1573,10 +1583,11 @@ fn parse_chat_req_params(root: &JsonVal, req_id: u64) -> Result<ffi::Ds41ReqPara
     if top_p as f32 <= 0.0 || top_p > 1.0 {
         return Err(invalid("top_p", "Expected top_p in (0, 1]"));
     }
+    let (top_p, top_k) = if ignore_top_p { (1.0, 0) } else { (top_p, top_k) };
     if temperature > 0.0 && (top_p < 1.0 || top_k > 0) {
         return Err(sampling_error(
             if top_p < 1.0 { "top_p" } else { "top_k" },
-            "TP4 sampling with temperature > 0 requires top_p=1 and top_k=0 or -1",
+            "Sampling with temperature > 0 requires top_p=1 and top_k=0 or -1. DS41_IGNORE_TOP_P=1 on the server ignores both",
             "unsupported_sampling_parameter",
         ));
     }
@@ -1769,6 +1780,10 @@ fn parse_anthropic_stop_sequences(root: &JsonVal) -> Result<Vec<String>, String>
 }
 
 fn parse_anthropic_req_params(root: &JsonVal, req_id: u64) -> Result<ffi::Ds41ReqParams, String> {
+    parse_anthropic_req_params_with(root, req_id, ignore_top_p())
+}
+
+fn parse_anthropic_req_params_with(root: &JsonVal, req_id: u64, ignore_top_p: bool) -> Result<ffi::Ds41ReqParams, String> {
     let number = |key: &str, default: f64| match root.get(key) {
         None | Some(JsonVal::Null) => Ok(default),
         Some(v) => v.as_f64().filter(|x| x.is_finite())
@@ -1793,7 +1808,7 @@ fn parse_anthropic_req_params(root: &JsonVal, req_id: u64) -> Result<ffi::Ds41Re
     };
     let top_p = number("top_p", 1.0)?;
     let top_k = integer("top_k", 0, -1, i32::MAX)?;
-    let default_temp = if top_p < 1.0 || top_k > 0 { 0.0 } else { 1.0 };
+    let default_temp = if !ignore_top_p && (top_p < 1.0 || top_k > 0) { 0.0 } else { 1.0 };
     let temperature = number("temperature", default_temp)?;
     if temperature < 0.0 || !(temperature as f32).is_finite()
         || (temperature > 0.0 && temperature as f32 == 0.0)
@@ -1803,9 +1818,10 @@ fn parse_anthropic_req_params(root: &JsonVal, req_id: u64) -> Result<ffi::Ds41Re
     if top_p as f32 <= 0.0 || top_p > 1.0 {
         return Err(anthropic_invalid_error("top_p: expected a float in (0, 1]"));
     }
+    let (top_p, top_k) = if ignore_top_p { (1.0, 0) } else { (top_p, top_k) };
     if temperature > 0.0 && (top_p < 1.0 || top_k > 0) {
         return Err(anthropic_invalid_error(
-            "TP4 sampling with temperature > 0 requires top_p=1 and top_k=0 or -1",
+            "Sampling with temperature > 0 requires top_p=1 and top_k=0 or -1. DS41_IGNORE_TOP_P=1 on the server ignores both",
         ));
     }
     let seed = match root.get("seed") {
@@ -10269,6 +10285,34 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         // Production engine name with non-scaffold library path passes without --allow-scaffold.
         let prod_info = make_info("ds41-fast-sm121a-v0.6");
         assert!(check_live_serving_allowed(&prod_info, "/opt/libds41_fast.so", false).is_ok());
+    }
+
+    #[test]
+    fn ignore_top_p_serves_requests_as_if_they_had_not_sent_it() {
+        let get = |json: &str, ignore| {
+            let mut body = parse_json(json).unwrap();
+            let chat = parse_chat_req_params_with(&body, 7, ignore);
+            if let JsonVal::Obj(members) = &mut body {
+                members.push(("max_tokens".into(), parse_json("64").unwrap()));
+            }
+            [chat, parse_anthropic_req_params_with(&body, 7, ignore)]
+                .map(|p| p.map(|p| (p.temperature, p.top_p, p.top_k)).map_err(|e| e.split("\r\n").next().unwrap().to_owned()))
+        };
+        let (bad, same) = (Err("HTTP/1.1 400 Bad Request".to_owned()), |v| [Ok(v), Ok(v)]);
+        for filter in [r#""top_p":0.9"#, r#""top_k":40"#, r#""top_p":0.95,"top_k":20"#] {
+            let warm = format!(r#"{{"temperature":0.7,{filter}}}"#);
+            assert_eq!(get(&warm, false), [bad.clone(), bad.clone()], "{warm}");
+            assert_eq!(get(&warm, true), same((0.7, 1.0, 0)), "{warm}");
+            assert_eq!(get(&format!(r#"{{"temperature":0,{filter}}}"#), true), same((0.0, 1.0, 0)));
+            // No temperature: the default of an endpoint without filters, and not greedy.
+            assert_eq!(get(&format!("{{{filter}}}"), true), same((1.0, 1.0, 0)));
+        }
+        for ignore in [false, true] {
+            assert_eq!(get(r#"{"temperature":0.7}"#, ignore), same((0.7, 1.0, 0)));
+            for wrong in [r#"{"top_p":0}"#, r#"{"top_p":1.5}"#, r#"{"top_p":"x"}"#, r#"{"top_k":-2}"#] {
+                assert_eq!(get(wrong, ignore), [bad.clone(), bad.clone()], "{wrong}");
+            }
+        }
     }
 
     #[test]
