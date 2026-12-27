@@ -7,16 +7,16 @@ Faster answers on one, two and three Sparks, no more long pauses on three, and m
 | v0.19.0 → v0.20.0 | One Spark | Two Sparks | Three Sparks |
 | :--- | ---: | ---: | ---: |
 | **`speedbench`, one stream, tok/s** | | | |
-| All 30 prompts | TBD-131 | TBD-231 | TBD-331 |
-| Prose | TBD-132 | TBD-232 | TBD-332 |
-| Code | TBD-133 | TBD-233 | TBD-333 |
+| All 30 prompts | 18.9 → **20.7** (+9.2%) | 51.2 → **56.5** (+10.4%) | TBD-331 |
+| Prose | 18.7 → **20.7** (+10.7%) | 45.8 → **50.0** (+9.3%) | TBD-332 |
+| Code | 19.2 → **21.0** (+9.6%) | 55.2 → **60.8** (+10.1%) | TBD-333 |
 | **`sparkDash`, several chats, tok/s** | | | |
-| 4 chats together | TBD-134 | TBD-234 | TBD-334 |
-| 8 chats together | TBD-135 | TBD-235 | TBD-335 |
+| 4 chats together | 26.3 → **28.1** (+6.7%) | 84.3 → **87.2** (+3.3%) | TBD-334 |
+| 8 chats together | 28.3 → **28.8** (+1.5%) | 112.0 → **118.1** (+5.4%) | TBD-335 |
 | **`sparkDash`, first token of a new prompt** | | | |
-| 8K tokens | TBD-136 | TBD-236 | TBD-336 |
-| 128K tokens | TBD-137 | TBD-237 | TBD-337 |
-| **Start of the server** | TBD-138 | TBD-238 | TBD-338 |
+| 8K tokens | 2.47 → **2.51**&nbsp;s (1.7% later) | 1.33 → **1.34**&nbsp;s (0.4% later) | TBD-336 |
+| 128K tokens | 24.6 → **24.6**&nbsp;s (0.3% sooner) | 14.2 → **14.4**&nbsp;s (1.4% later) | TBD-337 |
+| **Start of the server** | 107 → **50**&nbsp;s | 84 → **44**&nbsp;s | TBD-338 |
 
 Both versions ran in turn on the same Sparks, with default settings and the GPU clock capped at 2,200&nbsp;MHz. All results: [one](docs/tp1.md#results), [two](docs/tp2.md#results) and [three Sparks](docs/tp3.md#benchmarks). **Four Sparks** are as fast as with v0.19.0: 104.8 and 104.9 against 104.7 and 104.8&nbsp;tok/s over all 30 prompts, prose 90.8 to 90.9 in all four runs.
 
@@ -46,7 +46,7 @@ Each change was measured alone, so do not add them up. All are on by default. [T
 - **All answers:** the same two changes take about 3% and, on prose, 1.1 to 1.6% off a step.
 - **Edits, tools and structured text:** 5.0% faster at temperature 0, code 4.6%.
 - **New prompts:** a step takes 0.7% less time on prose and 1.5% on code, because the right experts are read ahead.
-- **Long prompts:** some need [one chunk less](docs/one-and-two-sparks-details.md#one-chunk-less), so the first token of 17K new tokens comes 25% sooner. `sparkDash` prompts of 4K to 256K tokens take about as long as with v0.19.0: from 2.7% less at 16K to 1.6% more at 256K.
+- **Long prompts:** some need [one chunk less](docs/one-and-two-sparks-details.md#one-chunk-less), so the first token of 17K new tokens comes 25% sooner. `sparkDash` prompts of 4K to 256K tokens take about as long as with v0.19.0: from 2.7% less at 16K to 2.3% more at 256K.
 - **Smaller changes:** weights loaded while the Sparks exchange data, and better drafts with a temperature above 0.
 
 **Three Sparks**

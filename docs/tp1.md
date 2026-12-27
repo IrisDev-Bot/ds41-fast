@@ -7,7 +7,7 @@ Other topologies: [two Sparks](tp2.md) · [three](tp3.md) · [four with a switch
 ## What you get
 
 - **The original model.** What is in RAM decides how fast a token comes, never which token.
-- **Speed:** one answer at TBD-101&nbsp;tok/s on average, eight together at TBD-111&nbsp;tok/s ([results](#results))
+- **Speed:** one answer at 20.7&nbsp;tok/s on average, eight together at 28.8&nbsp;tok/s ([results](#results))
 - **The same APIs** as with more Sparks: OpenAI and Anthropic, with images, tools and prefix caching
 - **1M tokens** per request, prompt and answer together, 4M tokens for all requests ([how much fits](one-and-two-sparks-details.md#memory-for-long-conversations)), and **16 request slots**
 
@@ -68,7 +68,7 @@ curl -fsS http://127.0.0.1:8199/v1/chat/completions \
 
 The example file works without changes if the build is in `~/ds41-run` and the pack in `~/models/ds41-pack-tp1`. To start a Spark from another computer, put its SSH name into `DS41_HOSTS`.
 
-A start takes about TBD-120&nbsp;s. The first start takes longer, because it also compares the Engram tables with their checksums. The log is `~/.cache/ds41-fast-cluster/rank0.log`, and after a good start it has a line with `READY engine='ds41-fast-sm121a-v0.6-tp1'`. To stop, run `scripts/cluster_stop.sh --config cluster.conf`. The log then has the line `[ds41_engine] rank=0 is down`. Without it, look at the end of the log for the reason: the server left behind an error, crashed or was killed, or the drive was full.
+A start takes about 50&nbsp;s. The first start takes longer, because it also compares the Engram tables with their checksums. The log is `~/.cache/ds41-fast-cluster/rank0.log`, and after a good start it has a line with `READY engine='ds41-fast-sm121a-v0.6-tp1'`. To stop, run `scripts/cluster_stop.sh --config cluster.conf`. The log then has the line `[ds41_engine] rank=0 is down`. Without it, look at the end of the log for the reason: the server left behind an error, crashed or was killed, or the drive was full.
 
 The server listens on `127.0.0.1:8199` only and has no authentication. To use it from another computer, forward the port: `ssh -N -L 8199:127.0.0.1:8199 your-spark`.
 
@@ -86,29 +86,29 @@ The server listens on `127.0.0.1:8199` only and has no authentication. To use it
 
 ## Results
 
-Measured on 2026-12-26 with v0.20.0: default settings, CUDA 13.5.79 build, vision on, GLP off, GPU clock capped at 2,200&nbsp;MHz. After the start, TBD-121&nbsp;GiB of memory were free, and RAM held TBD-122 of the 384 experts per layer on average.
+Measured on 2026-12-26 and 27 with v0.20.0: default settings, CUDA 13.5.79 build, vision on, GLP off, GPU clock capped at 2,200&nbsp;MHz. After the start, 6.4&nbsp;GiB of memory were free, and RAM held 132 of the 384 experts per layer on average.
 
 | [`speedbench`](https://github.com/knapcio/speedbench) quick, one stream | Decode |
 | :--- | ---: |
-| **All (geomean)** | **TBD-101&nbsp;tok/s** |
-| Code | TBD-103&nbsp;tok/s |
-| Prose | TBD-102&nbsp;tok/s |
-| Structured | TBD-104&nbsp;tok/s |
-| Agentic | TBD-105&nbsp;tok/s |
-| Long context | TBD-106&nbsp;tok/s |
-| Multilingual | TBD-107&nbsp;tok/s |
+| **All (geomean)** | **20.7&nbsp;tok/s** |
+| Code | 21.0&nbsp;tok/s |
+| Prose | 20.7&nbsp;tok/s |
+| Structured | 22.6&nbsp;tok/s |
+| Agentic | 20.0&nbsp;tok/s |
+| Long context | 19.3&nbsp;tok/s |
+| Multilingual | 20.2&nbsp;tok/s |
 
-30 prompts at temperature 0, up to 160 tokens per answer, first token after TBD-108&nbsp;s (median).
+30 prompts at temperature 0, up to 160 tokens per answer, first token after 2.45&nbsp;s (median).
 
 | [`sparkDash`](https://github.com/MiaAI-Lab/sparkDash) prompt | 8K | 32K | 64K | 128K | 256K |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| Cold prefill, tokens / TTFT, tok/s | TBD-112 | TBD-113 | TBD-114 | TBD-115 | TBD-116 |
+| Cold prefill, tokens / TTFT, tok/s | 3,272 | 4,819 | 5,184 | 5,335 | 5,180 |
 
-These prompts are synthetic. Ordinary text needs more experts from the SSD: with v0.19.0 its rate was about half of the `sparkDash` rate of that version at 32K and three quarters at 128K ([numbers](one-and-two-sparks-details.md#ordinary-text-as-a-prompt)). `sparkDash` itself reports a higher rate, because it subtracts the TBD-117&nbsp;s of a very short prompt ([how](benchmarks.md#how-sparkdash-measures)): TBD-118&nbsp;tok/s at 32K and TBD-119&nbsp;tok/s at 128K.
+These prompts are synthetic. Ordinary text needs more experts from the SSD: with v0.19.0 its rate was about half of the `sparkDash` rate of that version at 32K and three quarters at 128K ([numbers](one-and-two-sparks-details.md#ordinary-text-as-a-prompt)). `sparkDash` itself reports a higher rate, because it subtracts the 1.86&nbsp;s of a very short prompt ([how](benchmarks.md#how-sparkdash-measures)): 6,635&nbsp;tok/s at 32K and 5,773&nbsp;tok/s at 128K.
 
 | `sparkDash`, chats at once | 4 | 8 |
 | :--- | ---: | ---: |
-| Decode together, tok/s | TBD-110 | TBD-111 |
+| Decode together, tok/s | 28.1 | 28.8 |
 
 Prose, temperature 1.0, 400 tokens per answer.
 

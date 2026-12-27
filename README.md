@@ -13,8 +13,8 @@ Version **v0.19.0** · [Changelog](CHANGELOG.md) · [Quick start](#-quick-start)
 | **[TP=4 Switched](docs/tp4.md)** | 4 Sparks, 200G RoCE switch | ✅ Default | **95.3**\* | 103.1&nbsp;tok/s | 89.7&nbsp;tok/s | 18,143&nbsp;tok/s |
 | **[TP=4 Switchless Ring](docs/switchless-ring.md)** | 4 Sparks, 4 cables | ✅ Qualified (opt-in build) | **95.5**\* | 107.5&nbsp;tok/s | 93.9&nbsp;tok/s | 17,782&nbsp;tok/s |
 | **[TP=3 Switchless Ring](docs/tp3.md)** | 3 Sparks, 3 cables | ✅ Qualified | **85.2** | TBD-301&nbsp;tok/s | TBD-302&nbsp;tok/s | TBD-315&nbsp;tok/s |
-| **[TP=2](docs/tp2.md)** | 2 Sparks, 1 cable | ✅ Qualified | **74.6**‡ | TBD-201&nbsp;tok/s | TBD-202&nbsp;tok/s | TBD-215&nbsp;tok/s |
-| **[TP=1](docs/tp1.md)** | 1 Spark | ✅ Qualified | **62.3**‡ | TBD-101&nbsp;tok/s | TBD-102&nbsp;tok/s | TBD-115&nbsp;tok/s |
+| **[TP=2](docs/tp2.md)** | 2 Sparks, 1 cable | ✅ Qualified | **74.6**‡ | 56.5&nbsp;tok/s | 50.0&nbsp;tok/s | 9,084&nbsp;tok/s |
+| **[TP=1](docs/tp1.md)** | 1 Spark | ✅ Qualified | **62.3**‡ | 20.7&nbsp;tok/s | 20.7&nbsp;tok/s | 5,335&nbsp;tok/s |
 
 \*SparkIndex 2.3 rescales against the fastest entry on the board: `v0.18.0` TP=4 Switchless Ring scores **95.5 (#1 Unchanged / #2 Overall)** uncapped on current anchors (where `v0.15.0` TP=4 Switched scores `93.4`; `95.3` was its score at release). The other columns: GPU clock capped at 2,200&nbsp;MHz.
 
@@ -27,7 +27,7 @@ TP is the number of Sparks that share the model. Build and APIs are the same eve
 ## ✨ What you get
 
 - **Lossless:** original weights, no lossy quantization, and the same output alone or under load
-- **Fast:** 108&nbsp;tok/s on average for one stream and up to 553&nbsp;tok/s across 64 streams on four Sparks, with or without a switch. One stream gets TBD-309&nbsp;tok/s on three, TBD-209&nbsp;tok/s on two and TBD-109&nbsp;tok/s on one
+- **Fast:** 108&nbsp;tok/s on average for one stream and up to 553&nbsp;tok/s across 64 streams on four Sparks, with or without a switch. One stream gets TBD-309&nbsp;tok/s on three, 57&nbsp;tok/s on two and 21&nbsp;tok/s on one
 - **Prefix caching:** on four Sparks, a short new turn on a 64K conversation gets its first token in 628&nbsp;ms instead of 4,229&nbsp;ms, and cached prompts replay in 4–14&nbsp;ms
 - **Long context:** up to 1M tokens per request, up to 128K tokens per answer, 64 request slots (one and two Sparks: 16)
 - **Vision:** PNG and JPEG input, up to 128 images (26,214 image tokens) per request, about 20 new ones of 1024×1024 at a time, with 3.55× faster tensor-core image attention and nothing extra to download
@@ -41,16 +41,16 @@ Default settings, vision on, CUDA 13.5.79 build, GPU clock capped at 2,200&nbsp;
 
 | Test | TP=4 Switched (v0.15.0) | TP=4 Switchless Ring (v0.17.0) | TP=3 Switchless Ring (v0.20.0) | TP=2 (v0.20.0) | TP=1 (v0.20.0) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| One stream, average§ | 103.1† | **107.5** | TBD-301 | TBD-201 | TBD-101 |
-| One stream, prose | 89.7† | **93.9** | TBD-302 | TBD-202 | TBD-102 |
-| One stream, code | 113.1† | **121.1** | TBD-303 | TBD-203 | TBD-103 |
-| One stream, structured | 118.1† | **123.1** | TBD-304 | TBD-204 | TBD-104 |
-| 8 streams, total | 213.7 | **215.3** | TBD-311 | TBD-211 | TBD-111 |
+| One stream, average§ | 103.1† | **107.5** | TBD-301 | 56.5 | 20.7 |
+| One stream, prose | 89.7† | **93.9** | TBD-302 | 50.0 | 20.7 |
+| One stream, code | 113.1† | **121.1** | TBD-303 | 60.8 | 21.0 |
+| One stream, structured | 118.1† | **123.1** | TBD-304 | 62.8 | 22.6 |
+| 8 streams, total | 213.7 | **215.3** | TBD-311 | 118.1 | 28.8 |
 | 32 streams, total | **409.2** | 403.9 | 324.9 (v0.19.0) | – | – |
 | 64 streams, total | 547.5 | **553.2** | 450.6 (v0.19.0) | – | – |
-| Cold prefill, 32K | 16,961 | **17,086** | TBD-313 | TBD-213 | TBD-113 |
-| Cold prefill, 128K | **18,143** | 17,782 | TBD-315 | TBD-215 | TBD-115 |
-| Cold prefill, 256K | 17,728 | **17,730** | TBD-316 | TBD-216 | TBD-116 |
+| Cold prefill, 32K | 16,961 | **17,086** | TBD-313 | 8,540 | 4,819 |
+| Cold prefill, 128K | **18,143** | 17,782 | TBD-315 | 9,084 | 5,335 |
+| Cold prefill, 256K | 17,728 | **17,730** | TBD-316 | 8,966 | 5,180 |
 
 One stream is [`speedbench`](https://github.com/knapcio/speedbench) quick. The other rows are [`sparkDash`](https://github.com/MiaAI-Lab/sparkDash), and prefill is the length of the prompt divided by the time to the first token ([how](docs/benchmarks.md#how-sparkdash-measures)). †v0.14.0.
 
