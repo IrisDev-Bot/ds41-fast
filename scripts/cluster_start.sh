@@ -764,6 +764,11 @@ for layer in 1 14; do
 done
 [ -f "$MANIFEST" ] && [ -r "$MANIFEST" ] || fail "missing pack manifest $MANIFEST"
 [ -f "$TOKENIZER" ] && [ -r "$TOKENIZER" ] || fail "missing tokenizer $TOKENIZER"
+# The SSD or network registers buffers. A low limit may prevent this, depending on the driver and privileges.
+LOCKED_KIB="$(ulimit -l 2>/dev/null)"
+if [[ "$LOCKED_KIB" =~ ^[0-9]+$ ]] && [ "$LOCKED_KIB" -le 2097152 ]; then
+  echo "WARN ulimit -l is $LOCKED_KIB KiB. Buffer registration may fail. Allow unlimited locked memory where the server starts (Docker --ulimit memlock=-1, systemd LimitMEMLOCK=infinity)."
+fi
 command -v sha256sum >/dev/null || fail "sha256sum not installed"
 command -v curl >/dev/null || fail "curl not installed"
 command -v setsid >/dev/null || fail "setsid (util-linux) not installed"

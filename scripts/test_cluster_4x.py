@@ -159,6 +159,19 @@ class EngramShaTests(unittest.TestCase):
                 self.assertEqual(list(errors), [world - 1])
                 self.assertIn(f"the pack takes {fits + 1} MiB", errors[world - 1])
 
+    def test_small_memlock_only_warns(self):
+        self.make_pack(1)
+        (self.pack / "rank0.experts.bin").write_bytes(b"DS41EXPB")
+        (self.work / "fake-ssh").write_text("""{ echo 'ulimit() { echo "$LIMIT"; }'; cat; } | bash -c "$2"\n""")
+        for limit in ("0", "8192", "2097152", "4194304", "unlimited", ""):
+            with self.subTest(limit=limit):
+                self.assertEqual(self.start(LIMIT=limit, DS41_VERIFY_ENGRAM="0")[0], {})
+                warnings = [w for w in self.warnings if "ulimit -l" in w]
+                self.assertEqual(len(warnings), int(limit in ("0", "8192", "2097152")))
+                if warnings:
+                    self.assertIn(f"{limit} KiB", warnings[0])
+                    self.assertIn("LimitMEMLOCK=infinity", warnings[0])
+
     def test_watermark_boost_only_warns(self):
         """Linux hides memory while a zone has a watermark boost. The pre-flight says so and goes on, whatever /proc holds."""
         self.make_pack(3)
@@ -181,9 +194,10 @@ class EngramShaTests(unittest.TestCase):
                         (proc / name).write_text(content + "\n")
                 # start() checks that every rank then stops at the memory floor, which comes after the warning.
                 self.assertEqual(self.start(FAKE_PROC=str(proc), DS41_VERIFY_ENGRAM="0")[0], {})
-                self.assertEqual(len(self.warnings), 0 if text is None else 3, self.warnings)
+                warnings = [w for w in self.warnings if "watermark" in w]
+                self.assertEqual(len(warnings), 0 if text is None else 3, warnings)
                 if text is not None:
-                    self.assertIn(text, self.warnings[0])
+                    self.assertIn(text, warnings[0])
 
     def test_verified_once_then_only_after_a_change(self):
         for world, indent in ((4, 2), (3, 2), (3, None)):
