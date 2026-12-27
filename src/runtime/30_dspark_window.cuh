@@ -227,6 +227,7 @@ void Ds41Tp4Runtime::reset_dspark_window_slot(int slot_id) noexcept {
         }
     }
     if (slot_id < 0 || static_cast<size_t>(slot_id) >= dspark_win_last_pos_.size()) return;
+    clear_pre_think_slot_state(slot_id);
     const size_t si = static_cast<size_t>(slot_id);
     dspark_win_slot_epoch_[si] = kv_pool_.slot_reset_epoch(slot_id);
     dspark_win_last_pos_[si] = -1;

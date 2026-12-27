@@ -710,10 +710,32 @@ bool Ds41Tp4Runtime::init(
         destroy();
         return false;
     }
+    pre_think_ckpt_enabled_ = ds41::pre_think_ckpt::effective_enabled(
+        ds41::pre_think_ckpt::enabled_from_env(), ds41::pre_think_ckpt::requirements_in_env());
+    if (pre_think_ckpt_enabled_) {
+        const size_t pt_carry_bytes =
+            static_cast<size_t>(cfg_.max_slots) * ds41::pre_think_ckpt::kCarryFloats * sizeof(float);
+        const size_t pt_ag_bytes =
+            static_cast<size_t>(kWorldSize) * ds41::pre_think_ckpt::kAllGatherBytesPerRank;
+        if (!alloc_z(&d_pre_think_carry_ckv_, pt_carry_bytes, "d_pre_think_carry_ckv") ||
+            !alloc_z(&d_pre_think_carry_cscore_, pt_carry_bytes, "d_pre_think_carry_cscore") ||
+            !alloc_z(&d_pre_think_ag_buf_, pt_ag_bytes, "d_pre_think_ag_buf")) {
+            destroy();
+            return false;
+        }
+        pre_think_prompt_seq_len_.assign(static_cast<size_t>(cfg_.max_slots), 0);
+        pre_think_prompt_epoch_.assign(static_cast<size_t>(cfg_.max_slots), 0u);
+        pre_think_arm_seq_len_.assign(static_cast<size_t>(cfg_.max_slots), 0);
+        pre_think_arm_epoch_.assign(static_cast<size_t>(cfg_.max_slots), 0u);
+        pre_think_carry_seq_len_.assign(static_cast<size_t>(cfg_.max_slots), 0);
+        pre_think_carry_epoch_.assign(static_cast<size_t>(cfg_.max_slots), 0u);
+        pre_think_carry_mask_.assign(static_cast<size_t>(cfg_.max_slots), 0u);
+    }
     if (a7_async_ckpt_enabled_) {
         const auto lay = ds41::sync_opt::compute_async_ckpt_layout(
             kv_pool_.num_layers(), kSwaWindow, kHeadDim, kHiddenSize, dspark_num_taps_,
-            weights_->has_dspark() ? weights_->dspark().num_layers : 0);
+            weights_->has_dspark() ? weights_->dspark().num_layers : 0,
+            pre_think_ckpt_enabled_);
         if (!lay.valid || !ensure_async_ckpt_stage(lay, err_out)) {
             if (err_out && err_out->empty()) *err_out = "Invalid async checkpoint staging layout";
             destroy();
@@ -4803,6 +4825,16 @@ void Ds41Tp4Runtime::destroy() {
     freep(d_sample_seeds_); freep(d_sample_pos_); freep(d_sample_temps_); freep(d_sample_top_ps_);
     freep(d_slot_taps_); freep(d_batch_taps_);
     freep(d_slot_last_hidden_); freep(d_batch_last_hidden_);
+    freep(d_pre_think_carry_ckv_); freep(d_pre_think_carry_cscore_); freep(d_pre_think_ag_buf_);
+    pre_think_ckpt_enabled_ = false;
+    pre_think_prompt_seq_len_.clear();
+    pre_think_prompt_epoch_.clear();
+    pre_think_arm_seq_len_.clear();
+    pre_think_arm_epoch_.clear();
+    pre_think_carry_seq_len_.clear();
+    pre_think_carry_epoch_.clear();
+    pre_think_carry_mask_.clear();
+    pre_think_targets_scratch_.clear();
     freep(d_tap_slot_dst_);
     freep(d_dspark_main_in_); freep(d_dspark_main_x_); freep(d_dspark_main_kv_);
     freep(d_dspark_main_pos_); freep(d_dspark_slot_ids_);

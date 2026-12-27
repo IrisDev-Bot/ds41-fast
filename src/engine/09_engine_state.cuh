@@ -337,6 +337,8 @@ struct ds41_engine_t {
     uint64_t split_id_clock = 0ULL;
     // DS41_L20_CKPT (default 0): resume from Layer-20 checkpoints below a prompt end. Set at init.
     bool l20_ckpt_enabled = false;
+    // DS41_PRE_THINK_CKPT (default 0): continuation-only checkpoint at (P - 1) before trailing <think>.
+    bool pre_think_ckpt_enabled = false;
     // Bounds on parked state (include/ds41_prefix_limits.hpp): parked slots per lineage and host
     // bytes of checkpoint snapshots (same env on every rank; evictions are rank-0 decisions).
     int32_t prefix_chain_max = ds41::prefix_limits::chain_max_from_env();
@@ -388,7 +390,7 @@ struct ds41_engine_t {
     std::vector<uint8_t> slot_in_use;
     std::vector<std::vector<int32_t>> slot_history;
     std::vector<std::array<ds41::runtime::SlotStateCheckpoint,
-                           ds41::ParkedSlotPrefixManager::kMaxCheckpointsPerSlot>> slot_checkpoints;
+                           ds41::ParkedSlotPrefixManager::kMaxStoredCheckpoints>> slot_checkpoints;
 
     // Preallocated per-step host scratch vectors (eliminates decode/worker heap allocs & jitter)
     struct DecodeHostScratch {

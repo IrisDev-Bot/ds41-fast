@@ -113,6 +113,8 @@ inline constexpr int kEosTokenId             = 1;
 inline constexpr int kPadTokenId             = 2;
 inline constexpr int kUserTokenId            = 128803; // starts a message of the user in the prompt format of the model
 inline constexpr int kAssistantTokenId       = 128804; // starts an answer
+inline constexpr int kThinkStartTokenId      = 128798; // opening <think> token at end of a thinking prompt
+inline constexpr int kThinkEndTokenId        = 128799; // closing </think> token when prior thinking is stripped
 
 // GB10 hardware constants & hard safety floors
 inline constexpr double kGb10ClockCapMhz     = 2200.0;

@@ -525,6 +525,9 @@ bool Ds41Tp4Runtime::forward_tokens_tp1_layer_major(
         if (err_out) *err_out = "Runtime faulted before layer-major prefill (fail-closed)";
         return false;
     }
+    if (pre_think_ckpt_enabled_) {
+        arm_pre_think_capture(slot_ids, token_ids, positions, M, prompt_total_len, out);
+    }
     const char* reason = tp1_lm_reject_reason(slot_ids, positions, group, out, prompt_total_len);
     ds41::tp1_lm::Loan loan{};
     if (reason == nullptr) {

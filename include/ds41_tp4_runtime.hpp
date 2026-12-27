@@ -1014,6 +1014,7 @@ inline bool preload_mode_b_residency_from_expb(
 #include "ds41_kv_vmm.hpp"
 #include "ds41_prefix_image.hpp"
 #include "ds41_prefix_resume.hpp"
+#include "ds41_pre_think_ckpt.hpp"
 #include "ds41_dspark_diet.hpp"
 #include "ds41_dspark_moe_m3_pdl.hpp"
 #include "ds41_early_work.hpp"
@@ -2582,6 +2583,9 @@ struct SlotStateCheckpoint {
     // Zero-copy in-place resident finish (`ckpt 1`) metadata (0 D2H, 0 H2D, 0 sync!)
     bool     resident_in_place = false;
     ResidentSlotCheckpointMeta resident_meta{};
+    // Compact continuation-only pre-<think> carry delta for `seq_len - 1` (DS41_PRE_THINK_CKPT=1).
+    // 0 B when `seq_len` is odd; 12 KiB (FP32 carry_ckv + carry_cscore for L2/L8/L14) when even.
+    ds41::pre_think_ckpt::PreThinkCarryDelta pre_think{};
 
     void invalidate() noexcept {
         seq_len = 0;
@@ -2594,6 +2598,12 @@ struct SlotStateCheckpoint {
         dspark_win_valid_count = 0;
         resident_in_place = false;
         resident_meta.invalidate();
+        pre_think.invalidate();
+    }
+
+    bool pre_think_valid_for(int32_t target_seq_len) const noexcept {
+        return valid() && !resident_in_place && target_seq_len > 0 &&
+               seq_len == target_seq_len + 1 && pre_think.valid_for(seq_len);
     }
 
     bool valid() const noexcept {
@@ -3747,8 +3757,14 @@ public:
     bool restore_slot_state(
         int slot_id,
         const SlotStateCheckpoint& snap,
-        std::string* err_out = nullptr
+        std::string* err_out = nullptr,
+        int32_t pre_think_seq_len = 0
     );
+    bool pre_think_ckpt_enabled() const noexcept { return pre_think_ckpt_enabled_; }
+    void set_pre_think_ckpt_enabled(bool enabled) noexcept { pre_think_ckpt_enabled_ = enabled; }
+    uint64_t pre_think_ckpt_startup_tag() const noexcept {
+        return ds41::pre_think_ckpt::startup_tag(pre_think_ckpt_enabled_);
+    }
     // DS41_PREFIX_RESUME: keep compressed KV [0, keep_len), zero the SWA rings and
     // 2:1 carries, set seq_len = replay_start and arm the [replay_start, keep_len)
     // write redirect for the first replay chunk (see include/ds41_prefix_resume.hpp).
@@ -5159,6 +5175,104 @@ private:
     __nv_bfloat16* d_batch_taps_         = nullptr; // [dspark_max_tap_rows_, dspark_num_taps_, 5120]
     __nv_bfloat16* d_slot_last_hidden_   = nullptr; // [max_slots, 5120]
     __nv_bfloat16* d_batch_last_hidden_  = nullptr; // [dspark_max_tap_rows_, 5120]
+    // DS41_PRE_THINK_CKPT=1 (default off): per-slot raw FP32 carry staging for row (P - 2)
+    // across L2/L8/L14 (768 KiB for 64 slots) + 16 KiB 4-rank SP AllGather staging buffer.
+    bool                 pre_think_ckpt_enabled_  = false;
+    float*               d_pre_think_carry_ckv_   = nullptr; // [max_slots, 3, 512]
+    float*               d_pre_think_carry_cscore_= nullptr; // [max_slots, 3, 512]
+    float*               d_pre_think_ag_buf_      = nullptr; // [kWorldSize, 2 * 512]
+    std::vector<int32_t>  pre_think_prompt_seq_len_;
+    std::vector<uint64_t> pre_think_prompt_epoch_;
+    std::vector<int32_t>  pre_think_arm_seq_len_;
+    std::vector<uint64_t> pre_think_arm_epoch_;
+    std::vector<int32_t>  pre_think_carry_seq_len_;
+    std::vector<uint64_t> pre_think_carry_epoch_;
+    std::vector<uint8_t>  pre_think_carry_mask_;
+    std::vector<ds41::pre_think_ckpt::CaptureTarget> pre_think_targets_scratch_;
+
+    void clear_pre_think_slot_state(int slot_id) noexcept {
+        if (slot_id < 0 || static_cast<size_t>(slot_id) >= pre_think_prompt_seq_len_.size()) return;
+        const size_t si = static_cast<size_t>(slot_id);
+        pre_think_prompt_seq_len_[si] = 0;
+        pre_think_prompt_epoch_[si]   = 0u;
+        pre_think_arm_seq_len_[si]    = 0;
+        pre_think_arm_epoch_[si]      = 0u;
+        pre_think_carry_seq_len_[si]  = 0;
+        pre_think_carry_epoch_[si]    = 0u;
+        pre_think_carry_mask_[si]     = 0u;
+    }
+
+    void arm_pre_think_capture(
+        const int32_t* slot_ids,
+        const int32_t* token_ids,
+        const int32_t* positions,
+        int M,
+        uint32_t prompt_total_len,
+        const ForwardOutput* out
+    ) {
+        if (!pre_think_ckpt_enabled_ || pre_think_prompt_seq_len_.empty()) return;
+        const bool last_only   = out != nullptr && out->lm_head_last_row_only;
+        const bool slice_tails = out != nullptr && out->lm_head_slice_tails_only;
+        const bool skip_head   = out != nullptr && out->skip_lm_head;
+        ds41::pre_think_ckpt::find_capture_targets(
+            slot_ids, token_ids, positions, M, prompt_total_len,
+            last_only, slice_tails, skip_head, cfg_.max_slots, pre_think_targets_scratch_);
+        for (const auto& t : pre_think_targets_scratch_) {
+            const size_t si = static_cast<size_t>(t.slot_id);
+            const uint64_t ep = kv_pool_.slot_reset_epoch(t.slot_id);
+            if (t.is_think_end) {
+                pre_think_prompt_seq_len_[si] = t.prompt_seq_len;
+                pre_think_prompt_epoch_[si]   = ep;
+                if (t.needs_carry) {
+                    pre_think_arm_seq_len_[si]   = t.prompt_seq_len;
+                    pre_think_arm_epoch_[si]     = ep;
+                    pre_think_carry_seq_len_[si] = t.prompt_seq_len;
+                    pre_think_carry_epoch_[si]   = ep;
+                    pre_think_carry_mask_[si]    = 0u;
+                } else {
+                    pre_think_arm_seq_len_[si]   = 0;
+                    pre_think_arm_epoch_[si]     = 0u;
+                    pre_think_carry_seq_len_[si] = 0;
+                    pre_think_carry_epoch_[si]   = 0u;
+                    pre_think_carry_mask_[si]    = 0u;
+                }
+            } else {
+                clear_pre_think_slot_state(t.slot_id);
+            }
+        }
+    }
+
+    bool pre_think_arm_matches(int slot_id, int32_t pos) const noexcept {
+        if (!pre_think_ckpt_enabled_ || slot_id < 0 ||
+            static_cast<size_t>(slot_id) >= pre_think_arm_seq_len_.size()) {
+            return false;
+        }
+        const size_t si = static_cast<size_t>(slot_id);
+        const int32_t armed_p = pre_think_arm_seq_len_[si];
+        return armed_p >= 2 && pos == armed_p - 1 &&
+               pre_think_arm_epoch_[si] == kv_pool_.slot_reset_epoch(slot_id);
+    }
+
+    bool pre_think_ready_for_ckpt(int slot_id, int32_t seq_len, bool* out_needs_carry) const noexcept {
+        if (out_needs_carry) *out_needs_carry = false;
+        if (!pre_think_ckpt_enabled_ || seq_len < 2 || slot_id < 0 ||
+            static_cast<size_t>(slot_id) >= pre_think_prompt_seq_len_.size()) {
+            return false;
+        }
+        const size_t si = static_cast<size_t>(slot_id);
+        const uint64_t ep = kv_pool_.slot_reset_epoch(slot_id);
+        if (pre_think_prompt_seq_len_[si] != seq_len || pre_think_prompt_epoch_[si] != ep) return false;
+        const bool need_carry = ds41::pre_think_ckpt::needs_carry_capture(seq_len);
+        if (need_carry) {
+            if (!d_pre_think_carry_ckv_ || !d_pre_think_carry_cscore_) return false;
+            if (pre_think_carry_seq_len_[si] != seq_len || pre_think_carry_epoch_[si] != ep ||
+                pre_think_carry_mask_[si] != ds41::pre_think_ckpt::kAllSourcesMask) {
+                return false;
+            }
+        }
+        if (out_needs_carry) *out_needs_carry = need_carry;
+        return true;
+    }
     int32_t*       d_tap_slot_dst_       = nullptr; // [max_M] (>=0 => also write to d_slot_taps_[dst])
     __nv_bfloat16* d_dspark_main_in_     = nullptr; // [max_slots, dspark_num_taps_ * 5120]
     __nv_bfloat16* d_dspark_main_x_      = nullptr; // [max_slots, 5120]

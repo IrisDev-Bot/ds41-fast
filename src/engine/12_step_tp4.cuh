@@ -37,7 +37,9 @@ ds41_status_t finish_request_tp4_locked(ds41_engine_t* engine, uint64_t id) {
             it->second.pending_prompt_ckpt = false;
             const int32_t prompt_sz = static_cast<int32_t>(it->second.prompt.size());
             // A cancelled request never parks a ckpt 1, so it always copies its prompt-end ckpt 0.
-            if ((was_cancelled || !ds41::runtime::ResidentSlotCheckpointMeta::env_enabled()) &&
+            // Pre-<think> checkpoints also need copied ckpt 0 even when resident ckpt 1 is enabled.
+            if ((was_cancelled || !ds41::runtime::ResidentSlotCheckpointMeta::env_enabled() ||
+                 need_ckpt0_for_pre_think_locked(engine, it->second)) &&
                 cur_seq == prompt_sz &&
                 ds41::runtime::ResidentSlotCheckpointMeta::should_copy_prompt_ckpt0(
                     prompt_sz, engine->parked_mgr.min_prefix_tokens()) &&
@@ -80,6 +82,7 @@ ds41_status_t finish_request_tp4_locked(ds41_engine_t* engine, uint64_t id) {
             }
             cp::Decision dec = cp::decide(in);
             if (dec.park()) {
+                maybe_append_pre_think_ckpt_locked(engine, slot, cur_seq, dec.ckpts);
                 std::vector<int32_t> toks(hist.begin(), hist.begin() + cur_seq);
                 parked_ok = engine->parked_mgr.park_slot_in_namespace(
                     slot, std::move(toks), dec.ckpts, r.cache_ns_id, r.cache_salt_id,
@@ -95,7 +98,10 @@ ds41_status_t finish_request_tp4_locked(ds41_engine_t* engine, uint64_t id) {
             }
             if (engine->cfg.rank == 0) {
                 int32_t c0 = 0, c1 = 0;
-                for (const auto& e : dec.ckpts) (e.ckpt_id == 0 ? c0 : c1) = e.seq_len;
+                for (const auto& e : dec.ckpts) {
+                    if (e.ckpt_id == 0) c0 = e.seq_len;
+                    else if (e.ckpt_id == 1) c1 = e.seq_len;
+                }
                 std::fprintf(stderr,
                     "[ds41_engine] prefix_cancel_park req=%llu slot=%d seq=%d prefill_done=%d parked=%d mode=%s ckpt0=%d ckpt1=%d resume_end=%d\n",
                     static_cast<unsigned long long>(id), slot, cur_seq, r.prefill_done, parked_ok ? 1 : 0,
@@ -107,6 +113,7 @@ ds41_status_t finish_request_tp4_locked(ds41_engine_t* engine, uint64_t id) {
             prompt_ckpt_len <= cur_seq &&
             engine->slot_checkpoints[static_cast<size_t>(slot)][0].valid()) {
             ckpts.push_back({0, prompt_ckpt_len});
+            maybe_append_pre_think_ckpt_locked(engine, slot, cur_seq, ckpts);
         }
         if (cur_seq >= engine->parked_mgr.min_prefix_tokens() &&
             cur_seq > prompt_ckpt_len &&

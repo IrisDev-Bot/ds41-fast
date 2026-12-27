@@ -706,6 +706,9 @@ bool Ds41Tp4Runtime::forward_tokens(
     const bool vision_sp = binv_prefill && vis_chunk_active_ && sp_prefill_eligible_for_rows(M);
     const bool force_prefill_class = micro_forced_class || ((class_chunk || vision_sp) && M <= 1024);
     force_prefill_class_active_ = micro_forced_class || class_chunk;
+    if (!from_l20 && pre_think_ckpt_enabled_ && token_ids != nullptr) {
+        arm_pre_think_capture(slot_ids, token_ids, positions, M, prompt_total_len, out);
+    }
     PrefillCublasLtBlockGuard cublaslt_block_guard(binv_batch_sized);
     log_new_faults();
     ++fault_seq_;
@@ -4341,6 +4344,9 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
     }
     if (!tp2_ws_claim(ds41::tp2_ws::kAllRows, err_out)) return false;
     const Tp2WsPass ws_pass(*this, M_pair);
+    if (pre_think_ckpt_enabled_) {
+        arm_pre_think_capture(slot_ids, token_ids, positions, M_pair, prompt_total_len, out);
+    }
 
     auto quarantine_and_reset_slot = [&]() noexcept {
         if (comm_.abort_transport) comm_.abort_transport();

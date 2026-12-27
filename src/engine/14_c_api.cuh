@@ -1301,6 +1301,13 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     std::fprintf(stderr, "[ds41_engine] rank=0 DS41_L20_CKPT=1 (step %d, %llu MiB per rank)\n", st.step(),
                                  static_cast<unsigned long long>(st.capacity() >> 20));
                 }
+                if (!eng->prefix_park_enabled && eng->tp4_runtime.pre_think_ckpt_enabled()) {
+                    eng->tp4_runtime.set_pre_think_ckpt_enabled(false);
+                }
+                eng->pre_think_ckpt_enabled = eng->prefix_park_enabled && eng->tp4_runtime.pre_think_ckpt_enabled();
+                if (cfg->rank == 0 && eng->pre_think_ckpt_enabled) {
+                    std::fprintf(stderr, "[ds41_engine] rank=0 DS41_PRE_THINK_CKPT=1 (continuation checkpoint at P-1, +12 KiB/even prompt)\n");
+                }
 
                 uint64_t pack_agree_h = 14695981039346656037ULL;
                 pack_agree_h = fnv1a_update(pack_agree_h, hdr.checkpoint_sha256, sizeof(hdr.checkpoint_sha256));
@@ -1527,6 +1534,10 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 // DS41_L20_CKPT: all ranks keep the same checkpoints and know kAdoptFlagL20.
                 if (const uint64_t l20_tag = eng->tp4_runtime.l20_ckpt_startup_tag(); l20_tag != 0ULL) {
                     local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64, &l20_tag, sizeof(l20_tag));
+                }
+                // DS41_PRE_THINK_CKPT: all ranks must capture and restore the P-1 carry delta identically.
+                if (const uint64_t pt_tag = eng->tp4_runtime.pre_think_ckpt_startup_tag(); pt_tag != 0ULL) {
+                    local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64, &pt_tag, sizeof(pt_tag));
                 }
                 // DS41_TP2_PREFILL_SEED: both ranks must keep the same experts after a prefill.
                 if (const uint64_t seed_tag = eng->tp4_runtime.tp2_prefill_seed_startup_tag(); seed_tag != 0ULL) {
@@ -2908,12 +2919,16 @@ static ds41_status_t ds41_engine_submit_internal(
             bool snap_ok = false, hist_ok = false;
             if (park_match.found && static_cast<size_t>(park_match.slot_id) < engine->slot_checkpoints.size() &&
                 park_match.ckpt_id >= 0 && park_match.ckpt_id < ds41::ParkedSlotPrefixManager::kMaxCheckpointsPerSlot) {
-                const auto& snap = engine->slot_checkpoints[static_cast<size_t>(park_match.slot_id)]
-                                                           [static_cast<size_t>(park_match.ckpt_id)];
-                snap_ok = ds41::prefix_resume::share_snapshot_eligible(
-                    snap.valid(), snap.resident_in_place, snap.seq_len, park_match.hit_len);
-                hist_ok = engine->slot_history[static_cast<size_t>(park_match.slot_id)].size() >=
-                          static_cast<size_t>(park_match.hit_len);
+                const int32_t store_id = ds41::pre_think_ckpt::storage_ckpt_id(park_match.ckpt_id);
+                if (store_id >= 0 && store_id < ds41::ParkedSlotPrefixManager::kMaxStoredCheckpoints) {
+                    const auto& snap = engine->slot_checkpoints[static_cast<size_t>(park_match.slot_id)]
+                                                               [static_cast<size_t>(store_id)];
+                    snap_ok = ds41::pre_think_ckpt::share_snapshot_eligible(
+                        snap.valid(), snap.resident_in_place, snap.seq_len, park_match.ckpt_id, park_match.hit_len,
+                        engine->pre_think_ckpt_enabled, snap.pre_think_valid_for(park_match.hit_len));
+                    hist_ok = engine->slot_history[static_cast<size_t>(park_match.slot_id)].size() >=
+                              static_cast<size_t>(park_match.hit_len);
+                }
             }
             share_plan = ds41::prefix_resume::share_plan_wanted(
                 resume_plan.found, park_match.found, !prefix_ok, engine->prefix_share_enabled, snap_ok, hist_ok);
@@ -3815,7 +3830,7 @@ static ds41_status_t ds41_engine_submit_internal(
             // request). adopt_parked_slot_lockstep_locked already dropped resident ones and any
             // beyond hit_len, so these hold exactly [0, seq_len) of untouched state.
             if (static_cast<size_t>(slot_id) < engine->slot_checkpoints.size()) {
-                for (int c = 0; c < 2 && c < ds41::ParkedSlotPrefixManager::kMaxCheckpointsPerSlot; ++c) {
+                for (int c = 0; c < 2 && c < ds41::ParkedSlotPrefixManager::kMaxStoredCheckpoints; ++c) {
                     const auto& ck = engine->slot_checkpoints[static_cast<size_t>(slot_id)][static_cast<size_t>(c)];
                     r.adopted_ckpt_len[c] = (ck.valid() && !ck.resident_in_place) ? ck.seq_len : 0;
                 }
