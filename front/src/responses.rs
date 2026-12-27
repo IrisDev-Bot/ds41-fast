@@ -1221,7 +1221,6 @@ fn generate(
             idle_until = keepalive.map(|d| Instant::now() + d);
             continue;
         };
-        idle_until = keepalive.map(|d| Instant::now() + d);
         if tokens.is_empty() {
             continue;
         }
@@ -1293,6 +1292,7 @@ fn generate(
         if !out.frames.is_empty() {
             send(Some(&out.frames)).map_err(|_| GenerationError::Disconnected)?;
             out.frames.clear();
+            idle_until = keepalive.map(|d| Instant::now() + d);
         }
     }
 }

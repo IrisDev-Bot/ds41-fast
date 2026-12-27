@@ -82,7 +82,7 @@ scripts/cluster_start.sh --config cluster.conf
 
 curl -fsS http://127.0.0.1:8199/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"deepseek-v4.1-flash-1214","messages":[{"role":"user","content":"Say hello."}],"max_tokens":64}'
+  -d '{"model":"deepseek-v4.1-flash-1214","messages":[{"role":"user","content":"Say hello."}],"reasoning_effort":"none","max_tokens":64}'
 ```
 
 The number of hosts in the file selects the topology. To stop, run `scripts/cluster_stop.sh --config cluster.conf`.

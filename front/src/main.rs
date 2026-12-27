@@ -3744,8 +3744,8 @@ impl StepRecv<'_> {
         }
     }
 
-    /// Like `recv_next`, but returns `Ok(None)` once `idle_until` passes without a batch, so a
-    /// streaming caller can write an SSE keepalive while the engine prefills a long prompt.
+    /// Like `recv_next`, but returns `Ok(None)` once `idle_until` has passed, even with a batch
+    /// waiting, so a streaming caller can write an SSE keepalive and then has to move `idle_until`.
     fn recv_next_until(
         &mut self,
         wait: &mut GenerationWait<'_>,
@@ -6125,8 +6125,9 @@ fn handle_http(engine: &ffi::LoadedEngine, req: &str) -> String {
 
 // SO_SNDTIMEO bounds each blocking write. Also bound retries so a client
 // reading a few bytes at a time cannot reset the budget for a whole frame.
-/// SSE keepalive while a stream is silent (long prefill, or a step blocked behind another
-/// request's prefill chunk). `DS41_SSE_KEEPALIVE_SECS` (default 10, 0 = off).
+/// SSE keepalive while a stream is silent: a long prefill, a step blocked behind another
+/// request's prefill chunk, or a tool argument that is held back until it is complete. So the time
+/// counts from the last frame written, not from the last token. `DS41_SSE_KEEPALIVE_SECS` (default 10, 0 = off).
 fn sse_keepalive_interval() -> Option<Duration> {
     #[cfg(test)]
     if let Some(ms) = TEST_KEEPALIVE_MS.with(|c| c.get()) {
@@ -6395,7 +6396,6 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
                 return;
             }
         };
-        next_keepalive = keepalive.map(|d| Instant::now() + d);
         if toks.is_empty() {
             continue;
         }
@@ -6499,6 +6499,7 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
             emitted_frame = true;
         }
         if emitted_frame {
+            next_keepalive = keepalive.map(|d| Instant::now() + d);
             if let (Some(start), Some(enc), Some(submit), Some(step)) =
                 (trace_start, tokenize_start, submitted, first_step.take())
             {
@@ -6761,7 +6762,6 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
                 return;
             }
         };
-        next_keepalive = keepalive.map(|d| Instant::now() + d);
         if toks.is_empty() {
             continue;
         }
@@ -6935,6 +6935,7 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
             }
         }
         if emitted_frame {
+            next_keepalive = keepalive.map(|d| Instant::now() + d);
             if let (Some(start), Some(enc), Some(submit), Some(step)) =
                 (trace_start, tokenize_start, submitted, first_step.take())
             {
@@ -7862,7 +7863,6 @@ fn serve_parsed_openai_completions_live<B: EngineBackend>(
                 return;
             }
         };
-        next_keepalive = keepalive.map(|d| Instant::now() + d);
         if toks.is_empty() {
             continue;
         }
@@ -7893,6 +7893,7 @@ fn serve_parsed_openai_completions_live<B: EngineBackend>(
                 stream.cancel();
                 return;
             }
+            next_keepalive = keepalive.map(|d| Instant::now() + d);
         }
         if stop_hit {
             finish_reason_code = 1;
@@ -13524,6 +13525,7 @@ sys.stdout.buffer.write(out.tobytes())
         prefix: Option<ffi::Ds41PrefixInfo>,
         // Silence before the first batch (a long prefill), delivered by a sender thread.
         first_delay: Option<Duration>,
+        step_delay: Option<Duration>,
     }
 
     impl ScriptedBackend {
@@ -13533,6 +13535,7 @@ sys.stdout.buffer.write(out.tobytes())
                 steps: Mutex::new(streams),
                 prefix: None,
                 first_delay: None,
+                step_delay: None,
             }
         }
 
@@ -13587,10 +13590,12 @@ sys.stdout.buffer.write(out.tobytes())
                 guard.remove(0)
             };
             let (tx, rx) = mpsc::sync_channel(batches.len().max(1) + 1);
-            if let Some(delay) = self.first_delay {
+            if self.first_delay.or(self.step_delay).is_some() {
+                let (first, step) = (self.first_delay.unwrap_or_default(), self.step_delay.unwrap_or_default());
                 std::thread::spawn(move || {
-                    std::thread::sleep(delay);
+                    std::thread::sleep(first);
                     for b in batches {
+                        std::thread::sleep(step);
                         let _ = tx.send(b);
                     }
                 });
@@ -15090,6 +15095,43 @@ sys.stdout.buffer.write(out.tobytes())
             })
             .collect();
         assert_eq!(content, "Hello there");
+    }
+
+    /// A tool argument that is no string is sent in one piece, so a long one has to be bridged.
+    #[test]
+    fn streams_keep_alive_while_a_tool_argument_is_held_back() {
+        let tok = default_fallback_tokenizer();
+        let numbers: Vec<String> = (0..60).map(|i| i.to_string()).collect();
+        let call = format!(
+            "</think><｜DSML｜ calls>\n<｜DSML｜ invoke name=\"run\">\n<｜DSML｜ parameter name=\"list\" string=\"false\">[{}]</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+            numbers.join(", ")
+        );
+        let ids = tok.encode_prompt(&generated(&call));
+        let backend = || {
+            let mut chunks: Vec<_> = ids.iter().map(|&id| (vec![id], None)).collect();
+            chunks.push((Vec::new(), Some(1)));
+            let mut b = ScriptedBackend::from_token_chunks(chunks);
+            b.step_delay = Some(Duration::from_millis(4));
+            b
+        };
+        let held_back = |raw: &str, start: &str, ping: &str| {
+            let from = raw.find(start).unwrap_or_else(|| panic!("no {start}: {raw}"));
+            let to = from + raw[from..].find("58,59]").unwrap_or_else(|| panic!("no argument: {raw}"));
+            raw[from..to].matches(ping).count()
+        };
+        let openai = OAI_STREAM_REQ.replace("\"max_tokens\":64", "\"max_tokens\":1024,\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"run\",\"parameters\":{\"type\":\"object\",\"properties\":{\"list\":{\"type\":\"array\"}}}}}]");
+        let mut out = Vec::new();
+        with_keepalive_ms(Some(60), || assert!(try_serve_openai_chat_live(&backend(), tok, &openai, &mut out, &|| false)));
+        let raw = String::from_utf8(out).unwrap();
+        assert!(held_back(&raw, "\"name\":\"run\"", OPENAI_SSE_KEEPALIVE) >= 2, "{raw}");
+        assert!(raw.contains("\"finish_reason\":\"tool_calls\"") && raw.ends_with("data: [DONE]\n\n"), "{raw}");
+
+        let anthropic = ANTH_STREAM_REQ.replace("\"max_tokens\":64", "\"max_tokens\":1024,\"tools\":[{\"name\":\"run\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"list\":{\"type\":\"array\"}}}}]");
+        let mut out = Vec::new();
+        with_keepalive_ms(Some(60), || assert!(try_serve_anthropic_messages_live(&backend(), tok, &anthropic, &mut out, &|| false)));
+        let raw = String::from_utf8(out).unwrap();
+        assert!(held_back(&raw, "\"name\":\"run\"", ANTHROPIC_SSE_PING) >= 2, "{raw}");
+        assert!(raw.contains("\"stop_reason\":\"tool_use\""), "{raw}");
     }
 
     #[test]
