@@ -283,7 +283,6 @@ scripts/cluster_start.sh --config cluster.conf --glp /path/to/vector.gguf --glp-
 ```
 
 - Vision reserves a 211.30&nbsp;MiB workspace and adds 0.00&nbsp;MiB of weight RAM.
-- Send [inline base64 images](vision.md#send-an-image) as `image/png`, `image/jpeg`, `image/jpg` or `image/webp`. WebP must be a still image and needs `libwebp7` on rank 0.
 - The GLP file must exist at the same path on all nodes. The launcher compares its SHA-256.
 - With `--no-vision` / `DS41_VISION=0`, image requests get HTTP `400`.
 - To change either feature, stop the cluster and launch again.

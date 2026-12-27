@@ -1,10 +1,8 @@
 //! Clean-room image decoding and DeepSeek-V4.1-Flash-1214 vision preprocessing.
 //!
-//! PNG and JPEG use the bounded allocator in `img/decode.c`. Still WebP uses
-//! the system library on demand. All three share base64 and PIL-compatible
+//! Zero external crates: uses vendored `stb_image.h` (PNG + JPEG only, bounded
+//! memory allocator via `img/decode.c`) and pure-Rust base64 + PIL-compatible
 //! antialiased bicubic resize (`ImageOps.pad(..., method=BICUBIC)`).
-
-pub(crate) mod webp;
 
 use crate::ffi;
 use crate::vision_cache::{FeatureBuf, FeatureCache, Grid, Lookup, SourceId, FEATURE_DIM};
@@ -329,7 +327,7 @@ pub fn count_kept(bytes: usize) -> VisionHostReservation {
     VisionHostGuard { counter: &KEPT_FILE_BYTES, bytes }
 }
 
-/// File whose pixels the engine may ask for later. Its bytes count until they are dropped.
+/// Bytes of a PNG or JPEG whose pixels the engine may ask for later. They count until they are dropped.
 #[derive(Debug)]
 struct KeptFile {
     bytes: Vec<u8>,
@@ -569,7 +567,7 @@ impl<'a> Preparing<'a> {
 pub fn resolve_image_until(base64: &str, cache: &FeatureCache, request: &Preparing) -> Result<PreparedImage, String> {
     if !cache.is_active() {
         let decoder = request.place(&DECODERS)?;
-        return prepare_image_from_bytes_with_permit(decoder.file(base64)?, decoder, request.disconnected);
+        return prepare_image_from_bytes_with_permit(decoder.file(base64)?, decoder);
     }
     let look = request.place(&LOOKS)?;
     let raw = look.file(base64)?;
@@ -594,7 +592,7 @@ pub fn resolve_image_until(base64: &str, cache: &FeatureCache, request: &Prepari
                     (decoder.file(base64)?, decoder)
                 }
             };
-            let mut img = prepare_image_from_bytes_with_permit(raw, decoder, request.disconnected)?;
+            let mut img = prepare_image_from_bytes_with_permit(raw, decoder)?;
             img.source_id = id;
             Ok(img)
         }
@@ -1015,17 +1013,18 @@ pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Check the label here. The file itself chooses the decoder.
+/// Validate supported image media types (`image/png`, `image/jpeg`, `image/jpg`).
 pub fn is_supported_media_type(mt: &str) -> bool {
-    ["image/png", "image/jpeg", "image/jpg", "image/webp"].iter().any(|t| mt.trim().eq_ignore_ascii_case(t))
+    let norm = mt.trim().to_ascii_lowercase();
+    matches!(norm.as_str(), "image/png" | "image/jpeg" | "image/jpg")
 }
 
-/// The base64 text in an inline image URL.
+/// The base64 text in an OpenAI `image_url` string. Strictly allows only `data:image/(png|jpeg|jpg);base64,...`.
 pub fn data_url_payload(url: &str) -> Result<&str, String> {
     let trimmed = url.trim();
     if !trimmed.starts_with("data:") {
         return Err(
-            "only inline data:image/(png|jpeg|jpg|webp);base64,... URLs are supported (remote/file URLs are disabled)"
+            "only inline data:image/(png|jpeg);base64,... URLs are supported (remote/file URLs are disabled)"
                 .to_string(),
         );
     }
@@ -1037,7 +1036,7 @@ pub fn data_url_payload(url: &str) -> Result<&str, String> {
     let media_type = parts.next().unwrap_or("");
     if !is_supported_media_type(media_type) {
         return Err(format!(
-            "unsupported image media type '{media_type}' (expected image/png, image/jpeg, image/jpg or image/webp)"
+            "unsupported image media type '{media_type}' (expected image/png or image/jpeg)"
         ));
     }
     let has_base64 = parts.any(|p| p.trim().eq_ignore_ascii_case("base64"));
@@ -1059,44 +1058,17 @@ fn has_valid_png_or_jpeg_magic(raw: &[u8]) -> bool {
     is_png || is_jpeg
 }
 
-/// Check the dimensions before allocating pixels or starting either decoder.
-fn rgb_len(w: u32, h: u32) -> Result<usize, String> {
-    if w == 0 || h == 0 {
-        return Err("image dimensions must be positive".to_string());
-    }
-    if w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM {
-        return Err(format!("image dimension {w}x{h} exceeds max {MAX_IMAGE_DIM}"));
-    }
-    let pixels = u64::from(w) * u64::from(h);
-    if pixels > MAX_IMAGE_PIXELS {
-        return Err(format!("image pixel count {pixels} exceeds max {MAX_IMAGE_PIXELS}"));
-    }
-    (pixels as usize).checked_mul(3).ok_or_else(|| "image RGB buffer size overflow".to_string())
-}
-
-fn check_file_size(len: usize) -> Result<(), String> {
-    if len == 0 {
+/// Decode raw PNG/JPEG bytes to RGB24 `(width, height, rgb_bytes)`.
+/// Production callers hold a `DecodePermit` across decode + resize.
+pub fn decode_png_or_jpeg_rgb(raw: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    if raw.is_empty() {
         return Err("empty image data".to_string());
     }
-    if len > MAX_RAW_IMAGE_BYTES || len > i32::MAX as usize {
+    if raw.len() > MAX_RAW_IMAGE_BYTES || raw.len() > i32::MAX as usize {
         return Err("image payload too large".to_string());
     }
-    Ok(())
-}
-
-/// Both the first and a deferred decode hold a permit through the resize.
-fn decode_image_rgb(raw: &[u8], cancelled: &dyn Fn() -> bool) -> Result<(u32, u32, Vec<u8>), String> {
-    if raw.starts_with(b"RIFF") && raw.get(8..12) == Some(b"WEBP") {
-        check_file_size(raw.len())?;
-        return webp::decode(raw, cancelled);
-    }
-    decode_png_or_jpeg_rgb(raw)
-}
-
-pub fn decode_png_or_jpeg_rgb(raw: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
-    check_file_size(raw.len())?;
     if !has_valid_png_or_jpeg_magic(raw) {
-        return Err("expected PNG, JPEG or still WebP image data".to_string());
+        return Err("image bytes are neither valid PNG nor valid JPEG".to_string());
     }
     let mut w: c_int = 0;
     let mut h: c_int = 0;
@@ -1108,7 +1080,17 @@ pub fn decode_png_or_jpeg_rgb(raw: &[u8]) -> Result<(u32, u32, Vec<u8>), String>
     }
     let wu = w as u32;
     let hu = h as u32;
-    let mut rgb = vec![0u8; rgb_len(wu, hu)?];
+    if wu > MAX_IMAGE_DIM || hu > MAX_IMAGE_DIM {
+        return Err(format!("image dimension {wu}x{hu} exceeds max {MAX_IMAGE_DIM}"));
+    }
+    let pixels = (wu as u64).saturating_mul(hu as u64);
+    if pixels == 0 || pixels > MAX_IMAGE_PIXELS {
+        return Err(format!("image pixel count {pixels} exceeds max {MAX_IMAGE_PIXELS}"));
+    }
+    let rgb_len = (pixels as usize)
+        .checked_mul(3)
+        .ok_or_else(|| "image RGB buffer size overflow".to_string())?;
+    let mut rgb = vec![0u8; rgb_len];
     let dec_ok = unsafe {
         ds41_img_decode_rgb(
             raw.as_ptr(),
@@ -1343,10 +1325,10 @@ fn pack_patches_f32(rgb: &[u8], best_w: u32, best_h: u32, n_vit_h: u32, n_vit_w:
     out
 }
 
-/// Full preprocessing from the file to `PreparedImage`.
+/// Full end-to-end preprocessing from raw PNG/JPEG bytes to `PreparedImage`.
 #[cfg(test)]
 pub fn prepare_image_from_bytes(raw: &[u8]) -> Result<PreparedImage, String> {
-    prepare_image_from_bytes_with_permit(raw.to_vec(), DecodePermit::acquire_until(None, &|| false).unwrap(), &|| false)
+    prepare_image_from_bytes_with_permit(raw.to_vec(), DecodePermit::acquire_until(None, &|| false).unwrap())
 }
 
 fn check_resolve_budget(
@@ -1383,9 +1365,8 @@ fn prepare_image_from_bytes_until(
             ffi::DS41_ERR_INVALID_ARG
         })
     };
-    let decoded = decode_image_rgb(raw, &|| check_resolve_budget(deadline, disconnected).is_err());
+    let (w, h, rgb) = decode_png_or_jpeg_rgb(raw).map_err(map_err)?;
     check_resolve_budget(deadline, disconnected)?;
-    let (w, h, rgb) = decoded.map_err(map_err)?;
     let plan = plan_image_grid_1214(w, h).map_err(map_err)?;
     let patch_bytes = (plan.n_vit_h as usize)
         .checked_mul(plan.n_vit_w as usize)
@@ -1422,12 +1403,8 @@ fn prepare_image_from_bytes_until(
     })
 }
 
-fn prepare_image_from_bytes_with_permit(
-    raw: Vec<u8>,
-    decode_permit: DecodePermit,
-    disconnected: &dyn Fn() -> bool,
-) -> Result<PreparedImage, String> {
-    let (w, h, rgb) = decode_image_rgb(&raw, disconnected)?;
+fn prepare_image_from_bytes_with_permit(raw: Vec<u8>, decode_permit: DecodePermit) -> Result<PreparedImage, String> {
+    let (w, h, rgb) = decode_png_or_jpeg_rgb(&raw)?;
     let plan = plan_image_grid_1214(w, h)?;
     let patch_bytes = (plan.n_vit_h as usize)
         .checked_mul(plan.n_vit_w as usize)

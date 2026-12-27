@@ -61,7 +61,6 @@ Each change was measured alone, so do not add them up. All are on by default. [T
 
 ### New (v0.20.0)
 
-- **Still WebP** works wherever you can send a PNG or JPEG. It needs [`libwebp7`](docs/vision.md#send-an-image) on rank 0.
 - **`top_p`, `top_k` and `min_p` work with a temperature above 0,** on one to four Sparks and all endpoints (`/v1/responses` has only `top_p`). Before, such requests got HTTP `400`. The answer is exactly the one of a draw among the tokens that stay, for every seed. Steps without such a request do no extra work. [How it works](docs/tuning.md#top_p-top_k-and-min_p).
 - **More pictures:** up to 128 per request and 26,214 picture tokens, for example 40 of 1024×1024, about 20 new ones of that size at a time. Above a limit you get a clear error with the numbers. [Limits](docs/vision.md).
 - **JSON schemas cost less** (`DS41_JSON_SCHEMA=1`, off by default): 1 to 2% of the speed at temperature 0 instead of about 17% on two and 26% on three Sparks, and nothing measurable on one. [How it works](docs/tuning.md#ds41_json_schema).

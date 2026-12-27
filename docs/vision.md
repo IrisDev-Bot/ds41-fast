@@ -138,22 +138,16 @@ The log line `vision job=... done: ... units in ... slices, gpu ... ms, wall ...
 
 ## Send an Image
 
-Send inline base64 PNG, JPEG or still WebP. The server accepts `image/png`, `image/jpeg`, `image/jpg` and `image/webp`. The file bytes decide which decoder reads it. Remote and file URLs are rejected.
-
-WebP uses `libwebp.so.7` on rank 0. If it is missing, WebP requests get HTTP `400`. Install `libwebp7` and restart the server. Startup, PNG and JPEG do not need it. Animated WebP gets HTTP `400`.
-
-For PNG and WebP the server keeps the RGB values and drops alpha, even for fully transparent pixels.
+Images must be inline base64 PNG or JPEG. Remote and file URLs are rejected to prevent SSRF.
 
 **OpenAI** `/v1/chat/completions`:
 
 ```json
 {
   "type": "image_url",
-  "image_url": { "url": "data:image/webp;base64,..." }
+  "image_url": { "url": "data:image/png;base64,..." }
 }
 ```
-
-On `/v1/responses` use `{"type":"input_image","image_url":"data:image/webp;base64,..."}`.
 
 **Anthropic** `/v1/messages` and `/v1/messages/count_tokens`:
 
@@ -197,8 +191,6 @@ An agent that adds, replaces or removes a screenshot keeps the cached text befor
 | Concurrent image decodes | `2` | Frontend, held through decode and resize |
 | Outstanding vision buffers | `256 MiB` total | Frontend + engine |
 | Free RAM needed to admit an image | `min_free_ram_mib + 4 × slab + 64 MiB` | Checked before encoding |
-
-On Linux each WebP decode runs in a copy of the server started through `/proc/self/exe`. Its 192 MiB limit includes the decoder's tables and its copy of the pixels. If the system cannot set this limit or the file needs more, the request gets HTTP `400`.
 
 The limits per request count every image of the conversation, old ones too. Each request has its own, so several agents do not share them.
 
