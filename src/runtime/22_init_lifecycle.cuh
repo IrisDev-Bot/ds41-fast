@@ -3389,7 +3389,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     tp2_residency_digest_u64_ = ds41::tp2_ws::fold_split(tp2_residency_digest_u64_, tp2_pool_backing_.loan_count);
     const double preload_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pre0).count();
     // Not right after the slabs were allocated: for some seconds the driver still cleans what went back.
-    if (is_mode_a && ds41::page_kinds::switch_from_env(weights_->world_size()).speeds()) {
+    if (is_mode_a && ds41::page_kinds::switch_from_env(weights_->world_size()).weights()) {
         std::vector<ds41::page_kinds::Span> layers;
         for (uint32_t l = 0u; l < ds41::tp2::kNumLayers; ++l) {
             if (!tp2_resident_cuda_ptrs_[l] || tp2_resident_from_carveout_[l]) continue;
