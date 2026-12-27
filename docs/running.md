@@ -434,7 +434,7 @@ If NaN or Inf appears in a request's hidden state, logits or KV state, or its la
 
 - **OpenAI:** HTTP 500 with `error.code = "numerical_fault"`. In a stream: an `error` event and no `[DONE]`.
 - **Anthropic:** HTTP 500 or an `error` event of type `api_error` whose message starts with `numerical fault`.
-- The slot is reset on all ranks and never enters the prefix cache, so a retry starts from clean state.
+- The slot is reset on all ranks and never enters the prefix cache, so a retry starts from clean state. Exception: with `DS41_NVME_KV=1`, a prefix that was restored from the SSD stays there and can be restored again. If a retry fails too, change the beginning of the prompt or restart with `DS41_NVME_KV=0`.
 - `/metrics` counts these requests in `ds41_numerical_faults_total`. Rank 0 logs `numerical fault rank=0 req=...`.
 - Every rank logs what it saw: `numerical fault rank=R` with the slot or row and the check (`kv-latent`, `head`, `router`). Lines marked `log-only` never end a request. At startup each rank prints `fault reporting on rank=R`.
 

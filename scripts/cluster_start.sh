@@ -880,9 +880,10 @@ A="$(avail_mib)"
 if [ "$WORLD_SIZE" -ge 3 ]; then # the whole pack goes into memory. Too little would only show when the watchdog ends the server while it loads.
   PACK_BYTES="$(stat -L -c %s "$PACK_DIR/rank$RANK.ds41")" || fail "cannot stat $PACK_DIR/rank$RANK.ds41"
   PACK_MIB=$((PACK_BYTES / 1048576))
-  if [ "$WORLD_SIZE" = 3 ]; then REST_MIB=6000; else REST_MIB=3000; fi # no start gets by with less (default: 10.5 and 6.3 GiB)
-  [ "$A" -ge $((PACK_MIB + REST_MIB + MIN_FREE_MIB)) ] \
-    || fail "MemAvailable $A MiB is too little: the pack takes $PACK_MIB MiB, the rest of the start $REST_MIB MiB, and $MIN_FREE_MIB MiB stay free (DS41_MIN_FREE_MIB)"
+  # No start gets by with less than REST_MIB (default: 10.5 and 6.3 GiB). On three nodes the engine keeps 512 MiB more free than the watchdog.
+  if [ "$WORLD_SIZE" = 3 ]; then REST_MIB=6000; KEEP_MIB=$((MIN_FREE_MIB + 512)); else REST_MIB=3000; KEEP_MIB=$MIN_FREE_MIB; fi
+  [ "$A" -ge $((PACK_MIB + REST_MIB + KEEP_MIB)) ] \
+    || fail "MemAvailable $A MiB is too little: the pack takes $PACK_MIB MiB, the rest of the start $REST_MIB MiB, and $KEEP_MIB MiB stay free (DS41_MIN_FREE_MIB=$MIN_FREE_MIB)"
 fi
 SHA_BIN="$(sha256sum "$BIN" | awk "{print \$1}")" || fail "sha256sum failed on $BIN"
 SHA_LIB="$(sha256sum "$LIB" | awk "{print \$1}")" || fail "sha256sum failed on $LIB"

@@ -122,7 +122,7 @@ DS41_VERBS=rocep1s0f0:3,roceP2p1s0f0:3                  # device:GID index
 - **`DS41_HOSTS`** are SSH names. The Spark that you start from needs SSH without a password to both, also to itself.
 - **`DS41_PEERS`** is for the handshake and control messages. Use the addresses of the cable; those of the management network work too. All model data goes over the devices in `DS41_VERBS`. Pictures do too, unless you switch that off (`DS41_TP2_VISION_ROCE=0`) or the two GPUs cannot use the cable directly; then they go to these addresses.
 
-A start takes about TBD-220&nbsp;s. The first start takes longer, because it also compares the Engram tables with their checksums. The logs are `~/.cache/ds41-fast-cluster/rank<r>.log` on each Spark. After a good start both have a line with `READY engine='ds41-fast-sm121a-v0.6-tp2'` and the same `residency_digest`. To stop, run `scripts/cluster_stop.sh --config cluster.conf`. Each log then has a line `[ds41_engine] rank=<r> is down`. Without it, look at the end of the log for the reason: that server left behind an error, crashed or was killed.
+A start takes about TBD-220&nbsp;s. The first start takes longer, because it also compares the Engram tables with their checksums. The logs are `~/.cache/ds41-fast-cluster/rank<r>.log` on each Spark. After a good start both have a line with `READY engine='ds41-fast-sm121a-v0.6-tp2'` and the same `residency_digest`. To stop, run `scripts/cluster_stop.sh --config cluster.conf`. Each log then has a line `[ds41_engine] rank=<r> is down`. Without it, look at the end of the log for the reason: that server left behind an error, crashed or was killed, or the drive was full.
 
 The server listens on `127.0.0.1:8199` of rank 0 only and has no authentication. To use it from another computer, forward the port: `ssh -N -L 8199:127.0.0.1:8199 spark-01`.
 
@@ -159,7 +159,7 @@ Measured on 2026-12-26 with one 200G cable and v0.20.0: default settings, CUDA 1
 | :--- | ---: | ---: | ---: | ---: | ---: |
 | Cold prefill, tokens / TTFT, tok/s | TBD-212 | TBD-213 | TBD-214 | TBD-215 | TBD-216 |
 
-A long prompt is read in chunks of 16,384 tokens. If the last one, two or three chunks can take in the rest of the prompt with up to 18,432 tokens each, they do, and the prompt needs one chunk less: the first token of 17K new tokens comes 25% sooner, of 36.5K 9%. At the lengths in this table that makes no clear difference. Compared with v0.19.0, the first token comes between 2.7% sooner (16K) and 1.6% later (256K).
+A long prompt is read in chunks of 16,384 tokens. If no other request is running, the prompt has no pictures, and the last one, two or three chunks can take in the rest of the prompt with up to 18,432 tokens each, they do, and the prompt needs one chunk less: the first token of 17K new tokens comes 25% sooner, of 36.5K 9%. At the lengths in this table that makes no clear difference. Compared with v0.19.0, the first token comes between 2.7% sooner (16K) and 1.6% later (256K).
 
 These prompts are synthetic. Ordinary text needs more experts from the SSD: with v0.19.0 its rate was three quarters of the `sparkDash` rate of that version at 32K and four fifths at 128K ([numbers](one-and-two-sparks-details.md#ordinary-text-as-a-prompt)). `sparkDash` itself reports a higher rate, because it subtracts the TBD-217&nbsp;s of a very short prompt ([how](benchmarks.md#how-sparkdash-measures)): TBD-218&nbsp;tok/s at 32K and TBD-219&nbsp;tok/s at 128K.
 

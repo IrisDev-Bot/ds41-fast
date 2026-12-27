@@ -149,7 +149,7 @@ class EngramShaTests(unittest.TestCase):
         """Three and four nodes load the whole pack. A node without room for it says so before anything starts."""
         (self.work / "proc").mkdir()
         (self.work / "proc/meminfo").write_text(f"MemAvailable: {102400 * 1024} kB\n")
-        for world, rest in ((3, 6000), (4, 3000)):
+        for world, rest in ((3, 6512), (4, 3000)):  # three: 512 MiB more, the floor of the engine
             with self.subTest(world=world):
                 self.make_pack(world)
                 fits = 102400 - rest - 3072
@@ -1080,16 +1080,17 @@ class LauncherTests(unittest.TestCase):
 
     @unittest.skipUnless(os.access("/dev/shm", os.W_OK), "needs the RAM disk of Linux")
     def test_stop_with_full_drive(self):
-        with tempfile.TemporaryDirectory() as work:
-            full = Path(work) / "mktemp"
-            full.write_text('#!/bin/sh\ncase "$*" in */dev/shm/*) exec /usr/bin/mktemp "$@" ;; esac\n'
-                            'echo "No space left on device" >&2; exit 1\n')
-            full.chmod(0o755)
-            env = {k: v for k, v in os.environ.items() if not k.startswith("DS41_") and k != "TMPDIR"}
-            env.update(PATH=f"{work}:{env['PATH']}", DS41_RUN_DIR=f"{work}/none")
-            out = subprocess.run(["bash", str(STOP), "--world-size=1"], env=env, capture_output=True, text=True, timeout=60)
-            self.assertEqual(out.returncode, 0, out.stderr)
-            self.assertIn("not running", out.stdout)
+        for room in ("/dev/shm", "/tmp"):  # the only place that still takes a file
+            with self.subTest(room=room), tempfile.TemporaryDirectory(dir=room) as work:
+                full = Path(work) / "mktemp"
+                full.write_text(f'#!/bin/sh\ncase "$*" in *{room}/ds41-*) exec /usr/bin/mktemp "$@" ;; esac\n'
+                                'echo "No space left on device" >&2; exit 1\n')
+                full.chmod(0o755)
+                env = {k: v for k, v in os.environ.items() if not k.startswith("DS41_") and k != "TMPDIR"}
+                env.update(PATH=f"{work}:{env['PATH']}", DS41_RUN_DIR=f"{work}/none")
+                out = subprocess.run(["bash", str(STOP), "--world-size=1"], env=env, capture_output=True, text=True, timeout=60)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertIn("not running", out.stdout)
 
     def test_expert_pool_size_setting(self):
         for world in ("1", "2"):

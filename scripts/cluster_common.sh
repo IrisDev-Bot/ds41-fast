@@ -10,8 +10,15 @@ SETTINGS="DS41_HOSTS DS41_PEERS DS41_PEERS_RAIL1 DS41_VERBS DS41_SERVE_BIN DS41_
   DS41_RUN_DIR DS41_HEALTH_TIMEOUT DS41_STOP_TIMEOUT DS41_SSH DS41_EXTRA_ARGS DS41_ENV DS41_TP3_SWITCHED
   DS41_VERIFY_ENGRAM"
 
-# With a full drive the server must still be stopped, so temporary files (here-strings of bash too) go to the RAM disk of Linux.
-[[ -n "${TMPDIR:-}" || ! -d /dev/shm || ! -w /dev/shm ]] || TMPDIR=/dev/shm
+# With a full drive the server must still be stopped: if /tmp takes no file, temporary files (here-strings of bash too) go to the RAM disk of Linux.
+takes_file() { # <directory>
+  local f rc=0
+  f="$(mktemp "$1/ds41-room.XXXXXX" 2>/dev/null)" || return 1
+  { printf '%8192s' "" >"$f"; } 2>/dev/null || rc=1
+  rm -f "$f"
+  return "$rc"
+}
+if [[ -z "${TMPDIR:-}" ]] && ! takes_file /tmp && takes_file /dev/shm; then TMPDIR=/dev/shm; fi
 
 usage() { awk 'NR == 1 { next } /^$/ { exit } { sub(/^# ?/, ""); print }' "$0"; }
 die()   { echo "$SCRIPT_NAME: $*" >&2; exit 1; }
