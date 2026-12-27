@@ -211,32 +211,22 @@ struct SimFile {
 struct SimPool {
     static constexpr uint32_t kLayer = 16u;
     static constexpr uint32_t kCap   = 4u;
-    static constexpr uint32_t kPromptShift = 2u; // the ring for prompts has so many buffers of its own in front of the others
     struct Options {
         uint32_t num_layers     = 1u;
         uint32_t num_blobs      = 3u; // Different experts of the file
         uint32_t staging_slots  = 8u;
-        uint32_t overflow_slots = 0u; // Compute-only staging beyond `staging_slots`, in each of `overflow_banks`
-        uint32_t overflow_banks = 1u;
+        uint32_t overflow_slots = 0u; // Compute-only staging beyond `staging_slots`
         bool     probation      = false;
         bool     compact_file   = false; // needs a compact pool
         CompactSlotLayout layout = kLayoutW2; // expert width
-        uint32_t writable       = 0u;    // DS41_TP1_ROTATE_SLOTS: of the kCap slots of a layer. Needs a compact file.
-        std::function<std::unique_ptr<INvmeUringBackend>(std::unique_ptr<INvmeUringBackend>)> wrap_drive; // Optional
     };
 
     SimFile             file;
     Options             opt;
-    Tp2HostNumaSlab     staging, pad, resident, scrap, overflow, probation, writable, none;
-    DriveCells          cells;
+    Tp2HostNumaSlab     staging, pad, resident, scrap, overflow, probation;
     NvmeArbiter         arbiter;
     Tp2NvmeUringEngine  engine;
     Tp2PoolBacking      backing;
-    std::vector<RegisteredBufDesc> bufs; // of `engine`
-    size_t              bufs_without = 0u; // DS41_TP1_ROTATE_SLOTS: those behind them are the memory of the slots
-    // The same for the ring for prompts, which knows each buffer under another number: its own ones, then the memory of the slots and of
-    // read-ahead. A test opens that ring itself.
-    std::vector<RegisteredBufDesc> prompt_own, prompt_memory;
 
     explicit SimPool(bool compact) : SimPool(compact, Options{}) {}
     SimPool(bool compact, const Options& options) : opt(options) {
@@ -258,63 +248,33 @@ struct SimPool {
         }
         backing.demand_staging_base  = staging.bytes_ptr();
         backing.demand_staging_slots = opt.staging_slots;
+        std::vector<RegisteredBufDesc> bufs;
         CHECK(sa::build_mode_a_registered_buffers(staging, pad, bufs));
         if (opt.overflow_slots > 0u) {
-            CHECK(overflow.alloc(opt.overflow_banks * opt.overflow_slots * blob_bytes, true, true));
-            for (uint32_t b = 0u; b < opt.overflow_banks; ++b) {
-                backing.overflow_staging_bases[b]          = overflow.bytes_ptr() + b * opt.overflow_slots * blob_bytes;
-                backing.overflow_staging_slots_per_bank[b] = opt.overflow_slots;
-                backing.overflow_staging_buf_idxs[b]       = static_cast<uint16_t>(bufs.size());
-                bufs.push_back({backing.overflow_staging_bases[b], opt.overflow_slots * blob_bytes});
-            }
-            backing.overflow_staging_total_slots = opt.overflow_banks * opt.overflow_slots;
-        }
-        if (opt.writable > 0u) {
-            CHECK(none.alloc(kPromptShift * kPageBytes, true, true));
-            for (uint32_t i = 0u; i < kPromptShift; ++i) prompt_own.push_back({none.bytes_ptr() + i * kPageBytes, kPageBytes});
-            prompt_own.insert(prompt_own.end(), bufs.begin(), bufs.end());
+            CHECK(overflow.alloc(opt.overflow_slots * blob_bytes, true, true));
+            backing.overflow_staging_bases[0]          = overflow.bytes_ptr();
+            backing.overflow_staging_slots_per_bank[0] = opt.overflow_slots;
+            backing.overflow_staging_buf_idxs[0]       = static_cast<uint16_t>(bufs.size());
+            backing.overflow_staging_total_slots       = opt.overflow_slots;
+            bufs.push_back({overflow.bytes_ptr(), overflow.requested_bytes()});
         }
         if (opt.probation) {
             CHECK(probation.alloc(kProbationSlots * blob_bytes, true, true));
             sa::attach_probation_slab(probation, bufs, backing);
         }
-        if (opt.writable > 0u) {
-            CHECK(writable.alloc(opt.num_layers * opt.writable * blob_bytes, true, true));
-            std::vector<DriveCell> all;
-            const auto cell = [](uint8_t* at, size_t buf, size_t prompt_buf) { return DriveCell{at, static_cast<uint16_t>(buf), static_cast<uint16_t>(prompt_buf)}; };
-            const size_t at_writable = bufs.size(), prompt_writable = prompt_own.size(); // each time the scrap behind it
-            for (uint32_t l = 0u; l < kNumLayers; ++l) {
-                for (uint32_t d = 0u; d < opt.writable; ++d) {
-                    all.push_back(has_slots(l) ? cell(writable.bytes_ptr() + ((l - kLayer) * opt.writable + d) * blob_bytes, at_writable, prompt_writable)
-                                               : cell(scrap.bytes_ptr(), at_writable + 1u, prompt_writable + 1u));
-                }
-            }
-            for (uint32_t i = 0u; i < opt.staging_slots; ++i) all.push_back(cell(staging.bytes_ptr() + i * blob_bytes, sa::kModeAStagingBufIdx, sa::kModeAStagingBufIdx + kPromptShift));
-            for (uint32_t i = 0u; i < backing.probation_slots; ++i) all.push_back(cell(probation.bytes_ptr() + i * blob_bytes, backing.probation_buf_idx, prompt_writable + 2u));
-            bufs_without = bufs.size();
-            CHECK(at_writable != prompt_writable); // a number of the wrong ring is another buffer
-            bufs.push_back({writable.bytes_ptr(), writable.requested_bytes()});
-            bufs.push_back({scrap.bytes_ptr(), scrap.requested_bytes()}); // the start reads into these slots, too
-            prompt_memory.assign(bufs.end() - 2, bufs.end());
-            if (opt.probation) prompt_memory.push_back({probation.bytes_ptr(), probation.requested_bytes()});
-            CHECK(cells.init(opt.writable, opt.staging_slots, backing.probation_slots, std::move(all)));
-            backing.cells = &cells;
-        }
         Tp2NvmeEngineConfig cfg{};
         cfg.enable_apst_keepalive = false;
-        CHECK(open_ring_with_cells(cells, bufs, opt.writable > 0u ? bufs_without : bufs.size(), [&] {
-            std::unique_ptr<INvmeUringBackend> drive = std::make_unique<SimUringBackend>(
-                [this](uint64_t off, void* dst, uint32_t len) { return file.read(off, dst, len); });
-            if (opt.wrap_drive) drive = opt.wrap_drive(std::move(drive));
-            return engine.init(cfg, std::move(drive), bufs, sa::kModeAPadBufIdx, pad.data(), -1, -1, &arbiter);
-        }));
+        CHECK(engine.init(cfg,
+                          std::make_unique<SimUringBackend>(
+                              [this](uint64_t off, void* dst, uint32_t len) { return file.read(off, dst, len); }),
+                          bufs, sa::kModeAPadBufIdx, pad.data(), -1, -1, &arbiter));
     }
     ~SimPool() { engine.shutdown(); }
 
     bool has_slots(uint32_t l) const { return l >= kLayer && l < kLayer + opt.num_layers; }
     std::array<uint32_t, kNumLayers> caps() const {
         std::array<uint32_t, kNumLayers> c{};
-        for (uint32_t l = 0u; l < kNumLayers; ++l) c[l] = has_slots(l) ? kCap : std::max(1u, opt.writable);
+        for (uint32_t l = 0u; l < kNumLayers; ++l) c[l] = has_slots(l) ? kCap : 1u;
         return c;
     }
 };

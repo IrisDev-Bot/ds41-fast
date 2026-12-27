@@ -591,7 +591,6 @@ static void test_exact_total_slot_residency() {
     REQ_CHECK(own_total(uneven) >= 10520u && own_total(peer) == 10519u);
     const std::array<sa::AutoSlotBudget, 2> pair{uneven, peer};
     const uint32_t common = sa::solve_common_auto_total_slots(pair.data(), 2);
-    REQ_CHECK(common == sa::solve_common_auto_total_slots(pair.data(), 2, entropy, 8u));
     REQ_CHECK(common == sa::solve_common_auto_total_slots(std::array<sa::AutoSlotBudget, 2>{peer, uneven}.data(), 2));
     REQ_CHECK(common < 10519u && uneven.fits(common, entropy) && peer.fits(common, entropy));
     for (uint32_t t = common + 1u; t <= 10519u; ++t) REQ_CHECK(!uneven.fits(t, entropy) || !peer.fits(t, entropy));
@@ -617,30 +616,6 @@ static void test_exact_total_slot_residency() {
                 }
             }
         }
-    }
-    // DS41_TP1_ROTATE_SLOTS: 8 slots of each layer are not in its slab. The carve-out holds the shorter slabs, and the total is the
-    // largest one for which these and all other slots fit. Counted as whole slabs, some totals would need more RAM than there is.
-    for (const auto profile : {ds41::tp2_budget::CapProfile::Routed, entropy}) { // the shipped one and the other
-        const auto     spec   = ds41::tp::NvmeOffloadSpec::for_world(1);
-        const uint64_t slot_b = tp2::compact_slot_layout(2304u).stride_bytes;
-        uint32_t       wrong  = 0u;
-        for (uint32_t i = 0u; i < 200u; ++i) {
-            auto b = budget_of(34000ULL + 337ULL * i, 200ULL + (i * 977ULL) % 6500ULL, slot_b, spec.min_layer_cap);
-            const uint32_t whole = sa::solve_common_auto_total_slots(&b, 1, profile);
-            const uint32_t total = sa::solve_common_auto_total_slots(&b, 1, profile, 8u);
-            const uint64_t ram = (34000ULL + 337ULL * i) << 20;
-            const auto fits = [&](uint32_t n) { // as the start allocates it, to the byte
-                std::array<uint32_t, tp2::kNumLayers> caps{};
-                uint32_t least = 0u, most = 0u;
-                REQ_CHECK(sa::compute_stage_a_layer_caps_for_total(n, caps, least, most, b.min_layer_cap, profile));
-                if (least >= 16u) for (uint32_t& c : caps) c -= 8u;
-                return n * slot_b <= ram + sa::plan_carveout_resident_bytes(caps, slot_b, b.carveout_remaining_bytes);
-            };
-            REQ_CHECK(fits(total));
-            for (uint32_t n = total + 1u; n <= (ram + b.carveout_remaining_bytes) / slot_b; ++n) REQ_CHECK(!fits(n));
-            wrong += fits(whole) ? 0u : 1u;
-        }
-        REQ_CHECK(wrong > 0u);
     }
     // A rank without /proc/meminfo takes part with its fallback cap, one without RAM stops everybody.
     std::array<sa::AutoSlotBudget, 2> odd{uneven, sa::AutoSlotBudget{}};
@@ -720,76 +695,6 @@ static void test_budget_counts_engram_buffers() {
                 }
             }
         }
-    }
-    // With DS41_TP1_ROTATE_SLOTS, 8 slots of each layer lie in slabs of their own. The slabs of the layers are shorter, so others of them
-    // fit into the display memory. An automatic plan knows that. A fixed cap that starts without these slots may not start with them:
-    // then the runtime plans again without them.
-    {
-        const auto     spec    = ds41::tp::NvmeOffloadSpec::for_world(1);
-        const uint64_t slot    = tp2::compact_slot_layout(2304u).stride_bytes;
-        const uint64_t aux_8   = 920ULL * kMiB, later_b = 654258176ULL, page = 2ULL * kMiB; // 8 places for prompts
-        const uint64_t aux_20  = aux_8 + 2ULL * (sa::large_prefill_bank_slots(1) - sa::kDefaultModeBPrefillBankSlots) * slot;
-        const uint64_t floor   = 3584ULL;
-        const auto     profile = ds41::tp2_budget::CapProfile::Routed;
-        const auto     pages   = [&](uint32_t writable) { return whole_b + tp2::writable_slab_count(writable, slot) * page; };
-        const auto     up      = [&](uint64_t bytes) { return (bytes + page - 1ULL) / page * page; };
-        REQ_CHECK(tp2::writable_slab_count(0u, slot) == 0u && tp2::writable_slab_count(8u, slot) == 6u && tp2::writable_slots_in_slab(slot) == 59u);
-        const auto needs = [&](uint32_t total, uint64_t display, uint64_t aux_b, uint32_t writable) -> uint64_t { // the least MemAvailable
-            std::array<uint32_t, tp2::kNumLayers> caps{};
-            uint32_t least = 0u, most = 0u;
-            REQ_CHECK(sa::compute_stage_a_layer_caps_for_total(total, caps, least, most, spec.min_layer_cap, profile));
-            if (!tp2::rotate_slots_fit(writable, least)) return 0ULL; // the server runs without them
-            for (uint32_t& n : caps) n -= writable;
-            const uint64_t inside = sa::plan_carveout_resident_bytes(caps, slot, display);
-            // What the slabs take, in whole pages, is not more than what is counted for them.
-            std::array<uint32_t, tp2::kNumLayers> so_far{};
-            uint64_t taken = 0ULL, in_display = 0ULL;
-            for (uint32_t l = 0u; l < tp2::kNumLayers; ++l) {
-                so_far[l] = caps[l];
-                const uint64_t before = std::exchange(in_display, sa::plan_carveout_resident_bytes(so_far, slot, display));
-                if (in_display == before) taken += up(caps[l] * slot);
-            }
-            for (uint32_t left = tp2::kNumLayers * writable, n = 0u; left > 0u; left -= n) {
-                n = std::min(left, tp2::writable_slots_in_slab(slot));
-                taken += up(n * slot);
-            }
-            const uint64_t resident = uint64_t{total} * slot;
-            REQ_CHECK(in_display == inside && taken <= resident - inside + pages(writable));
-            const uint64_t edge = floor + sa::mib_up(resident - inside + aux_b + pages(writable) + later_b);
-            for (const uint64_t avail : {edge, edge - uint64_t{1}}) {
-                REQ_CHECK((avail == edge) == sa::check_tp2_mem_budget(avail, floor, resident, aux_b + pages(writable), slot, 0u, nullptr, nullptr, inside, later_b));
-            }
-            return edge;
-        };
-        const auto plan = [&](uint64_t avail, uint64_t display, uint64_t aux_b, uint64_t head, uint32_t writable) {
-            const sa::AutoSlotBudget b{avail, floor + sa::mib_up(pages(writable) + later_b), aux_b, display, slot, head, spec.min_layer_cap, spec.default_avg_cap};
-            return sa::solve_common_auto_total_slots(&b, 1, profile, writable);
-        };
-        uint32_t planned = 0u, again = 0u;
-        for (const uint64_t aux_b : {aux_8, aux_20}) for (const uint64_t display : {0ULL, 1ULL * kMiB, 831ULL * kMiB, 2500ULL * kMiB, 6400ULL * kMiB}) {
-            for (uint64_t avail = 60000ULL; avail < 110000ULL; avail += 397ULL) for (const uint64_t head : {sa::auto_headroom_mib(1), sa::auto_headroom_mib(1, true), floor}) {
-                for (const uint32_t writable : {0u, 8u}) {
-                    const uint64_t edge = needs(plan(avail, display, aux_b, head, writable), display, aux_b, writable);
-                    REQ_CHECK(edge <= avail);
-                    planned += edge > 0ULL ? 1u : 0u;
-                }
-            }
-            for (uint32_t cap = 16u; cap <= 160u; ++cap) { // DS41_TP2_AVG_CAP
-                const uint32_t total = tp2::kNumLayers * sa::residents_for_avg_cap(cap, slot);
-                const uint64_t with = needs(total, display, aux_b, 8u), without = needs(total, display, aux_b, 0u);
-                REQ_CHECK(display > 1ULL * kMiB || with <= without + 13ULL); // the six slabs
-                again += with > without + 13ULL ? 1u : 0u;
-                if (cap == 40u && display == 831ULL * kMiB) REQ_CHECK(with >= without + 138ULL);
-            }
-        }
-        REQ_CHECK(planned > 6000u && again > 20u);
-        // One Spark as shipped with 4M tokens of context, measured on 26 December: 100871 MiB available, 1 MiB of display memory left for
-        // experts. The larger prompt buffers and the reserve for sorted slots cost about 33 places, the slots that the drive can write one more at most.
-        const uint32_t before = plan(100871ULL, 1ULL * kMiB, aux_8, sa::auto_headroom_mib(1), 0u), now = plan(100871ULL, 1ULL * kMiB, aux_20, sa::auto_headroom_mib(1, true), 0u),
-                       with = plan(100871ULL, 1ULL * kMiB, aux_20, sa::auto_headroom_mib(1, true), 8u);
-        const uint64_t edge = needs(with, 1ULL * kMiB, aux_20, 8u);
-        std::printf("  one Spark, 4M tokens: %u places before, %u now, %u with 8 of each layer for the drive, that start needs %llu MiB of 100871\n", before, now, with, static_cast<unsigned long long>(edge));
-        REQ_CHECK(before - now >= 30u && before - now <= 36u && now - with <= 1u && edge + 4096ULL <= 100871ULL);
     }
     // Two ranks with different free memory name different numbers. The smaller one passes on both.
     {

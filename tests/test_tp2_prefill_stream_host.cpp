@@ -124,22 +124,9 @@ struct Rig {
     PrefillStream      stream;
     std::atomic<uint64_t> gpu_done{0ULL};
 
-    // `spare`: slots of memory that the stream does not have. `turn` makes it swap some between two prefills.
-    std::vector<PrefillStream::Slot> memory;
-    bool                             turned = false;
-    std::atomic<bool>                lent{false}; // the stream keeps addresses
-
-    // As a decode pass does with DS41_TP1_ROTATE_SLOTS: some slots get other memory, and the old one belongs to somebody else.
-    void turn(std::mt19937& rng, uint32_t slots) {
-        for (uint32_t i = 0u; i < slots; ++i) {
-            if (rng() % 2u) std::swap(memory[i], memory[slots + rng() % (memory.size() - slots)]);
-        }
-        turned = true;
-    }
-
     Rig(uint32_t slots, uint32_t seed, bool thread, uint32_t window = kStreamWindowBytes / kStreamChunkBytes,
-        uint32_t timeout_ms = kDefaultEnterTimeoutMs, uint32_t spare = 0u) {
-        CHECK(slab.alloc((slots + spare) * g_slot, true) && pad.alloc(kPageBytes, true));
+        uint32_t timeout_ms = kDefaultEnterTimeoutMs) {
+        CHECK(slab.alloc(slots * g_slot, true) && pad.alloc(kPageBytes, true));
         auto d = std::make_unique<LazyDrive>(seed);
         drive = d.get();
         Tp2NvmeEngineConfig c{};
@@ -155,18 +142,6 @@ struct Rig {
         s.slot_bytes  = g_slot;
         s.file_offset = offset_of;
         s.wave_done   = [this](uint64_t w) { return w <= gpu_done.load(); };
-        if (spare > 0u) {
-            for (uint32_t i = 0u; i < slots + spare; ++i) memory.push_back({slab.bytes_ptr() + i * g_slot, 0u});
-            s.renew = [this](std::vector<PrefillStream::Slot>& has, bool free) {
-                if (!turned) return false;
-                if (free) {
-                    std::copy_n(memory.begin(), has.size(), has.begin());
-                    turned = false;
-                }
-                return true;
-            };
-            s.in_use = [this](bool on) { lent = on; };
-        }
         CHECK(stream.init(std::move(s), &engine, thread));
     }
     ~Rig() { stream.shutdown(); }
@@ -179,10 +154,9 @@ struct Running {
 };
 
 // Prefills of random layers. `gpu_lag`: how slowly the GPU finishes, in rounds.
-// `spare`: between two prefills some slots get other memory, and whoever has the old one finds nothing written into it.
-void random_layers(uint32_t seed, uint32_t slots, bool thread, uint32_t spare = 0u) {
+void random_layers(uint32_t seed, uint32_t slots, bool thread) {
     std::mt19937 rng(seed);
-    Rig rig(slots, seed, thread, 1u + rng() % 16u, kDefaultEnterTimeoutMs, spare);
+    Rig rig(slots, seed, thread, 1u + rng() % 16u);
     std::deque<Running> gpu;
     const auto finish = [&](uint64_t upto) {
         while (!gpu.empty() && gpu.front().id <= upto) {
@@ -194,10 +168,6 @@ void random_layers(uint32_t seed, uint32_t slots, bool thread, uint32_t spare = 
     const StreamWaveRule rule{1u + static_cast<uint32_t>(rng() % (slots / 2u)), 1u};
     const StreamWaveRule used{rule.full, 1u + static_cast<uint32_t>(rng() % rule.full)};
     for (int pass = 0; pass < 3; ++pass) {
-        if (spare > 0u) {
-            rig.turn(rng, slots);
-            for (uint32_t i = slots; i < rig.memory.size(); ++i) std::memset(rig.memory[i].ptr, 0xA5, g_slot);
-        }
         for (uint32_t layer = 0u; layer < 12u; ++layer) {
             const uint32_t cold_pct = rng() % 80u, use_pct = 20u + rng() % 81u;
             std::vector<uint16_t> needed, guess;
@@ -258,48 +228,8 @@ void random_layers(uint32_t seed, uint32_t slots, bool thread, uint32_t spare = 
         finish(~0ULL);
         CHECK(rig.stream.drain());
         CHECK(rig.drive->in_flight() == 0u);
-        for (uint32_t i = slots; i < rig.memory.size(); ++i) {
-            const uint8_t* const p = rig.memory[i].ptr;
-            CHECK(p[0] == 0xA5u && std::memcmp(p, p + 1, g_slot - 1u) == 0);
-        }
     }
     CHECK(rig.drive->cuts > 0u);
-}
-
-// Other memory while the stream still uses its slots: that must never happen, and it ends the prefill.
-void other_memory_in_use_fails() {
-    for (const int use : {0, 1, 2}) {
-        Rig rig(8u, 21u, false, 4u, kDefaultEnterTimeoutMs, 8u);
-        std::mt19937 rng(1u);
-        CHECK(!rig.lent);
-        rig.stream.begin_layer(0, {1, 2});
-        CHECK(rig.lent);
-        if (use == 0) rig.stream.pump(); // on the drive
-        if (use > 0) {
-            CHECK(rig.stream.next_wave(0u, {2u, 2u}) == 2u); // there
-            if (use == 2) CHECK(rig.stream.launched(rig.stream.next_id(), 0u, 2u, {}, [] { return true; })); // on the GPU
-        }
-        const uint8_t* const at = rig.stream.slot_ref(0, 1);
-        CHECK((at != nullptr) == (use > 0));
-        rig.turn(rng, 8u);
-        rig.stream.guess(1, {3});
-        CHECK(rig.stream.failed() && rig.lent && rig.stream.slot_ref(0, 1) == at); // the address stays where the bytes went
-        if (use == 1) CHECK(rig.stream.reset() && !rig.lent);
-    }
-    // In use up to the end of the last wave, not only up to that of the last read.
-    Rig rig(8u, 22u, false, 4u, kDefaultEnterTimeoutMs, 8u);
-    rig.stream.begin_layer(0, {1, 2});
-    CHECK(rig.stream.next_wave(0u, {2u, 2u}) == 2u && rig.stream.launched(rig.stream.next_id(), 0u, 2u, {}, [] { return true; }));
-    CHECK(rig.stream.finish_reads() && rig.lent);
-    bool        early = false;
-    std::thread gpu([&] {
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        early        = !rig.lent;
-        rig.gpu_done = 1u;
-    });
-    CHECK(rig.stream.drain() && !rig.lent);
-    gpu.join();
-    CHECK(!early);
 }
 
 void a_right_guess_is_read_once() {
@@ -561,8 +491,6 @@ int main() {
         a_stuck_read_does_not_hide_behind_others();
         for (uint32_t seed = 1u; seed <= 24u; ++seed) random_layers(seed, 6u + seed, false);
         for (uint32_t seed = 1u; seed <= 8u; ++seed) random_layers(100u + seed, 8u + 3u * seed, true);
-        other_memory_in_use_fails();
-        for (uint32_t seed = 1u; seed <= 8u; ++seed) random_layers(200u + seed, 6u + 2u * seed, seed % 4u == 0u, 4u + seed);
     }
     std::puts("test_tp2_prefill_stream_host: ok");
 }
