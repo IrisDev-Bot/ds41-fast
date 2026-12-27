@@ -20,6 +20,7 @@
 #include "ds41_tp_layout.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -89,6 +90,7 @@ void launch(int, int, int, cudaStream_t) { ++g_count.launches; }
 constexpr uint64_t kPoison = 5u; // a state with (h % 11 == kPoison) has one logit that is not a number, if the round has faults
 bool g_faults = false;
 float logit_of(uint64_t h, int32_t token) {
+    if (h == 0) return 0.0f;
     if (g_faults && h % 11u == kPoison && token == static_cast<int32_t>(h % kVocabSize)) return std::nanf("");
     uint64_t x = (h + static_cast<uint64_t>(token)) * 0xBF58476D1CE4E5B9ULL;
     x ^= x >> 31;
@@ -132,11 +134,13 @@ int launch_linear_dense(const uint16_t* x, const void*, int, float* out, int n, 
 }
 template <bool>
 void rt_lm_head_local_argmax_kernel(const float* logits, const uint64_t* seeds, const uint64_t* pos, const float* temps, double* score,
-                                    int32_t* id, int n, int rows, int offset, const uint16_t*, const uint32_t* masks, const uint8_t* active, int words) {
+                                    int32_t* id, int n, int rows, int offset, const uint16_t* hidden, const uint32_t* masks, const uint8_t* active, int words) {
     for (int i = 0; i < n; ++i) {
         const auto r = ds41::grammar::sample_masked_shard_exact(logits + i * rows, rows, offset, pos[i], ds41::SampleParams{seeds[i], temps[i], 1.0f, 0},
                                                                 active[i] ? masks + i * words : nullptr, static_cast<uint32_t>(words));
-        score[i] = now(g_draw_faults) ? ds41::numeric_guard::fault_score() : r.score;
+        const auto* x = hidden + i * kHiddenSize;
+        const bool zero = std::all_of(x, x + kHiddenSize, [](auto v) { return v == 0; });
+        score[i] = now(g_draw_faults) || zero ? ds41::numeric_guard::fault_score() : r.score;
         id[i]    = r.token_id;
     }
 }
@@ -164,7 +168,8 @@ public:
     };
     struct MaskedDrawHost { MaskedDrawInput in; DistributedArgmaxCandidate best[MaskedDrawInput::kRows]; };
 
-    bool sample_rows_masked(const ds41::grammar::MaskedRow* rows, int n, const uint32_t* masks, TokenSampleOutput* out, std::string* err_out = nullptr);
+    bool sample_rows_masked(const ds41::grammar::MaskedRow* rows, int n, const uint32_t* masks, TokenSampleOutput* out, std::string* err_out = nullptr,
+                            bool* kv_fault = nullptr);
     bool gather_row_logits(const ds41::grammar::MaskedRow* rows, int n, const float** out, std::string* err_out = nullptr);
     bool stored_rows_ready(const ds41::grammar::MaskedRow* rows, int n, std::string* err_out);
     bool queue_stored_rows(const ds41::grammar::MaskedRow* rows, int n, size_t mask_words, float* d_logits, std::string* err_out);
@@ -176,7 +181,9 @@ public:
     bool row_logits_ready() const { return logits_ready; }
     bool teardown_quarantined() const { return false; }
     void mark_teardown_quarantined() {}
-    bool slot_state_faulted_at(int, int) const { return false; }
+    int bad_row = -1, bad_pos = -1;
+    bool slot_state_faulted_at(int slot, int pos) const { return slot == 1 && bad_pos >= 0 && pos >= bad_pos; }
+    bool last_row_faulted(int row) const { return row >= 0 && row == bad_row; }
     int  freeze_tc_decode_gemv() const { return 0; }
     bool initialized_ = true, logits_ready = true;
     struct { int max_slots = 64; } cfg_;
@@ -339,6 +346,39 @@ Expected one_at_a_time(const ActiveReq& r, const Grammar* g, std::vector<int32_t
         seq.push_back(token);
         st = Grammar::next(st, token);
     }
+}
+
+void test_redraw_witness() {
+    using ds41::numeric_guard::Fault;
+    // A block pass without samples. Its second row has a zero hidden state, bad KV,
+    // or a fault only in the redraw. A fault at another position must not excuse it.
+    for (int kind = 0; kind < 4; ++kind) {
+        Ds41Tp4Runtime rt;
+        rt.weights_store.head.rows = kVocabSize;
+        rt.logits_store.resize(2u * kVocabSize);
+        rt.row_store.resize(2u * kVocabSize);
+        rt.d_masked_logits_ = rt.logits_store.data();
+        rt.h_row_logits_ = rt.row_store.data();
+        rt.batch_hidden.resize(2u * kHiddenSize);
+        rt.batch_hidden[0] = 4;
+        rt.batch_hidden[kHiddenSize] = kind == 0 ? 0 : 7;
+        rt.d_batch_last_hidden_ = rt.batch_hidden.data();
+        rt.dspark_last_batch_m_ = 2;
+        rt.bad_row = kind == 0 ? 1 : kind == 2 ? 0 : -1;
+        rt.bad_pos = kind == 1 ? 12 : kind == 3 ? 13 : -1;
+        ds41_engine_t engine(rt);
+        engine.redraw_test = true;
+        auto& r = engine.reqs[1];
+        r.slot_id = 1;
+        r.params.temperature = 0.8f;
+        add_checked_path(&engine, 1, r, 53, 0, 11, nullptr, 2, nullptr);
+        g_draw_faults = kind >= 2 ? 1 : -1;
+        REQUIRE(check_tokens_locked(&engine) == (kind < 2));
+        REQUIRE(r.fault == Fault::kNone); // the verifier handles quarantine after this check
+        REQUIRE(engine.decode_scratch.test_apart == 1);
+    }
+    g_draw_faults = -1;
+    g_count = {};
 }
 
 void test_steps(int rounds) {
@@ -754,6 +794,7 @@ void test_ranks_in_step(int rounds) {
 
 int main() {
     small::test_ranks_in_step(3000);
+    small::test_redraw_witness();
     small::test_steps(4000);
     return 0;
 }

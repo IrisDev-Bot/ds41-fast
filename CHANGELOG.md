@@ -2,7 +2,7 @@
 
 ## v0.20.0 — unreleased
 
-Faster answers on one, two and three Sparks, no more long pauses on three, and more pictures per conversation. The output stays bit-identical to v0.19.0 at temperature 0 and with a fixed seed.
+Faster answers on one, two and three Sparks, no more long pauses on three, and more pictures per conversation. Without the new filters the output stays bit-identical to v0.19.0 at temperature 0 and with a fixed seed at ordinary temperatures.
 
 | v0.19.0 → v0.20.0 | One Spark | Two Sparks | Three Sparks |
 | :--- | ---: | ---: | ---: |
@@ -61,12 +61,13 @@ Each change was measured alone, so do not add them up. All are on by default. [T
 
 ### New (v0.20.0)
 
-- **`top_p`, `top_k` and `min_p` work with a temperature above 0,** on one to four Sparks and all endpoints (`/v1/responses` has only `top_p`). Before, such requests got HTTP `400`. The answer is exactly the one of a draw among the tokens that stay, for every seed. Steps without such a request do no extra work. [How it works](docs/tuning.md#top_p-top_k-and-min_p).
+- **`top_p`, `top_k` and `min_p` work with a temperature above 0,** on one to four Sparks and all endpoints (`/v1/responses` has only `top_p`). Before, such requests got HTTP `400`. The answer is the one of a draw among the tokens that stay, for every seed. Requests without these filters cost nothing extra. [How it works](docs/tuning.md#top_p-top_k-and-min_p).
 - **More pictures:** up to 128 per request and 26,214 picture tokens, for example 40 of 1024×1024, about 20 new ones of that size at a time. Above a limit you get a clear error with the numbers. [Limits](docs/vision.md).
 - **JSON schemas cost less** (`DS41_JSON_SCHEMA=1`, off by default): 1 to 2% of the speed at temperature 0 instead of about 17% on two and 26% on three Sparks, and nothing measurable on one. [How it works](docs/tuning.md#ds41_json_schema).
 
 ### Fixed (v0.20.0)
 
+- **Temperatures below 0.000001** could give the wrong token. The answer of a seed can change there.
 - **Spaces and new lines at both ends of an answer** arrive now. Before, the server cut them, so pasted code lost the indentation of its first line.
 - **Many large requests with new pictures at once:** a request that waits for the picture decoder no longer keeps the decoded file of that picture, and such requests have a common memory limit. Above it a request gets HTTP 503 or 529 and can be sent again. Before, 80 of them with 15&nbsp;MiB each could take more than 4&nbsp;GiB on the first Spark. Requests that are still arriving do not count yet.
 - **Long lists and objects as tool arguments** are sent in one piece. While the model wrote them, a stream was silent, so a program or proxy could give up. Now it gets a sign of life every 10&nbsp;s by default.

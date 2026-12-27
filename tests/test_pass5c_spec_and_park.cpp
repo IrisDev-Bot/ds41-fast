@@ -269,6 +269,9 @@ static void test_sampling_contract_and_acceptance_metrics() {
     // Allowed: speedbench stochastic (T == 1.0, top_p == 1.0, top_k == 0 or -1)
     REQUIRE(validate_tp4_sampling_contract(1.0f, 1.0f, 0, &err));
     REQUIRE(validate_tp4_sampling_contract(0.7f, 1.0f, -1, &err));
+    REQUIRE(validate_tp4_sampling_contract(0.7f, 1.0f, ds41::kVocabSize, &err));
+    REQUIRE(validate_tp4_sampling_contract(0.7f, 1.0f, ds41::kVocabSize + 1, &err));
+    REQUIRE(!validate_tp4_sampling_contract(0.7f, 1.0f, ds41::kVocabSize - 1, &err));
 
     // Rejected: T > 0 with top_p < 1.0 or top_k > 0
     err = nullptr;

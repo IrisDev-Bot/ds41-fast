@@ -198,6 +198,29 @@ int run() {
             }
         }
     }
+    { // At 2^-125 the old FP32 upper bound of token 2 was below the initial -3.4e38. Token 302 escaped the test.
+        std::vector<float> logits(V, -7.998046875f);
+        logits[2] = -7.99609375f;
+        put(pass.seeds, std::vector<uint64_t>{0});
+        put(pass.pos, std::vector<uint64_t>{1});
+        put(pass.masks, std::vector<uint32_t>(kWords, ~0u));
+        put(pass.x, std::vector<BF>(H, __float2bfloat16(1.0f)));
+        for (const float t : {0x1p-125f, 0x1.000fd8p-125f, 0x1.000fdap-125f}) {
+            put(pass.temps, std::vector<float>{t});
+            for (int world = 1; world <= 4; ++world) {
+                Cand free[4]{}, masked[4]{};
+                for (int rank = 0; rank < world; ++rank) {
+                    const auto part = tp::vocab_range(rank, world);
+                    put(pass.logits, std::vector<float>(logits.begin() + part.first, logits.begin() + part.last));
+                    free[rank] = pass.argmax<false>(part, 1)[0];
+                    masked[rank] = pass.argmax<true>(part, 1)[0];
+                }
+                const auto a = world == 1 ? free[0] : p36a::prompt_winner(free, 0, world);
+                const auto b = world == 1 ? masked[0] : p36a::prompt_winner(masked, 0, world);
+                REQUIRE(a.token_id == 2 && a.score == logits[2] * (1.0 / double(t)) && same(a, b));
+            }
+        }
+    }
     { // Temperatures down to the smallest number, logits all below 0 or not: the winner is the one of the CPU.
         long rows = 0, far = 0;
         for (int round = 0; round < 40; ++round) {

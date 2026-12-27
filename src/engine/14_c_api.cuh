@@ -179,15 +179,9 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
         eng->dspark_blk_by_chats         = ds41::predraft_p27d::env_dspark_blk_by_chats(static_cast<int>(cfg->world_size));
         eng->ctrl_coalesce_trunc_enabled = ds41::ctrl::ctrl_coalesce_trunc_enabled_from_env();
         eng->predraft_straggler_params   = ds41::predraft_p27d::StragglerLeadParams::from_env();
-        eng->decode_scratch.reserve_for(eng->cfg.max_slots, static_cast<size_t>(eng->adaptive_max_rows));
-        eng->worker_scratch.reserve_for(eng->cfg.max_slots, static_cast<size_t>(eng->adaptive_max_rows));
-        // Rows that are drawn again or go to rank 0: the memory is taken here, not when a request needs it. A step has at most
-        // decode_max_m rows, or one per chat.
-        if (cfg->rank == 0u) {
-            eng->decode_scratch.filter_redraw.reserve(ds41::kVocabSize, std::max<size_t>(static_cast<size_t>(std::max(eng->decode_max_m, 0)), eng->cfg.max_slots));
-        } else {
-            eng->cluster.reserve_worker_rows();
-        }
+        eng->decode_scratch.reserve_for(*eng.get());
+        eng->worker_scratch.reserve_for(eng->cfg.max_slots, static_cast<size_t>(eng->decode_max_m));
+        if (cfg->world_size > 1u) eng->cluster.reserve_masked_rows(cfg->rank == 0u);
         eng->slice.reserve_for_max_batch();
         eng->conf_sched = ds41::BatchConfidenceSchedule::from_env();
         if (const char* sf = std::getenv("DS41_SPEC_FORK")) {

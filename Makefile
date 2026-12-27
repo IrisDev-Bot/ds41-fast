@@ -737,8 +737,13 @@ $(BUILD)/test_draft_vocab_host: tests/test_draft_vocab_host.cpp $(DRAFT_VOCAB_HE
 
 test-host: $(BUILD)/test_draft_vocab_host
 TOKEN_FILTER_HEADERS := include/ds41_sampler.hpp include/ds41_grammar_mask.hpp include/ds41_tp_layout.hpp include/ds41_config.h
-$(BUILD)/test_token_filter_host: tests/test_token_filter_host.cpp $(TOKEN_FILTER_HEADERS) | $(BUILD)
-	$(CXX) $(CXXFLAGS) $< -o $@
+$(BUILD)/gen/decode_scratch.inc: src/engine/09_engine_state.cuh tests/extract_methods.py | $(BUILD)
+	@mkdir -p $(@D)
+	python3 -B tests/extract_methods.py $< $@ 'struct DecodeHostScratch {'
+
+TOKEN_FILTER_DEPS := tests/test_token_filter_host.cpp $(BUILD)/gen/decode_scratch.inc $(TOKEN_FILTER_HEADERS) include/ds41_predraft_compact.hpp
+$(BUILD)/test_token_filter_host: $(TOKEN_FILTER_DEPS) | $(BUILD)
+	$(CXX) $(CXXFLAGS) -I$(BUILD)/gen $< -o $@
 
 test-host: $(BUILD)/test_token_filter_host
 # The engine and runtime functions that check the tokens of a pass, cut out of the CUDA unit, with a vocabulary of 608 tokens.
@@ -1709,8 +1714,8 @@ $(ASAN_BUILD)/test_dspark_head_g16_host: tests/test_dspark_head_g16_host.cpp inc
 $(ASAN_BUILD)/test_draft_vocab_host: tests/test_draft_vocab_host.cpp $(DRAFT_VOCAB_HEADERS) | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) $< -o $@
 
-$(ASAN_BUILD)/test_token_filter_host: tests/test_token_filter_host.cpp $(TOKEN_FILTER_HEADERS) | $(ASAN_BUILD)
-	$(CXX) $(ASAN_FLAGS) $< -o $@
+$(ASAN_BUILD)/test_token_filter_host: $(TOKEN_FILTER_DEPS) | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) -I$(BUILD)/gen $< -o $@
 
 $(ASAN_BUILD)/test_tp3_routing_host: $(TP3_ROUTING_HOST_DEPS) | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) $< -o $@

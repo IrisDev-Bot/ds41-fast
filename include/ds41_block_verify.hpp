@@ -209,13 +209,19 @@ DS41_BV_HD uint64_t derive_step_seed(uint64_t base_seed, uint64_t step_counter) 
     return z ^ (z >> 31);
 }
 
-// Eligibility check for exact distributed Token/Block verification.
-// Cleanly falls back to Shared Gumbel / greedy whenever T <= 0, top_p < 1, or top_k > 0.
-inline bool can_use_exact_verify(SpecVerifyMode mode, const SampleParams& sp) noexcept {
+// Both verifiers subtract log Z from logit / T, also for the residual. Keep
+// at least 25 fraction bits in FP64 for |logit| <= 128. Below this use the
+// target's own draw, before picking a step seed or a draft length.
+inline constexpr float kMinVerifyTemperature = 0x1p-20f;
+inline bool verify_temperature_ok(double t) noexcept {
+    return std::isfinite(t) && t >= kMinVerifyTemperature;
+}
+
+inline bool can_use_exact_verify(SpecVerifyMode mode, const SampleParams& sp, double gcouple = 1.0) noexcept {
     if (mode == SpecVerifyMode::Gumbel) return false;
-    if (!std::isfinite(sp.temperature) || sp.temperature <= 0.0f) return false;
+    if (!verify_temperature_ok(sp.temperature) || !verify_temperature_ok(sp.temperature * gcouple)) return false;
     if (!std::isfinite(sp.top_p) || sp.top_p < 1.0f) return false;
-    if (sp.top_k > 0) return false;
+    if (sp.top_k > 0 || sp.min_p > 0.0f) return false;
     return true;
 }
 

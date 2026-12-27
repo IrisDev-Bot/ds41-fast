@@ -232,10 +232,10 @@ inline bool check_sampled_row(ActiveReq& r, uint64_t id, const ds41::runtime::To
 
 // Draws up to kMaxMaskedRows rows of the last pass again on every rank, each with its mask.
 inline bool draw_masked_locked(ds41_engine_t* engine, const ds41::grammar::MaskedRow* rows, int n, const uint32_t* masks,
-                               ds41::runtime::TokenSampleOutput* out) {
+                               ds41::runtime::TokenSampleOutput* out, bool* kv_fault = nullptr) {
     std::string err;
     if (!engine->cluster.broadcast_masked_rows(rows, n, masks, ds41::grammar::vocab_words(ds41::kVocabSize)) ||
-        !engine->tp4_runtime.sample_rows_masked(rows, n, masks, out, &err)) {
+        !engine->tp4_runtime.sample_rows_masked(rows, n, masks, out, &err, kv_fault)) {
         std::fprintf(stderr, "[ds41_engine] rank=0 masked draw failed: %s\n", err.empty() ? "command not sent" : err.c_str());
         return false;
     }
@@ -266,12 +266,17 @@ inline void log_redraw_test(const ds41_engine_t* engine) {
 // does the CPU with the gathered logits. Its logarithm may differ in the last bits of the score.
 inline bool redraw_test_locked(ds41_engine_t* engine) {
     constexpr int kRows = ds41::grammar::kMaxMaskedRows;
-    static const std::vector<uint32_t> all(size_t{kRows} * ds41::grammar::vocab_words(ds41::kVocabSize), ~0u);
+    static const auto all = [] {
+        std::array<uint32_t, size_t{kRows} * ds41::grammar::vocab_words(ds41::kVocabSize)> mask;
+        mask.fill(~0u);
+        return mask;
+    }();
     auto& dsc = engine->decode_scratch;
     for (size_t off = 0; off < dsc.test_rows.size(); off += kRows) {
         const int n = static_cast<int>(std::min<size_t>(kRows, dsc.test_rows.size() - off));
         ds41::runtime::TokenSampleOutput got[kRows];
-        if (!draw_masked_locked(engine, dsc.test_rows.data() + off, n, all.data(), got)) return false;
+        bool kv_fault[kRows]{};
+        if (!draw_masked_locked(engine, dsc.test_rows.data() + off, n, all.data(), got, kv_fault)) return false;
         const float* logits = gather_logits_locked(engine, dsc.test_rows.data() + off, n);
         if (!logits) return false;
         for (int i = 0; i < n; ++i) {
@@ -281,7 +286,10 @@ inline bool redraw_test_locked(ds41_engine_t* engine) {
             const auto cpu = ds41::grammar::sample_masked_token_exact(
                 logits + static_cast<size_t>(i) * ds41::kVocabSize, ds41::kVocabSize, static_cast<uint64_t>(row.position),
                 ds41::SampleParams{row.seed, row.temperature, 1.0f, 0}, nullptr, ds41::grammar::vocab_words(ds41::kVocabSize));
-            if (got[i].faulted() && (pass ? pass->faulted() : cpu.faulted)) continue; // a fault needs a second witness
+            // Only a pass without samples has the verifier's row check. Zero hidden rows and
+            // KV faults give finite logits, so the CPU alone cannot confirm them.
+            if (got[i].faulted() && (pass ? pass->faulted() :
+                    cpu.faulted || kv_fault[i] || engine->tp4_runtime.last_row_faulted(row.batch_row))) continue;
             if (cpu.faulted || !cpu.has_valid || !std::isfinite(cpu.score) || cpu.token_id != want->token_id ||
                 !(std::fabs(cpu.score - want->best_score) <= 1e-12 * std::max(1.0, std::fabs(cpu.score)))) {
                 std::fprintf(stderr, "[ds41_engine] FATAL redraw test: slot=%d pos=%d row=%d T=%g: token %d score %.17g, on the CPU %d %.17g\n",
@@ -2346,8 +2354,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         for (uint64_t id : elig_ids) {
             const auto& r = engine->reqs.at(id);
             const ds41::SampleParams sp_req{r.params.seed, r.params.temperature, r.params.top_p, r.params.top_k};
-            if (!r.checks_tokens() && std::isfinite(r.params.temperature) && r.params.temperature > 0.0f &&
-                ds41::bverify::can_use_exact_verify(step_verify_mode, sp_req)) {
+            if (!r.checks_tokens() && ds41::bverify::can_use_exact_verify(step_verify_mode, sp_req, engine->spec_gcouple)) {
                 any_exact_bv_elig = true;
                 break;
             }
@@ -3192,8 +3199,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             const bool can_exact_bv_slot =
                 !r.checks_tokens() &&
                 !use_spec_eagle3 && use_spec_dspark &&
-                engine->spec_gcouple > 0.0 &&
-                ds41::bverify::can_use_exact_verify(step_verify_mode, sp_req_base);
+                ds41::bverify::can_use_exact_verify(step_verify_mode, sp_req_base, engine->spec_gcouple);
             const bool allow_stoch_sam_slot =
                 (r.params.temperature > 0.0f) && engine->stoch_sam_cfg.enabled && can_exact_bv_slot;
             const bool allow_copy_slot =
@@ -6196,14 +6202,11 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             }
 
             if (any_checked_verify || engine->redraw_test) {
-                auto& drafts = dsc.checked_drafts;
-                drafts.clear();
-                drafts.reserve(static_cast<size_t>(total_verify_rows)); // the paths point into it
                 clear_checked_paths(engine);
                 for (const auto& sds : dec_slots) {
                     const auto& r = engine->reqs.at(sds.req_id);
-                    const int32_t* first_draft = drafts.data() + drafts.size();
-                    for (int j = 0; j + 1 < sds.rows(); ++j) drafts.push_back(sds.draft_token_at(j, draft_toks, max_k_neural));
+                    // The pass already holds every draft with a row of its own, right behind the root.
+                    const int32_t* first_draft = v_tokens.data() + sds.batch_offset + 1;
                     add_checked_path(engine, sds.req_id, r, sds.use_block_verify ? sds.verify_seed : r.params.seed, sds.batch_offset, sds.base_pos,
                                      all_block_verify_exec ? nullptr : fout.sampled.data() + sds.batch_offset, // no token per row then
                                      std::min({sds.rows(), live_rows, r.params.max_tokens - r.generated}), first_draft);

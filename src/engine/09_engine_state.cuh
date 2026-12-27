@@ -418,7 +418,6 @@ struct ds41_engine_t {
         std::vector<ds41_step_token_t> step_produced;
         std::vector<ds41::grammar::SampledPath<ds41::runtime::TokenSampleOutput>> grammar_paths; // requests with a JSON schema only
         std::vector<ds41::grammar::SampledPath<ds41::runtime::TokenSampleOutput>> filter_paths;  // with top_p, top_k or min_p
-        std::vector<int32_t> checked_drafts;
         ds41::grammar::MaskedRedraw<ds41::runtime::TokenSampleOutput> grammar_redraw;
         ds41::grammar::FilteredRedraw<ds41::runtime::TokenSampleOutput> filter_redraw;
         int    redrawn   = 0;   // of the last check_tokens_locked(): rows, and the time for their masks and draws
@@ -427,9 +426,12 @@ struct ds41_engine_t {
         std::vector<const ds41::runtime::TokenSampleOutput*> test_want; // and what it drew, nullptr where another way verifies
         uint64_t test_equal = 0u, test_apart = 0u; // rows equal to those of the pass, and rows for which the pass draws no token (every request in exact block verify)
 
-        void reserve_for(size_t max_slots, size_t max_rows) {
-            const size_t s = std::max<size_t>(max_slots, 32u);
-            const size_t r = std::max<size_t>(max_rows, 128u);
+        void reserve_for(const ds41_engine_t& engine) {
+            // Up to 16 chats can fill the whole pass even with a smaller adaptive limit.
+            const size_t slots = engine.cfg.max_slots;
+            const size_t rows = std::max(slots, static_cast<size_t>(std::max(engine.decode_max_m, 0)));
+            const size_t s = std::max<size_t>(slots, 32u);
+            const size_t r = std::max<size_t>(rows, 128u);
             req_ids.reserve(s);
             finished_ids.reserve(s);
             elig_ids.reserve(s);
@@ -452,10 +454,15 @@ struct ds41_engine_t {
             win_slots.reserve(r);
             win_rows.reserve(r);
             win_pos.reserve(r);
-            step_produced.reserve(r);
+            step_produced.reserve(r + s);
             grammar_paths.reserve(s);
             filter_paths.reserve(s);
-            checked_drafts.reserve(r);
+            if (engine.cfg.rank == 0u) {
+                grammar_redraw.reserve(ds41::kVocabSize, slots, rows);
+                filter_redraw.reserve(ds41::kVocabSize, rows);
+                test_rows.reserve(rows);
+                test_want.reserve(rows);
+            }
         }
     };
     DecodeHostScratch decode_scratch;

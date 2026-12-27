@@ -3825,7 +3825,8 @@ public:
         int n,
         const uint32_t* masks,
         TokenSampleOutput* out,
-        std::string* err_out = nullptr
+        std::string* err_out = nullptr,
+        bool* kv_fault = nullptr
     );
     // The same logits of such rows, for a draw on the CPU (grammar::FilteredRedraw). Every rank calls it with the same rows.
     // `out` on rank 0: [n, kVocabSize], valid until the next call.

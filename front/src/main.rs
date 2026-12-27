@@ -1626,7 +1626,7 @@ fn parse_chat_req_params(root: &JsonVal, req_id: u64) -> Result<ffi::Ds41ReqPara
         seed,
         temperature: temperature as f32,
         top_p: top_p_f32(top_p),
-        top_k: top_k.max(0),
+        top_k: if (1..VOCAB_SIZE).contains(&top_k) { top_k } else { 0 },
         max_tokens,
         reasoning_effort,
         thinking_mode: u8::from(reasoning_effort > 0),
@@ -1864,7 +1864,7 @@ fn parse_anthropic_req_params(
         seed,
         temperature: temperature as f32,
         top_p: top_p_f32(top_p),
-        top_k: top_k.max(0),
+        top_k: if (1..VOCAB_SIZE).contains(&top_k) { top_k } else { 0 },
         max_tokens,
         reasoning_effort: effort as i32,
         thinking_mode: u8::from(thinking_on),
@@ -10476,6 +10476,9 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
                 for (fields, name, want) in [
                     ("", "", (1.0, 1.0, 0, 0.0)),
                     (r#","top_p":1,"top_k":-1,"min_p":0"#, "", (1.0, 1.0, 0, 0.0)),
+                    (r#","top_k":129280"#, "", (1.0, 1.0, 0, 0.0)),
+                    (r#","top_k":2147483647"#, "", (1.0, 1.0, 0, 0.0)),
+                    (r#","top_k":129279"#, "top_k", (1.0, 1.0, 129279, 0.0)),
                     (r#","top_p":null,"top_k":null,"min_p":null"#, "", (1.0, 1.0, 0, 0.0)),
                     (r#","min_p":-0.0"#, "", (1.0, 1.0, 0, 0.0)),
                     // Nothing changes at temperature 0, so every library takes it.

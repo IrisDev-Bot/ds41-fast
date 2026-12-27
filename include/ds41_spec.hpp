@@ -2854,7 +2854,7 @@ inline bool validate_tp4_sampling_contract(
         if (err_reason_out) *err_reason_out = "min_p must be in [0, 1]";
         return false;
     }
-    if (!filters_served && temperature > 0.0f && (top_p < 1.0f || top_k > 0 || min_p > 0.0f)) {
+    if (!filters_served && temperature > 0.0f && (top_p < 1.0f || (top_k > 0 && top_k < kVocabSize) || min_p > 0.0f)) {
         if (err_reason_out) {
             *err_reason_out = "top_p < 1.0, top_k > 0 and min_p > 0 with temperature > 0.0 are not available with this configuration (use temperature=0 or top_p=1.0, top_k=0, min_p=0)";
         }

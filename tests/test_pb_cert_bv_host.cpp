@@ -554,6 +554,42 @@ void test_adversarial_near_ties_and_boundaries() {
     CHECK(adv_diffs == 0, "Expected 0 diffs across adversarial trials, got %d", adv_diffs);
 }
 
+// One draft, token 3. It has half the target mass and all the draft mass.
+// With T = 2^-110, adding log(2) to 1/T loses it even in the full verifier.
+void test_small_temperature() {
+    const float p[] = {0, 0, 1, 1};
+    const float q[] = {0, 0, 0, 1};
+    const double u[] = {0.75, 0.75};
+    for (auto mode : {SpecVerifyMode::Token, SpecVerifyMode::Block}) {
+        const auto accepted = [&](float t, double coupling, bool force_full) {
+            const ds41::SampleParams sp{0, t, 1.0f, 0};
+            const int draft = ds41::sample_coupled_draft_token(q, 4, 1, sp, coupling);
+            CHECK(draft == 3, "draft winner");
+            if (!force_full && !can_use_exact_verify(mode, sp, coupling))
+                return int(ds41::sample_token_exact(p, 4, 1, sp) == draft);
+            const double tp = 1.0 / t, tq = tp / coupling;
+            const auto ps = compute_shard_lse_and_tok_cpu(p, 4, 0, draft, tp);
+            const auto qs = compute_shard_lse_and_tok_cpu(q, 4, 0, draft, tq);
+            const double lp = merge_logsumexp_shards(&ps, 1, tp).log_prob_tok;
+            const double lq = merge_logsumexp_shards(&qs, 1, tq).log_prob_tok;
+            if (mode == SpecVerifyMode::Token) return decide_token_accept_depth_from_u(&lp, &lq, 1, u);
+            double w[2], lw[2];
+            compute_block_weights(&lp, &lq, 1, w, lw);
+            return decide_block_accept_depth_from_u(w, nullptr, 1, u, lw);
+        };
+        CHECK(accepted(0x1p-110f, 1.0, true) == 1, "control must reproduce the lost log(2)");
+        CHECK(accepted(0x1p-110f, 1.0, false) == 0, "the target wins the tie with token 2");
+        CHECK(accepted(kMinVerifyTemperature, 1.0, false) == 0, "the full verifier must refuse at the limit");
+        ds41::SampleParams sp{0, kMinVerifyTemperature, 1.0f, 0};
+        CHECK(can_use_exact_verify(mode, sp, 1.0), "at the limit");
+        CHECK(!can_use_exact_verify(mode, sp, std::nextafter(1.0, 0.0)), "draft just below the limit");
+        sp.temperature = std::nextafter(sp.temperature, 0.0f);
+        CHECK(!can_use_exact_verify(mode, sp, 1.0), "target just below the limit");
+        sp.temperature = 1.0f;
+        CHECK(!can_use_exact_verify(mode, sp, 0x1p-110), "only the draft is cold");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -561,11 +597,7 @@ int main() {
     test_cauchy_schwarz_soundness_edge_cases();
     test_realistic_heavy_tailed_bv_and_tv();
     test_adversarial_near_ties_and_boundaries();
-    // The bounds are FP32: a logit of -100 divided by the smallest temperature they serve is far inside of the range.
-    CHECK(static_cast<float>(-100.0 / static_cast<double>(kMinBoundsTemperature)) > -1e33f, "range at the smallest temperature");
-    CHECK(bounds_fit_temperature(kMinBoundsTemperature, 1.0) && bounds_fit_temperature(0.7, 0.0) && bounds_fit_temperature(1.0, 1e30), "usual temperatures");
-    CHECK(!bounds_fit_temperature(1e-38f, 1.0) && !bounds_fit_temperature(1.0, 1e-38) && !bounds_fit_temperature(1e-45f, 0.0), "small temperatures");
-    CHECK(std::strcmp(pb_cert_skip_reason_name(static_cast<uint32_t>(PbCertSkipReason::SmallTemperature)), "small_temperature") == 0, "name");
+    test_small_temperature();
 
     if (g_failures == 0) {
         std::printf("\nALL PB-CERT-BV HOST TESTS PASSED (0 / N certification errors)!\n");

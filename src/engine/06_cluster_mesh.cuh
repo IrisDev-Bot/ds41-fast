@@ -3725,9 +3725,19 @@ public:
 
     const std::vector<ds41::grammar::MaskedRow>& last_worker_masked_rows() const noexcept { return worker_masked_rows_; }
     const std::vector<uint32_t>& last_worker_masks() const noexcept { return worker_masks_; }
-    void reserve_worker_rows() {
-        worker_masked_rows_.reserve(ds41::grammar::kMaxMaskedRows);
-        worker_masks_.reserve(size_t{ds41::grammar::kMaxMaskedRows} * ds41::grammar::vocab_words(ds41::kVocabSize));
+    void reserve_masked_rows(bool root) {
+        constexpr auto n = ds41::grammar::kMaxMaskedRows;
+        constexpr auto words = ds41::grammar::vocab_words(ds41::kVocabSize);
+        constexpr size_t bytes = sizeof(StepCmdHeader) + ds41::grammar::masked_rows_bytes(n, words);
+        if (root) {
+            tx_cmd_buf_.reserve(bytes);
+            tx_sync_buf_.reserve(sizeof(StepCmdHeader) + bytes);
+            tx_burst_frame_.reserve(bytes);
+        } else {
+            rx_burst_.reserve(bytes);
+            worker_masked_rows_.reserve(n);
+            worker_masks_.reserve(size_t{n} * words);
+        }
     }
 
     const std::vector<uint32_t>& last_worker_vis_positions() const noexcept { return worker_vis_positions_; }

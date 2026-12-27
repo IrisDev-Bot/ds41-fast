@@ -256,6 +256,18 @@ struct MaskedRedraw {
     std::vector<int32_t>   owner;
     std::vector<Sample>    drawn;
 
+    void reserve(int32_t vocab, size_t slots, size_t max_rows) {
+        const size_t words = vocab_words(vocab);
+        tokens.reserve(max_rows);
+        path_masks.reserve(max_rows * words);
+        active.reserve(max_rows);
+        // Only the first refusal of each path goes to the draw.
+        masks.reserve(slots * words);
+        rows.reserve(slots);
+        owner.reserve(slots);
+        drawn.reserve(slots);
+    }
+
     // Replaces each refused winner by the winner under the mask. `draw(rows, n, masks, out)` draws at most kMaxMaskedRows rows.
     // A new token that equals the draft lets the path go on, so this repeats; every round settles at least one row per path.
     // Returns false if a draw failed. `total` counts the rows drawn again.

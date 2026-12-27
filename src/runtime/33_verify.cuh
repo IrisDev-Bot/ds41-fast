@@ -1642,7 +1642,8 @@ bool Ds41Tp4Runtime::verify_dspark_block_impl(
         out_slots[s].fork_took_sib_idx   = -1;
         if (req.k_slot <= 0 || req.k_slot > kMaxSpecK ||
             req.verify_row_offset < 0 || req.verify_row_offset + req.k_slot + 1 > logits_buf_rows_ ||
-            !std::isfinite(req.target_temp) || req.target_temp <= 0.0f) {
+            !ds41::bverify::verify_temperature_ok(req.target_temp) ||
+            (req.draft_temp > 0.0 && !ds41::bverify::verify_temperature_ok(req.draft_temp))) {
             if (err_out) *err_out = "Out-of-range slot request in verify_dspark_block_distributed";
             return false;
         }
@@ -1936,11 +1937,8 @@ bool Ds41Tp4Runtime::verify_dspark_block_impl(
     }
     if (pb_cert_zhat_active_) {
         const int M_pbc = pb_cert_zhat_M_;
-        const bool temperatures_fit = std::all_of(slots, slots + num_slots, [](const BlockVerifySlotReq& s) {
-            return ds41::pb_cert::bounds_fit_temperature(s.target_temp, s.draft_temp);
-        });
         const bool can_run_pbc_bv =
-            pb_cert_ready_ && temperatures_fit &&
+            pb_cert_ready_ &&
             use_gpu_merge &&
             (hw.dtype == ds41::pack::DTYPE_BF16) &&
             (V_local == pb_cert_head_.layout.V_local) &&
@@ -1961,8 +1959,6 @@ bool Ds41Tp4Runtime::verify_dspark_block_impl(
             } else if (M_pbc > ds41::pb_cert::kMaxSupportedM || total_drafts > ds41::pb_cert::kMaxSupportedM ||
                        total_r2_items > Slab::items) {
                 last_pb_cert_tel_.pb_skip_reason = static_cast<uint32_t>(ds41::pb_cert::PbCertSkipReason::MExceedsCap);
-            } else if (!temperatures_fit) {
-                last_pb_cert_tel_.pb_skip_reason = static_cast<uint32_t>(ds41::pb_cert::PbCertSkipReason::SmallTemperature);
             } else {
                 last_pb_cert_tel_.pb_skip_reason = static_cast<uint32_t>(ds41::pb_cert::PbCertSkipReason::ScratchMissing);
             }

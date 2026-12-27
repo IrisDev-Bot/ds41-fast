@@ -13,6 +13,7 @@
 //   5. after reserve() a step takes no memory.
 // Prints how often the list was enough and the time of the exact way on a full vocabulary (made-up logits).
 #include "ds41_grammar_mask.hpp"
+#include "ds41_predraft_compact.hpp"
 #include "ds41_sampler.hpp"
 #include "ds41_tp_layout.hpp"
 
@@ -26,6 +27,23 @@
 #include <new>
 #include <random>
 #include <vector>
+
+// Use the vector sizes and the reservations of the engine itself.
+namespace ds41::runtime {
+constexpr int kMaxSpecK = 8;
+struct TokenSampleOutput {
+    int32_t token_id = 0;
+    double best_score = 0.0;
+    bool faulted() const { return numeric_guard::score_faulted(best_score); }
+};
+}
+struct WireTruncateItem { int32_t fields[5]; };
+struct ds41_engine_t {
+    ds41_init_cfg_t cfg{};
+    int decode_max_m = 192, adaptive_max_rows = 64;
+#include "decode_scratch.inc"
+    decode_scratch;
+};
 
 static long g_allocations = 0;
 void* operator new(size_t n) {
@@ -505,15 +523,12 @@ void edges() {
     std::puts("edges: ok");
 }
 
-// After reserve() a step takes no more memory: 96 rows of six requests, all with a schema that allows half of the tokens, and every
-// draft is right, so that all rows go to rank 0. The memory of the grammar itself is not part of this.
-void memory() {
-    struct Sample {
-        int32_t token_id = 0;
-        double  best_score = 0.0;
-        bool faulted() const { return best_score > 1e300; }
-    };
-    constexpr int V = kVocabSize, kPaths = 6, kEach = 16, kRows = kPaths * kEach;
+// Every draft is right, so all rows go to rank 0. Count from filling the pass to the last draw.
+// The grammar itself and the forward pass are outside the count.
+void memory(int kPaths, int kEach) {
+    using Sample = runtime::TokenSampleOutput;
+    constexpr int V = kVocabSize;
+    const int kRows = kPaths * kEach;
     std::vector<float> logits(static_cast<size_t>(grammar::kMaxMaskedRows) * V);
     std::mt19937_64 rng(3u);
     for (auto& l : logits) l = static_cast<float>(rng() % 4096u) * 0.004f;
@@ -528,23 +543,46 @@ void memory() {
     const TokenFilter f{0.9f, 0, 0.0f};
     std::vector<Sample> rows(kRows);
     for (auto& r : rows) r.token_id = 777;
-    const std::vector<int32_t> drafts(kEach, 777);
     for (const int reserved : {kRows, 0}) {
-        grammar::FilteredRedraw<Sample> redraw;
-        std::vector<grammar::SampledPath<Sample>> paths;
-        if (reserved) redraw.reserve(V, static_cast<size_t>(reserved));
-        paths.reserve(kPaths);
+        ds41_engine_t engine;
+        engine.cfg.world_size = 4;
+        engine.cfg.max_slots = kPaths;
+        auto& d = engine.decode_scratch;
+        if (reserved) d.reserve_for(engine);
         g_allocations = 0;
+        for (int i = 0; i < kRows; ++i) {
+            d.v_tokens.push_back(i % kEach == 0 ? 123 : 777);
+            d.v_positions.push_back(100 + i % kEach);
+            d.v_slots.push_back(i / kEach);
+            d.v_sps.push_back({5u, 1.0f, 1.0f, 0});
+            d.test_rows.push_back({5u, i, i / kEach, 100 + i % kEach, 1.0f});
+            d.test_want.push_back(rows.data() + i);
+        }
         for (int p = 0; p < kPaths; ++p) {
-            paths.push_back({static_cast<uint64_t>(p), &controller, &f, rows.data() + p * kEach, drafts.data(), kEach, {5u, p * kEach, p, 100, 1.0f}, 0, false});
+            const int off = p * kEach;
+            d.filter_paths.push_back({static_cast<uint64_t>(p), &controller, &f, rows.data() + off,
+                                     d.v_tokens.data() + off + 1, kEach, {5u, off, p, 100, 1.0f}, 0, false});
         }
         int gathered = 0;
-        REQUIRE(redraw.run(paths, V, [&](const grammar::MaskedRow*, int) { return logits.data(); }, &gathered));
-        const long taken = g_allocations;
+        REQUIRE(d.filter_redraw.run(d.filter_paths, V, [&](const grammar::MaskedRow*, int) { return logits.data(); }, &gathered));
         REQUIRE(gathered == kRows && std::all_of(rows.begin(), rows.end(), [](const Sample& r) { return r.token_id == 777; }));
+        // A second pass with schemas alone. Each refuses the first token.
+        for (auto path : d.filter_paths) {
+            path.checked = 0;
+            path.num_rows = kEach;
+            path.rows[0].token_id = 778;
+            d.grammar_paths.push_back(path);
+        }
+        int drawn = 0;
+        REQUIRE(d.grammar_redraw.run(d.grammar_paths, grammar::vocab_words(V), [](const auto*, int n, const auto*, Sample* out) {
+            for (int i = 0; i < n; ++i) out[i].token_id = 777;
+            return true;
+        }, &drawn));
+        const long taken = g_allocations;
+        REQUIRE(drawn == kPaths && std::all_of(rows.begin(), rows.end(), [](const Sample& r) { return r.token_id == 777; }));
         REQUIRE(reserved ? taken == 0 : taken > 0);
     }
-    std::puts("memory: a step of 96 rows takes none after reserve()");
+    std::printf("memory: pass vectors and checks of %d rows take none after reserve()\n", kRows);
 }
 } // namespace
 
@@ -553,6 +591,7 @@ int main() {
     pointwise(4000);
     distribution(200000);
     full_vocabulary();
-    memory();
+    memory(6, 16);
+    memory(16, 9);
     std::puts("test_token_filter_host: PASS");
 }

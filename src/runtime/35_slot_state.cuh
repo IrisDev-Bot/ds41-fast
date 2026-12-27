@@ -1226,7 +1226,8 @@ bool Ds41Tp4Runtime::sample_rows_masked(
     int n,
     const uint32_t* masks,
     TokenSampleOutput* out,
-    std::string* err_out
+    std::string* err_out,
+    bool* kv_fault
 ) {
     const auto fail = [&](const char* why) {
         if (err_out) *err_out = std::string("sample_rows_masked: ") + why;
@@ -1250,7 +1251,10 @@ bool Ds41Tp4Runtime::sample_rows_masked(
 
     auto* best = h_masked_->best;
     for (int i = 0; i < n; ++i) {
-        if (slot_state_faulted_at(rows[i].slot, rows[i].position)) best[i].score = ds41::numeric_guard::fault_score();
+        if (slot_state_faulted_at(rows[i].slot, rows[i].position)) {
+            best[i].score = ds41::numeric_guard::fault_score();
+            best[i].pad = 1; // carry the KV fault of the winning rank to the redraw test
+        }
     }
     if (weights_->world_size() > 1) {
         const uint32_t seq = comm_seq_++;
@@ -1259,6 +1263,7 @@ bool Ds41Tp4Runtime::sample_rows_masked(
     for (int i = 0; i < n; ++i) {
         out[i].token_id   = best[i].token_id;
         out[i].best_score = best[i].score;
+        if (kv_fault) kv_fault[i] = best[i].pad != 0;
     }
     return true;
 }
