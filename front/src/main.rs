@@ -2866,9 +2866,9 @@ impl EngineDriver {
         let prompt_len = prompt_ids.len() as u64;
         let record_err = |err: GenerationError| -> PromptLogprobsResult {
             let outcome = match err {
-                GenerationError::Disconnected | GenerationError::Cancelled => {
-                    RequestOutcome::Cancelled
-                }
+                GenerationError::Disconnected
+                | GenerationError::Cancelled
+                | GenerationError::EngineError(ffi::DS41_ERR_CANCELLED) => RequestOutcome::Cancelled,
                 GenerationError::TimedOut
                 | GenerationError::EngineError(_)
                 | GenerationError::NumericalFault(_)
@@ -3251,7 +3251,7 @@ fn driver_loop(
                 let _ = job.reply_rc.send(reply);
             }
             for lp_job in pending.prompt_logprobs {
-                let _ = lp_job.reply.send(Err(-6));
+                let _ = lp_job.reply.send(Err(ffi::DS41_ERR_CANCELLED));
             }
             for (req_id, tx) in active_senders.drain() {
                 let _ = engine.cancel(req_id);

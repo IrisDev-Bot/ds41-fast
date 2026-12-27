@@ -70,7 +70,7 @@ Each change was measured alone, so do not add them up. All are on by default. [T
 
 - **Stopping the server** gives it up to half a second to send the last replies, including HTTP 503 for a prompt it stopped scoring. Queued requests also get an error if the engine thread crashes during shutdown.
 - **HEAD replies** have no body. A wrong method on a known address still gets the same plain 404. Unknown API addresses get a JSON error.
-- **On one or two Sparks**, raising `DS41_MIN_FREE_MIB` now leaves more RAM free when the server chooses how many experts to keep. The default keeps the same number as before.
+- **On one or two Sparks**, raising `DS41_MIN_FREE_MIB` now leaves more RAM free when the server chooses how many experts to keep. With the default the choice is the same as before.
 - **Temperatures below 0.000001** could give the wrong token. The answer of a seed can change there.
 - **Spaces and new lines at both ends of an answer** arrive now. Before, the server cut them, so pasted code lost the indentation of its first line.
 - **Many large requests with new pictures at once:** a request that waits for the picture decoder no longer keeps the decoded file of that picture, and such requests have a common memory limit. Above it a request gets HTTP 503 or 529 and can be sent again. Before, 80 of them with 15&nbsp;MiB each could take more than 4&nbsp;GiB on the first Spark. Requests that are still arriving do not count yet.
