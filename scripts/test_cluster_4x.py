@@ -590,6 +590,33 @@ class LauncherTests(unittest.TestCase):
                 self.assertEqual(sorted((Path(work) / "stops").read_text().splitlines()),
                                  [f"{host} rank={rank} gen={gen}" for rank, host in enumerate(hosts)])
 
+    def test_rank_zero_stops_before_workers(self):
+        with tempfile.TemporaryDirectory() as work:
+            (Path(work) / "fake").write_text(r"""
+set -- $2
+if [ "$5" = 0 ]; then
+  sleep 0.1
+  echo "stopping generation live"
+  echo 0 >>order
+  exit "$FIRST"
+fi
+echo "$5 $7" >>order
+[ "$5" != "$FAIL" ]
+""")
+            env = {k: v for k, v in os.environ.items() if not k.startswith("DS41_")}
+            env.update(DS41_SSH="bash fake", DS41_HOSTS="a b c")
+            for first, fail, gen in (("0", "", ""), ("0", "1", ""), ("255", "", ""), ("255", "", "rollback")):
+                args = ["--gen", gen] if gen else []
+                log = Path(work) / "order"
+                log.write_text("")
+                result = subprocess.run(["bash", STOP, *args], cwd=work, capture_output=True, text=True, timeout=10,
+                                        env={**env, "FIRST": first, "FAIL": fail})
+                lines = log.read_text().splitlines()
+                self.assertEqual(lines[0], "0", lines)
+                workers = [] if first != "0" and not gen else [f"{i} {gen or 'live'}" for i in (1, 2)]
+                self.assertEqual(sorted(lines[1:]), workers)
+                self.assertEqual(result.returncode, int(first != "0" or bool(fail)))
+
     def test_preflight_warnings_do_not_stop_the_start(self):
         with tempfile.TemporaryDirectory() as work:
             (Path(work) / "fake-ssh").write_text(FAKE_SSH)

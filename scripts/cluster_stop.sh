@@ -8,7 +8,8 @@
 # Options:
 #   --config FILE     Read DS41_* settings from FILE (parsed line by line, never executed).
 #   --world-size N    1, 2, 3, or 4. Default: the number of DS41_HOSTS, or 4 if none are set. Must match them.
-#   --timeout SEC     Grace period in seconds between SIGTERM and SIGKILL (default: 10).
+#   --timeout SEC     Grace period in seconds between SIGTERM and SIGKILL per process (default: 10).
+#                     Rank 0 stops first, then the workers together.
 #   --gen ID          Only stop/unlink PID files matching launch generation ID (used by rollback).
 #   --dry-run         Print what would be stopped on each node without running SSH.
 #   -h, --help        Show this help text.
@@ -135,6 +136,8 @@ stop_one() {
     1) return 0 ;;
     2) echo "ERROR $HOST_S: rank $RANK $what malformed pid file $f; left untouched"; return 1 ;;
   esac
+  # A later stop of the workers must leave a new launch alone.
+  if [ "$RANK" = 0 ] && [ "$what" = ds41-serve ] && [ -n "$PF_GEN" ]; then echo "stopping generation $PF_GEN"; fi
   orig_pid="$PF_PID"; orig_start="$PF_START"; orig_gen="$PF_GEN"; orig_tag="$PF_TAG"
   if [ -n "$EXPECT_GEN" ] && [ "$orig_gen" != "$EXPECT_GEN" ]; then
     echo "$HOST_S: rank $RANK $what belongs to gen=${orig_gen:-legacy} (expected $EXPECT_GEN); left untouched"
@@ -171,15 +174,30 @@ stop_one "$WD_FILE" watchdog "$STOP_TIMEOUT"
 '
 
 pids=()
+workers_gen="$CLI_GEN"
 for idx in $RANKS; do
-  remote "${HOSTS[$idx]}" "$STOP_SCRIPT" "$DS41_RUN_DIR" "$idx" "$DS41_STOP_TIMEOUT" "$CLI_GEN" >"$WORK/stop.$idx" 2>&1 &
+  remote "${HOSTS[$idx]}" "$STOP_SCRIPT" "$DS41_RUN_DIR" "$idx" "$DS41_STOP_TIMEOUT" "$workers_gen" >"$WORK/stop.$idx" 2>&1 &
   pids+=($!)
+  if [[ "$idx" == 0 ]]; then
+    # Rank 0 still needs the workers to finish its step, store KV and send CmdShutdown.
+    first_rc=0
+    wait "${pids[0]}" || first_rc=$?
+    # A rollback also cleans up a partial start on the other nodes.
+    if [[ -z "$CLI_GEN" ]]; then
+      if [[ "$first_rc" != 0 ]]; then break; fi
+      workers_gen="$(sed -n 's/^stopping generation //p' "$WORK/stop.0")"
+    fi
+  fi
 done
 
 rc=0
-for idx in $RANKS; do
-  if wait "${pids[$idx]}"; then fan_rc=0; else fan_rc=$?; fi
+for idx in "${!pids[@]}"; do
+  if [[ "$idx" == 0 ]]; then fan_rc=$first_rc
+  elif wait "${pids[$idx]}"; then fan_rc=0
+  else fan_rc=$?
+  fi
   sed "s/^/$(rank_label "$idx"): /" "$WORK/stop.$idx"
+  if [[ -z "$CLI_GEN" && -n "$workers_gen" ]] && grep -q "left untouched$" "$WORK/stop.$idx"; then rc=1; fi
   if [[ "$fan_rc" != 0 ]]; then
     [[ "$fan_rc" == 255 ]] && echo "$(rank_label "$idx"): unreachable (ssh exit 255)" >&2
     echo "$(rank_label "$idx"): stop FAILED" >&2
