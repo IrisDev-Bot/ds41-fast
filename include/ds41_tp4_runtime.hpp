@@ -3751,7 +3751,6 @@ public:
     // draft) may still run on the GPU and the ring. The vote then does not wait for that work. Its faults are found
     // by the check behind it.
     bool vote_all_ranks(bool local_ok, bool* all_ok, bool work_queued = false);
-    bool all_ranks_ok(bool ok, std::string* err_out);
     // DS41_TP2_COLD_SHIELD: this rank may cut draft rows off a verify pass.
     bool cold_shield_enabled() const noexcept { return cold_shield_cfg_.enabled; }
     // After an armed pass: `live` becomes the smallest one of all ranks. Each rank cuts by its own cold experts, and a
@@ -3826,7 +3825,7 @@ public:
         const uint32_t* masks,
         TokenSampleOutput* out,
         std::string* err_out = nullptr,
-        bool* kv_fault = nullptr
+        bool* fault_witness = nullptr
     );
     // The same logits of such rows, for a draw on the CPU (grammar::FilteredRedraw). Every rank calls it with the same rows.
     // `out` on rank 0: [n, kVocabSize], valid until the next call.
@@ -4970,8 +4969,8 @@ private:
     float*         d_csa2_r_lo_          = nullptr; // [csa2_cert_max_pages_]
     float*         d_csa2_r_hi_          = nullptr; // [csa2_cert_max_pages_]
     int            csa2_cert_max_pages_  = 0;       // per KV source
-    unsigned       kv_search_mode_       = 0u;     // DS41_KV_SEARCH_ASIDE, fixed before graph capture
     bool           prefill_indexer_q8_   = false;   // DS41_PREFILL_INDEXER_Q8; the workspace then holds all KV sources
+    uint8_t        kv_search_mode_       = 0u;      // DS41_KV_SEARCH_ASIDE, fixed before graph capture
     float*         d_tp4_idx_local_val_  = nullptr; // [tp4_idx_max_m_, 512]
     int32_t*       d_tp4_idx_local_idx_  = nullptr; // [tp4_idx_max_m_, 512]
     float*         d_tp4_idx_gather_val_ = nullptr; // [4, tp4_idx_max_m_, 512]
@@ -5677,8 +5676,10 @@ private:
     PbCertStepTelemetry                  last_pb_cert_tel_{};
 
     bool stored_rows_ready(const ds41::grammar::MaskedRow* rows, int n, std::string* err_out);
-    bool queue_stored_rows(const ds41::grammar::MaskedRow* rows, int n, size_t mask_words, float* d_logits, std::string* err_out);
-    bool sync_stored_rows(bool queued, std::string* err_out);
+    template <class Check>
+    bool queue_stored_rows(const ds41::grammar::MaskedRow* rows, int n, size_t mask_words, float* d_logits, const Check& check);
+    template <class Queue>
+    bool run_stored_rows(const Queue& queue, bool gather, std::string* err_out);
     // Scratch of sample_rows_masked() and gather_row_logits(), apart from everything a pass or a drafter uses: their logits stay
     // readable after a redraw. 4.5 MiB on the GPU, and 4 MiB of host memory on rank 0.
     struct MaskedDrawInput {

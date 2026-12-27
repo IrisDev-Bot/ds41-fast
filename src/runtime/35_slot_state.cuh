@@ -1182,8 +1182,9 @@ bool Ds41Tp4Runtime::stored_rows_ready(const ds41::grammar::MaskedRow* rows, int
 }
 
 // Queues the norm and the dense head for them. d_logits: [n, head rows]. `mask_words`: words of h_masked_->in.masks that go along.
+template <class Check>
 bool Ds41Tp4Runtime::queue_stored_rows(const ds41::grammar::MaskedRow* rows, int n, size_t mask_words, float* d_logits,
-                                       std::string* err_out) {
+                                       const Check& check) {
     const auto& fnw = weights_->final_norm();
     const auto& hw  = weights_->head_weight();
     TcDecodeGemvScopeGuard tc_gemv_guard(freeze_tc_decode_gemv(), tc_decode_gemv_, batch_invariant_exact_);
@@ -1191,33 +1192,54 @@ bool Ds41Tp4Runtime::queue_stored_rows(const ds41::grammar::MaskedRow* rows, int
         const __nv_bfloat16* src = rows[i].batch_row >= 0
             ? d_batch_last_hidden_ + static_cast<size_t>(rows[i].batch_row) * kHiddenSize
             : d_slot_last_hidden_ + static_cast<size_t>(rows[i].slot) * kHiddenSize;
-        if (!check_cuda(cudaMemcpyAsync(d_masked_->h4[i][0], src, kHiddenSize * sizeof(__nv_bfloat16),
-                                        cudaMemcpyDeviceToDevice, stream_), "stored rows hidden", err_out)) return false;
+        if (!check(cudaMemcpyAsync(d_masked_->h4[i][0], src, kHiddenSize * sizeof(__nv_bfloat16),
+                                   cudaMemcpyDeviceToDevice, stream_), "stored rows hidden")) return false;
     }
     const size_t in_bytes = offsetof(MaskedDrawInput, masks) + mask_words * sizeof(uint32_t);
-    if (!check_cuda(cudaMemcpyAsync(&d_masked_->in, &h_masked_->in, in_bytes, cudaMemcpyHostToDevice, stream_),
-                    "stored rows inputs", err_out)) return false;
+    if (!check(cudaMemcpyAsync(&d_masked_->in, &h_masked_->in, in_bytes, cudaMemcpyHostToDevice, stream_),
+               "stored rows inputs")) return false;
     rt_mhc_pre_mix_rmsnorm_kernel<<<n, 256, 0, stream_>>>(
         &d_masked_->h4[0][0][0], &d_masked_->in.pre_mix[0][0], fnw.data, fnw.dtype, &d_masked_->x_norm[0][0],
         n, kHiddenSize, kRmsNormEps);
-    return check_cuda(launch_linear_dense<false, 0>(&d_masked_->x_norm[0][0], hw.data, hw.dtype, d_logits,
-                                                    n, hw.rows, kHiddenSize, 1.0f, nullptr, stream_),
-                      "stored rows head", err_out);
+    return check(launch_linear_dense<false, 0>(&d_masked_->x_norm[0][0], hw.data, hw.dtype, d_logits,
+                                               n, hw.rows, kHiddenSize, 1.0f, nullptr, stream_), "stored rows head");
 }
 
-bool Ds41Tp4Runtime::sync_stored_rows(bool queued, std::string* err_out) {
-    if (const cudaError_t sync = cudaStreamSynchronize(stream_); sync != cudaSuccess) {
-        mark_teardown_quarantined(); // first, so that the buffers of a lost fence stay
-        return check_cuda(sync, "sync stored rows", err_out);
+// A copy can fail after earlier copies were queued. Always fence, quarantine a
+// lost fence and vote before formatting any CUDA or transport error.
+template <class Queue>
+bool Ds41Tp4Runtime::run_stored_rows(const Queue& queue, bool gather, std::string* err_out) {
+    cudaError_t error = cudaSuccess;
+    const char* what = gather ? "row logits all-gather failed" : "stored rows failed";
+    const auto check = [&](cudaError_t e, const char* op) noexcept {
+        const auto clt = ds41_consume_cublaslt_fatal();
+        error = e == cudaSuccess ? clt : e;
+        if (error != cudaSuccess) what = op;
+        return error == cudaSuccess;
+    };
+    bool ok = false;
+    try {
+        ok = queue(check);
+    } catch (...) {
+        what = "exception queuing stored rows";
     }
-    return queued;
-}
-
-// Behind work that can fail on one rank only: no rank goes on to the next exchange unless all of them do.
-bool Ds41Tp4Runtime::all_ranks_ok(bool ok, std::string* err_out) {
+    const cudaError_t sync = cudaStreamSynchronize(stream_);
+    if (sync != cudaSuccess) {
+        mark_teardown_quarantined();
+        ok = check(sync, "sync stored rows");
+    }
+    if (ok && gather && comm_.check_fault) { // a timed-out peer can leave old logits without a CUDA error
+        what = "row logits ring fault";
+        try { ok = comm_.check_fault(); } catch (...) { ok = false; }
+    }
     bool all = false;
-    if (vote_all_ranks(ok, &all) && all) return true;
-    if (err_out && err_out->empty()) *err_out = "stored rows: another rank failed";
+    const bool voted = vote_all_ranks(ok, &all);
+    if (ok && voted && all) return true;
+    if (err_out && err_out->empty()) {
+        if (error != cudaSuccess) (void)check_cuda(error, what, err_out);
+        else if (!ok) *err_out = what;
+        else *err_out = voted ? "stored rows: another rank failed" : "stored rows: rank vote failed";
+    }
     return false;
 }
 
@@ -1227,33 +1249,35 @@ bool Ds41Tp4Runtime::sample_rows_masked(
     const uint32_t* masks,
     TokenSampleOutput* out,
     std::string* err_out,
-    bool* kv_fault
+    bool* fault_witness
 ) {
     const auto fail = [&](const char* why) {
         if (err_out) *err_out = std::string("sample_rows_masked: ") + why;
         return false;
     };
-    const auto queue = [&] {
+    const auto queue = [&](const auto& check) {
         if (!masks || !out) return fail("invalid arguments");
         if (!stored_rows_ready(rows, n, err_out)) return false;
         constexpr uint32_t kWords = ds41::grammar::vocab_words(kVocabSize);
         const size_t mask_words = static_cast<size_t>(n) * kWords;
         std::memcpy(h_masked_->in.masks, masks, mask_words * sizeof(uint32_t));
-        if (!queue_stored_rows(rows, n, mask_words, d_masked_logits_, err_out)) return false;
+        if (!queue_stored_rows(rows, n, mask_words, d_masked_logits_, check)) return false;
         rt_lm_head_local_argmax_kernel<true><<<n, 256, 0, stream_>>>(
             d_masked_logits_, d_masked_->in.seeds, d_masked_->in.pos, d_masked_->in.temps, d_masked_->scores, d_masked_->ids,
             n, weights_->head_weight().rows, weights_->head_vocab_offset(), &d_masked_->x_norm[0][0], d_masked_->in.masks, d_masked_->in.active,
             static_cast<int>(kWords));
         rt_lm_head_pack_arg_cands_kernel<<<1, 32, 0, stream_>>>(d_masked_->scores, d_masked_->ids, h_masked_->best, n);
-        return check_cuda(cudaGetLastError(), "masked draw kernels", err_out);
+        return check(cudaGetLastError(), "masked draw kernels");
     };
-    if (!all_ranks_ok(sync_stored_rows(queue(), err_out), err_out)) return false;
+    if (!run_stored_rows(queue, /*gather=*/false, err_out)) return false;
 
     auto* best = h_masked_->best;
     for (int i = 0; i < n; ++i) {
         if (slot_state_faulted_at(rows[i].slot, rows[i].position)) {
             best[i].score = ds41::numeric_guard::fault_score();
-            best[i].pad = 1; // carry the KV fault of the winning rank to the redraw test
+            best[i].pad = 1;
+        } else if (best[i].score == ds41::numeric_guard::fault_score() && last_row_faulted(rows[i].batch_row)) {
+            best[i].pad = 1; // the winning rank saw this row fail verification too
         }
     }
     if (weights_->world_size() > 1) {
@@ -1263,7 +1287,7 @@ bool Ds41Tp4Runtime::sample_rows_masked(
     for (int i = 0; i < n; ++i) {
         out[i].token_id   = best[i].token_id;
         out[i].best_score = best[i].score;
-        if (kv_fault) kv_fault[i] = best[i].pad != 0;
+        if (fault_witness) fault_witness[i] = best[i].pad != 0;
     }
     return true;
 }
@@ -1277,30 +1301,28 @@ bool Ds41Tp4Runtime::gather_row_logits(const ds41::grammar::MaskedRow* rows, int
     // Every rank fills a part of the same size. Rank 0 has the longest cut of the vocabulary.
     const int W = weights_ ? weights_->world_size() : 1, rank = weights_ ? weights_->rank() : 0;
     const size_t part = static_cast<size_t>(n) * static_cast<size_t>(ds41::tp::vocab_range(0, W).size());
-    const auto queue_head = [&] {
+    const auto queue_head = [&](const auto& check) {
         if (!row_logits_ready()) return fail("not available with these weights and settings");
         return stored_rows_ready(rows, n, err_out) &&
-               queue_stored_rows(rows, n, 0u, d_masked_logits_ + static_cast<size_t>(rank) * part, err_out) &&
-               check_cuda(cudaGetLastError(), "row logits head", err_out);
+               queue_stored_rows(rows, n, 0u, d_masked_logits_ + static_cast<size_t>(rank) * part, check) &&
+               check(cudaGetLastError(), "row logits head");
     };
-    const auto queue_gather = [&] {
+    const auto queue_gather = [&](const auto& check) {
         if (W > 1 && !comm_.allgather_bytes(d_masked_logits_ + static_cast<size_t>(rank) * part, d_masked_logits_,
-                                            part * sizeof(float), stream_, comm_seq_++)) return fail("all-gather failed");
+                                            part * sizeof(float), stream_, comm_seq_++)) return false;
         for (int r = 0; h_row_logits_ && r < W; ++r) {
             const auto cut = ds41::tp::vocab_range(r, W);
             const size_t width = static_cast<size_t>(cut.size()) * sizeof(float);
-            if (!check_cuda(cudaMemcpy2DAsync(h_row_logits_ + cut.first, kVocabSize * sizeof(float),
-                                              d_masked_logits_ + static_cast<size_t>(r) * part, width, width, static_cast<size_t>(n),
-                                              cudaMemcpyDeviceToHost, stream_), "row logits", err_out)) return false;
+            if (!check(cudaMemcpy2DAsync(h_row_logits_ + cut.first, kVocabSize * sizeof(float),
+                                         d_masked_logits_ + static_cast<size_t>(r) * part, width, width, static_cast<size_t>(n),
+                                         cudaMemcpyDeviceToHost, stream_), "row logits")) return false;
         }
         return true;
     };
     // The first vote keeps every rank out of the all-gather if one cannot take part, so it waits for the head. The second one
     // keeps rank 0 from taking logits before every rank is through.
-    if (!all_ranks_ok(sync_stored_rows(queue_head(), err_out), err_out)) return false;
-    bool ok = sync_stored_rows(queue_gather(), err_out);
-    if (ok && comm_.check_fault && !comm_.check_fault()) ok = fail("ring fault"); // a peer that timed out leaves old logits, without a CUDA error
-    if (!all_ranks_ok(ok, err_out)) return false;
+    if (!run_stored_rows(queue_head, /*gather=*/false, err_out)) return false;
+    if (!run_stored_rows(queue_gather, /*gather=*/true, err_out)) return false;
     if (out) *out = h_row_logits_;
     return true;
 }

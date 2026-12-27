@@ -125,6 +125,9 @@ struct TokenFilter {
 // The settings of a request as the engine runs them. The filters go where they cannot change an answer: at T = 0, and a top_k of
 // the whole vocabulary. top_k = 1 leaves the best token only, which is what T = 0 draws.
 inline TokenFilter take_filter(SampleParams& params, int32_t vocab_size) noexcept {
+    // At C admission, while plain, masked and filtered requests still share the same path.
+    // Keep the Philox noise visible in FP64 even when the best logits are equal and nonzero.
+    if (params.temperature > 0.0f && params.temperature < 0x1p-20f) params.temperature = 0x1p-20f;
     TokenFilter f{params.top_p, params.top_k < vocab_size ? std::max(0, params.top_k) : 0, params.min_p};
     params.top_p = 1.0f;
     params.top_k = 0;

@@ -715,11 +715,11 @@ void test_mock_engine_c_api_grammar_lifecycle() {
     // Grammar and filter together: of the two digits it allows, with equal logits, a filter that keeps one keeps the smaller ID.
     {
         std::atomic<int> done{0};
-        const auto digit = [&](uint64_t seed, float top_p, int32_t top_k, float min_p) {
+        const auto digit = [&](uint64_t seed, float top_p, int32_t top_k, float min_p, float temperature = 1.0f) {
             ds41_req_params_t q = p;
             q.request_id  = 100ULL + seed;
             q.seed        = seed;
-            q.temperature = 1.0f;
+            q.temperature = temperature;
             q.top_p       = top_p;
             q.top_k       = top_k;
             ds41_submit_opts_t opts{};
@@ -742,6 +742,9 @@ void test_mock_engine_c_api_grammar_lifecycle() {
             assert(digit(seed, 1.0f, 1, 0.0f) == kTokDigit1 && digit(seed, 0.5f, 0, 0.0f) == kTokDigit1);
             const int32_t free = digit(seed, 1.0f, 0, 0.0f);
             other += free == kTokDigit2;
+            // Both digits have logit -2. Only the noise breaks the tie, even with min_p = 1.
+            assert(digit(seed, 1.0f, 0, 0.0f, 0x1p-110f) == free);
+            assert(digit(seed, 1.0f, 0, 1.0f, 0x1p-110f) == free);
             assert(digit(seed, 0.51f, 0, 0.0f) == free && digit(seed, 1.0f, 2, 1.0f) == free); // both stay
         }
         assert(other > 5 && other < 35);

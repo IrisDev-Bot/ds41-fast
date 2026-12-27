@@ -2,7 +2,7 @@
 
 ## v0.20.0 — unreleased
 
-Faster answers on one, two and three Sparks, no more long pauses on three, and more pictures per conversation. Without the new filters the output stays bit-identical to v0.19.0 at temperature 0 and with a fixed seed at ordinary temperatures.
+Faster answers on one, two and three Sparks, no more long pauses on three, and more pictures per conversation. With default settings and no filters, generated tokens match v0.19.0 exactly at temperature 0 and, for the same seed, at temperatures of 0.01 or higher.
 
 | v0.19.0 → v0.20.0 | One Spark | Two Sparks | Three Sparks |
 | :--- | ---: | ---: | ---: |
@@ -29,7 +29,8 @@ Both versions ran in turn on the same Sparks, with default settings and the GPU 
 - **Chat answers keep their spaces and new lines at both ends.** The generated tokens are the same. If your program compares whole answers, let it trim them.
 - **With `DS41_JSON_SCHEMA=1`:** a schema can no longer continue a text (`"wo_eos": true`) or answer a `task`. Such requests get HTTP `400`; before, the JSON could be broken.
 - **`/v1/messages` with `top_p` or `top_k` but no `temperature`** is now drawn at temperature 1, the default of that API. Before, the answer was the one of temperature 0. Send `"temperature": 0` to keep it.
-- A `min_p` that is not a number from 0 to 1 gets HTTP `400`. Before, the field was ignored.
+- A positive temperature below 2<sup>−20</sup> (about 0.00000095) is rounded up to that value, so the seed can still break ties.
+- A `min_p` outside the range 0 to 1 or of the wrong type gets HTTP `400`. The previous server ignored `min_p`.
 - Programs that use the C interface with grammars: [what changes](docs/tuning.md#ds41_json_schema).
 
 ### Faster (v0.20.0)
@@ -61,7 +62,7 @@ Each change was measured alone, so do not add them up. All are on by default. [T
 
 ### New (v0.20.0)
 
-- **`top_p`, `top_k` and `min_p` work with a temperature above 0,** on one to four Sparks and all endpoints (`/v1/responses` has only `top_p`). Before, such requests got HTTP `400`. The answer is the one of a draw among the tokens that stay, for every seed. Requests without these filters cost nothing extra. [How it works](docs/tuning.md#top_p-top_k-and-min_p).
+- **`top_p`, `top_k` and `min_p` work with a temperature above 0,** on one to four Sparks and all endpoints (`/v1/responses` has only `top_p`). The previous server rejected active `top_p` and `top_k` filters. Each draw uses only the tokens the filters keep. Unfiltered requests skip the extra logits transfer but can wait for filtered requests in the same batch. [How it works](docs/tuning.md#top_p-top_k-and-min_p).
 - **More pictures:** up to 128 per request and 26,214 picture tokens, for example 40 of 1024×1024, about 20 new ones of that size at a time. Above a limit you get a clear error with the numbers. [Limits](docs/vision.md).
 - **JSON schemas cost less** (`DS41_JSON_SCHEMA=1`, off by default): 1 to 2% of the speed at temperature 0 instead of about 17% on two and 26% on three Sparks, and nothing measurable on one. [How it works](docs/tuning.md#ds41_json_schema).
 

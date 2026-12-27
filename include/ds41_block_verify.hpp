@@ -210,9 +210,9 @@ DS41_BV_HD uint64_t derive_step_seed(uint64_t base_seed, uint64_t step_counter) 
 }
 
 // Both verifiers subtract log Z from logit / T, also for the residual. Keep
-// at least 25 fraction bits in FP64 for |logit| <= 128. Below this use the
+// at least 35 fraction bits in FP64 for |logit| <= 128. Below this use the
 // target's own draw, before picking a step seed or a draft length.
-inline constexpr float kMinVerifyTemperature = 0x1p-20f;
+inline constexpr float kMinVerifyTemperature = 0x1p-10f;
 inline bool verify_temperature_ok(double t) noexcept {
     return std::isfinite(t) && t >= kMinVerifyTemperature;
 }

@@ -714,8 +714,16 @@ $(BUILD)/test_p42f_shortlist_cdfp16_host: tests/test_p42f_shortlist_cdfp16_host.
 
 test-host: $(BUILD)/test_p42f_shortlist_cdfp16_host
 test-host: $(BUILD)/test_p41h_prefill_18k_host
-$(BUILD)/test_p41b_dense_gemv_host: tests/test_p41b_dense_gemv_host.cpp include/ds41_decode_fused.cuh include/ds41_decode_evict_first.hpp include/ds41_sharded_reads.cuh include/ds41_config.h include/ds41_decode_stage_telemetry.hpp include/ds41_pack.h include/ds41_wormhole_roce.hpp | $(BUILD)
-	$(CXX) $(CXXFLAGS) $< -o $@
+# Check the actual KV search predicates, startup digest and adjacent fields without CUDA.
+$(BUILD)/gen/kv_search_agree.inc: src/runtime/22_init_lifecycle.cuh include/ds41_kv_search.cuh include/ds41_tp4_runtime.hpp
+	@mkdir -p $(@D)
+	sed -n '/^    int .* csa2_cert_max_pages_ /,/^    float\* .* d_tp4_idx_local_val_ /p' include/ds41_tp4_runtime.hpp > $(@D)/kv_search_layout.inc
+	sed -n '/^inline constexpr bool is_index_source_layer(/,/^}/p' include/ds41_tp4_runtime.hpp > $(@D)/kv_search_front.inc
+	sed -n '/^inline bool front_ok(/,/^}/p' include/ds41_kv_search.cuh >> $(@D)/kv_search_front.inc
+	sed -n '/^    if (kv_search_mode_) {$$/,/^    }$$/p' $< > $@
+
+$(BUILD)/test_p41b_dense_gemv_host: tests/test_p41b_dense_gemv_host.cpp $(BUILD)/gen/kv_search_agree.inc include/ds41_longctx_decode.hpp include/ds41_longctx_radix_cand.hpp include/ds41_kv_layout.hpp include/ds41_decode_fused.cuh include/ds41_decode_evict_first.hpp include/ds41_sharded_reads.cuh include/ds41_config.h include/ds41_decode_stage_telemetry.hpp include/ds41_pack.h include/ds41_wormhole_roce.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) -I$(BUILD)/gen $< -o $@
 
 test-host: $(BUILD)/test_p41b_dense_gemv_host
 $(BUILD)/test_p41e_dspark_lmhead_host: tests/test_p41e_dspark_lmhead_host.cpp include/ds41_dspark_packed_head.hpp | $(BUILD)
@@ -748,15 +756,17 @@ $(BUILD)/test_token_filter_host: $(TOKEN_FILTER_DEPS) | $(BUILD)
 test-host: $(BUILD)/test_token_filter_host
 # The engine and runtime functions that check the tokens of a pass, cut out of the CUDA unit, with a vocabulary of 608 tokens.
 CHECKED_TOKENS_GEN := $(BUILD)/gen/checked_tokens
-$(CHECKED_TOKENS_GEN)/checked_tokens_engine.inc: src/engine/12_step_tp4.cuh src/engine/01_request_state.cuh src/engine/06_cluster_mesh.cuh src/runtime/35_slot_state.cuh tests/extract_methods.py | $(BUILD)
+$(CHECKED_TOKENS_GEN)/checked_tokens_engine.inc: src/engine/12_step_tp4.cuh src/engine/01_request_state.cuh src/engine/06_cluster_mesh.cuh src/runtime/35_slot_state.cuh src/runtime/01_device_primitives.cuh tests/extract_methods.py | $(BUILD)
 	@mkdir -p $(@D)
 	python3 -B tests/extract_methods.py $< $@.tmp 'inline bool check_sampled_row(' 'inline bool draw_masked_locked(' 'inline const float* gather_logits_locked(' \
 		'inline void log_redraw_test(' 'inline bool redraw_test_locked(' 'inline bool check_tokens_locked(' 'inline void clear_checked_paths(' 'inline void add_checked_path(' \
 		'inline bool check_first_token_locked('
 	python3 -B tests/extract_methods.py src/engine/01_request_state.cuh $(@D)/checked_tokens_request.inc 'bool checks_tokens() const'
+	python3 -B tests/extract_methods.py src/runtime/01_device_primitives.cuh $(@D)/checked_tokens_cuda.inc \
+		'inline cudaError_t& ds41_tls_cublaslt_fatal(' 'inline cudaError_t ds41_consume_cublaslt_fatal(' 'inline bool check_cuda('
 	python3 -B tests/extract_methods.py --launches src/runtime/35_slot_state.cuh $(@D)/runtime.tmp 'bool Ds41Tp4Runtime::stored_rows_ready(' \
-		'bool Ds41Tp4Runtime::queue_stored_rows(' 'bool Ds41Tp4Runtime::sync_stored_rows(' 'bool Ds41Tp4Runtime::sample_rows_masked(' \
-		'bool Ds41Tp4Runtime::gather_row_logits(' 'bool Ds41Tp4Runtime::all_ranks_ok(' 'bool Ds41Tp4Runtime::vote_all_ranks('
+		'bool Ds41Tp4Runtime::queue_stored_rows(' 'bool Ds41Tp4Runtime::run_stored_rows(' 'bool Ds41Tp4Runtime::sample_rows_masked(' \
+		'bool Ds41Tp4Runtime::gather_row_logits(' 'bool Ds41Tp4Runtime::vote_all_ranks('
 	python3 -B tests/extract_methods.py src/engine/06_cluster_mesh.cuh $(@D)/checked_tokens_mesh.inc 'bool vote_bool_all_ranks('
 	sed 's/ds41::tp::vocab_range/small_range/g' $(@D)/runtime.tmp > $(@D)/checked_tokens_runtime.inc
 	sed 's/ds41::kVocabSize/kVocabSize/g' $@.tmp > $@
@@ -1412,7 +1422,9 @@ test-host: $(BUILD)/test_core $(BUILD)/test_dspark_adapt_blk_host $(BUILD)/test_
 	./$(BUILD)/test_paired_32k_w1w3_host
 	./$(BUILD)/test_engram_p32k_double_buf_host
 	./$(BUILD)/test_p42d_ced_host
-	./$(BUILD)/test_p41b_dense_gemv_host
+	DS41_P41B_DENSE=0 ./$(BUILD)/test_p41b_dense_gemv_host
+	DS41_P41B_DENSE=1 ./$(BUILD)/test_p41b_dense_gemv_host
+	DS41_P41B_DENSE=2 ./$(BUILD)/test_p41b_dense_gemv_host
 	./$(BUILD)/test_p41e_dspark_lmhead_host
 	./$(BUILD)/test_lmhead_g16_host
 	./$(BUILD)/test_dspark_head_g16_host

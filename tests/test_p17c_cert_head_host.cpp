@@ -8,7 +8,7 @@
 //      {0..4096, 2^52-4096..2^52-1, all 2^k +/- {0,1,2}, all LUT boundaries,
 //      all tail `q` powers of 2 and 6-bit sub-bin boundaries}.
 //   3. Pure-FP32 directed-rounding `certified_score_bounds_f32` soundness
-//      against FP64 `fma(y_ref, inv_t, g_exact)` across greedy, T=1e-4..100,
+//      against FP64 `fma(y_ref, inv_t, g_exact)` across greedy, T=2^-20..100,
 //      negative/positive/huge/zero/NaN logits.
 //   4. Exact lossless 2-Plane Split-Nibble bijection across all 256 `int8_t`
 //      values `[-128..+127]`, verifying `8*(2*hi4-15) + (lo4-8) == w` and
@@ -164,7 +164,7 @@ static bool test_integer_philox_gumbel_bounds_10m() {
 
 static bool test_directed_score_bounds() {
     uint64_t rng = 0x17C20000ULL;
-    const float temps[] = {0.0f, 1e-45f, 1e-38f, 1e-37f, 1e-36f, 1e-4f, 0.05f, 0.3f, 0.6f, 1.0f, 1.5f, 10.0f, 100.0f};
+    const float temps[] = {0.0f, 0x1p-20f, 1e-4f, 0.05f, 0.3f, 0.6f, 1.0f, 1.5f, 10.0f, 100.0f};
     for (float T : temps) {
         const bool greedy = (T <= 0.0f);
         const double inv_t = greedy ? 1.0 : (1.0 / static_cast<double>(T));
@@ -190,8 +190,7 @@ static bool test_directed_score_bounds() {
 
             float lb = 0.0f, ub = 0.0f, mid = 0.0f;
             certified_score_bounds_f32(yf, bf, xn, greedy, inv_t_rd, inv_t_ru, glb, gub, lb, ub, mid);
-            // A row where no lower bound is proven keeps every token: ub is above kNoLowerBound.
-            if (!(static_cast<double>(ub) >= s_ex) || !(ub > kNoLowerBound) || !(static_cast<double>(lb) <= s_ex || lb == kNoLowerBound)) {
+            if (!(static_cast<double>(ub) >= s_ex && static_cast<double>(lb) <= s_ex)) {
                 std::fprintf(stderr, "FAIL directed_score_bounds T=%g yf=%g y_ref=%g s_ex=%.17g lb=%.9g ub=%.9g\n",
                              T, yf, y_ref, s_ex, lb, ub);
                 return false;
@@ -208,7 +207,7 @@ static bool test_directed_score_bounds() {
         return false;
     }
 
-    std::printf("[PASS] test_directed_score_bounds (260,000 random intervals + NaN safety)\n");
+    std::printf("[PASS] test_directed_score_bounds (200,000 random intervals + NaN safety)\n");
     return true;
 }
 
@@ -263,7 +262,7 @@ static bool test_cpu_e2e_stage1_stage2_parity() {
 
     enum Mode { SHARP, PROSE, FLAT, EXACT_TIE };
     const char* mode_names[4] = {"sharp", "prose", "flat", "exact_tie"};
-    const float temps[4] = {0.0f, 0.6f, 1.0f, 1e-38f};
+    const float temps[4] = {0.0f, 0.6f, 1.0f, 0x1p-20f};
 
     for (int mode = 0; mode < 4; ++mode) {
         std::vector<float> X(static_cast<size_t>(M) * K);

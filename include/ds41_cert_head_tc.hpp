@@ -404,19 +404,14 @@ DS41_P17C_HD float f32_next_down(float x) noexcept {
 #endif
 }
 
-// Stands for "nothing is proven about this token from below". Every upper bound of certified_score_bounds_f32() is above
-// it, so it removes no token, also where the scores leave the range of FP32: that starts at a temperature of about 1e-36.
+// No proven lower bound, so every token survives.
 inline constexpr float kNoLowerBound = -FLT_MAX;
-
-// For the host, as the GPU rounds: what leaves the range against the direction of rounding becomes the last number of the range.
-DS41_P17C_HD float host_up(float x, bool finite_inputs) noexcept { return finite_inputs && x < -FLT_MAX ? -FLT_MAX : f32_next_up(x); }
-DS41_P17C_HD float host_down(float x, bool finite_inputs) noexcept { return finite_inputs && x > FLT_MAX ? FLT_MAX : f32_next_down(x); }
 
 DS41_P17C_HD float f32_mul_ru(float a, float b) noexcept {
 #if defined(__CUDA_ARCH__)
     return __fmul_ru(a, b);
 #else
-    return host_up(a * b, std::isfinite(a) && std::isfinite(b));
+    return f32_next_up(a * b);
 #endif
 }
 
@@ -424,7 +419,7 @@ DS41_P17C_HD float f32_mul_rd(float a, float b) noexcept {
 #if defined(__CUDA_ARCH__)
     return __fmul_rd(a, b);
 #else
-    return host_down(a * b, std::isfinite(a) && std::isfinite(b));
+    return f32_next_down(a * b);
 #endif
 }
 
@@ -432,7 +427,7 @@ DS41_P17C_HD float f32_add_ru(float a, float b) noexcept {
 #if defined(__CUDA_ARCH__)
     return __fadd_ru(a, b);
 #else
-    return host_up(a + b, std::isfinite(a) && std::isfinite(b));
+    return f32_next_up(a + b);
 #endif
 }
 
@@ -440,7 +435,7 @@ DS41_P17C_HD float f32_add_rd(float a, float b) noexcept {
 #if defined(__CUDA_ARCH__)
     return __fadd_rd(a, b);
 #else
-    return host_down(a + b, std::isfinite(a) && std::isfinite(b));
+    return f32_next_down(a + b);
 #endif
 }
 
@@ -448,7 +443,7 @@ DS41_P17C_HD float f32_sub_rd(float a, float b) noexcept {
 #if defined(__CUDA_ARCH__)
     return __fsub_rd(a, b);
 #else
-    return host_down(a - b, std::isfinite(a) && std::isfinite(b));
+    return f32_next_down(a - b);
 #endif
 }
 
@@ -457,7 +452,7 @@ DS41_P17C_HD float d2f_ru(double x) noexcept {
     return __double2float_ru(x);
 #else
     float f = static_cast<float>(x);
-    if (static_cast<double>(f) < x) f = host_up(f, true);
+    if (static_cast<double>(f) < x) f = f32_next_up(f);
     return f;
 #endif
 }
@@ -467,7 +462,7 @@ DS41_P17C_HD float d2f_rd(double x) noexcept {
     return __double2float_rd(x);
 #else
     float f = static_cast<float>(x);
-    if (static_cast<double>(f) > x) f = host_down(f, true);
+    if (static_cast<double>(f) > x) f = f32_next_down(f);
     return f;
 #endif
 }

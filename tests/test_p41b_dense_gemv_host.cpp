@@ -1,8 +1,71 @@
 #include "ds41_decode_fused.cuh"
+#include "ds41_longctx_decode.hpp"
 
 #include <array>
 #include <cassert>
 #include <cstdio>
+
+namespace ds41::kv_search {
+constexpr int kMaxRows = longctx::kSearchRows;
+#include "kv_search_front.inc"
+
+struct Fields {
+#include "kv_search_layout.inc"
+};
+static_assert(offsetof(Fields, prefill_indexer_q8_) == sizeof(int));
+static_assert(offsetof(Fields, d_tp4_idx_local_val_) == 8);
+static_assert(sizeof(Fields::kv_search_mode_) == 1);
+
+void test_agreement() {
+    alignas(32) uint8_t buf[96]{};
+    struct Layer {
+        struct { int cols; const uint8_t *weight, *scale; } idx_wq_b;
+        struct { int dtype; const void* data; } idx_weights_proj;
+    };
+    struct Weights {
+        Layer first, last;
+        bool has_layer(int l) const { return l == 2 || l == 36; }
+        const Layer& layer(int l) const { return l == 2 ? first : last; }
+    };
+    const Layer aligned{{kQLoraRank, buf, buf}, {pack::DTYPE_BF16, buf}};
+    Weights weights{aligned, aligned};
+    const auto* weights_ = &weights;
+    const auto *d_act_fp8_ = buf, *d_act_scale_ = buf, *d_x_norm_ = buf;
+    struct Pool { const void* d_idx_k_packed_pool() const { return this; } } kv_pool_;
+    const auto* d_iq_packed_ = buf;
+    bool longctx_on = true, decode_fused_ = true, tc_decode_gemv_ = true;
+    const auto env_longctx_opt = [&] { return longctx_on; };
+    int batch_invariant_exact_ = 1;
+    auto digest = [&](unsigned kv_search_mode_) {
+        uint64_t h = 0;
+        auto mix = [](uint64_t, uint64_t mask) { return mask; };
+#include "kv_search_agree.inc"
+        return h;
+    };
+    const auto mode = decode_fused::parse_dense_load(std::getenv("DS41_P41B_DENSE"));
+    const bool wide = mode == decode_fused::DenseLoad::Wide;
+    constexpr uint64_t first = 1ULL << 2, last = 1ULL << 36;
+    assert(digest(0) == 0);
+    for (unsigned mode : {1u, 2u, 3u}) {
+        weights.last.idx_wq_b.weight = buf + 32;
+        assert(digest(mode) == (wide ? first | last : 0));
+        weights.last.idx_wq_b.weight = buf + 16;
+        assert(digest(mode) == (wide ? first : 0));
+    }
+    weights.last = aligned;
+    weights.first.idx_weights_proj.data = buf + 8;
+    assert(digest(3) == (wide ? last : 0));
+    weights.first = aligned;
+    d_act_scale_ = buf + 4;
+    assert(digest(3) == 0);
+    d_act_scale_ = buf;
+    longctx_on = false;
+    assert(digest(3) == 0);
+    longctx_on = true;
+    batch_invariant_exact_ = 0;
+    assert(digest(3) == 0);
+}
+} // namespace ds41::kv_search
 
 namespace {
 using namespace ds41::decode_fused;
@@ -85,6 +148,7 @@ void test_tile(int rows, int step, bool wide) {
 
 int main() {
     test_dispatch();
+    ds41::kv_search::test_agreement();
     for (int rows : {8, 32})
         for (int step : {8, 16})
             for (bool wide : {false, true}) test_tile(rows, step, wide);

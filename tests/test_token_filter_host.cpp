@@ -223,7 +223,7 @@ Row random_row(std::mt19937_64& rng) {
     if (rng() % 2u) r.logits[rng() % static_cast<size_t>(V)] += 6.0f;
     r.sp.seed = rng();
     r.pos = rng() % 1000000u;
-    r.sp.temperature = pick(rng, {0.05f, 0.3f, 0.6f, 1.0f, 1.0f, 1.7f, 0.8f, 1e-40f, 1e7f, 3e38f});
+    r.sp.temperature = pick(rng, {0.05f, 0.3f, 0.6f, 1.0f, 1.0f, 1.7f, 0.8f, 0x1p-20f, 1e7f, 3e38f});
     r.f.top_p = pick(rng, {1.0f, 0.95f, 0.95f, 0.9f, 0.5f, 0.05f, 0.99999994f, 1e-30f});
     r.f.top_k = pick(rng, {0, 0, 1, 2, 7, 8, 9, 40, 127, 128, 100000, -1});
     r.f.min_p = pick(rng, {0.0f, 0.0f, 0.0f, 0.05f, 0.5f, 1.0f, 1e-20f});
@@ -442,15 +442,30 @@ void edges() {
     r.logits[3] = -0.0f; r.logits[90] = 0.0f;
     r.f = {1.0f, 1, 0.0f};
     for (uint64_t s = 0; s < 50; ++s) { r.sp.seed = s; REQUIRE(play(r, 3, scratch).token == 3); }
-    // Without a filter the temperature stays as it is, however small. Two best tokens with logit 0 are still a draw at T = 1e-31.
-    for (const float t : {1e-45f, 1e-37f, 1e-31f, 1e-6f, 1.0f}) {
-        SampleParams sp{0u, t, 1.0f, 0};
-        REQUIRE(!take_filter(sp, kVocabSize).on() && sp.temperature == t);
-        std::vector<float> row(kVocabSize, -1.0f);
-        row[0] = row[3] = 0.0f;
-        const auto d = grammar::sample_masked_token_exact(row.data(), kVocabSize, 0u, sp, nullptr, grammar::vocab_words(kVocabSize));
-        REQUIRE(t > 0.5f || (d.token_id == 3 && d.score == Philox4x32::gumbel_f64(0u, 0u, 3u)));
+    // At admission even an unfiltered row gets the same floor. Compare a nonzero tie with
+    // the noise alone, before and after the CPU redraw. Seed 3 at position 1 picks token 1.
+    constexpr float floor = 0x1p-20f;
+    for (float t : {std::numeric_limits<float>::denorm_min(), 0x1p-110f, std::nextafter(floor, 0.0f), floor,
+                    std::nextafter(floor, 1.0f), 0.01f, 1.0f}) {
+        for (float min_p : {0.0f, 1.0f}) {
+            SampleParams sp{3u, t, 1.0f, 0, min_p};
+            const auto filter = take_filter(sp, kVocabSize);
+            REQUIRE(filter.on() == (min_p > 0) && sp.temperature == std::max(t, floor));
+            if (t > floor) continue;
+            const float row[] = {1, 1, 0};
+            const uint32_t mask = 3u;
+            for (uint64_t seed = 0; seed < 64; ++seed) {
+                sp.seed = seed;
+                const int winner = Philox4x32::gumbel_f64(seed, 1, 1) > Philox4x32::gumbel_f64(seed, 1, 0);
+                REQUIRE(seed != 3 || winner == 1);
+                REQUIRE(sample_token_exact(row, 3, 1, sp) == winner);
+                REQUIRE(grammar::sample_masked_token_exact(row, 3, 1, sp, &mask, 1).token_id == winner);
+                REQUIRE(draw_filtered(row, 3, nullptr, {seed, 1, 1.0 / sp.temperature}, filter, {}, scratch).token == winner);
+            }
+        }
     }
+    SampleParams greedy{3u, 0.0f, 0.5f, 2, 1.0f};
+    REQUIRE(!take_filter(greedy, kVocabSize).on() && greedy.temperature == 0.0f);
     // No token allowed is no fault. A logit that is not finite is one, also if the grammar refuses its token, and so is a fault
     // of the pass.
     r.mask.assign(4, 0u);

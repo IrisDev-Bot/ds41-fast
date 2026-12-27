@@ -418,6 +418,7 @@ fn unsupported_parameters_are_rejected_by_name() {
         (r#""reasoning":{"effort":"extreme"}"#, "reasoning.effort"),
         (r#""max_output_tokens":0"#, "max_output_tokens"),
         (r#""temperature":0.7,"top_p":0.9"#, "top_p"),
+        (r#""temperature":1e-60,"top_p":0.9"#, "top_p"),
         (r#""metadata":{"a":1}"#, "metadata"),
         (r#""stop":"x""#, "stop"),
         (r#""tools":[{"type":"web_search"}]"#, "tools[0].type"),

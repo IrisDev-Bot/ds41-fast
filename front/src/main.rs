@@ -1566,6 +1566,22 @@ fn image_error_anthropic(err: &str) -> String {
     http_json_error("529 Overloaded", &msg)
 }
 
+// Preserve the distinction between greedy and sampled requests across the C float ABI.
+// Only the engine decides the minimum sampling temperature.
+fn parse_temperature(root: &JsonVal, default: f32) -> Option<f32> {
+    let raw = match root.get("temperature") {
+        None | Some(JsonVal::Null) => return Some(default),
+        Some(JsonVal::Num(n)) => n,
+        _ => return None,
+    };
+    let t = raw.parse::<f64>().ok()? as f32;
+    // Underflow can happen even before the conversion to f32. Ignore exponent digits in 0e-10.
+    if t == 0.0 && raw.split(['e', 'E']).next()?.bytes().any(|b| matches!(b, b'1'..=b'9')) {
+        return (!raw.starts_with('-')).then_some(f32::from_bits(1));
+    }
+    (t.is_finite() && t >= 0.0).then_some(t)
+}
+
 // Validate before tokenization and admission, regardless of the response transport.
 fn parse_chat_req_params(root: &JsonVal, req_id: u64) -> Result<ffi::Ds41ReqParams, String> {
     let invalid = |key: &str, message: &str| sampling_error(key, message, "invalid_parameter");
@@ -1583,14 +1599,10 @@ fn parse_chat_req_params(root: &JsonVal, req_id: u64) -> Result<ffi::Ds41ReqPara
         n.filter(|v| (min..=max).contains(v))
             .ok_or_else(|| invalid(key, &format!("Expected an integer in [{min}, {max}]")))
     };
-    let temperature = number("temperature", 1.0)?;
+    let temperature = parse_temperature(root, 1.0)
+        .ok_or_else(|| invalid("temperature", "Expected a nonnegative finite float"))?;
     let top_p = number("top_p", 1.0)?;
     let top_k = integer("top_k", 0, -1, i32::MAX)?;
-    if temperature < 0.0 || !(temperature as f32).is_finite()
-        || (temperature > 0.0 && temperature as f32 == 0.0)
-    {
-        return Err(invalid("temperature", "Expected a nonnegative finite float"));
-    }
     if top_p as f32 <= 0.0 || top_p > 1.0 {
         return Err(invalid("top_p", "Expected top_p in (0, 1]"));
     }
@@ -1624,7 +1636,7 @@ fn parse_chat_req_params(root: &JsonVal, req_id: u64) -> Result<ffi::Ds41ReqPara
     Ok(ffi::Ds41ReqParams {
         request_id: req_id,
         seed,
-        temperature: temperature as f32,
+        temperature,
         top_p: top_p_f32(top_p),
         top_k: if (1..VOCAB_SIZE).contains(&top_k) { top_k } else { 0 },
         max_tokens,
@@ -1843,12 +1855,8 @@ fn parse_anthropic_req_params(
     };
     let top_p = number("top_p", 1.0)?;
     let top_k = integer("top_k", 0, -1, i32::MAX)?;
-    let temperature = number("temperature", 1.0)?;
-    if temperature < 0.0 || !(temperature as f32).is_finite()
-        || (temperature > 0.0 && temperature as f32 == 0.0)
-    {
-        return Err(anthropic_invalid_error("temperature: expected a nonnegative finite float"));
-    }
+    let temperature = parse_temperature(root, 1.0)
+        .ok_or_else(|| anthropic_invalid_error("temperature: expected a nonnegative finite float"))?;
     if top_p as f32 <= 0.0 || top_p > 1.0 {
         return Err(anthropic_invalid_error("top_p: expected a float in (0, 1]"));
     }
@@ -1862,7 +1870,7 @@ fn parse_anthropic_req_params(
     let params = ffi::Ds41ReqParams {
         request_id: req_id,
         seed,
-        temperature: temperature as f32,
+        temperature,
         top_p: top_p_f32(top_p),
         top_k: if (1..VOCAB_SIZE).contains(&top_k) { top_k } else { 0 },
         max_tokens,
@@ -7290,15 +7298,9 @@ fn validate_prompt_logprobs_sampling(root: &JsonVal, want_next: bool) -> Result<
                 .ok_or_else(|| invalid(key, "Expected a finite number")),
         }
     };
-    let explicit_temp = number("temperature")?;
-    let temperature = explicit_temp.unwrap_or(0.0);
-    if temperature < 0.0
-        || !(temperature as f32).is_finite()
-        || (temperature > 0.0 && temperature as f32 == 0.0)
-    {
-        return Err(invalid("temperature", "Expected a nonnegative finite float"));
-    }
-    if want_next && explicit_temp.is_some_and(|t| t > 0.0) {
+    let temperature = parse_temperature(root, 0.0)
+        .ok_or_else(|| invalid("temperature", "Expected a nonnegative finite float"))?;
+    if want_next && temperature > 0.0 {
         return Err(invalid(
             "temperature",
             "prompt_logprobs and echo+logprobs with max_tokens=1 only support greedy decoding (temperature=0)",
@@ -10526,6 +10528,11 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
                     (r#","top_k":129279"#, "top_k", (1.0, 1.0, 129279, 0.0)),
                     (r#","top_p":null,"top_k":null,"min_p":null"#, "", (1.0, 1.0, 0, 0.0)),
                     (r#","min_p":-0.0"#, "", (1.0, 1.0, 0, 0.0)),
+                    // Only the C engine sets the sampling floor. No positive JSON number becomes greedy on the way.
+                    (r#","temperature":1e-34,"min_p":1"#, "min_p", (1e-34, 1.0, 0, 1.0)),
+                    (r#","temperature":1e-60"#, "", (f32::from_bits(1), 1.0, 0, 0.0)),
+                    (r#","temperature":1e-400,"top_p":0.5"#, "top_p", (f32::from_bits(1), 0.5, 0, 0.0)),
+                    (r#","temperature":0e-400"#, "", (0.0, 1.0, 0, 0.0)),
                     // Nothing changes at temperature 0, so every library takes it.
                     (r#","temperature":0,"top_p":0.9,"top_k":20,"min_p":0.1"#, "", (0.0, 0.9, 20, 0.0)),
                     (r#","top_p":0.9"#, "top_p", (1.0, 0.9, 0, 0.0)),
@@ -11682,6 +11689,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             r#"{"max_tokens":-5}"#,
             r#"{"max_tokens":"16"}"#,
             r#"{"temperature":-0.1}"#,
+            r#"{"temperature":-1e-400}"#,
             r#"{"temperature":1e100}"#,
             r#"{"top_p":0}"#,
             r#"{"top_p":1.1}"#,

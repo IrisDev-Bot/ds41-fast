@@ -198,6 +198,23 @@ uint64_t Ds41Tp4Runtime::prefill_transport_hw_digest() const noexcept {
     if (dspark_dense_fp4_ready_) flags |= 1ULL << 29;
     if (res16_adapter_.valid() && !res16_adapter_.is_global_identity_noop()) flags |= 1ULL << 30;
     h = mix(h, flags);
+    // Both halves of KV search require Wide loads. Compare the effective choice
+    // per layer, never addresses. All eligible row counts have the same alignment test.
+    if (kv_search_mode_) {
+        uint64_t layers = 0;
+        if (weights_ && env_longctx_opt() && d_iq_packed_ && kv_pool_.d_idx_k_packed_pool() &&
+            decode_fused_ && tc_decode_gemv_ && batch_invariant_exact_ > 0) {
+            for (int l = 0; l < kNumLayers; ++l) {
+                if (!is_index_source_layer(l) || !weights_->has_layer(l)) continue;
+                const auto& lw = weights_->layer(l);
+                if (lw.idx_wq_b.cols == kQLoraRank && lw.idx_weights_proj.dtype == pack::DTYPE_BF16 &&
+                    ds41::kv_search::front_ok(1, d_act_fp8_, d_act_scale_, lw.idx_wq_b.weight, lw.idx_wq_b.scale,
+                                              d_x_norm_, lw.idx_weights_proj.data))
+                    layers |= 1ULL << l;
+            }
+        }
+        h = mix(h, layers);
+    }
     // Unconditionally hash exact per-layer CQSP-64 membership and attention-sink width
     // (1 = ready, 4 = pending F32 sink shard, 2 = pending BF16 sink shard, 0 = none),
     // independent of DS41_PREWARM_CQSP64.
@@ -737,6 +754,7 @@ bool Ds41Tp4Runtime::init(
             destroy();
             return false;
         }
+        std::memset(h_row_fault_, 0, static_cast<size_t>(max_M) * sizeof(uint32_t)); // a masked draw may precede the first verifier
         std::memset(h_dec_meta_slab_, 0, sizeof(ds41::p17g::DecodeMetaSlab));
         std::memset(static_cast<void*>(h_fault_sink_), 0, sizeof(*h_fault_sink_));
         for (int i = 0; i < kMaxSlots; ++i) h_fault_sink_->slot_fault_pos[i] = UINT32_MAX;
@@ -1720,7 +1738,7 @@ bool Ds41Tp4Runtime::init(
     kv_search_mode_ = ds41::longctx::kv_search_mode(search);
     if (!ds41::decode_fused::decode_pdl_env_enabled()) kv_search_mode_ &= ~ds41::kv_search::kBack;
     if (search)
-        std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_KV_SEARCH_ASIDE=%u\n", weights_->rank(), kv_search_mode_);
+        std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_KV_SEARCH_ASIDE=%u\n", weights_->rank(), static_cast<unsigned>(kv_search_mode_));
     {
         const auto& ef = ds41::decode_evict_first::snapshot();
         if (ef.mask != 0u || !ef.known) {

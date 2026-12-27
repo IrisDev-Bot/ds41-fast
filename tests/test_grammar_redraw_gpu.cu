@@ -198,39 +198,23 @@ int run() {
             }
         }
     }
-    { // At 2^-125 the old FP32 upper bound of token 2 was below the initial -3.4e38. Token 302 escaped the test.
-        std::vector<float> logits(V, -7.998046875f);
-        logits[2] = -7.99609375f;
-        put(pass.seeds, std::vector<uint64_t>{0});
-        put(pass.pos, std::vector<uint64_t>{1});
-        put(pass.masks, std::vector<uint32_t>(kWords, ~0u));
-        put(pass.x, std::vector<BF>(H, __float2bfloat16(1.0f)));
-        for (const float t : {0x1p-125f, 0x1.000fd8p-125f, 0x1.000fdap-125f}) {
-            put(pass.temps, std::vector<float>{t});
-            for (int world = 1; world <= 4; ++world) {
-                Cand free[4]{}, masked[4]{};
-                for (int rank = 0; rank < world; ++rank) {
-                    const auto part = tp::vocab_range(rank, world);
-                    put(pass.logits, std::vector<float>(logits.begin() + part.first, logits.begin() + part.last));
-                    free[rank] = pass.argmax<false>(part, 1)[0];
-                    masked[rank] = pass.argmax<true>(part, 1)[0];
-                }
-                const auto a = world == 1 ? free[0] : p36a::prompt_winner(free, 0, world);
-                const auto b = world == 1 ? masked[0] : p36a::prompt_winner(masked, 0, world);
-                REQUIRE(a.token_id == 2 && a.score == logits[2] * (1.0 / double(t)) && same(a, b));
-            }
-        }
-    }
-    { // Temperatures down to the smallest number, logits all below 0 or not: the winner is the one of the CPU.
-        long rows = 0, far = 0;
+    { // Compare the GPU and CPU at and above the request floor, including nonzero ties.
+        long rows = 0;
         for (int round = 0; round < 40; ++round) {
             std::vector<float> l(size_t(M) * V), t(M);
             std::vector<uint64_t> s(M), p(M);
             for (int m = 0; m < M; ++m) {
-                const float shift = m % 3 == 0 ? -40.0f : m % 3 == 1 ? 0.0f : 12.0f, small[] = {1e-45f, 1e-40f, 1e-38f, 1e-37f, 3e-36f, 1.1e-30f, 1e-20f, 0.8f};
+                const float shift = m % 3 == 0 ? -40.0f : m % 3 == 1 ? 0.0f : 12.0f, small[] = {0x1p-20f, 1e-6f, 1e-5f, 1e-4f, 0x1p-10f, 0.01f, 0.1f, 0.8f};
                 t[size_t(m)] = small[(m + round) % 8]; s[size_t(m)] = rng(); p[size_t(m)] = rng() % 1000000u;
                 for (int v = 0; v < V; ++v) l[size_t(m) * V + v] = gauss(rng) * 2.0f + shift;
-                if (m % 4 == 3) for (int v = 0; v < V; ++v) l[size_t(m) * V + v] = v % 1000 == 7 ? 0.0f : -1.0f - std::fabs(gauss(rng)); // equal ones at 0: the noise decides
+                if (m % 4 == 3) for (int v = 0; v < V; ++v) l[size_t(m) * V + v] = v % 1000 == 7 ? 1.0f : -1.0f - std::fabs(gauss(rng));
+            }
+            if (round == 0) {
+                SampleParams sp{3, 0x1p-110f, 1.0f, 0, 1.0f};
+                take_filter(sp, V);
+                s[0] = sp.seed; p[0] = 1; t[0] = sp.temperature;
+                std::fill_n(l.begin(), V, 0.0f);
+                l[0] = l[1] = 1.0f;
             }
             put(pass.logits, l); put(pass.temps, t); put(pass.seeds, s); put(pass.pos, p); put(pass.masks, std::vector<uint32_t>(size_t(M) * kWords, ~0u));
             put(pass.x, std::vector<BF>(size_t(M) * H, __float2bfloat16(1.0f)));
@@ -238,12 +222,12 @@ int run() {
             for (int m = 0; m < M; ++m) {
                 const auto cpu = grammar::sample_masked_token_exact(l.data() + size_t(m) * V, V, p[size_t(m)], SampleParams{s[size_t(m)], t[size_t(m)], 1.0f, 0}, nullptr, kWords);
                 const auto &a = free[size_t(m)], &b = masked[size_t(m)];
+                if (round == 0 && m == 0) REQUIRE(a.token_id == 1); // the larger Philox noise
                 REQUIRE(same(a, b) && a.token_id == cpu.token_id && std::fabs(a.score - cpu.score) <= 1e-12 * std::max(1.0, std::fabs(cpu.score)));
-                ++rows; far += cpu.score < -3.5e38;
+                ++rows;
             }
         }
-        std::printf("temperatures from 1e-45 to 0.8, the winner of the CPU: %ld rows, %ld of them with a score below the range of FP32\n", rows, far);
-        REQUIRE(far > 50);
+        std::printf("temperatures from 2^-20 to 0.8, the winner of the CPU: %ld rows\n", rows);
     }
     std::printf("free winner allowed, the same token and score under the mask: %ld greedy (%ld of them ties), %ld sampled\n", kept[0], tied, kept[1]);
     std::printf("drawn again, the same as with the mask in the pass: %ld greedy (%ld moved to an equal token, %ld of them on another rank), %ld sampled\n",

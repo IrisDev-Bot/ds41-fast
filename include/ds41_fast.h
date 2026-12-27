@@ -144,7 +144,7 @@ static_assert(offsetof(ds41_engine_info_t, engine_name) == 56, "info engine_name
 typedef struct ds41_req_params_t {
     uint64_t request_id;
     uint64_t seed;
-    float    temperature;
+    float    temperature;         // 0 selects greedy decoding. Positive values below 2^-20 are served at 2^-20.
     float    top_p;
     int32_t  top_k;
     int32_t  max_tokens;

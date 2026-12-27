@@ -30,7 +30,9 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <random>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -38,6 +40,17 @@
 #include <vector>
 
 #define REQUIRE(...) do { if (!(__VA_ARGS__)) { std::fprintf(stderr, "FAIL %s:%d %s\n", __FILE__, __LINE__, #__VA_ARGS__); std::exit(1); } } while (0)
+
+// The dedicated fault test forbids allocations from the first copy to the vote.
+thread_local bool forbid_alloc = false;
+thread_local int forbidden_allocs = 0;
+void* operator new(size_t n) {
+    if (forbid_alloc) { ++forbidden_allocs; throw std::bad_alloc(); }
+    if (void* p = std::malloc(n ? n : 1u)) return p;
+    throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, size_t) noexcept { std::free(p); }
 
 namespace ds41::runtime {
 struct TokenSampleOutput {
@@ -66,24 +79,28 @@ using cudaStream_t = int;
 using __nv_bfloat16 = uint16_t;
 constexpr int cudaSuccess = 0, cudaMemcpyDeviceToDevice = 0, cudaMemcpyHostToDevice = 1, cudaMemcpyDeviceToHost = 2;
 thread_local int g_copy_fails = -1, g_sync_fails = -1, g_draw_faults = -1, g_pending_error = 0; // -1: none, else after so many more
+thread_local int g_throw_copy = -1, g_fences = 0;
 thread_local bool g_broken = false; // after a failed fence every later one fails
 bool now(int& in) { return in >= 0 && in-- == 0; }
 int cudaMemcpyAsync(void* to, const void* from, size_t n, int, cudaStream_t) {
+    if (now(g_throw_copy)) throw std::bad_alloc();
     if (now(g_copy_fails)) return 1;
     ++g_count.copies;
     std::memcpy(to, from, n);
     return 0;
 }
 int cudaMemcpy2DAsync(void* to, size_t to_pitch, const void* from, size_t from_pitch, size_t width, size_t height, int, cudaStream_t) {
+    if (now(g_throw_copy)) throw std::bad_alloc();
     if (now(g_copy_fails)) return 1;
     ++g_count.copies;
     REQUIRE(width <= to_pitch && width <= from_pitch);
     for (size_t i = 0; i < height; ++i) std::memcpy(static_cast<char*>(to) + i * to_pitch, static_cast<const char*>(from) + i * from_pitch, width);
     return 0;
 }
-int cudaStreamSynchronize(cudaStream_t) { return (g_broken |= now(g_sync_fails)) ? 1 : 0; }
+int cudaStreamSynchronize(cudaStream_t) { ++g_fences; return (g_broken |= now(g_sync_fails)) ? 1 : 0; }
 int cudaGetLastError() { return g_pending_error; }
-bool check_cuda(int e, const char*, std::string*) { return e == 0; }
+const char* cudaGetErrorString(int) { return "injected CUDA error while drawing a stored row"; }
+#include "checked_tokens_cuda.inc"
 void launch(int, int, int, cudaStream_t) { ++g_count.launches; }
 
 // The model: the hidden state of a row is a number, and the logits follow from it. Many are equal, a few stand out.
@@ -169,18 +186,20 @@ public:
     struct MaskedDrawHost { MaskedDrawInput in; DistributedArgmaxCandidate best[MaskedDrawInput::kRows]; };
 
     bool sample_rows_masked(const ds41::grammar::MaskedRow* rows, int n, const uint32_t* masks, TokenSampleOutput* out, std::string* err_out = nullptr,
-                            bool* kv_fault = nullptr);
+                            bool* fault_witness = nullptr);
     bool gather_row_logits(const ds41::grammar::MaskedRow* rows, int n, const float** out, std::string* err_out = nullptr);
     bool stored_rows_ready(const ds41::grammar::MaskedRow* rows, int n, std::string* err_out);
-    bool queue_stored_rows(const ds41::grammar::MaskedRow* rows, int n, size_t mask_words, float* d_logits, std::string* err_out);
-    bool sync_stored_rows(bool queued, std::string* err_out);
+    template <class Check>
+    bool queue_stored_rows(const ds41::grammar::MaskedRow* rows, int n, size_t mask_words, float* d_logits, const Check& check);
+    template <class Queue>
+    bool run_stored_rows(const Queue& queue, bool gather, std::string* err_out);
     bool vote_all_ranks(bool local_ok, bool* all_ok, bool work_queued = false);
-    bool all_ranks_ok(bool ok, std::string* err_out);
 
     bool masked_draws_ready() const { return true; }
     bool row_logits_ready() const { return logits_ready; }
-    bool teardown_quarantined() const { return false; }
-    void mark_teardown_quarantined() {}
+    bool quarantined = false;
+    bool teardown_quarantined() const { return quarantined; }
+    void mark_teardown_quarantined() { quarantined = true; }
     int bad_row = -1, bad_pos = -1;
     bool slot_state_faulted_at(int slot, int pos) const { return slot == 1 && bad_pos >= 0 && pos >= bad_pos; }
     bool last_row_faulted(int row) const { return row >= 0 && row == bad_row; }
@@ -348,6 +367,61 @@ Expected one_at_a_time(const ActiveReq& r, const Grammar* g, std::vector<int32_t
     }
 }
 
+void test_queue_failures() {
+    // Rank 0, two ranks. Throw after the first queued copy, and again after the
+    // first D2H copy of the gather. Even the real CUDA error formatter may throw.
+    enum Failure { Copy, ThrowCopy, Fence, ThrowGather, ThrowProbe, Ring };
+    for (bool masked : {false, true}) for (bool second : {false, true}) {
+        if (masked && second) continue;
+        for (auto fault : {Copy, ThrowCopy, Fence, ThrowGather, ThrowProbe, Ring}) {
+            if (!second && fault >= ThrowGather) continue;
+            Ds41Tp4Runtime rt;
+            rt.weights_store = {2, 0, {}, {}};
+            rt.weights_store.head.rows = static_cast<int>(small_range(0, 2).size());
+            rt.logits_store.resize(2u * kVocabSize);
+            rt.row_store.resize(kVocabSize);
+            rt.d_masked_logits_ = rt.logits_store.data();
+            rt.h_row_logits_ = rt.row_store.data();
+            rt.batch_hidden.assign(kHiddenSize, 7);
+            rt.d_batch_last_hidden_ = rt.batch_hidden.data();
+            rt.dspark_last_batch_m_ = 1;
+            const ds41::grammar::MaskedRow row{3, 0, 0, 1, 1.0f};
+            uint32_t mask[ds41::grammar::vocab_words(kVocabSize)]{};
+            TokenSampleOutput drawn;
+            const float* logits = nullptr;
+            std::string error;
+            g_copy_fails = fault == Copy ? (second ? 3 : 1) : -1;
+            g_throw_copy = fault == ThrowCopy ? (second ? 3 : 1) : -1;
+            g_sync_fails = fault == Fence ? int(second) : -1;
+            g_broken = false;
+            g_fences = forbidden_allocs = 0;
+            int votes = 0;
+            rt.comm_.vote_bool = [&](bool ok, bool* all, uint32_t, bool) {
+                REQUIRE(g_fences == ++votes && ok == (second && votes == 1));
+                REQUIRE(rt.quarantined == (!ok && fault == Fence));
+                forbid_alloc = false;
+                *all = ok;
+                return true;
+            };
+            rt.gather_with([&](const void*, void*, size_t, uint32_t) {
+                forbid_alloc = true;
+                if (fault == ThrowGather) throw std::bad_alloc();
+                return true;
+            });
+            rt.comm_.check_fault = [&] {
+                if (fault == ThrowProbe) throw std::bad_alloc();
+                return fault != Ring;
+            };
+            forbid_alloc = true;
+            const bool ok = masked ? rt.sample_rows_masked(&row, 1, mask, &drawn, &error)
+                                   : rt.gather_row_logits(&row, 1, &logits, &error);
+            REQUIRE(!ok && !logits && !error.empty() && !forbid_alloc && !forbidden_allocs && votes == 1 + second);
+        }
+    }
+    g_broken = false;
+    g_count = {};
+}
+
 void test_redraw_witness() {
     using ds41::numeric_guard::Fault;
     // A block pass without samples. Its second row has a zero hidden state, bad KV,
@@ -385,6 +459,7 @@ void test_steps(int rounds) {
     std::mt19937_64 rng(20261226u);
     long tokens = 0, faults = 0, plain_steps = 0, filtered_rows = 0, changed = 0, first_tokens = 0, went_on = 0, failed_steps = 0, ring_faults = 0, apart_rows = 0, draw_faults = 0;
     Counts seen;
+    int worker_faults = 0;
     for (int round = 0; round < rounds; ++round) {
         const int world = 1 + static_cast<int>(rng() % 4u);
         const uint64_t text = rng();
@@ -558,6 +633,18 @@ void test_steps(int rounds) {
             const size_t test_rows = engine.decode_scratch.test_rows.size();
             draw_fault = test_rows > 0u && !g_faults && rng() % 3u == 0u;
             if (draw_fault) g_draw_faults = static_cast<int>(rng() % test_rows);
+            // No sample to compare against. Only the last worker saw the zero
+            // hidden row. Its logits are finite and its fault wins the reduction.
+            if (world > 1 && !draw_fault && !g_faults) {
+                for (size_t j = 0; j < test_rows; ++j) {
+                    if (engine.decode_scratch.test_want[j]) continue;
+                    auto& worker = *ranks.back();
+                    worker.bad_row = engine.decode_scratch.test_rows[j].batch_row;
+                    std::fill_n(worker.batch_hidden.data() + worker.bad_row * kHiddenSize, kHiddenSize, uint16_t{0});
+                    ++worker_faults;
+                    break;
+                }
+            }
             ok = check_tokens_locked(&engine);
             draw_fault &= g_draw_faults < 0; // else a lost command came first
             draw_faults += draw_fault;
@@ -619,6 +706,7 @@ void test_steps(int rounds) {
                 "%ld lost commands, %ld ring faults, %ld faults of the redraw alone\n", rounds, tokens, filtered_rows, changed, went_on, first_tokens, faults, failed_steps, ring_faults, draw_faults);
     std::printf("[PASS] %ld steps without a filter or schema: 0 commands, 0 launches, 0 copies, 0 bytes sent (all other steps, payloads of the model without headers: %ld commands with %ld rows, "
                 "%ld launches, %ld copies, %ld bytes)\n", plain_steps, seen.commands, seen.command_rows, seen.launches, seen.copies, seen.wire_bytes);
+    REQUIRE(worker_faults > 0);
     REQUIRE(seen.most_rows == ds41::grammar::kMaxMaskedRows && plain_steps > rounds / 10 && changed > rounds / 10 && went_on > 50 && faults > 50 && failed_steps > 5 && ring_faults > 5 && apart_rows > 50 && draw_faults > 20);
 }
 
@@ -793,6 +881,8 @@ void test_ranks_in_step(int rounds) {
 } // namespace small
 
 int main() {
+    try { small::test_queue_failures(); }
+    catch (...) { REQUIRE(false && "exception escaped before the vote"); }
     small::test_ranks_in_step(3000);
     small::test_redraw_witness();
     small::test_steps(4000);

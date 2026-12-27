@@ -554,39 +554,40 @@ void test_adversarial_near_ties_and_boundaries() {
     CHECK(adv_diffs == 0, "Expected 0 diffs across adversarial trials, got %d", adv_diffs);
 }
 
-// One draft, token 3. It has half the target mass and all the draft mass.
-// With T = 2^-110, adding log(2) to 1/T loses it even in the full verifier.
+// The first token verification for seed 23124 at position 1. At T=2^-20, adding
+// log(sum) to the maximum before subtraction moves p(0) across the draw.
 void test_small_temperature() {
-    const float p[] = {0, 0, 1, 1};
-    const float q[] = {0, 0, 0, 1};
-    const double u[] = {0.75, 0.75};
+    const int gaps[] = {0, 4, 9, 14, 17, 18, 22, 24};
+    constexpr float t = 0x1p-20f;
+    float logits[8];
+    double sum = 0;
+    for (int i = 0; i < 8; ++i) {
+        logits[i] = 16.0f - gaps[i] * t;
+        sum += std::exp(-double(gaps[i]));
+    }
+    const auto shard = compute_shard_lse_and_tok_cpu(logits, 8, 0, 0, 1.0 / t);
+    const double lp = merge_logsumexp_shards(&shard, 1, 1.0 / t).log_prob_tok;
+    const double u = philox_verify_uniform_f64(derive_step_seed(23124, 1), 1, 0);
+    CHECK(1.0 / sum < u && u < std::exp(lp), "control must reproduce the rounding error");
+
     for (auto mode : {SpecVerifyMode::Token, SpecVerifyMode::Block}) {
-        const auto accepted = [&](float t, double coupling, bool force_full) {
-            const ds41::SampleParams sp{0, t, 1.0f, 0};
-            const int draft = ds41::sample_coupled_draft_token(q, 4, 1, sp, coupling);
-            CHECK(draft == 3, "draft winner");
-            if (!force_full && !can_use_exact_verify(mode, sp, coupling))
-                return int(ds41::sample_token_exact(p, 4, 1, sp) == draft);
-            const double tp = 1.0 / t, tq = tp / coupling;
-            const auto ps = compute_shard_lse_and_tok_cpu(p, 4, 0, draft, tp);
-            const auto qs = compute_shard_lse_and_tok_cpu(q, 4, 0, draft, tq);
-            const double lp = merge_logsumexp_shards(&ps, 1, tp).log_prob_tok;
-            const double lq = merge_logsumexp_shards(&qs, 1, tq).log_prob_tok;
-            if (mode == SpecVerifyMode::Token) return decide_token_accept_depth_from_u(&lp, &lq, 1, u);
-            double w[2], lw[2];
-            compute_block_weights(&lp, &lq, 1, w, lw);
-            return decide_block_accept_depth_from_u(w, nullptr, 1, u, lw);
-        };
-        CHECK(accepted(0x1p-110f, 1.0, true) == 1, "control must reproduce the lost log(2)");
-        CHECK(accepted(0x1p-110f, 1.0, false) == 0, "the target wins the tie with token 2");
-        CHECK(accepted(kMinVerifyTemperature, 1.0, false) == 0, "the full verifier must refuse at the limit");
-        ds41::SampleParams sp{0, kMinVerifyTemperature, 1.0f, 0};
+        ds41::SampleParams sp{23124, t, 1.0f, 0};
+        CHECK(!can_use_exact_verify(mode, sp, 1.0), "rounding case must use the target draw");
+        sp = {0, 0x1p-110f, 1.0f, 0};
+        ds41::take_filter(sp, 4);
+        const float p[] = {0, 0, 1, 1};
+        CHECK(!can_use_exact_verify(mode, sp, 1.0) && ds41::sample_token_exact(p, 4, 1, sp) == 3,
+              "at seed 0, position 1, token 3 has more noise than token 2");
+        sp.temperature = 0x1p-10f;
         CHECK(can_use_exact_verify(mode, sp, 1.0), "at the limit");
         CHECK(!can_use_exact_verify(mode, sp, std::nextafter(1.0, 0.0)), "draft just below the limit");
         sp.temperature = std::nextafter(sp.temperature, 0.0f);
         CHECK(!can_use_exact_verify(mode, sp, 1.0), "target just below the limit");
         sp.temperature = 1.0f;
-        CHECK(!can_use_exact_verify(mode, sp, 0x1p-110), "only the draft is cold");
+        CHECK(!can_use_exact_verify(mode, sp, 0x1p-11), "only the draft is cold");
+        CHECK(can_use_exact_verify(mode, sp, 0x1p-10), "only the draft is at the limit");
+        sp.temperature = 0.01f;
+        CHECK(can_use_exact_verify(mode, sp, 0.8), "ordinary request");
     }
 }
 

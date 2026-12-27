@@ -232,10 +232,10 @@ inline bool check_sampled_row(ActiveReq& r, uint64_t id, const ds41::runtime::To
 
 // Draws up to kMaxMaskedRows rows of the last pass again on every rank, each with its mask.
 inline bool draw_masked_locked(ds41_engine_t* engine, const ds41::grammar::MaskedRow* rows, int n, const uint32_t* masks,
-                               ds41::runtime::TokenSampleOutput* out, bool* kv_fault = nullptr) {
+                               ds41::runtime::TokenSampleOutput* out, bool* fault_witness = nullptr) {
     std::string err;
     if (!engine->cluster.broadcast_masked_rows(rows, n, masks, ds41::grammar::vocab_words(ds41::kVocabSize)) ||
-        !engine->tp4_runtime.sample_rows_masked(rows, n, masks, out, &err, kv_fault)) {
+        !engine->tp4_runtime.sample_rows_masked(rows, n, masks, out, &err, fault_witness)) {
         std::fprintf(stderr, "[ds41_engine] rank=0 masked draw failed: %s\n", err.empty() ? "command not sent" : err.c_str());
         return false;
     }
@@ -275,8 +275,8 @@ inline bool redraw_test_locked(ds41_engine_t* engine) {
     for (size_t off = 0; off < dsc.test_rows.size(); off += kRows) {
         const int n = static_cast<int>(std::min<size_t>(kRows, dsc.test_rows.size() - off));
         ds41::runtime::TokenSampleOutput got[kRows];
-        bool kv_fault[kRows]{};
-        if (!draw_masked_locked(engine, dsc.test_rows.data() + off, n, all.data(), got, kv_fault)) return false;
+        bool fault_witness[kRows]{};
+        if (!draw_masked_locked(engine, dsc.test_rows.data() + off, n, all.data(), got, fault_witness)) return false;
         const float* logits = gather_logits_locked(engine, dsc.test_rows.data() + off, n);
         if (!logits) return false;
         for (int i = 0; i < n; ++i) {
@@ -288,8 +288,7 @@ inline bool redraw_test_locked(ds41_engine_t* engine) {
                 ds41::SampleParams{row.seed, row.temperature, 1.0f, 0}, nullptr, ds41::grammar::vocab_words(ds41::kVocabSize));
             // Only a pass without samples has the verifier's row check. Zero hidden rows and
             // KV faults give finite logits, so the CPU alone cannot confirm them.
-            if (got[i].faulted() && (pass ? pass->faulted() :
-                    cpu.faulted || kv_fault[i] || engine->tp4_runtime.last_row_faulted(row.batch_row))) continue;
+            if (got[i].faulted() && (pass ? pass->faulted() : cpu.faulted || fault_witness[i])) continue;
             if (cpu.faulted || !cpu.has_valid || !std::isfinite(cpu.score) || cpu.token_id != want->token_id ||
                 !(std::fabs(cpu.score - want->best_score) <= 1e-12 * std::max(1.0, std::fabs(cpu.score)))) {
                 std::fprintf(stderr, "[ds41_engine] FATAL redraw test: slot=%d pos=%d row=%d T=%g: token %d score %.17g, on the CPU %d %.17g\n",

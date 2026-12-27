@@ -58,12 +58,13 @@ namespace ds41::runtime {
 namespace {
 using BF = __nv_bfloat16;
 using namespace ds41::longctx;
-constexpr int kLayers[] = {2, 8, 14, 20, 24, 28, 32, 36};
-constexpr int L = 8, Mmax = 8, Slots = 8, MaxLen = 1 << 20, MaxPages = MaxLen / 64, PoolPages = 24576;
+constexpr auto& kLayers = kIndexSourceLayers;
+constexpr int L = kNumIndexSources, Mmax = 8, Slots = 8, MaxLen = 1 << 20, MaxPages = MaxLen / 64, PoolPages = 24576;
 constexpr int N = kIndexHeads * kIndexHeadDim, K = kQLoraRank, H = kHiddenSize;
 constexpr int Samples = 41, Warmup = 3;
-int ratio_of(int l) { return kLayers[l] < kCandidateSourceLayer ? 2 : 1; }
-int source_of(int l) { return l < 3 ? l : 3; }
+constexpr int Chains = 5; // today, new front, both, today without the page bound, new back
+int ratio_of(int l) { return compress_ratio_for_layer(kLayers[l]); }
+int source_of(int l) { return kv_source_index_for_layer(kLayers[l]); }
 
 template<class T> T* alloc(size_t n) {
     void* p{};
@@ -78,11 +79,11 @@ __host__ __device__ uint32_t mix(uint32_t x) {
     x = (x ^ (x >> 15)) * 0x846ca68bu;
     return x ^ (x >> 16);
 }
-// kind 0: any byte (FP4 pairs). 1: finite E4M3. 2: UE8M0 near one. 3: BF16 of 0.5 to 2 with either sign, two bytes each.
+// kind 0: any byte (FP4 pairs). 1: finite E4M3. 2: UE8M0 near one. 3/4: BF16 of 0.5 to 2, signed/positive.
 __global__ void fill(uint8_t* p, size_t n, uint32_t seed, int kind) {
     for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) {
         const uint32_t x = mix(uint32_t(i) ^ seed), y = mix(uint32_t(i >> 1) ^ seed);
-        const uint32_t half = (y & 0x8000u) | (0x3f00u + (y >> 16) % 256u);
+        const uint32_t half = (kind == 4 ? 0u : (y & 0x8000u)) | (0x3f00u + (y >> 16) % 256u);
         p[i] = kind == 0 ? uint8_t(x >> 9) : kind == 1 ? uint8_t((x & 128) | ((x >> 8) % 127))
              : kind == 2 ? uint8_t(119 + x % 9) : uint8_t(half >> (i & 1 ? 8 : 0));
     }
@@ -205,7 +206,7 @@ struct Data {
     BF* iq;
     PackedIndexQuery* packed;
     float* iw;
-    int32_t *top, *top_n, *blocks, *counts, *phys;
+    int32_t *top, *top_n, *blocks, *counts, *phys, *split;
     LctxDecodeIndexerWorkspace ws_;
 
     Data() {
@@ -214,14 +215,12 @@ struct Data {
         x = alloc<BF>(Mmax * H);
         fill_bytes(q, Mmax * K, 11, 1);
         fill_bytes(qs, Mmax * K / 32, 12, 2);
-        fill_bytes(x, Mmax * H * 2, 13, 3);
         for (int l = 0; l < L; ++l) {
             w[l] = alloc<uint8_t>(size_t(N) * K);
             ws[l] = alloc<uint8_t>(size_t(N) / 32 * K / 32);
             hw[l] = alloc<BF>(kIndexHeads * H);
             fill_bytes(w[l], size_t(N) * K, 100 + l, 1);
             fill_bytes(ws[l], size_t(N) / 32 * K / 32, 200 + l, 2);
-            fill_bytes(hw[l], size_t(kIndexHeads) * H * 2, 300 + l, 3);
         }
         std::vector<float> f(32);
         for (int i = 0; i < 32; ++i) { // the second table of compute_rope_freqs_host()
@@ -244,8 +243,9 @@ struct Data {
         iw = alloc<float>(Mmax * kIndexHeads);
         top = alloc<int32_t>(Mmax * kIndexTopK);
         top_n = alloc<int32_t>(Mmax);
-        blocks = alloc<int32_t>(Mmax * kCandidateTopKBlocks);
-        counts = alloc<int32_t>(Mmax);
+        blocks = alloc<int32_t>(Chains * Mmax * kCandidateTopKBlocks);
+        counts = alloc<int32_t>(Chains * Mmax);
+        split = alloc<int32_t>(2 * cand::plane_words);
         phys = alloc<int32_t>(Mmax * kIndexTopK);
         ws_.max_M = Mmax;
         ws_.max_c_len = MaxLen;
@@ -258,8 +258,20 @@ struct Data {
         ws_.d_piv_cnt = alloc<int32_t>(Mmax);
         ws_.d_blk_max = alloc<uint32_t>(size_t(Mmax) * MaxLen / 8);
     }
+    // Checks interleave the graphs one layer at a time. Only layer 20's
+    // lists must survive another chain's replay. Timed graphs run all eight at once.
+    Data chain(int v) const {
+        Data d = *this;
+        d.blocks += v * Mmax * kCandidateTopKBlocks;
+        d.counts += v * Mmax;
+        return d;
+    }
     // Slot s shares its first 10 s pages with slot 0.
     void keys(int kind) const {
+        // Positive head weights give the cold case a positive seed cutoff.
+        fill_bytes(x, Mmax * H * 2, 13, kind == Cold ? 4 : 3);
+        for (int l = 0; l < L; ++l)
+            fill_bytes(hw[l], size_t(kIndexHeads) * H * 2, 300 + l, kind == Cold ? 4 : 3);
         fill_keys<<<PoolPages / 4, 256>>>(pool, PoolPages, kind);
         GPU(cudaGetLastError());
         std::vector<int32_t> t(size_t(Slots) * kNumKvSources * MaxPages);
@@ -287,13 +299,34 @@ void old_chain(const Data& d, int l, int M, int max_len, int parts, cudaStream_t
         rt_linear_bf16_tc_decode_kernel<false, 0, 1><<<dim3((kIndexHeads + 7) / 8, 1), 128, 0, s>>>(
             d.x, d.hw[l], d.iw, M, kIndexHeads, H, 1.0f, nullptr);
     if (parts > Scale && from <= Scale) launch_scale_index_weights(d.iw, M, s);
-    if (parts > Select)
+    if (parts > Select && layer > kCandidateSourceLayer && max_len > cand::max_keys)
+        launch_cand_indexer_mxf4(d.packed, d.iw, d.slots, d.positions, d.tables, d.pool, d.blocks, d.counts,
+                                 nullptr, d.split, nullptr, d.split + cand::plane_words, d.top, d.top_n,
+                                 M, src, ratio, MaxPages, s);
+    else if (parts > Select)
         launch_decode_indexer_mxf4_radix(d.packed, d.iw, d.slots, d.positions, d.tables, d.pool, d.ws_, d.top, d.top_n,
                                          d.blocks, d.counts, M, max_len / ratio, layer, src, ratio, MaxPages, 0, 1,
                                          nullptr, nullptr, s, true, true, pick_lctx_decode_target_qgrp(M), true,
                                          bound && csa2_cert_layer(layer));
     if (parts > Rows) launch_resolve_topk_phys_rows(d.top, d.top_n, d.slots, d.tables, d.phys, M, src, MaxPages, s, true);
     GPU(cudaGetLastError());
+}
+
+// Probe the first complete cold page in the longest row outside the timer.
+// The screen writes ordinal zero for skipped keys. Even -inf scores above zero.
+void check_pruning(const Data& d, int M, int len, cudaStream_t s) {
+    auto* page = d.ws_.d_ord_scores + size_t(M - 1) * MaxLen + kDecodeSeedKeys;
+    for (int l = 0; l < L; ++l) {
+        if (!csa2_cert_layer(kLayers[l]) || len / ratio_of(l) < kDecodeSeedKeys + 64) continue;
+        GPU(cudaMemsetAsync(page, 0xff, 64 * sizeof(uint32_t), s));
+        old_chain(d, l, M, len, Parts, s);
+        GPU(cudaStreamSynchronize(s));
+        uint32_t scores[64];
+        GPU(cudaMemcpy(scores, page, sizeof(scores), cudaMemcpyDeviceToHost));
+        if (std::all_of(scores, scores + 64, [](uint32_t x) { return x == 0; })) return;
+    }
+    std::fprintf(stderr, "FAIL no cold page pruned at %d tokens, %d rows\n", len, M);
+    std::exit(1);
 }
 
 // The new chain. mask: kv_search::kFront and kBack. parts: 1 front, 2 score and select, 3 blocks of layer 20.
@@ -424,17 +457,15 @@ int check(Data& d, cudaStream_t s) {
         else { range(505, 520); range(1015, 1030); range(4090, 4100); range(8191, 8193); range(16376, 16383); ends.push_back(0); }
         for (int M = 1; M <= Mmax; ++M) {
             // One graph per layer and chain. The first length of the range is the one it is captured at.
-            constexpr int Chains = 5; // today, new front, new front and back, today without the page bound, new back
             cudaGraphExec_t exec[L][Chains];
             const unsigned masks[Chains] = {0, kv_search::kFront, behind ? kv_search::kFront : kv_search::kFront | kv_search::kBack,
                                               0, behind ? kv_search::kFront : kv_search::kBack};
-            const int layers = behind ? 4 : L;
             set_rows(d, M, ends[0], 1);
-            for (int l = 0; l < layers; ++l) for (int v = 0; v < Chains; ++v) {
+            for (int l = 0; l < L; ++l) for (int v = 0; v < Chains; ++v) {
                 cudaGraph_t g{};
                 GPU(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
-                if (masks[v]) new_chain(d, l, M, ends[0] + 1, masks[v], 3, s);
-                else old_chain(d, l, M, ends[0] + 1, Parts, s, 0, v == 0);
+                if (masks[v]) new_chain(d.chain(v), l, M, ends[0] + 1, masks[v], 3, s);
+                else old_chain(d.chain(v), l, M, ends[0] + 1, Parts, s, 0, v == 0);
                 GPU(cudaStreamEndCapture(s, &g));
                 GPU(cudaGraphInstantiate(&exec[l][v], g, 0));
                 GPU(cudaGraphDestroy(g));
@@ -444,31 +475,58 @@ int check(Data& d, cudaStream_t s) {
                 for (const int end : ends) for (const int slots : {1, 3}) {
                     if (slots > M || (behind && slots > 1 && end % 3)) continue;
                     set_rows(d, M, end, slots, kind == Ties);
-                    for (int l = 0; l < layers; ++l) {
+                    if (kind == Cold && end == 8191 && M == 3 && slots == 1) check_pruning(d, M, end + 1, s);
+                    std::vector<int32_t> last_blocks;
+                    for (int l = 0; l < L; ++l) {
                         std::vector<Result> r;
                         for (int v = 0; v < Chains; ++v) for (int replay = 0; replay < 2; ++replay) {
                             // Stale values must not matter: a kernel that forgets an output is found here.
                             for (void* p : {(void*)d.top, (void*)d.phys}) GPU(cudaMemsetAsync(p, 0x5a, M * kIndexTopK * 4, s));
-                            for (void* p : {(void*)d.top_n, (void*)d.counts}) GPU(cudaMemsetAsync(p, 0x01, M * 4, s));
-                            GPU(cudaMemsetAsync(d.blocks, 0x5a, M * kCandidateTopKBlocks * 4, s));
+                            GPU(cudaMemsetAsync(d.top_n, 0x01, M * 4, s));
+                            if (kLayers[l] == kCandidateSourceLayer) {
+                                GPU(cudaMemsetAsync(d.chain(v).counts, 0x01, M * 4, s));
+                                GPU(cudaMemsetAsync(d.chain(v).blocks, 0x5a, M * kCandidateTopKBlocks * 4, s));
+                            }
                             GPU(cudaMemsetAsync(d.packed, 0x33, M * sizeof(PackedIndexQuery), s));
                             GPU(cudaMemsetAsync(d.iw, 0x3c, M * kIndexHeads * 4, s));
                             GPU(cudaMemset2DAsync(d.ws_.d_ord_scores, size_t(MaxLen) * 4, 0xfe, 16384 * 4, M, s));
                             GPU(cudaGraphLaunch(exec[l][v], s));
                             GPU(cudaStreamSynchronize(s));
-                            r.emplace_back(d, l, M);
+                            r.emplace_back(d.chain(v), l, M);
                             if (const char* w = r.size() == 1 ? nullptr : r[0].differs(r.back())) {
                                 if (bad++ < 20) std::printf("FAIL %s: %s, layer %d, last position %d, %d rows, %d slots, chain %d, replay %d\n",
                                                             w, kKeys[kind], kLayers[l], end, M, slots, v, replay);
                             }
                         }
                         if (*std::max_element(r[0].hist.begin(), r[0].hist.end())) { std::puts("FAIL today's histogram is not zero"); ++bad; }
+                        // The longest row ends at 'end'. Check the producer and its four consumers
+                        // independently of agreement between chains (both could scan all keys).
+                        if (behind && kLayers[l] == kCandidateSourceLayer) {
+                            const int n = r[0].counts.back();
+                            if (n <= 0 || n > kCandidateTopKBlocks) { std::puts("FAIL layer 20 block count"); return 1; }
+                            const auto first = r[0].blocks.begin() + (M - 1) * kCandidateTopKBlocks;
+                            last_blocks.assign(first, first + n);
+                            if (!std::is_sorted(last_blocks.begin(), last_blocks.end()) || last_blocks.back() != end / kCandidateBlockSize) {
+                                std::puts("FAIL layer 20 block order or last block"); return 1;
+                            }
+                        } else if (behind && kLayers[l] > kCandidateSourceLayer) {
+                            const int n = r[0].top_n.back();
+                            if (n != std::min(kIndexTopK, cand::visible(int(last_blocks.size()), end + 1))) {
+                                std::puts("FAIL candidate list length"); return 1;
+                            }
+                            for (int i = 0; i < n; ++i) {
+                                const int key = r[0].top[(M - 1) * kIndexTopK + i];
+                                if (key < 0 || key > end || !std::binary_search(last_blocks.begin(), last_blocks.end(), key / kCandidateBlockSize)) {
+                                    std::puts("FAIL key outside layer 20 blocks"); return 1;
+                                }
+                            }
+                        }
                         for (int n : r[0].top_n) long_rows += n == kIndexTopK;
                         ++cases;
                     }
                 }
             }
-            for (int l = 0; l < layers; ++l) for (auto e : exec[l]) GPU(cudaGraphExecDestroy(e));
+            for (int l = 0; l < L; ++l) for (auto e : exec[l]) GPU(cudaGraphExecDestroy(e));
         }
         std::printf("%s 16,384 tokens: %d cases so far, %d rows with 512 keys, %d differences\n", behind ? "behind" : "below", cases, long_rows, bad);
     }
@@ -478,28 +536,29 @@ int check(Data& d, cudaStream_t s) {
 
 void time_all(Data& d, cudaStream_t s) {
     const struct { int len, rows, kind; } cases[] = {
-        {1100, 1, 0}, {1100, 3, 0}, {4096, 1, 0}, {4096, 3, 0}, {4096, 3, Cold}, {4096, 6, 0}, {16000, 1, 0}, {16000, 3, 0},
+        {1100, 1, 0}, {1100, 3, 0}, {4096, 1, 0}, {4096, 3, 0}, {4096, 6, 0}, {8192, 3, Cold}, {16000, 1, 0}, {16000, 3, 0},
         {16000, 3, Cold}, {16000, 6, 0}, {16384, 3, 0}, {65536, 3, 0}, {65536, 3, Cold}, {1000000, 3, 0}, {1000000, 3, Cold}};
-    std::printf("us per layer, median of %d replays. Below 16,384 tokens a graph has all eight layers, behind that 2, 8, 14 and 20,\n"
-                "because the others take another way there. Raw weights, as on one and two Sparks. Graphs are captured below or above 16,384 as in the engine.\n%-34s", Samples, "tokens/rows (c: cold pages)");
+    std::printf("us per layer, median of %d replays over all eight layers. Above 16,384 tokens layers 24 to 36 use layer 20's blocks.\n"
+                "Raw weights, as on one and two Sparks.\n%-34s", Samples, "tokens/rows (c: cold pages)");
     constexpr int V = Parts + 1 + 3 + 3; // old cut, new cut, old without the page bound, front only, back only
     std::vector<std::vector<double>> all;
     for (const auto& c : cases) {
         std::printf("%8d/%d%s", c.len, c.rows, c.kind ? "c" : " ");
         d.keys(c.kind);
         const bool behind = c.len > cand::max_keys;
-        const int layers = behind ? 4 : L, capture = behind ? c.len : 1100;
+        const int capture = behind ? c.len : 1100;
         set_rows(d, c.rows, c.len - 1, 1);
+        if (c.kind == Cold) check_pruning(d, c.rows, c.len, s);
         const unsigned both = behind ? kv_search::kFront : kv_search::kFront | kv_search::kBack;
         auto t = time_graphs(s, V, [&](int v) {
-            for (int l = 0; l < layers; ++l) {
+            for (int l = 0; l < L; ++l) {
                 if (v <= Parts) old_chain(d, l, c.rows, capture, v, s);
                 else if (v <= Parts + 3) new_chain(d, l, c.rows, capture, both, v - Parts, s);
                 else if (v == V - 3) old_chain(d, l, c.rows, capture, Parts, s, 0, false);
                 else new_chain(d, l, c.rows, capture, v == V - 2 || behind ? kv_search::kFront : kv_search::kBack, 3, s);
             }
         });
-        for (auto& x : t) x /= layers;
+        for (auto& x : t) x /= L;
         all.push_back(t);
     }
     std::puts("");
