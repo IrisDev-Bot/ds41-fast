@@ -157,17 +157,36 @@ WD_FILE="$RUN_DIR/rank$RANK-watchdog.pid"
 LOCK_FILE="$RUN_DIR/rank${RANK}.lock"
 proc_start() {
   local s f
-  s="$(cat "/proc/$1/stat" 2>/dev/null)" || return 1
+  if ! s="$(cat "/proc/$1/stat" 2>/dev/null)"; then
+    [ ! -d "/proc/$1" ] && ! kill -0 "$1" 2>/dev/null && return 1
+    return 2
+  fi
+  [[ "$s" == "$1 ("*") "* ]] || return 2
   s="${s##*) }"
-  read -r -a f <<<"$s"
-  [ "${#f[@]}" -ge 20 ] && [ "${f[0]}" != Z ] || return 1
+  read -r -a f <<<"$s" || return 2
+  [ "${#f[@]}" -ge 20 ] && [[ "${f[19]}" =~ ^[0-9]+$ ]] || return 2
+  [ "${f[0]}" != Z ] || return 1
   printf "%s\n" "${f[19]}"
 }
-proc_has_arg() { { tr "\0" "\n" <"/proc/$1/cmdline" | grep -Fxq -- "$2"; } 2>/dev/null; }
+# 0 is ours, 1 has ended or belongs to someone else, 2 could not be read.
 same_proc() {
-  local st
-  st="$(proc_start "$1")" || return 1
-  [ "$st" = "$2" ] && proc_has_arg "$1" "$3"
+  local st rc=0
+  st="$(proc_start "$1")" || return $?
+  [ "$st" = "$2" ] || return 1
+  LC_ALL=C grep -zFx -- "$3" "/proc/$1/cmdline" >/dev/null 2>&1 || rc=$?
+  [ "$rc" != 0 ] || return 0
+  # An empty command line is common just before exit. Check again.
+  st="$(proc_start "$1")" || return $?
+  [ "$st" = "$2" ] || return 1
+  if [ "$rc" = 1 ] && LC_ALL=C grep -zq . "/proc/$1/cmdline" 2>/dev/null; then return 1; fi
+  return 2
+}
+# For a PID file that is already in place. Never overwrite or remove it on a read error.
+checked_proc() {
+  local rc=0
+  same_proc "$@" || rc=$?
+  [ "$rc" -le 1 ] || fail "rank $RANK cannot verify pid $1 in /proc; pid file kept"
+  return "$rc"
 }
 read_pidfile() {
   PF_PID=""; PF_START=""; PF_GEN=""; PF_TAG=""

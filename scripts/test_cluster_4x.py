@@ -223,6 +223,54 @@ class EngramShaTests(unittest.TestCase):
                     self.assertEqual((list(errors), read), ([1], [table.name]))
                     self.assertIn("does not match", errors[1])
 
+    def test_pid_check_needs_a_readable_process(self):
+        # Send no signals. After TERM the process either goes away or its command line becomes unreadable.
+        (self.work / "fake-ssh").write_text(r"""
+{ echo 'kill() {
+    [ "$1" != -0 ] || return 1
+    echo "$2" >>signals
+    rm -f proc/123/cmdline
+    if [ -z "$STAYS" ]; then rm -f proc/123/stat; rmdir proc/123; fi
+    return 0
+  }'
+  sed 's@/proc/@proc/@g'
+} | bash -c "$2"
+""")
+        self.make_pack(1)
+        (self.pack / "rank0.experts.bin").write_bytes(b"DS41EXPB")
+        pid = self.work / "run/rank0.pid"
+        pid.parent.mkdir(mode=0o700)
+        proc = self.work / "proc/123"
+        proc.mkdir(parents=True)
+        signals = self.work / "signals"
+        env = {k: v for k, v in os.environ.items() if not k.startswith("DS41_")}
+        env.update(PATH=f"{self.work / 'bin'}:{env['PATH']}", DS41_SSH="bash fake-ssh", DS41_HOSTS="node0",
+                   DS41_RUN_DIR="run")
+        for case in ("stat", "truncated", "args", "empty", "waiting", "zombie", "reused", "other", "exit", "gone"):
+            with self.subTest(case=case):
+                pid.write_text("123 456 launch\nserver\n")
+                signals.write_text("")
+                if case != "gone":
+                    state = "Z" if case == "zombie" else "S"
+                    start = 457 if case == "reused" else 456
+                    if case != "stat":
+                        fields = "" if case == "truncated" else "0 " * 18 + str(start)
+                        (proc / "stat").write_text(f"123 (a b) {state} {fields}\n")
+                    if case != "args":
+                        data = b"other\0" if case == "other" else b"" if case == "empty" else b"server\0"
+                        (proc / "cmdline").write_bytes(data)
+                    else:
+                        (proc / "cmdline").unlink(missing_ok=True)
+                bad = case in ("stat", "truncated", "args", "empty", "waiting")
+                if bad and case != "waiting":
+                    self.assertIn("cannot verify", self.preflight(STAYS="")[0])
+                out = subprocess.run(["bash", STOP], cwd=self.work, env={**env, "STAYS": "1" if case == "waiting" else ""},
+                                     capture_output=True, text=True, timeout=15)
+                self.assertEqual((out.returncode != 0, pid.exists()), (bad, bad), out.stderr + out.stdout)
+                if bad:
+                    self.assertIn("cannot verify", out.stdout)
+                self.assertEqual(signals.read_text(), "TERM\n" if case in ("exit", "waiting") else "")
+
     def test_launch_while_tables_are_read(self):
         """Another start may launch in these minutes. The pre-flight then ends before it compacts the memory of a running server."""
         self.make_pack(3)
