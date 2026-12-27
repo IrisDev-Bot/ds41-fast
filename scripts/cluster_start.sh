@@ -413,6 +413,7 @@ validate_config() {
   fi
   (( DS41_HEALTH_TIMEOUT >= 1 && DS41_STOP_TIMEOUT >= 1 )) \
     || die "DS41_HEALTH_TIMEOUT and DS41_STOP_TIMEOUT must be >= 1"
+  (( DS41_STOP_TIMEOUT <= 999999 )) || die "DS41_STOP_TIMEOUT must be at most 999999" # as in cluster_stop.sh, which a failed start calls
   for n in DS41_SERVE_BIN DS41_LIB DS41_PACK_DIR DS41_PACK_MANIFEST DS41_TOKENIZER DS41_CUDA_LIB_DIR DS41_RUN_DIR; do
     [[ -n "${!n}" && "${!n}" != *"$nl"* ]] || die "$n must be non-empty and single-line"
   done

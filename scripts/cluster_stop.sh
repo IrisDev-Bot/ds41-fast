@@ -52,7 +52,7 @@ while [[ $# -gt 0 ]]; do
       [[ -z "$CLI_GEN" ]] || die "duplicate --gen option"
       if [[ "$1" == *=* ]]; then CLI_GEN="${1#*=}"; shift
       else [[ $# -ge 2 ]] || die "--gen requires a launch generation ID"; CLI_GEN="$2"; shift 2; fi
-      [[ "$CLI_GEN" =~ ^[A-Za-z0-9._:-]+$ ]] || die "invalid --gen launch generation ID: '$CLI_GEN'" ;;
+      [[ "$CLI_GEN" =~ ^[A-Za-z0-9._:-]+$ && "$CLI_GEN" != --* ]] || die "invalid --gen launch generation ID: '$CLI_GEN'" ;;
     --dry-run)   DRY_RUN=1; shift ;;
     -h|--help)   usage; exit 0 ;;
     *)           die "unknown option: '$1' (use --help)" ;;
