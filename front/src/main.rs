@@ -2151,6 +2151,16 @@ struct DriverInbox {
     faulted_rc: Option<i32>,
 }
 
+impl DriverInbox {
+    fn return_scores(&mut self, jobs: &mut VecDeque<PromptLogprobsJob>) {
+        while let Some(job) = jobs.pop_back() {
+            if !job.cancelled.load(Ordering::Acquire) {
+                self.prompt_logprobs.push_front(job);
+            }
+        }
+    }
+}
+
 /// Lives as long as the driver thread. If that ends without a shutdown, by whatever error in the program, nobody steps the
 /// engine any more: /health says so, and whoever waits or comes later gets an error at once.
 struct DriverAlive {
@@ -2885,6 +2895,8 @@ impl EngineDriver {
                 Ok(d) => d,
                 Err(err) => {
                     cancelled.store(true, Ordering::Release);
+                    self.inbox.inbox.lock().unwrap_or_else(|e| e.into_inner())
+                        .prompt_logprobs.retain(|job| !Arc::ptr_eq(&job.cancelled, &cancelled));
                     return record_err(err);
                 }
             };
@@ -3298,9 +3310,7 @@ fn driver_loop(
             while let Some(job) = pending_submits.pop_back() {
                 guard.submits.push_front(job);
             }
-            while let Some(lp_job) = pending_prompt_logprobs.pop_back() {
-                guard.prompt_logprobs.push_front(lp_job);
-            }
+            guard.return_scores(&mut pending_prompt_logprobs);
             queued_submits.store(guard.submits.len() as u64, Ordering::Relaxed);
             queue.pending.store(true, Ordering::Release);
         }
@@ -3328,6 +3338,11 @@ fn driver_loop(
                 if guard.shutdown {
                     lp_job.cancelled.store(true, Ordering::Release); // the engine returns at once
                 }
+                // Let callers remove their prompts even during a long scoring.
+                if !pending_prompt_logprobs.is_empty() {
+                    guard.return_scores(&mut pending_prompt_logprobs);
+                    queue.pending.store(true, Ordering::Release);
+                }
                 guard.scoring = Some(Arc::clone(&lp_job.cancelled));
             }
             let res = engine.prompt_logprobs_ex_cancellable(
@@ -3347,9 +3362,6 @@ fn driver_loop(
                     &mut faulted_rc, &mut idle_tick, &mut zero_drain_streak,
                 ));
                 let _ = lp_job.reply.send(res);
-                for rem_lp in pending_prompt_logprobs.drain(..) {
-                    let _ = rem_lp.reply.send(Err(rc));
-                }
                 for mut rem_sub in pending_submits.drain(..) {
                     let reply = SubmitReply::failed(rc, &mut rem_sub);
                     let _ = rem_sub.reply_rc.send(reply);
@@ -3372,9 +3384,7 @@ fn driver_loop(
                     let _ = lp_job.reply.send(Err(frc));
                 }
             } else {
-                while let Some(lp_job) = pending_prompt_logprobs.pop_back() {
-                    guard.prompt_logprobs.push_front(lp_job);
-                }
+                guard.return_scores(&mut pending_prompt_logprobs);
                 queue.pending.store(true, Ordering::Release);
             }
         }
@@ -17015,6 +17025,41 @@ sys.stdout.buffer.write(out.tobytes())
             assert!(raw.contains("grammar fault"), "expected grammar fault message: {raw}");
             assert!(!raw.contains("numerical_fault"), "must not report numerical_fault: {raw}");
         }
+    }
+
+    #[test]
+    fn leaving_the_scoring_queue_drops_the_prompt() {
+        let engine = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 4).unwrap());
+        let driver = EngineDriver::with_coalesce_us(Arc::clone(&engine), 0);
+        engine.mock_steps(0);
+        let gone = AtomicBool::new(false);
+        let leave = AtomicBool::new(false);
+        let waiting = || driver.inbox.inbox.lock().unwrap().prompt_logprobs.len();
+        std::thread::scope(|s| {
+            let first = s.spawn(|| driver.eval_prompt_logprobs(vec![10, 20], false, LONG, &|| gone.load(Ordering::Acquire)));
+            wait_for("the first scoring runs", || engine.mock_scorings() == 1);
+            let second = s.spawn(|| driver.eval_prompt_logprobs(vec![10, 21], false, LONG, &|| false));
+            wait_for("second in line", || waiting() == 1);
+            let third = s.spawn(|| driver.eval_prompt_logprobs(vec![10, 22], false, LONG, &|| leave.load(Ordering::Acquire)));
+            wait_for("third in line", || waiting() == 2);
+            let job = Arc::downgrade(&driver.inbox.inbox.lock().unwrap().prompt_logprobs[1].cancelled);
+            gone.store(true, Ordering::Release);
+            wait_for("second runs", || engine.mock_scorings() == 2);
+            leave.store(true, Ordering::Release);
+            let left = third.join().unwrap();
+            let freed = job.upgrade().is_none();
+            let late = driver.eval_prompt_logprobs(vec![10, 23], false, Duration::ZERO, &|| false);
+            let count = waiting();
+            engine.mock_steps(u32::MAX);
+            assert_eq!(first.join().unwrap().err(), Some(GenerationError::Disconnected));
+            assert!(second.join().unwrap().is_ok());
+            assert_eq!(left.err(), Some(GenerationError::Disconnected));
+            assert_eq!(late.err(), Some(GenerationError::TimedOut));
+            assert!(freed, "a prompt is still held behind the running scoring");
+            assert_eq!(count, 0);
+            let live = driver.eval_prompt_logprobs(vec![10, 24], false, LONG, &|| false).unwrap();
+            assert_eq!(live.logprobs.len(), 2);
+        });
     }
 
     #[test]
