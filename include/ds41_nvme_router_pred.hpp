@@ -16,7 +16,7 @@
 //   DS41_OFFLOAD_ROUTER_PRED       1 = on, 0 = off, 2 = at W=2 only while past requests do not name the missing experts, see
 //                                  GuessSwitch. Default: 1 at W=1, 2 at W=2. No effect at W >= 3.
 //   DS41_OFFLOAD_ROUTER_PRED_K     experts per layer to read ahead, 1..6. Default: 5 at W=1, 3 at W=2
-//   DS41_OFFLOAD_ROUTER_PRED_SKIP  layers that do not predict, as "a-b,c" (default "0-1,15-16")
+//   DS41_OFFLOAD_ROUTER_PRED_SKIP  layers that do not predict, as "a-b,c". Default: none with _LEARN, else "0-1,15-16"
 //   DS41_OFFLOAD_ROUTER_PRED_REACH 1 = the next layer only. 2 = the places of K that it leaves free go to guesses for the
 //                                  layer after it, made with the router of that one. Default: 1
 //   DS41_OFFLOAD_ROUTER_PRED_W2    1 = once W13 of all guesses for the next layer is read, read their W2 too.
@@ -28,8 +28,8 @@
 //                                  DS41_OFFLOAD_ROUTER_PRED=1
 //   DS41_OFFLOAD_ROUTER_PRED_GATE4 1 = guess with a 4-bit copy of the routers (ds41_guess_gate.hpp), about 39 MB for all of them,
 //                                  one kernel that picks itself. Default: 0, but 1 at W=2 with DS41_OFFLOAD_ROUTER_PRED=2
-//   DS41_OFFLOAD_ROUTER_PRED_LEARN 1 = one node: add to a guess how far the last guesses of this layer were off, see Correction.
-//                                  Default: 0
+//   DS41_OFFLOAD_ROUTER_PRED_LEARN 1 = add to a guess how far the last guesses for this layer were off, see Correction.
+//                                  Default: 0. Only at W=1 with all scores
 //   DS41_OFFLOAD_DOORBELL_FIRST    see doorbell_first_from() below
 //
 // Reads go in the order W13 of the next layer, its W2, W13 of the layer after. The drive has room for them: in half of
@@ -128,7 +128,8 @@ inline bool parse_layer_list(const char* text, uint64_t& out) noexcept {
     return true;
 }
 
-// Layers 0, 1, 15 and 16 do not predict by default: the first two, and the two behind the second Engram layer (14).
+// Without the correction layers 0, 1, 15 and 16 do not predict by default: the first two, and the two behind the second Engram
+// layer (14).
 inline constexpr uint64_t kDefaultSkip = (1ULL << 0) | (1ULL << 1) | (1ULL << 15) | (1ULL << 16);
 
 inline Config resolve_config(int world_size, const char* on, const char* k, const char* skip,
@@ -145,9 +146,12 @@ inline Config resolve_config(int world_size, const char* on, const char* k, cons
     if (k != nullptr && k[0] >= '1' && k[0] <= static_cast<char>('0' + kMaxCandidates) && k[1] == '\0') {
         c.max_candidates = static_cast<uint32_t>(k[0] - '0');
     }
-    uint64_t skipped = kDefaultSkip;
+    // One node only: there all 384 real scores are in one buffer.
+    c.learn = c.enabled && world_size == 1 && is_one(learn);
+    uint64_t skipped = c.learn ? 0ULL : kDefaultSkip;
     if (skip != nullptr) (void)parse_layer_list(skip, skipped); // "" = skip none
     c.layers     = ((1ULL << (kLastLayer + 1)) - 1ULL) & ~skipped;
+    if (c.layers == 0ULL) c.learn = false;
     if (c.by_misses && c.layers == 0ULL) c.enabled = c.by_misses = false; // no router may guess: past requests do it all
     c.two_layers = reach != nullptr && reach[0] == '2' && reach[1] == '\0';
     c.whole      = (w2 != nullptr && w2[0] != '\0') ? w2[0] == '1' && w2[1] == '\0' : world_size == 1;
@@ -157,7 +161,6 @@ inline Config resolve_config(int world_size, const char* on, const char* k, cons
     }
     // No layer guesses: no small gates to allocate. GuessSwitch was measured with them.
     c.gate4 = c.enabled && c.layers != 0ULL && ((gate4 != nullptr && gate4[0] != '\0') ? is_one(gate4) : c.by_misses);
-    c.learn = c.enabled && world_size == 1 && is_one(learn); // one node: all 384 real scores are in one buffer
     return c;
 }
 
@@ -173,12 +176,13 @@ inline bool doorbell_first_from(int world_size, const char* v) noexcept {
            ((v != nullptr && v[0] != '\0') ? std::atoi(v) != 0 : world_size == 1);
 }
 
-inline Config config_from_env(int world_size) noexcept {
+// `all_scores` = the real router leaves the scores of all experts, not only of those that can win.
+inline Config config_from_env(int world_size, bool all_scores = true) noexcept {
     return resolve_config(world_size, std::getenv("DS41_OFFLOAD_ROUTER_PRED"),
                           std::getenv("DS41_OFFLOAD_ROUTER_PRED_K"), std::getenv("DS41_OFFLOAD_ROUTER_PRED_SKIP"),
                           std::getenv("DS41_OFFLOAD_ROUTER_PRED_REACH"), std::getenv("DS41_OFFLOAD_ROUTER_PRED_W2"),
                           std::getenv("DS41_OFFLOAD_ROUTER_PRED_FIRST"), std::getenv("DS41_OFFLOAD_ROUTER_PRED_GATE4"),
-                          std::getenv("DS41_OFFLOAD_ROUTER_PRED_LEARN"));
+                          all_scores ? std::getenv("DS41_OFFLOAD_ROUTER_PRED_LEARN") : "0");
 }
 
 // ---------------------------------------------------------------------------

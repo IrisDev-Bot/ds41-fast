@@ -593,7 +593,7 @@ void test_config() {
     }
     for (const int w : {3, 4}) CHECK(start(w, "1", nullptr).start == rp::Start::Beside && start(w, "1", "1").start == rp::Start::Beside && start(w, "1", "2").start == rp::Start::Beside);
 
-    // DS41_OFFLOAD_ROUTER_PRED_GATE4 and _LEARN: exactly "1", never without the guess, and nothing else moves.
+    // DS41_OFFLOAD_ROUTER_PRED_GATE4 and _LEARN: exactly "1", never without the guess. With _LEARN all layers may guess.
     CHECK(!w1.gate4 && !w1.learn && w1.one_kernel() && !start(1, "1", "0").one_kernel() && w1.extra_bytes() == 0ULL && w1.gate4_layers() == 35u);
     const auto small = [](int w, const char* on, const char* gate4, const char* learn, const char* skip = nullptr) {
         return rp::resolve_config(w, on, nullptr, skip, nullptr, nullptr, nullptr, gate4, learn);
@@ -602,10 +602,26 @@ void test_config() {
     for (const int w : {1, 2, 3, 4}) {
         const rp::Config a = rp::resolve_config(w, "1", nullptr, nullptr), g = small(w, "1", "1", nullptr), l = small(w, "1", nullptr, "1");
         CHECK(g.gate4 == (w <= 2) && !g.learn && l.learn == (w == 1) && !l.gate4 && g.one_kernel() == g.gate4 && l.one_kernel() == (w == 1));
-        for (const rp::Config& c : {g, l}) CHECK(c.layers == a.layers && c.max_candidates == a.max_candidates && c.whole == a.whole && c.start == a.start);
+        CHECK(g.layers == a.layers && (w == 1 || l.layers == a.layers));
+        for (const rp::Config& c : {g, l}) CHECK(c.max_candidates == a.max_candidates && c.whole == a.whole && c.start == a.start);
         CHECK(!small(w, "0", "1", "1").gate4 && !small(w, "0", "1", "1").learn);
     }
-    CHECK(small(1, "1", "1", "1").extra_bytes() == 35u * 1105920u + sizeof(rp::Correction));
+    CHECK(small(1, "1", "1", "1").extra_bytes() == 39u * 1105920u + sizeof(rp::Correction));
+    CHECK(small(1, "1", "1", "0").extra_bytes() == 35u * 1105920u);
+    const auto corrected = small(1, "1", nullptr, "1");
+    CHECK(corrected.learn && corrected.extra_bytes() == sizeof(rp::Correction) && sizeof(rp::Correction) < 128u * 1024u);
+    const auto far_corrected = rp::resolve_config(1, nullptr, nullptr, nullptr, "2", "1", nullptr, nullptr, "1");
+    for (int l = -1; l <= ds41::kNumLayers; ++l) {
+        CHECK(corrected.predicts(l, 1) == (l >= 0 && l < ds41::kNumLayers - 1));
+        CHECK(far_corrected.predicts_second(l, 16) == (l >= 0 && l < ds41::kNumLayers - 2));
+    }
+    CHECK(small(1, "1", nullptr, "1", "0-1,15-16").layers == w1.layers);
+    CHECK(small(1, "1", nullptr, "1", "5-3").layers == corrected.layers);
+    CHECK(small(1, "1", "1", "1", "0-38").extra_bytes() == 0u);
+    ::setenv("DS41_OFFLOAD_ROUTER_PRED_LEARN", "1", 1);
+    CHECK(rp::config_from_env(1).learn && rp::config_from_env(1).layers == corrected.layers);
+    CHECK(!rp::config_from_env(1, false).learn && rp::config_from_env(1, false).layers == w1.layers);
+    ::unsetenv("DS41_OFFLOAD_ROUTER_PRED_LEARN");
     const rp::Config every = small(1, "1", "1", nullptr, "");
     CHECK(every.gate4_layers() == 39u && every.gate4_index(1) == 0u && every.gate4_index(39) == 38u);
     for (const int w : {1, 2}) { // without a layer that guesses there is nothing to allocate

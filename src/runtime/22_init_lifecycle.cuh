@@ -2827,8 +2827,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     // Next-layer read-ahead. Its slots and small gates are not part of the plan above, so the resident caps are the same with
     // it on and off. If the RAM does not hold them as well, the offload runs without it.
     cold_shield_cfg_ = ds41::cold_shield::config_from_env(weights_->world_size());
-    tp2_router_pred_ = ds41::router_pred::config_from_env(weights_->world_size());
-    if (ds41::p20bd::env_cert_int8_router()) tp2_router_pred_.learn = false; // it leaves out scores that cannot win
+    tp2_router_pred_ = ds41::router_pred::config_from_env(weights_->world_size(), !ds41::p20bd::env_cert_int8_router());
     offload_doorbell_first_ = ds41::router_pred::doorbell_first_from(
         weights_->world_size(), std::getenv("DS41_OFFLOAD_DOORBELL_FIRST"));
     auto read_ahead  = tp2_stage_a::plan_read_ahead(

@@ -197,12 +197,13 @@ static void test_small_gate_and_correction() {
     std::memset(static_cast<void*>(db), 0, sizeof(*db));
 
     uint64_t seq = 500u, key = 1u;
-    int hints = 0, corrected = 0;
+    int hints = 0, corrected = 0, ways[8] = {};
     double worst = 0.0;
     std::vector<double> z(size_t(rp::kMaxRows) * E);
     for (int pass = 0; pass < kPasses; ++pass) {
         const int  M       = 1 + int(rng() % uint32_t(rp::kMaxRows));
-        const bool learn   = pass % 8 != 7, gate4 = pass % 3 != 0, fused = pass % 3 == 1;
+        const bool learn   = rng() % 8u != 0u, gate4 = pass % 4 == 0, fused = pass % 2 == 1; // the full gate in one kernel is the default
+        ways[(learn ? 4 : 0) + (gate4 ? 2 : 0) + (fused ? 1 : 0)] += 1;
         const bool fixed   = learn && pass % 5 == 0;
         if (rng() % 6u == 0u) ++key;
         const uint64_t k = rng() % 7u == 0u ? 0u : key;
@@ -277,6 +278,7 @@ static void test_small_gate_and_correction() {
         }
     }
     CHECK(hints > kPasses && corrected > kPasses / 4 && db->fault == 0u);
+    CHECK(ways[4] > 20 && ways[5] > 60 && ways[6] > 20 && ways[0] > 0 && ways[1] > 0 && ways[2] > 0); // with and without the correction
     CU(cudaStreamDestroy(st));
     for (const void* p : {(const void*)d_gate, (const void*)d_norm, (const void*)d_bias, (const void*)d_offset, (const void*)d_small,
                           (const void*)d_state, (const void*)d_x, (const void*)d_raw, (const void*)d_real, (const void*)d_hot,
@@ -292,12 +294,17 @@ static void time_guesses() {
     __nv_bfloat16 *x, *gate;
     uint8_t *small, *zero;
     float* raw;
+    uint64_t* seq; // [kLayers] following requests, so each guess is corrected and corrects the one before. Behind them the key
     Tp2DoorbellAbi* db;
     CU(cudaMalloc(&x, size_t(rp::kMaxRows) * H * 2));
     CU(cudaMalloc(&gate, size_t(kLayers) * E * H * 2)); // more than the caches hold
     CU(cudaMalloc(&small, size_t(kLayers) * ds41::guess_gate::kLayerBytes));
     CU(cudaMalloc(&zero, sizeof(rp::Correction) + 65536u));
     CU(cudaMalloc(&raw, rp::raw_bytes(true)));
+    CU(cudaMalloc(&seq, (kLayers + 1) * 8));
+    uint64_t numbers[kLayers + 1];
+    for (int l = 0; l <= kLayers; ++l) numbers[l] = 1u + uint64_t(l);
+    CU(cudaMemcpy(seq, numbers, sizeof(numbers), cudaMemcpyHostToDevice));
     CU(cudaMemset(x, 0, size_t(rp::kMaxRows) * H * 2));
     CU(cudaMemset(gate, 0, size_t(kLayers) * E * H * 2));
     CU(cudaMemset(small, 0, size_t(kLayers) * ds41::guess_gate::kLayerBytes));
@@ -310,22 +317,25 @@ static void time_guesses() {
     CU(cudaStreamCreate(&st));
     CU(cudaEventCreate(&a));
     CU(cudaEventCreate(&b));
+    std::vector<rp::Correction> state(1);
     for (const int M : {1, 4, 6, 8, 16}) {
-        float us[4] = {};
-        for (int way = 0; way < 4; ++way) { // full + pick, full fused, small, small with the correction
+        float us[5] = {};
+        for (int way = 0; way < 5; ++way) { // full + pick, full fused, small, small with the correction, full fused with the correction
+            CU(cudaMemset(zero + 65536u, 0, sizeof(rp::Correction)));
             std::vector<float> t;
             for (int r = 0; r < 12; ++r) {
                 CU(cudaEventRecord(a, st));
                 for (int l = 0; l < kLayers; ++l) {
                     rp::Extras extras{};
-                    if (way >= 2) extras.gate4 = small + size_t(l) * ds41::guess_gate::kLayerBytes;
-                    if (way == 3) {
+                    if (way == 2 || way == 3) extras.gate4 = small + size_t(l) * ds41::guess_gate::kLayerBytes;
+                    if (way >= 3) {
                         extras.correction  = reinterpret_cast<rp::Correction*>(zero + 65536u);
                         extras.real_scores = reinterpret_cast<const float*>(zero);
+                        extras.run_key     = seq + kLayers;
                     }
                     CU(rp::launch_nvme_predict_next_layer_cold(
                         x, gate + size_t(l) * E * H, zero, ds41::pack::DTYPE_F32, reinterpret_cast<const uint8_t* const*>(zero),
-                        reinterpret_cast<const uint64_t*>(zero), db, raw, 1 + l, M, I, 5u, st, nullptr, false, way == 1, extras));
+                        seq + l, db, raw, 1 + l, M, I, 5u, st, nullptr, false, way == 1 || way == 4, extras));
                 }
                 CU(cudaEventRecord(b, st));
                 CU(cudaEventSynchronize(b));
@@ -335,14 +345,17 @@ static void time_guesses() {
             }
             std::sort(t.begin(), t.end());
             us[way] = t[t.size() / 2];
+            CU(cudaMemcpy(state.data(), zero + 65536u, sizeof(rp::Correction), cudaMemcpyDeviceToHost));
+            const uint64_t key = way >= 3 ? numbers[kLayers] : 0u; // did it correct?
+            CHECK(state[0].error_key[1] == key && state[0].error_key[kLayers - 1] == key);
         }
-        std::printf("TIME %2d rows, us per guess: full gate + pick %.2f, in one kernel %.2f, 4 bits %.2f, 4 bits + correction %.2f\n",
-                    M, us[0], us[1], us[2], us[3]);
+        std::printf("TIME %2d rows, us per guess: full gate + pick %.2f, in one kernel %.2f, with the correction %.2f, 4 bits %.2f, with the correction %.2f\n",
+                    M, us[0], us[1], us[4], us[2], us[3]);
     }
     CU(cudaEventDestroy(a));
     CU(cudaEventDestroy(b));
     CU(cudaStreamDestroy(st));
-    for (void* p : {(void*)x, (void*)gate, (void*)small, (void*)zero, (void*)raw}) CU(cudaFree(p));
+    for (void* p : {(void*)x, (void*)gate, (void*)small, (void*)zero, (void*)raw, (void*)seq}) CU(cudaFree(p));
     CU(cudaFreeHost(db));
 }
 
@@ -384,7 +397,27 @@ int main() {
     cudaStream_t st;
     CU(cudaStreamCreate(&st));
 
-    int only_second = 0, only_next = 0, both = 0, none = 0, filled = 0;
+    // In half of the trials both guesses get the state of the correction. Only the one for the next layer may use and change it.
+    rp::Correction* d_state;
+    float*          d_real;
+    uint64_t*       d_key;
+    float*          d_plain; // scores of the second guess without the correction
+    Tp2DoorbellAbi* other;
+    const uint64_t  key = 5u;
+    auto            state = std::make_unique<rp::Correction>(), after = std::make_unique<rp::Correction>();
+    std::vector<float> real(size_t(rp::kMaxRows) * E);
+    for (auto& v : real) v = rp::score_of(gauss(rng));
+    CU(cudaMalloc(&d_state, sizeof(*d_state)));
+    CU(cudaMalloc(&d_real, real.size() * 4));
+    CU(cudaMalloc(&d_key, 8));
+    CU(cudaMalloc(&d_plain, rp::raw_bytes(true)));
+    CU(cudaMemset(d_plain, 0, rp::raw_bytes(true)));
+    CU(cudaHostAlloc(&other, sizeof(*other), cudaHostAllocMapped));
+    std::memset(static_cast<void*>(other), 0, sizeof(*other));
+    CU(cudaMemcpy(d_real, real.data(), real.size() * 4, cudaMemcpyHostToDevice));
+    CU(cudaMemcpy(d_key, &key, 8, cudaMemcpyHostToDevice));
+
+    int only_second = 0, only_next = 0, both = 0, none = 0, filled = 0, learned = 0, changed = 0;
     uint64_t seq = 100u, line = 0u;
     for (int trial = 0; trial < 1500; ++trial) {
         const int      M = 1 + trial % rp::kMaxRows;
@@ -410,15 +443,44 @@ int main() {
         CU(cudaMemcpy(d_seq, &seq, 8, cudaMemcpyHostToDevice));
         CU(cudaMemcpy(d_shield, &shield, sizeof(shield), cudaMemcpyHostToDevice));
 
+        rp::Extras extras{};
+        if ((trial / (2 * rp::kMaxRows)) % 2 == 1) { // every row count, both ways to start
+            ++learned;
+            for (int l = kL; l <= kL + 2; ++l) {
+                for (int e = 0; e < E; ++e) state->error[l][e] = 0.3f * gauss(rng), state->guessed[l][e] = gauss(rng);
+                state->error_key[l]   = key;
+                state->guessed_seq[l] = seq - 1u; // both guesses would find something to learn
+            }
+            CU(cudaMemcpy(d_state, state.get(), sizeof(*state), cudaMemcpyHostToDevice));
+            extras.correction  = d_state;
+            extras.real_scores = d_real;
+            extras.run_key     = d_key;
+        }
+
         rp::Prediction guess[2]{};
         for (int l = 0; l < 2; ++l) {
             const uint64_t before = db->prefetch_seq;
             CU(rp::launch_nvme_predict_next_layer_cold(d_x, d_gate + size_t(l) * E * H, d_bias + size_t(l) * E,
                                                        ds41::pack::DTYPE_F32, d_hot + size_t(l) * E, d_seq, db, d_raw,
-                                                       kL + 1 + l, M, I, K, st, d_shield, /*second=*/l == 1, fused));
+                                                       kL + 1 + l, M, I, K, st, d_shield, /*second=*/l == 1, fused, extras));
             CU(cudaStreamSynchronize(st));
+            if (extras.correction != nullptr) {
+                CU(cudaMemcpy(after.get(), d_state, sizeof(*after), cudaMemcpyDeviceToHost));
+                const bool same = std::memcmp(after.get(), state.get(), sizeof(*after)) == 0;
+                CHECK(same == (l == 1));
+                changed += !same;
+                *state = *after;
+            }
             std::vector<float> raw(size_t(M) * E);
             CU(cudaMemcpy(raw.data(), d_raw, raw.size() * 4, cudaMemcpyDeviceToHost));
+            if (l == 1 && extras.correction != nullptr) {
+                CU(rp::launch_nvme_predict_next_layer_cold(d_x, d_gate + size_t(E) * H, d_bias + E, ds41::pack::DTYPE_F32, d_hot + E, d_seq, other,
+                                                           d_plain, kL + 2, M, I, K, st, d_shield, /*second=*/true, fused));
+                CU(cudaStreamSynchronize(st));
+                std::vector<float> plain(raw.size());
+                CU(cudaMemcpy(plain.data(), d_plain, plain.size() * 4, cudaMemcpyDeviceToHost));
+                CHECK(std::memcmp(plain.data(), raw.data(), raw.size() * 4) == 0);
+            }
             uint32_t arrived = 1u;
             CU(cudaMemcpy(&arrived, d_raw + size_t(rp::kMaxRows) * E, 4, cudaMemcpyDeviceToHost));
             CHECK(arrived == 0u);
@@ -446,7 +508,7 @@ int main() {
         filled += a && b && guess[0].count < K;
     }
     CHECK(only_second > 20 && only_next > 20 && both > 20 && none > 20 && filled > 20);
-    CHECK(db->fault == 0u);
+    CHECK(db->fault == 0u && learned > 500 && changed == learned);
     std::printf("PASS test_offload_router_pred_gpu: both %d (%d share a hint), next only %d, second only %d, none %d\n",
                 both, filled, only_next, only_second, none);
     return 0;
