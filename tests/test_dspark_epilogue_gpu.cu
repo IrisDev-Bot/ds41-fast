@@ -546,7 +546,7 @@ static void run_test_17f1(ColdL2Scrubber& sc) {
                     d_pre_mix, d_hc_post, d_hc_comb, M_mhc, H4, stream);
             }
         });
-        std::printf("  B=%2d (M=%2d) | 0-ULP PASS (all 8 modes + Graph) | 6x Epilogue: %.1f->%.1f us | 6x mHC hidden behind AR: %.1f us | Total part 1 save: %.1f us\n",
+        std::printf("  B=%2d (M=%2d) | all 8 modes + Graph compared | 6x Epilogue: %.1f->%.1f us | 6x mHC hidden behind AR: %.1f us | Total part 1 save: %.1f us\n",
                     B, M, base_ep_us, p17_ep_us, mhc_6x_us, (base_ep_us - p17_ep_us) + mhc_6x_us);
     }
 
@@ -717,7 +717,7 @@ static void run_test_17f2(ColdL2Scrubber& sc) {
             ds41::dspark_p17f::dspark_main_norm_quant_5120_kernel<><<<cb, 256, 0, stream>>>(
                 d_x_in, d_w, ds41::pack::DTYPE_BF16, d_fp8_p17, d_sc_p17, cb, EPS);
         });
-        std::printf("  cnt=%3d -> C_pad=%3d | 0-ULP PASS (fp8=0 sc=0 kv_pool=0) | main_norm+quant: %.1f -> %.1f us\n",
+        std::printf("  cnt=%3d -> C_pad=%3d | fp8, sc and kv_pool compared | main_norm+quant: %.1f -> %.1f us\n",
                     cnt, cb, unfused_us, fused_us);
     }
 
@@ -851,7 +851,11 @@ static void run_test_17f3(ColdL2Scrubber& sc) {
                         std::memcpy(&u1, &h1[i].v[k], 4);
                         if (u0 != u1 || h0[i].id[k] != h1[i].id[k]) ++topk_diffs;
                     }
-                    max_lse = std::max(max_lse, std::fabs(h0[i].res_lse - h1[i].res_lse));
+                    if (std::memcmp(&h0[i].res_lse, &h1[i].res_lse, 4) != 0) {
+                        const float d = std::fabs(h0[i].res_lse - h1[i].res_lse);
+                        max_lse = std::isfinite(d) ? std::max(max_lse, d) : INFINITY;
+                    }
+                    if (std::isnan(h1[i].res_lse)) max_lse = INFINITY;
                 }
                 std::vector<ds41::gumbel_top8::DsparkTop8Out> o0(B), o1(B);
                 CUDA_CHECK(cudaMemcpy(o0.data(), d_out0 + j * B, B * sizeof(o0[0]), cudaMemcpyDeviceToHost));

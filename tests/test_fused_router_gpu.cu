@@ -50,7 +50,7 @@ int main() {
             std::fprintf(stderr, "  [FAIL] cert_int8 M=%d V=32320 T=1.0: %s\n", M, err.c_str());
             ++failures;
         } else {
-            std::printf("  [PASS] cert_int8 M=%2d V=32320 (T=0/1/mix): 0 bit diffs! | cert_int8=%.3f ms vs BF16=%.3f ms (saved %.3f ms, %.2fx)\n",
+            std::printf("  [PASS] cert_int8 M=%2d V=32320 (T=1): 0 bit diffs! | cert_int8=%.3f ms vs BF16=%.3f ms (saved %.3f ms, %.2fx)\n",
                         M, cert_ms, bf16_ms, bf16_ms - cert_ms, bf16_ms / (cert_ms > 1e-6 ? cert_ms : 1e-6));
         }
     }
