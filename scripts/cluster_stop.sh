@@ -118,10 +118,10 @@ unlink_if_unchanged() {
 
 signal_wait() {
   local end
-  checked_proc "$1" "$2" "$3" || return 0
-  if ! kill -s "$4" "$1" 2>/dev/null; then checked_proc "$1" "$2" "$3" || return 0; return 2; fi
+  same_proc "$1" "$2" "$3" || return 0
+  if ! kill -s "$4" "$1" 2>/dev/null; then same_proc "$1" "$2" "$3" || return 0; return 2; fi
   end=$((SECONDS + $5))
-  while checked_proc "$1" "$2" "$3"; do
+  while same_proc "$1" "$2" "$3"; do
     [ "$SECONDS" -lt "$end" ] || return 1
     sleep 0.2
   done
@@ -140,7 +140,7 @@ stop_one() {
     echo "$HOST_S: rank $RANK $what belongs to gen=${orig_gen:-legacy} (expected $EXPECT_GEN); left untouched"
     return 0
   fi
-  if ! checked_proc "$orig_pid" "$orig_start" "$orig_tag"; then
+  if ! same_proc "$orig_pid" "$orig_start" "$orig_tag"; then
     unlink_if_unchanged "$f" "$orig_pid" "$orig_start" "$orig_gen" "$orig_tag" || true
     echo "$HOST_S: rank $RANK $what (pid $orig_pid gen=${orig_gen:-legacy}) already exited; removed stale pid file"
     return 0
@@ -165,9 +165,10 @@ stop_one() {
   return 1
 }
 
-# Keep the watchdog while the server is alive or we cannot tell.
-stop_one "$PID_FILE" ds41-serve "$STOP_TIMEOUT" || exit 1
-stop_one "$WD_FILE" watchdog "$STOP_TIMEOUT"
+rc=0
+stop_one "$WD_FILE" watchdog "$STOP_TIMEOUT" || rc=1
+stop_one "$PID_FILE" ds41-serve "$STOP_TIMEOUT" || rc=1
+exit "$rc"
 '
 
 pids=()

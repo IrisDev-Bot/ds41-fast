@@ -741,7 +741,7 @@ pid_state() {
   case "$rc" in
     1) PSTATE=none ;;
     2) PSTATE=invalid ;;
-    *) if checked_proc "$PF_PID" "$PF_START" "$PF_TAG"; then PSTATE=running; else PSTATE=stale; fi ;;
+    *) if same_proc "$PF_PID" "$PF_START" "$PF_TAG"; then PSTATE=running; else PSTATE=stale; fi ;;
   esac
 }
 '
