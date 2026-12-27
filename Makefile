@@ -2707,6 +2707,15 @@ $(BUILD)/test_tp3_sharded_reads_gpu: tests/test_tp3_sharded_reads_gpu.cu $(LIB_C
 test-tp3-width-gpu: $(TP3_WIDTH_GPU) $(BUILD)/test_tp3_sharded_reads_gpu
 	set -e; for t in $^; do ./$$t; done
 
+# Kernels against a reference, bit for bit, on one GB10. No network and no model pack.
+KERNEL_PARITY_GPU := $(addprefix $(BUILD)/,test_asym_bayes_gpu test_block_verify_gpu test_direct_mr_cdfp16_gpu test_direct_mr_lpt_gpu test_expert_tile_order_gpu test_kv_pair_carry_gpu test_moe_tma_gpu test_res16_recurrent_gpu test_tma_gemm_gpu)
+.PHONY: test-kernel-parity-gpu
+$(KERNEL_PARITY_GPU): $(BUILD)/%_gpu: tests/%_gpu.cu src/gpu_direct_ring.cpp $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) $< src/gpu_direct_ring.cpp -lcublasLt -lcublas -libverbs -lcuda -lpthread -ldl -o $@
+
+test-kernel-parity-gpu: $(KERNEL_PARITY_GPU)
+	set -e; for t in $^; do ./$$t; done
+
 # Three ranks: `wo_b` cut by rows instead of columns, on one GB10. Prints PASS, PARTLY or STOP against 10 us
 # per layer, runs for a few seconds. WOB_ROWS_ARGS="--wait-us 7 --reps 200 --rows 1,5,8"
 .PHONY: bench-tp3-wob-rowslices-gpu
