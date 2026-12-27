@@ -26,6 +26,7 @@ Both versions ran in turn on the same Sparks, with default settings and the GPU 
 - Update `ds41-serve` and `libds41_fast.so` together on all Sparks. v0.20.0 refuses older files (startup protocol 22 → **25**, C interface 3 → **4**).
 - **With sparknet**, as on a ring of four Sparks: remove `SPARKNET_ROCE_QP_TIMEOUT=10` from your `cluster.conf` ([why](docs/running.md#two-to-four-sparks-set-a-longer-network-limit)).
 - **Chat streams send the token counts only on request**, as OpenAI does. If your program reads `usage` from a stream, let it send `"stream_options": {"include_usage": true}`.
+- **Chat answers keep their spaces and new lines at both ends.** The generated tokens are the same. If your program compares whole answers, let it trim them.
 - **With `DS41_JSON_SCHEMA=1`:** a schema can no longer continue a text (`"wo_eos": true`) or answer a `task`. Such requests get HTTP `400`; before, the JSON could be broken.
 - Programs that use the C interface with grammars: [what changes](docs/tuning.md#ds41_json_schema).
 
@@ -65,7 +66,7 @@ Each change was measured alone, so do not add them up. All are on by default. [T
 ### Fixed (v0.20.0)
 
 - **Spaces and new lines at both ends of an answer** arrive now. Before, the server cut them, so pasted code lost the indentation of its first line.
-- **Many large requests with new pictures at once:** waiting requests no longer keep a second copy of their pictures and have a common memory limit. Above it a request gets HTTP 503 or 529 and can be sent again. Before, 80 requests with 15&nbsp;MiB each could take more than 4&nbsp;GiB on the first Spark.
+- **Many large requests with new pictures at once:** a request that waits for the picture decoder no longer keeps the decoded file of that picture, and such requests have a common memory limit. Above it a request gets HTTP 503 or 529 and can be sent again. Before, 80 of them with 15&nbsp;MiB each could take more than 4&nbsp;GiB on the first Spark. Requests that are still arriving do not count yet.
 - **Two to four Sparks, a short pause of the network** could stop the engine. The network card now keeps trying several times longer. Since v0.6.0.
 - **Three Sparks, long pauses with `DS41_PEERS` on Wi-Fi:** running chats no longer wait for that network when a conversation leaves the memory, the context memory grows or a picture is shared. With four long prompts 7 of 8 rounds had a pause above 1.6&nbsp;s, now none ([table](docs/tp3.md#control-traffic-over-the-cables)).
 - **Three and four Sparks, a long prompt that never started:** from about 17,000 tokens on (25,000 on three) it could wait without end while short prompts kept coming next to running answers. Now at most three rounds of short prompts go first. In v0.12.0 to v0.19.0, on three Sparks since v0.16.0.

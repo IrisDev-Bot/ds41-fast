@@ -531,7 +531,7 @@ impl Conversation<'_> {
                 "input_image" => return Err(unsupported(&path, "Images are only supported in user messages and tool outputs")),
                 kind => return Err(unsupported(&path, &format!("Content type '{kind}' is not supported"))),
             }
-            self.preparing.holds(blocks[i].bytes());
+            self.preparing.holds(blocks[i].bytes() - 2 * size_of::<ContentBlock>()); // its place counts already
         }
         Ok(blocks)
     }
