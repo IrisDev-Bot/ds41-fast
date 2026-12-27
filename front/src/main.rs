@@ -8250,6 +8250,14 @@ fn handle_http_with_backend<B: EngineBackend>(
             let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
             handle_anthropic_count_tokens(tokenizer, body, backend.vision_enabled())
         }
+        (_, path) if path == "/v1/messages" || path.starts_with("/v1/messages/") => http_json_error(
+            "404 Not Found",
+            r#"{"type":"error","error":{"type":"not_found_error","message":"Unknown API route"}}"#,
+        ),
+        (_, path) if path == "/v1" || path.starts_with("/v1/") => http_json_error(
+            "404 Not Found",
+            r#"{"error":{"type":"invalid_request_error","message":"Unknown API route","param":null,"code":"not_found"}}"#,
+        ),
         _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found".to_string(),
     }
 }
@@ -9321,6 +9329,31 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             let err = submit_chat(&engine, &root, &mut params, vec![0; 32], Vec::new(), ffi::Ds41SubmitOpts::default()).err().unwrap();
             assert!(err.contains("context_length_exceeded"));
         }
+    }
+
+    #[test]
+    fn missing_api_routes_have_json_errors() {
+        let eng = ffi::LoadedEngine::load(default_lib_path(), 1).unwrap();
+        let get = |path| handle_http_with_tokenizer(
+            &eng, default_fallback_tokenizer(), &format!("GET {path} HTTP/1.1\r\n\r\n"),
+        );
+        for path in ["/v1/chat/bad?private", "/v1/messages", "/v1/messages/bad", "/v1/messages2"] {
+            let r = get(path);
+            assert!(r.starts_with("HTTP/1.1 404 Not Found\r\nContent-Type: application/json"), "{r}");
+            assert!(!r.contains("private"));
+            let body = parse_json(r.split_once("\r\n\r\n").unwrap().1).unwrap();
+            let e = body.get("error").unwrap();
+            assert!(e.get("message").unwrap().as_str().is_some());
+            if matches!(path, "/v1/messages" | "/v1/messages/bad") {
+                assert_eq!(body.get("type").unwrap().as_str(), Some("error"));
+                assert_eq!(e.get("type").unwrap().as_str(), Some("not_found_error"));
+            } else {
+                assert_eq!(e.get("type").unwrap().as_str(), Some("invalid_request_error"));
+                assert_eq!(e.get("code").unwrap().as_str(), Some("not_found"));
+            }
+        }
+        assert!(get("/v1/models").starts_with("HTTP/1.1 200 "));
+        assert!(get("/v10/bad").ends_with("\r\n\r\nNot Found"));
     }
 
     #[test]
