@@ -2162,12 +2162,12 @@ struct DriverAlive {
 impl Drop for DriverAlive {
     fn drop(&mut self) {
         let mut guard = self.queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
+        self.queued_submits.store(0, Ordering::Relaxed);
         if guard.shutdown {
             return;
         }
         self.faulted.store(true, Ordering::Release);
         guard.faulted_rc.get_or_insert(ffi::DS41_ERR_INTERNAL);
-        self.queued_submits.store(0, Ordering::Relaxed);
         let left = (std::mem::take(&mut guard.submits), std::mem::take(&mut guard.prompt_logprobs), std::mem::take(&mut guard.encodes));
         drop(guard);
         drop(left); // the other ends of their channels see that no answer comes
@@ -2791,8 +2791,8 @@ impl EngineDriver {
                 return Ok((tok_rx, reserve, SubmitReply::failed(frc, &mut job)));
             }
             guard.submits.push_back(job);
-            self.queued_submits
-                .store(guard.submits.len() as u64, Ordering::Relaxed);
+            // The driver can be holding more submits while it scores a prompt.
+            self.queued_submits.fetch_add(1, Ordering::Relaxed);
             queue.pending.store(true, Ordering::Release);
             queue.wake.notify_one();
         }
@@ -3207,7 +3207,6 @@ fn driver_loop(
             #[cfg(test)]
             assert!(!queue.panic.load(Ordering::Acquire), "asked for by a test");
             queue.pending.store(false, Ordering::Release);
-            queued_submits.store(0, Ordering::Relaxed);
             // Preserve `guard.shutdown` and `guard.faulted_rc` so late callers never block after shutdown or fault.
             DriverInbox {
                 submits: std::mem::take(&mut guard.submits),
@@ -3419,6 +3418,9 @@ fn driver_loop(
         }
         let mut submit_terminal_cleanup: Option<(Vec<u64>, Vec<u64>)> = None;
         for mut job in pending_submits {
+            if faulted_rc.is_none() { // a terminal fault already cleared the count
+                queued_submits.fetch_sub(1, Ordering::Relaxed);
+            }
             if job.cancelled.load(Ordering::SeqCst) {
                 let reply = SubmitReply::failed(ffi::DS41_ERR_CANCELLED, &mut job);
                 let _ = job.reply_rc.send(reply);
@@ -12341,9 +12343,18 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             });
             gone.store(true, Ordering::Release);
             wait_for("the second scoring runs", || engine.mock_scorings() == 2);
+            let metrics = || handle_http_with_driver(&driver, default_fallback_tokenizer(), "GET /metrics HTTP/1.1\r\n\r\n");
+            let held = metrics();
+            let later = s.spawn(|| driver.submit_once(&short_req(3, 3), vec![0, 43], Vec::new(), ffi::Ds41SubmitOpts::default(), None).2);
+            wait_for("another submit waits", || driver.inbox.inbox.lock().unwrap().submits.len() == 1);
+            let both = metrics();
             assert!(stops_at_once(&driver, &engine), "the stop waited for the whole prompt");
             assert_eq!(first.join().unwrap().err(), Some(GenerationError::Disconnected));
             assert_eq!(second.join().unwrap().err(), Some(GenerationError::EngineError(ffi::DS41_ERR_CANCELLED)));
+            assert!(held.contains("ds41_queue_depth 1\n"), "missed the submit held by the driver");
+            assert!(both.contains("ds41_queue_depth 2\n"), "lost a submit on the next arrival");
+            assert_eq!(later.join().unwrap().rc, ffi::DS41_ERR_INTERNAL);
+            assert_eq!(driver.queue_depth(), 0);
             // The driver's own answer brings the prompt back; the one that stands in for a lost answer does not.
             let answer = answer.join().unwrap();
             assert_eq!((answer.rc, answer.prompt_ids), (ffi::DS41_ERR_INTERNAL, vec![0, 42]), "taken by the engine, or lost");
@@ -15287,6 +15298,7 @@ sys.stdout.buffer.write(out.tobytes())
         {
             let mut g = driver.inbox.inbox.lock().unwrap();
             g.cancels.push_back(first_id);
+            driver.queued_submits.fetch_add(1, Ordering::Relaxed);
             g.submits.push_back(SubmitJob {
                 params: clone_req_params(&params),
                 prompt_ids: vec![0, 5, 6, 7],
