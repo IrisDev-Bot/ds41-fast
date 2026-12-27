@@ -39,7 +39,7 @@ This guide builds the CUDA library and Rust frontend once, packs the model, and 
 
 **No repacking is needed.** Keep your existing packs and Engram tables. Only `ds41-serve` and `libds41_fast.so` change.
 
-**v0.20.1 has startup protocol revision 27.** Upgrade all ranks together: the launcher checks binary hashes across all nodes, and a cluster that mixes v0.20.1 with an older version refuses to start.
+**v0.20.2 has startup protocol revision 27, as v0.20.1.** Upgrade all ranks together: the launcher checks binary hashes across all nodes.
 
 **Always update both files together, on every node.** Since v0.20.0 the server and the library refuse to run with one of v0.19.0 or older. Two versions with the same number of the C interface, such as v0.18.0 and v0.19.0, can start together, and nothing says that they do not match. The launcher only compares each file across the nodes.
 
@@ -58,9 +58,9 @@ scripts/cluster_start.sh --config cluster.conf
 
 Native Vision (on by default since v0.10.1) binds the 266 vision tensors zero-copy from the `rank0.ds41` you already have; no repacking is needed. When upgrading from v0.10.0 to v0.10.1, update the launcher and `ds41-serve` together on all nodes (`libds41_fast.so` is unchanged).
 
-### Upgrading to v0.20.1
+### Upgrading to v0.20.1 and v0.20.2
 
-From v0.20.0: replace `libds41_fast.so` on all Sparks and update `scripts/`. `ds41-serve` is the same file as in v0.20.0. Settings and packs stay as they are. From an older version, follow the steps below too.
+From v0.20.0 or v0.20.1: replace `libds41_fast.so` on all Sparks and update `scripts/`. `ds41-serve` is the same file as in v0.20.0. Settings and packs stay as they are. From an older version, follow the steps below too.
 
 ### Upgrading to v0.20.0
 

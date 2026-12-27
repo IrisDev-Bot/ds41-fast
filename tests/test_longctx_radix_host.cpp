@@ -249,11 +249,11 @@ void check_projection() {
 // The short search uses three digits and no sort. Check the packed offsets and the
 // physical rows on both sides of page and graph boundaries, including a tie at 512.
 void check_short_search(std::mt19937& rng) {
-    for (const char* bad : {"", "4", "03", "1x", "-1", " 2"}) assert(!kv_search_mode(bad));
-    assert(!kv_search_mode(nullptr));
+    for (const char* bad : {"", "4", "03", "1x", "-1", " 2"}) assert(!kv_search_mode(bad, 4));
+    for (int world = 1; world <= 4; ++world) assert(kv_search_mode(nullptr, world) == (world == 4 ? 3u : 0u));
     for (unsigned mode = 0; mode <= 3; ++mode) {
         char setting[] = {char('0' + mode), 0};
-        assert(kv_search_mode(setting) == mode);
+        assert(kv_search_mode(setting, 3) == mode && kv_search_mode(setting, 4) == mode);
         for (int rows = 0; rows <= 12; ++rows) {
             for (int end : {-1, 0, 511, 512, 1024, 16382, 16383, 16384, 16385, kMaxCtx - 1}) {
                 assert(!kv_search_parts(mode, rows, end, true));

@@ -1,5 +1,29 @@
 # Changelog
 
+## v0.20.2 — 2026-12-27
+
+Faster answers on four Sparks. One, two and three Sparks run as with v0.20.1. The generated tokens are the same.
+
+| Four Sparks, v0.20.0 → v0.20.2 | tok/s |
+| :--- | ---: |
+| **`speedbench`, one stream** | |
+| All 30 prompts | 104.8 → **109.4** (+4.4%) |
+| Prose | 90.8 → **94.8** (+4.4%) |
+| Code | 116.4 → **121.7** (+4.5%) |
+| **`sparkDash`, several chats** | |
+| 4 chats together | 163.2 → **169.2** (+3.7%) |
+| 8 chats together | 212.9 → **228.0** (+7.1%) |
+
+Measured with v0.20.0 and these three settings, on a cable ring, with the GPU clock capped at 2,200&nbsp;MHz. On by default with four Sparks now:
+
+- **Sorted memory** ([`DS41_PAGE_KINDS`](docs/tuning.md#ds41_page_kinds)): the weights read faster. The start takes some seconds longer.
+- **Copied drafts** for edits, tools and structured text (`DS41_EDIT_COPY`).
+- **A shorter search** for old tokens (`DS41_KV_SEARCH_ASIDE`).
+
+`0` switches each of them off.
+
+**Upgrade:** replace `libds41_fast.so` on all Sparks and update `scripts/`. `ds41-serve`, packs and settings stay the same.
+
 ## v0.20.1 — 2026-12-27
 
 One fix for two, three and four Sparks. Everything else is as in v0.20.0.
