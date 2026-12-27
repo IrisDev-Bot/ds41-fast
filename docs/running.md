@@ -39,9 +39,9 @@ This guide builds the CUDA library and Rust frontend once, packs the model, and 
 
 **No repacking is needed.** Keep your existing packs and Engram tables. Only `ds41-serve` and `libds41_fast.so` change.
 
-**v0.20.0 has startup protocol revision 26.** Upgrade all ranks together: the launcher checks binary hashes across all nodes, and a cluster that mixes v0.20.0 with an older version refuses to start.
+**v0.20.1 has startup protocol revision 27.** Upgrade all ranks together: the launcher checks binary hashes across all nodes, and a cluster that mixes v0.20.1 with an older version refuses to start.
 
-**Always update both files together, on every node.** v0.20.0 refuses to run with the server or the library of an older version. Two versions with the same number of the C interface, such as v0.18.0 and v0.19.0, can start together, and nothing says that they do not match. The launcher only compares each file across the nodes.
+**Always update both files together, on every node.** Since v0.20.0 the server and the library refuse to run with one of v0.19.0 or older. Two versions with the same number of the C interface, such as v0.18.0 and v0.19.0, can start together, and nothing says that they do not match. The launcher only compares each file across the nodes.
 
 1. Stop the cluster: `scripts/cluster_stop.sh --config cluster.conf`
 2. Check out the new release and run the [build step](#1-build-on-gb10) on rank 0 (four Sparks in a ring: rebuild with `SPARKNET_DIR`, see the [ring guide](switchless-ring.md#build)).
@@ -57,6 +57,10 @@ scripts/cluster_start.sh --config cluster.conf
 **Launcher scripts:** update the whole `scripts/` directory. `cluster_4x_start.sh`, `cluster_4x_stop.sh`, `cluster_3x_start.sh` and `cluster_3x_stop.sh` still work and call `cluster_start.sh` and `cluster_stop.sh`. The first start after the update reads both Engram tables of each node once to check them ([`DS41_VERIFY_ENGRAM`](tuning.md#1-operational-settings-scriptsclusterconfexample)).
 
 Native Vision (on by default since v0.10.1) binds the 266 vision tensors zero-copy from the `rank0.ds41` you already have; no repacking is needed. When upgrading from v0.10.0 to v0.10.1, update the launcher and `ds41-serve` together on all nodes (`libds41_fast.so` is unchanged).
+
+### Upgrading to v0.20.1
+
+From v0.20.0: replace `libds41_fast.so` on all Sparks and update `scripts/`. `ds41-serve` is the same file as in v0.20.0. Settings and packs stay as they are. From an older version, follow the steps below too.
 
 ### Upgrading to v0.20.0
 
@@ -662,6 +666,12 @@ cargo run --manifest-path front/Cargo.toml -- --allow-scaffold \
 ```
 
 Use the mock only for frontend checks. It provides no model performance results.
+
+## Fixes in v0.20.1
+
+- **Two to four Sparks, a late command could stop the engine.** Commands for pictures and for the log probabilities of a prompt go over the network of `DS41_PEERS`. When such a command reached some of the Sparks more than 5&nbsp;s after the others, for example over Wi-Fi, the engine stopped and had to be started again. Now all Sparks first wait for each other over the cables. A command that is late by less than 15&nbsp;s (pictures: mostly 30&nbsp;s) only costs that time. Later than that, the engine still stops. Also in v0.19.0 and older.
+
+Checked with commands that came 8&nbsp;s late on two of four Sparks: v0.20.0 stops, v0.20.1 answers all requests. Load tests: 486 requests on two Sparks and 854 on four, no errors. On three Sparks only the tests without hardware ran.
 
 ## Fixes in v0.20.0
 

@@ -292,7 +292,7 @@ class LauncherTests(unittest.TestCase):
     def test_defaults_and_roles(self):
         for config in ("", EXAMPLE.read_text()):
             out = self.invoke("--port", "8200", config=config)
-            self.assertIn("v0.20.0 TP4", out)
+            self.assertIn("v0.20.1 TP4", out)
             self.assertIn("vision=on(zero-copy)", out)
             self.assertEqual(out.count(" --vision "), 4)
             self.assertIn("glp=off", out)
@@ -978,7 +978,8 @@ case "$script" in
                              ("v0.17.0", True), ("v0170", True),
                              ("v0.18.0", True), ("v0180", True),
                              ("v0.19.0", True), ("v0190", True),
-                             ("v0.20.0", False), ("v0200", False)):
+                             ("v0.20.0", True), ("v0200", True),
+                             ("v0.20.1", False), ("v0201", False)):
             with self.subTest(version=version):
                 lib = f"libds41_fast-{version}-sm121a-cuda135.so"
                 self.invoke(config=f"DS41_LIB=/opt/{lib}\n")
@@ -1011,7 +1012,7 @@ case "$script" in
     def test_combined_vision_and_glp_dry_run(self):
         # Combined --vision + --glp + --glp-alpha
         out = self.invoke("--vision", "--glp", "~/vec.gguf", "--glp-alpha", "0.5")
-        self.assertIn("v0.20.0 TP4", out)
+        self.assertIn("v0.20.1 TP4", out)
         self.assertIn("glp=~/vec.gguf(alpha=0.5)", out)
         self.assertIn("vision=on(zero-copy)", out)
         self.assertEqual(out.count(" --vision --glp ~/vec.gguf --glp-alpha 0.5"), 4)
