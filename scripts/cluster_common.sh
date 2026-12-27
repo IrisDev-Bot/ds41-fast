@@ -41,11 +41,18 @@ load_config() {
   [[ -f "$file" && -r "$file" ]] || die "config file not readable: $file"
   while IFS= read -r line || [[ -n "$line" ]]; do
     n=$((n + 1))
+    line="${line%$'\r'}"
     line="${line#"${line%%[![:space:]]*}"}"
     [[ -z "$line" || "$line" == \#* ]] && continue
     if [[ "$line" =~ $CFG_SCALAR_RE ]] || [[ "$line" =~ $CFG_ARRAY_RE ]]; then
       name="${BASH_REMATCH[1]}"
       is_setting "$name" || die "$file:$n: unknown setting '$name'"
+      if [[ "$line" == "$name=("* ]]; then
+        case "$name" in
+          DS41_HOSTS|DS41_SSH|DS41_ENV|DS41_EXTRA_ARGS) ;;
+          *) die "$file:$n: $name takes a single value" ;;
+        esac
+      fi
       eval "$line"
     else
       die "$file:$n: expected DS41_NAME=value or DS41_NAME=(word ...) without \$, \`, \\, globs or braces"

@@ -446,6 +446,16 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("RFC 5737", result.stderr)
         self.assertIn("management-LAN IPv4", result.stderr)
 
+    def test_windows_config_and_array_settings(self):
+        conf = ('DS41_HOSTS=(localhost)\r\nDS41_SSH=(false)\r\nDS41_PORT=8264\r\n'
+                'DS41_ENV=(DS41_SPEC_K=2)\r\nDS41_EXTRA_ARGS=()\r\nDS41_RUN_DIR="a b"\r\n')
+        self.assertIn("--bind 127.0.0.1:8264", self.invoke(config=conf))
+        self.assertIn("a b/rank0.lock", self.invoke(script=STOP, config=conf))
+        for script in (START, STOP):
+            for bad in ("DS41_PORT=(8198 8199)", "DS41_RUN_DIR=()"):
+                self.invoke(script=script, config="# settings\n" + bad, reject=":2: " + bad.split("=")[0])
+            self.invoke(script=script, config='DS41_PORT="$(echo 1)"\r\n', reject="expected DS41_NAME")
+
     def test_host_count_selects_world_size(self):
         peers = [f"10.0.0.{rank + 1}:29610" for rank in range(4)]
         for world, example in ((4, EXAMPLE), (3, EXAMPLE3)):
