@@ -44,7 +44,7 @@ struct Switch {
     bool experts() const noexcept { return value == 1; }
 };
 inline Switch switch_of(const char* env, int /*world_size*/) noexcept {
-    return {env ? std::atoi(env) : 1};
+    return {env && env[0] ? std::atoi(env) : 1};
 }
 inline Switch switch_from_env(int world_size) noexcept { return switch_of(std::getenv("DS41_PAGE_KINDS"), world_size); }
 
