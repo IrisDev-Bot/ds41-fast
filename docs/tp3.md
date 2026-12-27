@@ -2,7 +2,7 @@
 
 **Status: qualified in v0.16.0 on a live switchless ring (SparkIndex 2.3 = 85.2).** Three Sparks run the full GPU-Direct RoCE ring, split prefill (16,384-token chunks), paired 32K, Vision ON and an 8.4M-token elastic KV pool. The engine refuses three ranks unless `DS41_ENABLE_TP3=1` is set on every rank; the launcher sets it.
 
-**v0.20.0 (2026-12-26):** one answer at TBD-301&nbsp;tok/s on average, eight together at TBD-311&nbsp;tok/s, and the first token of a new prompt of 128K tokens after TBD-323&nbsp;s ([results](#speedbench-and-sparkdash-v0200)). A start takes about TBD-320&nbsp;s. SparkIndex, SparkModelBench and RealMark are from v0.16.0.
+**v0.20.0 (2026-12-27):** one answer at 86.8&nbsp;tok/s on average, eight together at 178.0&nbsp;tok/s, and the first token of a new prompt of 128K tokens after 8.86&nbsp;s ([results](#speedbench-and-sparkdash-v0200)). A start takes about 36&nbsp;s. SparkIndex, SparkModelBench and RealMark are from v0.16.0.
 
 | Setup | Status | Benchmarks |
 | :--- | :--- | :--- |
@@ -223,25 +223,25 @@ Three NVIDIA DGX Sparks in a switchless 200G RoCE ring, default settings, CUDA&n
 
 | `speedbench` quick, one stream | Decode |
 | :--- | ---: |
-| **All (geomean)** | **TBD-301&nbsp;tok/s** |
-| Code | TBD-303&nbsp;tok/s |
-| Prose | TBD-302&nbsp;tok/s |
-| Structured | TBD-304&nbsp;tok/s |
-| Agentic | TBD-305&nbsp;tok/s |
-| Long context | TBD-306&nbsp;tok/s |
-| Multilingual | TBD-307&nbsp;tok/s |
+| **All (geomean)** | **86.8&nbsp;tok/s** |
+| Code | 98.0&nbsp;tok/s |
+| Prose | 73.8&nbsp;tok/s |
+| Structured | 96.6&nbsp;tok/s |
+| Agentic | 104.8&nbsp;tok/s |
+| Long context | 88.8&nbsp;tok/s |
+| Multilingual | 73.1&nbsp;tok/s |
 
-30 prompts at temperature 0, first token after TBD-308&nbsp;s (median).
+30 prompts at temperature 0, first token after 0.14&nbsp;s (median).
 
 | `sparkDash` prompt | 8K | 32K | 64K | 128K | 256K |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| Cold prefill, tokens / TTFT, tok/s | TBD-312 | TBD-313 | TBD-314 | TBD-315 | TBD-316 |
+| Cold prefill, tokens / TTFT, tok/s | 10,983 | 13,838 | 14,537 | 14,797 | 14,715 |
 
-`sparkDash` itself subtracts the TBD-317&nbsp;s of a very short prompt ([how](benchmarks.md#how-sparkdash-measures)): TBD-318&nbsp;tok/s at 32K and TBD-319&nbsp;tok/s at 128K.
+`sparkDash` itself subtracts the 0.12&nbsp;s of a very short prompt ([how](benchmarks.md#how-sparkdash-measures)): 14,593&nbsp;tok/s at 32K and 15,004&nbsp;tok/s at 128K.
 
 | `sparkDash`, chats at once | 4 | 8 | 32 (v0.19.0) | 64 (v0.19.0) |
 | :--- | ---: | ---: | ---: | ---: |
-| Decode together, tok/s | TBD-310 | TBD-311 | 324.9 | 450.6 |
+| Decode together, tok/s | 135.0 | 178.0 | 324.9 | 450.6 |
 
 Prose, temperature 1.0, 400 tokens per answer. 32 chats: two runs. 64 chats: median of three, the first one right after a start gave 425.4.
 

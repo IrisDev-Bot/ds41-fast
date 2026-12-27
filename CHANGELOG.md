@@ -7,18 +7,18 @@ Faster answers on one, two and three Sparks, no more long pauses on three, and m
 | v0.19.0 → v0.20.0 | One Spark | Two Sparks | Three Sparks |
 | :--- | ---: | ---: | ---: |
 | **`speedbench`, one stream, tok/s** | | | |
-| All 30 prompts | 18.9 → **20.7** (+9.2%) | 51.2 → **56.5** (+10.4%) | TBD-331 |
-| Prose | 18.7 → **20.7** (+10.7%) | 45.8 → **50.0** (+9.3%) | TBD-332 |
-| Code | 19.2 → **21.0** (+9.6%) | 55.2 → **60.8** (+10.1%) | TBD-333 |
+| All 30 prompts | 18.9 → **20.7** (+9.2%) | 51.2 → **56.5** (+10.4%) | 82.8 → **86.8** (+4.8%) |
+| Prose | 18.7 → **20.7** (+10.7%) | 45.8 → **50.0** (+9.3%) | 70.3 → **73.8** (+5.0%) |
+| Code | 19.2 → **21.0** (+9.6%) | 55.2 → **60.8** (+10.1%) | 94.8 → **98.0** (+3.4%) |
 | **`sparkDash`, several chats, tok/s** | | | |
-| 4 chats together | 26.3 → **28.1** (+6.7%) | 84.3 → **87.2** (+3.3%) | TBD-334 |
-| 8 chats together | 28.3 → **28.8** (+1.5%) | 112.0 → **118.1** (+5.4%) | TBD-335 |
+| 4 chats together | 26.3 → **28.1** (+6.7%) | 84.3 → **87.2** (+3.3%) | 130.6 → **135.0** (+3.4%) |
+| 8 chats together | 28.3 → **28.8** (+1.5%) | 112.0 → **118.1** (+5.4%) | 168.2 → **178.0** (+5.8%) |
 | **`sparkDash`, first token of a new prompt** | | | |
-| 8K tokens | 2.47 → **2.51**&nbsp;s (1.7% later) | 1.33 → **1.34**&nbsp;s (0.4% later) | TBD-336 |
-| 128K tokens | 24.6 → **24.6**&nbsp;s (0.3% sooner) | 14.2 → **14.4**&nbsp;s (1.4% later) | TBD-337 |
-| **Start of the server** | 107 → **50**&nbsp;s | 84 → **44**&nbsp;s | TBD-338 |
+| 8K tokens | 2.47 → **2.51**&nbsp;s (1.7% later) | 1.33 → **1.34**&nbsp;s (0.4% later) | 0.75 → **0.75**&nbsp;s (same) |
+| 128K tokens | 24.6 → **24.6**&nbsp;s (0.3% sooner) | 14.2 → **14.4**&nbsp;s (1.4% later) | 8.83 → **8.86**&nbsp;s (0.3% later) |
+| **Start of the server** | 107 → **50**&nbsp;s | 84 → **44**&nbsp;s | 102 → **36**&nbsp;s |
 
-Both versions ran in turn on the same Sparks, with default settings and the GPU clock capped at 2,200&nbsp;MHz. All results: [one](docs/tp1.md#results), [two](docs/tp2.md#results) and [three Sparks](docs/tp3.md#benchmarks). **Four Sparks** are as fast as with v0.19.0: 104.8 and 104.9 against 104.7 and 104.8&nbsp;tok/s over all 30 prompts, prose 90.8 to 90.9 in all four runs.
+Both versions ran in turn on the same Sparks, with default settings and the GPU clock capped at 2,200&nbsp;MHz. All results: [one](docs/tp1.md#results), [two](docs/tp2.md#results) and [three Sparks](docs/tp3.md#benchmarks). **Four Sparks** are as fast as with v0.19.0: 104.6 against 104.5&nbsp;tok/s over all 30 prompts, prose 90.8 against 90.7 (two runs each).
 
 ### Upgrade (v0.20.0)
 
