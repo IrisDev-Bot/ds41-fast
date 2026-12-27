@@ -426,11 +426,11 @@ std::vector<Row> table() {
             // One node; 3 at two.
             using ds41::router_pred::config_from_env;
             return config_from_env(2).max_candidates == 3u ? n(int(config_from_env(1).max_candidates)) : std::string("other"); }},
-        {"DS41_OFFLOAD_ROUTER_PRED_SKIP", "0-1,15-16", kValue, [] {
+        {"DS41_OFFLOAD_ROUTER_PRED_SKIP", "none", kValue, [] {
             const auto c = ds41::router_pred::config_from_env(1);
             std::string skipped;
             for (int l = 0; l <= ds41::router_pred::kLastLayer; ++l) if (!c.predicts(l, 1)) skipped += n(l) + " ";
-            return skipped == "0 1 15 16 " ? std::string("0-1,15-16") : skipped; }},
+            return skipped.empty() ? std::string("none") : skipped; }},
         {"DS41_OFFLOAD_ROUTER_PRED_REACH", "1", kValue, [] {
             return n(ds41::router_pred::config_from_env(1).two_layers ? 2 : 1); }},
         {"DS41_OFFLOAD_ROUTER_PRED_W2", "1", kOn, [] {
@@ -444,7 +444,10 @@ std::vector<Row> table() {
             // On at two nodes.
             const auto on = [](int w) { return ds41::router_pred::config_from_env(w).gate4; };
             return on(2) ? b(on(1)) : std::string("off at two nodes"); }},
-        {"DS41_OFFLOAD_ROUTER_PRED_LEARN", "0", kOptIn, [] { return b(ds41::router_pred::config_from_env(1).learn); }},
+        {"DS41_OFFLOAD_ROUTER_PRED_LEARN", "1", kOn, [] {
+            // On at one node only.
+            const auto on = [](int w) { return ds41::router_pred::config_from_env(w).learn; };
+            return on(2) || on(3) || on(4) ? "other" : b(on(1)); }},
         {"DS41_OFFLOAD_DOORBELL_FIRST", "1", kOn, [] {
             // On at one node only.
             const auto on = [](int w) { return ds41::router_pred::doorbell_first_from(w, std::getenv("DS41_OFFLOAD_DOORBELL_FIRST")); };
