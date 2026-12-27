@@ -32,6 +32,8 @@ These are the only settings normally configured per cluster. `DS41_HOSTS`, `DS41
 | `DS41_SPEC_K` | `5` | `0` (target-only) | Enables 5-token DSpark speculative decoding in TP4 serving while keeping direct C-API / unit-test callers target-only unless opted in. |
 | `DS41_ENGRAM_CACHE_MIB` | `8192` (three Sparks: `2048`, one and two: `384`; the launcher sets the same) | `auto` | Requested per-rank Engram hot cache size in MiB (`auto` or `0..24576`), clamped by `DS41_ENGRAM_SAFETY_FLOOR_MIB`. |
 | `DS41_DRIVER_BURST_CAP_US` | `12000` | `5000` | Frontend request-arrival burst coalescing window in microseconds (`front/src/main.rs`): the longest time the first request of an idle engine waits for others. One request alone waits 1&nbsp;ms (`DS41_DRIVER_COALESCE_US`). Each further one holds the start for 3&nbsp;ms from its arrival within the first 8&nbsp;ms, and for 1&nbsp;ms after that. |
+| `DS41_TP2_AVG_CAP` | one and two Sparks: `auto` (the launcher sets the same) | a fixed `130` or `267` | How many experts stay in memory. Without `auto` the server also uses the small `DS41_TP2_PREFILL_BANK_SLOTS` (`8`) and no `DS41_PREFILL_LONG_ROWS`. Set it if you start `ds41-serve` without the launcher. |
+| `DS41_TP2_CUDA_GRAPH` | one and two Sparks: `1` (the launcher sets the same) | `0` | Decode steps run as CUDA graphs. |
 
 ---
 
@@ -162,6 +164,7 @@ What a server does with none of these set (`0` also stands for unset, except whe
 | `DS41_L2PF_W1_TAIL_MIN_M` | `4` | value | Fewest rows for `DS41_L2PF_W1_WQB_TAIL` |
 | `DS41_TP3_WQB_FULL_L2PF` | `1` | on | Three nodes only: MoE AllReduce wait at 9–42 rows prefetches the whole `wq_b` slice |
 | `DS41_DSPARK_WAIT_L2PF` | `0` | opt-in | L2 prefetch in the six AllReduce waits of the drafter. On (`1`) with two and three nodes |
+| `DS41_GAP_L2PF` | `3` | on | Loads the next weights into L2 while nothing reads DRAM. One node: `1`. Three and four nodes: off |
 | `DS41_RING_WAIT_L2PF_AFTER_R1` | `0` | opt-in | Three nodes only: the MoE AllReduce wait prefetches after the first of its two rounds |
 | `DS41_RING4_AG_MIN_BYTES` | `131072` | on | Switchless four-node ring only: smaller prefill all-gathers take the two-way ring |
 | `DS41_RING4_AG_ARRIVAL_UNPACK` | `1` | on | Switchless four-node ring only: unpacks the rows of the opposite rank first |
@@ -204,7 +207,7 @@ What a server does with none of these set (`0` also stands for unset, except whe
 | `DS41_PREFILL_SWA_BOUNDARY_AG` | `1` | on | Boundary-only 128-row SWA KV AllGather in encoder CQSP-64 ping-pong prefill |
 | `DS41_PP_M1_P24B` | `0` | opt-in | Direct-MR tiled W2 on Mode-1 ping-pong prefill (`M <= 4608`) |
 | `DS41_C1_MOE_PDL_REDASYNC` | `1` | on | Mid-K2 PDL + `red.async` C1 decode MoE W1/W3 to W2 overlap on `s_w2_` |
-| `DS41_DSPARK_MOE_M3_PDL` | `1` | on | Single-stream Dual-PDL DSpark M3 MoE chain (`M <= 8`) |
+| `DS41_DSPARK_MOE_M3_PDL` | `1` | on | Single-stream Dual-PDL DSpark M3 MoE chain (`M <= 16`, with `DS41_CONC_UNIFY=0` `M <= 8`) |
 | `DS41_LMHEAD_PDL` | `1` | on | Blackwell sm_121a PDL chain for the target LM head (`M <= 16`, `0-ULP` bit-exact) |
 | `DS41_LMHEAD_G16` | `1` | on | Two-stage 4-bit certified target LM head instead of the INT8 table (`0-ULP` bit-exact) |
 | `DS41_LMHEAD_G16_MAX_M` | `64` | on | Rows up to which `DS41_LMHEAD_G16` replaces the INT8 head; `0` = 16 (`0-ULP` bit-exact) |
@@ -392,7 +395,7 @@ What a server does with none of these set (`0` also stands for unset, except whe
 | `DS41_NVME_KV_GIB` / `DS41_NVME_KV_MIN_FREE_GIB` | `32` / `64` | Size cap: file size per rank, reserved at start (about 36M tokens; the least recently used conversations go first), and the space that must stay free beside it. If it does not, the tier turns off on all ranks. |
 | `DS41_NVME_KV_DELAY_MS` | `60000` | How long a parked conversation must be unused before it is stored. |
 | `DS41_NVME_KV_MIN_TOKENS` / `DS41_NVME_KV_MIN_SAVE` | `8192` / `4096` | Shortest conversation stored, and the fewest prefill rows a restore must save. |
-| `DS41_NVME_KV_WRITE_MBPS` / `DS41_NVME_KV_BUSY_WRITE_MBPS` | `1000` / `64` | Write rate per rank while the engine is idle and while it works (shared with the Engram reads; `0` pauses). With experts on the NVMe (one and two nodes) storing also waits while a decode step runs, and goes on afterwards. |
+| `DS41_NVME_KV_WRITE_MBPS` / `DS41_NVME_KV_BUSY_WRITE_MBPS` | `1000` / `64` | Write rate per rank while the engine is idle and while it works (shared with the Engram reads). `0` in the second one pauses writing while the engine works; the first is at least `1`. With experts on the NVMe (one and two nodes) storing also waits while a decode step runs, and goes on afterwards. |
 | `DS41_NVME_KV_DEADLINE_MS` / `DS41_NVME_KV_FLUSH_MS` | `2500` / `4000` | A restore is given up after this time (at most 4000: the mesh vote times out at 5 s). If the drive still owes a read then, on any node, nothing is restored until the next start. Time a clean shutdown may spend storing conversations. |
 | `DS41_NVME_KV_TTL_HOURS` | `168` | Stored conversations are erased this long after their last use (7 days). Every restore or cache hit restarts the time. Fractions are allowed; `0` = no limit. Rank 0 decides. |
 | `DS41_NVME_KV_VERIFY` | `0` | Set `1` to read restored pages back from the GPU and check them again (validation). |
@@ -702,9 +705,9 @@ Read by `ds41-serve` on rank 0. Set them in `DS41_ENV`.
 
 ---
 
-## 3. Profiling & Experimental Knobs (Default OFF)
+## 3. Profiling & Experimental Knobs
 
-Keep these unset (`0`) in production; enable selectively during profiling or research runs:
+Leave these unset in production. All are off by default except `DS41_DSPARK_K7_PROTECT_MASK` and `DS41_ENGRAM_DRAFT_PREFETCH_L14`, where `0` would switch off something useful:
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |

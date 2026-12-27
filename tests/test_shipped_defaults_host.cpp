@@ -302,6 +302,9 @@ std::vector<Row> table() {
         {"DS41_L2PF_W1_TAIL_MIN_M", "4", kValue, [] { return n(ds41::l2pf_windows::w1_tail_min_m()); }},
         {"DS41_TP3_WQB_FULL_L2PF", "1", kOn, [] { return b(ds41::l2pf_windows::wqb_full(3, 9)); }},
         {"DS41_DSPARK_WAIT_L2PF", "0", kOptIn, [] { return b(ds41::dspark_wait_l2pf::enabled(std::getenv("DS41_DSPARK_WAIT_L2PF"), 4)); }},
+        {"DS41_GAP_L2PF", "3", kOn, [] { // one node 1, three and four 0
+             using ds41::l2pf_windows::gap_mask;
+             return n(gap_mask(1) == 1u && gap_mask(3) == 0u && gap_mask(4) == 0u ? static_cast<int>(gap_mask(2)) : -1); }},
         {"DS41_RING_WAIT_L2PF_AFTER_R1", "0", kOptIn, [] { return b(ds41::comm::ring_wait_l2pf_after_r1(3, std::getenv("DS41_RING_WAIT_L2PF_AFTER_R1"))); }},
         {"DS41_RING4_AG_MIN_BYTES", "131072", kOn, [] { return n(static_cast<long long>(ring4_ag().min_bytes)); }},
         {"DS41_RING4_AG_ARRIVAL_UNPACK", "1", kOn, [] { return b(ring4_ag().arrival_unpack); }},

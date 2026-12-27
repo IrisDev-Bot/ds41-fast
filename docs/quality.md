@@ -70,7 +70,7 @@ The operator results are small floating-point errors, not a `0-ULP` claim agains
 
 ## Release Qualification
 
-The [changelog](../CHANGELOG.md#documentation) lists the build behind these results.
+These checks ran on four Sparks: RealMark with v0.11.0, `qeval` with v0.8.0, the others with these or earlier versions ([changelog](../CHANGELOG.md)).
 
 | Check | Result | Scope |
 | :--- | :--- | :--- |

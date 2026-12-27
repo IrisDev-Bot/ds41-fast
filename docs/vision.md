@@ -4,7 +4,7 @@
 
 **Upgrading from v0.6.0 or later needs no repacking.** Existing `rank0.ds41`..`rank3.ds41` packs already contain every tensor Vision needs.
 
-Since **v0.10.1**, Vision is **on by default** (zero-copy weights, `211.3 MiB` workspace, `0-ULP` match on text-only requests). To run text-only and reclaim the workspace, pass `--no-vision` (or set `DS41_VISION=0` in `cluster.conf`):
+Since **v0.10.1**, Vision is **on by default** (zero-copy weights, `211.3 MiB` workspace, `0-ULP` match on text-only requests). One and two Sparks load the encoder and its workspace only when an image arrives. To run text-only (on three and four Sparks this also frees the workspace), pass `--no-vision` (or set `DS41_VISION=0` in `cluster.conf`):
 
 - `0 B` extra VRAM and `0` extra kernels when disabled
 - `libcublas` is never loaded when disabled (it loads through `dlopen` only when vision is enabled)

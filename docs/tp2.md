@@ -216,7 +216,7 @@ The defaults are good values for two Sparks, and the launcher sets the same ones
 | `DS41_TP2_AVG_CAP` | `auto` | Memory for experts: `auto` fills what is free, a number is the average per layer in places of 9&nbsp;MiB. Experts are stored a little smaller, so more of them fit than the number says |
 | `DS41_DECODE_SHARE` | `0` | Percent of the time for running answers while prompts are being read, up to `90` |
 | `DS41_PREFIX_SPLIT` | `0` | `1` computes the shared beginning of new conversations only once |
-| `DS41_VISION` | `1` | `0` turns images off and saves 211&nbsp;MiB |
+| `DS41_VISION` | `1` | `0` turns images off. This saves no memory while nobody sends one: the encoder is loaded for the first image |
 | `DS41_TP2_VISION_OFFLOAD` | `1` | Loads the vision weights when an image arrives and drops them after `DS41_VISION_IDLE_UNLOAD_SEC` (`60`) seconds without one |
 | `DS41_TP2_VISION_ROCE` | `1` | Pictures go to the other Spark over the cable. `0` sends them to its address in `DS41_PEERS`: same answers, but running answers wait longer for a new picture if that network is slow |
 | `DS41_OFFLOAD_EMBED` | `1` | Leaves the word embeddings on the SSD, which frees 1.08&nbsp;GiB for experts |

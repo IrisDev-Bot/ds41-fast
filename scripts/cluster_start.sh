@@ -15,7 +15,7 @@
 #   --glp-alpha FLOAT     Optional GLP alpha override in [0.0, 8.0] (requires --glp; 0.0 is 0-ULP no-op).
 #   --glp-dual-model      Serve both stock (deepseek-v4.1-flash-1214) and Weightless GLP models at once (requires --glp).
 #   --glp-model-name NAME Model ID for the Weightless GLP model (implies --glp-dual-model, requires --glp; default: deepseek-v4.1-flash-1214-weightless).
-#   --max-slots N         Maximum concurrent request slots 1..64 (default: 64).
+#   --max-slots N         Maximum concurrent request slots 1..64 (default: 64, TP=1 and 2: 16).
 #   --port PORT           Rank-0 loopback HTTP port strictly bound to 127.0.0.1 (default: 8199).
 #   --vision              Enable native 1214 Vision on all ranks (zero-copy from rank0.ds41; default ON).
 #   --no-vision           Disable native 1214 Vision on all ranks (text-only; saves 211.3 MiB workspace).
@@ -36,20 +36,21 @@
 #   DS41_TP3_SWITCHED     TP=3 behind a RoCE switch, one port per node (0|1; default: 0)
 #   DS41_SERVE_BIN        Path to ds41-serve on each node       (default: ~/ds41-run/ds41-serve)
 #   DS41_LIB              Path to libds41_fast.so on each node  (default: ~/ds41-run/libds41_fast.so)
-#   DS41_PACK_DIR         Directory holding rank<r>.ds41        (default: ~/models/ds41-pack-tp4, TP=3: ds41-pack-tp3, TP=2: ds41-pack-tp2)
+#   DS41_PACK_DIR         Directory holding rank<r>.ds41        (default: ~/models/ds41-pack-tp4, TP=3: ds41-pack-tp3, TP=2: ds41-pack-tp2,
+#                         TP=1: ds41-pack-tp1)
 #   DS41_PACK_MANIFEST    Pack manifest, same on all ranks      (default: <DS41_PACK_DIR>/pack_manifest.json)
 #   DS41_TOKENIZER        Tokenizer JSON, same on all ranks     (default: <DS41_PACK_DIR>/tokenizer.json)
 #   DS41_GLP_FILE         Opt-in Weightless GLP GGUF v3 path on each node (default: unset / off)
 #   DS41_GLP_ALPHA        Optional GLP alpha override in [0.0, 8.0] (requires DS41_GLP_FILE)
 #   DS41_GLP_DUAL_MODEL   Serve both stock and Weightless GLP models simultaneously (0|1; default: 0, requires DS41_GLP_FILE)
 #   DS41_GLP_MODEL_NAME   Model ID for the GLP-steered model (implies DS41_GLP_DUAL_MODEL=1, requires DS41_GLP_FILE)
-#   DS41_MAX_SLOTS        Concurrent request slots 1..64        (default: 64)
+#   DS41_MAX_SLOTS        Concurrent request slots 1..64        (default: 64, TP=1 and 2: 16)
 #   DS41_KV_TOKENS        Aggregate KV tokens per rank, 1024..33554432 (default: 20971520, TP=3: 8388608, TP=1 and 2: 4194304)
 #   DS41_MAX_MODEL_LEN    Per-request context, 1024..1048576 and <= KV tokens (default: 1048576)
 #   DS41_PORT             Rank-0 loopback HTTP port on 127.0.0.1 (default: 8199)
 #   DS41_MIN_FREE_MIB     MemAvailable floor in MiB (>= 3072, default 3072): preflight refuses to start below it and the
-#                         watchdog stops a server that stays below it. With 1 or 2 nodes the engine keeps 512 MiB more.
-#   DS41_ENGRAM_SAFETY_FLOOR_MIB  Post-runtime Engram reserve (>= 3072, default 4096)
+#                         watchdog stops a server that stays below it. With 1 to 3 nodes the engine keeps 512 MiB more.
+#   DS41_ENGRAM_SAFETY_FLOOR_MIB  Post-runtime Engram reserve (>= 3072, default 4096, TP=1 and 2: 3072)
 #   DS41_VISION           Enable native 1214 Vision on all ranks (0|1; default: 1)
 #   DS41_VISION_PACK      Optional external vision_1214.ds41 override on rank 0 (requires DS41_VISION=1)
 #   DS41_KV_PACKED_ONLY   Packed KV (default 1). Set 0 to allocate BF16 shadows too.
@@ -64,10 +65,12 @@
 #   DS41_SSH              SSH command (default: "ssh -o BatchMode=yes -o ConnectTimeout=10")
 #   DS41_EXTRA_ARGS       Bash array (--config only) of extra ds41-serve flags for all ranks
 #   DS41_ENV              One-line array of VAR=value overrides for all ranks (config only)
-#                         Defaults: exact batch invariance, packed KV, 8192 MiB Engram cache (TP=3: 2048),
+#                         Defaults: exact batch invariance, packed KV, 8192 MiB Engram cache (TP=3: 2048,
+#                         TP=1 and 2: 384),
 #                         elastic VMM KV, unified concurrent decode, adaptive prefill slicing,
 #                         C1 fast decode profile, both CDFP16 paths off, persistent spec mem off.
-#                         TP=3 adds DS41_ENABLE_TP3=1, which the engine requires.
+#                         TP=3 adds DS41_ENABLE_TP3=1, which the engine requires. TP=1 and 2 add
+#                         DS41_TP2_AVG_CAP=auto and DS41_TP2_CUDA_GRAPH=1 (docs/tuning.md).
 #
 # Security: rank 0 strictly binds its HTTP listener to 127.0.0.1:<DS41_PORT> (never 0.0.0.0);
 # all other ranks bind no HTTP port. Never hardcode real hostnames, SSH keys, tokens, or secrets here.
