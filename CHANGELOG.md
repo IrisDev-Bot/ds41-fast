@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.20.0 — unreleased
+## v0.20.0 — 2026-12-27
 
 Faster answers on one, two and three Sparks, no more long pauses on three, and more pictures per conversation. With default settings and no filters, generated tokens match v0.19.0 exactly at temperature 0 and, for the same seed, at temperatures of 0.01 or higher.
 
