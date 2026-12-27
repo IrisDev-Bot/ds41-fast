@@ -528,7 +528,7 @@ The start checks the header and the table of `rank<r>.experts.bin`, but not the 
 
 ## Fixes in detail
 
-These are the fixes of v0.19.0, for any number of Sparks. Those of v0.20.0 are in the [changelog](../CHANGELOG.md).
+These are the fixes of v0.19.0, for any number of Sparks. Those of v0.20.0 are in [Running ds41-fast](running.md#fixes-in-v0200).
 
 - **Pauses during decode when `DS41_PEERS` is a Wi-Fi network (two to four Sparks):** every 10&nbsp;s rank 0 asked the other ranks over TCP whether their memory runs low, and the step waited for the answers. A lost packet cost 0.3 to 1.4&nbsp;s. While a request runs, the question now goes over the cables. v0.18.0 has the same pauses.
 - **Wrong prompt `logprobs` from 129 to 192 tokens (issue [#63](https://github.com/knapcio/ds41-fast/issues/63), reported by `@FedotCompot`):** `/v1/completions` with `echo` and `logprobs` returned wrong values that changed from call to call when a prompt, or the last chunk of a longer one, had 129 to 192 tokens. Two GPU streams raced for the compressed KV. Prompts up to 192 tokens are now scored with the prompt kernels, so the values no longer jump between 192 and 193 tokens; those for up to 128 tokens change slightly. Generated answers were not affected.

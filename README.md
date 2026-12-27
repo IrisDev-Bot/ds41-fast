@@ -8,32 +8,28 @@ Version **v0.19.0** · [Changelog](CHANGELOG.md) · [Quick start](#-quick-start)
 
 ## 🧭 Pick your topology
 
-| Topology | You need | Status | SparkIndex 2.3 | Decode, average§ | Decode, prose§ | Prefill, 128K |
-| :--- | :--- | :--- | ---: | ---: | ---: | ---: |
-| **[TP=4 Switched](docs/tp4.md)** | 4 Sparks, 200G RoCE switch | ✅ Default | **95.3**\* | 103.1&nbsp;tok/s | 89.7&nbsp;tok/s | 18,143&nbsp;tok/s |
-| **[TP=4 Switchless Ring](docs/switchless-ring.md)** | 4 Sparks, 4 cables | ✅ Qualified (opt-in build) | **95.5**\* | 107.5&nbsp;tok/s | 93.9&nbsp;tok/s | 17,782&nbsp;tok/s |
-| **[TP=3 Switchless Ring](docs/tp3.md)** | 3 Sparks, 3 cables | ✅ Qualified | **85.2** | TBD-301&nbsp;tok/s | TBD-302&nbsp;tok/s | TBD-315&nbsp;tok/s |
-| **[TP=2](docs/tp2.md)** | 2 Sparks, 1 cable | ✅ Qualified | **74.6**‡ | 56.5&nbsp;tok/s | 50.0&nbsp;tok/s | 9,084&nbsp;tok/s |
-| **[TP=1](docs/tp1.md)** | 1 Spark | ✅ Qualified | **62.3**‡ | 20.7&nbsp;tok/s | 20.7&nbsp;tok/s | 5,335&nbsp;tok/s |
+| Topology | You need | SparkIndex 2.3\* | One stream, average | One stream, prose | Prefill, 128K |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| **[TP=4 Switched](docs/tp4.md)** (default) | 4 Sparks, 200G RoCE switch | **95.3** | 103.1&nbsp;tok/s | 89.7&nbsp;tok/s | 18,143&nbsp;tok/s |
+| **[TP=4 Switchless Ring](docs/switchless-ring.md)** | 4 Sparks, 4 cables, own build | **95.5** | 107.5&nbsp;tok/s | 93.9&nbsp;tok/s | 17,782&nbsp;tok/s |
+| **[TP=3 Switchless Ring](docs/tp3.md)** | 3 Sparks, 3 cables | **85.2** | TBD-301&nbsp;tok/s | TBD-302&nbsp;tok/s | TBD-315&nbsp;tok/s |
+| **[TP=2](docs/tp2.md)** | 2 Sparks, 1 cable | **74.6** | 56.5&nbsp;tok/s | 50.0&nbsp;tok/s | 9,084&nbsp;tok/s |
+| **[TP=1](docs/tp1.md)** | 1 Spark | **62.3** | 20.7&nbsp;tok/s | 20.7&nbsp;tok/s | 5,335&nbsp;tok/s |
 
-\*SparkIndex 2.3 rescales against the fastest entry on the board: `v0.18.0` TP=4 Switchless Ring scores **95.5 (#1 Unchanged / #2 Overall)** uncapped on current anchors (where `v0.15.0` TP=4 Switched scores `93.4`; `95.3` was its score at release). The other columns: GPU clock capped at 2,200&nbsp;MHz.
+TP is the number of Sparks that share the model. A pack of the weights only works for the number of Sparks it was made for.
 
-‡v0.19.0, calculated with the script of the board on 2026-12-25. The scale moves with new entries.
-
-§Geometric mean of 30 prompts: code, prose, structured, agentic, long context and multilingual. The speeds are the ones from [Performance](#-performance).
-
-TP is the number of Sparks that share the model. Build and APIs are the same everywhere, but a pack of the weights only works for the number of Sparks it was made for.
+\*Score of [SparkModelBench](https://github.com/enntity/sparkmodelbench). It moves when faster entries join the board. [Versions and dates](docs/benchmarks.md#sparkindex)
 
 ## ✨ What you get
 
-- **Lossless:** original weights, no lossy quantization, and the same output alone or under load
-- **Fast:** 108&nbsp;tok/s on average for one stream and up to 553&nbsp;tok/s across 64 streams on four Sparks, with or without a switch. One stream gets TBD-309&nbsp;tok/s on three, 57&nbsp;tok/s on two and 21&nbsp;tok/s on one
-- **Prefix caching:** on four Sparks, a short new turn on a 64K conversation gets its first token in 628&nbsp;ms instead of 4,229&nbsp;ms, and cached prompts replay in 4–14&nbsp;ms
-- **Long context:** up to 1M tokens per request, up to 128K tokens per answer, 64 request slots (one and two Sparks: 16)
-- **Vision:** PNG and JPEG input, up to 128 images (26,214 image tokens) per request, about 20 new ones of 1024×1024 at a time, with 3.55× faster tensor-core image attention and nothing extra to download
-- **Three APIs:** OpenAI `/v1/chat/completions` and [`/v1/responses`](docs/running.md#responses-api), Anthropic `/v1/messages` (works with Claude Code), with live streaming of thinking, text and tool calls
+- **Lossless:** original weights, and the same output alone or under load ([what that covers](docs/quality.md))
+- **Fast:** 108&nbsp;tok/s for one stream and up to 553&nbsp;tok/s for 64 streams on four Sparks
+- **Long context:** up to 1M tokens per request and 128K tokens per answer
+- **Prefix caching:** a short new turn on a 64K chat gets its first token after 0.6 instead of 4.2&nbsp;s (four Sparks)
+- **Vision:** PNG and JPEG, up to 128 images per request, nothing extra to download
+- **Three APIs:** OpenAI Chat Completions and [Responses](docs/running.md#responses-api), Anthropic Messages (works with Claude Code), with streaming and tool calls
 
-Everything above is on by default. Optional: [turn vision off](docs/vision.md#enable-or-disable-vision), [steer with a GLP vector or serve stock + Weightless side by side](docs/glp.md#serving-stock-and-weightless-glp-simultaneously---glp-dual-model), or [change any setting](docs/tuning.md).
+All of this is on by default. You can also [turn vision off](docs/vision.md#enable-or-disable-vision), [steer the model with a GLP vector](docs/glp.md) or [change any setting](docs/tuning.md).
 
 ## 📊 Performance
 
@@ -41,7 +37,7 @@ Default settings, vision on, CUDA 13.5.79 build, GPU clock capped at 2,200&nbsp;
 
 | Test | TP=4 Switched (v0.15.0) | TP=4 Switchless Ring (v0.17.0) | TP=3 Switchless Ring (v0.20.0) | TP=2 (v0.20.0) | TP=1 (v0.20.0) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| One stream, average§ | 103.1† | **107.5** | TBD-301 | 56.5 | 20.7 |
+| One stream, average | 103.1† | **107.5** | TBD-301 | 56.5 | 20.7 |
 | One stream, prose | 89.7† | **93.9** | TBD-302 | 50.0 | 20.7 |
 | One stream, code | 113.1† | **121.1** | TBD-303 | 60.8 | 21.0 |
 | One stream, structured | 118.1† | **123.1** | TBD-304 | 62.8 | 22.6 |
@@ -52,17 +48,9 @@ Default settings, vision on, CUDA 13.5.79 build, GPU clock capped at 2,200&nbsp;
 | Cold prefill, 128K | **18,143** | 17,782 | TBD-315 | 9,084 | 5,335 |
 | Cold prefill, 256K | 17,728 | **17,730** | TBD-316 | 8,966 | 5,180 |
 
-One stream is [`speedbench`](https://github.com/knapcio/speedbench) quick. The other rows are [`sparkDash`](https://github.com/MiaAI-Lab/sparkDash), and prefill is the length of the prompt divided by the time to the first token ([how](docs/benchmarks.md#how-sparkdash-measures)). †v0.14.0.
+One stream is [`speedbench`](https://github.com/knapcio/speedbench) quick, 30 prompts of six kinds. The other rows are [`sparkDash`](https://github.com/MiaAI-Lab/sparkDash). †v0.14.0.
 
-Each topology also has a full run of [SparkModelBench](https://github.com/enntity/sparkmodelbench) with other prompts, and all found 24 of 24 needles. Its speeds are on the pages of the topologies.
-
-**More for TP=4 Switchless Ring (v0.18.0):** SparkModelBench `#1 Unchanged` / `#2 Overall`, quality `11/12`, fidelity `20.0/20.0`, `24/24` needles in `47.32 s`, staggered C4 `13.41 s`, C8 `311.9 tok/s` and structured decode `194.8 tok/s` (`#1 Overall`), all uncapped. RealMark `1,779.0 · 98.1% (A)` is from v0.17.0.
-
-**More for TP=3 (v0.16.0, like its SparkIndex):** SparkModelBench quality 11/12 and fidelity 20.0/20.0, RealMark quick 1,641.3 · 98.5% (A).
-
-**TP=2 and TP=1:** SparkIndex and SparkModelBench are from v0.19.0. The launcher starts both with 16 streams at once (`DS41_MAX_SLOTS`, up to 64).
-
-All results: [TP=4 Switched](docs/tp4.md#results) · [TP=4 Ring](docs/switchless-ring.md#benchmarks) · [TP=3](docs/tp3.md#benchmarks) · [TP=2](docs/tp2.md#results) · [TP=1](docs/tp1.md#results) · [benchmarks and methods](docs/benchmarks.md) · [what "lossless" covers](docs/quality.md)
+More: [benchmarks and methods](docs/benchmarks.md), and all results of each topology on its page.
 
 ## 🚀 Quick start
 
@@ -101,6 +89,6 @@ The server listens on `127.0.0.1:8199` on rank 0 only and has no authentication.
 
 ## 🙏 Credits and license
 
-ds41-fast builds on the work of others: DeepSeek AI (model), NVIDIA (DGX Spark), Andy Shu (`dsgb10`), Patrick Moorhead (`pico-dgx-ds4`), MiaAI-Lab and contributors (recipes, `sparkDash`, two-Spark work), Carsen Klock (RAD), Christopher Owen (`dgx-spark-networking`, switchless ring, `spark-ds41f`, formal-verification audit, display memory and SSD offload ideas), Jason McCartney (`SparkModelBench`), Alex Ellis (`RigMark`), `@nickharris808` (`certhead`), Matt Suiche (GLP and Weightless), `@pedrib` (dual-model GLP request) and Kindling AI (RealMark). [Credits](CREDITS.md) has the full list with links.
+ds41-fast builds on the work of many others, among them DeepSeek AI, NVIDIA, Andy Shu, Patrick Moorhead, MiaAI-Lab, Christopher Owen, Jason McCartney and Matt Suiche. [Credits](CREDITS.md) names everyone, with links.
 
 The code uses the [MIT License](LICENSE). Model weights are a separate download under their upstream terms.

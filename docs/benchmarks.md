@@ -18,6 +18,18 @@ The tables on this page were not measured again for v0.15.0, so each one names i
 
 To run them yourself, see [Qualify and measure](running.md#qualify-and-measure).
 
+## SparkIndex
+
+| Topology | SparkIndex 2.3 | Version | Conditions |
+| :--- | ---: | :--- | :--- |
+| TP=4 Switched | 95.3 | v0.15.0 | The score at its release, 93.4 on the scale of v0.18.0 |
+| TP=4 Switchless Ring | 95.5 | v0.18.0 | GPU clock not capped |
+| TP=3 Switchless Ring | 85.2 | v0.16.0 | |
+| TP=2 | 74.6 | v0.19.0 | Calculated with the script of the board on 2026-12-25 |
+| TP=1 | 62.3 | v0.19.0 | Calculated with the script of the board on 2026-12-25 |
+
+SparkIndex compares every entry with the fastest ones on the board of [SparkModelBench](https://github.com/enntity/sparkmodelbench), so the same run gets a lower score when faster entries join. Each topology found 24 of 24 needles in its full run.
+
 ## speedbench (v0.14.0)
 
 Single stream, [`speedbench`](https://github.com/knapcio/speedbench) quick mode: 30 prompts × 3 seeds, `T=1.0`, thinking on. A shorter run on v0.15.0 (30 runs) gave 101.0&nbsp;tok/s geomean and 115.7&nbsp;ms median TTFT.
@@ -118,7 +130,6 @@ Archived single-node Blackwell GB10 (`sm_121a`, driver `595.91.07`, CUDA `13.0.8
 - **Drafter and target LM heads (real `1214` weights):**
   - Rank-256 Int8 SVD drafter head (`DS41_DSPARK_SVD_HEAD=1`, off by default; `pack/build_svd_head.cu`, built in `802.3 ms`). For 64 artificial inputs, each a mix of two rows of the head with some noise, the top 512 of this head always had the best token (`64/64`) and `99.06%` of the best five. That does not hold for real text: of 4,890 drafts that the model accepted in recorded answers to 16 requests, only 30% were in the top 512 (calculated without quantization and before the Markov table; 88% are in the top 128 of the exact head). The draft model does not use this head by default. Its scan and rescore, without the step that picks the 512 tokens, took `0.063 ms` cold-L2 at `M=1` (`22.0×` vs `1.383 ms` BF16) and `0.083 ms` at `M=5` (`17.5×`). The full CUDA-graphed 3-layer DSpark (`block=5`) took `0.842 ms` with it instead of `2.202 ms` (`2.61×`).
   - Rank-256 SVD failed target-head certification (`75.3%` residual L2 norm, `18.8%` peaked / `0%` mixed certified) and was rejected for the target head.
-  - FP8-coarse certified target head (`kernels/ds41_cert_lmhead.cu`): `2.85%` row residual, `0/64` mismatches (`0 ULP`), `99.997%` pruned (median `1`, max `3` survivors of `32,320`), reducing cold-L2 latency from `1.6189 ms` to `0.8022 ms` (`2.02×`).
 - **Attention & pruning:** Split-K=8 shared-latent FP4-KV FlashDecoding (`M=6, 16H, D=512`, `attn_err = 3.17e-8`) reduced latency from `0.3489 ms` to `0.0522 ms/layer` (`6.68×`). Higham-certified CSA2 pruning (`N = 65,536`, Top-512) pruned `1,011 / 1,023` finalized sub-pages (`98.8%`) with `0/512` exact diffs (`0.0905 ms -> 0.0123 ms`, `7.36×`).
 - **NVMe Engram & VMM loader:** `QD=12` `O_DIRECT` Engram reads (`12 × 16 KiB`) dropped from `3.408 ms` (`QD=1`) to `0.416 ms` (`8.19×`), leaving `0.011 ms` exposed stall behind `0.85 ms` DSpark. `PackVmmLoader` (`64 KiB O_DIRECT`) streamed `148.05 MB` at `2.15 GB/s` (`4.3×` over `mmap`), and real Layer-2 expert scales (`194,560` rows) compressed `6.48×` (`22.12 MB -> 3.42 MB`, `91.85%` 1-bit, `8.15%` 2-bit, `0.0005%` raw, `64/64` SHA-256 verified).
 

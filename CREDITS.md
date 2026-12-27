@@ -37,7 +37,6 @@ Thank you to the DGX Spark builders who published their code, notes and measurem
 - **DFlash / DSpark** ([`z-lab/dflash`](https://github.com/z-lab/dflash)) — Block-diffusion speculative drafting behind the model's native DSpark draft head.
 - **SpecInfer (Miao et al.)** — Tree-attention speculative decoding and distribution-preserving residual rejection sampling (`TVD = 0.0` relative to the target model).
 - **Philox4x32-10 (Salmon et al., SC11)** — Counter-based PRNG behind bit-identical FP64 Gumbel-Max verification in solo and batched decode (`include/ds41_sampler.hpp`, `include/ds41_dspark_gumbel_1ag.hpp`).
-- **RadixAttention (SGLang)** — Prefix-tree KV sharing design, studied in the standalone `include/ds41_kv_database.hpp`.
 - **Suffix automata and corpus suffix trees** — Exact prompt and context n-gram drafting (`include/ds41_stochastic_sam.hpp`, `include/ds41_corpus_suffix.hpp`).
 - **DeepSelect** ([`deepseek-ai/DeepSelect`](https://github.com/deepseek-ai/DeepSelect), MIT, © 2025 DeepSeek) — Filtering candidates early and refining only the survivors in shared memory, adapted to the CSA2 candidate and L20 block selectors (`include/ds41_csa2_longctx.cuh`). No code copied.
 - **Databricks Dolly 15k** ([`databricks/databricks-dolly-15k`](https://huggingface.co/datasets/databricks/databricks-dolly-15k), CC BY-SA 3.0) — 141 of its questions are among the prompts behind the four numbers of `DS41_SAMPLED_SIBLING` (`tools/fit_draft_sibling.py`). None of its text is in this repository.

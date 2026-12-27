@@ -8,7 +8,7 @@ This guide builds the CUDA library and Rust frontend once, packs the model, and 
 | :--- | :--- |
 | Four Sparks with a switch | [tp4.md](tp4.md) |
 | Four Sparks in a cable ring | [switchless-ring.md](switchless-ring.md) |
-| Three Sparks (experimental) | [tp3.md](tp3.md) |
+| Three Sparks | [tp3.md](tp3.md) |
 | Two Sparks | [tp2.md](tp2.md) |
 | One Spark | [tp1.md](tp1.md) |
 
@@ -57,6 +57,18 @@ scripts/cluster_start.sh --config cluster.conf
 **Launcher scripts:** update the whole `scripts/` directory. `cluster_4x_start.sh`, `cluster_4x_stop.sh`, `cluster_3x_start.sh` and `cluster_3x_stop.sh` still work and call `cluster_start.sh` and `cluster_stop.sh`. The first start after the update reads both Engram tables of each node once to check them ([`DS41_VERIFY_ENGRAM`](tuning.md#1-operational-settings-scriptsclusterconfexample)).
 
 Native Vision (on by default since v0.10.1) binds the 266 vision tensors zero-copy from the `rank0.ds41` you already have; no repacking is needed. When upgrading from v0.10.0 to v0.10.1, update the launcher and `ds41-serve` together on all nodes (`libds41_fast.so` is unchanged).
+
+### Upgrading to v0.20.0
+
+- Update `ds41-serve` and `libds41_fast.so` together on all Sparks. v0.20.0 refuses older files (startup protocol 22 → **26**, C interface 3 → **4**).
+- **With sparknet**, as on a ring of four Sparks: remove `SPARKNET_ROCE_QP_TIMEOUT=10` from your `cluster.conf` ([why](#two-to-four-sparks-set-a-longer-network-limit)).
+- **Chat streams send the token counts only on request**, as OpenAI does. If your program reads `usage` from a stream, let it send `"stream_options": {"include_usage": true}`.
+- **Chat answers keep their spaces and new lines at both ends.** The generated tokens are the same. If your program compares whole answers, let it trim them.
+- **With `DS41_JSON_SCHEMA=1`:** a schema can no longer continue a text (`"wo_eos": true`) or answer a `task`. Such requests get HTTP `400`; before, the JSON could be broken.
+- **`/v1/messages` with `top_p` or `top_k` but no `temperature`** is now drawn at temperature 1, the default of that API. Before, the answer was the one of temperature 0. Send `"temperature": 0` to keep it.
+- A positive temperature below 2<sup>−20</sup> (about 0.00000095) is rounded up to that value, so the seed can still break ties.
+- A `min_p` outside the range 0 to 1 or of the wrong type gets HTTP `400`. The previous server ignored `min_p`.
+- Programs that use the C interface with grammars: [what changes](tuning.md#ds41_json_schema).
 
 ## From Hugging Face to the first request
 
@@ -627,3 +639,25 @@ cargo run --manifest-path front/Cargo.toml -- --allow-scaffold \
 ```
 
 Use the mock only for frontend checks. It provides no model performance results.
+
+## Fixes in v0.20.0
+
+- **Stopping the server** gives it up to half a second to send the last replies, including HTTP 503 for a prompt it stopped scoring. Queued requests also get an error if the engine thread crashes during shutdown.
+- **HEAD replies** have no body. A wrong method on a known address still gets the same plain 404. Unknown API addresses get a JSON error.
+- **On one or two Sparks**, raising `DS41_MIN_FREE_MIB` now leaves more RAM free when the server chooses how many experts to keep. With the default the choice is the same as before.
+- **Temperatures below 0.000001** could give the wrong token. The answer of a seed can change there.
+- **Spaces and new lines at both ends of an answer** arrive now. Before, the server cut them, so pasted code lost the indentation of its first line.
+- **Many large requests with new pictures at once:** a request that waits for the picture decoder no longer keeps the decoded file of that picture, and such requests have a common memory limit. Above it a request gets HTTP 503 or 529 and can be sent again. Before, 80 of them with 15&nbsp;MiB each could take more than 4&nbsp;GiB on the first Spark. Requests that are still arriving do not count yet.
+- **Long lists and objects as tool arguments** are sent in one piece. While the model wrote them, a stream was silent, so a program or proxy could give up. Now it gets a sign of life every 10&nbsp;s by default.
+- **Two to four Sparks, a short pause of the network** could stop the engine. The network card now keeps trying several times longer. Since v0.6.0.
+- **Three Sparks, long pauses with `DS41_PEERS` on Wi-Fi:** running chats no longer wait for that network when a conversation leaves the memory, the context memory grows or a picture is shared. With four long prompts 7 of 8 rounds had a pause above 1.6&nbsp;s, now none ([table](tp3.md#control-traffic-over-the-cables)).
+- **Three and four Sparks, a long prompt that never started:** from about 17,000 tokens on (25,000 on three) it could wait without end while short prompts kept coming next to running answers. Now at most three rounds of short prompts go first. In v0.12.0 to v0.19.0, on three Sparks since v0.16.0.
+- **A full drive** could stop the engine while `/health` still said `ok`, because the log could not be written. Now the server goes on without that line. If its engine thread ends for another reason, `/health` turns to `503` and all requests get an error at once. A server can now also be stopped while the drive is full. Also in v0.19.0.
+- **Three Sparks, many long chats:** the context memory could grow until the watchdog stopped the server. It now stops growing 512&nbsp;MiB earlier, as on one and two Sparks.
+- **Three and four Sparks, too little free memory:** if the pack cannot fit, the start says so before it loads the model. If only the larger prompt chunks do not fit, it uses smaller ones and logs a warning.
+- **An interrupted start** no longer blocks the next one while it reads new Engram files.
+- **A drive that hangs** while the server stops can no longer write into memory that was already freed. Very unlikely, and also in v0.19.0.
+- **One Spark, memory runs out while a draft is prepared:** the engine now always stops with a final error, as the server already did. Before, a program that calls the library itself could try the step again and get other tokens.
+- **A [numerical fault](#numerical-faults)** during an answer ends the request at once also with `DS41_END_EARLY=0`. If the cleanup after a fault fails halfway, the engine stops instead of going on.
+- **A [numerical fault](#numerical-faults)** also removes the cached prompt it may have come from. A second chat that had started from the same prompt and was still running could bring it back into the cache. Very unlikely, and also in v0.19.0. A copy on the SSD (`DS41_NVME_KV=1`, off by default) is not removed yet.
+- **Turning thinking off:** `"thinking": {"type": "disabled"}` and `chat_template_kwargs: {"thinking_mode": "chat"}` were ignored in chat completions and now work.
