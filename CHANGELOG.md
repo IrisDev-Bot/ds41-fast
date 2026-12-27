@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+The generated tokens stay the same. Measured with one chat over 30 prompts, with the GPU clock capped at 2,200&nbsp;MHz.
+
+**Faster**
+
+- **Four Sparks, +1.2%:** more weights are loaded beside the attention ([`DS41_ATTN_L2PF_MB=12`](docs/tuning.md#ds41_attn_l2pf_mb)). Two Sparks have it already.
+- **One Spark, +0.9%:** a new expert stays where it was read, without a copy ([`DS41_TP1_ROTATE_SLOTS`](docs/one-and-two-sparks-details.md#experts-that-stay-where-they-were-read)). `0` switches it off.
+- **One Spark, +0.7%:** guesses of the next experts learn from their last errors ([`DS41_OFFLOAD_ROUTER_PRED_LEARN`](docs/one-and-two-sparks-details.md#read-ahead-for-the-next-layer)). `0` switches it off. I measured the two for one Spark one at a time, not yet together.
+
+**Fixed**
+
+- `reasoning_effort` in `chat_template_kwargs` counts, too. The field at the top level wins if both are there.
+- `/v1/responses`: when the engine fails in the middle of a stream, the text so far is closed and listed in the answer.
+- When one of the readers of Engram rows breaks, later prompts no longer read these rows twice. Too little memory in one of them no longer ends the server at once.
+- The launcher no longer calls the server of v0.20.0 to v0.20.2 old. All three have the same one.
+- `DS41_PAGE_KINDS=0` no longer measures the memory at the start. An empty value now means the default.
+- The start log also shows `DS41_KV_SEARCH_ASIDE` when it is on by default.
+
 ## v0.20.2 — 2026-12-27
 
 Faster answers on four Sparks. One, two and three Sparks run as with v0.20.1. The generated tokens are the same.
