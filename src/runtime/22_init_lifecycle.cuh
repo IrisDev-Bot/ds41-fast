@@ -1737,8 +1737,8 @@ bool Ds41Tp4Runtime::init(
     const char* search = std::getenv("DS41_KV_SEARCH_ASIDE");
     kv_search_mode_ = ds41::longctx::kv_search_mode(search, weights_->world_size());
     if (!ds41::decode_fused::decode_pdl_env_enabled()) kv_search_mode_ &= ~ds41::kv_search::kBack;
-    if (search)
-        std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_KV_SEARCH_ASIDE=%u\n", weights_->rank(), static_cast<unsigned>(kv_search_mode_));
+    if (search || kv_search_mode_ != 0u) // silent when off by default
+        std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_KV_SEARCH_ASIDE=%u%s\n", weights_->rank(), static_cast<unsigned>(kv_search_mode_), search ? "" : " (default)");
     {
         const auto& ef = ds41::decode_evict_first::snapshot();
         if (ef.mask != 0u || !ef.known) {
