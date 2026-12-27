@@ -159,7 +159,9 @@ Measured on 2026-12-26 with one 200G cable and v0.20.0: default settings, CUDA 1
 | :--- | ---: | ---: | ---: | ---: | ---: |
 | Cold prefill, tokens / TTFT, tok/s | 6,131 | 8,540 | 8,917 | 9,084 | 8,966 |
 
-A long prompt is read in chunks of 16,384 tokens. If no other request is running, the prompt has no pictures, and the last one, two or three chunks can take in the rest of the prompt with up to 18,432 tokens each, they do, and the prompt needs one chunk less: the first token of 17K new tokens comes 25% sooner, of 36.5K 9%. At the lengths in this table that makes no clear difference. Compared with v0.19.0, the first token comes between 2.7% sooner (16K) and 2.3% later (256K).
+A long prompt is read in chunks of 16,384 tokens. If no other request is running, the prompt has no pictures, and the last one, two or three chunks can take in the rest of the prompt with up to 18,432 tokens each, they do, and the prompt needs one chunk less: the first token of 17K new tokens comes 25% sooner, of 36.5K 9%. At the lengths in this table that makes no clear difference.
+
+Compared with v0.19.0, the first token comes between 2.7% sooner (16K) and 2.3% later (256K).
 
 These prompts are synthetic. Ordinary text needs more experts from the SSD: with v0.19.0 its rate was three quarters of the `sparkDash` rate of that version at 32K and four fifths at 128K ([numbers](one-and-two-sparks-details.md#ordinary-text-as-a-prompt)). `sparkDash` itself reports a higher rate, because it subtracts the 0.41&nbsp;s of a very short prompt ([how](benchmarks.md#how-sparkdash-measures)): 9,575&nbsp;tok/s at 32K and 9,353&nbsp;tok/s at 128K.
 

@@ -123,7 +123,11 @@ After the start, every rank logs `EXPERIMENTAL world_size=3`, `split prefill (pi
 
 - **Rows:** each rank keeps a third of the rows of a chunk: 5462, 5462 and 5460 of 16,384. The first two counts are equal and even, so that a pair of compressed KV rows never spans two ranks. All layers that run split use CQSP-64, which needs a pack without attention shards (the default). In a chunk of several prompts the last three layers do not.
 - **Halves:** a chunk of 7,168 rows or more is cut in two, so that one half computes while the other is on the wire: 4224 + 3968 rows of 8,192, and 9216 + 7168 of 16,384. Two chunks of 16,384 can run as a pair (paired 32K). If the log says `off`, a chunk runs as one batch.
-- **Shorter chunks and the decoder tail:** they run as one batch. Above 384 rows they take the tiled MoE kernels, and four ranks do so above 768. The lower limit is for chunks such as the 593 rows of four short prompts; it is an estimate, not a measurement on three Sparks. If the log says `p13c`, they keep the kernel for few rows, which is exact but slower on long chunks. `DS41_PREFILL_MOE_P13C_MAX_M`, equal on every rank, moves the limit. The tail drops rows it no longer needs at every layer ([exceptions](tuning.md#ds41_tp3_cyclic3_ced)). With `DS41_TP3_CYCLIC3_CED=0` it does so only at layers 20, 24, 28, 32 and 36 while it runs split.
+- **Shorter chunks and the decoder tail:** they run as one batch. Above 384 rows they take the tiled MoE kernels, and four ranks do so above 768. The lower limit is for chunks such as the 593 rows of four short prompts; it is an estimate, not a measurement on three Sparks.
+
+  If the log says `p13c`, they keep the kernel for few rows, which is exact but slower on long chunks. `DS41_PREFILL_MOE_P13C_MAX_M`, equal on every rank, moves the limit.
+
+  The tail drops rows it no longer needs at every layer ([exceptions](tuning.md#ds41_tp3_cyclic3_ced)). With `DS41_TP3_CYCLIC3_CED=0` it does so only at layers 20, 24, 28, 32 and 36 while it runs split.
 - **Engram:** each rank gets only the rows of its own third, about 11 MiB per peer and layer for 16,384 rows instead of 192 MiB. They travel over the host links, so `DS41_ENGRAM_ASYNC_ROCE_PREFILL` has no effect. `DS41_ENGRAM_SPARSE_A2A=0` on every rank returns to the full rows.
 
 ### Compare the prefill switches
@@ -205,7 +209,9 @@ More tests check single parts with three-rank sizes, each on one Spark:
 
 `make bench-tp3-wob-rowslices-gpu` is a measurement, not a test. It takes a few seconds and tells whether starting part of `wo_b` during the network wait would save more than 10 µs per layer. The engine does not do that yet.
 
-`make bench-tp3-router-shared-gpu` compares every bit of the two grids of `DS41_TP3_ROUTER_ONE_WAVE` with the old one and times 40 layers of each with a cold L2 cache, on one Spark. The last lines say which bits of the switch should be on. It does the same for `DS41_TP3_ROUTER_RANK2`: the router alone on rank 2, and the shared expert plus the CSR from rank 2's packet on ranks 0 and 1, with a pause of `--gather-us` in place of the network. The last lines have one verdict for `1` (up to 16 rows) and one for `2` (up to 32).
+`make bench-tp3-router-shared-gpu` compares every bit of the two grids of `DS41_TP3_ROUTER_ONE_WAVE` with the old one and times 40 layers of each with a cold L2 cache, on one Spark. The last lines say which bits of the switch should be on.
+
+It does the same for `DS41_TP3_ROUTER_RANK2`: the router alone on rank 2, and the shared expert plus the CSR from rank 2's packet on ranks 0 and 1, with a pause of `--gather-us` in place of the network. The last lines have one verdict for `1` (up to 16 rows) and one for `2` (up to 32).
 
 `make bench-tp3-qtail-gpu` times `wq_b` with 24, 22, 20 and 18 heads on one Spark, and what rank 2 needs for the heads it takes over. It compares every bit first. The last line says whether 18 heads save at least 8 µs per layer at 6 rows, the limit below which `DS41_TP3_QTAIL_HEADS` is not worth a run on three nodes.
 

@@ -205,9 +205,13 @@ New images also need memory for their pixels: 256 MiB for all requests together.
 
 If one request needs more, the answer is a `400` with the numbers: send the images over several turns. If other requests hold the memory, the answer is a `503`, or a `529` on `/v1/messages`: try again.
 
-While a request waits, the server also keeps the files of its images that it has seen before. `/v1/responses` keeps the new input as well if it is going to store the response, and the tools and instructions that its answer repeats; up to 256 KiB of each is not counted. A conversation that is deleted or evicted while a request continues it also counts, until that request ends. All requests together may keep 256 MiB, and up to 1 GiB if enough RAM is free. Above that the answer is the same `503` or `529`.
+While a request waits, the server also keeps the files of its images that it has seen before. `/v1/responses` keeps the new input as well if it is going to store the response, and the tools and instructions that its answer repeats; up to 256 KiB of each is not counted. A conversation that is deleted or evicted while a request continues it also counts, until that request ends.
 
-New images are decoded two at a time. A request that waits for this keeps its own text, but not the decoded file of the image that waits. These requests have a limit of their own: 256 MiB together, and up to 2 GiB if enough RAM is free. That is 12 to about 100 requests with an image of 15 MiB each. Above that the answer is the `503` or `529`, too. Requests that are still arriving do not count yet, up to 32&nbsp;MiB each: if many clients send large images at the same moment, limit them in front of the server.
+All requests together may keep 256 MiB, and up to 1 GiB if enough RAM is free. Above that the answer is the same `503` or `529`.
+
+New images are decoded two at a time. A request that waits for this keeps its own text, but not the decoded file of the image that waits.
+
+These requests have a limit of their own: 256 MiB together, and up to 2 GiB if enough RAM is free. That is 12 to about 100 requests with an image of 15 MiB each. Above that the answer is the `503` or `529`, too. Requests that are still arriving do not count yet, up to 32&nbsp;MiB each: if many clients send large images at the same moment, limit them in front of the server.
 
 With `DS41_VISION_ASYNC=1` the images are encoded one after another and give their memory back. So one request can bring more new images than the last column.
 
