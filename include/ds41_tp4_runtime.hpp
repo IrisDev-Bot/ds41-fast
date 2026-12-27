@@ -5231,6 +5231,7 @@ private:
     int              dspark_int4_hidden_    = 0;
     // DS41_DRAFT_VOCAB: the drafter leaves out the tokens of scripts that the text does not use.
     bool init_draft_vocab(std::string* err_out);
+    bool init_draft_vocab_packed(ds41::draft_vocab::Mode mode, std::string* err_out);
     // `token`: the last one of the text, at position `anchor`. It may not have been fed yet.
     bool draft_vocab_fits(int slot, int token, int anchor) const noexcept {
         return draft_vocab_.rows > 0 && ds41::draft_vocab::kept(token) &&
@@ -5240,7 +5241,11 @@ private:
                            const ds41::SampleParams* sample_params, int B) const noexcept;
     void count_draft_vocab(bool small) noexcept;
     int  last_draft_vocab_rows_ = 0;
-    ds41::draft_vocab::Tables     draft_vocab_{};
+    const int32_t* draft_vocab_row_ids() const noexcept {
+        return draft_vocab_packed_.row_ids != nullptr ? draft_vocab_packed_.row_ids : weights_->lmhead_g16().row_ids;
+    }
+    ds41::draft_vocab::Tables       draft_vocab_{};
+    ds41::draft_vocab::PackedTables draft_vocab_packed_{}; // three and four nodes: copies of the kept rows of the draft head
     ds41::draft_vocab::Follow     draft_vocab_follow_;
     ds41::draft_vocab::Mode       draft_vocab_mode_ = ds41::draft_vocab::Mode::Off;
     struct { uint64_t drafts = 0, small = 0, choices = 0; } draft_vocab_count_;

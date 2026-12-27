@@ -4981,8 +4981,9 @@ void Ds41Tp4Runtime::destroy() {
         dspark_int4_hidden_   = 0;
         freep(d_dspark_mk_i8_w_);
         freep(d_dspark_mk_i8_sc_);
-        freep(draft_vocab_.block);
+        if (!preserve_gpu_bufs) dvoc::release(draft_vocab_, draft_vocab_packed_);
         draft_vocab_           = {};
+        draft_vocab_packed_    = {};
         dspark_mk_i8_src_      = nullptr;
         dspark_mk_i8_v_local_  = 0;
         dspark_mk_i8_d_mk_     = 0;

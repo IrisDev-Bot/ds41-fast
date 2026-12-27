@@ -18,9 +18,10 @@ void test_switch() {
     for (int w = 1; w <= 4; ++w) {
         for (const char* v : {static_cast<const char*>(nullptr), ""}) CHECK(dv::parse_mode(v, w) == (w <= 2 ? dv::Mode::On : dv::Mode::Off));
         for (const char* v : {"0", "3", "11", "on", " 1"}) CHECK(dv::parse_mode(v, w) == dv::Mode::Off);
-        CHECK(dv::parse_mode("1", w) == (w <= 3 ? dv::Mode::On : dv::Mode::Off));
-        CHECK(dv::parse_mode("2", w) == (w <= 3 ? dv::Mode::Pick : dv::Mode::Off));
+        CHECK(dv::parse_mode("1", w) == dv::Mode::On);
+        CHECK(dv::parse_mode("2", w) == dv::Mode::Pick);
     }
+    for (int w : {0, 5, 8}) for (const char* v : {static_cast<const char*>(nullptr), "1", "2"}) CHECK(dv::parse_mode(v, w) == dv::Mode::Off);
     for (int p : {0, 63, 64, 127, 128, 1 << 20}) {
         for (uint64_t seed : {uint64_t{0}, uint64_t{7}, ~uint64_t{0}}) {
             CHECK(!dv::in_turn(dv::Mode::Off, p, seed) && dv::in_turn(dv::Mode::On, p, seed));
@@ -29,6 +30,19 @@ void test_switch() {
         CHECK(dv::in_turn(dv::Mode::Pick, p, 100) == even && dv::in_turn(dv::Mode::Pick, p, 101) == !even);
         CHECK(dv::in_turn(dv::Mode::Pick, p, 102) && !dv::in_turn(dv::Mode::Pick, p, 103));
     }
+}
+
+// Only Form::Plane may give the 4-bit plane of the target another order.
+void test_form() {
+    using dv::Form;
+    using dv::Mode;
+    for (int w = 1; w <= 4; ++w) for (const bool g16 : {false, true}) for (const bool bf16 : {false, true}) {
+        CHECK(dv::form_of(Mode::Off, w, g16, bf16) == Form::None);
+        const Form want = w <= 2 || (g16 && bf16) ? Form::Plane : g16 ? Form::None : Form::Packed;
+        for (const Mode m : {Mode::On, Mode::Pick}) CHECK(dv::form_of(m, w, g16, bf16) == want);
+    }
+    CHECK(dv::form_of(dv::parse_mode(nullptr, 4), 4, false, false) == Form::None); // the default on four nodes
+    CHECK(!dv::PackedTables{}.valid());
 }
 
 void test_ids() {
@@ -66,6 +80,20 @@ void test_rows() {
         }
     }
     CHECK(total == 4 * dv::kKeptIds);
+    // The copies of the kept rows with three and four nodes: whole CTAs, all kept ids, a third of the rows less.
+    for (int world : {3, 4}) for (int r = 0; r < world; ++r) {
+        const auto range = ds41::tp::vocab_range(r, world);
+        const int first = static_cast<int>(range.first), rows = static_cast<int>(range.size());
+        int n = 0, kept = 0, in = 0;
+        const auto s = dv::shard_order(first, rows, n, dv::kHeadTile);
+        for (int v = 0; v < rows; ++v) kept += dv::kept(first + v);
+        CHECK(static_cast<int>(s.size()) == rows && n % dv::kHeadTile == 0 && n >= kept && n < kept + dv::kHeadTile && n < rows * 7 / 10);
+        for (int i = 0; i < n; ++i) {
+            CHECK(i == 0 || s[static_cast<size_t>(i)] > s[static_cast<size_t>(i) - 1]); // ties go to the smaller id
+            in += dv::kept(first + s[static_cast<size_t>(i)]);
+        }
+        CHECK(in == kept && ds41::p37d::can_launch_packed7(5, n, 5120, false, false));
+    }
     int n = 1;
     for (const auto& [first, rows] : {std::pair{0, 0}, {0, 12}, {-8, 8}, {8, dv::kIds}, {1 << 30, 8}, {128000, 64}}) { // the last one has nothing to drop
         CHECK(dv::shard_order(first, rows, n).empty() && n == 0);
@@ -112,6 +140,7 @@ void test_follow() {
 
 int main() {
     test_switch();
+    test_form();
     test_ids();
     test_rows();
     test_follow();

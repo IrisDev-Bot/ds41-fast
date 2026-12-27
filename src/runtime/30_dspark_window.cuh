@@ -315,6 +315,7 @@ l2pf_windows::Span Ds41Tp4Runtime::dspark_draft_head_span() const noexcept {
     }
     if (h_dspark_meta_slab_ == nullptr) return {};
     const auto& s = *static_cast<const ds41::dspark_p17f::DsparkHostState*>(h_dspark_meta_slab_);
+    if (const auto& v = draft_vocab_packed_; v.packed7.draft5) return {v.packed7.draft5, v.draft5_bytes};
     if (s.packed7.draft5) return {s.packed7.draft5, s.draft5_bytes};
     return {s.packed7.tiles, s.packed7_bytes};
 }
@@ -1655,6 +1656,9 @@ bool Ds41Tp4Runtime::init_draft_vocab(std::string* err_out) {
     if (mode == dv::Mode::Off) return true;
     const auto& g16_view = weights_->lmhead_g16();
     const int shard = weights_->head_weight().rows, D_mk = dspark_mk_i8_d_mk_;
+    if (dv::form_of(mode, weights_->world_size(), dspark_head_g16_, dspark_head_bf16_refine_) == dv::Form::Packed) {
+        return init_draft_vocab_packed(mode, err_out);
+    }
     const char* why = g16_view.row_ids == nullptr ? "it needs DS41_LMHEAD_G16"
         : !dspark_head_g16_ || !dspark_head_bf16_refine_ || !owned_dspark_int8_head_.row_scale ? "it needs DS41_DSPARK_HEAD_G16 and DS41_DSPARK_HEAD_BF16_REFINE"
         : !dspark_mk_int8_ready_ || dspark_mk_i8_v_local_ != shard || D_mk % 16 != 0 ? "it needs the INT8 Markov table, 16 columns or a multiple"
@@ -1674,6 +1678,51 @@ bool Ds41Tp4Runtime::init_draft_vocab(std::string* err_out) {
     std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_DRAFT_VOCAB=%d: drafts read %d of %d rows (%.1f MiB of copies)\n",
                  weights_->rank(), static_cast<int>(mode), draft_vocab_.rows, shard,
                  static_cast<double>(dv::Tables::bytes(draft_vocab_.rows, D_mk)) / (1 << 20));
+    return true;
+}
+
+// Three and four nodes. The target may read the INT8 head of the drafter, so it keeps its order and the kept rows are copied.
+bool Ds41Tp4Runtime::init_draft_vocab_packed(ds41::draft_vocab::Mode mode, std::string* err_out) {
+    namespace dv = ds41::draft_vocab;
+    const int shard = weights_->head_weight().rows, D_mk = dspark_mk_i8_d_mk_;
+    const auto* state = static_cast<const ds41::dspark_p17f::DsparkHostState*>(h_dspark_meta_slab_);
+    const CertInt8HeadView& head = weights_->has_cert_int8_head() ? weights_->cert_int8_head() : owned_dspark_int8_head_;
+    int kept = 0;
+    const std::vector<int32_t> ids = dv::shard_order(weights_->head_vocab_offset(), shard, kept, dv::kHeadTile);
+    const char* why = ids.empty() ? "this shard has no other vocabulary"
+        : !state || !state->packed7.tiles || state->packed_scale != head.row_scale || head.split_nibble ? "it needs the packed INT8 draft head"
+        : !dspark_mk_int8_ready_ || dspark_mk_i8_v_local_ != shard || D_mk % 16 != 0 ? "it needs the INT8 Markov table, 16 columns or a multiple"
+        : gumbel_top8_cfg_.hybrid_toprace ? "it does not work with DS41_HYBRID_TOPRACE" : nullptr;
+    if (why == nullptr) {
+        const int8_t* raw = head.w_int8; // the drafter dropped it unless the target needs it
+        int8_t* unpacked = nullptr;
+        cudaError_t st = cudaSuccess;
+        if (raw == nullptr) {
+            st = ds41::dspark_p17f::restore_raw_head(state->packed7, raw, stream_);
+            unpacked = const_cast<int8_t*>(raw);
+        }
+        if (st == cudaSuccess) {
+            st = dvoc::build_packed(draft_vocab_, draft_vocab_packed_, ids, kept, raw, head.row_scale, kHiddenSize, d_dspark_mk_i8_w_,
+                                    d_dspark_mk_i8_sc_, D_mk, state->packed7.draft5 != nullptr, stream_);
+        }
+        if (unpacked != nullptr) (void)cudaFree(unpacked);
+        if (st == cudaErrorMemoryAllocation) {
+            (void)cudaGetLastError();
+            why = "no memory for its copies";
+        } else if (!check_cuda(st, "build the copies of DS41_DRAFT_VOCAB", err_out)) {
+            return false;
+        }
+    }
+    if (why != nullptr) {
+        std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_DRAFT_VOCAB: not active, %s\n", weights_->rank(), why);
+        return true;
+    }
+    draft_vocab_mode_ = mode;
+    draft_vocab_follow_.reset(cfg_.max_slots);
+    const size_t bytes = dv::Tables::bytes(kept, D_mk) + static_cast<size_t>(kept) * (kHiddenSize + sizeof(int32_t)) +
+                         draft_vocab_packed_.packed7_bytes + draft_vocab_packed_.draft5_bytes;
+    std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_DRAFT_VOCAB=%d: drafts read %d of %d rows (%.1f MiB of copies)\n",
+                 weights_->rank(), static_cast<int>(mode), kept, shard, static_cast<double>(bytes) / (1 << 20));
     return true;
 }
 
