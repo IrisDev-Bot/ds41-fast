@@ -402,13 +402,6 @@ inline constexpr size_t chunk_start_mib(int world_size, int32_t rows) noexcept {
     return static_cast<size_t>(static_cast<double>(rows) * per_row + 64.0) + rest;
 }
 
-// Check the rows left after clamping. Zero in the minimum vote tells every rank to stop.
-inline int32_t chunk_start_vote(int world_size, int32_t rows, bool known, size_t avail_mib, size_t floor_mib) noexcept {
-    if (world_size < 3) return rows; // the expert budget checks the rest of the start
-    if (!known) return std::min(rows, 8192);
-    return avail_mib >= floor_mib && avail_mib - floor_mib >= chunk_start_mib(world_size, rows) ? rows : 0;
-}
-
 // DS41_PREFILL_LONG_ROWS=<rows>, 0 = off, unset or 1 = the longest: see next_long_chunk(). Two nodes only, and only with full
 // chunks of the usual size.
 inline int32_t prefill_long_rows(const char* v, int world_size, int32_t chunk) noexcept {
