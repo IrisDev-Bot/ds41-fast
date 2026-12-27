@@ -35,7 +35,7 @@ BENCH_SCRIPT = os.path.join(TOOLS_DIR, "bench_full_suite.py")
 CAL_SCRIPT = os.path.join(TOOLS_DIR, "calibrate_dspark_proposal.py")
 SCAN_SCRIPT = os.path.join(TOOLS_DIR, "scan_sm121_binary.py")
 PARITY_SCRIPT = os.path.join(TOOLS_DIR, "check_prefix_parity.py")
-CSUF_SCRIPT = os.path.join(TOOLS_DIR, "build_corpus_suffix_p28b.py")
+CSUF_SCRIPT = os.path.join(TOOLS_DIR, "build_corpus_suffix.py")
 MODEL_ID = "deepseek-v4.1-flash-1214"
 
 
@@ -783,7 +783,7 @@ def test_scan_sm121_and_csuf_pack_sha(tmpdir: str) -> None:
         sys.path.insert(0, TOOLS_DIR)
     import ast
     import scan_sm121_binary as scan_mod
-    import build_corpus_suffix_p28b as csuf_mod
+    import build_corpus_suffix as csuf_mod
     import stat
     import struct
     import types
@@ -1045,7 +1045,7 @@ def test_scan_sm121_and_csuf_pack_sha(tmpdir: str) -> None:
         )
         assert r.returncode == expected_rc, (mode, r.returncode, r.stdout, r.stderr)
 
-    # 3. build_corpus_suffix_p28b --pack-rank0 extraction + validations (P2-8 regressions)
+    # 3. build_corpus_suffix --pack-rank0 extraction + validations (P2-8 regressions)
     pack_path = os.path.join(tmpdir, "rank0.ds41")
     fake_sha = bytes(range(1, 33))
     hdr = struct.pack("<8sIIIIQQQQ", b"DS41PACK", 1, 0, 4, 0, 0, 112, 112, 112) + fake_sha + (b"\x00" * 24)

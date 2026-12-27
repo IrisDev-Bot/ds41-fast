@@ -200,7 +200,7 @@ More tests check single parts with three-rank sizes, each on one Spark:
 | `make test-ring3-gpu` | The GPU ring with three ranks in one process: reductions, gathers, merges, graph replay, more than 16 prefill reduce-scatters in a row, the Q heads that rank 2 sends (`DS41_TP3_QTAIL_HEADS`), a slow and a dead rank. Run it before the first start |
 | `make test-tp3-width-gpu` | Expert and drafter kernels at width 768, and the uneven QKV, Engram and drafter shards. Needs about 13&nbsp;GB |
 | `make test-tp3-prefill-moe-gpu` | The tiled prefill kernels at width 768 on 385 to 16,384 rows, also into the ring slots of each rank |
-| `make test-p17g-attn-swa-gpu` | Attention with 24 heads |
+| `make test-attn-swa-gpu` | Attention with 24 heads |
 | `make test-tp3-lmhead-g16-gpu` | The 4-bit LM head against the BF16 head on all three vocabulary shards |
 
 `make bench-tp3-wob-rowslices-gpu` is a measurement, not a test. It takes a few seconds and tells whether starting part of `wo_b` during the network wait would save more than 10 µs per layer. The engine does not do that yet.

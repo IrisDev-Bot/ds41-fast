@@ -6108,7 +6108,7 @@ private:
 };
 
 // Lightweight debug/unit-test wrappers around the runtime's exact MXFP8 linear kernels
-// (used by `tests/test_pass8b_sharded_reads.cu` for real-pack 0-ULP parity & microbenchmarks).
+// (used by `tests/test_sharded_reads.cu` for real-pack 0-ULP parity & microbenchmarks).
 void debug_act_quant_mxfp8(
     const __nv_bfloat16* d_x_bf16,
     uint8_t* d_act_fp8,

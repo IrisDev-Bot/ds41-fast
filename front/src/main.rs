@@ -10457,7 +10457,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     }
 
     #[test]
-    fn test_pass5c_top_p_top_k_and_prometheus_metrics() {
+    fn test_top_p_top_k_and_prometheus_metrics() {
         let lib = default_lib_path();
         let eng = ffi::LoadedEngine::load(lib, 16).expect("load mock lib");
 
@@ -11264,7 +11264,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     }
 
     #[test]
-    fn test_pass11d_prometheus_queue_depth_coalesce_and_nodelay_sse() {
+    fn test_prometheus_queue_depth_coalesce_and_nodelay_sse() {
         // 1. Coalesce window parser: default is 1,000 us (1.0 ms) to eliminate C2..C16 split-prefills,
         //    DS41_DRIVER_COALESCE_US wins, explicit "0" respected
         assert_eq!(parse_driver_coalesce_us(None, None, 16), 1_000);
@@ -11349,7 +11349,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     }
 
     #[test]
-    fn test_pass15l_think_close_holdback_and_burst_cap_parser() {
+    fn test_think_close_holdback_and_burst_cap_parser() {
         // 1. Normal 1-byte, 4-byte, and multi-byte UTF-8 tokens MUST flush with 0 holdback!
         for tok in ["a", "The ", "Hello", "a < b", "foo<a", "你好", "🚀", "x</t?"] {
             assert_eq!(think_close_holdback_bytes(tok), 0, "unexpected holdback for {tok:?}");
@@ -11418,7 +11418,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     }
 
     #[test]
-    fn test_pass16j_incremental_sse_decoder_exact_parity() {
+    fn test_incremental_sse_decoder_exact_parity() {
         let tok = default_fallback_tokenizer();
         let cases = [
             ("Simple ASCII response with numbers 12345.", false),
@@ -11468,7 +11468,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     }
 
     #[test]
-    fn test_pass17h_json_seed_parsing_and_forwarding() {
+    fn test_json_seed_parsing_and_forwarding() {
         // 1. Unit checks for json_seed_or (default 42 when omitted/null/non-numeric, exact uint64 when present)
         let r_omit = parse_json(r#"{"messages":[{"role":"user","content":"hi"}]}"#).unwrap();
         assert_eq!(json_seed_or(&r_omit, 42), 42);
@@ -11602,7 +11602,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     }
 
     #[test]
-    fn test_pass44b_http_hardening_conn_cap_slowloris_413_100_continue_and_bind() {
+    fn test_http_hardening_conn_cap_slowloris_413_100_continue_and_bind() {
         // 1. Bind address guard refuses non-loopback unless --allow-remote-bind is set
         for ok_addr in ["127.0.0.1:8199", "[::1]:18899", "localhost:8199", "127.0.0.2:8080"] {
             assert!(check_bind_addr_allowed(ok_addr, false).is_ok(), "{ok_addr}");
@@ -11746,7 +11746,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     }
 
     #[test]
-    fn test_pass44b_anthropic_parity_and_thinking_blocks() {
+    fn test_anthropic_parity_and_thinking_blocks() {
         // 1. max_tokens ceiling raised to 131072 and invalid params return 400
         let ok_large = parse_json(
             r#"{"max_tokens":131072,"temperature":0.0,"top_p":0.95,"top_k":40,"messages":[{"role":"user","content":"hi"}]}"#,
@@ -11810,7 +11810,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     }
 
     #[test]
-    fn test_pass44b_split_thinking_and_multiblock_encoding() {
+    fn test_split_thinking_and_multiblock_encoding() {
         // 1. split_thinking edge cases (thinking_prefilled=true and false)
         let p1 = dsml_parser::parse_dsml_completion_with_think(
             "thought</think>Use <think> tags\n<｜DSML｜ calls><｜DSML｜ invoke name=\"ping\"></｜DSML｜ invoke></｜DSML｜ calls>",
@@ -11872,7 +11872,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     }
 
     #[test]
-    fn test_pass44c_review_fixes() {
+    fn test_review_fixes() {
         use encoding1214::{encode_messages_1214, ChatMessage, ContentBlock};
 
         // 1. Query string stripping (Claude Code ?beta=true on /v1/messages & count_tokens)

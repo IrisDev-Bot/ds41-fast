@@ -140,7 +140,7 @@ For full scans with up to eight decode rows, `DS41_LONGCTX_SHARED_IDX=1` (defaul
 `DS41_LONGCTX_CERT_PRUNE=1` (default `1`) seeds each row with 2,048 exact scores per rank and screens remaining full pages via their 256 scale bytes. Skipping the 4,096 value bytes requires a strict certificate for every row using that page; partial pages and nonpositive thresholds fall back to exact scoring with no extra per-page storage.
 
 - `make -j8 test-host` exercises the packed host model and reports logical page traffic.
-- `make test-p33d-gpu` on GB10 verifies graph replays against independent MXFP4 scores and a CPU sort across all four rank offsets, timing six-row replays at 16K and 64K compressed keys for both top-512 and production top-2,048 candidate-block capacity.
+- `make test-longctx-gpu` on GB10 verifies graph replays against independent MXFP4 scores and a CPU sort across all four rank offsets, timing six-row replays at 16K and 64K compressed keys for both top-512 and production top-2,048 candidate-block capacity.
 - For end-to-end A/B comparisons, keep `DS41_BATCH_INVARIANT_EXACT=1`, prompts, output lengths, and sampling seeds fixed across ranks, and compare decode throughput separately from prefill alongside emitted tokens and speculative acceptance counts.
 
 ### 200G ConnectX-7 RoCE Direct-4 Microbenchmarks

@@ -7,7 +7,7 @@
 //
 // Included inside `namespace ds41::runtime { namespace { ... } }` from
 // `src/ds41_tp4_runtime.cu` (right after `ds41_prefill_ldmatrix_moe.cuh`),
-// or standalone inside `tests/test_p16a_w1w3_gpu.cu`.
+// or standalone inside `tests/test_w1w3_kernels_gpu.cu`.
 //
 // GB10 sm_121a Silicon-Verified Microarchitecture (100% 0-ULP bit-exact):
 //   1. 3-stage unrolled-by-3 `cp.async` pipeline (`cp.async.wait_group 1` in

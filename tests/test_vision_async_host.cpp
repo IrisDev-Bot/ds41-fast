@@ -15,7 +15,7 @@
 //   9. a job that goes away while the GPU may still use its buffers leaks them; otherwise all memory comes back
 //  10. every job has a deadline, and a failed job is never retried
 //
-// The real attention kernel and the real encoder need a GPU: tests/test_v07_vision_gpu.cu.
+// The real attention kernel and the real encoder need a GPU: tests/test_vision_gpu.cu.
 // ============================================================================
 
 #include "ds41_fast.h"
