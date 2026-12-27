@@ -389,13 +389,13 @@ __global__ __launch_bounds__(128, 4) void rt_linear_mxfp8_mma_smallm_kernel(
     }
 }
 
-// Pass 7A: 2-Stage cp.async.cg.L2::cache_hint Multi-Warp Blackwell MXFP8 Decode MMA (`mma.m16n8k32.e4m3.e4m3`)
+// 2-Stage cp.async.cg.L2::cache_hint Multi-Warp Blackwell MXFP8 Decode MMA (`mma.m16n8k32.e4m3.e4m3`)
 // - Overlaps DRAM W_fp8 streaming (evict_first) + A_fp8 (evict_last) with Tensor Core MMA via 2-stage cp.async!
 // - Covers ALL M = 1..96 in a SINGLE grid.y=1 pass (eliminates M=96 grid.y=2 double DRAM reads on wq_b/wo_b!)
 // - Optional FUSE_FP8_QUANT (N_TILE == 32): fuses Block-32 MXFP8 quant into wo_a epilogue (0B extra SMEM, -40 launches!)
 // - Optional DUAL_OUT: fuses wq_a + wkv (same A_fp8 input) into 1 launch (-40 launches + zero wkv tail wave!)
 // - 0-ULP BIT-EXACT to rt_linear_mxfp8_mma_smallm_kernel & rt_linear_mxfp8_mma_tiled_kernel!
-// Pass 7A-Final: 2-Stage cp.async.cg.L2::cache_hint Multi-Warp Blackwell MXFP8 Decode MMA (`mma.m16n8k32.e4m3.e4m3`)
+// 2-Stage cp.async.cg.L2::cache_hint Multi-Warp Blackwell MXFP8 Decode MMA (`mma.m16n8k32.e4m3.e4m3`)
 // - Overlaps DRAM W_fp8 streaming (evict_first) + A_fp8 (evict_last) with Tensor Core MMA via 2-stage cp.async!
 // - Covers ALL M = 1..96 in a SINGLE grid.y=1 pass (eliminates M=96 grid.y=2 double DRAM reads on wq_b/wo_b!)
 // - Optional FUSE_FP8_QUANT (N_TILE == 32): fuses Block-32 MXFP8 quant into wo_a epilogue (0B extra SMEM, -40 launches!)
@@ -1197,7 +1197,7 @@ cudaError_t launch_linear_fp8_prequant(
                     a_row_stride, a_group_off, c_row_stride, c_group_off, w_group_row_stride,
                     c_fp8_out, c_sc_out);
             } else {
-                // Pass 15M: Close M=97..128 dead zone via 2x64 M-tiled tc_decode!
+                // Close M=97..128 dead zone via 2x64 M-tiled tc_decode!
                 dim3 grid((N + 31) / 32, (M + 63) / 64, groups);
                 rt_linear_mxfp8_tc_decode_kernel<true, 4, 4, 4, 1, true><<<grid, 512, 0, stream>>>(
                     d_act_fp8, d_act_scale, w.weight, w.scale, nullptr,
@@ -1316,7 +1316,7 @@ cudaError_t launch_linear_fp8_prequant(
                         a_row_stride, a_group_off, c_row_stride, c_group_off, w_group_row_stride);
                 }
             } else {
-                // Pass 15M: Close M=97..128 dead zone via 2x64 M-tiled tc_decode!
+                // Close M=97..128 dead zone via 2x64 M-tiled tc_decode!
                 const int my = (M + 63) / 64;
                 if (N <= 1536) {
                     dim3 grid((N + 15) / 16, my, groups);

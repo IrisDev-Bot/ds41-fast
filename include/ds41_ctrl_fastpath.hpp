@@ -17,7 +17,7 @@
 namespace ds41::ctrl {
 
 // ============================================================================
-// Pass 16J Target 2: Low-Latency Control-Plane Fastpath
+// Target 2: Low-Latency Control-Plane Fastpath
 //
 // 1. Dedicated one-sided RDMA Control Channel parameters (Rail 0 RC QP):
 //    - 64 x 320 KiB receive ring (20 MiB per link including optional draft tables).
@@ -624,7 +624,7 @@ inline CtrlSendPlan plan_ctrl_send(
 }
 
 // ============================================================================
-// Pass 27D: Control-Plane Coalescing (`DS41_CTRL_COALESCE_TRUNC=1`, default ON)
+// Control-Plane Coalescing (`DS41_CTRL_COALESCE_TRUNC=1`, default ON)
 //
 // Piggybacks step t's pending `CMD_TRUNCATE_SLOT` (and optional inline
 // `finish_fork`) onto step t+1's `CMD_DRAFT_DSPARK` (or `CMD_FORWARD` when

@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_w1w3_engram_host.cpp — Pass 24D Host Unit Tests
+// tests/test_w1w3_engram_host.cpp — Host Unit Tests
 //   Tests:
 //     1) ds41::prefill_w1w3_p24d policy, env gates, work bounds, alignment
 //     2) ds41::engram_dedup_p24d exact 4-gram deduplication planner, boundary

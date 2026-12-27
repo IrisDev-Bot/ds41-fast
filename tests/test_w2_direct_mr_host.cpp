@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_w2_direct_mr_host.cpp — Pass 16B Host Unit Test Suite
+// tests/test_w2_direct_mr_host.cpp — Host Unit Test Suite
 //   Verifies Direct-MR W2 band planning, bounds fallback guards, Split-AB &
 //   odd-M (`M % 4 != 0`) token->quarter mapping bijections across all 4 ranks,
 //   `GpuRingDirectTxSlot` ABI layout, and env defaults under -Wall -Wextra -Werror.

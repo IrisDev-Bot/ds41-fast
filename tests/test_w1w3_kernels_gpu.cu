@@ -311,7 +311,7 @@ __device__ __forceinline__ void dev_expand_8fp4_to_mxf8f6f4_b(uint32_t packed8, 
 #endif
 }
 
-// Include production baseline headers + our new Pass 16A header!
+// Include production baseline headers + our new header!
 #include "ds41_prefill_opt.cuh"
 #include "ds41_prefill_mhc_opt.cuh"
 #include "ds41_prefill_ldmatrix_moe.cuh"

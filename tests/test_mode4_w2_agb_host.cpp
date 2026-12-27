@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_mode4_w2_agb_host.cpp — Pass 21A Mode-4 (H16=1) W2-Bands,
+// tests/test_mode4_w2_agb_host.cpp — Mode-4 (H16=1) W2-Bands,
 //   Hoisted Shared-W2 + Hybrid In-Band B, & Asymmetric WAIT_moe_ag_B Overlap
 //   Host Unit Test Suite (compiles clean under -Wall -Wextra -Werror)
 // ============================================================================

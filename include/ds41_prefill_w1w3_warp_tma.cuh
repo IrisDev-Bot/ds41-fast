@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// include/ds41_prefill_w1w3_warp_tma.cuh — Pass 16A Lossless (0-ULP)
+// include/ds41_prefill_w1w3_warp_tma.cuh — Lossless (0-ULP)
 //   3-Stage 90.9 KiB SMEM Expert-Local Prefill MoE W1W3 Kernel
 //   + Partitioned [A | B] CSR Kernels for Hybrid 16K W1W3 / Split 8K+8K W2
 //   (Blackwell GB10 sm_121a)
@@ -216,7 +216,7 @@ __global__ void rt_moe_pack_csr_scatter_ab_kernel(
     }
 }
 
-// Pass 21B: Zero-Unpack Direct `moe_ag_buf` Partitioned [A | B] CSR Histogram & Scatter!
+// Zero-Unpack Direct `moe_ag_buf` Partitioned [A | B] CSR Histogram & Scatter!
 // Reads `eids` (`+5280`) and `rw` (`+5304`) directly from packed `moe_ag_buf [M, 5328]`
 // with exact 0-ULP bit-identical block partitioning and scatter order.
 __global__ void rt_moe_pack_csr_hist_ab_packed_kernel(
@@ -458,7 +458,7 @@ __global__ void rt_moe_build_tiles_range_kernel(
 }
 
 // ============================================================================
-// Pass 16A: 3-Stage Unrolled-by-3 90.9 KiB SMEM Expert-Local W1W3 Kernel
+// 3-Stage Unrolled-by-3 90.9 KiB SMEM Expert-Local W1W3 Kernel
 //   `rt_prefill_moe_w1w3_p16a_kernel<M_TILE, PERSISTENT>`
 //
 //   - `PERSISTENT = false` (default, silicon-fastest on GB10):
@@ -884,7 +884,7 @@ __global__ __maxnreg__(144) void rt_prefill_moe_w1w3_p16a_kernel(
         }
         __syncthreads();
 
-        // Epilogue Pass 1: exact1214 SwiGLU * rw -> 16-col amax -> smAmax[r][nw]
+        // Epilogue exact1214 SwiGLU * rw -> 16-col amax -> smAmax[r][nw]
         if (warp_active) {
             #pragma unroll
             for (int mi = 0; mi < M_SUB; ++mi) {
@@ -917,7 +917,7 @@ __global__ __maxnreg__(144) void rt_prefill_moe_w1w3_p16a_kernel(
         }
         __syncthreads();
 
-        // Epilogue Pass 2: paired 16-col amax -> exact 32-col UE8M0 scale + FP8 -> smOut
+        // Epilogue paired 16-col amax -> exact 32-col UE8M0 scale + FP8 -> smOut
         const int n_blk_cta = (nt * N_TILE) >> 5;
         const int nw_pair   = nw >> 1; // 0..2
         const int nw_lo     = nw & ~1;

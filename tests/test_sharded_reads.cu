@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_sharded_reads.cu — Pass 8B TP4 Sharded Replicated Reads
+// tests/test_sharded_reads.cu — TP4 Sharded Replicated Reads
 //   Real 40-Layer `rank3.ds41` 0-ULP Parity + GPU Direct-MR Ring ALLGATHER_BF16
 //   + Cold-DRAM GB10 Microbenchmark
 //

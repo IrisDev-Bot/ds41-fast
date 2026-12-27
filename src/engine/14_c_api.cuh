@@ -549,7 +549,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 }
             }
 
-            // Attach both external NVMe Engram layers (RawUringEngramReader; Pass 26D defers
+            // Attach both external NVMe Engram layers (RawUringEngramReader; defers
             // hot RAM-cache allocation until right after `tp4_runtime.init()` so auto-sizing reads
             // exact post-runtime live `MemAvailable` instead of a conservative pre-runtime estimate!).
             const std::string pack_dir = dirname_of(std::string(cfg->pack_path));
@@ -581,7 +581,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                              cfg->rank);
             }
 
-            // Pass 16B: Bind tokenizer/checkpoint SHA-256 & load PersistentSpecMemory on rank 0
+            // Bind tokenizer/checkpoint SHA-256 & load PersistentSpecMemory on rank 0
             // When Weightless GLP is enabled, isolate both the SHA-256 key and file path by namespace tag!
             if (cfg->rank == 0 && eng->spec_mem_enabled) {
                 std::array<uint8_t, 32> tok_sha{};
@@ -607,7 +607,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 }
             }
 
-            // Pass 28B: Load strictly immutable Read-Only Corpus Suffix Tree (`DS41CSUF` < 2 MiB, 100% BINV=1)
+            // Load strictly immutable Read-Only Corpus Suffix Tree (`DS41CSUF` < 2 MiB, 100% BINV=1)
             if (cfg->rank == 0 && eng->corpus_suffix_cfg.enabled &&
                 !eng->corpus_suffix_cfg.corpus_path.empty()) {
                 std::array<uint8_t, 32> tok_sha{};
@@ -660,7 +660,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 }
             }
 
-            // Pass 15S: Auto-attach L2-resident Rank-256 INT8 SVD Drafter Head (`ds41_dspark_svd256.bin`)
+            // Auto-attach L2-resident Rank-256 INT8 SVD Drafter Head (`ds41_dspark_svd256.bin`)
             // when `DS41_DSPARK_SVD_HEAD=1` or `DS41_DSPARK_SVD_PATH` is explicitly configured.
             {
                 const char* svd_path_env = std::getenv("DS41_DSPARK_SVD_PATH");
@@ -1004,7 +1004,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 }
             }
 
-            // Pass 26D: Now that KV pool, CUDA scratch, cert-int8/SVD heads, HFD, and (if --vision)
+            // Now that KV pool, CUDA scratch, cert-int8/SVD heads, HFD, and (if --vision)
             // vision weights + reserved encoder scratch are allocated, auto-size Engram hot RAM cache
             // against exact live post-runtime `MemAvailable` with a default target of 9,216 MiB free
             // (3,072 MiB with one or two ranks, NvmeOffloadSpec::engram_floor_mib).
@@ -1106,7 +1106,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             if (const char* pc_env = std::getenv("DS41_PROPOSAL_CALIBRATE"); pc_env && *pc_env) {
                 eng->proposal_calibrate_enabled = (std::atoi(pc_env) != 0);
             } else {
-                // Pass 15J: OFF by default unless explicitly opted in via DS41_PROPOSAL_CALIBRATE=1!
+                // OFF by default unless explicitly opted in via DS41_PROPOSAL_CALIBRATE=1!
                 eng->proposal_calibrate_enabled = false;
             }
             if (req_spec_k > 0) {
@@ -1217,7 +1217,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             eng->step_curve = ds41::MeasuredStepCurve::from_spec_string(
                 std::getenv("DS41_STEP_MS_TABLE"), default_draft_ms);
 
-            // Pass 23A: Opt-in Rank-0 global 4-rank `DS41TRC2` live trace collector (`DS41_TRACE_DUMP_PATH`, strictly OFF by default!)
+            // Opt-in Rank-0 global 4-rank `DS41TRC2` live trace collector (`DS41_TRACE_DUMP_PATH`, strictly OFF by default!)
             // Opened BEFORE StartupAgreement so optional trace I/O never runs between collective startup phases.
             if (cfg->rank == 0u) eng->spec_trace.open_from_env();
             eng->redraw_test = cfg->rank == 0u && ds41::grammar::env_redraw_test();
@@ -1261,7 +1261,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
 
             const bool prewarm_cqsp64 = tp_policy.sp_prefill &&
                 ds41::sharded::env_shard_flag("DS41_PREWARM_CQSP64", true);
-            // Fail-closed cross-rank StartupAgreement verification (audit Pass 7A+8B P1):
+            // Fail-closed cross-rank StartupAgreement verification (audit P1):
             // ensures DS41_SHARD_ENGRAM_WKV, DS41_SHARD_QKV, DS41_SHARD_MAIN_PROJ,
             // DS41_SHARD_QKV_MAX_M, DS41_SPEC_GCOUPLE, pack, and Engram config match
             // bit-for-bit across all TP4 ranks before admitting any request!
@@ -1349,7 +1349,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                         static_cast<int>(cfg->world_size), static_cast<bool>(comm_hooks.allgather_decode_bytes),
                         comm_hooks.allgather_decode_bytes_graph_capturable);
                 const bool bv_gpu_merge_eff = env_def_on("DS41_BV_GPU_MERGE") && can_comm_gpu_merge;
-                int32_t w2_l2_budget_mib = 0; // Pass 13 live A/B default: 0 (4 bands; set =16 for 16 MiB bands)
+                int32_t w2_l2_budget_mib = 0; // live A/B default: 0 (4 bands; set =16 for 16 MiB bands)
                 if (const char* w2b = std::getenv("DS41_W2_L2_BUDGET_MIB"); w2b && *w2b) {
                     int mb = std::atoi(w2b);
                     if (mb < 0) mb = 0;
@@ -1887,7 +1887,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 }
             }
 
-            // Pass 14B: Startup Scratch, Pinned Engram Host Buffers & KV-Pool Pre-Touch
+            // Startup Scratch, Pinned Engram Host Buffers & KV-Pool Pre-Touch
             // (`DS41_STARTUP_PRETOUCH=1`, default ON): eliminates +140 ms cold first-prompt
             // Linux/CUDA page-fault & cudaHostAlloc latency before reporting READY!
             // Establish explicit all-rank collective agreement AFTER pre-touch BEFORE entering
@@ -2228,7 +2228,7 @@ void ds41_engine_destroy(ds41_engine_t* engine) {
     if (engine->redraw_test && engine->cfg.rank == 0) log_redraw_test(engine);
     engine->log_c1_spec_stats("shutdown");
     engine->log_cold_shield_stats();
-    // Pass 16B: Best-effort atomic SpecMemory persistence on rank 0; exceptions MUST NEVER
+    // Best-effort atomic SpecMemory persistence on rank 0; exceptions MUST NEVER
     // escape the C ABI or bypass mandatory worker shutdown and GPU quarantine logic!
     if (engine->startup_complete && engine->cfg.rank == 0 && engine->spec_mem_enabled &&
         !engine->spec_mem_path.empty() && engine->spec_memory.stats().total_ingested_tokens > 0u) {
@@ -4737,7 +4737,7 @@ ds41_status_t ds41_engine_cancel(ds41_engine_t* engine, uint64_t request_id) {
         it->second.cancelled = true;
         it->second.pld_index.reset();
         it->second.edit_copy.reset();
-        // Pass 27D: Fail-closed explicit flush of any pending coalesced truncate on cancel!
+        // Fail-closed explicit flush of any pending coalesced truncate on cancel!
         if (engine->cluster.is_active() && engine->cfg.rank == 0 && engine->cluster.has_pending_truncate()) {
             if (!engine->cluster.flush_pending_truncate()) {
                 if (engine->kv_vmm_enabled) {
@@ -5006,7 +5006,7 @@ ds41_status_t ds41_engine_step_early(
                 engine->tp4_runtime.tp2_set_decode_active(false);
                 nvme_kv_sync_offload_decode_pause_locked(engine, /*in_decode_step=*/false);
             }
-            // Pass 27D: Fail-closed explicit flush before returning idle!
+            // Fail-closed explicit flush before returning idle!
             if (engine->cluster.is_active() && engine->cfg.rank == 0 && engine->cluster.has_pending_truncate()) {
                 if (!engine->cluster.flush_pending_truncate()) {
                     if (engine->kv_vmm_enabled || kv_vmm_is_faulted(engine)) {

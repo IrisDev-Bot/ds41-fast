@@ -1,8 +1,8 @@
 // ============================================================================
-// tests/test_csa2_indexer_gpu.cu — Pass 16E Blackwell GB10 (sm_121a) 0-ULP
+// tests/test_csa2_indexer_gpu.cu — Blackwell GB10 (sm_121a) 0-ULP
 //   Verification & Silicon Benchmark Suite
 //
-// Verifies BOTH Pass 16E wins on real GB10 silicon:
+// Verifies BOTH wins on real GB10 silicon:
 //   Part 1: Higham-Certified Prefill CSA2 Sub-Page Pruner
 //     - 0/512 top-k diffs (0-ULP bit-exact!) across context =
 //       8192, 16384, 32768, 65536, 131072 (both L2 ratio=2 and L20 ratio=1!)

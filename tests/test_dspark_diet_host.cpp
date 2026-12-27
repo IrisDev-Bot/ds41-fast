@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_dspark_diet_host.cpp — Pass 20A DSpark Diet Host Test Suite
+// tests/test_dspark_diet_host.cpp — DSpark Diet Host Test Suite
 //   Verifies:
 //     1. Independent env gates (`DS41_DSPARK_MK_INT8`, `DS41_DSPARK_MK_SHORTLIST_1AG`,
 //        `DS41_DSPARK_DENSE_FP4`, `DS41_DSPARK_DIRECT_MR`) + `p19c_online_eff` guard

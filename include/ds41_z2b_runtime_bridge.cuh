@@ -1,33 +1,33 @@
 #pragma once
 
 // ============================================================================
-// include/ds41_z2b_runtime_bridge.cuh — Pass 15N/15S Lossless 0-ULP Z2B-MXFP8
+// include/ds41_z2b_runtime_bridge.cuh — Lossless 0-ULP Z2B-MXFP8
 //   Runtime Integration Bridge for Ds41Tp4Runtime (Blackwell GB10 sm_121a)
 //
-// Pass 39F: DS41_Z2B_SELECTIVE defaults on with ALL_DENSE. Main-model wq_b
+// DS41_Z2B_SELECTIVE defaults on with ALL_DENSE. Main-model wq_b
 // and wo_a stay raw alongside sharded QKV and shared W1/W3. Keep the indexer,
 // wo_b, shared W2 and independent DSpark projections. Set SELECTIVE=0 to
-// restore the full Pass 15S policy and its memory estimates below.
+// restore the full policy and its memory estimates below.
 //
 // Historical GB10 silicon gating policy (cold-L2 verified on NVIDIA GB10 sm_121a):
 //   Only matrices and batch ranges that are BOTH 0-ULP bit-exact (0 / N diffs)
-//   AND strictly faster than existing Pass 12/15I fused kernels are encoded and
+//   AND strictly faster than existing fused kernels are encoded and
 //   dispatched via Z2B-MXFP8:
 //     1. `wo_b`      [5120 x 2048] (40L, FP32 out, M = 1..48):
 //          Saves -6.5..-9.7 us/L = -0.26..-0.39 ms/40L (with Wormhole wave sink).
 //     2. `wq_b`      [8192 x 1280] (40L, BF16 + fused Tail-64 RoPE, M = 1..48):
-//          Pass 15S `DS41_Z2B_ALL_DENSE=1` TIDE M_TILE=8/16 shared-smA Z2B:
+//          `DS41_Z2B_ALL_DENSE=1` TIDE M_TILE=8/16 shared-smA Z2B:
 //          Saves -3.1..-8.6 us/L = -0.12..-0.34 ms/40L (0 bit diffs!).
 //     3. `wo_a`      [2x1024 x 4096] (40L, fused Block-32 FP8 Quant, M = 1..16):
-//          Pass 15S `DS41_Z2B_ALL_DENSE=1` 256-CTA atomic last-CTA quant Z2B
+//          `DS41_Z2B_ALL_DENSE=1` 256-CTA atomic last-CTA quant Z2B
 //          (eliminates 64-CTA 1.33-wave tail!):
 //          Saves -3.3..-4.6 us/L = -0.13..-0.18 ms/40L (0 bit diffs!).
 //     4. `shared_w2` [5120 x 576]  (40L, FP32 out, M = 1..48):
-//          Pass 15S `DS41_Z2B_ALL_DENSE=1` ODD_P TIDE M_TILE=8/16 Z2B (M=1..16)
+//          `DS41_Z2B_ALL_DENSE=1` ODD_P TIDE M_TILE=8/16 Z2B (M=1..16)
 //          + wide_allwarp (M=17..48), with devflag & Wormhole wave sync:
 //          Saves -1.2..-2.0 us/L = -0.05..-0.08 ms/40L (0 bit diffs!).
 //     5. `idx_wq_b`  [4096 x 1280] (8L, BF16 + fused Tail-64 RoPE, M = 1..48):
-//          Pass 15S `DS41_Z2B_ALL_DENSE=1` + RIDES co-scheduled `idx_weights_proj`
+//          `DS41_Z2B_ALL_DENSE=1` + RIDES co-scheduled `idx_weights_proj`
 //          (128+32 = 160 CTAs in 1 PDL grid):
 //          Saves -11.77 us/L (-38.3%) = -0.094 ms/8L (0 bit diffs!).
 //
@@ -40,10 +40,10 @@
 //         ~1.06 GiB/rank on rank 0 (~0.96 GiB on ranks 1..3) @ 6.48 b/w
 //         (~1.16 GiB worst-case @ 7.15 b/w) — >5.2 GiB above 8 GiB hard floor!
 //     - Controlled by `DS41_Z2B_MXFP8` (default 1; 0 disables all Z2B) and
-//       `DS41_Z2B_ALL_DENSE` (default 1; 0 reverts to Pass 15N 3-matrix subset).
+//       `DS41_Z2B_ALL_DENSE` (default 1; 0 reverts to 3-matrix subset).
 //     - Hard free-RAM floor guard (`DS41_Z2B_MIN_FREE_MIB`, default 8192 MiB):
 //       if `all_dense` would dip below floor + 256 MiB margin, automatically
-//       downgrades to Pass 15N selective subset before failing closed to raw FP8.
+//       downgrades to selective subset before failing closed to raw FP8.
 //     - Every uploaded Z2B tensor is verified at boot with zero-scratch GPU
 //       `verify_z2b_roundtrip_gpu` against the authoritative GPU FP8 weights.
 // ============================================================================
@@ -76,8 +76,8 @@ enum class Z2bMatrixKind : uint32_t {
 
 struct Z2bRuntimeConfig {
     bool     enabled          = true;             // DS41_Z2B_MXFP8 (default 1)
-    bool     all_dense        = true;             // DS41_Z2B_ALL_DENSE (default 1; 0 => Pass 15N subset)
-    bool     dspark_enabled   = true;             // DS41_DSPARK_Z2B (default 1; Pass 27C 0-ULP DSpark 3L Z2B)
+    bool     all_dense        = true;             // DS41_Z2B_ALL_DENSE (default 1; 0 => subset)
+    bool     dspark_enabled   = true;             // DS41_DSPARK_Z2B (default 1; 0-ULP DSpark 3L Z2B)
     uint64_t min_free_ram_mib = 8192ULL;          // DS41_Z2B_MIN_FREE_MIB (8.0 GiB hard floor)
     uint64_t headroom_mib     = 256ULL;           // extra safety margin above floor + Z2B footprint
     double   max_size_ratio   = kDefaultMaxRatio; // DS41_Z2B_MAX_RATIO (0.96 default; 0.0 disables skip)
@@ -127,7 +127,7 @@ struct Z2bRuntimeConfig {
 };
 
 // Empirically verified GB10 sm_121a 0-ULP decode dispatch policy.
-inline constexpr uint32_t kZ2bWoaMaxM = 48u; // Pass 20C: 256-CTA weight-stationary Z2B wo_a extended to M <= 48
+inline constexpr uint32_t kZ2bWoaMaxM = 48u; // 256-CTA weight-stationary Z2B wo_a extended to M <= 48
 
 inline constexpr bool projection_enabled(Z2bMatrixKind kind, bool all_dense, bool selective) noexcept {
     return (kind != Z2bMatrixKind::WqB && kind != Z2bMatrixKind::WoA) || (all_dense && !selective);
@@ -440,7 +440,7 @@ struct RuntimeBridge {
         }
 
         // 1. Estimate conservative RAM requirement & enforce hard 8 GiB free-RAM floor.
-        //    If all_dense exceeds headroom, gracefully fall back to Pass 15N selective subset.
+        //    If all_dense exceeds headroom, gracefully fall back to selective subset.
         auto estimate_for = [&](bool use_all_dense, size_t& est_raw, size_t& max_w, size_t& max_s,
                                 bool& any_strided, bool& any_woa) {
             est_raw = 0u; max_w = 0u; max_s = 0u; any_strided = false; any_woa = false;
@@ -473,7 +473,7 @@ struct RuntimeBridge {
         uint64_t need_mib = need_mib_for(host ? 2u * max_w_bytes : est_raw_bytes);
         if (!ram_budget_allows(avail_mib, need_mib, cfg.min_free_ram_mib, cfg.headroom_mib)) {
             if (eff_all_dense && !host) {
-                // Gracefully downgrade to Pass 15N selective subset (wo_b + shared_w2 + idx_wq_b)
+                // Gracefully downgrade to selective subset (wo_b + shared_w2 + idx_wq_b)
                 const uint64_t need_all_mib = need_mib;
                 eff_all_dense = false;
                 estimate_for(false, est_raw_bytes, max_w_bytes, max_s_bytes, any_strided, any_woa);
@@ -821,7 +821,7 @@ struct RuntimeBridge {
                 sources.push_back(s);
             }
 
-            // 2. wq_b: [H_local * 512, 1280] slice (Pass 15S ALL_DENSE, M = 1..48)
+            // 2. wq_b: [H_local * 512, 1280] slice (ALL_DENSE, M = 1..48)
             if (projection_enabled(Z2bMatrixKind::WqB, zcfg.all_dense, zcfg.selective) &&
                 lw.wq_b.valid() && lw.wq_b.cols == q_lora_rank && wqb_n > 0) {
                 const int wqb_row_off = shard.wq_b_off(lw.attn_sharded_in_pack);
@@ -840,7 +840,7 @@ struct RuntimeBridge {
                 }
             }
 
-            // 3. wo_a: [o_groups_local * 1024, 4096] slice (Pass 15S ALL_DENSE, M = 1..16)
+            // 3. wo_a: [o_groups_local * 1024, 4096] slice (ALL_DENSE, M = 1..16)
             if (projection_enabled(Z2bMatrixKind::WoA, zcfg.all_dense, zcfg.selective) &&
                 lw.wo_a.valid() && lw.wo_a.cols == 4096 && woa_n > 0 &&
                 woa_size_ok(static_cast<uint32_t>(woa_n))) {
@@ -928,7 +928,7 @@ struct RuntimeBridge {
         return false;
     }
 
-    // Pass 27C: Encode & GPU-verify DSpark 3-layer dense projections (`wq_b`, `wo_a`, `wo_b`, `shared_w2`).
+    // Encode & GPU-verify DSpark 3-layer dense projections (`wq_b`, `wo_a`, `wo_b`, `shared_w2`).
     // Independent fail-closed RAM check; never disrupts main-model Z2B if skipped/OOM!
     bool init_dspark_from_sources(
         const std::vector<InitSource>& sources,
@@ -1254,7 +1254,7 @@ struct RuntimeBridge {
                                                       all_dense_active_, selective_active_) && takes(kind, slot.dev.view, M);
     }
 
-    // Pass 20B: Expose contiguous Z2B device spans for `wo_a` and `wo_b` so
+    // Expose contiguous Z2B device spans for `wo_a` and `wo_b` so
     // Attention-Window L2 Prefetch warms the exact Z2B bytes read immediately after FlashAttention.
     bool wo_a_prefetch_span(int layer_id, int M, int o_rank, int k_per_grp, int o_grp, int w_row_off,
                             const void*& out_ptr, size_t& out_bytes) const noexcept {
@@ -1399,7 +1399,7 @@ struct RuntimeBridge {
             slot.dev.hdr.K != static_cast<uint32_t>(K)) {
             return false;
         }
-        // Pass 37D wide<576> consumes the verified WEFT blob directly (only
+        // wide<576> consumes the verified WEFT blob directly (only
         // K=5120 needs midpoints). A regular stream launch waits for the full
         // producer. Keep the fused kernel for completion flags and transport.
         const bool needs_epilogue = done_arrive_ctr || done_flag || wh_sink.ring_ctrl ||
@@ -1499,7 +1499,7 @@ struct RuntimeBridge {
                    x_in, w_iw, iw_out, iw_scale, static_cast<uint32_t>(M), enable_pdl, stream) == cudaSuccess;
     }
 
-    // ---- Pass 27C: DSpark 3-Layer 0-ULP Z2B-MXFP8 Launchers ----
+    // ---- DSpark 3-Layer 0-ULP Z2B-MXFP8 Launchers ----
     bool try_launch_dspark_wq_b_rope(
         int mtp_idx,
         const uint8_t* qr_fp8, const uint8_t* qr_sc,

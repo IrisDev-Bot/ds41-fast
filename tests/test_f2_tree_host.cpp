@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_f2_tree_host.cpp — Pass 16N Host Verification Suite
+// tests/test_f2_tree_host.cpp — Host Verification Suite
 //   Full F = 2 Exact 2-Row Renewal Tree (M <= 8, Topologies 2A & 2B) +
 //   Live 4-Spark GB10 Latency Calibration + Online Bayesian Ridge Calibrator +
 //   Exact COW KV-Slot Zero-Leak / Bit-Identical Proof + 0-ULP / TVD = 0.0!
@@ -50,7 +50,7 @@ static void test_topologies_2a_2b_and_calibration() {
     float ms_by_m[9]{};
     ctrl.fill_calibrated_ms_by_m(ms_by_m);
 
-    // Check live 4-Spark cold-start defaults (Pass 26C): base_floor=29.0, primary_row=1.75, fork_row=1.30
+    // Check live 4-Spark cold-start defaults: base_floor=29.0, primary_row=1.75, fork_row=1.30
     CHECK(std::fabs(ctrl.base_floor_ms - 29.0f) < 1e-4f, "Expected base_floor_ms=29.0, got %.3f", ctrl.base_floor_ms);
     CHECK(std::fabs(ctrl.primary_row_ms - 1.75f) < 1e-4f, "Expected primary_row_ms=1.75, got %.3f", ctrl.primary_row_ms);
     CHECK(std::fabs(ctrl.fork_row_ms - 1.30f) < 1e-4f, "Expected fork_row_ms=1.30, got %.3f", ctrl.fork_row_ms);
@@ -971,7 +971,7 @@ static void test_env_and_startup_digest_f2() {
 // Test 5: Realistic Prose Monte Carlo Benchmark on Live 4-Spark GB10 Curve
 //         (A) Exact Bayes-Calibrated Renewal Replay (`ECE = 0.006` matching 105K 1214 traces)
 //         (B) End-to-End Top-16 + `<4 KB` Bayes Scorer (realistic DSpark sigma ~ 1.25)
-//         Compares: Linear K=5 (F=0) vs Old-P16G (F<=1) vs Cal-F<=1 vs Pass 16N F<=2!
+//         Compares: Linear K=5 (F=0) vs Old-P16G (F<=1) vs Cal-F<=1 vs F<=2!
 // ============================================================================
 static void test_mc_prose_throughput_lift() {
     std::printf("[Test 5] 10,000-step Prose Monte Carlo on live 4-Spark GB10 curve (30.6 + 1.40*M + 1.05*F ms)...\n");
@@ -993,7 +993,7 @@ static void test_mc_prose_throughput_lift() {
         return 30.6 + 1.40 * static_cast<double>(1 + K) + 1.05 * static_cast<double>(F);
     };
 
-    // Uncalibrated Pass 16G curve (2.3 ms/row from MeasuredStepCurve) for A/B comparison
+    // Uncalibrated curve (2.3 ms/row from MeasuredStepCurve) for A/B comparison
     const auto old_curve = MeasuredStepCurve::gb10_default();
     float old_ms[9]{};
     for (int m = 1; m <= 8; ++m) old_ms[m] = old_curve.total_step_ms_for_batch(m, 1, K_max);

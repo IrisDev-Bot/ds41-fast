@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_decode_z2b_moe_host.cpp — Pass 27C Host Unit & Mathematical Proof Suite
+// tests/test_decode_z2b_moe_host.cpp — Host Unit & Mathematical Proof Suite
 //   1. Z2B wo_a M=33..48 dispatch policy + DSpark Z2B config parsing
 //   2. Split-nibble hi4 exact Cauchy-Schwarz upper-bound proof across edge rows
 //   3. Serial-3-split partition & reduction-order invariance checks

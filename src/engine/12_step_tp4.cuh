@@ -537,7 +537,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         }
     }
 
-    // 1b. Pass 5C Task D / A8: Exact full-prompt parked-slot hits skip ALL 40 layers
+    // 1b. Task D / A8: Exact full-prompt parked-slot hits skip ALL 40 layers
     //     and run final norm + LM head + Philox4x32 Gumbel-Max directly from `d_slot_last_hidden_`!
     auto apply_exact_prefix_hit_token = [&](uint64_t id, ds41::runtime::TokenSampleOutput& tok_out) -> ds41_status_t {
         auto it = engine->reqs.find(id);
@@ -672,7 +672,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     if (!resolve_inflight_holds_locked(engine, req_ids)) return DS41_ERR_INTERNAL;
 
     // 2. Interleaved chunked prefill (chunk <= max_prefill_chunk)
-    //    Pass 10C/15L: When multiple short prefill slices are pending in the same step
+    //    When multiple short prefill slices are pending in the same step
     //    (`DS41_BATCH_PREFILL=1`, each slice <= 512 tokens, packed sum <= min(max_prefill_chunk, 2048)),
     //    pack them into ONE single `broadcast_forward` + `forward_tokens` call!
     //    Single-slot and >512-token long prompts stay on the exact unchanged single-slot CED path.
@@ -1732,7 +1732,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 ? suffix_replay_plan.prompt_total_len_override
                 : static_cast<uint32_t>(r.prompt.size());
 
-            // Pass 15M (#5C): Start async Grace-CPU Engram L1 & L14 prefetch at t=0
+            // (#5C): Start async Grace-CPU Engram L1 & L14 prefetch at t=0
             // BEFORE broadcast_forward so NVMe/cache lookup overlaps RoCE broadcast + embed + L0!
             record_slot_history_locked(engine, slot_ids.data(), token_ids.data(), positions.data(), chunk);
             const bool cur_vis_class = vis_class(r.prefill_done, r.prefill_done + chunk);
@@ -1747,7 +1747,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             ExternalEngramStore::PrefetchScopeGuard pf_guard{&engine->engram_store};
             if (engine->cluster.is_active()) pf_guard.enable_nonblocking_abort();
 
-            // Pass 18B: Arm multi-chunk Engram lookahead for Chunk c+1 (32K-128K prefill)!
+            // Arm multi-chunk Engram lookahead for Chunk c+1 (32K-128K prefill)!
             // Piggybacked onto Chunk c's CmdForward so ALL ranks fire Chunk c+1's L1+L14 NVMe
             // prefetch as soon as Chunk c finishes L14 H2D (hiding behind L15..L39 = 250-500 ms!).
             WireEngramLookaheadHdr la_hdr{};
@@ -2084,7 +2084,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         //       * Single-slot CED is NEVER triggered (multi-slot => single_slot_contig == false)
         //       * For small M <= 64, prompt_total_len=1u keeps DecodeGraphGate from capturing
         //         one-off prefill graphs & evicting hot decode graphs!
-        //   - Pass 12J + Pass 13 audit P1-5: set `kFwdFlagSeedPrefillDsparkWin` (bit 32) ONLY
+        //   - Pass 12J + audit P1-5: set `kFwdFlagSeedPrefillDsparkWin` (bit 32) ONLY
         //     when `has_dspark()` AND `forward_tokens()` will NOT already auto-seed every row!
         const uint32_t prompt_total_len =
             (total_M <= ds41::runtime::kDecodeGraphMaxM) ? 1u : 0u;
@@ -2113,7 +2113,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         produced.reserve(produced.size() + packed.size());
         finished_ids.reserve(finished_ids.size() + packed.size());
 
-        // Pass 15M (#5C): Start async Grace-CPU Engram L1 & L14 prefetch at t=0
+        // (#5C): Start async Grace-CPU Engram L1 & L14 prefetch at t=0
         // BEFORE broadcast_forward so NVMe/cache lookup overlaps RoCE broadcast + embed + L0!
         record_slot_history_locked(engine, slot_ids.data(), token_ids.data(), positions.data(), total_M);
         if (!engine->engram_store.resume_parked_lookahead(slot_ids[0], positions[0], total_M)) return DS41_ERR_INTERNAL;
@@ -2238,7 +2238,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     learn_first_tokens_locked(engine, req_ids);
 
     // 3. Batched Decode across all active decode slots that finished prefill on a prior step
-    // Pass 16J: Materialize any deferred prompt-end prefix checkpoints NOW (after token #1 was
+    // Materialize any deferred prompt-end prefix checkpoints NOW (after token #1 was
     // already streamed to SSE and BEFORE decode advances the slot beyond `prompt_sz`!).
     if (engine->prefix_park_enabled || prefix_digest_enabled()) {
         for (uint64_t id : req_ids) {
@@ -2662,7 +2662,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             }
         }
     } else {
-        // Pass 5C Strictly Lossless Speculative Decode:
+        // Strictly Lossless Speculative Decode:
         //   Task C2: Adaptive-K via CensoredAcceptanceTracker + MeasuredStepCurve (DS41_ADAPTIVE_K=1)
         //   Task C1: Zero-cost CopyPredictionDrafter before neural EAGLE-3 / 3L DSpark (DS41_COPY_DRAFT=1)
         const int max_model_len = engine->cfg.max_model_len
@@ -2675,7 +2675,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             int32_t  slot_id = -1;
             int32_t  base_pos = 0;
             int32_t  k_slot = 0;
-            int32_t  k_neural = 0;     // Pass 11A: neural draft count before optional SAM suffix chain
+            int32_t  k_neural = 0;     // neural draft count before optional SAM suffix chain
             int32_t  neural_idx = -1;  // index into neural drafter batch, or -1 if copy-drafted / k==0
             float    oco_pi1[ds41::runtime::kMaxSpecK]{};
             bool     oco_pi1_valid = false;
@@ -2684,20 +2684,20 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             ds41::c1::DraftSource draft_source = ds41::c1::DraftSource::Neural;
             ds41::pld::PldResult  pld_result{};
             bool     c1_k8_linear_selected = false;
-            bool     used_spec_mem = false;    // Pass 16B: PersistentSpecMemory hit
-            bool     used_tage_ras = false;    // Pass 15P: Grace L3 TAGE + Structural-RAS Mode A bypass
-            bool     use_block_verify = false; // Pass 8C: exact Token/Block verify active for this slot
+            bool     used_spec_mem = false;    // PersistentSpecMemory hit
+            bool     used_tage_ras = false;    // Grace L3 TAGE + Structural-RAS Mode A bypass
+            bool     use_block_verify = false; // exact Token/Block verify active for this slot
             int32_t  bv_idx = -1;              // index into bv_reqs/bv_outs if active
             uint64_t verify_seed = 0;          // per-step independent Philox seed when use_block_verify
-            int32_t  sam_mix_depth = -1;       // Pass 15P: depth where Exact-Convex-SAM q_mix ran (-1 if none)
-            int32_t  sam_mix_order = 0;        // Pass 15P: matched order for BetaSamCalibrator update
-            bool     sam_mix_cross = false;    // Pass 15P: cross-session flag for BetaSamCalibrator update
+            int32_t  sam_mix_depth = -1;       // depth where Exact-Convex-SAM q_mix ran (-1 if none)
+            int32_t  sam_mix_order = 0;        // matched order for BetaSamCalibrator update
+            bool     sam_mix_cross = false;    // cross-session flag for BetaSamCalibrator update
             std::vector<int32_t> copy_tokens;
-            std::vector<int32_t> sam_chain_tokens; // Pass 11A/15M: read-only SAM suffix chained after DSpark
-            ds41::spec_mem::ProposalResult spec_mem_prop{}; // Pass 16B: for post-verify feedback
-            // Pass 15M: Exact per-depth Stochastic SAM proposal spec (TVD = 0 at T > 0!)
+            std::vector<int32_t> sam_chain_tokens; // read-only SAM suffix chained after DSpark
+            ds41::spec_mem::ProposalResult spec_mem_prop{}; // for post-verify feedback
+            // Exact per-depth Stochastic SAM proposal spec (TVD = 0 at T > 0!)
             ds41::stoch_sam::SamProposalSpec sam_specs[ds41::runtime::kMaxSpecK]{};
-            // Pass 19C: Per-depth causal entropy bucket + multi-depth q_mix metadata
+            // Per-depth causal entropy bucket + multi-depth q_mix metadata
             uint8_t  p19c_h_bucket[ds41::runtime::kMaxSpecK]{};
             int32_t  p19c_sam_order[ds41::runtime::kMaxSpecK]{};
             uint8_t  p19c_sam_cross[ds41::runtime::kMaxSpecK]{};
@@ -2791,7 +2791,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             if (fp > f0) c1_kv_delta_ms = static_cast<double>(fp - f0) * 0.001;
         }
 
-        // Pass 12J / 19A: Strictly-causal Dynamic K=5 -> 7 escalation on high-accept steps.
+        // Strictly-causal Dynamic K=5 -> 7 escalation on high-accept steps.
         // In BINV=1 + Block/Token verify, do NOT condition on `elig_ids.size() <= 2u` so C1 == C8!
         const bool draft_dyn_active =
             !c1_adapt_depth_step &&
@@ -2865,7 +2865,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             }
         }
 
-        // Pass 15B / 19A: For B >= 2 with DS41_B18_POLICY != 0, cap per-slot draft depth at
+        // For B >= 2 with DS41_B18_POLICY != 0, cap per-slot draft depth at
         // `GlobalScoredPrefixBudget::max_proposals_per_slot(B, policy)`.
         // Under Block/Token verify + BINV=1, NEVER let co-batched `elig_ids.size()` alter a request's K!
         const bool smdp_rls_multi_pre =
@@ -3058,7 +3058,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             return tp2_k_dec.k0_probe && !knapsack_applied && elig_ids.size() == 1u; // the probe of a lone request
         };
 
-        // Pass 11D/12G/15B/15L/15P/19A: Per-slot pre-draft Adaptive-K planning
+        // Per-slot pre-draft Adaptive-K planning
         const bool conf_gate_c1_step = ds41::GlobalScoredPrefixBudget::parse_env_conf_gate_c1();
         const bool pb_b18_handles_multi =
             smdp_rls_multi_pre ||
@@ -3097,7 +3097,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             }
         }
 
-        // Pass 27D: Level-1 Exact Whole-Slot DSpark Compaction (`DS41_DSPARK_SLOT_COMPACT=1`)
+        // Level-1 Exact Whole-Slot DSpark Compaction (`DS41_DSPARK_SLOT_COMPACT=1`)
         // & Level-3 Opt-In Short-Block Multi-User Proposal (`DS41_DSPARK_C16_BLK=0|2|3`).
         // Computes strictly-causal pre-draft eligibility BEFORE assigning `neural_idx` so slots
         // with StragglerSync `k_lead_cap == 0` or zero remaining draft budget skip DSpark cleanly
@@ -3204,7 +3204,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             const bool allow_copy_slot =
                 (r.params.temperature <= 0.0f) || allow_stoch_sam_slot ||
                 (!can_exact_bv_slot && step_verify_mode == ds41::bverify::SpecVerifyMode::Gumbel);
-            // Pass 19A (BINV=1): Disable cross-session engine->spec_memory on exact Block/Token verify slots
+            // (BINV=1): Disable cross-session engine->spec_memory on exact Block/Token verify slots
             // so concurrent/prior sessions NEVER alter a request's T > 0 trajectory!
             const bool allow_spec_mem_slot =
                 engine->spec_mem_enabled && !(binv_exact && can_exact_bv_slot);
@@ -3288,7 +3288,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 }
             }
 
-            // Task C1 + Pass 15B/15M/19A AdaptiveWideCopyPolicy: Query zero-cost CopyPredictionDrafter BEFORE neural drafter!
+            // Task C1 + AdaptiveWideCopyPolicy: Query zero-cost CopyPredictionDrafter BEFORE neural drafter!
             if (!pld_c1_attempted && !sds.used_copy_draft && k_slot > 0 && engine->copy_draft_enabled && allow_copy_slot) {
                 const int wide_query_cap = is_tp2_probe(sds) ? k_slot
                     : (active_decode == 1 || (active_decode <= 16 && binv_exact && can_exact_bv_slot))
@@ -3358,7 +3358,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 }
             }
 
-            // Pass 16B / 15M / 19A: Query PersistentSpecMemory BEFORE neural drafter (disabled on exact BV in BINV=1!)
+            // Query PersistentSpecMemory BEFORE neural drafter (disabled on exact BV in BINV=1!)
             if (k_slot > 0 && !sds.used_copy_draft && allow_spec_mem_slot &&
                 (r.params.temperature <= 0.0f || allow_stoch_sam_slot)) {
                 int32_t sm_tail[ds41::spec_mem::kMaxOrder]{};
@@ -3399,7 +3399,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 }
             }
 
-            // Pass 15P / 19A: Grace L3 TAGE + Structural-RAS Mode A (per-request isolated in BINV=1!)
+            // Grace L3 TAGE + Structural-RAS Mode A (per-request isolated in BINV=1!)
             if (k_slot > 0 && !sds.used_copy_draft && slot_tage_ras &&
                 (r.params.temperature <= 0.0f || allow_stoch_sam_slot)) {
                 const auto tprop = slot_tage_ras->query_draft(slot_tage_id, k_slot, r.params.temperature);
@@ -3431,7 +3431,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 }
             }
 
-            // Pass 28B: Grace-CPU Read-Only Global Corpus Suffix Tree Mode B
+            // Grace-CPU Read-Only Global Corpus Suffix Tree Mode B
             // (Cold-start / unseen-phrase complement when per-request SAM < 4; strictly immutable -> 100% BINV=1!)
             if (k_slot > 0 && !sds.used_copy_draft && allow_copy_slot &&
                 engine->corpus_suffix_cfg.enabled &&
@@ -3517,7 +3517,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             dec_slots.push_back(std::move(sds));
         }
 
-        // Pass 13 audit P1-6: Budget rectangular neural draft capacity `B_sp * max_k_neural`
+        // audit P1-6: Budget rectangular neural draft capacity `B_sp * max_k_neural`
         // in addition to verification rows `sum(K_i + 1)` BEFORE broadcasting!
         // Ensures heterogeneous-K batches (e.g., B=16 with mixed K=5 and K=1 on a 64-row config)
         // never overflow `draft_dspark_block` (`M_d = B * max_k_neural <= max_batch_tokens`) or
@@ -3634,13 +3634,13 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 if (total_verify_rows + 1 > verify_limit) return false;
                 const auto& r0 = engine->reqs.at(dec_slots[0].req_id);
                 if (r0.checks_tokens()) return false;
-                // Pass 19A (BINV=1): Under Block/Token verify, B==1-only fork depends on co-batching &
+                // (BINV=1): Under Block/Token verify, B==1-only fork depends on co-batching &
                 // `num_free_fork_slots` -> disable in BINV=1 unless opted in via `DS41_SPEC_FORK_IN_BINV=1`
                 // so C1 solo == C8 concurrent == 8/8 at T=1.0! (Shared-Gumbel fork remains 100% ON!)
                 if (binv_exact && dec_slots[0].use_block_verify && !engine->spec_fork_in_binv) {
                     return false;
                 }
-                // Pass 15J/15R/16N: Greedy T<=0 is 0-ULP on W=1 and W=4; stochastic T>0 fork uses:
+                // Greedy T<=0 is 0-ULP on W=1 and W=4; stochastic T>0 fork uses:
                 //   - Shared-Gumbel Top-16 (`use_gumbel_top8_step`): 0-ULP pointwise exact (F<=4) on W=1 & W=4
                 //     with ZERO `save_draft_logits`, ZERO `keep_full_logits`, and ZERO extra RoCE hops!
                 //   - W==1 non-Top8, Block/Token verify: exact FP64 Stage-1+Stage-2 residual fork
@@ -3665,7 +3665,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         free_fork_slots[num_free_fork_slots++] = i;
                     }
                 }
-                // Pass 17H.1: On tail drain (active_reqs <= 2, e.g. C16 last 1-2 requests),
+                // On tail drain (active_reqs <= 2, e.g. C16 last 1-2 requests),
                 // reclaim oldest inactive parked slot(s) in cross-rank lockstep so F=1/2 forks
                 // remain active instead of being starved by 15 parked slots!
                 while (num_free_fork_slots < scratch_limit &&
@@ -3771,13 +3771,13 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         engine->dspark_blk_by_chats, active_decode, B_sp, max_k_neural, step_c16_blk, binv_exact_bv_step);
                     const bool need_extract_top2_fork =
                         can_try_spec_fork && !use_gumbel_top8_step && !use_bv_sparse_ot_fork_step;
-                    // Pass 23A (P0-A fix): Keep `capture_trace_draft_eff` separate from `save_draft_logits_eff`
+                    // (P0-A fix): Keep `capture_trace_draft_eff` separate from `save_draft_logits_eff`
                     // so `DS41_TRACE_DUMP_PATH` NEVER disables `GSAMPLE_TOP8 + BAYES_TOP16`!
                     const bool save_draft_logits_eff   = any_block_verify_draft || need_extract_top2_fork;
                     const bool capture_trace_draft_eff = engine->trace_dump_enabled;
                     bool has_prop_scales = false;
                     uint64_t prop_scales_u64 = 0ULL;
-                    // Pass 19C: Per-request causal 5x4 (c_B, c_M)[j][H] + Multi-Depth q_mix (j = 0..K-1)
+                    // Per-request causal 5x4 (c_B, c_M)[j][H] + Multi-Depth q_mix (j = 0..K-1)
                     const bool p19c_5x4_step =
                         any_block_verify_draft && !use_gumbel_top8_step &&
                         engine->propcal_p19c_cfg.enabled_5x4;
@@ -3863,7 +3863,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         }
                     }
                     if (!p19c_5x4_step && engine->proposal_calibrate_enabled) {
-                        // Pass 19A: Read frozen per-request RequestSpecState scales (never engine-global!).
+                        // Read frozen per-request RequestSpecState scales (never engine-global!).
                         float batch_bs = 1.0f;
                         float batch_ms = 1.0f;
                         bool scales_set = false;
@@ -3894,7 +3894,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     } else {
                         (void)engine->tp4_runtime.set_proposal_scales(1.0f, 1.0f, false);
                     }
-                    // Pass 25B: Stage strictly per-request (`BINV=1`) OCO logit inverse temperatures,
+                    // Stage strictly per-request (`BINV=1`) OCO logit inverse temperatures,
                     // continuous `SAM/TAGE` soft-prior tables, and per-slot `HfdThinkGuard` masks!
                     std::vector<float> p25b_oco_inv_tau;
                     bool p25b_oco_step = false;
@@ -4070,7 +4070,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                                 max_k_neural, fork_prim_toks, fork_sib_toks, fork_p1, fork_p2,
                                 &fork_is_gumbel_posterior, fork_sib2_toks, fork_p3);
                         } else if (use_bv_sparse_ot_fork_step) {
-                            // Pass 19D: ZERO `extract_dspark_top2_for_fork` host sync!
+                            // ZERO `extract_dspark_top2_for_fork` host sync!
                             // Top-16/32 support was already gathered inside `draft_dspark_block`'s single sync!
                             bv_sparse_support_ready = engine->tp4_runtime.get_last_draft_sparse_support(
                                 max_k_neural, bv_sparse_rows);
@@ -4139,12 +4139,12 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 }
             }
 
-            // 3a.5 Pass 6C/11D/12G/15B/15L: Live per-depth Confidence Gate & Progress-Balanced PB-B18!
+            // 3a.5 Live per-depth Confidence Gate & Progress-Balanced PB-B18!
             //   - `B == 1` (C1): T=0.0 greedy adaptive-K (`DS41_GREEDY_ADAPT_K`, default on when
             //     `adaptive_k_enabled && !DS41_CONF_GATE_C1`) or confidence gate when `DS41_CONF_GATE_C1=1`;
             //     T>0 C1 is never pruned unless `DS41_CONF_GATE_C1=1` (preserves 100% full K=5..7 + Fork-Verify!)
             //   - `B >= 2` (C2..C16): `GlobalScoredPrefixBudget::allocate` with causal `remaining_tokens`
-            //     straggler weighting + Pass 15F ConfHead (`ECE 1.98%, AUROC 0.888`) and clean fallback to
+            //     straggler weighting + ConfHead (`ECE 1.98%, AUROC 0.888`) and clean fallback to
             //     `ew_estimator` when `draft_confs` is unavailable.
             const bool conf_gate_on = conf_gate_on_step && !binv_exact_bv_step && !copy_only_step;
             const bool allow_prune_this_batch = ds41::GlobalScoredPrefixBudget::should_prune_batch(
@@ -4155,10 +4155,10 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 (engine->b18_policy != ds41::GlobalScoredPrefixBudget::kPolicyDisabled);
             const bool have_live_confs = !draft_confs.empty() && draft_confs[0] >= 0.0f;
             bool budget_prices = false; // the row budget used the prices of the offload planners
-            std::vector<int32_t> c1_corpus_tail_planned; // Pass 28B Mode A: renewal-priced K=5->6..7 tail ext
+            std::vector<int32_t> c1_corpus_tail_planned; // Mode A: renewal-priced K=5->6..7 tail ext
             if (smdp_rls_step && dec_slots.size() == 1u && have_live_confs &&
                 dec_slots[0].neural_idx >= 0 && dec_slots[0].k_slot > 0) {
-                // Pass 15P: SMDP-RLS C1 Renewal Bellman joint K* + Fork planner (DS41_SMDP_RLS=1)
+                // SMDP-RLS C1 Renewal Bellman joint K* + Fork planner (DS41_SMDP_RLS=1)
                 const size_t base_off =
                     static_cast<size_t>(dec_slots[0].neural_idx) * static_cast<size_t>(max_k_neural);
                 if (base_off + static_cast<size_t>(dec_slots[0].k_slot) <= draft_confs.size() &&
@@ -4176,7 +4176,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 }
             } else if (smdp_rls_step && dec_slots.size() >= 2u &&
                        dec_slots.size() <= static_cast<size_t>(ds41::smdp_ctrl::kMaxBatchB)) {
-                // Pass 15P: SMDP-RLS C2..C16 Global O(BK log(BK)) Polymatroid + HJB Makespan Allocator
+                // SMDP-RLS C2..C16 Global O(BK log(BK)) Polymatroid + HJB Makespan Allocator
                 const int32_t B_smdp = static_cast<int32_t>(dec_slots.size());
                 const int32_t max_rows_cap = std::min<int32_t>(
                     ds41::smdp_ctrl::kMaxStepM,
@@ -4257,7 +4257,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     }
                 }
                 // Audit #3 P0-01: Enforce causal_frontier_only=true so allocation cannot condition on future Markov confs.
-                // Pass 27A: Pass per-request 384-bit MoE-TETRIS affinities when DS41_MOE_TETRIS=1.
+                // Pass per-request 384-bit MoE-TETRIS affinities when DS41_MOE_TETRIS=1.
                 ds41::moe_tetris::BatchTetrisContext smdp_tetris_ctx{};
                 const ds41::moe_tetris::BatchTetrisContext* smdp_tetris_ptr = nullptr;
                 if (engine->moe_tetris_cfg.enabled && B_smdp <= ds41::moe_tetris::kMaxBatchB) {
@@ -4283,7 +4283,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 }
             } else if (c1_bayes_tree_active && fork_top2_ready && fork_is_gumbel_posterior &&
                 dec_slots[0].neural_idx >= 0 && dec_slots[0].k_slot >= 1) {
-                // Pass 23A: Exact Economic Causal Dinkelbach Dynamic Renewal Tree (`K in [min_k..7], F in [0..4], M = 1+K+F <= 8`)
+                // Exact Economic Causal Dinkelbach Dynamic Renewal Tree (`K in [min_k..7], F in [0..4], M = 1+K+F <= 8`)
                 // supporting K=0/1 on dead <think> steps, full DRAFT_MAX=7 (pi[0..6]), Topology 2A & 2B (100% TVD = 0.0!).
                 auto& r0_mut = engine->reqs.at(dec_slots[0].req_id);
                 // Calibrate the three original B2 ranks together. Neither the
@@ -4365,7 +4365,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                                           r0_mut.params.temperature > 0.0f;
                 const int32_t k_min_eff = std::min<int32_t>(dec_slots[0].k_slot,
                     !sampled_plan ? engine->c1_tree_min_k : is_tp2_probe(dec_slots[0]) ? 1 : 0);
-                // Pass 25B: Feed frozen per-request OCO calibrated survival probabilities into renewal tree!
+                // Feed frozen per-request OCO calibrated survival probabilities into renewal tree!
                 double oco_p1[ds41::runtime::kMaxSpecK]{};
                 double oco_p2[ds41::runtime::kMaxSpecK]{};
                 double oco_p3[ds41::runtime::kMaxSpecK]{};
@@ -4426,7 +4426,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         oco_p1, oco_p2, use_third ? oco_p3 : fork_p3,
                         oco_p1, oco_p2, use_third ? oco_p3 : nullptr);
                 }
-                // Pass 28B Mode A: Free read-only corpus suffix tail extension (K=5 -> 6..7 inside M <= 8),
+                // Mode A: Free read-only corpus suffix tail extension (K=5 -> 6..7 inside M <= 8),
                 // priced honestly inside `plan_ytree` against F=1..4 neural forks & Y-continuations!
                 int32_t k_tree_avail = k_neural_c1;
                 double tree_p1[ds41::runtime::kMaxSpecK]{};
@@ -4520,7 +4520,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     }
                 }
 
-                // Pass 28A: Zero-extra-layer Markov-head Y-Tree Fork Continuation (`L_fork = 1..3`, `M <= 8`)!
+                // Zero-extra-layer Markov-head Y-Tree Fork Continuation (`L_fork = 1..3`, `M <= 8`)!
                 // When DS41_YTREE_FORK_CONT=0 or trigger bound fails, got_cont == 0 -> bit-exact legacy L_fork=1!
                 int32_t cont_fork_depth = -1;
                 int32_t cont_alt_tok    = -1;
@@ -5063,7 +5063,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         /*out_root_admitted=*/nullptr,
                         /*draft_already_paid=*/true);
                 }
-                // Pass 17H.1: Enforce pruned_ks / k_lead_cap on BOTH neural AND copy-draft slots
+                // Enforce pruned_ks / k_lead_cap on BOTH neural AND copy-draft slots
                 // so copy-draft front-runners cannot leapfrog stragglers or blow row budget!
                 // The K=0 probe keeps its one row, whatever the token: it is there to measure the acceptance.
                 for (size_t i = 0; i < dec_slots.size(); ++i) {
@@ -5086,14 +5086,14 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 }
             }
 
-            // 3a.6 Pass 11A / 15M / 17H: Exact Lossless DSpark -> SAM Chaining + Mixture q_mix (T == 0 AND T > 0!)
+            // 3a.6 Exact Lossless DSpark -> SAM Chaining + Mixture q_mix (T == 0 AND T > 0!)
             //   - T <= 0.0f: 0-ULP exact greedy chaining.
             //   - T > 0.0f (DS41_STOCHASTIC_SAM=1 & Block/Token verify):
             //     (1) Exact O(1) Mixture q_mix at the final neural depth j_last = k_neural - 1 for order 3..4
             //         SpecMemory hits (strictly causal: no subsequent neural depth depends on X_{j_last} -> TVD = 0!).
             //     (2) Exact Point-Mass Post-DSpark Stochastic SAM Chaining (j = k_neural .. K-1, q = 1.0)
             //         breaking DSpark's block=5 ceiling at T > 0 with exact TVD = 0!
-            //   - Pass 17H: Automatically concurrency-gated (`active_reqs <= DS41_SAM_CHAIN_MAX_B`, default 2)
+            //   - Automatically concurrency-gated (`active_reqs <= DS41_SAM_CHAIN_MAX_B`, default 2)
             //     AND lead-capped + row-budget-capped for B >= 2 so C1/C2 keep full SAM wins while C4/C8/C16
             //     never suffer graph shape thrashing or budget blowout!
             // Stage B W3: Pre-L0 Dead Verification Rows (`dead_rows_tau`) strict prefix clamp.
@@ -5160,7 +5160,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 }
                 constexpr size_t kQueryHistTail = 64u;
                 std::vector<int32_t> query_tail;
-                // Pass 19A (Fix 2a): Gather all causal SAM mixture candidates first so we evaluate
+                // (Fix 2a): Gather all causal SAM mixture candidates first so we evaluate
                 // exact FP64 DSpark probability `r(s)` across all W ranks in ONE tiny collective
                 // (ZERO hardcoded `q_dspark_s = 0.0`, 100% BINV=1 identical between C1 and C8!).
                 struct PendingSamMixCand {
@@ -5422,7 +5422,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                                 chain_toks.assign(cprop.tokens, cprop.tokens + cprop.length);
                             }
                         }
-                        // Pass 15P / 19A: Grace L3 TAGE + Structural-RAS Mode B (per-request isolated in BINV=1!)
+                        // Grace L3 TAGE + Structural-RAS Mode B (per-request isolated in BINV=1!)
                         if (static_cast<int>(chain_toks.size()) < engine->copy_draft_min_len && slot_tr) {
                             const int32_t* d_ptr =
                                 draft_toks.data() + static_cast<size_t>(sds.neural_idx) * static_cast<size_t>(max_k_neural);
@@ -5433,7 +5433,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                             }
                         }
                     }
-                    // Pass 28B Mode A: Renewal-priced read-only corpus suffix tail extension (1..2 free tokens inside M <= 8!)
+                    // Mode A: Renewal-priced read-only corpus suffix tail extension (1..2 free tokens inside M <= 8!)
                     if (static_cast<int>(chain_toks.size()) < engine->copy_draft_min_len && corpus_mode_a_avail) {
                         if (has_c1_corpus_tail) {
                             chain_toks = c1_corpus_tail_planned;
@@ -5534,8 +5534,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 any_block_verify_draft && (num_bv_active > 0) &&
                 (total_verify_rows <= engine->tp4_runtime.logits_buf_rows());
 
-            // 3a.7 Pass 15G/15S/16N: Selective F <= 4 Renewal Tree Fork-Verify (`B == 1`, `M <= 8`)!
-            // Pass 16N:
+            // 3a.7 Selective F <= 4 Renewal Tree Fork-Verify (`B == 1`, `M <= 8`)!
+            //
             //   - Supports BOTH Topology 2A (two-depth fork j1 != j2) AND Topology 2B (width-3 at single
             //     depth j1 with distinct alt1 != alt2) under Shared-Gumbel (`use_gumbel_top8_step`, TVD = 0.0!).
             //   - Hard-guarded to F <= 1 for BlockVerify / TokenVerify / W=1 FP64 residual fork!
@@ -5658,7 +5658,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     }
                 }
                 const auto& r0 = engine->reqs.at(dec_slots[0].req_id);
-                // Pass 19A (BINV=1): Under Block/Token verify, B==1-only fork depends on co-batching &
+                // (BINV=1): Under Block/Token verify, B==1-only fork depends on co-batching &
                 // `num_free_fork_slots` -> disable in BINV=1 unless opted in via `DS41_SPEC_FORK_IN_BINV=1`
                 // so C1 solo == C8 concurrent == 8/8 at T=1.0! (Shared-Gumbel fork remains 100% ON!)
                 if (binv_exact && dec_slots[0].use_block_verify && !engine->spec_fork_in_binv) {
@@ -5743,7 +5743,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 }
 
                 if (fc.num_forks > 0) {
-                    // Pass 16J + 16N + 17G + 19D + 28A: Zero-copy COW F <= 4 (`L_fork0 in 1..3`) prepare_fork_slots inline in broadcast_forward!
+                    // Zero-copy COW F <= 4 (`L_fork0 in 1..3`) prepare_fork_slots inline in broadcast_forward!
                     // The runtime's fork precheck covers only the private tails.
                     // Leave room for the primary verify and any winning continuation
                     // before allocating even one page or broadcasting the fork.
@@ -5801,7 +5801,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             }
             const bool fork_active_this_step = (fork_active_count > 0);
 
-            // 3b + 3c. Build Batched Target Verification Pass + Fused Inline Snapshot Spec (Pass 15M)!
+            // 3b + 3c. Build Batched Target Verification Pass + Fused Inline Snapshot Spec!
             // Eliminates 1 serial control TCP broadcast to Ranks 1..3 and starts ALL 4 ranks' Engram L1
             // NVMe prefetch BEFORE `snapshot_slot_for_spec` (-0.25 ms/step)!
             auto& v_slots     = dsc.v_slots;
@@ -5846,14 +5846,14 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 }
             }
 
-            // Pass 12A + 15M + 25A: Signal Rank-0 draft prefetch to stop immediately (non-blocking!),
+            // Signal Rank-0 draft prefetch to stop immediately (non-blocking!),
             // send ONE fused `CmdForward` (+ inline `snapshot_spec`) FIRST so Ranks 1..3 stop their draft
             // prefetch and start L1 batch prefetch in lockstep (eliminating the +0.66-0.88 ms Rank-0 skew!),
             // and IMMEDIATELY launch Rank-0's `start_prefetch_for_batch()`!
             record_slot_history_locked(engine, v_slots.data(), v_tokens.data(), v_positions.data(), total_verify_rows);
             engine->engram_store.signal_stop_draft_prefetch();
 
-            // Pass 19E: Opt-in Rank-0 snapshot of DSpark x_norm before target forward overwrites d_x_norm_!
+            // Opt-in Rank-0 snapshot of DSpark x_norm before target forward overwrites d_x_norm_!
             std::vector<uint16_t> trace_dspark_x_norm;
             if (engine->trace_dump_enabled && !neural_slot_ids.empty() && max_k_neural > 0) {
                 const int blk_cap = engine->tp4_runtime.last_dspark_x_stride();
@@ -5865,7 +5865,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             const bool all_block_verify_exec =
                 (any_block_verify_exec && (num_bv_active == static_cast<int>(dec_slots.size()))) ||
                 fork_stochastic_w1;
-            // Pass 19A: Kill batch-wide `disable_pb_cert_step` regression!
+            // Kill batch-wide `disable_pb_cert_step` regression!
             // PB-Cert-BV now supports SAM (Mixture & PointMass) AND Fork sibling rows natively per-slot!
             // Only disable when W==1 host FP64 fork needs full host logits OR verify mode != Block.
             const bool disable_pb_cert_step =
@@ -6023,7 +6023,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 return DS41_ERR_INTERNAL;
             }
 
-            // 3c.5 Pass 8C / 15G: Exact Block Verification OR W=1 Stochastic Selective Fork Verification!
+            // 3c.5 Exact Block Verification OR W=1 Stochastic Selective Fork Verification!
             std::vector<ds41::runtime::Ds41Tp4Runtime::BlockVerifySlotReq> bv_reqs;
             std::vector<ds41::runtime::Ds41Tp4Runtime::BlockVerifySlotOut> bv_outs;
             ds41::spec_fork::SelectiveForkVerifyResult fork_vr{};
@@ -6138,7 +6138,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     if (!sds.use_block_verify || sds.k_slot <= 0) continue;
                     const auto& r = engine->reqs.at(sds.req_id);
                     ds41::runtime::Ds41Tp4Runtime::BlockVerifySlotReq req{};
-                    // Pass 25B: Per-request HfdThinkGuard gates HFD-1214 BlockVerify distillation update cleanly;
+                    // Per-request HfdThinkGuard gates HFD-1214 BlockVerify distillation update cleanly;
                     // `kv_slot_id` always retains the physical slot ID for KV fault attribution!
                     req.slot_id = r.spec_state.hfd_guard.allow_hfd_this_step() ? sds.slot_id : -1;
                     req.kv_slot_id = sds.slot_id;
@@ -6260,7 +6260,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     return cost.step_ms(sds.rows(), 0, sds.base_pos);
                 };
 
-                // Snapshot committed prefix tail BEFORE appending newly verified tokens (for Pass 16B SpecMemory!)
+                // Snapshot committed prefix tail BEFORE appending newly verified tokens (for SpecMemory!)
                 int32_t sm_pre_tail[ds41::spec_mem::kMaxOrder]{};
                 size_t sm_pre_tail_len = 0u;
                 if (engine->spec_mem_enabled) {
@@ -6325,10 +6325,10 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                             : fout.sampled[static_cast<size_t>(sds.batch_offset + j)].token_id;
                         step_emit_toks[step_emit_n++] = tok;
                     }
-                    // Pass 15G / 15J / 16N / 19D Exact Lossless Fork Recovery (`F in 1..4`):
+                    // Exact Lossless Fork Recovery (`F in 1..4`):
                     //   - Shared-Gumbel / Greedy (!used_bv): 0-ULP match across BOTH Topology 2A (j1 != j2)
                     //     and Topology 2B (width-3 at j1 with alt1 != alt2) -> harvest `fout.sampled[fork_sib_batch_rows[fi]]`!
-                    //   - Pass 19D Sparse-Support Sequential OT-ForkVerify (used_bv, bv_sparse_fork_active, F<=2):
+                    //   - Sparse-Support Sequential OT-ForkVerify (used_bv, bv_sparse_fork_active, F<=2):
                     //     exact `fork_took_sib_idx` in {0, 1} from zero-Round-3 GPU merge -> harvest sibling bonus!
                     //   - Legacy Stochastic W=4 (T>0, used_bv, F<=1): 0-TVD exact match harvesting `fork_sib_bonus_tok`.
                     if (is_fork_slot0 && step_emit_n == a + 1) {
@@ -6373,7 +6373,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         }
                     }
                 }
-                // Pass 23A: Opt-in unbiased global 4-rank `DS41TRC2` trace dump (`DS41_TRACE_DUMP_PATH`, strictly OFF by default!)
+                // Opt-in unbiased global 4-rank `DS41TRC2` trace dump (`DS41_TRACE_DUMP_PATH`, strictly OFF by default!)
                 // Not for a request with a schema or a filter: its token may come from a second draw, which these logits do not explain.
                 if (engine->trace_dump_enabled && engine->trace_dump_file.is_open() && !r.checks_tokens() &&
                     !sds.used_copy_draft && sds.neural_idx >= 0 && sds.k_slot > 0 && !trace_dspark_x_norm.empty()) {
@@ -6574,7 +6574,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 if (emitted <= accepted_primary) cut_hit = end_hit = 0;
                 const int32_t hits = accepted_primary + cut_hit;
                 r.last_prefix_hits = hits;
-                // Audit #3 P1-06 + Pass 28A: Commit exact number of consumed fork KV rows
+                // Audit #3 P1-06 + Commit exact number of consumed fork KV rows
                 // `win_fork_kv_len = emitted - (accepted_primary + 1)` (0 if EOS/max_tokens hit on or before alt_0!).
                 int32_t win_fork_kv_len = 0;
                 if (quarantined && !packet) {
@@ -6598,7 +6598,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 }
                 step_emitted_total += static_cast<uint64_t>(emitted);
 
-                // Pass 16B / 19A: Strictly post-verify PersistentSpecMemory feedback + token ingestion
+                // Strictly post-verify PersistentSpecMemory feedback + token ingestion
                 // (disabled for exact Block/Token verify slots in BINV=1 so sessions stay 100% isolated!)
                 if (engine->spec_mem_enabled && !quarantined && !(binv_exact && sds.use_block_verify) && emitted > 0) {
                     if (sds.used_spec_mem) {
@@ -6608,7 +6608,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     (void)engine->spec_memory.ingest_verified_with_prefix(
                         sm_pre_tail, sm_pre_tail_len, step_emit_toks, static_cast<size_t>(emitted));
                 }
-                // Pass 15P / 19A: Strictly post-verify per-request TAGE-RAS + per-request BetaSamCalibrator!
+                // Strictly post-verify per-request TAGE-RAS + per-request BetaSamCalibrator!
                 if (emitted > 0) {
                     if (r.spec_state.local_tage_ras) {
                         r.spec_state.local_tage_ras->on_tokens_committed(
@@ -6625,7 +6625,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     (void)r.spec_state.observe_sam_mix_outcome(
                         sds.sam_mix_order, sds.sam_mix_cross, verified_hit);
                 }
-                // Pass 19C: Strictly post-verify per-request 5x4 analytical overlap/KL update & exact p(s_j) BetaCal!
+                // Strictly post-verify per-request 5x4 analytical overlap/KL update & exact p(s_j) BetaCal!
                 if (used_bv && sds.k_neural > 0 && static_cast<size_t>(sds.bv_idx) < bv_outs.size()) {
                     const auto& bv_o = bv_outs[static_cast<size_t>(sds.bv_idx)];
                     for (int j = 0; j < sds.k_neural && j < ds41::runtime::kMaxSpecK; ++j) {
@@ -6687,7 +6687,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     q.emitted  = emitted;
                     trace_b.requests.push_back(q);
                 }
-                // Pass 15S Wave 1: Wrong-Path Reuse (Stale-Row Target Recycling, 0.00 ms cost, TVD = 0.0!).
+                // Wave 1: Wrong-Path Reuse (Stale-Row Target Recycling, 0.00 ms cost, TVD = 0.0!).
                 // When step t rejects at depth j* = accepted_primary < k_slot (and did not take a fork hit),
                 // row `j* + 1` ALREADY computed a valid target token at the exact same `next_pos` and exact
                 // same Philox Gumbel noise! Save it for step t+1 depth j=0 fork candidate reuse.
@@ -6747,7 +6747,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                                         std::min<int>(hits, k_neural_checked));
                 }
 
-                // Pass 27A: Strictly post-verify per-committed-token 384-bit MoE-TETRIS affinity update
+                // Strictly post-verify per-committed-token 384-bit MoE-TETRIS affinity update
                 // (100% trajectory-invariant for BINV=1 solo==C8, 0 GPU syncs via 3 KiB piggyback D2H!).
                 if (engine->moe_tetris_cfg.enabled && emitted > 0) {
                     const int n_prim_rows = std::min<int>(emitted, accepted_primary + 1);
@@ -6857,7 +6857,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         }
                     }
 
-                    // Pass 25B: Strictly post-verify per-request OCO & HfdThinkGuard updates (BINV=1 exact!).
+                    // Strictly post-verify per-request OCO & HfdThinkGuard updates (BINV=1 exact!).
                     if (emitted > 0 && use_spec_dspark && !use_spec_eagle3 && !sds.used_copy_draft &&
                         sds.neural_idx >= 0 && sds.k_neural > 0) {
                         const int32_t neural_acc_p25 = std::min<int32_t>(hits, k_neural_checked);
@@ -6908,7 +6908,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     const bool k0_needs_dspark_commit =
                         !snap_slot_ids.empty() && engine->tp4_runtime.has_dspark() && !use_spec_eagle3;
                     if (k0_needs_dspark_commit && emitted > 0 && (!req_done || (engine->prefix_park_enabled && !r.cancelled))) {
-                        // Pass 17H.2 Mandatory Invariant 1: Mixed-K verify batch skipped auto-seeding because
+                        // Mandatory Invariant 1: Mixed-K verify batch skipped auto-seeding because
                         // another slot had more than one row; commit DSpark window for BOTH active AND finishing
                         // parked slots BEFORE finish_request_tp4_locked marks ckpt 1 resident!
                         trunc_items.push_back({
@@ -6948,7 +6948,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 }
             }
 
-            // Pass 19A: Close any remaining frozen RequestSpecState steps cleanly (idempotent per request!)
+            // Close any remaining frozen RequestSpecState steps cleanly (idempotent per request!)
             for (const auto& sds : dec_slots) {
                 auto it_r = engine->reqs.find(sds.req_id);
                 if (it_r != engine->reqs.end() && it_r->second.spec_state.step_frozen) {
@@ -6956,7 +6956,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 }
             }
 
-            // Pass 15G / 16J / 16N: Lockstep F <= 4 finish_fork_slots fused inline with truncate_slots!
+            // Lockstep F <= 4 finish_fork_slots fused inline with truncate_slots!
             // Commits winning sibling branch KV/tap/window/history if a fork hit with full bonus,
             // ALWAYS releases ALL fork slots' non-shared COW pages, with ZERO extra control broadcast.
             WireForkCmd pending_finish_fork_cmd{};
@@ -7015,7 +7015,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
 
             if (has_pending_finish_fork || !trunc_items.empty()) {
                 if (engine->cluster.is_active()) {
-                    // Pass 27D: Control-Plane Coalescing (`DS41_CTRL_COALESCE_TRUNC=1`) with strict fail-closed flush!
+                    // Control-Plane Coalescing (`DS41_CTRL_COALESCE_TRUNC=1`) with strict fail-closed flush!
                     bool any_cancelled_left = false;
                     bool any_prefill_left   = false;
                     bool any_exact_hit_left = false;

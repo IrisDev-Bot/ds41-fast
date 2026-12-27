@@ -1504,7 +1504,7 @@ impl BpeTokenizer1214 {
         out
     }
 
-    /// Pass 16J: O(delta_tokens) incremental streaming UTF-8 decoder.
+    /// O(delta_tokens) incremental streaming UTF-8 decoder.
     /// Produces the 100% byte-identical final string as `self.decode(&all_ids)` while
     /// holding at most 3 trailing incomplete UTF-8 bytes across step boundaries and
     /// avoiding O(N^2) full-history re-decoding on every SSE chunk!

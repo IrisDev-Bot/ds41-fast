@@ -1,7 +1,7 @@
 // ============================================================================
-// test_multiuser_host.cpp — Pass 17H Multi-User Aggregate & TTFT Host Tests
+// test_multiuser_host.cpp — Multi-User Aggregate & TTFT Host Tests
 //
-// Verifies all 5 Pass 17H lossless upgrades + adaptive SAM_CHAIN_MAX_B:
+// Verifies all 5 lossless upgrades + adaptive SAM_CHAIN_MAX_B:
 //   1. Smooth progressive lead-cap StragglerSync under slack budgets, C4 uniform
 //      0.10 conf schedule, copy-draft & post-DSpark SAM clamping, adaptive
 //      DS41_SAM_CHAIN_MAX_B=2 gating, and strict zero-lookahead causality (TVD=0).
@@ -328,7 +328,7 @@ void test_17h3_17h4_budgets_cost_model_and_graph_caches() {
     REQUIRE(GlobalScoredPrefixBudget::max_proposals_per_slot(8, 3) == 5);
     REQUIRE(GlobalScoredPrefixBudget::max_proposals_per_slot(16, 3) == 5);
 
-    // 3b. Calibrated ExpertUnionCostModel (preserves raw kExpertShardMb40L=176.8f & Pass 27A physical 179.2f!)
+    // 3b. Calibrated ExpertUnionCostModel (preserves raw kExpertShardMb40L=176.8f & physical 179.2f!)
     REQUIRE(std::fabs(ExpertUnionCostModel::kExpertShardMb40L - 176.8f) < 1e-4f);
     REQUIRE(ExpertUnionCostModel::kZipfEffExperts == 210);
     REQUIRE(std::fabs(ExpertUnionCostModel::kExpertShardMb40L_eff - 179.2f) < 1e-4f);

@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_w2_prefill_host.cpp — Pass 24A Blackwell sm_121a Prefill W2
+// tests/test_w2_prefill_host.cpp — Blackwell sm_121a Prefill W2
 //   Host unit tests under `-Wall -Wextra -Werror`:
 //   1. Env defaults & overrides (`DS41_W2_P24A*`)
 //   2. Direct-MR Persisting L2 Window Planner (`plan_p24a_l2_pin`, `prearm_p24a_l2_pin_bytes`)

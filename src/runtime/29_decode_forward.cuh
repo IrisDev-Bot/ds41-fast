@@ -225,7 +225,7 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
                        hw.dtype == ds41::pack::DTYPE_BF16 &&
                        V_local == pb_cert_head_.layout.V_local &&
                        M <= ds41::pb_cert::kMaxSupportedM) {
-                // Pass 15P: PB-Cert-BV Stage 1 (100% CUDA-Graph capturable! 165 MiB Block-32 INT8 + Outlier-64 BF16)
+                // PB-Cert-BV Stage 1 (100% CUDA-Graph capturable! 165 MiB Block-32 INT8 + Outlier-64 BF16)
                 ds41::pb_cert::cuda::launch_pb_cert_prepare_x(
                     d_x_norm_, pb_cert_head_,
                     d_pbc_x_out_, d_pbc_x_rem_,
@@ -259,7 +259,7 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
                     }
                 }
             }
-            // Pass 16J Target 2: In-graph TP4 Direct-MR Ring Argmax (eliminates host 2-hop legacy-QP
+            // Target 2: In-graph TP4 Direct-MR Ring Argmax (eliminates host 2-hop legacy-QP
             // hypercube_allreduce_argmax + 2 pageable D2H copies on every decode step, 0-ULP exact!)
             const bool did_local_argmax =
                 use_g16 || use_cert_int8 ||
@@ -665,7 +665,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         (out && out->lm_head_slice_tails_only && !last_only_head && M > 1 && !out->keep_full_logits &&
          (out->h_local_logits_out == nullptr || out->h_local_logits_slice_tails));
 
-    // Pass 15M (#5B): Zero-host inline `win_prev` for contiguous single-slot non-graph batches.
+    // (#5B): Zero-host inline `win_prev` for contiguous single-slot non-graph batches.
     // Keeps CUDA-graph decode fast-path (M <= 96, non-prefill) on `d_batch_win_prev_` so captured graphs
     // stay position-independent across steps.
     bool contiguous_single_slot = (M > 1);
@@ -733,7 +733,7 @@ bool Ds41Tp4Runtime::forward_tokens(
     inline_win_p0_ = use_inline_win_prev ? positions[0] : -1;
     InlineWinPrevGuard inline_win_guard{this};
 
-    // Pass 17G Part 3: Pre-evaluate DecodeGraphGateInput so M <= kDecodeGraphMaxM decode steps
+    // Part 3: Pre-evaluate DecodeGraphGateInput so M <= kDecodeGraphMaxM decode steps
     // can pack ALL small H2D metadata arrays (slot_ids, positions, token_ids, tap_slot_dst,
     // comp_pair_even, comp_save_even, fork_meta, sample_seeds/pos/temps, batch_win_prev) into
     // ONE single pinned->device `cudaMemcpyAsync` on fixed CUDA-Graph-invariant addresses!
@@ -884,7 +884,7 @@ bool Ds41Tp4Runtime::forward_tokens(
     };
     DecodeMetaSlabScopeGuard dec_meta_slab_guard{this, use_dec_meta_slab, csa2_grouped, may_cut_rows};
 
-    // Pass 15Q: Ensure decode never inherits a persisting L2 reservation from a prior prefill,
+    // Ensure decode never inherits a persisting L2 reservation from a prior prefill,
     // pre-arm persisting L2 ONCE before the layer loop for qualifying prefill (never inside per-layer W2!),
     // and cleanly release any persisting L2 reservation after prefill finishes & syncs!
     if (M <= kDecodeGraphMaxM && l2_persist_cur_bytes_ > 0u) {
@@ -902,7 +902,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                 want_pin = p15q_pin;
             }
         }
-        // Pass 24A: Pre-arm Direct-MR-compatible 13 MiB persisting L2 cap once per prefill
+        // Pre-arm Direct-MR-compatible 13 MiB persisting L2 cap once per prefill
         // (reset to 0 by W2L2PinResetGuard after prefill sync so decode is 100% untouched!).
         const size_t p24a_pin = ds41::prefill_p24a::prearm_p24a_l2_pin_bytes(
             M, l2_persist_max_bytes_, l2_policy_max_win_bytes_,
@@ -1067,7 +1067,7 @@ bool Ds41Tp4Runtime::forward_tokens(
     };
 
     // 1. Upload batch metadata via pinned staging:
-    //    - M <= kDecodeGraphMaxM (!use_inline_win_prev): ONE single batched pinned->device DMA (Pass 17G Part 3!)
+    //    - M <= kDecodeGraphMaxM (!use_inline_win_prev): ONE single batched pinned->device DMA (Part 3!)
     //    - M > kDecodeGraphMaxM or use_inline_win_prev: individual H2D path for large prefill buffers
     const size_t meta_i32_bytes = static_cast<size_t>(M) * sizeof(int32_t);
     auto fill_win_prev_small = [&](int32_t* h_win_prev_ptr) {
@@ -1272,7 +1272,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                         }
                     }
                 } else {
-                    // Pass 17H.5: Flat slot-indexed CSR + O(1) LUT builder (replaces M > 96 std::unordered_map, -5 ms C16 TTFT!)
+                    // Flat slot-indexed CSR + O(1) LUT builder (replaces M > 96 std::unordered_map, -5 ms C16 TTFT!)
                     SwaWinPrevForkSpec fork_specs[4]{};
                     int n_fork_specs = 0;
                     if (kv_pool_.has_active_fork()) {
@@ -1363,12 +1363,12 @@ bool Ds41Tp4Runtime::forward_tokens(
         has_dspark() && effective_dspark_win_kv() && (is_prefill_chunk || all_slots_unique);
 
     // =========================================================================
-    // Pass 6A: Single-Graph 40-Layer TP4 Decode Fast-Path (`DS41_CUDA_GRAPH=1`)
+    // Single-Graph 40-Layer TP4 Decode Fast-Path (`DS41_CUDA_GRAPH=1`)
     //   Captures embed + all 40 layers (incl. GPU-polled Direct-4 RoCE ring!) +
     //   taps + last_hidden + LM head + local argmax in ONE cudaGraphExec_t!
     // =========================================================================
     {
-        // Pass 6A P0-2: Decide Engram/KV prestaging purely from deterministic batch & cluster-agreed
+        // P0-2: Decide Engram/KV prestaging purely from deterministic batch & cluster-agreed
         // properties (`should_prestage_decode`), NEVER conditioned on rank-local graph-cache health!
         if (want_prestage_decode) {
             const bool skip_drain_precheck =
@@ -1515,7 +1515,7 @@ bool Ds41Tp4Runtime::forward_tokens(
             prestaged_engram_mask_ = 0x80u;
             PreloadScopeGuard preload_guard{this};
 
-            // Pass 6A P0-2 / Pass 12A: Only consult graph cache when locally healthy & enabled;
+            // P0-2 / Only consult graph cache when locally healthy & enabled;
             // when disabled or capture fails, still execute the exact same prestaged segment
             // `run_decode_graph_segment(...)` eagerly so all 4 ranks stay in lockstep!
             // On TP=2 NVMe offload, only decode-split-eligible M values are CUDA-Graph safe
@@ -1659,7 +1659,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                 return true;
             };
 
-            // 5. Pass 12A: 3-Segment Overlapped Engram Decode CUDA Graph (`DS41_GRAPH_ENGRAM_SPLIT=1`)
+            // 5. 3-Segment Overlapped Engram Decode CUDA Graph (`DS41_GRAPH_ENGRAM_SPLIT=1`)
             //    Decouples L1 & L14 NVMe/legacy-QP RoCE from GPU Direct-MR Ring execution:
             //      - Seg A (`embed + L0`): launches IMMEDIATELY (0.00 ms wait for Engram!)
             //      - Host fetches L1 Engram & queues async H2D on `stream_` while GPU executes L0
@@ -1709,7 +1709,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                 if (!l1_early && !start_l1_gap_prefetch(err_out)) return false;
 
                 // Fetch L1 Engram on CPU while GPU runs Segment A (`embed + L0`)!
-                // Pass 6A P1-2: Only ABSENT leaves bit 0 clear; ERROR immediately aborts fail-closed!
+                // P1-2: Only ABSENT leaves bit 0 clear; ERROR immediately aborts fail-closed!
                 const EngramFetchStatus est1 =
                     engram_.fetch_rows(l1_lid, slot_ids, token_ids, positions, M, d_engram_rows_,
                                        l1_early ? s_early_ : stream_);
@@ -1820,10 +1820,10 @@ bool Ds41Tp4Runtime::forward_tokens(
             }
 
             if (do_head && !skip_target_sample_eff) {
-                // Pass 16J Target 2: ONE single pinned D2H of packed 16B DistributedArgmaxCandidate!
+                // Target 2: ONE single pinned D2H of packed 16B DistributedArgmaxCandidate!
                 // When use_graph_ring_argmax==true, 4-rank argmax reduction ALREADY ran inside Segment C
                 // via Direct-MR GPU Ring -> ZERO host hypercube_allreduce_argmax round-trip!
-                // Pass 27A: Piggyback 3 KiB MoE-TETRIS router top-6 D2H BEFORE the existing stream sync!
+                // Piggyback 3 KiB MoE-TETRIS router top-6 D2H BEFORE the existing stream sync!
                 const bool queue_c1 = pipe_cmd && pipe && sample_params && out && !auto_seed_dspark_win &&
                     (use_graph_ring_argmax || !tp_policy_.uses_rdma) &&
                     (!comm_.check_fault || comm_.check_queued_fault) &&
@@ -1848,7 +1848,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                     tetris_last_m_ = M;
                     tetris_last_tap_mask_ = tetris_step_tap_mask;
                 }
-                // Pass 6A P0-4: Mandatory host ring/comm fault check AFTER forward sync
+                // P0-4: Mandatory host ring/comm fault check AFTER forward sync
                 // (including CUDA Graph replay!) BEFORE issuing host argmax or accepting outputs!
                 // Decode of the NVMe offload that runs without a captured graph records its ring operations every
                 // step, so check_fault would wait here for the seed behind the outputs. The next forward drains it.
@@ -1935,7 +1935,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         }
     }
 
-    // Pre-compute CED / SP / Ping-Pong decisions BEFORE embed so Pass 15M t=0 Grace-CPU
+    // Pre-compute CED / SP / Ping-Pong decisions BEFORE embed so t=0 Grace-CPU
     // Engram L1/L14 prefetch starts immediately before L0 with exact Ping-Pong A/B rank layout!
     auto_seed_overlapped_pending_ = false;
     const bool ced_env_on = []() noexcept -> bool {
@@ -1965,7 +1965,7 @@ bool Ds41Tp4Runtime::forward_tokens(
     const int ced_prefill_floor = (env_batch_invariant_exact() > 0) ? 1024 : 128;
     const bool ced_force_prefill = ced_active && ced_exact_trim && (M > ced_prefill_floor || force_prefill_class);
 
-    // Pass 6B/7A/14D: Sequence-Parallel Residual Prefill (DS41_SP_PREFILL=1 default, M >= DS41_SP_MIN_M [default 640]!)
+    // Sequence-Parallel Residual Prefill (DS41_SP_PREFILL=1 default, M >= DS41_SP_MIN_M [default 640]!)
     const bool sp_env_on = []() noexcept -> bool {
         const char* e = std::getenv("DS41_SP_PREFILL");
         if (!e || e[0] == '\0') return true;
@@ -1996,7 +1996,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                static_cast<bool>(comm_.allgather_bytes) &&
                (m_cur >= sp_min_m);
     };
-    // Pass 16H: a chunk that already runs Cyclic-4 SP stays in it below the entry threshold, down to
+    // a chunk that already runs Cyclic-4 SP stays in it below the entry threshold, down to
     // `sp_ced_cont_min_m` rows.
     auto sp_ced_continue_eligible = [&](int m_cur) noexcept -> bool {
         return sp_env_on &&
@@ -2009,7 +2009,7 @@ bool Ds41Tp4Runtime::forward_tokens(
     bool sp_active = sp_eligible(M);
     bool sp_cyclic4 = false;
 
-    // Pass 15H/15J: Pre-select Dual-Microbatch A/B Prefill Ping-Pong BEFORE t=0 Engram prefetch
+    // Pre-select Dual-Microbatch A/B Prefill Ping-Pong BEFORE t=0 Engram prefetch
     ds41::pingpong::ModeSelectionResult pp_sel{};
     ds41::prefill_dual_mb::Plan pp_reuse{};
     ds41::prefill_p16l::W2DirectMrCdfp16Plan pp_cdf{};
@@ -2130,7 +2130,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         pp_cfg.total_tokens = M;
         pp_cfg.world_size = weights_->world_size();
         pp_cfg.sp_active = true;
-        // Pass 16C / 44A: Cluster-wide min(MemAvailable, preallocated_pp_mb) agreement across all ranks
+        // Cluster-wide min(MemAvailable, preallocated_pp_mb) agreement across all ranks
         // so ranks NEVER diverge on Mode 4/2/1 vs SingleBatch selection and pre-allocated scratch isn't double-charged!
         uint64_t agreed_min_free_mib = 0ULL;
         int32_t  agreed_pp_scratch_mb = 0;
@@ -2384,7 +2384,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         last_prefill_diag_.pad_rows = sp_pad(M) - M;
     }
 
-    // Pass 22A: Perform one-time lazy CQSP-64 encoder weight gather BEFORE arming background
+    // Perform one-time lazy CQSP-64 encoder weight gather BEFORE arming background
     // async prefill Engram RoCE (since lazy gather calls `cluster_min_host_mem_available_mib()`
     // on `peer_links_`). Once complete, `peer_links_::qp` is 100% idle across L0..L19!
     if (sp_active && enc_cqsp64_needs_lazy_gather_ && cfg_.start_layer < kNumEncoderLayers && env_enc_cqsp64()) {
@@ -2414,7 +2414,7 @@ bool Ds41Tp4Runtime::forward_tokens(
     c4_dec_cqsp64_local_idx_mask_ = 0u;
     c4_dec_cqsp64_local_cand_ok_  = false;
 
-    // Pass 15M (#5C) + Pass 22A: Launch async Grace-CPU Engram L1 & L14 prefetch at t=0
+    // (#5C) + Launch async Grace-CPU Engram L1 & L14 prefetch at t=0
     // (before embed/L0) and arm two-phase async background prefill sparse-A2A RoCE so BOTH L1 & L14
     // NVMe + RoCE hide behind L0 and L1..L13 with zero `peer_links_` collision!
     struct EngramPrefetchGuard {
@@ -2656,7 +2656,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         void advance_meta_and_win(int new_off, int M_total, cudaStream_t s) noexcept {
             const int delta = new_off - cur_off;
             if (delta <= 0) return;
-            rt->topk_phys_resolved_src_ = -1; // Pass 14D: invalidate pre-resolved phys rows when CED shifts row origin!
+            rt->topk_phys_resolved_src_ = -1; // invalidate pre-resolved phys rows when CED shifts row origin!
             rt->cqsp64_phys_resolved_src_ = -1;
             const int new_M = M_total - new_off;
             const size_t off_sz = static_cast<size_t>(new_off);
@@ -2713,7 +2713,7 @@ bool Ds41Tp4Runtime::forward_tokens(
             advance_common(off_q, M_total, s);
         }
 
-        // Pass 15M: Cyclic-4 SP pointer views (`owner(m) = m & 3`, local slot `l = m >> 2`).
+        // Cyclic-4 SP pointer views (`owner(m) = m & 3`, local slot `l = m >> 2`).
         // Global metadata arrays advance by `new_off`; local `(h4_a, pre_mix_a)` advance by `l_start(new_off, rank)`.
         void enter_cyclic4_at(int new_off, int M_total, int rank, cudaStream_t s) noexcept {
             if (new_off > cur_off) {
@@ -2789,7 +2789,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         const int W = sp_ranks();
         const int m_sp_stride = sp_stride(m_cur);
         if (drop_rows > 0 && drop_rows < m_cur) {
-            // Pass 14D: Surviving-row CED AllGather — skip gathering dead rows `< drop_rows`!
+            // Surviving-row CED AllGather — skip gathering dead rows `< drop_rows`!
             SpCedRange4 surv{};
             int max_surv = 0;
             for (int r = 0; r < W; ++r) {
@@ -2846,7 +2846,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         return true;
     };
 
-    // Pass 15M (#4A): Exit Cyclic-4 SP via 1-shot fused packed AllGather -> replicated [trim_off..M).
+    // (#4A): Exit Cyclic-4 SP via 1-shot fused packed AllGather -> replicated [trim_off..M).
     auto exit_cyclic4_sp_gather_h4 = [&](int trim_off) -> bool {
         if (!sp_active || !sp_cyclic4) return true;
         const int R = weights_->rank();
@@ -2927,7 +2927,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         return true;
     };
 
-    // Pass 15M (#4A): 1-shot transition into Cyclic-4 SP (`owner(m) = m & 3`, `l = m >> 2`)
+    // (#4A): 1-shot transition into Cyclic-4 SP (`owner(m) = m & 3`, `l = m >> 2`)
     // from either Block-SP (1-shot All-to-All on surviving rows only!) or replicated state (0-RoCE local gather!).
     auto ced_enter_cyclic4_sp_h4 = [&](int cur_m_before, int new_off, bool want_next_sp, bool from_replicated) -> bool {
         const int R = weights_->rank();
@@ -3049,7 +3049,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         return true;
     };
 
-    // Pass 14D: Direct CED SP Re-Shard via All-to-All when staying in Block-SP across L20/L24/L28/L32
+    // Direct CED SP Re-Shard via All-to-All when staying in Block-SP across L20/L24/L28/L32
     // (used when DS41_CED_CYCLIC4_SP=0 or !ced_exact_trim).
     auto ced_crop_sp_h4 = [&](int cur_m_before, int new_off, bool want_next_sp) -> bool {
         const int drop_rows = new_off - ced_view.cur_off;
@@ -3147,7 +3147,7 @@ bool Ds41Tp4Runtime::forward_tokens(
     p15k_phys_topk_ptr_ = nullptr;
     p15k_phys_resolved_src_ = -1;
 
-    // Pass 15H/15J: Execute Dual-Microbatch A/B Prefill Ping-Pong (selection already done before t=0 Engram prefetch!)
+    // Execute Dual-Microbatch A/B Prefill Ping-Pong (selection already done before t=0 Engram prefetch!)
     // GLP `hc_fold_pre_engram`: direction[19] folds on entry to Layer 20, before its KV write. With
     // CED that write happens right after the ping-pong range, so the range applies the fold itself.
     // Without CED the next layer's own entry hook applies it (after any DSpark tap capture).
@@ -3238,7 +3238,7 @@ bool Ds41Tp4Runtime::forward_tokens(
             const size_t ro_a = static_cast<size_t>(R) * static_cast<size_t>(Ma_sp_stride);
             const size_t ro_b = static_cast<size_t>(Ma) + static_cast<size_t>(R) * static_cast<size_t>(Mb_sp_stride);
             if (Ma_sp > 0) {
-                // Pass 16H: L20 KV source write only needs d_x_norm_ (d_hc_mixes_/d_act_fp8_ are discarded
+                // L20 KV source write only needs d_x_norm_ (d_hc_mixes_/d_act_fp8_ are discarded
                 // immediately by Cyclic-4/CED transition!) -> avoid wasted full-M 40-split hilo GEMM!
                 rt_mhc_pre_mix_rmsnorm_kernel<<<Ma_sp, 256, 0, stream_>>>(
                     d_h4_a_ + ro_a * kHcMult * kHiddenSize, d_pre_mix_a_ + ro_a * kHcMult,
@@ -3293,7 +3293,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                 bool entered_direct_c4 = false;
                 if (ced_exact_trim && ced_cyclic4_env && want_next_sp && static_cast<bool>(comm_.alltoall_bytes) &&
                     (new_off > 0 || compute_ced_compute_off(20, new_off) > new_off)) {
-                    // Pass 15R: Direct AB-SP -> Cyclic-4 SP A2A on surviving rows [new_off..M) only!
+                    // Direct AB-SP -> Cyclic-4 SP A2A on surviving rows [new_off..M) only!
                     // Eliminates full-M gather_ab_h4_replicated() (saves ~8.3 ms on PF_4K, ~17 ms on PF_8K, 0-ULP!).
                     const auto plan_a = ds41::cyclic4_ced::BlockToCyclic4Plan::build(0, new_off, Ma, R, sp_ranks());
                     const auto plan_b = ds41::cyclic4_ced::BlockToCyclic4Plan::build(Ma, Ma, M, R, sp_ranks());
@@ -3509,7 +3509,7 @@ bool Ds41Tp4Runtime::forward_tokens(
             }
         } else if (ced_active && ced_exact_trim && L > 20) {
             if (sp_cyclic4) {
-                // Pass 15M: Cyclic-4 SP exact 0-byte per-layer trim!
+                // Cyclic-4 SP exact 0-byte per-layer trim!
                 // Zero RoCE collectives across L20..L35; single clean exit at L36 or when M_active < sp_min_m.
                 const int new_off = compute_ced_win_off(L, ced_view.cur_off);
                 if (new_off >= M) {
@@ -3590,7 +3590,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         }
 
         const int cur_M = M - ced_view.cur_off;
-        // Pass 16J Target 3: Even for short prompts (M = 2..128), Layer 39 Q-attn + MoE only
+        // Target 3: Even for short prompts (M = 2..128), Layer 39 Q-attn + MoE only
         // feeds LM head on row M-1 (`last_only_head`). SWA KV still writes ALL M rows, and
         // DSpark taps {37,38,39} are already captured BEFORE L39! Trim L39 compute to M_q=1
         // when BINV=0 and no diagnostic full-batch outputs are requested (-2.5..-4.0 ms TTFT!).
@@ -3712,7 +3712,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                     suppress_next_fusion = true;
                 }
             } else {
-                // Audit P1 #3 + Pass 16H: Non-SP exact CED only needs to suppress small-M FFN->next fusion
+                // Audit P1 #3 + Non-SP exact CED only needs to suppress small-M FFN->next fusion
                 // when delta_q_next > 0 (Sinkhorn rows shift) or when mHC regime changes (prefill <-> small-M).
                 // Prefill p13e Step 1 already offsets `mix_sp + delta_q * 24`, so L35..L38 fuse cleanly!
                 const int next_win_off = compute_ced_win_off(L + 1, off_q_layer);
@@ -3740,14 +3740,14 @@ bool Ds41Tp4Runtime::forward_tokens(
                 ? &weights_->layer(L + 1)
                 : nullptr;
         ds41::mhc_behind_ar::MhcLayerCarryState next_carry{};
-        // Pass 15J: When BINV=0 and CED tail shrinks to M_q <= 96 (e.g. L39 M_q=1), allow fast decode
+        // When BINV=0 and CED tail shrinks to M_q <= 96 (e.g. L39 M_q=1), allow fast decode
         // kernels in Attention + mHC too (MoE already uses 0-ULP exact p13c for all M <= DS41_PREFILL_MOE_P13C_MAX_M!).
         const bool layer_force_prefill = force_prefill_class ||
             (ced_force_prefill && (L >= 20) &&
              (env_batch_invariant_exact() > 0 || cur_M_q > 96));
         if (sp_active && sp_cyclic4 && is_index_source_layer(L) &&
             ds41::prefill_cqsp64::is_decoder_cqsp64_layer(L)) {
-            // Pass 24B: Exact lookahead schedule check — skip idx_ag on L20/L24/L28/L32 iff ALL consumers
+            // Exact lookahead schedule check — skip idx_ag on L20/L24/L28/L32 iff ALL consumers
             // in [L..min(L+3, end_layer-1)] stay in Cyclic-4 CQSP-64!
             auto layer_stays_c4_cqsp64 = [&](int cl) noexcept -> bool {
                 if (cl >= ced_c4_exit_layer || !dec_cqsp64_layer_ready(cl)) return false;
@@ -3861,7 +3861,7 @@ bool Ds41Tp4Runtime::forward_tokens(
 
     // Seed official 128-token DSpark SWA KV cache from the captured tail taps on prefill chunks
     // and non-speculative decode batches (never on speculative verify where rejected rows exist!).
-    // Pass 16J Target 3: On single-slot final prefill chunks (`last_only_head`, no diagnostic
+    // Target 3: On single-slot final prefill chunks (`last_only_head`, no diagnostic
     // outputs), defer `seed_dspark_window_from_taps_dev` until the start of the first decode
     // step (`draft_dspark_block`) so token #1 emits to the client immediately (-1.5..-4 ms TTFT,
     // 100% 0-ULP bit-exact!).

@@ -1190,7 +1190,7 @@ fn pil_resize_bicubic_rgb(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h:
     let dw = dst_w as usize;
     let dh = dst_h as usize;
 
-    // Pass 1: horizontal resample [sh, sw, 3] -> [sh, dw, 3] (or skip if sw == dw)
+    // horizontal resample [sh, sw, 3] -> [sh, dw, 3] (or skip if sw == dw)
     let horiz: Vec<u8> = if sw == dw {
         src.to_vec()
     } else {
@@ -1225,7 +1225,7 @@ fn pil_resize_bicubic_rgb(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h:
         return horiz;
     }
 
-    // Pass 2: vertical resample [sh, dw, 3] -> [dh, dw, 3]
+    // vertical resample [sh, dw, 3] -> [dh, dw, 3]
     let cy = pil_precompute_bicubic_coeffs(src_h, dst_h);
     let mut out = vec![0u8; dh * dw * 3];
     let row_stride = dw * 3;

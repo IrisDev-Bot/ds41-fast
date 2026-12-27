@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_lpt_moe_gpu.cu — Pass 16F GB10 (sm_121a) Verification &
+// tests/test_lpt_moe_gpu.cu — GB10 (sm_121a) Verification &
 //   40-Layer Cold-L2 Silicon Benchmark for Persistent LPT Hybrid Decode MoE
 //
 // Verifies:
@@ -318,7 +318,7 @@ int main() {
     constexpr int K_blks_I = I_rank / 32;    // 18 or 24
 
     // ------------------------------------------------------------------------
-    // 0. Occupancy report for ALL Pass 16F kernels vs P15I baseline
+    // 0. Occupancy report for ALL kernels vs P15I baseline
     // ------------------------------------------------------------------------
     {
         auto show_occ = [](const char* name, auto fn, bool three_cta_lpt = false) {
@@ -989,7 +989,7 @@ int main() {
     }
 
     // ========================================================================
-    // 5. Pass 27B GB10 Silicon A/B: Mode 0 vs 1 vs 4 (M32_3C-TK) vs 5 (M32_3C-LF)
+    // 5. GB10 Silicon A/B: Mode 0 vs 1 vs 4 (M32_3C-TK) vs 5 (M32_3C-LF)
     //    vs 3 (H2-TK) across M = 6, 8, 12, 16, 20, 24, 32 (40L extrapolated ms)
     // ========================================================================
     {
@@ -1106,7 +1106,7 @@ int main() {
     }
 
     // ========================================================================
-    // 6. Pass 27B Asymmetric Wormhole (`4096+1024`) A/B & 0-ULP Parity at M=6,7,8
+    // 6. Asymmetric Wormhole (`4096+1024`) A/B & 0-ULP Parity at M=6,7,8
     // ========================================================================
     {
         ds41::comm::GpuDirectRingControl* d_ctrl = nullptr;

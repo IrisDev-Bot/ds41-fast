@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_pf4k_odd_host.cpp — Pass 22A Prefill PF_4K / PF_8K / Odd-M
+// tests/test_pf4k_odd_host.cpp — Prefill PF_4K / PF_8K / Odd-M
 //   PF_16K Prefill Host Unit Test Suite
 //
 // Compiled with:
@@ -12,13 +12,13 @@
 //      - Mb <= 8192 for ALL M <= 16384 (prevents M=16380 Mb=8316 W2 sub_nt cliff!)
 //      - Mb <= 4096 for ALL M <= 8192  (prevents M=8179 Mb=4211 10-band cliff!)
 //      - Exact splits: M=16115 -> 8064+8051, M=16380 -> 8192+8188, M=8179 -> 4096+4083
-//   2. Pass 22A silicon-calibrated Auto mode policy (`kAutoPingPongMinTokens=8193`,
+//   2. silicon-calibrated Auto mode policy (`kAutoPingPongMinTokens=8193`,
 //      `hybrid_16k_min_tokens=8193`):
 //      - M <= 8192 (4096, 4165, 6144, 8179, 8192) -> Mode 0 SingleBatch
 //      - M >= 8193 (8193, 10240, 12288, 16115, 16384) + hybrid=1 -> Mode 4
 //      - Explicit Mode 1 / Mode 4 override at M=4165..8192 still honored
 //      - Cluster-wide min(MemAvailable) agreement prevents cross-rank divergence
-//   3. Pass 22A TMA-2D W1W3 auto threshold (`kMoeTmaW1W3MinMAuto == 4096`):
+//   3. TMA-2D W1W3 auto threshold (`kMoeTmaW1W3MinMAuto == 4096`):
 //      - Auto ON at M={4096, 4165, 8179, 16115, 16384}, OFF at M={2048, 2541, 3072, 4095}
 //   4. Mode 0 odd-M `alt_hc_ro` rank-disjoint quarter safety (`R == 0 ? 1 : 0`):
 //      - Zero overlap with self quarter and zero overflow past `max_batch_tokens`
@@ -248,7 +248,7 @@ void test_5_async_prefill_engram_roce_gates() {
 
 void test_6_oddm_0ulp_reference_parity() {
     // Verify 0-ULP bit-exact parity across SingleBatch (Mode 0), Mode 1, and Mode 4
-    // using the Pass 15H multi-layer causal DAG reference engine on odd-M chunks
+    // using the multi-layer causal DAG reference engine on odd-M chunks
     // (including Ma > Mb nearest-align splits like M=19 -> 12+7, M=35 -> 20+15)!
     ToyModelSpec sp;
     sp.num_layers  = 4;

@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_direct_mr_lpt_host.cpp — Pass 17D Host Unit & Wire Tests
+// tests/test_direct_mr_lpt_host.cpp — Host Unit & Wire Tests
 //   1. Env gates & wave geometry (`DS41_DECODE_DIRECT_MR`, `DS41_LPT_WORMHOLE`,
 //      `DS41_LPT_WORMHOLE_ASYM`, `lpt_wormhole_w0_cols`).
 //   2. 2-Wave TX layout bijection & 16B alignment (`2560+2560`, `4096+1024`).

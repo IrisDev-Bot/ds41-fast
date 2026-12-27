@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// include/ds41_block_verify.hpp — Pass 8C Distributed Exact Block Verification
+// include/ds41_block_verify.hpp — Distributed Exact Block Verification
 //   (Sun et al., NeurIPS 2024 / ICLR 2025 & Leviathan et al. 2023)
 //
 // Strictly 100% mathematically lossless exact target distribution `p` at T > 0
@@ -139,7 +139,7 @@ enum class SpecVerifyPolicy : int32_t {
     Gumbel  = 0, // Always Shared-Gumbel (default)
     Token   = 1, // Always Leviathan TokenVerify
     Block   = 2, // Always Sun et al. BlockVerify
-    C1Block = 3, // Pass 19A: BlockVerify when active_reqs == 1 && temp > 0, Shared-Gumbel when active_reqs >= 2
+    C1Block = 3, // BlockVerify when active_reqs == 1 && temp > 0, Shared-Gumbel when active_reqs >= 2
 };
 
 inline const char* spec_verify_policy_name(SpecVerifyPolicy p) noexcept {
@@ -1052,7 +1052,7 @@ inline CpuVerifyResult verify_block_distributed_cpu(
 }
 
 // ============================================================================
-// Pass 12C: GPU-Resident 2-Round Distributed Block-Verify Records
+// GPU-Resident 2-Round Distributed Block-Verify Records
 //   (Trivially copyable POD structs shared across Host & CUDA Device)
 // ============================================================================
 
@@ -1073,7 +1073,7 @@ struct DeviceBlockVerifyResult {
     int32_t correction_or_bonus_tok = -1; // residual winner (tau < K) or bonus winner (tau == K)
     int32_t proposed_count          = 0;  // K in [0..kBvMaxK]
     int32_t needs_fallback          = 0;  // 1 iff correction_or_bonus_tok < 0 (degenerate zero residual)
-    int32_t fork_sib_bonus_tok      = -1; // Pass 15J: exact target bonus token for fork sibling row (<0 if unused)
+    int32_t fork_sib_bonus_tok      = -1; // exact target bonus token for fork sibling row (<0 if unused)
     int32_t pad0                    = 0;  // explicit 8-byte alignment for double arrays
     double  w[kBvMaxK + 1]{};             // exact w[0..K]
     double  log_w[kBvMaxK + 1]{};         // exact log_w[0..K]
@@ -1081,7 +1081,7 @@ struct DeviceBlockVerifyResult {
 };
 
 // ============================================================================
-// Pass 12C: Exact Block Acceptance Telemetry, Off-Policy Identities &
+// Exact Block Acceptance Telemetry, Off-Policy Identities &
 //   Strictly-Causal Online Proposal Calibration (100% Lossless!)
 // ============================================================================
 
@@ -1471,7 +1471,7 @@ private:
 };
 
 // ============================================================================
-// Pass 19A: Exact Compensated Double-Double (106-bit) Empty-Residual Repair
+// Exact Compensated Double-Double (106-bit) Empty-Residual Repair
 //   Eliminates non-exact unconditional-target fallback when FP64 logZ/exp
 //   rounding produces zero positive residual entries at depth a < K (`TVD = 0`).
 // ============================================================================

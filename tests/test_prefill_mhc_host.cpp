@@ -1,4 +1,4 @@
-// tests/test_prefill_mhc_host.cpp — Pass 21B Prefill mHC + Zero-Unpack Host Unit Tests
+// tests/test_prefill_mhc_host.cpp — Prefill mHC + Zero-Unpack Host Unit Tests
 // Verifies env-flag parsing, dispatch gates, scratch/alignment math, Knuth TwoSum exact
 // parity vs FP64 (including high-dynamic-range & near-subnormal inputs), FP32->3xBF16 split
 // exact reconstruction, and Zero-Unpack Direct MoE-AG [A|B] row/offset layout math.

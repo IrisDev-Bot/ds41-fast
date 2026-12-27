@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_oddm_host.cpp — Pass 18A Host Unit Test Suite
+// tests/test_oddm_host.cpp — Host Unit Test Suite
 //   Verifies:
 //     1. Odd-M Mode 1 Split-AB `plan_w2_direct_mr_bands` across all M % 4 in {0,1,2,3}
 //        (M = 4096, 4097, 4098, 4099, 4116, 4117, 4118, 4119, 8192, 8225, 16213, 16383, 16384)
@@ -108,7 +108,7 @@ static void test_oddm_split_ab_plans() {
         assert(pc.pad_rank_mask == ((expected_pad > 0) ? (1u << 3u) : 0u));
         assert(pc.pad_zero_start_elem + pc.pad_zero_count == pc.q_elems);
 
-        // Also check Pass 16L Direct-MR CDFP-16 Split-AB plan on the same M.
+        // Also check Direct-MR CDFP-16 Split-AB plan on the same M.
         const auto p16l = plan_w2_direct_mr_cdfp16(M, H, k12MiB, 2u * 1024u * 1024u, Ma, Mb);
         assert(p16l.valid);
         assert(p16l.q_rows == expected_q_rows);

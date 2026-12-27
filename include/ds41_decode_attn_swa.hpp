@@ -15,7 +15,7 @@
 namespace ds41::p17g {
 
 // ============================================================================
-// Pass 17G Part 1: Low-M Decode Attention Head-Split Policy (`1x16`, `2x8`, `4x4`)
+// Part 1: Low-M Decode Attention Head-Split Policy (`1x16`, `2x8`, `4x4`)
 //
 // Each attention head in `lctx_csa2_flash_decode_cqsp_splitk_kernel` is 100%
 // mathematically independent. Splitting H_local=16 heads per TP4 rank into
@@ -143,7 +143,7 @@ inline constexpr size_t decode_attn_smem_bytes(int heads_per_cta) noexcept {
 }
 
 // ============================================================================
-// Pass 17G Part 2: F=2 Zero-Copy Historical SWA Ring Mapping Helpers
+// Part 2: F=2 Zero-Copy Historical SWA Ring Mapping Helpers
 //
 // Eliminates the 2 x 5 MiB = 10 MiB D2D SWA ring copy in `prepare_fork_slots`!
 // Every fork slot `fork_slot[f]` maps `slot_swa_src[fork_slot[f]] = src_slot`
@@ -200,7 +200,7 @@ inline constexpr int resolve_swa_read_slot(
 }
 
 // ============================================================================
-// Pass 17G Part 3: Contiguous Pinned Decode Metadata Slab (M <= kDecodeGraphMaxM)
+// Part 3: Contiguous Pinned Decode Metadata Slab (M <= kDecodeGraphMaxM)
 //
 // Packs ALL per-step decode H2D metadata arrays into ONE contiguous 64B-aligned
 // pinned-host / fixed-device slab so `forward_tokens` replaces up to 11 small

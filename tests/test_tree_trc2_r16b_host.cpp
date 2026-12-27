@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_tree_trc2_r16b_host.cpp — Pass 23A Host Verification Suite
+// tests/test_tree_trc2_r16b_host.cpp — Host Verification Suite
 //   Verifies:
 //     1. Part 1 (Wave 7B Action 1):
 //        - StaticSpecCostTable live GB10 calibration (18.0 + 2.45*M + 1.80*F)

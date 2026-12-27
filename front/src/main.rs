@@ -2195,7 +2195,7 @@ impl Drop for DriverAlive {
 }
 
 fn parse_driver_coalesce_us(driver_env: Option<&str>, batch_env: Option<&str>, max_slots: u32) -> u64 {
-    // Pass 15R: 1,000 us (1.0 ms) default eliminates C2/C4/C8/C16 split-prefill penalties
+    // 1,000 us (1.0 ms) default eliminates C2/C4/C8/C16 split-prefill penalties
     // (+109..+179 ms) while adding only 1.0 ms on C1 (0.02%). Explicit "0" disables wait.
     const DEFAULT_COALESCE_US: u64 = 1_000;
     if let Some(v) = driver_env.and_then(|s| s.trim().parse::<u64>().ok()) {
@@ -2217,7 +2217,7 @@ fn default_driver_coalesce_us(max_slots: u32) -> u64 {
 }
 
 fn parse_driver_burst_cap_us(burst_env: Option<&str>) -> u64 {
-    // Pass 15R: Burst-only arrival coalescing cap (default 5,000 us via DS41_DRIVER_BURST_CAP_US).
+    // Burst-only arrival coalescing cap (default 5,000 us via DS41_DRIVER_BURST_CAP_US).
     // NEVER delays single-stream C1 (which exits at `coalesce_us` = 1,000 us when seen_submits == 1).
     const DEFAULT_BURST_CAP_US: u64 = 5_000;
     if let Some(v) = burst_env.and_then(|s| s.trim().parse::<u64>().ok()) {
@@ -2321,7 +2321,7 @@ fn split_streaming_thinking<'a>(
     }
 }
 
-/// Pass 16J Target 3: O(1)-per-step incremental UTF-8 + `</think>` SSE decoder.
+/// Target 3: O(1)-per-step incremental UTF-8 + `</think>` SSE decoder.
 /// Replaces per-step `O(N^2)` full-history `tokenizer.decode(&rendered_tokens)` + `find("</think>")`
 /// while preserving 100% byte-identical reasoning/content output!
 #[cfg(test)]

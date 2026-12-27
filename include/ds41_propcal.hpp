@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// include/ds41_propcal.hpp — Pass 19C Lossless Proposal Calibration
+// include/ds41_propcal.hpp — Lossless Proposal Calibration
 //   Natural 5x4 Depth-by-Entropy `(c_B, c_M)[j][H]` + Analytical Overlap/KL
 //   Online Update (0 Extra RoCE Hops) + Causal Multi-Depth `q_mix` (j=0..K-1)
 //
@@ -519,7 +519,7 @@ inline PropCalMomentsShard compute_row_moments_cpu(
         return m;
     }
 
-    // Pass 1: exact logZ_p and logZ_r
+    // exact logZ_p and logZ_r
     double max_p = -1e300;
     double max_r = -1e300;
     for (int v = 0; v < V; ++v) {
@@ -552,7 +552,7 @@ inline PropCalMomentsShard compute_row_moments_cpu(
     const double log_1ma = is_mix ? std::log1p(-sam_spec.alpha) : 0.0;
     const double log_a   = is_mix ? std::log(sam_spec.alpha) : -std::numeric_limits<double>::infinity();
 
-    // Pass 2: accumulate exact 10 FP64 moments
+    // accumulate exact 10 FP64 moments
     for (int v = 0; v < V; ++v) {
         const double bv = static_cast<double>(B_logits[v]);
         const double mv = M_logits ? static_cast<double>(M_logits[v]) : 0.0;
@@ -825,7 +825,7 @@ DS41_PC19_HD double compute_causal_qmix_alpha(
 }
 
 // Per-request causal Beta(a, b) confidence estimator for SAM / Suffix hits (`BINV = 1` safe!).
-// Separate from `ds41::ot_fork::BetaSamCalibrator` so Pass 19D header stays untouched.
+// Separate from `ds41::ot_fork::BetaSamCalibrator` so header stays untouched.
 struct PerRequestSamCalibrator {
     static constexpr int kNumOrderBuckets = 4; // 0: ord 3, 1: ord 4, 2: ord 5..6, 3: ord >= 7
     double alpha_post[2][kNumOrderBuckets]{};  // [cross_session][order_bucket]

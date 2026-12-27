@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_ced_tail_host.cpp — Pass 24B CED L20..L39 & PF_4K/8K
+// tests/test_ced_tail_host.cpp — CED L20..L39 & PF_4K/8K
 //   Host Verification Suite
 //
 // Compiled with:
@@ -14,10 +14,10 @@
 //        (>= 8192 MiB RAM floor, sharded vs replicated)
 //      - `dec_cqsp64_scratch_fits` double-buffer bounds across M=1..16384
 //      - `parse_dec_cqsp64_flag` default ON + explicit 0/1/false/true overrides
-//   2. Pillar 2 — Pass 21B mHC Carry State (`include/ds41_mhc_behind_ar.hpp`):
+//   2. Pillar 2 — mHC Carry State (`include/ds41_mhc_behind_ar.hpp`):
 //      - `MhcLayerCarryState` defaults, `attn_mhc_sinkhorn_done` & 2-bank ping-pong
 //        `attn_hc_bank` reset invariants for Cyclic-4 `delta_sp_r > 0` race freedom
-//   3. Pillar 3 — Pass 24B 3-CTA/SM Direct-MR Banded CED W2 (`include/ds41_ced_w2_tiled.cuh`):
+//   3. Pillar 3 — 3-CTA/SM Direct-MR Banded CED W2 (`include/ds41_ced_w2_tiled.cuh`):
 //      - `should_use_ced_w2_direct_mr_p24b` across full CED triangle M=2414..1
 //        (ON for L20..L36 M=2414..382, OFF for L37..L39 M<=255, OFF for M>2560,
 //         OFF when disabled or bad shapes/band_cols)
@@ -152,7 +152,7 @@ void test_4_ced_direct_mr_band_plan_and_cyclic4_mapping() {
     constexpr int H = ds41::kHiddenSize;
     constexpr size_t k12MiB = 12u * 1024u * 1024u;
 
-    // Live 4-Spark receipt (Pass 29): M <= kP16b5BandMaxM (4608, incl. PF_4K M=4103..4163)
+    // Live 4-Spark receipt: M <= kP16b5BandMaxM (4608, incl. PF_4K M=4103..4163)
     // uses 5 bands x 1024 cols (-45 ms live 4-Spark RoCE barrier savings), while M > 4608
     // stays on L2-hot 10 bands x 512 cols.
     for (int M : {382, 509, 636, 2414, 4096, 4103, 4608}) {

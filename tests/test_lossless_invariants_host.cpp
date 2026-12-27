@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_lossless_invariants_host.cpp — Pass 15O-MiaGems Host Verification Suite
+// tests/test_lossless_invariants_host.cpp — Host Verification Suite
 //
 // Verifies strictly lossless (0-ULP / TVD = 0) invariants for:
 //   1. `ds41_gumbel_top8_switch.hpp`:
@@ -926,7 +926,7 @@ static void test_strided_causal_indexer() {
 }
 
 // ============================================================================
-// Test 8: Pass 15R Wiring — Env Overrides, 4-Rank Bit-Exact Agreement,
+// Test 8: Wiring — Env Overrides, 4-Rank Bit-Exact Agreement,
 //         alt_tok != chosen_tok + Clean Top-8 Fork Probs, BlockVerify Guard,
 //         DsparkFullGraphKey & StartupAgreement Integration
 // ============================================================================

@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_moe_tma_policy_host.cpp — Pass 18C Host Policy Unit Tests
+// tests/test_moe_tma_policy_host.cpp — Host Policy Unit Tests
 //   Verifies host-only compilation (zero <cuda.h> leak), dispatch gates,
 //   alignment/shape checks, contiguous-stack detector, and env defaults.
 // ============================================================================

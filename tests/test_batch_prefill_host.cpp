@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_batch_prefill_host.cpp — Pass 10C Host Unit Tests
+// tests/test_batch_prefill_host.cpp — Host Unit Tests
 //   1. Multi-request prefill slice grouping (`plan_interleaved_prefill` + packing)
 //   2. `RingDispatchConfig` default `ring_max_elems == 512 * 5120` (M=97..512 on ring!)
 //   3. `GpuDirectRingProxyConfig` default `idle_spin_ns == 50 ms`

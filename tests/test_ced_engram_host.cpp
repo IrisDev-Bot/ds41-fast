@@ -1,7 +1,7 @@
 // ============================================================================
-// tests/test_ced_engram_host.cpp — Pass 18E Host Unit & 0-ULP Parity Tests
+// tests/test_ced_engram_host.cpp — Host Unit & 0-ULP Parity Tests
 //
-// Verifies all Pass 18E lossless optimizations & env kill-switches:
+// Verifies all lossless optimizations & env kill-switches:
 //   1. Generalized Local-Pair 356B Comp-KV (`LocalPairAnyMPlan`) across all 4
 //      (s_odd, m_odd) parity cases (including live M=16250/16161/4111!).
 //   2. Cyclic-4 SP Fused Indexer AG constants/env & L35/L36 continuation bounds.
@@ -184,7 +184,7 @@ static void test_cyclic4_p18e_invariants() {
 // ----------------------------------------------------------------------------
 static void test_decode_engram_p18e_gates() {
     using namespace ds41::engram_dpf;
-    // Explicit overrides remain opt-in for multi-slot drafts. Pass 35A
+    // Explicit overrides remain opt-in for multi-slot drafts.
     // tests the single-slot automatic policy separately.
     assert(parse_engram_draft_prefetch_l14_str(nullptr) == false);
     assert(parse_engram_draft_prefetch_l14_str("") == false);
@@ -469,7 +469,7 @@ static void test_coalesce_scatter_ptrs() {
 }
 
 // ----------------------------------------------------------------------------
-// Test 6: Pass 25A decode compact RoCE wire helpers, env gates, & K-cap policy
+// Test 6: decode compact RoCE wire helpers, env gates, & K-cap policy
 // ----------------------------------------------------------------------------
 static void test_pass25a_decode_engram_helpers() {
     using namespace ds41::engram_dpf;
@@ -520,7 +520,7 @@ static void test_pass25a_decode_engram_helpers() {
     uint32_t oob_idx = 123u;
     assert(!read_decode_compact_entry_idx(entry.data(), 767u, oob_idx));
     assert(!read_decode_compact_entry_idx(entry.data(), 0u, oob_idx));
-    // 4. Pass 26D: Extended non-SP compact 268B RoCE ceiling (`M <= 1024 && M < sp_min_m`)
+    // 4. Extended non-SP compact 268B RoCE ceiling (`M <= 1024 && M < sp_min_m`)
     static_assert(kCompactRoceMaxM == 1024, "kCompactRoceMaxM must cover BINV=1 M<=1024");
     // DS41_SP_MIN_M=1025: compact AllGather up to 1,024 rows.
     assert(can_use_compact_roce_m(1, 1025) == true);
@@ -542,7 +542,7 @@ static void test_pass25a_decode_engram_helpers() {
     assert(can_use_compact_roce_m(255, ds41::prefix_resume::sp_min_rows_from_env(true, 3)));
     assert(!can_use_compact_roce_m(256, ds41::prefix_resume::sp_min_rows_from_env(true, 3)));
 
-    // 5. Pass 26D: Compact 268B wire round-trip at M=403 (9,672 total rows, 2.59 MiB << 16 MiB MR)
+    // 5. Compact 268B wire round-trip at M=403 (9,672 total rows, 2.59 MiB << 16 MiB MR)
     {
         constexpr uint32_t kTotalM403 = 403u * 24u;
         static_assert(static_cast<size_t>(kTotalM403) * kDecodeCompactEntryBytes < 16u * 1024u * 1024u,

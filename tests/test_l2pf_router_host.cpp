@@ -1,17 +1,17 @@
 // ============================================================================
-// tests/test_l2pf_router_host.cpp — Pass 20B + 20D Exhaustive Host Suite
+// tests/test_l2pf_router_host.cpp — Exhaustive Host Suite
 //
 // Verifies:
-//   1. Pass 20B Attention-Window L2PF env gates, MB caps, span planner, and
+//   1. Attention-Window L2PF env gates, MB caps, span planner, and
 //      independence from `ring_wait_l2pf_active`.
-//   2. Pass 20D-1 Certified 0-ULP INT8 Router:
+//   2. Certified 0-ULP INT8 Router:
 //      - 100,000+ diverse & adversarial tokens (exact ties, 1e-6 near-ties,
 //        zero-residual rows + simulated MMA rounding noise, activation outliers,
 //        bias dominance over nonlinear sqrt(softplus), extreme +/- logits)
 //      - 500 full-dimension [384, 5120] BF16->INT8 router tokens verifying both
 //        0-ULP bit-exactness AND low survivor rate (< 20 / 384).
 //      - NaN / +Inf / -Inf / overflow fail-closed guarantees.
-//   3. Pass 20D-2 Split-Nibble decoupling:
+//   3. Split-Nibble decoupling:
 //      - All 65,536 (w0, w1) int8 pairs round-trip 0-bit exact through packed
 //        [hi4 | lo4] byte pairs and uint32_t 4-element reconstruction.
 //      - 0-ULP bit-identical DSpark INT4 group-32 build and SVD Stage-3 dot
@@ -524,7 +524,7 @@ static bool test_pass20d1_cert_router_full_5120_and_nan() {
     return true;
 }
 
-// Exhaustive Pass 20D-2 Split-Nibble Decoupling tests
+// Exhaustive Split-Nibble Decoupling tests
 static bool test_pass20d2_split_nibble_decoupling() {
     using namespace ds41::p20bd;
     using namespace ds41::cert_p17c;

@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// include/ds41_tage_ras.hpp — Pass 15N Grace L3-Resident
+// include/ds41_tage_ras.hpp — Grace L3-Resident
 //   8-Table Geometric Tagged TAGE + Structural-RAS + Path-Hashed Speculative
 //   Predictor (`< 3.5 MiB`, `~0.005–0.03 ms`, Strictly 100% Lossless TVD = 0)
 //
@@ -441,7 +441,7 @@ struct VocabSyntaxTable {
             return any_digit;
         };
 
-        // Pass 1: Classify every token and discover canonical single-token delimiters/triggers.
+        // Classify every token and discover canonical single-token delimiters/triggers.
         for (int32_t v = 0; v < V; ++v) {
             const char* raw = token_strs[v];
             if (!raw || !*raw) continue;
@@ -585,7 +585,7 @@ struct VocabSyntaxTable {
             }
         }
 
-        // Pass 2: Auto-pair single-token XML/DSML tags (<tag> -> </tag>) and partial tags (<tag -> [tag, >]).
+        // Auto-pair single-token XML/DSML tags (<tag> -> </tag>) and partial tags (<tag -> [tag, >]).
         // Build a cold temporary lookup only during startup init (never on hot path!).
         std::vector<std::pair<std::string, int32_t>> str_to_id;
         str_to_id.reserve(static_cast<size_t>(V));

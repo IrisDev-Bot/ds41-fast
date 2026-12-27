@@ -1,7 +1,7 @@
 #pragma once
 
 // ============================================================================
-// include/ds41_decode_fused.cuh — Pass 12 Blackwell GB10 (sm_121a) 0-ULP Exact
+// include/ds41_decode_fused.cuh — Blackwell GB10 (sm_121a) 0-ULP Exact
 //   High-Bandwidth & Fused Non-MoE Decode Kernels (M=1..64, tuned for M=6)
 //
 // Target hardware: NVIDIA GB10 (sm_121a), 48 SMs, 24 MB L2, ~239-246 GB/s DRAM.
@@ -50,7 +50,7 @@
 
 namespace ds41::decode_fused {
 
-// Pass 15I: Blackwell sm_121a Programmatic Dependent Launch (PDL) control.
+// Blackwell sm_121a Programmatic Dependent Launch (PDL) control.
 // Used only for M <= 16, except the attention kernels under attn_pdl_enabled() and the router under
 // router_pdl_enabled().
 // Default ON for M <= 16; disable at runtime via `DS41_DECODE_PDL=0`.
@@ -169,7 +169,7 @@ inline constexpr bool wo_a_in_p12(int M, bool sp_active, DenseLoad load) noexcep
     return M >= 1 && (M <= 48 || (M <= m32_fast::kMaxM64 && !sp_active && load == DenseLoad::Wide));
 }
 
-// Pass 15S: RIDES (pre-pdl_wait deep weight prefetch + co-scheduled dual-op grids)
+// RIDES (pre-pdl_wait deep weight prefetch + co-scheduled dual-op grids)
 // and TIDE (weight-stationary M=1..8 single-read multi-row decode) env toggles.
 // Both default ON; set =0 for clean A/B benchmarking.
 inline bool decode_rides_enabled() {
@@ -190,7 +190,7 @@ inline bool decode_tide_enabled() {
     return enabled;
 }
 
-// Pass 17E / 20C: BINV=1 Exact 192-CTA Co-Scheduled Router (48C ascending-K BF16 TC MMA +
+// BINV=1 Exact 192-CTA Co-Scheduled Router (48C ascending-K BF16 TC MMA +
 // last-CTA TopK-6/CSR) + Shared W1W3 (144C MXFP8 SwiGLU+Quant) for M = 1..48 (PDL: router_pdl_enabled()).
 // Default ON; set DS41_BINV_COSCHED_ROUTER_SHARED=0 to fall back to separate paths.
 inline constexpr int kSharedW1W3P12MaxM      = 24; // GB10 silicon-verified: wins M<=24 (-0.04..-0.08ms); M>=25 uses SMEM-fused decode_kernel<2> (BINV=1 CoSched covers M<=48!)
@@ -681,7 +681,7 @@ inline cudaError_t dispatch_dense_load(DenseLoad mode, bool pdl, Launch launch) 
 //   Best config on GB10: LOAD_WARPS=4, K_BLKS_STEP=16 (512B bursts!), STAGES=2/3!
 //   Cuts 30.86 us (74.3 GB/s) -> ~12.2 us (188+ GB/s) = -0.75 ms/step, 0 bit diffs!
 // ============================================================================
-// Pass 17D-C: Direct-MR QKV AllGather sink (eliminates `stage_and_signal_bf16` launch + HBM copy!)
+// Direct-MR QKV AllGather sink (eliminates `stage_and_signal_bf16` launch + HBM copy!)
 struct QkvDirectMrSink {
     ds41::comm::GpuDirectRingControl*       ring_ctrl = nullptr;
     ds41::comm::GpuRingDevState*            ring_ds   = nullptr;
@@ -923,7 +923,7 @@ void rt_fused_qkv_shard_mxfp8_p12_kernel(
     if constexpr (USE_PDL) {
         if constexpr (STAGES == 3) {
             if (preload >= 2) {
-                // Pass 15S RIDES: Preload BOTH immutable weight stages 0 & 1 before pdl_wait()!
+                // RIDES: Preload BOTH immutable weight stages 0 & 1 before pdl_wait()!
                 issue_b(0, 0);
                 issue_b(K_BLKS_STEP, 1);
                 detail::cp_async_commit();
@@ -1076,7 +1076,7 @@ void rt_fused_qkv_shard_mxfp8_p12_kernel(
     detail::pdl_launch_dependents<USE_PDL>();
 }
 
-// Pass 15I: 96-Thread (3-warp parallel it=0,1,2) + Exact FP32 BF16-Square + sm_121a PDL!
+// 96-Thread (3-warp parallel it=0,1,2) + Exact FP32 BF16-Square + sm_121a PDL!
 // Mathematically 0-ULP BIT-EXACT (BF16*BF16 has <=16 significand bits << FP32 24 bits; per-lane
 // SMEM reduction preserves exact `it=0+1+2` then `shfl_down 16..1` FP64 tree -> 0 diffs incl rsqrt!).
 // Cuts 80x mHC post_update from 14.50 us -> 7.01 us (-0.60 ms/step on GB10!).
@@ -1197,7 +1197,7 @@ __global__ __launch_bounds__(96, 8) void rt_mhc_post_update_phase1_96t_p15i_kern
         out0[i] = o0; out1[i] = o1; out2[i] = o2; out3[i] = o3; x4[i] = ox;
     }
 
-    // Pass 15Q (audit #2 P1 #5): Canonical 20-warp FP64 reduction tree, 100% 0-ULP bit-identical
+    // (audit #2 P1 #5): Canonical 20-warp FP64 reduction tree, 100% 0-ULP bit-identical
     // with `ds41_pdl_fused_epilogue.cuh::sum_20_warps_canonical_cg` AND 256T `p12`!
     // Warp `it` (0, 1, 2) reduces its 32 lanes FIRST, then thread 0 sums `(w0 + w1) + w2`.
     #pragma unroll
@@ -1391,7 +1391,7 @@ __global__ __launch_bounds__(256, 2) void rt_mhc_post_update_rsqrt_premix_256t_p
         d_sq_x += static_cast<double>(bxf.x * bxf.x) + static_cast<double>(bxf.y * bxf.y);
     };
 
-    // Pass 15Q (audit #2 P1 #5): Canonical 20-warp FP64 reduction tree — 0-ULP bit-identical
+    // (audit #2 P1 #5): Canonical 20-warp FP64 reduction tree — 0-ULP bit-identical
     // to both `ds41_pdl_fused_epilogue.cuh` (M<=16) and `phase1_96t` (M<=8) at zero extra latency!
     double warp_tot_h4 = 0.0;
     double warp_tot_x  = 0.0;
@@ -1620,7 +1620,7 @@ struct alignas(4) ShardedRouterCand {
 
 // Pure High-Occupancy (`__launch_bounds__(128, 8)`) BF16 Router GEMV + sqrt(softplus)!
 // ZERO SMEM, ZERO threadfence/atomics, ZERO TopK/CSR register bloat -> 32 warps/SM!
-// Pass 15I: PREF_DEPTH=2 + `ld_u4_l1na_pol` + preload wq0/wq1 before `pdl_wait()` + `pdl_launch_dependents()`!
+// PREF_DEPTH=2 + `ld_u4_l1na_pol` + preload wq0/wq1 before `pdl_wait()` + `pdl_launch_dependents()`!
 template <int M_MAX, bool EXACT_M, int WARPS_PER_CTA = 4, bool USE_PDL = false>
 __global__ __launch_bounds__(WARPS_PER_CTA * 32, (M_MAX <= 8 ? 8 : 4))
 void rt_router_gemv_p12_kernel(
@@ -1872,7 +1872,7 @@ __device__ __forceinline__ void router_select_top6(
 
 } // namespace detail
 
-// Pass 15I: PDL-enabled 1-CTA Unsharded TopK-6 + 6-Lane FP64 Norm + O(1) CSR (supports M <= 16!)
+// PDL-enabled 1-CTA Unsharded TopK-6 + 6-Lane FP64 Norm + O(1) CSR (supports M <= 16!)
 // Preloads static `gate_bias` + zeroes `sm_counts`/`out_work_ctr` BEFORE `pdl_wait()`, then wakes
 // downstream Decode MoE W1W3 via `pdl_launch_dependents()` immediately after CSR scatter!
 template <bool USE_PDL = false, int THREADS = 256,
@@ -2478,7 +2478,7 @@ __global__ __launch_bounds__(256, 4) void rt_fused_qkv_post_norms_pdl_p15i_kerne
 
 // ============================================================================
 // SUITE 6a: High-BW MXFP8 Decode MMA (K=6/8/16, 2/3-stage + Fused Epilogues!)
-//   Pass 15I: `M_SMEM = 8` for M <= 8 (bumps occupancy on wq_b, wo_b, sh_w2!)
+//   `M_SMEM = 8` for M <= 8 (bumps occupancy on wq_b, wo_b, sh_w2!)
 //   + Blackwell sm_121a PDL (commits static W_fp8/W_scale BEFORE pdl_wait()!)
 // ============================================================================
 template <bool OUT_BF16, int M_WARPS, int N_WARPS, int K_BLKS_STEP, int STAGES,
@@ -2670,7 +2670,7 @@ void rt_linear_mxfp8_tc_decode_p12_kernel(
     if constexpr (USE_PDL) {
         if constexpr (STAGES == 3) {
             if (preload >= 2) {
-                // Pass 15S RIDES: Preload BOTH immutable weight stages 0 & 1 before pdl_wait()!
+                // RIDES: Preload BOTH immutable weight stages 0 & 1 before pdl_wait()!
                 issue_b(0, 0);
                 issue_b(K_BLKS_STEP, 1);
                 detail::cp_async_commit();
@@ -2952,7 +2952,7 @@ void rt_linear_mxfp8_tc_decode_p12_kernel(
 
 // ============================================================================
 // SUITE 6b: 144-CTA (3.00 x 48 SMs EXACT!) K16 2-Stage Shared W1+W3+SwiGLU+FP8
-//   Pass 15I: `M_SMEM = 8` for M <= 8 (3 -> 5 CTAs/SM!) + sm_121a PDL!
+//   `M_SMEM = 8` for M <= 8 (3 -> 5 CTAs/SM!) + sm_121a PDL!
 // ============================================================================
 template <int LOAD_WARPS = 4, int K_BLKS_STEP = 16, int STAGES = 2, bool USE_PDL = false, int M_SMEM = 16>
 __global__ __launch_bounds__(LOAD_WARPS * 32, (M_SMEM == 8 ? 5 : (M_SMEM <= 32 ? 4 : 3)))
@@ -3036,7 +3036,7 @@ void rt_shared_w1w3_swiglu_quant_144cta_p12_kernel(
     if constexpr (USE_PDL) {
         if constexpr (STAGES == 3) {
             if (preload >= 2) {
-                // Pass 15S RIDES: Preload BOTH immutable weight stages 0 & 1 before pdl_wait()!
+                // RIDES: Preload BOTH immutable weight stages 0 & 1 before pdl_wait()!
                 issue_b(0, 0);
                 issue_b(K_BLKS_STEP, 1);
                 detail::cp_async_commit();
@@ -3220,7 +3220,7 @@ __global__ __launch_bounds__(128, 4) void rt_idx_weights_proj_cpasync_p12_kernel
 
 // ============================================================================
 // HOST-SIDE CLEAN 1-LINE DISPATCH WRAPPERS (for `src/ds41_tp4_runtime.cu`)
-//   Pass 15I: 100% backward-compatible signatures (trailing `pdl_override = -1`
+//   100% backward-compatible signatures (trailing `pdl_override = -1`
 //   defaults to env `DS41_DECODE_PDL`, ON for M <= 16, compiled OUT for M >= 17!).
 // ============================================================================
 
@@ -3408,7 +3408,7 @@ inline cudaError_t launch_router_unsharded_p12(
     return cudaPeekAtLastError();
 }
 
-// Pass 15M/17E: Standalone PDL TopK-6 + CSR launcher (M <= 192) for runtime call site!
+// Standalone PDL TopK-6 + CSR launcher (M <= 192) for runtime call site!
 // Uses 256T (8 warps) for M <= 8 and 512T (16 warps = 1 pass!) for M = 9..16.
 // PDL up to 16 rows, with DS41_ROUTER_SHARED_M32_PDL bit 2 up to 32.
 template <RouterSelect SEL>
@@ -3737,7 +3737,7 @@ inline cudaError_t launch_wo_a_fp8_p12(
             w_row_off, 0, k_per_grp, o_grp * k_per_grp, k_per_grp, o_grp * o_rank, o_rank, o_rank,
             nullptr, nullptr, mid_fp8, mid_sc);
     } else if (M <= 48) {
-        // Pass 20C: Single-pass M_WARPS=3 (M_TILE=48) avoids reading wo_a twice at M=33..48!
+        // Single-pass M_WARPS=3 (M_TILE=48) avoids reading wo_a twice at M=33..48!
         rt_linear_mxfp8_tc_decode_p12_kernel<true, 3, 4, 8, 2, 3, 512, false><<<dim3(o_rank / 32, 1, o_grp), 384, 0, stream>>>(
             O_fp8, O_sc, W_fp8, W_sc, nullptr, M, o_rank, k_per_grp,
             w_row_off, 0, k_per_grp, o_grp * k_per_grp, k_per_grp, o_grp * o_rank, o_rank, o_rank,
@@ -3949,7 +3949,7 @@ inline cudaError_t launch_idx_weights_proj_p12(
 }
 
 // ============================================================================
-// Pass 15S SUITE 8: RIDES Pre-pdl_wait() Router & Co-Scheduled Dual-Op Grids
+// SUITE 8: RIDES Pre-pdl_wait() Router & Co-Scheduled Dual-Op Grids
 //   1. `rt_router_rides_96cta_fused_kernel<1, true, USE_PDL>`:
 //      96 CTAs (2.00 x 48 SMs), 4-deep pre-pdl_wait() L1::no_allocate weight
 //      prefetch + atomic last-CTA TopK-6 + FP64 norm + O(1) CSR + PDL wake.
@@ -4456,7 +4456,7 @@ inline cudaError_t launch_rides_shared_w1w3_plus_router_p15s(
 }
 
 // ============================================================================
-// Pass 17E: BINV=1 Exact 192-CTA Co-Scheduled Router + Shared W1W3 (M = 1..16)
+// BINV=1 Exact 192-CTA Co-Scheduled Router + Shared W1W3 (M = 1..16)
 //   - CTAs [0..47]   (48 CTAs = 1 x 48 SMs): Ascending-K BF16 Tensor Core MMA
 //     router (`mma.sync.aligned.m16n8k16`, K16_STEP=16, 0-ULP bit-identical to
 //     standalone M=1 BINV=1 `rt_linear_bf16_tc_decode_kernel<false, 2, 1>`!).

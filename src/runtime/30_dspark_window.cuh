@@ -820,7 +820,7 @@ bool Ds41Tp4Runtime::seed_dspark_window_prologue_graphed(int C_pad, std::string*
     launch_gather_quant_taps(d_batch_taps_, d_dspark_seed_row_, d_dspark_seed_act_fp8_,
                              d_dspark_seed_act_sc_, C_pad, tap_dim, stream_);
 
-    // 2. Batched `main_proj` (sharded TP4 or unsharded, MXFP4 when Pass 20A dense FP4 active!)
+    // 2. Batched `main_proj` (sharded TP4 or unsharded, MXFP4 when dense FP4 active!)
     const bool use_fp4_main = dspark_seed_fp4_main();
     const bool use_shard_main = should_shard_dspark_main_proj(C_pad);
     if (use_shard_main) {
@@ -957,7 +957,7 @@ bool Ds41Tp4Runtime::commit_dspark_window_from_batch_impl(
         return true;
     }
 
-    // Pass 17F.2: Defer commit into the next DSpark full CUDA Graph prologue (ZERO ungraphed launches!).
+    // Defer commit into the next DSpark full CUDA Graph prologue (ZERO ungraphed launches!).
     // Safety: automatically flushed before any intervening `forward_tokens` / `checkpoint_slot_state` /
     // `restore_slot_state` / `flush_pending_dspark_seed`, and slot-predicated on reset/truncate.
     if (defer_to_draft_prologue && can_defer_dspark_window_commit(count)) {

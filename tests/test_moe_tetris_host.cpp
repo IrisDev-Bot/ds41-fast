@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_moe_tetris_host.cpp — Pass 27A `MoE-TETRIS` + Wave 9A Audit
+// tests/test_moe_tetris_host.cpp — `MoE-TETRIS` + Wave 9A Audit
 //   Comprehensive Host Verification Suite
 //
 // Proves:

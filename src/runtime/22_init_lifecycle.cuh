@@ -346,7 +346,7 @@ bool Ds41Tp4Runtime::init(
         destroy();
         return false;
     }
-    // Pass 6B: High-priority non-blocking stream & events for overlapped 4-band C4 W2 ReduceScatter
+    // High-priority non-blocking stream & events for overlapped 4-band C4 W2 ReduceScatter
     {
         int low_prio = 0, high_prio = 0;
         (void)cudaDeviceGetStreamPriorityRange(&low_prio, &high_prio);
@@ -721,7 +721,7 @@ bool Ds41Tp4Runtime::init(
         }
     }
 
-    // Pass 16J Target 2: Persistent pinned host staging buffers for zero-alloc forward_tokens H2D/D2H
+    // Target 2: Persistent pinned host staging buffers for zero-alloc forward_tokens H2D/D2H
     {
         auto alloc_fwd_pinned = [&](auto** ptr, size_t bytes, const char* tag) -> bool {
             return check_cuda(cudaHostAlloc(reinterpret_cast<void**>(ptr), bytes, cudaHostAllocDefault), tag, err_out);
@@ -861,7 +861,7 @@ bool Ds41Tp4Runtime::init(
             return false;
         }
         new (h_dspark_meta_slab_) ds41::dspark_p17f::DsparkHostState{};
-        // Pass 16J Target 1: Mapped host mailbox for GPU->CPU incremental draft-depth Engram L1 prefetch
+        // Target 1: Mapped host mailbox for GPU->CPU incremental draft-depth Engram L1 prefetch
         if (!check_cuda(cudaHostAlloc(reinterpret_cast<void**>(&h_dspark_stream_mb_),
                                       sizeof(ds41::engram_dpf::DsparkStreamMailbox),
                                       cudaHostAllocMapped), "h_dspark_stream_mb", err_out) ||
@@ -899,7 +899,7 @@ bool Ds41Tp4Runtime::init(
         h_dspark_top4_all_.resize(static_cast<size_t>(kWorldSize) * static_cast<size_t>(cfg_.max_slots));
     }
 
-    // Pass 14D: Engram chunk scratch raised 256 -> 2048 (stops reading 162 MB engram.wkv 8x/L!), then
+    // Engram chunk scratch raised 256 -> 2048 (stops reading 162 MB engram.wkv 8x/L!), then
     // to 2304 so that a rank's quarter of a 9,216-row microbatch is one projection.
     static_assert(ds41::scratch_arena::kEngramChunkCap ==
                   static_cast<size_t>(ds41::engram_dedup_p24d::kMaxEngramDedupChunk));
@@ -915,7 +915,7 @@ bool Ds41Tp4Runtime::init(
         return false;
     }
 
-    // Pass 8B: TP4 Sharded Replicated Reads scratch (<= 5.86 MiB total, fixed pointers for CUDA Graphs)
+    // TP4 Sharded Replicated Reads scratch (<= 5.86 MiB total, fixed pointers for CUDA Graphs)
     {
         const auto ms_cfg = ds41::multislot_sync::RuntimeConfig::from_env();
         a1_prologue_commit_fix_ = ms_cfg.prologue_commit_fix;
@@ -966,7 +966,7 @@ bool Ds41Tp4Runtime::init(
         }
     }
 
-    // Pass 13A: Long-Context MXFP4 Radix Indexer Workspace + Pre-Resolved Physical Row Scratch
+    // Long-Context MXFP4 Radix Indexer Workspace + Pre-Resolved Physical Row Scratch
     // Self-zeroing histograms/counters (d_lctx_hist0/1_, d_lctx_out/piv_cnt_) stay outside the arena.
     topk_phys_cap_ = std::min(max_M, 384);
     topk_phys_resolved_src_ = -1;
@@ -1158,7 +1158,7 @@ bool Ds41Tp4Runtime::init(
         destroy();
         return false;
     }
-    // Pass 16E: Higham-Certified Prefill CSA2 Sub-Page Pruner Workspace (~155-310 KiB)
+    // Higham-Certified Prefill CSA2 Sub-Page Pruner Workspace (~155-310 KiB)
     csa2_cert_max_pages_ = ((std::max(kv_pool_.max_pages_per_slot(), 64) + 63) & ~63);
     prefill_indexer_q8_  = ds41::csa2_prune::env_prefill_indexer_q8();
     {
@@ -1205,7 +1205,7 @@ bool Ds41Tp4Runtime::init(
     decode_graphs_.set_strict_buckets(DecodeGraphGate::parse_strict_buckets_env());
     decode_graphs_.invalidate_all();
 
-    // Pass 17B: Cache on-the-fly FP32->3xBF16 split (`DS41_MHC_ONTHEFLY_FP32=1`, default ON)
+    // Cache on-the-fly FP32->3xBF16 split (`DS41_MHC_ONTHEFLY_FP32=1`, default ON)
     // and mHC-behind-AR overlap (`DS41_MHC_BEHIND_AR=1`, default ON).
     // When on-the-fly FP32 split is ON, skip allocating & pre-packing `d_hc_{attn,ffn}_hilo_`
     // (-235.93 MB RAM saved per Spark, -78.64 MB/step DRAM read saved, 0-ULP bit-identical!).
@@ -1868,7 +1868,7 @@ bool Ds41Tp4Runtime::init(
             return false;
         }
     } else if (mhc_onthefly_fp32_ && H == kHiddenSize && ds41::prefill_p21b::env_prefill_mhc_p21b()) {
-        // Pass 21B: Single reusable 2.81 MiB L2-hot scratch buffer for once-per-layer hc_fn pre-split
+        // Single reusable 2.81 MiB L2-hot scratch buffer for once-per-layer hc_fn pre-split
         // (eliminates 256x redundant per-tile FP32->3xBF16 splits across A+B without 236 MiB VRAM overhead!).
         if (!check_cuda(cudaMalloc(reinterpret_cast<void**>(&d_hc_fn_hilo_scratch_),
                                    ds41::prefill_p21b::kHcFnHiloScratchBytes),
@@ -2118,13 +2118,13 @@ bool Ds41Tp4Runtime::init(
     (void)ds41::prefill_cqsp64::init_cqsp64_kernel_attributes();
 
     initialized_ = true;
-    // Pass 15M: Encoder-only (L0..L19) CQSP-64 full-64-head attention setup
+    // Encoder-only (L0..L19) CQSP-64 full-64-head attention setup
     // (0 B extra RAM when rank*.ds41 is unsharded; boot AllGather + fail-closed fallback if pre-sharded!)
     {
         std::string cq_err;
         (void)init_enc_cqsp64_weights(&cq_err);
     }
-    // Pass 8A/9C/15S: Ensure INT8 + INT4 + SVD proposal heads/scratch are ready upfront when DSpark is bound.
+    // Ensure INT8 + INT4 + SVD proposal heads/scratch are ready upfront when DSpark is bound.
     if (weights_->has_dspark() && env_dspark_int8_head()) {
         std::string cert_err;
         if (ensure_cert_int8_head(&cert_err)) {
@@ -2174,7 +2174,7 @@ bool Ds41Tp4Runtime::init(
                                         weights_->dspark_svd_head().rank_svd,
                                         std::max(init_rk, 256), &svd_err);
     }
-    // Pass 15J: Optional non-invasive runtime DSpark confidence/Markov override packs
+    // Optional non-invasive runtime DSpark confidence/Markov override packs
     // (`DS41_DSPARK_MARKOV_OVERRIDE`, `DS41_DSPARK_CONF_OVERRIDE`) — never touches production `rank*.ds41`!
     if (weights_->has_dspark()) {
         if (!load_dspark_overrides_from_env(err_out)) {
@@ -2187,7 +2187,7 @@ bool Ds41Tp4Runtime::init(
             destroy();
             return false;
         }
-        // Pass 20A: Pre-quantize DSpark's own 3-layer body dense weights + main_proj to Blackwell MXFP4
+        // Pre-quantize DSpark's own 3-layer body dense weights + main_proj to Blackwell MXFP4
         // and eff_mk_head to L2-resident per-row symmetric INT8 upfront at boot (~1.4 ms total, 0 warmup spike!).
         std::string p20a_err;
         if (dspark_cfg_.dense_fp4) {
@@ -2216,7 +2216,7 @@ bool Ds41Tp4Runtime::init(
             return false;
         }
     }
-    // Pass 15J: Async pre-touch of the first 256 KV pool pages + slot-0 SWA ring at boot (<1 ms)
+    // Async pre-touch of the first 256 KV pool pages + slot-0 SWA ring at boot (<1 ms)
     // to prevent cold demand-paging faults on the very first PF_4K/PF_8K prefill!
     {
         const int touch_pages = std::min(256, kv_pool_.mapped_contiguous_prefix_pages());
@@ -2243,7 +2243,7 @@ bool Ds41Tp4Runtime::init(
                 static_cast<size_t>(kv_pool_.num_layers()) * kSwaWindow * kHeadDim * sizeof(__nv_bfloat16), stream_);
         }
     }
-    // Pass 15L: Pre-allocate Ping-Pong staging buffers once at boot (when SP can run && M>=8192)
+    // Pre-allocate Ping-Pong staging buffers once at boot (when SP can run && M>=8192)
     // so the very first PF_16K/PF_32K call never pays a ~900 ms cold lazy-cudaMalloc stall!
     if (split_prefill_ok() && cfg_.max_batch_tokens >= 8192 && !weights_->nvme_offload_active()) {
         auto pp_cfg = ds41::pingpong::PingPongConfig::from_env();
@@ -2272,7 +2272,7 @@ bool Ds41Tp4Runtime::init(
         destroy();
         return false;
     }
-    // Pass 9C: Pre-warm cuBLASLt handle, SFB swizzle cache, and heuristics once at boot
+    // Pre-warm cuBLASLt handle, SFB swizzle cache, and heuristics once at boot
     // (eliminates the +890-1,000 ms cold first-prefill stall!).
     if (dense_one_) dense_one_->show_all(true);
     if (!prewarm_prefill_cublaslt(err_out)) {
@@ -2280,7 +2280,7 @@ bool Ds41Tp4Runtime::init(
         return false;
     }
     if (dense_one_) dense_one_->show_all(false);
-    // Pass 41F audit fix: pre-build inline W2 scale tables once at boot (strictly
+    // audit fix: pre-build inline W2 scale tables once at boot (strictly
     // outside CUDA Graph capture so M=7 graph capture never hits cudaMalloc!).
     if (ds41::decode_moe_lpt::inline_w2_enabled() && !weights_->nvme_offload_active()) {
         for (int L = cfg_.start_layer; L < cfg_.end_layer; ++L) {
@@ -2293,7 +2293,7 @@ bool Ds41Tp4Runtime::init(
             }
         }
     }
-    // Pass 15N: Optional 0-ULP Z2B-MXFP8 decode bridge (fail-closed: honors 8192 MiB RAM floor
+    // Optional 0-ULP Z2B-MXFP8 decode bridge (fail-closed: honors 8192 MiB RAM floor
     // & runs zero-scratch GPU 0-bit-diff round-trip verification; falls back to raw FP8 on any error).
     // With NVMe offload (W <= 2) Z2B defaults OFF (reclaiming ~7.6 GiB for expert residency) unless
     // explicitly enabled via DS41_Z2B_MXFP8=1.
@@ -2312,7 +2312,7 @@ bool Ds41Tp4Runtime::init(
         }
     }
 
-    // Pass 15P: HFD-1214 L2-Resident Sharded Hippocampal Fast-Weights (`DS41_HFD_FASTWEIGHTS`, <= 18 MB, fail-closed!)
+    // HFD-1214 L2-Resident Sharded Hippocampal Fast-Weights (`DS41_HFD_FASTWEIGHTS`, <= 18 MB, fail-closed!)
     hfd_cfg_ = ds41::hfd::default_config_from_env(cfg_.max_slots, weights_->world_size());
     hfd_upd_pending_ = false;
     if (hfd_cfg_.enabled && weights_->has_dspark() && weights_->head_weight().valid()) {
@@ -2328,7 +2328,7 @@ bool Ds41Tp4Runtime::init(
             hfd_rank = ds41::hfd::kRankLow;
             hfd_slots = cfg_.max_slots;
         } else if (batch_invariant_exact_ > 0) {
-            // Pass 19A (Fix 2c / BINV=1): NEVER under-allocate `hfd_slots < cfg_.max_slots` in BINV=1
+            // (Fix 2c / BINV=1): NEVER under-allocate `hfd_slots < cfg_.max_slots` in BINV=1
             // so slot_id never changes whether HFD runs! Allow up to 40 MiB if RAM permits, else fail-closed disable.
             const size_t need_r16_bytes = bytes_r16 * static_cast<size_t>(cfg_.max_slots);
             const uint64_t avail_mib_hfd = read_host_mem_available_mib_cqsp64();
@@ -2392,7 +2392,7 @@ bool Ds41Tp4Runtime::init(
         hfd_cfg_.enabled = false;
     }
 
-    // Pass 15P: PB-Cert-BV 0-ULP Certified BlockVerify LM Head (`DS41_PB_CERT_BV=1`, requires MemAvailable >= 8192 + 300 MiB)
+    // PB-Cert-BV 0-ULP Certified BlockVerify LM Head (`DS41_PB_CERT_BV=1`, requires MemAvailable >= 8192 + 300 MiB)
     {
         std::string pbc_err;
         (void)init_pb_cert_head(&pbc_err);
@@ -3863,7 +3863,7 @@ bool Ds41Tp4Runtime::load_dspark_overrides_from_env(std::string* err_out) {
                 static_cast<double>(slice_bytes) / 1e6, emb_cols);
         }
 
-        // Pass 15Q: Automatically detect & load all 29 `mtp.2.causal_refiner.*` tensors when present
+        // Automatically detect & load all 29 `mtp.2.causal_refiner.*` tensors when present
         if (has_refiner_in_pack) {
             if (ds41::causal_refiner::env_causal_refiner_enabled()) {
                 const auto t_ref0 = std::chrono::steady_clock::now();
@@ -3969,7 +3969,7 @@ bool Ds41Tp4Runtime::load_dspark_overrides_from_env(std::string* err_out) {
         }
     }
 
-    // 3. Pass 19E: Tiny < 5.6 MB (1.03 MB/rank) Frozen-DSpark Rank-16 Residual Logit Calibrator
+    // 3. Tiny < 5.6 MB (1.03 MB/rank) Frozen-DSpark Rank-16 Residual Logit Calibrator
     //    (`DS41_DSPARK_RES16_ADAPTER=<path.bin>`, default OFF / 0 bytes when unset!)
     if (has_res16) {
         ds41::res16::Res16HostAdapter host_r16;
@@ -4100,7 +4100,7 @@ bool Ds41Tp4Runtime::prewarm_prefill_cublaslt(std::string* err_out) {
     }
 
     if (env_prefill_superbatch()) {
-        // Pass 15E: Prewarm superbatch cuBLASLt SFB swizzles + BF16/FP32-out heuristics for M in {256..16384}
+        // Prewarm superbatch cuBLASLt SFB swizzles + BF16/FP32-out heuristics for M in {256..16384}
         bool sb_warmed_all = false;
         if (!check_cuda(ds41::prefill_sb::prewarm_superbatch_cublaslt(
                 sb_entries.data(), sb_entries.size(),
@@ -4204,7 +4204,7 @@ bool Ds41Tp4Runtime::prewarm_prefill_cublaslt(std::string* err_out) {
                     mark_teardown_quarantined();
                     return false;
                 }
-                // Pass 15J: Also prewarm FP32-out BF16 cuBLASLt (used by L2/L8/L14 comp_wkv & comp_wgate)
+                // Also prewarm FP32-out BF16 cuBLASLt (used by L2/L8/L14 comp_wkv & comp_wgate)
                 // to eliminate the +85 ms cold cubin load on the first PF_4K!
                 clt_fatal = false;
                 (void)ds41::prefill_sb::launch_prefill_cublaslt_bf16_single(
@@ -4646,7 +4646,7 @@ void Ds41Tp4Runtime::destroy() {
     freep(d_dspark_dedup_ids_);
     freep(d_proposal_scales_);
     freep(d_fork_meta_);
-    // Pass 19C buffers
+    // buffers
     freep(d_p19c_tables_); freep(d_p19c_suffix_tbls_);
     freep(d_p19c_ctx_); freep(d_p19c_ctx_len_);
     freep(d_p19c_sam_tok_); freep(d_p19c_sam_phat_); freep(d_p19c_sam_order_);
@@ -4663,7 +4663,7 @@ void Ds41Tp4Runtime::destroy() {
     freeh(h_p19c_merged_psam_);
     p19c_slots_cap_ = 0; p19c_bm_rows_cap_ = 0; p19c_bm_v_local_ = 0; p19c_r2_items_cap_ = 0;
     p19c_last_step_valid_ = false;
-    // Pass 25B buffers
+    // buffers
     freep(d_p25b_oco_inv_tau_); freep(d_p25b_eff_cB_); freep(d_p25b_eff_cM_);
     freep(d_p25b_sp_tbls_); freep(d_p25b_sp_ctx_); freep(d_p25b_sp_ctx_len_);
     freep(d_p25b_hfd_slot_ids_);

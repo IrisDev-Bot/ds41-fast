@@ -1,8 +1,8 @@
 // ============================================================================
-// tests/test_ced_tail_gpu.cu — Pass 24B 4-Rank TP4 0-ULP End-to-End
+// tests/test_ced_tail_gpu.cu — 4-Rank TP4 0-ULP End-to-End
 //   GPU Verification Suite (Blackwell GB10 sm_121a)
 //
-// Exercises ALL 4 Pass 24B Pillars end-to-end across 4 in-process TP4 ranks
+// Exercises ALL 4 Pillars end-to-end across 4 in-process TP4 ranks
 // with REAL sharded attention weights (`attn_sharded_in_pack=true`, distinct
 // per-rank shards gathered via `ensure_dec_cqsp64_sharded_gathered`) and REAL
 // 4-rank Producer-to-NIC Direct-MR W2 (`w2_direct_mr_enabled=true`):
@@ -920,7 +920,7 @@ int main(int argc, char** argv) {
     }
 
     // Suite B1: Odd-M PF_4K Encoder L0..L19 (M=4103, M%4=3, BINV=1):
-    //   Mode-0 Pass 21B mHC + TMA wo_b async-proxy fix on non-128-aligned M_sp=1026!
+    //   Mode-0 mHC + TMA wo_b async-proxy fix on non-128-aligned M_sp=1026!
     std::printf("\n[Suite B1] 4-Rank TP4 Odd-M PF_4K Encoder L0..L19 (M=4103, BINV=1, Mode-0 P21B mHC + TMA wo_b)\n");
     spawn_worker(argv[0], "BASE", f_base, 4103, 0, 20, 1, /*dec_cq=*/0, /*mhc21b=*/0, /*w2_24b=*/0, /*dmr_bands=*/0);
     spawn_worker(argv[0], "P24B", f_cand, 4103, 0, 20, 1, /*dec_cq=*/1, /*mhc21b=*/1, /*w2_24b=*/1, /*dmr_bands=*/0);

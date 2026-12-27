@@ -6,7 +6,7 @@
 // Worker Rank (rank > 0) Lockstep Step Loop
 // ============================================================================
 // Shared worker truncate helper used by standalone `CmdTruncateSlot` AND by
-// Pass 27D coalesced inline truncate at the top of `CmdDraftDspark`/`CmdForward`!
+// coalesced inline truncate at the top of `CmdDraftDspark`/`CmdForward`!
 inline bool exec_worker_truncate_locked(
     ds41_engine_t* engine,
     const std::vector<WireTruncateItem>& trunc_items,
@@ -704,7 +704,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                 engine->cluster.set_profiler(&engine->decode_prof);
                 engine->engram_store.set_profiler(&engine->decode_prof);
             }
-            // Pass 27D: Apply piggybacked prior-step truncate (+ finish_fork) FIRST in exact canonical order
+            // Apply piggybacked prior-step truncate (+ finish_fork) FIRST in exact canonical order
             // BEFORE any DSpark draft state / window / tap access!
             if (has_inline_trunc) {
                 if (!exec_worker_truncate_locked(
@@ -898,7 +898,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                 engine->cluster.set_profiler(active_prof);
                 engine->engram_store.set_profiler(active_prof);
             }
-            // Pass 27D: Apply piggybacked prior-step truncate (+ finish_fork) FIRST in exact canonical order
+            // Apply piggybacked prior-step truncate (+ finish_fork) FIRST in exact canonical order
             // BEFORE prepare_fork, slot_history, Engram prefetch, snapshot_slot_for_spec, or forward_tokens!
             if (has_inline_trunc) {
                 if (!exec_worker_truncate_locked(
@@ -910,7 +910,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
             }
             auto t0 = active_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
-            // Pass 16J + 16N: Handle fused inline prepare_fork_slots (`kFwdFlagInlinePrepareFork`) before history & prefetch!
+            // Handle fused inline prepare_fork_slots (`kFwdFlagInlinePrepareFork`) before history & prefetch!
             if ((fwd_flags & kFwdFlagInlinePrepareFork) != 0u && engine->use_tp4_runtime) {
                 if (!exec_prepare_fork_locked(engine, fork_cmd)) {
                     std::fprintf(stderr, "[ds41_engine] worker rank=%u inline prepare_fork_slots failed\n", engine->cfg.rank);
@@ -1049,7 +1049,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                             engine->cfg.rank, p4.m1, p4.ma1, p4.m2, p4.ma2);
                     }
                 } else {
-                    // Pass 15M: Start worker Engram L1 NVMe prefetch IMMEDIATELY (even BEFORE inline snapshot_slot_for_spec)!
+                    // Start worker Engram L1 NVMe prefetch IMMEDIATELY (even BEFORE inline snapshot_slot_for_spec)!
                     int pp_ma = 0;
                     if (engine->tp4_runtime.split_prefill_ok() && engine->cluster.is_active() &&
                         engine->cluster.sp_prefill_enabled() && M >= 64) {

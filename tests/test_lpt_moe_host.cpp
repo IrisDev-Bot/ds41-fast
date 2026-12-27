@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_lpt_moe_host.cpp — Pass 16F Host Unit Tests
+// tests/test_lpt_moe_host.cpp — Host Unit Tests
 //   Verifies host-safe compilation (-Wall -Wextra -Werror), 4-bucket LPT sort
 //   bijection & canonical ordering, env gate bounds, and state buffer layout.
 // ============================================================================
@@ -51,7 +51,7 @@ int main() {
         assert(decode_moe_lpt_enabled(m, 1) == (m >= 4 && m <= 96));
     }
 
-    // 1b. Pass 27B LPT-1K fused mode env parser & silicon-verified auto-dispatch
+    // 1b. LPT-1K fused mode env parser & silicon-verified auto-dispatch
     assert(kLptFusedModeMax == 5);
     assert(parse_decode_moe_lpt_fused_mode(nullptr) == -1);
     assert(parse_decode_moe_lpt_fused_mode("") == -1);

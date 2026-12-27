@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_tma_policy_host.cpp — Pass 16I Host Unit Test
+// tests/test_tma_policy_host.cpp — Host Unit Test
 //   Verifies DS41_PREFILL_TMA env parsing, silicon-verified per-shape gates,
 //   alignment checks, and CUtensorMap pure-value cache key hashing.
 // ============================================================================
@@ -58,7 +58,7 @@ int main() {
     assert(!should_use_tma_for_shape(TmaShapeKind::DenseFp32,  1,  8192, 5120,  576));
     assert( should_use_tma_for_shape(TmaShapeKind::DenseFp32,  2,  8192, 5120,  576));
 
-    // Pass 18D wq_a + wkv fused dual-output (N=1280+512=1792, K=5120, M >= 512)
+    // wq_a + wkv fused dual-output (N=1280+512=1792, K=5120, M >= 512)
     assert( should_use_tma_for_shape(TmaShapeKind::WqAWkv,     1,  1024, 1792, 5120));
     assert( should_use_tma_for_shape(TmaShapeKind::WqAWkv,     1,  2048, 1792, 5120));
     assert( should_use_tma_for_shape(TmaShapeKind::WqAWkv,     1,  4096, 1792, 5120));

@@ -38,7 +38,7 @@
 // so it is identical on every rank and fixed for a captured graph.
 //
 // Also: the opt-in `DS41_RING_WAIT_L2PF_SKIP_WHEN_MHC_DEFERRED` skipped the
-// AR-window prefetch whenever Pass 17B deferral was active. With the side
+// AR-window prefetch whenever deferral was active. With the side
 // stream the projection no longer runs in that window, so the skip is stale;
 // `skip_ring_l2pf_for_deferred_mhc` now keeps the prefetch armed there.
 //

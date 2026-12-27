@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_cert_head_host.cpp — Pass 17C Certified LM Head Host Proofs
+// tests/test_cert_head_host.cpp — Certified LM Head Host Proofs
 //
 // Exhaustively verifies on CPU (0 warnings under -Wall -Wextra -Werror):
 //   1. Exact Philox4x32-10 bit-parity with ds41_sampler.hpp.

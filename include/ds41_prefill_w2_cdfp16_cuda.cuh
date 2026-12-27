@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// include/ds41_prefill_w2_cdfp16_cuda.cuh — Pass 16L GPU Kernels & Workspace for
+// include/ds41_prefill_w2_cdfp16_cuda.cuh — GPU Kernels & Workspace for
 //   Strict 0-ULP Piggyback Certified Direct-MR CDFP-16 W2 ReduceScatter
 //
 // Zero `cudaStreamSynchronize`, zero runtime `cudaMalloc`, 100% `comm_stream_`
@@ -865,7 +865,7 @@ static __global__ void p16l_write_next_hdr_nopatch_kernel(
     }
 }
 
-// Pass 1 of per-peer patch packing: copy `patch_r16[0..n_u-1]` into next TX slot & count `n_extra`.
+// of per-peer patch packing: copy `patch_r16[0..n_u-1]` into next TX slot & count `n_extra`.
 static __global__ void p16l_pack_r16_count_extra_kernel(
     const ds41::comm::GpuRingDevState* __restrict__ ds,
     uint32_t nxt_band_idx,
@@ -911,7 +911,7 @@ static __global__ void p16l_pack_r16_count_extra_kernel(
     }
 }
 
-// Pass 2 of per-peer patch packing: pack sparse OR dense extra16 + finalize 128B header!
+// of per-peer patch packing: pack sparse OR dense extra16 + finalize 128B header!
 static __global__ void p16l_pack_extra_and_hdr_kernel(
     const ds41::comm::GpuRingDevState* __restrict__ ds,
     uint32_t nxt_band_idx,

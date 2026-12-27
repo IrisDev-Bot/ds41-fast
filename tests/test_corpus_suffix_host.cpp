@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_corpus_suffix_host.cpp — Pass 28B Host Verification Suite
+// tests/test_corpus_suffix_host.cpp — Host Verification Suite
 //   Grace-CPU Read-Only Global `<think>` + Code Corpus Suffix Tree
 //   (`Arctic` SuffixDecoding, < 15 us CPU, < 2 MiB RAM, 100% BINV=1, 0-ULP)
 //
@@ -528,7 +528,7 @@ void test_env_defaults_and_legacy_identity() {
     CHECK(ma_off.length == 0 && mb_off.length == 0,
           "DS41_CORPUS_SUFFIX=0 guarantees bit-exact legacy identity (zero proposals)");
 
-    // Hard floor guard: even if someone sets DS41_CORPUS_SUFFIX_MIN_L=2, Pass 25B noisy L=2 is rejected!
+    // Hard floor guard: even if someone sets DS41_CORPUS_SUFFIX_MIN_L=2, noisy L=2 is rejected!
     setenv("DS41_CORPUS_SUFFIX", "1", 1);
     setenv("DS41_CORPUS_SUFFIX_MIN_L", "2", 1);
     const auto cfg_l2 = CorpusSuffixConfig::from_env();
@@ -656,7 +656,7 @@ void test_mode_a_mode_b_and_negative_controls() {
               "Mode B cleanly defers when per-request SAM already has match >= 4");
     }
 
-    // 5c. Negative controls (Pass 25B lesson: NEVER inject noisy L=2, L=3, low-prec, or low-support matches!)
+    // 5c. Negative controls (lesson: NEVER inject noisy L=2, L=3, low-prec, or low-support matches!)
     {
         // L=2 repeated 6/6 times (100% emp prob) -> MUST NOT FIRE!
         const int32_t q_l2[5] = {9991, 9992, 9993, 900, 901};

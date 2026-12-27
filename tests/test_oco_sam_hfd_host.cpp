@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_oco_sam_hfd_host.cpp — Pass 25B (Wave 7B Action 5) Host Suite
+// tests/test_oco_sam_hfd_host.cpp — (Wave 7B Action 5) Host Suite
 //   Verifies all 3 strictly per-request (`BINV = 1` exact), 100% lossless
 //   (`TVD = 0.0`) online speculation boosters:
 //     1. Env toggles, strict parameter bounds (`tau in [0.65, 1.50]`,
@@ -119,8 +119,8 @@ void test_env_bounds_and_latency() {
     const auto oco_def = ds41::p25b::OcoGumbelConfig::from_env();
     const auto sp_def  = ds41::p25b::SamSoftPriorConfig::from_env();
     const auto hfd_def = ds41::p25b::HfdThinkGuardConfig::from_env();
-    // Pass 26C: OCO_GUMBEL_CAL, OCO_LOGIT_TEMP & SAM_SOFT_PRIOR default OFF (opt-in =1)
-    // after 29-episode live DS41TRC2 CV proved they regress vs Pass 26C ECE=0.0032 BayesTop16;
+    // OCO_GUMBEL_CAL, OCO_LOGIT_TEMP & SAM_SOFT_PRIOR default OFF (opt-in =1)
+    // after 29-episode live DS41TRC2 CV proved they regress vs ECE=0.0032 BayesTop16;
     // HFD_THINK_GUARD stays default ON!
     CHECK(!oco_def.enabled && !oco_def.logit_temp_enabled, "DS41_OCO_GUMBEL_CAL & DS41_OCO_LOGIT_TEMP default OFF (opt-in =1)");
     CHECK(!sp_def.enabled, "DS41_SAM_SOFT_PRIOR defaults OFF (opt-in =1)");

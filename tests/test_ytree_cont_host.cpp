@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_ytree_cont_host.cpp — Pass 28A Host Verification Suite
+// tests/test_ytree_cont_host.cpp — Host Verification Suite
 //   Zero-Extra-Layer Multi-Token Y-Tree Fork Continuation (`L_fork = 1..3`)
 //   under Shared-Gumbel (`GSAMPLE=2`, `BINV=1`, `0-ULP`, `TVD=0.0`, `0` training)
 //
@@ -820,7 +820,7 @@ static void test_think_prose_throughput_and_tradeoff() {
         leg_ms  += step_ms_leg;
         ctrl_leg.observe_step(emit_leg, step_ms_leg, 1 + pl.K, pl.F);
 
-        // --- Pass 28A Y-Tree Continuation (L_fork=1..3) ---
+        // --- Y-Tree Continuation (L_fork=1..3) ---
         const int32_t prim_ids[5] = {10, 20, 30, 40, 50};
         const int32_t sib_ids[5]  = {11, 21, 31, 41, 51};
         const auto trig = check_ytree_cont_trigger(

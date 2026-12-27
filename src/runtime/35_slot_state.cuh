@@ -3,7 +3,7 @@
 #error "src/runtime/35_slot_state.cuh must only be included from src/ds41_tp4_runtime.cu"
 #endif
 // ============================================================================
-// Pass 5C Task D: Exact 0-ULP Parked-Slot Prefix Reuse Helpers
+// Task D: Exact 0-ULP Parked-Slot Prefix Reuse Helpers
 // ============================================================================
 
 bool Ds41Tp4Runtime::checkpoint_slot_state(
@@ -49,7 +49,7 @@ bool Ds41Tp4Runtime::checkpoint_slot_state(
         out_snap.comp_len[src] = kv_pool_.slot_comp_len(slot_id, src);
     }
 
-    // Pass 17H.2: Zero-Copy In-Place Resident Finish (`ckpt 1`) Parking!
+    // Zero-Copy In-Place Resident Finish (`ckpt 1`) Parking!
     // Permanent per-slot buffers (`d_win_ring`, `d_carry_*`, `d_slot_taps_`, `d_slot_last_hidden_`,
     // `d_dspark_win_kv_`) remain intact in GPU memory while the slot is parked -> 0 bytes D2H, 0 sync!
     if (resident_in_place) {
@@ -471,7 +471,7 @@ bool Ds41Tp4Runtime::restore_slot_state(
     if (!flush_and_sync_pending_dspark_window(err_out)) return false;
     if (auto* ps = h_c1_) ps->discard();
     if (snap.resident_in_place) {
-        // Pass 17H.2: Zero-copy adopt of resident in-place parked slot (`ckpt 1`):
+        // Zero-copy adopt of resident in-place parked slot (`ckpt 1`):
         // Verify `(slot_id, reset_epoch, committed_len, num_layers, comp_len[])` strictly -> 0 bytes H2D, 0 sync!
         std::array<int32_t, kNumKvSources> live_comp{};
         for (int src = 0; src < kNumKvSources; ++src) {

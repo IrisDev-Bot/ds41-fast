@@ -855,7 +855,7 @@ bool Ds41ModelWeights::bind_experts_with_prefix(
 
     if (store) return true; // the descriptors below hold fixed addresses, and only the prefill of main layers uses them
 
-    // Pass 18C: Pre-encode per-expert Blackwell sm_121a TMA 2D descriptors (zero weight copy!).
+    // Pre-encode per-expert Blackwell sm_121a TMA 2D descriptors (zero weight copy!).
     (void)ds41::prefill_moe_tma::build_expert_tma_tables(
         h_w1, h_w3, h_w2, hidden_dim, inter_rank, owned_gpu_allocs_,
         out.d_w1_tmaps, out.d_w3_tmaps, out.d_w2_tmaps,
@@ -1268,7 +1268,7 @@ bool Ds41ModelWeights::bind_from_pack(
             return false;
         }
         lw.shared_replicated = ds41::tp::shared_is_replicated(lw.shared_w1.rows, world_size_);
-        // Pass 20D-1: Build per-row symmetric INT8 router + exact FP64 Cauchy-Schwarz bound
+        // Build per-row symmetric INT8 router + exact FP64 Cauchy-Schwarz bound
         // (~1.88 MiB/layer, 0-ULP fail-closed on OOM or non-BF16 shape)
         if (ds41::p20bd::env_cert_int8_router() &&
             lw.ffn_gate_weight.valid() &&

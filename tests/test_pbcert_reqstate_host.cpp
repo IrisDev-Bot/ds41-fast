@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_pbcert_reqstate_host.cpp — Pass 19A Host Verification Suite
+// tests/test_pbcert_reqstate_host.cpp — Host Verification Suite
 //   1. Per-slot PB-Cert-BV + SAM (PureNeural / Mixture / PointMass / Hybrid)
 //      exact TVD = 0.0 (< 1e-14) AND 0-ULP certified parity vs exact BF16
 //   2. compute_causal_optimal_sam_alpha with real r(s) > 0 (Fix 2a)

@@ -290,7 +290,7 @@ int main() {
         ++g_tests_run;
     }
 
-    // 8. Pass 9D runtime config digest catches DS41_SHARD_* and exact DS41_SPEC_GCOUPLE mismatches
+    // 8. runtime config digest catches DS41_SHARD_* and exact DS41_SPEC_GCOUPLE mismatches
     {
         const uint64_t d_base = ds41::startup_runtime_config_digest_u64(true, true, true, 32, 1.0);
         CHECK(d_base == ds41::startup_runtime_config_digest_u64(true, true, true, 32, 1.0));
@@ -310,7 +310,7 @@ int main() {
     }
 
     // 9. Pass 13/14D/15: bv_gpu_merge, w2_l2_budget_mib, engram_prio_l1, draft_dyn, draft_max_k,
-    //    batch_invariant_exact, sp_wo_a2a, sp_min_m, decode_rsag_min_bytes, Pass 15 flags, and proto_rev fail closed!
+    //    batch_invariant_exact, sp_wo_a2a, sp_min_m, decode_rsag_min_bytes, flags, and proto_rev fail closed!
     {
         static_assert(ds41::kStartupProtocolRev >= 21ULL, "the RSAG threshold per site needs protocol revision 21");
         const uint64_t d_ref = ds41::startup_runtime_config_digest_u64(
@@ -356,7 +356,7 @@ int main() {
             assert_fails_with(c, "rank 2", "binary_digest_u64");
         }
 
-        // P0-3: Mixed Pass 14D (proto_rev=14) vs Pass 15 (proto_rev=15) binary fails closed
+        // P0-3: Mixed (proto_rev=14) vs (proto_rev=15) binary fails closed
         const uint64_t d_rev14 = ds41::startup_runtime_config_digest_u64(
             true, true, true, 96, 1.0, true, true, true, 4096,
             true, 0, true, true, 7, 1, /*proto_rev=*/14ULL, true, 640, 65536ULL);
@@ -379,7 +379,7 @@ int main() {
             assert_fails_with(c, "rank 1", "binary_digest_u64");
         }
 
-        // Pass 15 Grand Wire collective/spec flags fail closed on any rank mismatch
+        // Grand Wire collective/spec flags fail closed on any rank mismatch
         const uint64_t d_pdl_off = ds41::startup_runtime_config_digest_u64(
             true, true, true, 96, 1.0, true, true, true, 4096,
             true, 0, true, true, 7, 1, ds41::kStartupProtocolRev, true, 640, 65536ULL,
@@ -511,7 +511,7 @@ int main() {
         ++g_tests_run;
     }
 
-    // Pass 15S: DS41SVD2 header validation, fast-head digest, DsparkFullGraphKey & startup agreement flags
+    // DS41SVD2 header validation, fast-head digest, DsparkFullGraphKey & startup agreement flags
     {
         namespace svd = ds41::runtime::dspark_svd;
         svd::Svd256FileHeader hdr{};

@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_prefill_sam_host.cpp — Pass 11A Host Verification Suite
+// tests/test_prefill_sam_host.cpp — Host Verification Suite
 //
 // Verifies with -Wall -Wextra -Werror on macOS/Linux (zero CUDA dependency):
 //   1. 8 MiB ring chunk / 512 KiB pairwise threshold / 2-stage 3-slot pipelined
@@ -262,7 +262,7 @@ struct MockChainSpecSlot {
     }
 };
 
-// Mirrors the exact Pass 11A read-only SAM chaining helper inside `step_locked_tp4`.
+// Mirrors the exact read-only SAM chaining helper inside `step_locked_tp4`.
 void apply_dspark_sam_greedy_chain(
     const std::vector<int32_t>& committed_history, // positions [0 .. base_pos - 1]
     int32_t last_token,                            // committed token at base_pos

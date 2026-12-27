@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_asym_bayes_host.cpp — Pass 16G Verification Suite
+// tests/test_asym_bayes_host.cpp — Verification Suite
 //   Asymmetric 12+2+1+1 Top-16 + Exact Residual LSE (112 B/rank) +
 //   < 4 KB Bayes-Optimal Top-16 Scorer (`score_top16_bayes`) +
 //   C1 Causal Dynamic Renewal Tree (`K=2..5, F=0..1`) + StartupAgreement +
@@ -316,7 +316,7 @@ static void test_dynamic_renewal_tree() {
     const float lam0 = ctrl.lambda_ema();
     CHECK(lam0 > 0.08f && lam0 < 0.15f, "Initial lambda_ema out of expected range: %.4f", lam0);
 
-    // Case A: Low-confidence depth 0 -> must prune down to K = 1 (Pass 23A default min_k = 1)!
+    // Case A: Low-confidence depth 0 -> must prune down to K = 1 (default min_k = 1)!
     {
         const double p1[5] = {0.15, 0.10, 0.10, 0.10, 0.10};
         const double p2[5] = {0.05, 0.05, 0.05, 0.05, 0.05};

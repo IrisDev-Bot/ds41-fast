@@ -1,7 +1,7 @@
 #pragma once
 
 // ============================================================================
-// include/ds41_dspark_diet_cuda.cuh — Pass 20A DSpark Diet CUDA Kernels
+// include/ds41_dspark_diet_cuda.cuh — DSpark Diet CUDA Kernels
 //   (Blackwell GB10 sm_121a — 0 nvcc warnings, 100% CUDA-Graph safe, BINV=1)
 //
 // Kernels:

@@ -156,7 +156,7 @@ struct DualRailRoceLink::RailState {
     size_t       slab_remote_bytes = 0;
     uint32_t     slab_remote_rkey = 0;
     uint32_t     ring_max_inline = 64;
-    // Pass 16J: Dedicated Rail-0 one-sided RDMA control channel (isolated from data QPs/CQs)
+    // Dedicated Rail-0 one-sided RDMA control channel (isolated from data QPs/CQs)
     ibv_comp_channel* ctrl_comp_ch = nullptr;
     ibv_cq*      ctrl_cq = nullptr;
     ibv_qp*      ctrl_qp = nullptr;

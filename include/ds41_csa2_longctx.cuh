@@ -3093,7 +3093,7 @@ __global__ __launch_bounds__(128, 2) void lctx_csa2_flash_decode_cqsp_splitk_ker
 }
 
 // ============================================================================
-// Pass 27C: Single-CTA Serial 3-Split + Exact 3-Way Merge (`0-ULP` `BINV=1`!)
+// Single-CTA Serial 3-Split + Exact 3-Way Merge (`0-ULP` `BINV=1`!)
 //   - Executes the EXACT 3 logical partitions (`ceil(total_kv/3)`, 32-aligned
 //     when `total_kv >= 96`) and EXACT `lctx_csa2_flash_split_merge_kernel`
 //     reduction tree inside ONE CTA (`dim3(1, H_local / HPC, M)`).
@@ -3672,7 +3672,7 @@ __device__ __forceinline__ void lctx_csa2_flash_split_merge_body(
     lctx_pdl_launch_dependents<USE_PDL>();
     lctx_pdl_wait<USE_PDL>();
 
-    // Pass 27C: Fused KV ring commit on `hd == 0` CTA (all attention CTAs have finished!)
+    // Fused KV ring commit on `hd == 0` CTA (all attention CTAs have finished!)
     if (do_commit) {
         *reinterpret_cast<uint2*>(win_ring_commit + c_dst) =
             __ldg(reinterpret_cast<const uint2*>(kv_win_cur_commit + static_cast<size_t>(m) * kHeadDim + d0));
@@ -3760,7 +3760,7 @@ __global__ void lctx_csa2_flash_split_merge_kernel(
     const float* __restrict__ freqs32     = nullptr,
     uint8_t* __restrict__ act_fp8_out     = nullptr,
     uint8_t* __restrict__ act_sc_out      = nullptr,
-    // Pass 27C: Optional fused SWA ring commit (`hd == 0` CTA writes row's 512 BF16 KV!)
+    // Optional fused SWA ring commit (`hd == 0` CTA writes row's 512 BF16 KV!)
     // Strictly guarded by caller for unsliced non-SP decode (`M_q == M`, `M <= kSwaWindow`).
     const __nv_bfloat16* __restrict__ kv_win_cur_commit = nullptr,
     __nv_bfloat16* __restrict__ win_ring_commit         = nullptr,
@@ -4089,7 +4089,7 @@ inline void launch_flash_decode_cqsp_splitk(
     }
     num_splits = std::min(num_splits, kLctxMaxFlashSplits);
 
-    // Pass 27C: Single-CTA Serial 3-Split + Exact Merge (`0-ULP` `BINV=1` exact!)
+    // Single-CTA Serial 3-Split + Exact Merge (`0-ULP` `BINV=1` exact!)
     // Avoids writing/reading `split_o`/`split_ml`, 3x Q loads, and split-merge launch!
     if (allow_serial3_m16 && num_splits == 3 && M >= 16 && ((H_local & 7) == 0)) {
         int s3_hpc = heads_per_cta_override;

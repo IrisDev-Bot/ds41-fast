@@ -902,7 +902,7 @@ void z2b_mxfp8_decode_seq16_kernel(
         pr0.template load<WEFT, FAST_B32>(rpan, 0u, P, P, lane, pol);
         if (2u < P) pr1.template load<WEFT, FAST_B32>(rpan, 2u, P, P, lane, pol);
 
-        // Pass 15S RIDES EARLY_PDL: overlap escape cp.async wait with pdl_wait()!
+        // RIDES EARLY_PDL: overlap escape cp.async wait with pdl_wait()!
         if constexpr (USE_PDL) ptx::pdl_wait();
         es.join<0>();
 
@@ -998,7 +998,7 @@ void z2b_mxfp8_decode_seq16_kernel(
 }
 
 // ============================================================================
-// Kernel 2: 1-Pass 4-Warp Cooperative Zero-Split-K Decode (M <= 16, Small-N)
+// Kernel 2: 1-Cooperative Zero-Split-K Decode (M <= 16, Small-N)
 //   Upgraded with M_LE_8 + FAST_B32 specialization + load-before-MMA!
 //   With 100 KiB SMEM carveout: 2 CTAs/SM -> 1 wave for shared_w1/w3 & wq_a+wkv_shard.
 // ============================================================================
@@ -1334,7 +1334,7 @@ void z2b_mxfp8_decode_wide_allwarp_kernel(
         pr0.template load<WEFT, FAST_B32>(rpan, 0u, P, P, lane, pol);
         if (2u < P) pr1.template load<WEFT, FAST_B32>(rpan, 2u, P, P, lane, pol);
     }
-    // Pass 15S RIDES EARLY_PDL: overlap escape cp.async DMA with pdl_wait() before reading A!
+    // RIDES EARLY_PDL: overlap escape cp.async DMA with pdl_wait() before reading A!
     if constexpr (USE_PDL) ptx::pdl_wait();
     if (valid_w) {
         if constexpr (ESC_MODE_W != 2) es.template join<0>();
@@ -1503,7 +1503,7 @@ void z2b_mxfp8_decode_wide_allwarp_kernel(
 }
 
 // ============================================================================
-// Pass 15S Kernel 4: TIDE Shared-smA Z2B-MXFP8 Decode (M = 1..16, 0-ULP!)
+// Kernel 4: TIDE Shared-smA Z2B-MXFP8 Decode (M = 1..16, 0-ULP!)
 //   - Weight-stationary M_TILE = 8 (2 KiB smA!) / 16 with ldmatrix.x4 shared
 //     across WN = 4 warps (128T/CTA), RIDES EARLY_PDL, PRISM+WEFT decode!
 //   - ODD_P = true handles shared_w2 (K=576, P=9) with zero-branch even pairs
@@ -1752,7 +1752,7 @@ void z2b_mxfp8_decode_tide_sma_kernel(
 }
 
 // ============================================================================
-// Pass 15S Kernel 5: 256-CTA Z2B wo_a + Atomic Last-CTA Block-32 FP8 Quant (M <= 16, 0-ULP!)
+// Kernel 5: 256-CTA Z2B wo_a + Atomic Last-CTA Block-32 FP8 Quant (M <= 16, 0-ULP!)
 //   Eliminates the 64-CTA 1.33-wave tail barrier on GB10 (48 SMs)!
 //   Uses a dedicated non-aliasing 64 KiB BF16 scratch + self-resetting blk_arrive_ctr.
 // ============================================================================
@@ -1899,7 +1899,7 @@ void z2b_mxfp8_decode_woa_atomic_quant_kernel(
 }
 
 // ============================================================================
-// Pass 15S Kernel 6: RIDES Co-Scheduled idx_wq_b (Z2B+RoPE, 128C) + idx_weights_proj (BF16, 32C)
+// Kernel 6: RIDES Co-Scheduled idx_wq_b (Z2B+RoPE, 128C) + idx_weights_proj (BF16, 32C)
 //   160 CTAs in ONE PDL grid (-38.3% on GB10: 30.76 us -> 18.99 us, 0 bit diffs!).
 // ============================================================================
 template <int M_TILE, uint32_t ESC_CAP, int OCC, bool USE_PDL>
@@ -2653,7 +2653,7 @@ inline cudaError_t launch_linear_z2b_mxfp8_decode(
 }
 
 // ============================================================================
-// Pass 15S Public Launchers: Fused Z2B+RoPE (wq_b, idx_wq_b), Z2B+FP8 (wo_a),
+// Public Launchers: Fused Z2B+RoPE (wq_b, idx_wq_b), Z2B+FP8 (wo_a),
 //   ODD_P Z2B+devflag/wh (shared_w2), & RIDES Co-Scheduled idx_wq_b + idx_iw!
 // ============================================================================
 
@@ -2914,7 +2914,7 @@ inline cudaError_t launch_z2b_shared_w2_decode(
                           : dispatch(std::integral_constant<int, 16>{}, std::false_type{}, std::false_type{});
     }
 
-    // Pass 25A: M = 17..48 wide_allwarp path now supports full dev-flag signaling!
+    // M = 17..48 wide_allwarp path now supports full dev-flag signaling!
     if ((done_flag != nullptr) != (done_arrive_ctr != nullptr)) return cudaErrorInvalidValue;
     Z2bDecodeLaunchConfig cfg{};
     cfg.out_bf16        = false;

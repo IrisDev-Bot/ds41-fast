@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_graph_snap_host.cpp — Pass 17I Host Verification Suite
+// tests/test_graph_snap_host.cpp — Host Verification Suite
 //
 // Verifies 100%-Graphed Multi-User C2..C16 Canonical Bucket Snapping:
 //   1. Exact 20-bucket parity between `DecodeGraphCacheT` (`kCanonicalDecodeBuckets`)
@@ -76,7 +76,7 @@ void test_bucket_parity_env_and_telemetry() {
         REQUIRE(kCanonicalDecodeBuckets[i] == GlobalScoredPrefixBudget::kCanonicalSnapBuckets[i]);
     }
 
-    // All 11 multi-user M=9..64 buckets (incl. Pass 20C M=36) must be canonical!
+    // All 11 multi-user M=9..64 buckets (incl. M=36) must be canonical!
     const int multi_buckets[11] = {12, 16, 20, 24, 28, 32, 36, 40, 48, 56, 64};
     for (int b : multi_buckets) {
         REQUIRE(is_canonical_decode_bucket(b));

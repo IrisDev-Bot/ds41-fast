@@ -1,15 +1,15 @@
 #pragma once
 
 // ============================================================================
-// include/ds41_cert_head_tc.hpp — Pass 17C Certified LM Head Math & Primitives
+// include/ds41_cert_head_tc.hpp — Certified LM Head Math & Primitives
 //
 // 100% 0-ULP Bit-Exact (`BINV=1`, CUDA-Graph safe, 0 B extra RAM):
 //   1. Exact Integer-Philox Gumbel Upper/Lower Bound Screen:
-//      Eliminates 100% of FP64 `log()` calls in Pass 1 (1/64 rate on GB10!).
+//      Eliminates 100% of FP64 `log()` calls in (1/64 rate on GB10!).
 //      Proven mathematically `g_lb <= -log(-log((b+0.5)/2^52)) <= g_ub` for
 //      ALL 2^52 integers `b in [0, 2^52 - 1]`.
 //   2. Pure-FP32 Directed-Rounding Score Interval Bounds (`score_bounds_f32`):
-//      Eliminates all per-vocab FP64 arithmetic in Pass 1 while preserving
+//      Eliminates all per-vocab FP64 arithmetic in while preserving
 //      100% mathematical soundness against FP64 `fma(y_ref, inv_t, g_exact)`.
 //   3. Exact Lossless 2-Plane Split-Nibble INT8 Bijection (`hi4`, `lo4`):
 //      Splits `w in [-128, +127]` IN-PLACE into two 4-bit planes:

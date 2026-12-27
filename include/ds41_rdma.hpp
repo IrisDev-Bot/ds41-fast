@@ -386,7 +386,7 @@ public:
     //   accumulates exact FP32->BF16 RNE reduced slice into rx_buf()[0..nbytes).
     bool sp_reduce_scatter_direct_wire(size_t nbytes, uint32_t seq = 0);
 
-    // Pass 6E: Zero-Copy Direct-MR RDMA-Write + inline completion flag on dedicated ring RC QPs.
+    // Zero-Copy Direct-MR RDMA-Write + inline completion flag on dedicated ring RC QPs.
     // Registers a single coherent slab (e.g. cuMemCreate HOST_NUMA) on both rail PDs,
     // binds the peer's remote slab MR info, and posts chained
     // [RDMA_WRITE(data) -> RDMA_WRITE(INLINE 8B seq flag)] with zero CPU memcpy!
@@ -415,7 +415,7 @@ public:
     // or -1 on CQ poll error / failed WC status (also poisons the link).
     int poll_direct_send_cq(uint32_t rail, uint64_t* wr_ids_out, int max_cqes);
 
-    // Pass 16J Target 2: Dedicated Rail-0 One-Sided RDMA Control Channel.
+    // Target 2: Dedicated Rail-0 One-Sided RDMA Control Channel.
     // Unidirectional Rank-0 -> Worker low-latency control broadcast (`RDMA_WRITE_WITH_IMM`,
     // `IBV_SEND_INLINE` for <= 256 B packets), 100% isolated from data-plane QPs/CQs.
     bool ctrl_ready() const noexcept;

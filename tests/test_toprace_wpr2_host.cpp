@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_toprace_wpr2_host.cpp — Pass 23B Verification Suite
+// tests/test_toprace_wpr2_host.cpp — Verification Suite
 //   Wave 7B Action 2: Hybrid `TopClean U TopRace(z'/T + G)` inside existing
 //                     448 B `RankTop12LseCand` wire packets (0 extra RoCE B)
 //   Wave 7B Action 4: Multi-Depth `WPR-v2` Stale Target Recycling (`<= 4`

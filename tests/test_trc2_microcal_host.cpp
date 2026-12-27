@@ -1,20 +1,20 @@
 // ============================================================================
-// tests/test_trc2_microcal_host.cpp — Pass 26C Zero-Overfit Verification
+// tests/test_trc2_microcal_host.cpp — Zero-Overfit Verification
 //   Verifies:
-//     1. < 4 KB (3,760 B) Pass 26C L2-anchored `score_top16_bayes` weights:
+//     1. < 4 KB (3,760 B) L2-anchored `score_top16_bayes` weights:
 //        all 940 floats finite, exact simplex normalization, top-3 distinct IDs,
 //        CPU inference latency < 5 us/call, and exact T=0 0-ULP greedy identity.
 //     2. Exact lossless TVD = 0.0 pointwise parity at T=0.0 and T=1.0 under
 //        Shared-Gumbel (`GSAMPLE=2`) + BINV=1 solo == C8 bit-exact determinism
 //        + BlockVerify/TokenVerify hard separation guard.
-//     3. Pass 26C CV-proven defaults & opt-in env toggles:
+//     3. CV-proven defaults & opt-in env toggles:
 //        - `DS41_HYBRID_TOPRACE` default OFF (opt-in =1)
 //        - `DS41_OCO_GUMBEL_CAL`, `DS41_OCO_LOGIT_TEMP`, `DS41_SAM_SOFT_PRIOR`
 //          default OFF (opt-in =1); `DS41_HFD_THINK_GUARD` default ON
 //        - `StaticSpecCostTable` & `C1BayesRenewalTreeController` recalibrated
 //          live 4-Spark GB10 priors (29.0 ms floor, 1.75 ms row, 1.30 ms fork).
 //     4. Optional live `DS41TRC2` trace audit (`DS41_TEST_TRC2` if
-//        present) verifying Pass 26C `score_top16_bayes` hits >= 67.5% at depth 0
+//        present) verifying `score_top16_bayes` hits >= 67.5% at depth 0
 //        with depth-0 calibration gap < 0.015 on real 4-Spark <think> T=1.0 steps!
 // ============================================================================
 

@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_sparse_ot_fork_host.cpp — Pass 19D Exhaustive Host Proof
+// tests/test_sparse_ot_fork_host.cpp — Exhaustive Host Proof
 //   for Sparse-Support Sequential `OT-ForkVerify` (`|L| <= 32`, `F = 1 / 2`,
 //   ZERO Round-3 RoCE Hops, Exact `TVD = 0.0`)
 //

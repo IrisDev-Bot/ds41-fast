@@ -70,7 +70,7 @@ public:
         if (const char* es = std::getenv("DS41_CTRL_SPIN")) {
             ctrl_spin_enabled_ = (std::atoi(es) != 0);
         }
-        // Pass 16J: 2000 us active-step spin keeps workers hot across host verify/scheduler gaps
+        // 2000 us active-step spin keeps workers hot across host verify/scheduler gaps
         // while still sleeping in poll(50ms) at 0% CPU whenever the batch goes idle.
         ctrl_spin_us_ = 2000;
         if (const char* eu = std::getenv("DS41_CTRL_SPIN_US")) {
@@ -118,7 +118,7 @@ public:
         if (const char* ezc = std::getenv("DS41_RING_ZERO_COPY")) {
             ring_zero_copy_enabled_ = ring_direct_enabled_ && (std::atoi(ezc) != 0);
         }
-        // Pass 15Q: Native 4-Wave Cut-Through Wormhole RoCE (default ON when Direct-MR Ring is active;
+        // Native 4-Wave Cut-Through Wormhole RoCE (default ON when Direct-MR Ring is active;
         // clean opt-out via DS41_WORMHOLE_ROCE=0!).
         wormhole_roce_enabled_ =
             ring_direct_enabled_ && ring_zero_copy_enabled_ &&
@@ -152,7 +152,7 @@ public:
         if (const char* ecdf = std::getenv("DS41_CDFP16_RS"); ecdf && ecdf[0] != '\0') {
             cdfp16_rs_enabled_ = ring_prefill_rs_enabled_ && tp_policy_.joint_w2 && (std::atoi(ecdf) != 0);
         }
-        // Pass 16L: Fused Direct-MR Piggyback Certified 0-ULP CDFP-16 W2 (opt-in DS41_W2_DIRECT_MR_CDFP16=1).
+        // Fused Direct-MR Piggyback Certified 0-ULP CDFP-16 W2 (opt-in DS41_W2_DIRECT_MR_CDFP16=1).
         w2_direct_mr_cdfp16_enabled_ =
             ring_direct_enabled_ && ring_zero_copy_enabled_ && ring_prefill_rs_enabled_ &&
             !cdfp16_rs_enabled_ && tp_policy_.joint_w2 &&
@@ -188,7 +188,7 @@ public:
         }
         ring_rsbal_min_bytes_ = ds41::comm::GpuDirectRingProxy::parse_rsbal_min_bytes_env(world_size);
         ring_pairwise_min_bytes_ = ds41::comm::GpuDirectRingProxy::parse_pairwise_min_bytes_env();
-        roce_chunk_bytes_ = std::min<size_t>(12u * 1024u * 1024u, kRoceBufBytes); // Pass 14D: 12 MiB 1-chunk ring slots!
+        roce_chunk_bytes_ = std::min<size_t>(12u * 1024u * 1024u, kRoceBufBytes); // 12 MiB 1-chunk ring slots!
         if (const char* eck = std::getenv("DS41_ROCE_CHUNK_KB"); eck && eck[0] != '\0') {
             char* end = nullptr;
             unsigned long long kb = std::strtoull(eck, &end, 10);
@@ -211,7 +211,7 @@ public:
             std::fprintf(stderr, "[ds41_engine] rank=%d DS41_TP3_AG_CHUNK_KB=%zu: long prefill all-gathers run in equal rounds of at most this size\n",
                          rank, tp3_ag_chunk_bytes_ / 1024u);
         }
-        w2_comm_blocks_ = 8; // Pass 14D (Pass 13E GB10 receipt): 8 comm_stream_ CTAs matching 8 reserved SMs -> 100% overlap!
+        w2_comm_blocks_ = 8; // (GB10 receipt): 8 comm_stream_ CTAs matching 8 reserved SMs -> 100% overlap!
         w2_comm_blocks_env_set_ = false;
         if (const char* ew2 = std::getenv("DS41_W2_COMM_BLOCKS"); ew2 && ew2[0] != '\0') {
             int parsed = std::atoi(ew2);
@@ -660,7 +660,7 @@ public:
             return false;
         }
 
-        // Step 4: Pass 6A/6E Zero-Copy GPU-Polled Direct-4 RoCE Ring Proxy (zero cudaStreamSynchronize!)
+        // Step 4: Zero-Copy GPU-Polled Direct-4 RoCE Ring Proxy (zero cudaStreamSynchronize!)
         int ring_pin_cpu = -1;
         bool ring_slab_ok = false;
         const bool ring_world_policy = tp_policy_.gpu_ring;
@@ -710,7 +710,7 @@ public:
             }
         }
 
-        // Step 4b (Pass 6E): Register ring slab as Direct-MR on every peer link and exchange
+        // Step 4b: Register ring slab as Direct-MR on every peer link and exchange
         // remote `(vaddr, rkey0, rkey1, layout_checksum)` across all ranks in strict TCP lockstep!
         bool direct_mr_bound = false;
         if (ring_world_policy) {
@@ -721,7 +721,7 @@ public:
             }
         }
 
-        // Step 4c (Pass 6E P1): Agree wire-critical thresholds across all ranks BEFORE starting proxy!
+        // Step 4c (P1): Agree wire-critical thresholds across all ranks BEFORE starting proxy!
         if (!exchange_and_agree_wire_thresholds()) {
             std::fprintf(stderr, "[ds41_engine] rank=%d wire threshold agreement failed\n", rank_);
             shutdown_and_close(false);
@@ -774,7 +774,7 @@ public:
             }
         }
 
-        // Step 4d (Pass 15M): Pre-allocate CDFP-16 GPU workspace BEFORE capability agreement so
+        // Step 4d: Pre-allocate CDFP-16 GPU workspace BEFORE capability agreement so
         // prefill never stalls on runtime cudaMalloc and all 4 ranks agree fail-closed on OOM!
         if (cdfp16_rs_enabled_ && ring_direct_active() && ring_prefill_rs_enabled_ && sp_prefill_enabled_) {
             const size_t slot_cap = std::min(
@@ -792,7 +792,7 @@ public:
             cdfp16_rs_enabled_ = false;
         }
 
-        // Step 4e (Pass 16L): Pre-allocate Piggyback Direct-MR CDFP-16 GPU workspace
+        // Step 4e: Pre-allocate Piggyback Direct-MR CDFP-16 GPU workspace
         // BEFORE capability agreement so all 4 ranks agree fail-closed on OOM!
         if (w2_direct_mr_cdfp16_enabled_ && ring_direct_active() && ring_proxy_.direct_mr_active() &&
             ring_prefill_rs_enabled_ && sp_prefill_enabled_ && !cdfp16_rs_enabled_) {
@@ -811,7 +811,7 @@ public:
             w2_direct_mr_cdfp16_enabled_ = false;
         }
 
-        // Step 5 (Pass 6A/6B/6E P0-1): Cluster-wide capability exchange & agreement over TCP
+        // Step 5 (P0-1): Cluster-wide capability exchange & agreement over TCP
         // AFTER proxy init and BEFORE setting connected_ = true! Guarantees all ranks agree
         // on ring_direct, ring_zero_copy, ring_prefill_rs, ring_max_elems, decode_rsag, bf16_ag,
         // rsbal, rabenseifner, sp_prefill, and sp_w2_overlap!
@@ -1100,7 +1100,7 @@ public:
                (M <= 96 || ring_decode_ag_enabled_) &&
                (static_cast<size_t>(M) * ds41::kHiddenSize <= ring_max_elems_);
     }
-    // Pass 22A: True iff ALL prefill GPU collectives (AG/A2A/RS/Direct-MR) run on GPU-Direct Ring QPs,
+    // True iff ALL prefill GPU collectives (AG/A2A/RS/Direct-MR) run on GPU-Direct Ring QPs,
     // leaving legacy `peer_links_::qp` 100% isolated for background prefill Engram sparse-A2A RoCE.
     bool can_async_prefill_engram_roce() const noexcept {
         return tp_policy_.compact_engram && connected_ && !poisoned_ &&
@@ -1155,7 +1155,7 @@ public:
 
     // Fail-closed cross-rank StartupAgreement verification over TCP control channel.
     // All ranks verify identical ABI, capacity, shard/spec flags, pack/config/engram digests
-    // before admitting any requests (audit Pass 7A+8B P1).
+    // before admitting any requests (audit P1).
     bool exchange_and_verify_startup_agreement(
         const ds41::StartupAgreement& local,
         std::string* err_out
@@ -1555,7 +1555,7 @@ public:
         }
         if (ds41::comm::ring_world_supported(world_size_)) {
 #if defined(DS41_RING_HAS_ALLGATHER_BYTES)
-            // Pass 12B: Always wire graph-capturable decode byte AllGather when GpuDirectRing is active
+            // Always wire graph-capturable decode byte AllGather when GpuDirectRing is active
             // (NOT gated on sp_prefill_enabled_!).
             if (ring_direct_active()) {
                 hooks.allgather_decode_bytes = [this](
@@ -1746,7 +1746,7 @@ public:
     }
 
     // Disjoint-owner BF16 gather across ranks via hypercube RoCE (used by split TP4 Engram shards).
-    // Pass 13B: Uses up to 8 MiB wire chunks (4 MiB/rail dual-rail RSBAL, bounded fail-closed by
+    // Uses up to 8 MiB wire chunks (4 MiB/rail dual-rail RSBAL, bounded fail-closed by
     // `roce_chunk_bytes_`, `kRoceBufBytes`, and `link->direct_wire_capacity_bytes()`)
     // + zero-copy hop0->hop1 chaining + 8-thread ARM NEON bitwise OR (0-ULP exact!).
     bool hypercube_gather_disjoint_bf16(__nv_bfloat16* h_buf, size_t num_elems, bool from_bg_thread = false) {
@@ -1798,7 +1798,7 @@ public:
             return fail_op();
         }
         const size_t max_elems = chunk_bytes / sizeof(uint16_t);
-        // Pass 14B: 1 MiB (512K BF16 elems) threshold keeps M<=64 decode 0-futex inline
+        // 1 MiB (512K BF16 elems) threshold keeps M<=64 decode 0-futex inline
         // while 4K/8K prefill and M=96 fused decode use all 8 ar_pool_ cores!
         constexpr size_t kEngramOrParallelMinElems = 524288u;
         const bool use_par_or = !from_bg_thread;
@@ -1866,9 +1866,9 @@ public:
         return true;
     }
 
-    // Pass 11A + Pass 13B SP-Quarter Direct Disjoint-Owner BF16 ReduceScatter (W=4, 0.75*S vs 2.0*S AllGather!):
+    // SP-Quarter Direct Disjoint-Owner BF16 ReduceScatter (W=4, 0.75*S vs 2.0*S AllGather!):
     //   - Cuts prefill Engram RoCE wire volume AND host CPU memcpy/OR work by 2.67x (-62.5%)!
-    //   - Pass 13B: Raises chunk size from 1 MiB -> 8 MiB (4 MiB/rail dual-rail RSBAL, bounded fail-closed
+    //   - Raises chunk size from 1 MiB -> 8 MiB (4 MiB/rail dual-rail RSBAL, bounded fail-closed
     //     by `roce_chunk_bytes_`, `kRoceBufBytes`, and `direct_wire_capacity_bytes()`) AND fuses Pair-B
     //     Hop 0 OR directly into `link1->tx` (eliminating 100% of Hop-1 memcpy & intermediate DRAM write!).
     //   - Leaves rank `r`'s exact gathered quarter `(r0|r1)|(r2|r3)` in `h_buf + r * (total_elems/4)`.
@@ -2013,7 +2013,7 @@ public:
         return true;
     }
 
-    // Pass 14B: 1-Hop Pairwise 1-Factorization Sparse Packed MXFP8+UE8M0 All-to-All (W=4).
+    // 1-Hop Pairwise 1-Factorization Sparse Packed MXFP8+UE8M0 All-to-All (W=4).
     // Exchanges ONLY rank r's locally-owned 268 B entries (4 B (local_m << 5 | head_idx) header
     // + 264 B raw FP8+UE8M0 row) destined for each peer q != r across 3 congestion-free phases
     // (r^1, r^2, r^3):
@@ -2170,7 +2170,7 @@ public:
         return true;
     }
 
-    // Pass 25A: Compact 268 B Raw MXFP8+UE8M0 Decode Hypercube AllGather (W=4, M <= 96).
+    // Compact 268 B Raw MXFP8+UE8M0 Decode Hypercube AllGather (W=4, M <= 96).
     // Exchanges ONLY locally owned 268 B entries ([uint32_t flat_row_idx, uint8_t raw264[264]])
     // across 2 hypercube hops (peer0 = rank^1, peer1 = rank^2), then scatters directly into
     // `dst_raw_buf` ([total_expected_rows, 264]):
@@ -2353,7 +2353,7 @@ public:
         return true;
     }
 
-    // Pass 14B: Pre-warm `ar_pool_` worker threads at startup before step-thread pinning or prompt 1.
+    // Pre-warm `ar_pool_` worker threads at startup before step-thread pinning or prompt 1.
     void pretouch_host_buffers() noexcept {
         std::atomic<uint64_t> sink{0u};
         ar_pool_.parallel_for(8u, 1u, [&](size_t s, size_t e) {
@@ -2361,7 +2361,7 @@ public:
         });
     }
 
-    // Pass 16J Target 2: Unified control broadcast over dedicated Rail-0 RDMA Control Channel
+    // Target 2: Unified control broadcast over dedicated Rail-0 RDMA Control Channel
     // (one control slot, parallel IBV_SEND_INLINE for <= 256 B -> ~2 us) with strict-FIFO TCP fallback.
     bool broadcast_ctrl_packet(
         const void* data,
@@ -2560,7 +2560,7 @@ public:
         return true;
     }
 
-    // Pass 27D: Control-Plane Coalescing (`DS41_CTRL_COALESCE_TRUNC=1`)
+    // Control-Plane Coalescing (`DS41_CTRL_COALESCE_TRUNC=1`)
     // Stashes step t's pending truncate_slots (+ optional finish_fork) to piggyback onto
     // step t+1's `broadcast_draft_dspark` or `broadcast_forward`, with strict fail-closed
     // explicit flush before any other control command, finish/EOS, cancel, prefill, eviction,
@@ -2962,7 +2962,7 @@ public:
         return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size());
     }
 
-    // (Pass 15M/16J: snapshot_spec & prepare_fork metadata are fused inline into broadcast_forward;
+    // (snapshot_spec & prepare_fork metadata are fused inline into broadcast_forward;
     //  finish_fork metadata is fused inline into broadcast_truncate_slots.)
 
     bool broadcast_truncate_slots(
@@ -5489,7 +5489,7 @@ private:
         }
     }
 
-    // Pass 6E: Register local ring slab on every peer link's PD and exchange per-peer
+    // Register local ring slab on every peer link's PD and exchange per-peer
     // DirectSlabMrInfo across all ranks over TCP control sockets in strict lockstep.
     // Fails closed to `agreed_bound_out = false` (clean fallback) if ANY rank declines or fails.
     bool exchange_and_bind_direct_slabs(bool want_local_direct_mr, bool& agreed_bound_out) {
@@ -5707,7 +5707,7 @@ private:
                         agreed.cdfp16_rs_min_elems != local_t.cdfp16_rs_min_elems);
         }
         ring_rsbal_min_bytes_    = static_cast<size_t>(agreed.rsbal_min_bytes);
-        // Pass 15Q (audit #4 P1): Propagate negotiated striping threshold to every connected RDMA link.
+        // (audit #4 P1): Propagate negotiated striping threshold to every connected RDMA link.
         for (auto& link : peer_links_) {
             if (link) link->set_stripe_threshold_bytes(ring_rsbal_min_bytes_);
         }
@@ -6152,7 +6152,7 @@ private:
         return poison_on_fault ? check_ring_fault() : ring_healthy_probe();
     }
 
-    // Pass 10C Zero-Stall Engram QP Separation + Pass 13 audit P0-4:
+    // Zero-Stall Engram QP Separation + audit P0-4:
     // Drains ONLY legacy-QP (`peer_links_::qp`) GPU reads + checks ring fault.
     // When Direct-MR ring is active, ring collectives use completely separate hardware
     // QPs/CQs/MRs (`ring_qp` / `ring_cq` / `slab_mr`), so legacy-QP ops (Engram gather,
@@ -6316,7 +6316,7 @@ private:
         });
     }
 
-    // Pass 6A: 100% Async, CUDA-Graph-Capturable GPU-Polled Direct-4 RoCE AllReduce!
+    // 100% Async, CUDA-Graph-Capturable GPU-Polled Direct-4 RoCE AllReduce!
     //   - ZERO `cudaStreamSynchronize(stream)` calls!
     //   - M <= 8 (or !bf16_ag_exact): 1-hop `ALLREDUCE_F32_1HOP` + canonical GPU `((r0+r1)+(r2+r3))`
     //   - M = 9..96 (`bf16_ag_exact`): 2-round `1.125*S` `RS_F32_AG_BF16_2ROUND` + GPU BF16-AG unpack (0-ULP!)
@@ -6397,7 +6397,7 @@ private:
                 }
             }
 
-            // Pass 17B: Run deferred mHC projection FIRST in the AR window (NIC TX is now in flight!),
+            // Run deferred mHC projection FIRST in the AR window (NIC TX is now in flight!),
             // then let the wait kernel use any remaining slack for L2 prefetch (Safety Spec #5).
             if (off == 0u && ar_overlap_fn) {
                 const bool overlap_ok = ar_overlap_fn(stream);
@@ -6431,7 +6431,7 @@ private:
             } else {
 #if defined(DS41_RING_HAS_1CTA_FASTPATH)
                 if (cnt <= 10240u) {
-                    // Audit Pass 11 P1 fix: pass nullptr for self_f32 on in-place reduction to avoid __restrict__ aliasing UB.
+                    // Audit P1 fix: pass nullptr for self_f32 on in-place reduction to avoid __restrict__ aliasing UB.
                     ds41::comm::ring_dispatch_world(world_size_, [&](auto w) {
                         ds41::comm::ds41_ring_wait_and_reduce4_f32_1cta_kernel<decltype(w)::value><<<1, 512, 0, stream>>>(
                             d_ctrl, d_buf + off, nullptr, static_cast<uint64_t>(cnt), 40000000u, 0ull, d_ds, nullptr,
@@ -6476,7 +6476,7 @@ private:
         return true;
     }
 
-    // Pass 15C: Blackwell sm_121a PDL + Fused GPU-Direct Ring AllReduce + mHC Post-Update +
+    // Blackwell sm_121a PDL + Fused GPU-Direct Ring AllReduce + mHC Post-Update +
     // Next Pre-Mix + RMSNorm + Block-32 MXFP8 Quant (`M <= 16`, 0-ULP, CUDA-Graph safe!).
     // Eliminates `[M, 5120]` `d_sub_out` DRAM round-trip + 1 kernel launch per sublayer!
     bool ring_allreduce_f32_fused_mhc_epilogue(
@@ -6592,7 +6592,7 @@ private:
             }
         }
 
-        // Pass 17B: Run deferred mHC projection FIRST in the AR window (NIC TX is now in flight!),
+        // Run deferred mHC projection FIRST in the AR window (NIC TX is now in flight!),
         // producing fresh `d_hc_post_`/`d_hc_comb_`/`d_pre_mix_*` before wait + fused epilogue!
         if (ar_overlap_fn) {
             const bool overlap_ok = ar_overlap_fn(stream);
@@ -6654,7 +6654,7 @@ private:
         return true;
     }
 
-    // Pass 17F.1: DSpark 3L Body Fused Ring AllReduce + mHC-Behind-AR + Post-Update/Norm/Quant Epilogue.
+    // DSpark 3L Body Fused Ring AllReduce + mHC-Behind-AR + Post-Update/Norm/Quant Epilogue.
     // Supports ALL M_d = 1..128, Layer-0 DEDUP_IN (`B+1 -> B*blk`), and Layer-2 `d_o_local_` confidence tap!
     // Eliminates ALL 6 `[M_d, 5120]` `d_sub_out` DRAM round-trips + hides ALL 6 mHC projections on `s_aux_`
     // behind the 6 body RoCE AllReduces with 0-ULP bit-exact parity!
@@ -6730,7 +6730,7 @@ private:
         if (out_executed) *out_executed = true;
 
         // 1. Stage local partial FP32 output & signal GPU-Direct Ring proxy
-        //    (Pass 20A: skipped when wo_b / MoE W2 already wrote directly to mapped TX MR & signaled NIC!)
+        //    (skipped when wo_b / MoE W2 already wrote directly to mapped TX MR & signaled NIC!)
         if (!p.direct_mr_already_signaled) {
             if (num_elems <= 15360u) {
                 const unsigned int cta_threads = (num_elems > 10240u) ? 1024u : 512u;
@@ -6816,7 +6816,7 @@ private:
         return true;
     }
 
-    // Pass 15Q: Native 4-Wave Cut-Through Wormhole RoCE Begin/Finish Hooks (0-ULP, CUDA-Graph safe!).
+    // Native 4-Wave Cut-Through Wormhole RoCE Begin/Finish Hooks (0-ULP, CUDA-Graph safe!).
     bool ring_wormhole_begin_op(int M, bool high_m_rsag, bool use_pdl, cudaStream_t stream) {
         if (world_size_ != 4 || M <= 0 || M > ds41::wormhole::kWormholeHighMMaxM) return false;
         if (static_cast<size_t>(M) * ds41::wormhole::kWormholeHiddenSize > ring_max_elems_) return false;
@@ -6876,7 +6876,7 @@ private:
         StepProfileStats* prof = (prof_ && prof_->enabled) ? prof_ : nullptr;
         if (prof) ++prof->allreduce_calls;
 
-        // Pass 17B: All 4 Wormhole waves are already in flight on the NIC -> run deferred mHC FIRST!
+        // All 4 Wormhole waves are already in flight on the NIC -> run deferred mHC FIRST!
         if (next_ar_overlap_fn_) {
             auto ar_overlap_fn = std::move(next_ar_overlap_fn_);
             next_ar_overlap_fn_ = nullptr;
@@ -6951,7 +6951,7 @@ private:
         StepProfileStats* prof = (prof_ && prof_->enabled) ? prof_ : nullptr;
         if (prof) ++prof->allreduce_calls;
 
-        // Pass 17B: All 4 Wormhole waves are already in flight on the NIC -> run deferred mHC FIRST,
+        // All 4 Wormhole waves are already in flight on the NIC -> run deferred mHC FIRST,
         // before wait_waves (+ L2PF) + fused mHC epilogue read `d_hc_post_`/`d_hc_comb_`/`d_pre_mix_*`!
         if (next_ar_overlap_fn_) {
             auto ar_overlap_fn = std::move(next_ar_overlap_fn_);
@@ -7100,7 +7100,7 @@ private:
         StepProfileStats* prof = (prof_ && prof_->enabled) ? prof_ : nullptr;
         if (prof) ++prof->allreduce_calls;
 
-        // Pass 17B+17D: Run deferred mHC projection FIRST in the Direct-MR AR flight window!
+        // Run deferred mHC projection FIRST in the Direct-MR AR flight window!
         std::function<bool(cudaStream_t)> ar_overlap_fn = std::move(next_ar_overlap_fn_);
         next_ar_overlap_fn_ = nullptr;
         if (ar_overlap_fn) {
@@ -7218,7 +7218,7 @@ private:
         StepProfileStats* prof = (prof_ && prof_->enabled) ? prof_ : nullptr;
         if (prof) ++prof->allreduce_calls;
 
-        // Pass 17B+17D: Run deferred mHC projection FIRST in the Direct-MR fused epilogue AR flight window!
+        // Run deferred mHC projection FIRST in the Direct-MR fused epilogue AR flight window!
         std::function<bool(cudaStream_t)> ar_overlap_fn = std::move(next_ar_overlap_fn_);
         next_ar_overlap_fn_ = nullptr;
         if (ar_overlap_fn) {
@@ -7308,7 +7308,7 @@ private:
         StepProfileStats* prof = (prof_ && prof_->enabled) ? prof_ : nullptr;
         if (prof) ++prof->allreduce_calls;
 
-        // Pass 17B+17D: Run deferred mHC projection FIRST in the 2-Wave Wormhole AR flight window!
+        // Run deferred mHC projection FIRST in the 2-Wave Wormhole AR flight window!
         std::function<bool(cudaStream_t)> ar_overlap_fn = std::move(next_ar_overlap_fn_);
         next_ar_overlap_fn_ = nullptr;
         if (ar_overlap_fn) {
@@ -7400,7 +7400,7 @@ private:
         StepProfileStats* prof = (prof_ && prof_->enabled) ? prof_ : nullptr;
         if (prof) ++prof->allreduce_calls;
 
-        // Pass 17B+17D: Run deferred mHC projection FIRST in the 2-Wave Wormhole fused epilogue AR flight window!
+        // Run deferred mHC projection FIRST in the 2-Wave Wormhole fused epilogue AR flight window!
         std::function<bool(cudaStream_t)> ar_overlap_fn = std::move(next_ar_overlap_fn_);
         next_ar_overlap_fn_ = nullptr;
         if (ar_overlap_fn) {
@@ -7554,7 +7554,7 @@ private:
     }
 #endif
 
-    // Pass 6E/11A: 100% Async Non-Blocking GPU-Polled Prefill FP32 ReduceScatter -> RNE BF16!
+    // 100% Async Non-Blocking GPU-Polled Prefill FP32 ReduceScatter -> RNE BF16!
     //   - ZERO `cudaStreamSynchronize(stream)` on the main CPU thread!
     //   - Automatically caps stage/reduce grid blocks to `DS41_W2_COMM_BLOCKS` (default 4) when
     //     invoked on a secondary stream (`stream != main_stream_`, i.e. 4-band W2 overlap ->
@@ -7688,7 +7688,7 @@ private:
     }
 
 #if defined(DS41_RING_HAS_W2_DIRECT_MR_TX)
-    // Blocks of the kernels that read what the NIC wrote. Pass 16M GB10 silicon receipt: 2 comm blocks
+    // Blocks of the kernels that read what the NIC wrote. GB10 silicon receipt: 2 comm blocks
     // throttled reduce_rs_f32_to_bf16_direct to 25.6 GB/s (14.73 ms/L at 0 RoCE -> +6.24 ms/L exposed
     // WAIT_w2_txN stall!). 16 comm blocks saturates LPDDR5X (-4.87 ms/L = -97.4 ms/20L) while respecting
     // explicit DS41_W2_COMM_BLOCKS!
@@ -7697,7 +7697,7 @@ private:
         return ds41::prefill_p16b::direct_mr_comm_blocks(is_secondary_stream, w2_comm_blocks_env_set_, w2_comm_blocks_);
     }
 
-    // Pass 16B: Producer-to-NIC Direct-MR W2 Slot-5 TX Ring Operations (0-ULP, ZERO stage copy!).
+    // Producer-to-NIC Direct-MR W2 Slot-5 TX Ring Operations (0-ULP, ZERO stage copy!).
     //   1. `ring_w2_direct_mr_reserve_tx`: waits send-credit for next ring slot WITHOUT advancing
     //      `gpu_seq_counter`, publishes `tx_base / self_rank / ok` into GPU-HBM `ds->direct_tx_slot`,
     //      and zeroes the last rank's tail padding rows when the rows do not divide evenly.
@@ -7936,7 +7936,7 @@ private:
     }
 #endif
 
-    // Pass 16L: Strict 0-ULP Piggyback Certified Direct-MR CDFP-16 W2 Ring Operations.
+    // Strict 0-ULP Piggyback Certified Direct-MR CDFP-16 W2 Ring Operations.
     bool ring_w2_direct_mr_cdfp16_reserve_tx(
         int band_idx, int num_bands, size_t q_elems, size_t max_slice_bytes, size_t r1_codes_bytes,
         size_t pad_zero_start, size_t pad_zero_count, float* d_local_q_f32, cudaStream_t stream
@@ -8036,7 +8036,7 @@ private:
     }
 #endif
 
-    // Pass 15M: 100% Async GPU-Polled Certified 0-ULP CDFP-16 Prefill FP32 ReduceScatter -> RNE BF16!
+    // 100% Async GPU-Polled Certified 0-ULP CDFP-16 Prefill FP32 ReduceScatter -> RNE BF16!
     //   - Cuts W2 prefill ReduceScatter RoCE wire volume by ~1.78x (2.25 B/elem vs 4.00 B/elem FP32)
     //     with provably 0 / N bit diffs on EVERY IEEE-754 FP32 input (0%, 5%, 100% uncertified!).
     //   - Round 1: fixed `r1_wire_bytes(cnt)` 3-phase pairwise Direct-MR (`PREFILL_RS_F32_TO_BF16`)
@@ -8083,7 +8083,7 @@ private:
         return true;
     }
 
-    // Pass 8B: 100% Async, CUDA-Graph-Capturable GPU-Polled 1-Hop Direct-MR Ring BF16 AllGather!
+    // 100% Async, CUDA-Graph-Capturable GPU-Polled 1-Hop Direct-MR Ring BF16 AllGather!
     //   - ZERO `cudaStreamSynchronize(stream)` calls!
     //   - Assembles each rank's `d_in_local[0..elems_per_rank)` BF16 into rank-major
     //     `d_out_all[0..4*elems_per_rank)` BF16 (0 BIT DIFFS!).
@@ -8207,7 +8207,7 @@ private:
     }
 
 #if defined(DS41_RING_HAS_ALLGATHER_BYTES)
-    // Pass 9B/9D/11A: 100% Async GPU-Polled 1-Hop Direct-MR Ring Byte AllGather (`ALLGATHER_BYTES_1HOP`):
+    // 100% Async GPU-Polled 1-Hop Direct-MR Ring Byte AllGather (`ALLGATHER_BYTES_1HOP`):
     //   - ZERO `cudaStreamSynchronize(stream)` calls!
     //   - Chunks over `min(roce_chunk_bytes_, min(kRingSlotTxBytes, kRingSlotRxBytes))` (default 12 MiB), with
     //     three ranks over at most `tp3_ag_chunk_bytes_` (default 4 MiB).
@@ -8263,7 +8263,7 @@ private:
 
         const size_t num_chunks = (quarter_bytes + slot_cap_bytes - 1u) / slot_cap_bytes;
 #if defined(DS41_RING_HAS_1CTA_BYTES_FASTPATH)
-        // Pass 12B/14A/14D: Ultra-low-latency 1-CTA byte AllGather fast-path (<= 32 KiB/rank:
+        // Ultra-low-latency 1-CTA byte AllGather fast-path (<= 32 KiB/rank:
         // covers DSpark <= 256 B, BlockVerify 6 KiB, and TP4 Indexer 24 KiB!).
         if (num_chunks == 1u && !on_wire && ds41::comm::ring_use_1cta_bytes_fastpath(quarter_bytes)) {
             const unsigned int thr = ds41::comm::ring_1cta_bytes_threads(quarter_bytes);
@@ -8457,7 +8457,7 @@ private:
 #endif
 
 #if defined(DS41_RING_HAS_ALLTOALL_DIRECT_MR)
-    // Pass 14A/14D: 100% Async GPU-Polled 1-Factorization Pairwise Direct-MR Ring All-to-All (`ALLTOALL_FP8_1HOP`).
+    // 100% Async GPU-Polled 1-Factorization Pairwise Direct-MR Ring All-to-All (`ALLTOALL_FP8_1HOP`).
     // Cuts `wo_a -> wo_b` prefill wire by 9.70x (`12.375 MiB` vs `120 MiB` FP32 RS at M=8192) with 0-ULP parity!
     bool ring_alltoall_bytes(
         const void* d_in_4q,
@@ -8513,7 +8513,7 @@ private:
 #endif
 
 #if defined(DS41_RING_HAS_FUSED_IDX_A2A)
-    // Pass 16E: Zero-Copy Fused Direct-MR 1-Hop Strided Indexer Q+iw All-to-All.
+    // Zero-Copy Fused Direct-MR 1-Hop Strided Indexer Q+iw All-to-All.
     // Stages directly from (d_iq_in, d_iw_in) into Direct-MR tx_buf and unpacks directly into
     // (d_iq_out, d_iw_out) using full 48 SMs (0 host bounce, 0 intermediate HBM pack/unpack!).
     bool ring_alltoall_idx_q(
@@ -8562,7 +8562,7 @@ private:
         return true;
     }
 
-    // Pass 16E: Zero-Copy Fused Direct-MR 1-Hop Strided Indexer TopK+TopK_n Reverse All-to-All.
+    // Zero-Copy Fused Direct-MR 1-Hop Strided Indexer TopK+TopK_n Reverse All-to-All.
     bool ring_alltoall_idx_topk(
         const int32_t* d_topk_in,
         const int32_t* d_topk_n_in,
@@ -8610,7 +8610,7 @@ private:
     }
 #endif
 
-    // Pass 14D: Unified 4-Rank Byte All-to-All dispatcher (GPU-polled Direct-MR Ring fast path +
+    // Unified 4-Rank Byte All-to-All dispatcher (GPU-polled Direct-MR Ring fast path +
     // clean conflict-free 3-phase 1-factorization host-sync DualRailRoceLink fallback).
     bool alltoall_bytes(
         const void* d_in_4q,
@@ -8678,7 +8678,7 @@ private:
         return true;
     }
 
-    // Pass 8B: Unified BF16 AllGather dispatcher — GPU-polled Direct-MR Ring when
+    // Unified BF16 AllGather dispatcher — GPU-polled Direct-MR Ring when
     // cluster-agreed `ring_direct && ring_decode_ag`, else clean host-sync `allgather_bytes` fallback!
     bool allgather_bf16(
         const __nv_bfloat16* d_in_local,
@@ -9023,7 +9023,7 @@ private:
         return true;
     }
 
-    // Exact 0-ULP Pass 6B Sequence-Parallel FP32 ReduceScatter -> RNE BF16 (W=4, 0.75*S wire!):
+    // Exact 0-ULP Sequence-Parallel FP32 ReduceScatter -> RNE BF16 (W=4, 0.75*S wire!):
     //   - Natural quarter ownership: rank r receives contiguous Q_r = [r*(total_elems/4), (r+1)*(total_elems/4))
     //   - Exact canonical FP32 summation order: ((r0 + r1) + (r2 + r3)) -> RNE BF16 (`__floats2bfloat162_rn`)!
     //   - Step 0 (peer0 = rank^1, 0.50*S FP32): even ranks keep {Q0,Q2} & send {Q1,Q3}; odd ranks keep {Q1,Q3} & send {Q0,Q2}
@@ -9205,9 +9205,9 @@ private:
             !d_in || !d_out_bf16) return false;
         if (poisoned_) return false;
 
-        // Pass 6E / 15M: Non-blocking async GPU-polled Direct-MR Ring ReduceScatter!
+        // Non-blocking async GPU-polled Direct-MR Ring ReduceScatter!
         // Eliminates ALL host cudaStreamSynchronize stalls and unlocks true W2 compute-comm overlap.
-        // Pass 15M: Uses 0-ULP ~1.78x CDFP-16 wire codec when cluster-agreed (`DS41_CDFP16_RS=1`,
+        // Uses 0-ULP ~1.78x CDFP-16 wire codec when cluster-agreed (`DS41_CDFP16_RS=1`,
         // W == 4, `elems_per_rank >= cdfp16_rs_min_elems_`), with instant fallback to FP32 RS!
         if (ring_direct_active() && ring_prefill_rs_enabled_) {
             const size_t q_elems_chk = total_elems / static_cast<size_t>(world_size_);
@@ -9256,7 +9256,7 @@ private:
             (peer_rx_base_dev_[static_cast<size_t>(peer1)] != nullptr);
 
         if (mapped_fast) {
-            // Pass 6B P0-3: Keep wire packetization 100% identical to host fallback across ALL
+            // P0-3: Keep wire packetization 100% identical to host fallback across ALL
             // payload sizes (always 2x `run_step0_half()` XOR-1 exchanges + 1x XOR-2 exchange,
             // chunked by `chunk_cap`) so mixed mapped-MR and POSIX-fallback peers never mismatch!
             const size_t need_scratch = 2u * q_elems;
@@ -9439,7 +9439,7 @@ private:
                cudaStreamSynchronize(stream) == cudaSuccess;
     }
 
-    // Exact 0-ULP Pass 6B 2-Step Rabenseifner Byte AllGather (W=4, 0.75*full wire!):
+    // Exact 0-ULP 2-Step Rabenseifner Byte AllGather (W=4, 0.75*full wire!):
     //   - Assembles rank r's `d_in_quarter[0..quarter_bytes)` into `d_out_full[r*qb .. (r+1)*qb)`.
     //   - Zero local copy when `d_in_quarter == static_cast<uint8_t*>(d_out_full) + rank_ * quarter_bytes`.
     //   - Step 0 (peer0 = rank^1, 0.25*full): exchange single quarters -> r0/r1 hold [Q0,Q1], r2/r3 hold [Q2,Q3].
@@ -9977,7 +9977,7 @@ private:
     }
 
     // 4-tier exact 0-ULP AllReduce dispatcher (canonical ((r0 + r1) + (r2 + r3)) on all tiers!):
-    //   0. Pass 6A/10C GPU-Polled Direct-4 RoCE Ring (W=4, DS41_RING_DIRECT=1, M <= 512 [or DS41_RING_DIRECT_MAX_M]):
+    //   0. GPU-Polled Direct-4 RoCE Ring (W=4, DS41_RING_DIRECT=1, M <= 512 [or DS41_RING_DIRECT_MAX_M]):
     //      ZERO cudaStreamSynchronize, 100% CUDA-Graph-capturable (M <= 64)!
     //        - M <= 8   (or !bf16_ag_exact): 1-hop ALLREDUCE_F32_1HOP + GPU reduce4
     //        - M=9..512 (bf16_ag_exact):     2-round 1.125*S RS_F32_AG_BF16_2ROUND + GPU unpack (chunked @ 204 rows)
@@ -9990,7 +9990,7 @@ private:
         float* d_buf, size_t num_elems, cudaStream_t stream, uint32_t seq, bool bf16_ag_exact = false,
         ds41::comm::RingArSite site = ds41::comm::RingArSite::Other
     ) {
-        // Pass 14D: Always consume & clear one-shot wait-warp L2 prefetch hints so they never leak across calls!
+        // Always consume & clear one-shot wait-warp L2 prefetch hints so they never leak across calls!
         const void*  pf_ptr0   = next_l2_pf_ptr0_;
         const size_t pf_bytes0 = next_l2_pf_bytes0_;
         const void*  pf_ptr1   = next_l2_pf_ptr1_;
@@ -10027,7 +10027,7 @@ private:
         }
 #endif
 
-        // Pass 17B: Non-ring fallback does not run GPU overlap -> clear without invoking so
+        // Non-ring fallback does not run GPU overlap -> clear without invoking so
         // the caller's `ensure_ran()` executes deferred mHC cleanly before post-update.
         next_ar_overlap_fn_ = nullptr;
 
@@ -10503,7 +10503,7 @@ private:
         return true;
     }
 
-    // Pass 8C: 2-hop hypercube AllGather of tiny per-rank host buffers into canonical
+    // 2-hop hypercube AllGather of tiny per-rank host buffers into canonical
     // rank order [0..world_size-1] (~120-320 B/rank, ZERO full-vocab AllGather!).
     // Coordinated all-rank boolean vote tolerant of GPU ring/mesh faults on live host links:
     // re-probes ring health immediately before transmission so a late GPU fault downgrades
@@ -10826,7 +10826,7 @@ private:
     std::vector<uint32_t> worker_masks_;
     PinnedHostBuf<float> h_ar_buf_;
     PinnedHostBuf<float> h_ar_pair_;
-    // Pass 6A/6E/11A/14A/14D: Zero-Copy GPU-Polled Direct-4 RoCE Ring (36/12/3 MiB 1-chunk slots!)
+    // Zero-Copy GPU-Polled Direct-4 RoCE Ring (36/12/3 MiB 1-chunk slots!)
     static constexpr size_t kRingSlotTxBytes  = ds41::comm::kRingSlotTxBytes;  // 36 MiB/slot
     static constexpr size_t kRingSlotRxBytes  = ds41::comm::kRingSlotRxBytes;  // 12 MiB/peer/slot
     static constexpr size_t kRingSlotAuxBytes = ds41::comm::kRingSlotAuxBytes; //  3 MiB own BF16 quarter aux

@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_mhc_host.cpp — Host Unit & Invariant Suite for Pass 17B
+// tests/test_mhc_host.cpp — Host Unit & Invariant Suite for
 //   (On-the-Fly FP32 -> 3xBF16 Split + mHC-Behind-AR Overlap)
 //
 // Verifies:

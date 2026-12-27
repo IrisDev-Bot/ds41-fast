@@ -314,7 +314,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
     }
 
     // 1. Q & Sliding-Window KV projections (in SP mode: M/4 sharded wq_a + wkv + q_norm + kv_win_norm ->
-    //    Pass 15M Encoder L0..L19 CQSP-64: qr_fp8 stays 100% local, AllGather ONLY 528 B/row MXFP8 kv_win (4.45x smaller!);
+    //    Encoder L0..L19 CQSP-64: qr_fp8 stays 100% local, AllGather ONLY 528 B/row MXFP8 kv_win (4.45x smaller!);
     //    Otherwise: ONE packed AllGather of compact qr_fp8(1280B) + qr_scale(40B+8B) + kv_win_cur(1024B) = 2352 B/row!)
     const bool p13d_on = env_prefill_attn_opt();
     auto use_p13d_gemm = [&](int m_cur, int m_full) noexcept -> bool {
@@ -447,7 +447,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
         uint8_t* qr_fp8_sp = d_act_fp8_ + sp_ro * kQLoraRank;
         uint8_t* qr_sc_sp  = d_act_scale_ + sp_ro * (kQLoraRank / 32);
         if (use_any_cqsp64) {
-            // Pass 15M Pillar 3 + Pass 22A + Pass 24B (Decoder Cyclic-4 CQSP-64):
+            // Pillar 3 + (Decoder Cyclic-4 CQSP-64):
             //   qr_fp8 stays 100% local; emit & AllGather ONLY 528 B/row MXFP8 kv_win (3.52x..4.45x smaller!)
             //   overlapped on `comm_stream_` behind local 64-head `wq_b + RoPE` on `stream_` (0-ULP exact!).
             const size_t kv_q_bytes = static_cast<size_t>(M_sp_stride) * ds41::prefill_cqsp64::kKvWinMxfp8RowBytes;
@@ -593,7 +593,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
             if (sp_cyclic4) {
                 const size_t qkv_q_bytes_p15k = static_cast<size_t>(M_sp_stride) * ds41::prefill_p15k::kSpQkvAgMxfp8RowBytes;
                 if (kQLoraRank == 1280 && kHeadDim == 512 && (static_cast<size_t>(sp_ranks()) * qkv_q_bytes_p15k <= q_local_cap)) {
-                    // Pass 16H: Cyclic-4 1,856 B MXFP8 QKV AllGather (-21.1% wire + deletes standalone pack kernel, 0-ULP!)
+                    // Cyclic-4 1,856 B MXFP8 QKV AllGather (-21.1% wire + deletes standalone pack kernel, 0-ULP!)
                     uint8_t* packed_all = reinterpret_cast<uint8_t*>(d_q_local_);
                     uint8_t* packed_q   = packed_all + static_cast<size_t>(R) * qkv_q_bytes_p15k;
                     if (M_sp > 0) {
@@ -1026,7 +1026,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                         ds41::decode_fused::decode_pdl_enabled(M),
                         ds41::decode_fused::decode_tide_enabled(), stream_)) {
                     q_path |= p38a::Z2bQ;
-                    // Pass 15S: 0-ULP Z2B-MXFP8 + TIDE smA wq_b+RoPE (M = 1..48)
+                    // 0-ULP Z2B-MXFP8 + TIDE smA wq_b+RoPE (M = 1..48)
                 } else {
                     if (!raw_ready()) return false;
                     if (!check_cuda(ds41::decode_fused::launch_wq_b_rope_p12(
@@ -1114,7 +1114,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                         ds41::decode_fused::decode_pdl_enabled(M),
                         ds41::decode_fused::decode_tide_enabled(), stream_)) {
                     q_path |= p38a::Z2bQ;
-                    // Pass 15S: 0-ULP Z2B-MXFP8 + TIDE smA wq_b+RoPE (M = 1..48)
+                    // 0-ULP Z2B-MXFP8 + TIDE smA wq_b+RoPE (M = 1..48)
                 } else {
                     if (!raw_ready()) return false;
                     if (!check_cuda(ds41::decode_fused::launch_wq_b_rope_p12(
@@ -1172,7 +1172,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                 d_kv_win_cur_, lw.kv_norm.data, lw.kv_norm.dtype, d_positions_, freqs32, M, kRmsNormEps);
 
             if (M_q == 0) {
-                // Pass 8D exact trim: window KV committed for next chunk / decode; ZERO Q/Attn/wo compute!
+                // exact trim: window KV committed for next chunk / decode; ZERO Q/Attn/wo compute!
                 int win_commit_contig = (M > 1) ? 1 : 0;
                 if (win_commit_contig && M > kSwaWindow) {
                     const int s0 = h_slot_ids[0];
@@ -1422,7 +1422,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                 rt_dsv41_iota_vis_kernel<<<M_q, 256, 0, stream_>>>(
                     d_pos_q, d_topk_q, d_topk_n_q, d_cand_cnt_q, M_q, layer_id, ratio);
             } else if (sp_active && sp_cyclic4) {
-                // Pass 15M / Pass 24B: Cyclic-4 SP sharded indexer on rank R's `M_sp_q` surviving rows!
+                // Cyclic-4 SP sharded indexer on rank R's `M_sp_q` surviving rows!
                 // When `dec_cqsp64_local_idx` (L20, L24, L28, L32): ZERO qr gather, ZERO cand gather, ZERO idx_ag!
                 const bool is_full_scan_layer = (layer_id <= kCandidateSourceLayer || max_c_len_q <= ds41::longctx::cand::max_keys);
                 bool idx_same_slot = (M_q >= 64) && is_full_scan_layer;
@@ -1576,7 +1576,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                     }
                 }
                 if (dec_cqsp64_local_idx) {
-                    // Pass 24B: ZERO idx_ag on L20, L24, L28, L32! Keep local topk & L20 cand_blocks in place!
+                    // ZERO idx_ag on L20, L24, L28, L32! Keep local topk & L20 cand_blocks in place!
                     c4_local_topk_ptr_       = topk_sp_q;
                     c4_local_topk_n_ptr_     = topk_n_sp_q;
                     c4_local_topk_l0_        = ds41::cyclic4_ced::c4_l_start(c4_q_off, R, sp_ranks());
@@ -1730,7 +1730,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                     (d_c4_pos_sp_ != nullptr) && (d_c4_slot_sp_ != nullptr) &&
                     (d_sub_out_ != nullptr);
                 if (use_strided_enc_idx) {
-                    // Pass 15O/15Q/16E: 1.75x Ring-Direct Strided Causal Encoder Indexer (`row = 4 * i + rank`)!
+                    // 1.75x Ring-Direct Strided Causal Encoder Indexer (`row = 4 * i + rank`)!
                     // Balances causal triangle work across ranks from 6.99x skew -> 1.001x (strictly 0-ULP!).
                     const int m_local = ds41::prefill_p15o::p15o_strided_local_count(M, R, W);
                     uint8_t* const scr_base = reinterpret_cast<uint8_t*>(d_sub_out_);
@@ -1893,7 +1893,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                             d_x_in_q, static_cast<const __nv_bfloat16*>(lw.idx_weights_proj.data),
                             d_iw_, 1.0f, M_q, idx_N, kQLoraRank,
                             ds41::decode_fused::decode_pdl_enabled(M_q), stream_)) {
-                        // Pass 15S RIDES: Co-scheduled Z2B idx_wq_b+RoPE (128C) + BF16 idx_weights_proj (32C) = 160C!
+                        // RIDES: Co-scheduled Z2B idx_wq_b+RoPE (128C) + BF16 idx_weights_proj (32C) = 160C!
                         iw_done = true;
                     } else if (!sp_active && z2b_bridge_ &&
                                z2b_bridge_->try_launch_idx_wq_b_rope(
@@ -1901,7 +1901,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                                    M_q, idx_N, kQLoraRank, d_pos_q, freqs32,
                                    ds41::decode_fused::decode_pdl_enabled(M_q),
                                    ds41::decode_fused::decode_tide_enabled(), stream_)) {
-                        // Pass 15S: 0-ULP Z2B-MXFP8 + TIDE smA idx_wq_b+RoPE (M_q = 1..32)
+                        // 0-ULP Z2B-MXFP8 + TIDE smA idx_wq_b+RoPE (M_q = 1..32)
                     } else if (M_q <= 16) {
                         ds41::decode_fused::rt_linear_mxfp8_tc_decode_p12_kernel<true, 1, 4, 8, 2, 1, kIndexHeadDim>
                             <<<dim3(idx_N / 32, 1, 1), 128, 0, stream_>>>(
@@ -1931,7 +1931,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                             layer_id, d_act_fp8_, d_act_scale_, d_iq_,
                             M_q, idx_N, kQLoraRank, d_pos_q, freqs32,
                             false, ds41::decode_fused::decode_tide_enabled(), stream_)) {
-                        // Pass 15S: 0-ULP Z2B-MXFP8 idx_wq_b+RoPE fused (M_q = 33..48; skips separate RoPE!)
+                        // 0-ULP Z2B-MXFP8 idx_wq_b+RoPE fused (M_q = 33..48; skips separate RoPE!)
                         ds41::longctx::lctx_pack_iq_bf16_to_mxf4_kernel<<<M_q, 128, 0, stream_>>>(
                             d_iq_, d_iq_packed_, nullptr, M_q);
                     } else {
@@ -1939,7 +1939,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                             z2b_bridge_->try_launch_idx_wq_b(
                                 layer_id, d_act_fp8_, d_act_scale_, d_iq_,
                                 M_q, idx_N, kQLoraRank, stream_)) {
-                            // Pass 15N: 0-ULP Z2B-MXFP8 idx_wq_b decode GEMM (M = 33..48)
+                            // 0-ULP Z2B-MXFP8 idx_wq_b decode GEMM (M = 33..48)
                         } else {
                             if (!check_cuda(launch_linear_fp8_prequant(d_act_fp8_, d_act_scale_, lw.idx_wq_b, d_iq_, true,
                                                                        M_q, idx_N, kQLoraRank, 0, 0, stream_,
@@ -1998,7 +1998,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                     if (is_full_scan_layer) {
                         if (is_prefill_idx && all_same_slot_q && !kv_cap_prechecked_) {
                             // Prefill MXFP4 Indexer (<=64K Q4-256T, 64K..128K Chunked Radix, >128K Q1x8, + TP4 4-way!)
-                            // Pass 15Q (audit #2 P0 #2): Exclude graph-prestaged execution (`!kv_cap_prechecked_`)
+                            // (audit #2 P0 #2): Exclude graph-prestaged execution (`!kv_cap_prechecked_`)
                             // from TP4 prefill indexer collectives, matching `use_tp4_dec_idx`, so CUDA Graph
                             // replay can never desynchronize TP4 collective schedules across ranks!
                             const bool use_tp4_prefill_idx =
@@ -2198,7 +2198,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                 }
             }
 
-            // Pass 13A: Pre-resolve top-512 physical KV row indices ONCE per index-source layer for decode reuse!
+            // Pre-resolve top-512 physical KV row indices ONCE per index-source layer for decode reuse!
             p15k_phys_topk_ptr_ = nullptr;
             p15k_phys_resolved_src_ = -1;
             if (places_done) {
@@ -2232,7 +2232,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
         env_attn_fuse_ring_commit() && (!sp_active) && (!use_enc_cqsp64) &&
         (M_q == M) && (M >= 1 && M <= kSwaWindow);
     const bool allow_serial3_m16 = env_attn_serial3_m16();
-    // Pass 14D (live task-5588 fix): Widen BINV FlashAttention from M<=384 -> M<=1024 (sliced @ 384 rows,
+    // (live task-5588 fix): Widen BINV FlashAttention from M<=384 -> M<=1024 (sliced @ 384 rows,
     // fixed_splits = (ratio>0 ? 3 : 1)) so 8/16-way batched prefill (M=472, 720, 944) stays 0-ULP identical to M=1!
     const bool lctx_flash_binv =
         (env_batch_invariant_exact() > 0) && (!force_prefill_kernels) &&
@@ -2255,7 +2255,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
         rope_in_flash = false;
     }
 
-    // The bulk opt-in alone covers only Z2B blobs. Raw FP8 still requires Pass 20B.
+    // The bulk opt-in alone covers only Z2B blobs. Raw FP8 still requires.
     const bool line_l2pf = ds41::p20bd::env_attn_window_l2pf();
     const bool bulk_l2pf = ds41::p20bd::env_z2b_bulk_l2_prefetch();
     // Bounded so a slow pace or a large budget cannot hold s_aux_ past the window (the shared
@@ -2329,7 +2329,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
         }
     }
     if (use_any_cqsp64) {
-        // Pass 15M Pillar 2 + Pass 16C Phys Cache + Pass 24B Decoder Cyclic-4 CQSP-64:
+        // Pillar 2 + Phys Cache + Decoder Cyclic-4 CQSP-64:
         // Token-Owner 64-head FlashAttention (4x less CSA2 FP4 + SWA KV reads, 0-ULP exact!)
         const int m_fa_cq = use_dec_cqsp64 ? M_sp_q : M_sp;
         if (m_fa_cq > 0) {
@@ -2499,7 +2499,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
         o_act_fp8_fused = true;
     } else if (use_cqsp_v2) {
         if (p15k_flash) {
-            // Pass 15K + Pass 16H: HalfQ-in-regs + un-aliased smRed 2-CTA/SM FlashAttention
+            // HalfQ-in-regs + un-aliased smRed 2-CTA/SM FlashAttention
             // + shared physical page-table cache across 4-layer L20..L39 index groups (0-ULP!)
             const int32_t* p15k_phys_ptr = nullptr;
             if (env_cqsp64_phys_cache() && ratio > 0 && src_idx >= 0 && M_q > 0 &&
@@ -2629,7 +2629,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
 
     l20_tap_window(layer_id, h_slot_ids, h_positions, M, kv_mxfp8_all, d_kv_win_cur_);
     // Commit current batch sliding-window KV (all M = W_in(L) rows!) into ring buffer AFTER attention finishes!
-    // Pass 27C: Skipped when already fused into `lctx_csa2_flash_split_merge_kernel` (`hd == 0`, 0-ULP exact!).
+    // Skipped when already fused into `lctx_csa2_flash_split_merge_kernel` (`hd == 0`, 0-ULP exact!).
     if (!ring_committed_in_attn) {
         int win_commit_contig = (M > 1) ? 1 : 0;
         if (win_commit_contig && M > kSwaWindow) {
@@ -2693,7 +2693,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
     bool direct_mr_wob_use_rsag = false;
     prof_start();
     if (use_any_cqsp64) {
-        // Pass 15M Pillar 2 + Pass 24B Decoder Cyclic-4 CQSP-64:
+        // Pillar 2 + Decoder Cyclic-4 CQSP-64:
         // Local 8-group wo_a -> ZERO wo_a2a -> Local Canonical-4 wo_b (Persist2CTA, 125 TF)!
         const int m_wo_cq = use_dec_cqsp64 ? M_sp_q : M_sp;
         if (m_wo_cq > 0) {
@@ -2733,7 +2733,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                 dense_p::try_wo_b(dense, W, mid_fp8, mid_sc, lw.wo_b.weight, lw.wo_b.scale, d_sub_out_bf16_,
                                   m_wo_cq, kHiddenSize, stream_)) {
             } else if (wob_c4_ok) {
-                // Pass 16C: Reuse dead d_q_local_ (zero extra VRAM!) as 12 MiB L2 scratch so
+                // Reuse dead d_q_local_ (zero extra VRAM!) as 12 MiB L2 scratch so
                 // L2-hinted Persist2CTA runs at m_wo_cq < 2048 (PF_4K, CED L20..L36, 8K PP halves) and
                 // zero-workspace Smem2S runs at m_wo_cq >= 2048 (GB10 silicon optimal crossover!).
                 const size_t q_local_bytes =
@@ -2820,7 +2820,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                 /*enable_pdl=*/false, stream_);
             if (!woa_done && (sp_active || force_prefill_kernels || !p12_woa_ok) && !raw_ready()) return false;
             if (p15k_sp_wo_ok) {
-                // Pass 15K + Pass 16H: Fused wo_a->a2a_tx pack (Block-SP & Cyclic-4!) + direct-from-a2a_rx 4-quarter wo_b
+                // Fused wo_a->a2a_tx pack (Block-SP & Cyclic-4!) + direct-from-a2a_rx 4-quarter wo_b
                 uint8_t* a2a_tx = reinterpret_cast<uint8_t*>(d_q_local_);
                 uint8_t* a2a_rx = reinterpret_cast<uint8_t*>(d_o_local_);
                 const size_t q_bytes = static_cast<size_t>(a2a_stride) * ds41::prefill_p15k::kSpWoA2aRowBytes;
@@ -2925,7 +2925,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                             M_q, kOLoraRank, 4096, o_groups_local, group_base * kOLoraRank,
                             ds41::decode_fused::decode_pdl_enabled(M_q), stream_)) {
                         wo_path |= p38a::Z2bA;
-                        // Pass 15S/20C: 0-ULP 256-CTA Z2B-MXFP8 wo_a + atomic last-CTA Block-32 FP8 quant (M <= 48)
+                        // 0-ULP 256-CTA Z2B-MXFP8 wo_a + atomic last-CTA Block-32 FP8 quant (M <= 48)
                     } else {
                         if (!raw_ready()) return false;
                         if (!check_cuda(ds41::decode_fused::launch_wo_a_fp8_p12(
@@ -2958,7 +2958,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                 }
                 mark(p38a::WoA);
                 if (use_sp_wo_a2a) {
-                    // Pass 14D/15M: 9.70x Token-Owner All-to-All (supports both Block-SP and Cyclic-4 SP!)
+                    // 9.70x Token-Owner All-to-All (supports both Block-SP and Cyclic-4 SP!)
                     uint8_t* a2a_tx = reinterpret_cast<uint8_t*>(d_q_local_);
                     uint8_t* a2a_rx = reinterpret_cast<uint8_t*>(d_o_local_);
                     const size_t q_bytes = static_cast<size_t>(a2a_stride) * kSpWoA2aRowBytes;
@@ -3019,7 +3019,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                                M_q, kHiddenSize, o_mid_local_dim, wob_col_off,
                                !packed_prefill && ds41::decode_fused::decode_pdl_enabled(M_q), stream_, wh_wob_sink)) {
                     wo_path |= p38a::Z2bB;
-                    // Pass 15N/15Q: 0-ULP Z2B-MXFP8 wo_b decode GEMM (M = 1..48, PDL for M <= 16, Wormhole wave sink)
+                    // 0-ULP Z2B-MXFP8 wo_b decode GEMM (M = 1..48, PDL for M <= 16, Wormhole wave sink)
                 } else if (!raw_ready()) {
                     return false;
                 } else if (p12_wob_ok) {
@@ -3075,7 +3075,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
     if (!check_cuda(cudaGetLastError(), "run_attention_sublayer", err_out)) return false;
     if (sp_wo_a2a_done) return true;
     if (sp_active) {
-        // Pass 6B/7A/15M fallback (DS41_SP_WO_A2A=0 or sharded test pack): FP32 ReduceScatter -> RNE BF16!
+        // fallback (DS41_SP_WO_A2A=0 or sharded test pack): FP32 ReduceScatter -> RNE BF16!
         if (sp_cyclic4) {
             const size_t c4_pad = static_cast<size_t>(M_sp_q_stride) * static_cast<size_t>(sp_ranks());
             const unsigned int pb = static_cast<unsigned int>(

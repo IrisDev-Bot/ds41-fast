@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_csa2_indexer_host.cpp — Pass 16E Host Verification Suite
+// tests/test_csa2_indexer_host.cpp — Host Verification Suite
 //   1. Exact Higham Split NoPE/RoPE MXFP4 Sub-Page Certificate Soundness
 //      (clustered, RoPE-rotated, signed negative+positive iw, exact ties,
 //       extreme scales, NaN/Inf fail-closed, unfinalized open page!)

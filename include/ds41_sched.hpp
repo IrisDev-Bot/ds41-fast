@@ -289,7 +289,7 @@ struct PrefillSlicePlan {
     bool     is_short     = false;
 };
 
-// Pass 10C: Deterministic multi-request prefill slice grouper.
+// Deterministic multi-request prefill slice grouper.
 // Packs consecutive short prefill slices (each <= max_slice_tokens, combined <= max_batch_tokens)
 // into a single batched `forward_tokens` call so C16 bursts execute 1x 40-layer pass instead of 16x!
 // Single-slot slices and >max_slice_tokens chunks remain on the exact single-slot CED path.

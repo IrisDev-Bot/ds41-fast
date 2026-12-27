@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_direct_graph_host.cpp — Pass 6A Host Verification Suite
+// tests/test_direct_graph_host.cpp — Host Verification Suite
 //
 // Verifies with -Wall -Wextra -Werror on macOS/Linux (zero CUDA dependency):
 //   1. ClusterMesh `select_ring_direct_mode` dispatch across M=1..8, M=9..96,
@@ -118,7 +118,7 @@ void test_cluster_mesh_ring_dispatch() {
         REQUIRE(select_ring_direct_mode(cfg, n, false) == RingDispatchMode::RING_ALLREDUCE_F32);
     }
 
-    // M > 96 (prefill) -> FALLBACK_HOST_SYNC (Pass 5B Rabenseifner)
+    // M > 96 (prefill) -> FALLBACK_HOST_SYNC (Rabenseifner)
     REQUIRE(select_ring_direct_mode(cfg, 97u * 5120u, true)   == RingDispatchMode::FALLBACK_HOST_SYNC);
     REQUIRE(select_ring_direct_mode(cfg, 1024u * 5120u, true) == RingDispatchMode::FALLBACK_HOST_SYNC);
 
@@ -310,7 +310,7 @@ void test_rdma_direct4_mesh_and_proxy_exact() {
 // 3. DecodeGraphCache Bucket Gating, Keying, Eviction & Invalidation
 // ----------------------------------------------------------------------------
 void test_decode_graph_cache_logic() {
-    // 3a. Canonical bucket set check (Pass 11B: M<=96; Pass 17G: added M=7 for F=2 K=4 / F=1 K=5 -> 16 buckets!)
+    // 3a. Canonical bucket set check (M<=96; added M=7 for F=2 K=4 / F=1 K=5 -> 16 buckets!)
     const int expected_buckets[16] = {1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64, 80, 96};
     for (int b : expected_buckets) {
         REQUIRE(is_canonical_decode_bucket(b));
@@ -358,7 +358,7 @@ void test_decode_graph_cache_logic() {
     { auto g = gin; g.ring_direct_active = false; REQUIRE(!DecodeGraphGate::should_attempt(g)); }
     { auto g = gin; g.profile_step = true;        REQUIRE(!DecodeGraphGate::should_attempt(g)); }
     { auto g = gin; g.has_host_diag_outputs = true; REQUIRE(!DecodeGraphGate::should_attempt(g)); }
-    // Pass 9C/11B: keep_full_logits + skip_target_sample (verify=block) MUST allow Engram prestaging & CUDA Graph!
+    // keep_full_logits + skip_target_sample (verify=block) MUST allow Engram prestaging & CUDA Graph!
     { auto g = gin; g.M = 96; g.keep_full_logits = true; g.skip_target_sample = true;
       REQUIRE(DecodeGraphGate::should_prestage_decode(g));
       REQUIRE(DecodeGraphGate::should_attempt(g)); }
@@ -398,7 +398,7 @@ void test_decode_graph_cache_logic() {
     DecodeGraphKey k64_nospec = k64_spec;
     k64_nospec.has_spec_snapshot = 0;
     REQUIRE(!(k64_spec == k64_nospec));
-    // Pass 9C/11B: keep_full_logits & skip_target_sample produce distinct keys & hashes!
+    // keep_full_logits & skip_target_sample produce distinct keys & hashes!
     DecodeGraphKey k64_full = k64_spec;
     k64_full.keep_full_logits = 1;
     REQUIRE(!(k64_spec == k64_full));
@@ -409,11 +409,11 @@ void test_decode_graph_cache_logic() {
     REQUIRE(DecodeGraphKeyHash{}(k64_full) != DecodeGraphKeyHash{}(k64_full_skip));
     cache.insert(k64_spec, 103);
 
-    // Non-canonical M=9 (M=7 is canonical in Pass 17G): stays eager on 1st & 2nd misses, captures on 3rd hit (Pass 17H.4)!
+    // Non-canonical M=9 (M=7 is canonical in Pass 17G): stays eager on 1st & 2nd misses, captures on 3rd hit!
     DecodeGraphKey k9{};
     k9.M = 9; k9.do_head = 1; k9.generation = cache.generation();
     REQUIRE(!cache.should_capture_on_miss(k9)); // 1st sighting -> eager (avoids transient waste)
-    REQUIRE(!cache.should_capture_on_miss(k9)); // 2nd sighting -> still eager (Pass 17H.4 warmup=3)
+    REQUIRE(!cache.should_capture_on_miss(k9)); // 2nd sighting -> still eager (warmup=3)
     REQUIRE(cache.should_capture_on_miss(k9));  // 3rd sighting -> capture!
     cache.insert(k9, 104);
     REQUIRE(cache.stats().cached_entries == 4u);
@@ -544,7 +544,7 @@ void test_end_early_priority_flush_and_slot_release() {
 }
 
 // ----------------------------------------------------------------------------
-// 6. Pass 6A/6B P0-1 Regression: Cluster-Wide Collective Capability Agreement
+// 6. P0-1 Regression: Cluster-Wide Collective Capability Agreement
 // ----------------------------------------------------------------------------
 void test_p0_1_cluster_capability_agreement() {
     auto make_full = []() {
@@ -672,7 +672,7 @@ void test_p0_1_cluster_capability_agreement() {
 }
 
 // ----------------------------------------------------------------------------
-// 7. Pass 6A P0-2 Regression: Engram Prestaging Decoupled from Graph-Cache Health
+// 7. P0-2 Regression: Engram Prestaging Decoupled from Graph-Cache Health
 // ----------------------------------------------------------------------------
 void test_p0_2_engram_prestaging_decoupled_from_graph_health() {
     DecodeGraphGateInput gin{};
@@ -719,7 +719,7 @@ void test_p0_2_engram_prestaging_decoupled_from_graph_health() {
 }
 
 // ----------------------------------------------------------------------------
-// 8. Pass 6A P0-4 Regression: Sticky Ring Fault Suppression & Fail-Closed Check
+// 8. P0-4 Regression: Sticky Ring Fault Suppression & Fail-Closed Check
 // ----------------------------------------------------------------------------
 void test_p0_4_sticky_ring_fault_suppression_and_fail_closed() {
     constexpr size_t kSlotBytes = 256u * 1024u;
@@ -813,7 +813,7 @@ void test_p0_4_sticky_ring_fault_suppression_and_fail_closed() {
 }
 
 // ----------------------------------------------------------------------------
-// 9. Pass 6A P1-2 Regression: Engram ABSENT / READY / ERROR Fail-Closed Contract
+// 9. P1-2 Regression: Engram ABSENT / READY / ERROR Fail-Closed Contract
 // ----------------------------------------------------------------------------
 void test_p1_2_engram_absent_ready_error_fail_closed() {
     // 9a. Both layers READY -> mask = 0b11, ok
@@ -858,7 +858,7 @@ void test_p1_2_engram_absent_ready_error_fail_closed() {
 }
 
 // ----------------------------------------------------------------------------
-// 10. Pass 12A: 3-Segment Overlapped Engram Decode CUDA Graph Logic & Capacity
+// 10. 3-Segment Overlapped Engram Decode CUDA Graph Logic & Capacity
 // ----------------------------------------------------------------------------
 void test_p12a_three_segment_engram_decode_graph() {
     // 10a. Segment constants & DecodeGraphKey equality / hash differentiation
@@ -1022,7 +1022,7 @@ void test_three_rank_argmax_and_merge_gate() {
 }
 
 // ----------------------------------------------------------------------------
-// 11. Pass 12B: DSpark Reduce4 Tie-Break Parity, Small Byte AllGather,
+// 11. DSpark Reduce4 Tie-Break Parity, Small Byte AllGather,
 //     Cluster Cap Agreement, DecodeGraphKey::short_idx_skip, DsparkFullGraphKey
 // ----------------------------------------------------------------------------
 void test_p12b_dspark_ring_graph_and_short_idx_skip() {

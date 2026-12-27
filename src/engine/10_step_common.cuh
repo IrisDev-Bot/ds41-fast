@@ -11,7 +11,7 @@ struct HasProposalTemperature<
     ReqT,
     std::void_t<decltype(std::declval<ReqT&>().proposal_temperature)>> : std::true_type {};
 
-// Pass 12G (audit C1): Avoid premature `static_cast<float>` truncation when setting
+// (audit C1): Avoid premature `static_cast<float>` truncation when setting
 // `BlockVerifySlotReq` proposal temperature; preserves full FP64 precision matching
 // `draft_dspark_block`'s exact FP64 `gcouple` math whenever the struct field is `double`.
 template <typename ReqT>
@@ -284,7 +284,7 @@ inline void record_slot_history_locked(
         hist[static_cast<size_t>(p)] = token_ids[m];
     }
     if (engine->use_tp4_runtime) engine->tp4_runtime.note_draft_vocab(slot_ids, token_ids, positions, M);
-    // Pass 15G / Pass 16N: When F <= 4 forks are active, mirror the in-batch primary prefix
+    // When F <= 4 forks are active, mirror the in-batch primary prefix
     // `[base_pos .. base_pos + j_star[f]]` into `slot_history[fork_slot[f]]` so Engram
     // 3-gram hashing at `pos_s` sees the exact committed + primary-prefix context on ALL ranks!
     if (engine->use_tp4_runtime && engine->tp4_runtime.kv_pool().has_active_fork()) {
@@ -311,7 +311,7 @@ inline void record_slot_history_locked(
     }
 }
 
-// Pass 16N / Pass 28A: Shared lockstep prepare/finish fork helpers executed identically on Rank 0 & Ranks 1..3!
+// Shared lockstep prepare/finish fork helpers executed identically on Rank 0 & Ranks 1..3!
 inline bool exec_prepare_fork_locked(ds41_engine_t* engine, const WireForkCmd& fc) {
     if (!engine || fc.num_forks < 1 || fc.num_forks > kMaxWireForkBranches) return false;
     int32_t fork_lens[kMaxWireForkBranches] = {1, 1, 1, 1};
@@ -456,7 +456,7 @@ inline bool exec_finish_fork_locked(ds41_engine_t* engine, const WireForkCmd& fc
 
 // kFwdFlagSeedPrefillDsparkWin, kFwdFlagLmHeadSliceTails, kFwdFlagDisablePbCert live in 05_ctrl_protocol.cuh.
 
-// Pass 15P: Zero-RoCE lockstep HFD-1214 SWR priming after prefill completion (Rank 0 & Workers!).
+// Zero-RoCE lockstep HFD-1214 SWR priming after prefill completion (Rank 0 & Workers!).
 inline void prime_hfd_after_prefill_forward_locked(
     ds41_engine_t* engine,
     const int32_t* slot_ids,
@@ -508,7 +508,7 @@ inline int dspark_batch_tap_row_cap(const ds41_engine_t* engine) noexcept {
     return std::min(engine->max_prefill_chunk, cap);
 }
 
-// Pass 13 audit P1-5: Computes the starting row `[auto_seed_begin .. M)` that
+// audit P1-5: Computes the starting row `[auto_seed_begin .. M)` that
 // `Ds41Tp4Runtime::forward_tokens()` already auto-seeded into DSpark's SWA-128 window
 // (returns `M` when nothing was auto-seeded). Matches `forward_tokens()` deterministically
 // across all ranks so batched prefill NEVER double-seeds taps or repeats sharded AllGathers!
@@ -559,7 +559,7 @@ inline int compute_forward_auto_seeded_start_row(
     return M - std::min(M, ds41::kSwaWindow);
 }
 
-// Pass 12J + Pass 13 audit P1-5: Commit each distinct slot's trailing `<= 128` rows
+// Pass 12J + audit P1-5: Commit each distinct slot's trailing `<= 128` rows
 // captured in `d_batch_taps_` into the official DSpark SWA-128 KV window in exact
 // cross-rank lockstep (rank 0 + workers), skipping any slot whose entire trailing window
 // was ALREADY auto-seeded by `forward_tokens()` (`row >= auto_seeded_start_row`).
@@ -631,7 +631,7 @@ inline bool commit_batched_prefill_dspark_window_locked(
     }
     if (win_slots.empty()) return true;
 
-    // Pass 17H.5: Defer batched-prefill DSpark SWA seed off the TTFT critical path into decode step 1!
+    // Defer batched-prefill DSpark SWA seed off the TTFT critical path into decode step 1!
     if (allow_defer && engine->tp4_runtime.defer_dspark_seed_enabled()) {
         return engine->tp4_runtime.defer_dspark_window_from_batch(
             win_slots.data(), win_rows.data(), win_pos.data(),

@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// include/ds41_hybrid_toprace.hpp — Pass 23B (Wave 7B Actions 2 & 4)
+// include/ds41_hybrid_toprace.hpp — (Wave 7B Actions 2 & 4)
 //   Action 2: Hybrid `TopClean U TopRace(z'/T + G)` inside existing 448 B
 //             `RankTop12LseCand` wire packets (0 extra RoCE bytes, T=0 0-ULP
 //             identity, TVD=0.0, BINV=1).
@@ -49,7 +49,7 @@ inline bool env_hybrid_toprace_enabled() noexcept {
 }
 
 inline bool env_wpr_v2_enabled() noexcept {
-    // Pass 23B Action 4: Multi-depth stale target recycling (`DS41_WPR_V2`, default 1;
+    // Action 4: Multi-depth stale target recycling (`DS41_WPR_V2`, default 1;
     // =0 reverts cleanly to legacy depth-0-only WPR).
     if (const char* v = std::getenv("DS41_WPR_V2"); v && v[0] != '\0') {
         return std::atoi(v) != 0;
@@ -173,7 +173,7 @@ DS41_P23B_HD RankTop12LseCand extract_local_hybrid_toprace_lse(
     const int32_t k_clean = hybrid_rank_k_clean(rank, world_size);
     const int32_t k_race  = hybrid_rank_k_race(rank, world_size);
 
-    // Pass 1: Extract exact Top-`k_clean` by clean logit `v` (descending `cand_better`).
+    // Extract exact Top-`k_clean` by clean logit `v` (descending `cand_better`).
     float   cv[kAsymMaxRankCands];
     int32_t cid[kAsymMaxRankCands];
     for (int32_t k = 0; k < kAsymMaxRankCands; ++k) {
@@ -196,7 +196,7 @@ DS41_P23B_HD RankTop12LseCand extract_local_hybrid_toprace_lse(
         }
     }
 
-    // Pass 2: Over all tokens NOT in `Clean[0..k_clean-1]`, maintain Top-`k_race` by exact
+    // Over all tokens NOT in `Clean[0..k_clean-1]`, maintain Top-`k_race` by exact
     // Gumbel race score `z_v / T + G_{seed, seq_pos, gid}`, folding ALL non-winning tokens
     // cancellation-free into `(res_max, res_sum)`!
     float   rs[kAsymMaxRankCands];

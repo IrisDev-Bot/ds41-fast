@@ -1,6 +1,6 @@
 // ============================================================================
 // tests/test_pb_cert_bv_host.cpp — Strict Host Verification for `PB-Cert-BV`
-//   (Pass 15N: Block-32 INT8 + Outlier-64 BF16 Rateless Exact `BlockVerify`)
+//   (Block-32 INT8 + Outlier-64 BF16 Rateless Exact `BlockVerify`)
 //
 // Tests:
 //   1. Layout & Storage Budget (`V_local = 32320, H = 5120 -> 173.1 MB = 8.36 b/w`)

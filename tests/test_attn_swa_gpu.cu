@@ -1,6 +1,6 @@
 // ============================================================================
 // tests/test_attn_swa_gpu.cu
-// Pass 17G GB10 GPU Verification & Cold-L2 Microbenchmark Suite:
+// GB10 GPU Verification & Cold-L2 Microbenchmark Suite:
 //   1. 0-ULP exact parity for Head-Split Decode Attention (`2x8`, `4x4` vs `1x16`)
 //      - SWA-only (ratio=0) & CSA2 (ratio=1,2), USE_P_HI_LO={false,true},
 //        num_splits={1,3,4,6,12}, BF16 O_local & fused MXFP8+inv-RoPE,
@@ -14,8 +14,8 @@
 //   4. Cold-L2 GB10 Timing Sweep:
 //      - 1x16 vs 2x8 vs 4x4 across M in {1, 4, 6, 7, 8, 12} & ctx in {256, 2048, 16384, 65536}
 //      - 24 heads: tail window vs 3x8 vs 6x4 across M = 1..16
-//      - Legacy 2x5 MiB D2D SWA ring copy vs Pass 17G zero-copy d_slot_swa_src H2D
-//      - Legacy 10x small H2D vs Pass 17G single-DMA DecodeMetaSlab H2D
+//      - Legacy 2x5 MiB D2D SWA ring copy vs zero-copy d_slot_swa_src H2D
+//      - Legacy 10x small H2D vs single-DMA DecodeMetaSlab H2D
 // ============================================================================
 
 #include "ds41_config.h"
@@ -978,7 +978,7 @@ static void benchmark_gb10_cold_l2(BenchBufs& B, cudaStream_t stream) {
     CUDA_CHECK(cudaEventCreate(&e0));
     CUDA_CHECK(cudaEventCreate(&e1));
 
-    // A. Benchmark F=2 Legacy 2x5 MiB D2D SWA ring copy vs Pass 17G zero-copy 64B H2D
+    // A. Benchmark F=2 Legacy 2x5 MiB D2D SWA ring copy vs zero-copy 64B H2D
     {
         constexpr size_t kRing5MiB = static_cast<size_t>(kNumLayers) * kSwaWindow * kHeadDim * sizeof(__nv_bfloat16); // 5,242,880 B
         uint8_t *d_r0 = nullptr, *d_r1 = nullptr, *d_r2 = nullptr;

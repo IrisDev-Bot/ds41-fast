@@ -134,7 +134,7 @@ struct ActiveReq {
     bool live_donor_refused = false; // an attach to this request was voted down: not a donor again
     uint64_t cache_ns_id = 0ULL;     // model + GLP cache namespace at admission
     bool glp_active = false;         // effective per-request GLP state (false = 0-ULP stock)
-    bool pending_prompt_ckpt = false; // Pass 16J: Defer 45 MB prompt-end checkpoint off TTFT critical path
+    bool pending_prompt_ckpt = false; // Defer 45 MB prompt-end checkpoint off TTFT critical path
     bool cancelled = false;
     bool ignore_eos = false;
     uint64_t cache_salt_id = 0ULL;
@@ -144,8 +144,8 @@ struct ActiveReq {
     ds41::numeric_guard::Fault fault = ds41::numeric_guard::Fault::kNone;
     bool faulted() const noexcept { return fault != ds41::numeric_guard::Fault::kNone; }
     bool exact_prefix_hit_pending_sample = false;
-    uint64_t spec_verify_step = 0; // Pass 8C: monotonic per-request counter for independent verify Philox seeds
-    int32_t last_accepted_drafts = 0; // Pass 12J: strictly-causal prior-step accepted count for DS41_DRAFT_DYN
+    uint64_t spec_verify_step = 0; // monotonic per-request counter for independent verify Philox seeds
+    int32_t last_accepted_drafts = 0; // strictly-causal prior-step accepted count for DS41_DRAFT_DYN
     int32_t last_prefix_hits = 0; // drafts of the last step that held in a row, without a sibling (DS41_GREEDY_LONG_DRAFTS)
     ds41::adapt_blk::RunScore run_score{}; // DS41_DSPARK_C8_ADAPT_BLK / DS41_DSPARK_C2_ADAPT_K7
     ds41::CedKvStateMachine kv;
@@ -181,17 +181,17 @@ struct ActiveReq {
     // DS41_FIRST_TOKEN_FIRST: first token that the request's own draft state has yet to learn, with the prompt (-1: none).
     int32_t unlearned_first_token = -1;
     ds41::BlockVerifySurvivalEstimator ew_estimator;
-    ds41::DsparkMarginIrls margin_irls;             // Pass 15B: 6-param online Newton-IRLS margin/conf calibrator
-    ds41::AdaptiveWideCopyPolicy wide_copy_policy;  // Pass 15B: Kaplan-Meier right-censored adaptive wide-copy policy
-    double smdp_mean_emit = 2.5;                    // Pass 15P: causal EWMA mean emitted tokens/step for HJB costates
-    double smdp_var_emit  = 2.0;                    // Pass 15P: causal EWMA variance of emitted tokens/step
-    uint64_t smdp_emit_steps = 0;                   // Pass 15P: count of observed decode steps for HJB stats
-    ds41::gumbel_top8::WrongPathReuseState wpr_state{}; // Pass 15S Wave 1: stale-row target token recycling (TVD=0)
+    ds41::DsparkMarginIrls margin_irls;             // 6-param online Newton-IRLS margin/conf calibrator
+    ds41::AdaptiveWideCopyPolicy wide_copy_policy;  // Kaplan-Meier right-censored adaptive wide-copy policy
+    double smdp_mean_emit = 2.5;                    // causal EWMA mean emitted tokens/step for HJB costates
+    double smdp_var_emit  = 2.0;                    // causal EWMA variance of emitted tokens/step
+    uint64_t smdp_emit_steps = 0;                   // count of observed decode steps for HJB stats
+    ds41::gumbel_top8::WrongPathReuseState wpr_state{}; // Wave 1: stale-row target token recycling (TVD=0)
     ds41::p36c::PrimaryBudget b2_budget{};
     std::unique_ptr<ds41::routing::History> route_history;
-    ds41::RequestSpecState spec_state{};            // Pass 19A: Per-request isolated BINV=1 speculation state
-    ds41::propcal_p19c::PerRequestPropCal5x4 propcal_p19c{};     // Pass 19C: per-request causal 5x4 (c_B, c_M)[j][H] (BINV=1)
-    ds41::propcal_p19c::PerRequestSamCalibrator sam_cal_p19c{};  // Pass 19C: per-request causal Beta SAM calibrator (BINV=1)
+    ds41::RequestSpecState spec_state{};            // Per-request isolated BINV=1 speculation state
+    ds41::propcal_p19c::PerRequestPropCal5x4 propcal_p19c{};     // per-request causal 5x4 (c_B, c_M)[j][H] (BINV=1)
+    ds41::propcal_p19c::PerRequestSamCalibrator sam_cal_p19c{};  // per-request causal Beta SAM calibrator (BINV=1)
     // v0.7 Native Vision: rank-0 encoded image span embeddings [vis_positions.size(), 5120] BF16.
     // Freed immediately once prefill passes vis_positions.back() (zero overhead on text-only!).
     DeviceVisionSlab      vis_embeds;

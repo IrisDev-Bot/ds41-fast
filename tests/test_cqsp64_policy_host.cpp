@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_cqsp64_policy_host.cpp — Pass 18D Host Policy Unit Test
+// tests/test_cqsp64_policy_host.cpp — Host Policy Unit Test
 //   Verifies DS41_PREFILL_CQSP64_QTILED env parsing, silicon-verified dispatch
 //   gates (SWA-only P48 + Chunk 0 Q=4 + deep-ctx fallback), GB10 SMEM bounds,
 //   and TMA wq_a+wkv dispatch policy.

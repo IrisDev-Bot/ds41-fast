@@ -115,10 +115,10 @@ inline constexpr uint32_t kStartupFlagsValidMask =
     STARTUP_FLAG_KV_PACKED_ONLY |
     STARTUP_FLAG_EMBED_REPLICATED;
 
-// Collective protocol revision (Pass 15 Grand Wire: bumped 14 -> 15 for Pass 13E mHC/W2,
-// Pass 15B B18 scored verify budget, Pass 15C PDL fused Ring-mHC epilogue, Pass 15D DSpark
-// 3L body opt, Pass 15E ROW_SPLIT/cuBLASLt FP32-out/16K superbatch, Pass 15G selective
-// fork-verify + online proposal calibration, and Pass 16B Engram auto-size + SpecMemory).
+// Collective protocol revision (Grand Wire: bumped 14 -> 15 for mHC/W2,
+// B18 scored verify budget, PDL fused Ring-mHC epilogue, DSpark
+// 3L body opt, ROW_SPLIT/cuBLASLt FP32-out/16K superbatch, selective
+// fork-verify + online proposal calibration, and Engram auto-size + SpecMemory).
 // 16 (v0.8.0): CMD_NVME_KV = 19, CMD_PREFILL_RESUME = 20, CMD_FORWARD bit 21 (vision class) and
 // bit 22 (slice trailer). The feature branches reused 19 and bit 21 with other meanings, so a
 // build of one of them must never join a v0.8.0 cluster.

@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_binv_roush_host.cpp — Pass 17E Host Unit Tests
+// tests/test_binv_roush_host.cpp — Host Unit Tests
 //   Verifies host-safe compilation (-Wall -Wextra -Werror) of:
 //     1. DS41_BINV_COSCHED_ROUTER_SHARED gate & 192-CTA grid spec (M = 1..16)
 //     2. DS41_DECODE_MOE_LPT_EARLY_W2 gate & bounded early W2 policy

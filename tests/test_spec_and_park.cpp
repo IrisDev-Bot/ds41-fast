@@ -1,6 +1,6 @@
 // ============================================================================
 // tests/test_spec_and_park.cpp — Comprehensive Mac/Host Verification for
-//   Pass 5C: CopyPredictionDrafter (self-match fix), Adaptive-K C1/C4/C8/C16
+//   CopyPredictionDrafter (self-match fix), Adaptive-K C1/C4/C8/C16
 //   (MeasuredStepCurve + CensoredAcceptanceTracker), Exact Parked-Slot Prefix
 //   Reuse (longest match, full hit, append hit, edited-tail miss, LRU eviction),
 //   top_p/top_k Sampling Contract, and Accurate Acceptance Metrics.
@@ -39,7 +39,7 @@ static void test_copy_drafter_self_match_fix() {
     cpd.add_source_tokens(prompt.data(), prompt.size());
 
     // Now simulate generation echoing `[110, 111, 112, 113]` and appending each committed token to `source_`!
-    // BEFORE the Pass 5C fix, the 4-gram index's latest entry pointed to the end of `source_`
+    // BEFORE the fix, the 4-gram index's latest entry pointed to the end of `source_`
     // (`pos + kGram == source_.size()`), causing `propose_copy` to self-match and return EMPTY!
     std::vector<int32_t> gen_prefix = {900, 901, 110, 111, 112, 113};
     cpd.add_source_tokens(gen_prefix.data(), gen_prefix.size());

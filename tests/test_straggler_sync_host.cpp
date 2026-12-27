@@ -289,7 +289,7 @@ void test_homogeneous_c4_c8_c16_straggler_sync_mc() {
         REQUIRE(new_s.skew_pct < 3.0);
         REQUIRE(new_s.skew_pct < old_s.skew_pct * 0.50);
         // Budget-contested regimes (C8=32<48, C16=64<96): aggregate throughput rises sharply (+8..+22% vs NoSync)!
-        // At C4, Pass 17H.3 budget=24 == 4*(1+5) is uncontested so NoSync already gets full K=5 on all 4 slots,
+        // At C4, budget=24 == 4*(1+5) is uncontested so NoSync already gets full K=5 on all 4 slots,
         // while New keeps tail skew low (<3% vs 20%+) at ~230+ tok/s.
         const int budget_c = ds41::GlobalScoredPrefixBudget::row_budget(C, ds41::GlobalScoredPrefixBudget::kPolicyScored);
         const int max_k_c  = ds41::GlobalScoredPrefixBudget::max_proposals_per_slot(C, ds41::GlobalScoredPrefixBudget::kPolicyScored);
@@ -459,7 +459,7 @@ void test_strict_causality_kl0_tvd0_and_root_guarantee() {
             REQUIRE(roots[b] == 1u);
         }
 
-        // Exact progressive cutoff boundary verification (Pass 17H.1: 13..16 -> <=1, >16 -> 0):
+        // Exact progressive cutoff boundary verification (13..16 -> <=1, >16 -> 0):
         // slots 0, 1 have lead > 16 -> alloc == 0; slots 2, 3 have lead in 13..16 -> alloc <= 1;
         // slot 7 (short heterogeneous max=64) MUST NOT be cut off!
         REQUIRE(ref_alloc[0] == 0);

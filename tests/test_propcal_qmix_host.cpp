@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_propcal_qmix_host.cpp — Pass 19C Host Verification Suite
+// tests/test_propcal_qmix_host.cpp — Host Verification Suite
 //
 // Proves:
 //   1. Exact analytical gradients (`grad_KL`, `Hess_KL = Cov_r(f)`, and exact

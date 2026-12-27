@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_prefill_opt_host.cpp — Pass 24C Host Policy & Alignment Tests
+// tests/test_prefill_opt_host.cpp — Host Policy & Alignment Tests
 //
 // Verifies:
 //   1. Pillar 1 (`wo_b_c4` Zero-Scratch 256T 1-Sync TMA 128x128x128 2S RegCkpt):

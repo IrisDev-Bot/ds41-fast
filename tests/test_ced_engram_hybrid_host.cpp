@@ -1,8 +1,8 @@
 // ============================================================================
-// tests/test_ced_engram_hybrid_host.cpp — Pass 18B Host Verification Suite
+// tests/test_ced_engram_hybrid_host.cpp — Host Verification Suite
 //
 // Verifies:
-//   1. CED L20..L39 Pass 18B W2 host eligibility & <= 16 MiB L2 slot-buffer plan
+//   1. CED L20..L39 W2 host eligibility & <= 16 MiB L2 slot-buffer plan
 //   2. Engram Tier-2 16-way sharded lock: L1 commit vs L14 resolve zero-contention
 //      concurrency + exact 0-byte data integrity
 //   3. Engram Balanced Shard V2 (`DS41ENG2`): 2+2+2 head balance across 4 ranks,

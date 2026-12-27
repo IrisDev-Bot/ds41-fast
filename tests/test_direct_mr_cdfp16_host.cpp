@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_direct_mr_cdfp16_host.cpp — Pass 16L Host Unit Test Suite
+// tests/test_direct_mr_cdfp16_host.cpp — Host Unit Test Suite
 //   Verifies Strict 0-ULP Piggyback Certified Direct-MR CDFP-16 W2 Codec:
 //     1. Exhaustive tagged residual FP32 bit-exact reconstruction (all exp/mant/specials)
 //     2. Planner & bounds fallback guards (4K/8K/16K, Split-AB, odd-M, D1 20x256 FP32)
@@ -140,7 +140,7 @@ static void test_planner_and_bounds() {
         assert(p4k.q_elems == 1048576u);
         assert(p4k.max_slice_bytes <= k12MiB);
     }
-    // 4. Design D1: Pass 16B FP32 planner now supports preferred_bands = 20 (20 x 256 @ 16K!)
+    // 4. Design D1: FP32 planner now supports preferred_bands = 20 (20 x 256 @ 16K!)
     {
         auto d1 = plan_w2_direct_mr_bands(16384, H, k12MiB, 0, 0, 20);
         assert(d1.valid);
@@ -292,7 +292,7 @@ static void run_4rank_exact_case(
         std::fprintf(stderr, "[FAIL] %s: %zu / %zu bit diffs!\n", name, diffs, total_checked);
         std::exit(1);
     }
-    // Tail reduction relative to Pass 16B's 10-band FP32 last band (2x q_elems when B=20)
+    // Tail reduction relative to 10-band FP32 last band (2x q_elems when B=20)
     const double p16b_10b_tail_bytes = static_cast<double>(plan.q_elems) * 4.0 * 3.0 * plan.num_bands / 10.0;
     const double tail_vs_16b_pct = 100.0 * (1.0 - static_cast<double>(st.last_band_p16l_bytes) / p16b_10b_tail_bytes);
     std::printf("[PASS] %-30s M=%-4d B=%-2d diffs=0/%zu cert=%5.2f%% wire=-%4.1f%% tail_vs_10band=%+.1f%% dense_ex=%zu\n",

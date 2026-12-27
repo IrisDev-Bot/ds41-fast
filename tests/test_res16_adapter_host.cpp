@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_res16_adapter_host.cpp — Pass 19E Host Verification Suite
+// tests/test_res16_adapter_host.cpp — Host Verification Suite
 //   Verifies:
 //     1. Exact < 5.6 MB (5.49 MB total, 1.034 MB/rank TP4) binary format,
 //        CRC-32 + FNV-64 validation, and fail-closed corruption rejection.

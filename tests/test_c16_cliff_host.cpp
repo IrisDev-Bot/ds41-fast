@@ -1,7 +1,7 @@
 // ============================================================================
-// tests/test_c16_cliff_host.cpp — Pass 20C Host Verification Suite
+// tests/test_c16_cliff_host.cpp — Host Verification Suite
 //
-// Verifies ALL Pass 20C C16 M=17..64 Cliff Optimization & Step-Model Recalibration
+// Verifies ALL C16 M=17..64 Cliff Optimization & Step-Model Recalibration
 // invariants under -Wall -Wextra -Werror:
 //   1. Fused Ring-mHC Epilogue decoupling:
 //        - kPdlMaxM == 16 (PDL strictly M <= 16), kFusedEpilogueMaxM == 192,
@@ -12,10 +12,10 @@
 //   2. High-BW decode kernel cutoffs (`M <= 48` / silicon-verified):
 //        - p12_sh_w1w3 (`kSharedW1W3P12MaxM == 24`, GB10 silicon-verified)
 //        - Z2B wo_a (`kZ2bWoaMaxM == 48`, active M=1..48 when all_dense=true, off M>=49)
-//        - Pass 17E BINV=1 Co-Sched Router+Shared (`kBinvCoschedMaxM == 48`, 192 CTAs,
+//        - BINV=1 Co-Sched Router+Shared (`kBinvCoschedMaxM == 48`, 192 CTAs,
 //          m_smem in {8, 16, 32, 48}, off M>=49)
 //        - LPT-1K auto cutoff (`kLptAutoMaxM == 32`, GB10 silicon-verified optimal vs M=36/40)
-//   3. Pass 17I Canonical Bucket Snapping at C16 (`M=36` bucket + 0 dummy rows):
+//   3. Canonical Bucket Snapping at C16 (`M=36` bucket + 0 dummy rows):
 //        - Exact 24-bucket parity between kCanonicalDecodeBuckets and kCanonicalSnapBuckets.
 //        - M=33..36 snaps cleanly to M=36 (eliminates forced +7-row jump to M=40!).
 //        - 2,000-trial randomized C16 fuzz proving ZERO dummy rows and strict causality (KL=0).
@@ -162,7 +162,7 @@ void test_high_bw_decode_kernel_gates() {
         REQUIRE(!ok_sel);
     }
 
-    // 2c. Pass 17E BINV=1 Co-Sched Router + Shared W1W3 extended to M <= 48 (wins every M <= 48 on GB10!)
+    // 2c. BINV=1 Co-Sched Router + Shared W1W3 extended to M <= 48 (wins every M <= 48 on GB10!)
     static_assert(ds41::decode_fused::kBinvCoschedMaxM == 48, "P17E BINV CoSched extended to M <= 48");
     for (int m = 0; m <= 64; ++m) {
         const auto spec = ds41::decode_fused::compute_binv_cosched_grid(m, 576, 5120);
@@ -196,7 +196,7 @@ void test_high_bw_decode_kernel_gates() {
 }
 
 // ----------------------------------------------------------------------------
-// 3. Pass 17I C16 Canonical Bucket Snapping Audit (M=36 bucket, 0 dummy rows, KL=0)
+// 3. C16 Canonical Bucket Snapping Audit (M=36 bucket, 0 dummy rows, KL=0)
 // ----------------------------------------------------------------------------
 void test_p17i_c16_bucket_audit() {
     using namespace ds41;
