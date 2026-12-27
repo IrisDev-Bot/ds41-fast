@@ -914,6 +914,12 @@ if [ -n "$GLP_FILE" ]; then
 fi
 echo "COMPACT $COMPACT_STATUS"
 echo "ENGRAM $ENGRAM_DIGEST $ENGRAM_STATUS"
+if [ "$WORLD_SIZE" -le 2 ]; then
+  LOCKED_KIB="$(ulimit -l 2>/dev/null || echo unknown)"
+  if [ "$LOCKED_KIB" != unlimited ]; then
+    echo "WARN ulimit -l is $LOCKED_KIB KiB. SSD buffers may fail to start. Set unlimited locked memory (Docker --ulimit memlock=-1, systemd LimitMEMLOCK=infinity)."
+  fi
+fi
 echo "MEM $A"
 echo "PACK $PACK_DIR/rank$RANK.ds41"
 echo "SHA $SHA_BIN $SHA_LIB $SHA_MAN $SHA_TOK $SHA_GLP"

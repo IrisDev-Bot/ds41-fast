@@ -82,7 +82,7 @@ The server listens on `127.0.0.1:8199` only and has no authentication. To use it
 | `WARNING:` with `watermark boost` or `vm.watermark_boost_factor` | The start goes on, but with fewer experts in RAM. `sudo sysctl -w vm.watermark_boost_factor=0` prevents it ([why](one-and-two-sparks-details.md#a-warning-about-the-watermark-boost)) |
 | `io_uring` is not allowed in a container | Start the container with `--security-opt seccomp=scripts/seccomp-io-uring.json` |
 
-**Locked memory:** The engine locks more than 2&nbsp;GiB of RAM so that the SSD can write into it. Where the server starts, `ulimit -l` should say `unlimited`. The launcher warns at 2&nbsp;GiB or less. DGX OS 7.5.0 sets this for logins, but Docker containers and systemd services have 8&nbsp;MiB by default. In Docker add `--ulimit memlock=-1`, in a systemd service `LimitMEMLOCK=infinity`.
+**Locked memory:** The engine locks more than 2&nbsp;GiB of RAM so that the SSD can write into it. Where the server starts, `ulimit -l` should say `unlimited`. The launcher warns at 2&nbsp;GiB or less. DGX OS 7.5.0 sets this for logins, but Docker containers and systemd services have 8&nbsp;MiB by default. In Docker add `--ulimit memlock=-1`, in a systemd service `LimitMEMLOCK=infinity`. With any limit `DS41_TP1_ROTATE_SLOTS` stays off, and the log says so.
 
 ## Results
 

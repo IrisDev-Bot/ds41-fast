@@ -57,6 +57,10 @@ public:
         std::function<uint64_t(uint32_t layer, uint16_t eid)> file_offset;
         std::function<bool(uint64_t wave)> wave_done; // has the GPU finished this wave and all before it?
         std::function<void()> on_thread_start;        // CPU affinity
+        // Optional, for slots whose memory changes between two prefills (DS41_TP1_ROTATE_SLOTS). `renew`: has it changed? Puts
+        // the new one in if `free`. `in_use`: from now on the stream keeps addresses, false: it has let go of all of them.
+        std::function<bool(std::vector<Slot>&, bool free)> renew;
+        std::function<void(bool)>                          in_use;
         NvmeArbiter* arbiter = nullptr;
     };
     struct Stats {
@@ -133,6 +137,7 @@ public:
     // their slots.
     void begin_layer(int layer, const std::vector<uint16_t>& needed) {
         std::lock_guard<std::mutex> lk(mu_);
+        take_slots_locked();
         layer_ = layer;
         if (cfg_.arbiter) cfg_.arbiter->set_prefill_layer(layer);
         needed_ = needed;
@@ -162,6 +167,7 @@ public:
     // slots stay free for the ones that the guess misses.
     void guess(int layer, const std::vector<uint16_t>& eids) {
         std::lock_guard<std::mutex> lk(mu_);
+        take_slots_locked();
         for (const uint16_t e : eids) {
             if (find_locked(layer, e) < 0) queue_.push_back({layer, e});
         }
@@ -277,6 +283,7 @@ public:
                 if (s.use == Use::Reading || s.use == Use::Ready) drop_locked(i);
                 used = used || s.use != Use::Free;
             }
+            if (!failed_ && !used && cfg_.in_use) cfg_.in_use(false);
             if (failed_ || !used) return !failed_;
             if (steady_now_ns() - t0 > kStallNs) {
                 failed_ = true;
@@ -314,6 +321,7 @@ public:
         done_ = launched_;
         failed_ = fail_next_ = false;
         set_busy_locked(false);
+        if (cfg_.in_use) cfg_.in_use(false);
         return true;
     }
 
@@ -370,6 +378,15 @@ private:
         int      layer;
         uint16_t eid;
     };
+
+    // A slot keeps its address from the start of a read to the end of the wave that uses it. If its memory has changed
+    // meanwhile, somebody skipped drain(): the stream fails and leaves the addresses alone.
+    void take_slots_locked() {
+        if (cfg_.in_use) cfg_.in_use(true);
+        if (!cfg_.renew) return;
+        const bool free = in_flight_ == 0u && free_locked() == slots_.size();
+        if (cfg_.renew(cfg_.slots, free) && !free) failed_ = true;
+    }
 
     // Nobody needs this expert any more. No further request goes out for it. The slot is free once those on the drive
     // have landed, and until then it stays taken.
