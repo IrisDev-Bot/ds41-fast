@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.20.1 — 2026-12-27
+
+One fix for two, three and four Sparks. Everything else is as in v0.20.0.
+
+- **A late command no longer stops the engine.** Pictures and the log probabilities of a prompt use commands over the network of `DS41_PEERS`. When one reached some of the Sparks more than 5&nbsp;s late, for example over Wi-Fi, the engine stopped. Now all Sparks wait for each other first ([details](docs/running.md#fixes-in-v0201)).
+
+**Upgrade:** replace `libds41_fast.so` on all Sparks and update `scripts/`. `ds41-serve`, packs and settings stay the same. Mixed versions refuse to start.
+
 ## v0.20.0 — 2026-12-27
 
 Faster answers on one, two and three Sparks, no more long pauses on three, and more pictures per conversation. With default settings and no filters, generated tokens match v0.19.0 exactly at temperature 0 and, for the same seed, at temperatures of 0.01 or higher.
