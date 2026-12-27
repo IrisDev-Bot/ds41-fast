@@ -835,7 +835,7 @@ void test_capability_and_startup_agreement() {
                                    ds41::STARTUP_FLAG_CONF_ALLOC |
                                    ds41::STARTUP_FLAG_PREFILL_REPL |
                                    ds41::STARTUP_FLAG_EMBED_REPLICATED;
-        sa[r].reserved           = 0u;
+        sa[r].settings           = 0u;
         sa[r].engram_meta_digest = 0xDEADBEEF12345678ull;
         sa[r].binary_digest_u64  = on_digest;
         sa[r].pack_digest_u64    = 0xCAFEBABE00000001ull;

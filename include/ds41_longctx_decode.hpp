@@ -1,6 +1,7 @@
 #pragma once
 #include "ds41_config.h"
 #include "ds41_kv_layout.hpp"
+#include "ds41_longctx_radix_cand.hpp"
 
 namespace ds41::longctx {
 
@@ -13,6 +14,19 @@ static_assert(sizeof(PackedIndexQuery) == 2176, "PackedIndexQuery must be 2,176 
 
 inline constexpr int kDecodeSeedKeys = 2048;
 inline constexpr int kDecodeMinScale = 95;
+
+// DS41_KV_SEARCH_ASIDE, the search for the 512 old tokens in fewer kernels (ds41_kv_search.cuh): 1 = front, 2 = back, 3 = both.
+inline constexpr unsigned kv_search_mode(const char* env) noexcept {
+    return env && env[0] >= '0' && env[0] <= '3' && !env[1] ? static_cast<unsigned>(env[0] - '0') : 0u;
+}
+
+// The decode graph key has the 16,384 position bit. Use the longest row, even on layers with half as many keys.
+inline constexpr int kSearchRows = 8;
+inline constexpr unsigned kv_search_parts(unsigned mode, int rows, int max_pos, bool prefill) noexcept {
+    static_assert(cand::max_keys == 16384);
+    if (prefill || rows < 1 || rows > kSearchRows || max_pos < 0) return 0u;
+    return mode & (max_pos < cand::max_keys ? 3u : 1u);
+}
 
 #ifdef __CUDACC__
 #define DS41_DECODE_HD __host__ __device__
