@@ -546,7 +546,7 @@ What a server does with none of these set (`0` also stands for unset, except whe
 
 | Variable | Built-in Default | Override / Notes |
 | :--- | :--- | :--- |
-| `DS41_PREFILL_CHUNK` | `16384` | Largest usual prefill chunk (automatically clamped to `8192` on all nodes if `MemAvailable` is tight on one). On two nodes a prompt that runs alone may use up to [`DS41_PREFILL_LONG_ROWS`](#ds41_prefill_long_rows). |
+| `DS41_PREFILL_CHUNK` | `16384` | Largest usual prefill chunk (automatically clamped to `8192` on all nodes if `MemAvailable` is tight on one). On three and four nodes, an unreadable `MemAvailable` also limits the chunk to `8192`. If the smaller buffers and the rest of startup would cross the floor, all ranks stop. On two nodes a prompt that runs alone may use up to [`DS41_PREFILL_LONG_ROWS`](#ds41_prefill_long_rows). |
 | `DS41_TP2_PREFILL_BANK0_PRESTREAM` | `0` | One and two nodes, NVMe expert offload: prefill reads only the missing experts that a chunk uses. `1` reads all missing experts of layers 0 to 36 for chunks of 1,024 tokens or more, before it is known which ones the chunk needs. That measured slower. Same value on both nodes, same output bits. |
 | `DS41_PREFILL_STREAM` | `1` | One and two nodes, NVMe expert offload: the two prefill banks are one pool of slots with its own reader thread. The drive keeps reading while the GPU computes, first what the layer needs, then what the next layer will probably need. [More](#ds41_prefill_stream) |
 | `DS41_TP2_PREFILL_ONE_W2` | `1` | Two nodes, NVMe expert offload: `1` runs the last matrix of the experts once per layer, behind all of them, for chunks of 12,288 rows or more (a larger number sets the fewest rows, `1024` at least). [More](#ds41_tp2_prefill_one_w2) |

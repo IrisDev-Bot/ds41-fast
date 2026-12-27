@@ -615,6 +615,16 @@ static void test_start_memory() {
     CHECK(ds41::chunk_start_mib(1, C) == 4651 && ds41::chunk_start_mib(2, C) == 3586); // as before: the rest is checked elsewhere
     // Three and four nodes: at least the sum of the known buffers.
     CHECK(ds41::chunk_start_mib(3, C) >= 5710 && ds41::chunk_start_mib(4, C) >= 5377);
+    for (const int world : {3, 4}) {
+        for (const int32_t rows : {64, 2048, 8192, 16384}) {
+            const size_t need = 3584 + ds41::chunk_start_mib(world, rows);
+            CHECK(ds41::chunk_start_vote(world, rows, true, need - 1, 3584) == 0);
+            CHECK(ds41::chunk_start_vote(world, rows, true, need, 3584) == rows);
+            CHECK(ds41::chunk_start_vote(world, rows, true, need + 1, 3584) == rows);
+            CHECK(ds41::chunk_start_vote(world, rows, false, 0, 3584) == std::min(rows, 8192));
+        }
+    }
+    for (const int world : {1, 2}) CHECK(ds41::chunk_start_vote(world, C, false, 0, 3584) == C);
 }
 
 // Longer chunks need the shipped value of the settings that they rest on.

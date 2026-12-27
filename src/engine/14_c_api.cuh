@@ -731,9 +731,24 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             }
             // Each rank looked at its own memory. A chunk needs the same rows on every rank.
             int32_t agreed_chunk = std::max(env_chunk, long_rows);
+            if (cfg->world_size >= 3u) {
+                const int rows = std::max(ds41::runtime::kMaxDecodeBatch, std::min(env_chunk, fcfg.max_model_len));
+                agreed_chunk = ds41::chunk_start_vote(cfg->world_size, rows, avail_known, avail_mib, eff_min_free_mib);
+                if (!agreed_chunk) {
+                    std::fprintf(stderr,
+                        "[ds41_engine] rank=%u MemAvailable=%zu MiB, need floor=%zu plus %zu MiB for %d rows and the rest of startup\n",
+                        cfg->rank, avail_mib, static_cast<size_t>(eff_min_free_mib), ds41::chunk_start_mib(cfg->world_size, rows), rows);
+                } else if (!avail_known && rows > 8192) {
+                    std::fprintf(stderr, "[ds41_engine] rank=%u MemAvailable unknown, limiting prefill to 8192 rows\n", cfg->rank);
+                }
+            }
             int chunk_rank = 0;
             if (!eng->cluster.agree_on_smallest(agreed_chunk, chunk_rank, "prefill chunk")) {
                 return DS41_ERR_INTERNAL;
+            }
+            if (!agreed_chunk) {
+                std::fprintf(stderr, "[ds41_engine] rank=%u too little free memory for prefill on rank %d\n", cfg->rank, chunk_rank);
+                return DS41_ERR_OOM_FLOOR;
             }
             long_rows = agreed_chunk > ds41::runtime::kMaxPrefillChunk ? agreed_chunk : 0;
             agreed_chunk = std::min(agreed_chunk, ds41::runtime::kMaxPrefillChunk);
