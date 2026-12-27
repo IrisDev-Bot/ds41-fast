@@ -200,6 +200,8 @@ All are `/24` networks with MTU 9000 and no IPv6. The map with the entry for ran
 
 **Hosts:** allow unlimited locked memory (`ulimit -l unlimited`). The limit must apply to non-interactive SSH sessions (check with `ssh HOST 'ulimit -l'`), because the launcher starts the ranks that way. It warns at 2&nbsp;GiB or less and leaves the limit alone. On kernel 7.0 also boot with `kho=off`; without it, registering memory with the NIC can fail. See `sparknet`'s [topology](https://github.com/christopherowen/dgx-spark-networking/blob/v0.8.0/docs/topology.md) and [host](https://github.com/christopherowen/dgx-spark-networking/blob/v0.8.0/docs/host-prerequisites.md) guides.
 
+<a id="three-nodes-experimental"></a>
+
 ## Three nodes
 
 Three Sparks form a ring with three cables. That path is built into `ds41-fast` and does not use `sparknet`. Cables, settings and status are in [Three Sparks (TP=3)](tp3.md).
