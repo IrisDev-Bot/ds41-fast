@@ -61,6 +61,7 @@
 #include "ds41_dspark_wait_l2pf.hpp"
 #include "ds41_lmhead_g16_rt.hpp"
 #include "ds41_mhc_behind_ar.hpp"
+#include "ds41_longctx_decode.hpp"
 #include "ds41_page_kinds.hpp"
 #include "ds41_offload_step_price.hpp"
 #include "ds41_shared_prefill.hpp"
@@ -230,6 +231,8 @@ std::vector<Row> table() {
         {"DS41_KV_PACKED_ONLY", "1", kOn, [] { return b(ds41::kv_layout::kv_packed_only_from_env()); }},
         {"DS41_CSA2_SHARED_BIGM", "1", kOn, [] { return b(ds41::runtime::csa2_shared_bigm_enabled()); }},
         {"DS41_LONGCTX_CERT_PRUNE", "1", kOn, {}, flags, "parse_env_tristate(\"DS41_LONGCTX_CERT_PRUNE\") != 0"},
+        {"DS41_KV_SEARCH_ASIDE", "0", kOptIn, [] {
+            return n(static_cast<int>(ds41::longctx::kv_search_mode(std::getenv("DS41_KV_SEARCH_ASIDE")))); }},
         // Speculation
         {"DS41_SPEC_VERIFY_MODE", "gumbel", kValue, [] {
             return std::string(ds41::bverify::parse_spec_verify_policy_env() == ds41::bverify::SpecVerifyPolicy::Gumbel ? "gumbel" : "other"); }},

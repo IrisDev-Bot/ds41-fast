@@ -2616,6 +2616,14 @@ $(BUILD)/test_p41b_dense_gemv_gpu: tests/test_p41b_dense_gemv_gpu.cu $(LIB_CUDA_
 test-p41b-gpu: $(BUILD)/test_p41b_dense_gemv_gpu
 	./$<
 
+# The search for the 512 old tokens in a decode step, on one GB10. 0.6 GB, no model.
+.PHONY: test-kv-search-gpu
+$(BUILD)/test_kv_search_gpu: tests/test_kv_search_gpu.cu $(wildcard src/runtime/*.cuh) $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) -Xptxas=--warn-on-spills $< -o $@
+
+test-kv-search-gpu: $(BUILD)/test_kv_search_gpu
+	./$<
+
 # DS41_DECODE_M32_FAST: old against new at M = 8, 9, 12, 16, 17, 24, 32 on one GB10.
 .PHONY: test-m32-fast-gpu
 $(BUILD)/test_m32_fast_gpu: tests/test_m32_fast_gpu.cu $(LIB_CUDA_HDRS) | $(BUILD)

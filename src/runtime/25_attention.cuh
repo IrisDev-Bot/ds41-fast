@@ -1280,6 +1280,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
         bool short_ctx_skip_q = false;
         bool short_ctx_skip_m = false;
         bool omit_idx_wqb_l2pf = true;
+        bool places_done = false; // d_topk_phys_ holds the pool rows of this layer's 512 keys
         if (is_idx_layer_cur) {
             for (int m = 0; m < M; ++m) {
                 max_pos_idx = std::max(max_pos_idx, h_positions[m]);
@@ -1852,7 +1853,23 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
 
                 bool iq_qdq_done = false;
                 bool iw_done     = false;
-                if (p12_idx_wqb_ok && !use_longctx) {
+                bool iw_scaled   = false;
+                // DS41_KV_SEARCH_ASIDE: include/ds41_kv_search.cuh for 1 to 8 rows, same bits.
+                const unsigned new_search =
+                    kv_search_mode_ && p12_idx_wqb_ok && use_longctx && !sp_active && M_q == M && M_q <= lctx_ws_max_m_ &&
+                    max_c_len_q <= lctx_ws_max_c_len_ && env_batch_invariant_exact() > 0 &&
+                    lw.idx_weights_proj.dtype == ds41::pack::DTYPE_BF16 &&
+                    ds41::kv_search::front_ok(M_q, d_act_fp8_, d_act_scale_, lw.idx_wq_b.weight, lw.idx_wq_b.scale,
+                                              d_x_in_q, lw.idx_weights_proj.data)
+                        ? ds41::longctx::kv_search_parts(kv_search_mode_, M_q, max_pos_q, forward_is_prefill_) : 0u;
+                if (new_search & ds41::kv_search::kFront) {
+                    if (!check_cuda(ds41::kv_search::launch_front(
+                            d_act_fp8_, d_act_scale_, lw.idx_wq_b.weight, lw.idx_wq_b.scale,
+                            d_x_in_q, static_cast<const __nv_bfloat16*>(lw.idx_weights_proj.data),
+                            d_pos_q, freqs32, d_iq_packed_, d_iw_, M_q, stream_),
+                            "kv_search::launch_front", err_out)) return false;
+                    iw_done = iw_scaled = true;
+                } else if (p12_idx_wqb_ok && !use_longctx) {
                     if (!check_cuda(ds41::decode_fused::launch_idx_wq_b_rope_fp4_p12(
                             d_act_fp8_, d_act_scale_, lw.idx_wq_b.weight, lw.idx_wq_b.scale, d_iq_,
                             M_q, kIndexHeads * kIndexHeadDim, kQLoraRank, d_pos_q, freqs32, stream_),
@@ -1965,7 +1982,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                     }
                 }
 
-                ds41::longctx::launch_scale_index_weights(d_iw_, M_q, stream_);
+                if (!iw_scaled) ds41::longctx::launch_scale_index_weights(d_iw_, M_q, stream_);
                 bool all_same_slot_q = true;
                 for (int i = 1; i < M_q; ++i) {
                     if (h_slot_q[i] != h_slot_q[0]) { all_same_slot_q = false; break; }
@@ -2108,6 +2125,16 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                                     for_each_lctx_group_tile(M_q, lctx_ws_max_m_, [&](int tile, int first, int count) {
                                         launch_rows(first, count, 0, d_csa2_groups_ + tile);
                                     });
+                                } else if (small_decode && (new_search & ds41::kv_search::kBack)) {
+                                    places_done = M_q <= topk_phys_cap_ && d_topk_phys_ != nullptr;
+                                    if (!check_cuda(ds41::kv_search::launch_back(
+                                            d_iq_packed_, d_iw_, d_slot_q, d_pos_q,
+                                            kv_pool_.d_page_tables(), kv_pool_.d_idx_k_packed_pool(), ws,
+                                            d_topk_q, d_topk_n_q, d_cand_cnt_q, places_done ? d_topk_phys_ : nullptr,
+                                            M_q, layer_id, src_idx, ratio, kv_pool_.max_pages_per_slot(), stream_),
+                                            "kv_search::launch_back", err_out)) return false;
+                                    ds41::longctx::launch_l20_blocks(
+                                        ws, d_pos_q, d_cand_blk_q, d_cand_cnt_q, M_q, layer_id, ratio, stream_);
                                 } else if (small_decode) {
                                     // One fixed grid even for interleaved forks. Page identity and
                                     // causal ends come from replay-time slot_ids and positions.
@@ -2174,7 +2201,9 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
             // Pass 13A: Pre-resolve top-512 physical KV row indices ONCE per index-source layer for decode reuse!
             p15k_phys_topk_ptr_ = nullptr;
             p15k_phys_resolved_src_ = -1;
-            if (use_longctx && !sp_active && M_q == M && M_q > 0 && M_q <= topk_phys_cap_ && d_topk_phys_ != nullptr) {
+            if (places_done) {
+                topk_phys_resolved_src_ = src_idx;
+            } else if (use_longctx && !sp_active && M_q == M && M_q > 0 && M_q <= topk_phys_cap_ && d_topk_phys_ != nullptr) {
                 const bool resolve_pdl =
                     (!forward_is_prefill_) && (!force_prefill_kernels) &&
                     ds41::decode_fused::attn_pdl_enabled(M);

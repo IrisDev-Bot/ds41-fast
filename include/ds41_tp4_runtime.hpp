@@ -4969,6 +4969,7 @@ private:
     float*         d_csa2_r_lo_          = nullptr; // [csa2_cert_max_pages_]
     float*         d_csa2_r_hi_          = nullptr; // [csa2_cert_max_pages_]
     int            csa2_cert_max_pages_  = 0;       // per KV source
+    unsigned       kv_search_mode_       = 0u;     // DS41_KV_SEARCH_ASIDE, fixed before graph capture
     bool           prefill_indexer_q8_   = false;   // DS41_PREFILL_INDEXER_Q8; the workspace then holds all KV sources
     float*         d_tp4_idx_local_val_  = nullptr; // [tp4_idx_max_m_, 512]
     int32_t*       d_tp4_idx_local_idx_  = nullptr; // [tp4_idx_max_m_, 512]

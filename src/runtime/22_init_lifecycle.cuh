@@ -102,6 +102,7 @@ uint64_t Ds41Tp4Runtime::prefill_w2_startup_digest(uint64_t h) const noexcept {
     if (ds41::prefill_p21b::env_prefill_mhc_p21b()) transport_flags |= 1ULL << 47;
     if (env_prefill_cublaslt_enabled()) transport_flags |= 1ULL << 48;
     if (env_engram_sp_grid()) transport_flags |= 1ULL << 49; // block grid of the lockstep fetch_rows
+    transport_flags |= static_cast<uint64_t>(kv_search_mode_) << 50; // bits 50 and 51
     mix(0x50465732454E5637ULL); // "PFW2ENV7"
     mix(transport_flags);
     mix(static_cast<uint64_t>(static_cast<uint32_t>(ds41::prefill_p16b::env_w2_direct_mr_bands())));
@@ -1715,6 +1716,11 @@ bool Ds41Tp4Runtime::init(
         std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_PREFILL_FA_FAST_START=%d: layers 0-%d%s\n", weights_->rank(), mode,
                      mode == 1 ? 1 : 19, mode == 3 ? ", one query per CTA in layers 2-19" : "");
     }
+    const char* search = std::getenv("DS41_KV_SEARCH_ASIDE");
+    kv_search_mode_ = ds41::longctx::kv_search_mode(search);
+    if (!ds41::decode_fused::decode_pdl_env_enabled()) kv_search_mode_ &= ~ds41::kv_search::kBack;
+    if (search)
+        std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_KV_SEARCH_ASIDE=%u\n", weights_->rank(), kv_search_mode_);
     {
         const auto& ef = ds41::decode_evict_first::snapshot();
         if (ef.mask != 0u || !ef.known) {

@@ -48,7 +48,7 @@
 1 25_attention.cuh: M_q <= ds41::comm::kRingWormholeHighMMaxM
 1 25_attention.cuh: M_q <= ds41::dense_one::kPackedPrefillRows
 1 25_attention.cuh: M_q <= kDecodeGraphMaxM
-2 25_attention.cuh: M_q <= lctx_ws_max_m_
+3 25_attention.cuh: M_q <= lctx_ws_max_m_
 1 25_attention.cuh: M_q <= tp4_idx_max_m_
 3 25_attention.cuh: M_q > 128
 1 25_attention.cuh: M_q > ds41::comm::kRingWormholeLowMMaxM

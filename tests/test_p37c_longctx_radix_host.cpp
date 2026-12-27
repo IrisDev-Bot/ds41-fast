@@ -1,4 +1,5 @@
 #include "ds41_longctx_radix_cand.hpp"
+#include "ds41_longctx_decode.hpp"
 
 #include <algorithm>
 #include <array>
@@ -245,6 +246,70 @@ void check_projection() {
     scores[2046 * 8] = a * 1024.f / 64.f;
     assert(select_blocks(scores, int(scores.size()))[2046] == 2046);
 }
+// The short search uses three digits and no sort. Check the packed offsets and the
+// physical rows on both sides of page and graph boundaries, including a tie at 512.
+void check_short_search(std::mt19937& rng) {
+    for (const char* bad : {"", "4", "03", "1x", "-1", " 2"}) assert(!kv_search_mode(bad));
+    assert(!kv_search_mode(nullptr));
+    for (unsigned mode = 0; mode <= 3; ++mode) {
+        char setting[] = {char('0' + mode), 0};
+        assert(kv_search_mode(setting) == mode);
+        for (int rows = 0; rows <= 12; ++rows) {
+            for (int end : {-1, 0, 511, 512, 1024, 16382, 16383, 16384, 16385, kMaxCtx - 1}) {
+                assert(!kv_search_parts(mode, rows, end, true));
+                const bool valid = rows > 0 && rows <= 8 && end >= 0;
+                assert(kv_search_parts(mode, rows, end, false) ==
+                       (valid ? mode & (end < 16384 ? 3u : 1u) : 0u));
+            }
+        }
+    }
+
+    std::array<int, cand::max_keys / 64> pages{};
+    for (auto& pg : pages) pg = (rng() & 3u) ? int(rng() % 60000) : -1;
+    for (const int len : {0, 1, 63, 64, 65, 511, 512, 513, 575, 576, 577, 1023, 2048, 4097, 16383, 16384})
+    for (int kind = 0; kind < 6; ++kind) {
+        std::vector<uint32_t> keys(len);
+        std::vector<int> ref(len);
+        for (int i = 0; i < len; ++i) {
+            const uint32_t cases[] = {0, 0x80000000u, 0xff800000u, 0x7f800000u, 0x7f800001u, 0xffc00000u};
+            const uint32_t word = kind == 0 ? 0u : kind == 1 ? cases[i % 6] : kind == 2 ? 0x7fc00000u :
+                kind == 3 ? (i < 511 ? 0x3f800000u : 1u) : kind == 4 ? (0xff7fff00u | (rng() & 255u)) : uint32_t(rng());
+            keys[i] = cand::ordinal(word);
+            ref[i] = i;
+        }
+        const int k = std::min(len, kIndexTopK);
+        std::partial_sort(ref.begin(), ref.begin() + k, ref.end(), [&](int a, int b) {
+            return keys[a] == keys[b] ? a < b : keys[a] > keys[b];
+        });
+        ref.resize(k);
+        std::sort(ref.begin(), ref.end());
+
+        uint32_t pivot = 0, need = k;
+        if (len > k) for (int shift : {21, 10, 0}) {
+            const int width = shift ? 11 : 10;
+            std::array<uint32_t, 2048> hist{};
+            for (uint32_t key : keys)
+                if (((key ^ pivot) >> shift >> width) == 0) ++hist[(key >> shift) & ((1u << width) - 1u)];
+            int j = (1 << width) - 1;
+            while (j > 0 && hist[j] < need) need -= hist[j--];
+            assert(need && hist[j] >= need);
+            pivot |= uint32_t(j) << shift;
+        }
+        uint32_t before = 0;
+        int written = 0;
+        for (int i = 0; i < len; ++i) {
+            const bool gt = keys[i] > pivot, eq = keys[i] == pivot;
+            if (gt || (eq && (before >> 16) < need)) {
+                const int out = int(cand::offset(before, need));
+                assert(out == written++ && ref.at(out) == i);
+                const int page = pages.at(i >> 6), p = pages.at(ref[out] / 64);
+                assert((page < 0 ? -1 : (page << 6) | (i & 63)) == (p < 0 ? -1 : 64 * p + ref[out] % 64));
+            }
+            before += cand::counts(gt, eq);
+        }
+        assert(written == k);
+    }
+}
 } // namespace
 
 int main() {
@@ -254,6 +319,8 @@ int main() {
     static_assert(cand::visible(0, 16383) == 16383 && cand::position(nullptr, 511) == 511);
     static_assert(cand::ordinal(0x80000000u) == cand::ordinal(0));
     std::mt19937 rng(37);
+    std::mt19937 short_rng(27);
+    check_short_search(short_rng);
     check_l20(rng);
     check_projection();
     std::vector<float> scores(cand::max_keys);
