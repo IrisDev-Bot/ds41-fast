@@ -286,6 +286,15 @@ static void test_sampling_contract_and_acceptance_metrics() {
     REQUIRE(!validate_tp4_sampling_contract(0.0f, 1.1f, 0, &err));
     REQUIRE(!validate_tp4_sampling_contract(0.0f, kNan, 0, &err));
     REQUIRE(!validate_tp4_sampling_contract(0.0f, 1.0f, -2, &err));
+    for (const bool served : {false, true}) {
+        for (const float bad : {-0.1f, 1.1f, kNan}) REQUIRE(!validate_tp4_sampling_contract(0.0f, 1.0f, 0, &err, bad, served));
+        REQUIRE(!validate_tp4_sampling_contract(1.0f, 1.1f, 0, &err, 0.0f, served) && !validate_tp4_sampling_contract(1.0f, 1.0f, -2, &err, 0.0f, served));
+        REQUIRE(validate_tp4_sampling_contract(0.0f, 0.5f, 20, &err, 0.1f, served) && validate_tp4_sampling_contract(1.0f, 1.0f, 0, &err, 0.0f, served));
+        // T > 0 with a filter needs an engine that serves it
+        REQUIRE(validate_tp4_sampling_contract(1.0f, 0.5f, 0, &err, 0.0f, served) == served);
+        REQUIRE(validate_tp4_sampling_contract(1.0f, 1.0f, 20, &err, 0.0f, served) == served);
+        REQUIRE(validate_tp4_sampling_contract(1.0f, 1.0f, 0, &err, 0.1f, served) == served);
+    }
 
     // Verify Fix B metric accounting invariant:
     // On a spec verify step proposing K=5 drafts with `a=3` matches, `emitted = 4` (3 drafts + 1 target bonus):

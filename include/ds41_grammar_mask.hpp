@@ -32,14 +32,9 @@ inline constexpr int32_t kAdvanceDeadEnd  = -1;
 
 inline bool env_redraw_test() noexcept { const char* v = std::getenv("DS41_REDRAW_TEST"); return v && std::strcmp(v, "1") == 0; }
 
-// Can a pass have rows to draw again? The server gives the engine a grammar only with DS41_JSON_SCHEMA=1 (front/src/json_schema.rs).
-inline bool env_masked_draws() noexcept {
-    const char* v = std::getenv("DS41_JSON_SCHEMA");
-    return (v && std::strcmp(v, "1") == 0) || env_redraw_test();
-}
-
-// StartupAgreement::settings: every rank draws such rows again, so all of them or none must be able to (masked_draws_ready).
-inline constexpr uint32_t startup_settings(bool ready) noexcept { return ready ? STARTUP_SETTING_MASKED_DRAWS : 0u; }
+// StartupAgreement::settings: every rank draws rows again and gathers their logits, so all of them or none must be able to
+// (row_logits_ready).
+inline constexpr uint32_t startup_settings(bool ready) noexcept { return ready ? 0u : STARTUP_SETTING_NO_ROW_LOGITS; }
 
 // Number of uint32_t bitmask words required for `vocab_size` tokens.
 DS41_GM_HD constexpr uint32_t vocab_words(int32_t vocab_size) noexcept {
@@ -211,7 +206,8 @@ struct MaskedRow {
 static_assert(sizeof(MaskedRow) == 24u && std::is_trivially_copyable_v<MaskedRow>, "travels as it is in CMD_GRAMMAR_MASK");
 inline constexpr int kMaxMaskedRows = 8; // of one draw
 
-// Payload of CMD_GRAMMAR_MASK: the rows, then one mask of `words` words for each.
+// Payload of CMD_GRAMMAR_MASK: the rows, then one mask of `words` words for each. No words: the ranks do not draw, they bring
+// all logits of the rows to rank 0 (FilteredRedraw).
 constexpr size_t masked_rows_bytes(uint32_t rows, uint32_t words) noexcept {
     return static_cast<size_t>(rows) * (sizeof(MaskedRow) + static_cast<size_t>(words) * sizeof(uint32_t));
 }
@@ -222,12 +218,33 @@ template <typename Sample>
 struct SampledPath {
     uint64_t                 request  = 0;
     const GrammarController* grammar  = nullptr;
+    const TokenFilter*       filter   = nullptr; // only for FilteredRedraw
     Sample*                  rows     = nullptr;
     const int32_t*           drafts   = nullptr; // num_rows - 1
     int32_t                  num_rows = 0;       // that may be committed; 0 once every row is settled
     MaskedRow                first;              // rows[0]; each further one is one batch row and one position on
     int32_t                  checked  = 0;       // rows before this one hold their final token
     bool                     failed   = false;   // the grammar gave no usable mask: the request ends
+
+    // The tokens of the rows that count as things stand now, in `tokens`.
+    void reachable(std::vector<int32_t>& tokens) const {
+        tokens.clear();
+        for (int32_t j = 0; j < num_rows && !rows[j].faulted(); ++j) {
+            tokens.push_back(rows[j].token_id);
+            if (j + 1 < num_rows && tokens.back() != drafts[j]) break;
+        }
+    }
+    MaskedRow at(int32_t row) const noexcept {
+        MaskedRow r = first;
+        r.position += row;
+        if (r.batch_row >= 0) r.batch_row += row;
+        return r;
+    }
+    // Row `row` has its final token. Behind a token that is not the draft no row counts.
+    void settled(int32_t row) noexcept {
+        checked = row + 1;
+        if (rows[row].faulted() || checked >= num_rows || rows[row].token_id != drafts[row]) num_rows = 0;
+    }
 };
 
 template <typename Sample>
@@ -262,10 +279,8 @@ struct MaskedRedraw {
             for (int i = 0; i < n; ++i) {
                 auto& path = paths[static_cast<size_t>(owner[static_cast<size_t>(i)])];
                 const int32_t row = rows[static_cast<size_t>(i)].position - path.first.position;
-                const Sample& out = drawn[static_cast<size_t>(i)];
-                path.rows[row] = out;
-                path.checked   = row + 1;
-                if (out.faulted() || path.checked >= path.num_rows || out.token_id != path.drafts[row]) path.num_rows = 0;
+                path.rows[row] = drawn[static_cast<size_t>(i)];
+                path.settled(row);
             }
         }
     }
@@ -273,11 +288,7 @@ struct MaskedRedraw {
 private:
     void collect(SampledPath<Sample>& path, int32_t index, uint32_t words) {
         if (path.failed || path.num_rows <= 0) return;
-        tokens.clear();
-        for (int32_t j = 0; j < path.num_rows && !path.rows[j].faulted(); ++j) {
-            tokens.push_back(path.rows[j].token_id);
-            if (j + 1 < path.num_rows && tokens.back() != path.drafts[j]) break;
-        }
+        path.reachable(tokens);
         const size_t n = tokens.size();
         if (n > static_cast<size_t>(path.checked)) {
             path_masks.resize(n * words);
@@ -289,16 +300,111 @@ private:
             for (size_t j = static_cast<size_t>(path.checked); j < n; ++j) {
                 const uint32_t* mask = path_masks.data() + j * words;
                 if (active[j] == 0u || bit_allowed(mask, words, tokens[j])) continue;
-                MaskedRow row = path.first;
-                row.position += static_cast<int32_t>(j);
-                if (row.batch_row >= 0) row.batch_row += static_cast<int32_t>(j);
-                rows.push_back(row);
+                rows.push_back(path.at(static_cast<int32_t>(j)));
                 masks.insert(masks.end(), mask, mask + words);
                 owner.push_back(index);
                 return;
             }
         }
         path.num_rows = 0;
+    }
+};
+
+// Requests with top_p, top_k or min_p, with or without a grammar. The pass has drawn without the filters, and its token is the
+// answer if they keep it (ds41_sampler.hpp). To know that, rank 0 needs the whole row. So it gets all logits of every row that
+// counts, kMaxMaskedRows rows at a time, and settles them in the order of the path.
+template <typename Sample>
+struct FilteredRedraw {
+    // The memory for a pass of `max_rows` rows, written once so that it is there before the first request needs it.
+    void reserve(int32_t vocab, size_t max_rows) {
+        const auto take = [](auto& v, size_t n) {
+            v.assign(n, {});
+            v.clear();
+        };
+        take(kept, static_cast<size_t>(vocab));
+        take(masks, max_rows * vocab_words(vocab));
+        take(path_masks, max_rows * vocab_words(vocab));
+        take(todo, max_rows);
+        take(active, max_rows);
+        take(tokens, max_rows);
+    }
+
+    // `gather(rows, n)` gives the logits of n <= kMaxMaskedRows rows, `vocab` floats each, or nullptr if that failed; then this
+    // returns false. `total` counts the rows gathered. A new token that equals its draft makes more rows count, so this repeats.
+    template <typename Gather>
+    bool run(std::vector<SampledPath<Sample>>& paths, int32_t vocab, Gather&& gather, int* total = nullptr) {
+        const uint32_t words = vocab_words(vocab);
+        for (;;) {
+            todo.clear();
+            masks.clear();
+            for (size_t p = 0; p < paths.size(); ++p) collect(paths[p], static_cast<int32_t>(p), words);
+            if (todo.empty()) return true;
+            for (size_t next = 0; next < todo.size();) {
+                MaskedRow rows[kMaxMaskedRows];
+                Todo      group[kMaxMaskedRows];
+                int n = 0;
+                for (; next < todo.size() && n < kMaxMaskedRows; ++next) {
+                    const auto& path = paths[static_cast<size_t>(todo[next].path)];
+                    if (path.num_rows == 0) continue; // an earlier group ended it
+                    group[n]  = todo[next];
+                    rows[n++] = path.at(todo[next].row);
+                }
+                if (n == 0) break;
+                const float* logits = gather(rows, n);
+                if (!logits) return false;
+                if (total) *total += n;
+                for (int i = 0; i < n; ++i) {
+                    auto& path = paths[static_cast<size_t>(group[i].path)];
+                    if (path.num_rows == 0) continue;
+                    Sample& s = path.rows[group[i].row];
+                    const TokenRace race{rows[i].seed, static_cast<uint64_t>(rows[i].position), 1.0 / static_cast<double>(rows[i].temperature)};
+                    const FilteredDraw d = draw_filtered(
+                        logits + static_cast<size_t>(i) * static_cast<size_t>(vocab), vocab,
+                        group[i].mask < 0 ? nullptr : masks.data() + group[i].mask, race, *path.filter, {s.token_id, s.best_score, false}, kept);
+                    s.token_id   = std::max(0, d.token);
+                    s.best_score = d.bad ? numeric_guard::fault_score() : d.score; // -1e300: the grammar allows no token
+                    path.settled(group[i].row);
+                }
+            }
+        }
+    }
+
+private:
+    struct Todo {
+        int32_t   path = 0;
+        int32_t   row  = 0;
+        ptrdiff_t mask = -1; // place in `masks`, -1: every token is allowed
+    };
+    std::vector<Todo>        todo;
+    std::vector<int32_t>     tokens;
+    std::vector<uint32_t>    path_masks, masks;
+    std::vector<uint8_t>     active;
+    std::vector<RankedToken> kept;
+
+    void collect(SampledPath<Sample>& path, int32_t index, uint32_t words) {
+        if (path.failed || path.num_rows <= 0) return;
+        path.reachable(tokens);
+        const size_t n = tokens.size();
+        if (n <= static_cast<size_t>(path.checked)) {
+            path.num_rows = 0;
+            return;
+        }
+        active.assign(n, 0u);
+        path_masks.resize(path.grammar->active() ? n * words : 0u);
+        if (path.grammar->active() &&
+            !path.grammar->build_verify_masks(tokens.data(), n - 1u, words, path_masks.data(), active.data())) {
+            path.failed = true;
+            return;
+        }
+        for (size_t j = static_cast<size_t>(path.checked); j < n; ++j) {
+            Todo t{index, static_cast<int32_t>(j), -1};
+            if (active[j] != 0u) {
+                const uint32_t* mask = path_masks.data() + j * words;
+                t.mask = static_cast<ptrdiff_t>(masks.size());
+                masks.insert(masks.end(), mask, mask + words);
+            }
+            todo.push_back(t);
+        }
     }
 };
 

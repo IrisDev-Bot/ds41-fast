@@ -400,25 +400,6 @@ fn unknown_expired_and_uncancellable_ids_return_errors() {
 }
 
 #[test]
-fn top_k_is_unknown_unless_the_server_ignores_it() {
-    let get = |fields: &str, ignore| {
-        let root = parse_json(&format!(r#"{{"input":"x",{fields}}}"#)).unwrap();
-        let request = parse_request(root, true, ignore)?;
-        crate::parse_chat_req_params_with(&request.chat, 1, ignore).map(|p| (p.temperature, p.top_p, p.top_k))
-    };
-    for k in ["0", "40"] {
-        let err = get(&format!(r#""top_k":{k}"#), false).unwrap_err();
-        assert!(err.starts_with("HTTP/1.1 400") && err.contains("unknown_parameter"), "{err}");
-        assert_eq!(get(&format!(r#""top_k":{k}"#), true), Ok((1.0, 1.0, 0)));
-    }
-    assert!(get(r#""top_p":0.9"#, false).unwrap_err().starts_with("HTTP/1.1 400"));
-    assert_eq!(get(r#""temperature":0.7,"top_p":0.9,"top_k":40"#, true), Ok((0.7, 1.0, 0)));
-    for wrong in [r#""top_k":-2"#, r#""top_k":1.5"#, r#""top_k":"x""#, r#""top_p":0"#, r#""top_p":1.5"#] {
-        assert!(get(wrong, true).unwrap_err().starts_with("HTTP/1.1 400"), "{wrong}");
-    }
-}
-
-#[test]
 fn unsupported_parameters_are_rejected_by_name() {
     let b = Backend::new(&[]);
     let st = new_store();
@@ -647,7 +628,7 @@ fn images_follow_their_reordered_outputs() {
     let big = format!("data:image/png;base64,{}", crate::tests::png_base64(210, 42, &vec![0u8; 42 * (1 + 3 * 210)]));
     let out = |id: &str, url: &str| parse_json(&format!(r#"{{"type":"function_call_output","call_id":"{id}","output":[{{"type":"input_image","image_url":"{url}"}}]}}"#)).unwrap();
     let call = |id: &str| parse_json(&format!(r#"{{"type":"function_call","call_id":"{id}","name":"f","arguments":"{{}}"}}"#)).unwrap();
-    let r = parse_request(parse_json(r#"{"input":"x"}"#).unwrap(), true, false).unwrap();
+    let r = parse_request(parse_json(r#"{"input":"x"}"#).unwrap(), true).unwrap();
     let spans = |items: &[JsonVal]| {
         let preparing = vision::Preparing::new(&|| false, 0);
         let c = build_conversation(items.iter().collect(), 0, &r, true, &preparing).unwrap();

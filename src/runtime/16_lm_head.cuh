@@ -862,7 +862,7 @@ __global__ void rt_cert_int8_bounds_from_yhat_kernel(
     __shared__ float              sm_cur_lb_f;
     if (tid == 0) {
         const double cur_g = dev_ordered_u64_to_f64(best_lb[m]);
-        sm_cur_lb_f = (cur_g > -1e299) ? __double2float_rd(cur_g) : -3.4e38f;
+        sm_cur_lb_f = (cur_g > -1e299) ? __double2float_rd(cur_g) : ds41::cert_p17c::kNoLowerBound;
     }
     __syncthreads();
 
@@ -918,7 +918,7 @@ __global__ void rt_cert_int8_bounds_from_yhat_kernel(
             const uint32_t hi24 = static_cast<uint32_t>(bits52 >> 28);
 
             const float hi_term = __double2float_ru((yhat + err) * inv_t);
-            const float cur_lb_f = fmaxf(sm_cur_lb_f, (my_lb > -1e299) ? __double2float_rd(my_lb) : -3.4e38f);
+            const float cur_lb_f = fmaxf(sm_cur_lb_f, (my_lb > -1e299) ? __double2float_rd(my_lb) : ds41::cert_p17c::kNoLowerBound);
             bool fast_pruned = false;
             if (hi24 < 0xFF0000u) {
                 const float u_hi = static_cast<float>(hi24 + 1u) * (1.0f / 16777216.0f);

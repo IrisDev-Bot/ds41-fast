@@ -339,7 +339,6 @@ std::vector<Row> table() {
         {"DS41_SYNC_ASYNC_CKPT", "0", kOptIn, [] { return b(ds41::sync_opt::env_sync_async_ckpt()); }},
         {"DS41_SYNC_BATCH_PREFIX_SAMPLE", "0", kOptIn, [] { return b(ds41::sync_opt::env_sync_batch_prefix_sample()); }},
         {"DS41_DECODE_BLOCKING_SYNC", "0", kOptIn, [] { return b(ds41::sync_opt::env_decode_blocking_sync()); }},
-        {"DS41_IGNORE_TOP_P", "0", kOptIn, {}, "front/src/main.rs", "std::env::var(\"DS41_IGNORE_TOP_P\").is_ok_and(|v| v.trim() == \"1\")"},
         {"DS41_JSON_SCHEMA", "0", kOptIn, {}, "front/src/json_schema.rs", "std::env::var(\"DS41_JSON_SCHEMA\").ok().as_deref() == Some(\"1\")"},
         {"DS41_MHC_SIDE_STREAM_PREFILL", "0", kOptIn, [] {
             return b(ds41::mhc_behind_ar::parse_mhc_side_stream_prefill(std::getenv("DS41_MHC_SIDE_STREAM_PREFILL"))); }},

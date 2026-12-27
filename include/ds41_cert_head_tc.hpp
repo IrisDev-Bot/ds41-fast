@@ -24,6 +24,7 @@
 
 #include "ds41_pb_cert_bv.hpp"
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -403,11 +404,19 @@ DS41_P17C_HD float f32_next_down(float x) noexcept {
 #endif
 }
 
+// Stands for "nothing is proven about this token from below". Every upper bound of certified_score_bounds_f32() is above
+// it, so it removes no token, also where the scores leave the range of FP32: that starts at a temperature of about 1e-36.
+inline constexpr float kNoLowerBound = -FLT_MAX;
+
+// For the host, as the GPU rounds: what leaves the range against the direction of rounding becomes the last number of the range.
+DS41_P17C_HD float host_up(float x, bool finite_inputs) noexcept { return finite_inputs && x < -FLT_MAX ? -FLT_MAX : f32_next_up(x); }
+DS41_P17C_HD float host_down(float x, bool finite_inputs) noexcept { return finite_inputs && x > FLT_MAX ? FLT_MAX : f32_next_down(x); }
+
 DS41_P17C_HD float f32_mul_ru(float a, float b) noexcept {
 #if defined(__CUDA_ARCH__)
     return __fmul_ru(a, b);
 #else
-    return f32_next_up(a * b);
+    return host_up(a * b, std::isfinite(a) && std::isfinite(b));
 #endif
 }
 
@@ -415,7 +424,7 @@ DS41_P17C_HD float f32_mul_rd(float a, float b) noexcept {
 #if defined(__CUDA_ARCH__)
     return __fmul_rd(a, b);
 #else
-    return f32_next_down(a * b);
+    return host_down(a * b, std::isfinite(a) && std::isfinite(b));
 #endif
 }
 
@@ -423,7 +432,7 @@ DS41_P17C_HD float f32_add_ru(float a, float b) noexcept {
 #if defined(__CUDA_ARCH__)
     return __fadd_ru(a, b);
 #else
-    return f32_next_up(a + b);
+    return host_up(a + b, std::isfinite(a) && std::isfinite(b));
 #endif
 }
 
@@ -431,7 +440,7 @@ DS41_P17C_HD float f32_add_rd(float a, float b) noexcept {
 #if defined(__CUDA_ARCH__)
     return __fadd_rd(a, b);
 #else
-    return f32_next_down(a + b);
+    return host_down(a + b, std::isfinite(a) && std::isfinite(b));
 #endif
 }
 
@@ -439,7 +448,7 @@ DS41_P17C_HD float f32_sub_rd(float a, float b) noexcept {
 #if defined(__CUDA_ARCH__)
     return __fsub_rd(a, b);
 #else
-    return f32_next_down(a - b);
+    return host_down(a - b, std::isfinite(a) && std::isfinite(b));
 #endif
 }
 
@@ -448,7 +457,7 @@ DS41_P17C_HD float d2f_ru(double x) noexcept {
     return __double2float_ru(x);
 #else
     float f = static_cast<float>(x);
-    if (std::isfinite(f) && static_cast<double>(f) < x) f = f32_next_up(f);
+    if (static_cast<double>(f) < x) f = host_up(f, true);
     return f;
 #endif
 }
@@ -458,7 +467,7 @@ DS41_P17C_HD float d2f_rd(double x) noexcept {
     return __double2float_rd(x);
 #else
     float f = static_cast<float>(x);
-    if (std::isfinite(f) && static_cast<double>(f) > x) f = f32_next_down(f);
+    if (static_cast<double>(f) > x) f = host_down(f, true);
     return f;
 #endif
 }
@@ -482,9 +491,9 @@ DS41_P17C_HD void certified_score_bounds_f32(
     float& mid_out
 ) noexcept {
     if (!std::isfinite(yf)) {
-        lb_out  = -3.4e38f;
+        lb_out  = kNoLowerBound;
         ub_out  = f32_pos_inf(); // +inf (always survives!)
-        mid_out = -3.4e38f;
+        mid_out = kNoLowerBound;
         return;
     }
     const float err_f = f32_mul_ru(bf, xn_f);
@@ -496,9 +505,9 @@ DS41_P17C_HD void certified_score_bounds_f32(
     // guaranteeing no product or partial sum in the BF16 MMA K-loop can overflow FP32.
     // Otherwise force ub_out = +inf so the exact BF16 rescore inspects and quarantines the row.
     if (!std::isfinite(err_f) || err_f >= 2.0e35f || !std::isfinite(y_hi) || !std::isfinite(y_lo)) {
-        lb_out  = -3.4e38f;
+        lb_out  = kNoLowerBound;
         ub_out  = f32_pos_inf();
-        mid_out = -3.4e38f;
+        mid_out = kNoLowerBound;
         return;
     }
     if (greedy) {
@@ -513,7 +522,7 @@ DS41_P17C_HD void certified_score_bounds_f32(
     const float ub_raw = f32_add_ru(t_hi, g_ub);
     const float lb_raw = f32_add_rd(t_lo, g_lb);
     ub_out  = std::isfinite(ub_raw) ? f32_next_up(ub_raw) : f32_pos_inf();
-    lb_out  = std::isfinite(lb_raw) ? f32_next_down(lb_raw) : -3.4e38f;
+    lb_out  = std::isfinite(lb_raw) ? f32_next_down(lb_raw) : kNoLowerBound;
     mid_out = yf * inv_t_ru + 0.5f * (g_lb + g_ub);
 }
 

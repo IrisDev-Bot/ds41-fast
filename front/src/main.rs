@@ -1568,16 +1568,6 @@ fn image_error_anthropic(err: &str) -> String {
 
 // Validate before tokenization and admission, regardless of the response transport.
 fn parse_chat_req_params(root: &JsonVal, req_id: u64) -> Result<ffi::Ds41ReqParams, String> {
-    parse_chat_req_params_with(root, req_id, ignore_top_p())
-}
-
-/// `DS41_IGNORE_TOP_P=1`: requests are served as if they had not sent `top_p` and `top_k`. For programs that always send them.
-pub(crate) fn ignore_top_p() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS41_IGNORE_TOP_P").is_ok_and(|v| v.trim() == "1"))
-}
-
-fn parse_chat_req_params_with(root: &JsonVal, req_id: u64, ignore_top_p: bool) -> Result<ffi::Ds41ReqParams, String> {
     let invalid = |key: &str, message: &str| sampling_error(key, message, "invalid_parameter");
     let number = |key: &str, default: f64| match root.get(key) {
         None | Some(JsonVal::Null) => Ok(default),
@@ -1603,14 +1593,6 @@ fn parse_chat_req_params_with(root: &JsonVal, req_id: u64, ignore_top_p: bool) -
     }
     if top_p as f32 <= 0.0 || top_p > 1.0 {
         return Err(invalid("top_p", "Expected top_p in (0, 1]"));
-    }
-    let (top_p, top_k) = if ignore_top_p { (1.0, 0) } else { (top_p, top_k) };
-    if temperature > 0.0 && (top_p < 1.0 || top_k > 0) {
-        return Err(sampling_error(
-            if top_p < 1.0 { "top_p" } else { "top_k" },
-            "Sampling with temperature > 0 requires top_p=1 and top_k=0 or -1. DS41_IGNORE_TOP_P=1 on the server ignores both",
-            "unsupported_sampling_parameter",
-        ));
     }
     let seed = match root.get("seed") {
         None | Some(JsonVal::Null) => Some(next_random_seed()),
@@ -1643,12 +1625,45 @@ fn parse_chat_req_params_with(root: &JsonVal, req_id: u64, ignore_top_p: bool) -
         request_id: req_id,
         seed,
         temperature: temperature as f32,
-        top_p: top_p as f32,
+        top_p: top_p_f32(top_p),
         top_k: top_k.max(0),
         max_tokens,
         reasoning_effort,
         thinking_mode: u8::from(reasoning_effort > 0),
     })
+}
+
+/// A `top_p` just below 1 stays below 1, so that it still counts as a filter.
+fn top_p_f32(top_p: f64) -> f32 {
+    (top_p as f32).min(if top_p < 1.0 { 1.0 - f32::EPSILON / 2.0 } else { 1.0 })
+}
+
+/// `min_p`, 0 if the request has none. `None` if it is no number in [0, 1].
+fn parse_min_p(root: &JsonVal) -> Option<f32> {
+    match root.get("min_p") {
+        None | Some(JsonVal::Null) => Some(0.0),
+        Some(v) => v.as_f64().filter(|p| (0.0..=1.0).contains(p) && (*p == 0.0 || *p as f32 > 0.0)).map(|p| p as f32 + 0.0),
+    }
+}
+
+const TOKEN_FILTER_TEXT: &str = "The loaded engine library serves top_p, top_k and min_p only at temperature 0";
+
+/// The parameter that narrows the draw, if the engine cannot do that. At temperature 0 none of them changes an answer, and
+/// min_p does not go to the engine, so that an older library still takes the request.
+fn unserved_token_filter(served: bool, params: &ffi::Ds41ReqParams, opts: &mut ffi::Ds41SubmitOpts) -> Option<&'static str> {
+    if params.temperature == 0.0 {
+        opts.min_p = 0.0;
+        return None;
+    }
+    let given = [("top_p", params.top_p < 1.0), ("top_k", params.top_k > 0), ("min_p", opts.min_p > 0.0)];
+    given.iter().find(|(_, on)| *on && !served).map(|(name, _)| *name)
+}
+
+fn check_token_filters(served: bool, params: &ffi::Ds41ReqParams, opts: &mut ffi::Ds41SubmitOpts) -> Result<(), String> {
+    match unserved_token_filter(served, params, opts) {
+        None => Ok(()),
+        Some(name) => Err(sampling_error(name, TOKEN_FILTER_TEXT, "unsupported_sampling_parameter")),
+    }
 }
 
 const SALT_REGISTRY_MAX_ENTRIES: usize = 16_384;
@@ -1717,22 +1732,20 @@ fn parse_submit_opts(root: &JsonVal) -> Result<ffi::Ds41SubmitOpts, String> {
         }
         _ => return Err(sampling_error("cache_salt", "Expected a string", "invalid_parameter")),
     };
-    Ok(ffi::Ds41SubmitOpts {
-        cache_salt_hash,
-        ignore_eos: u8::from(ignore_eos),
-        flags: 0,
-        reserved: [0u8; 6],
-    })
+    let min_p = parse_min_p(root)
+        .ok_or_else(|| sampling_error("min_p", "Expected min_p in [0, 1]", "invalid_parameter"))?;
+    Ok(ffi::Ds41SubmitOpts { cache_salt_hash, ignore_eos: u8::from(ignore_eos), min_p, ..Default::default() })
 }
 
-fn reject_unsupported_anthropic_submit_opts(root: &JsonVal) -> Result<(), String> {
+fn parse_anthropic_submit_opts(root: &JsonVal) -> Result<ffi::Ds41SubmitOpts, String> {
     if !matches!(root.get("cache_salt"), None | Some(JsonVal::Null)) {
         return Err(anthropic_invalid_error("cache_salt is not supported on /v1/messages"));
     }
     if !matches!(root.get("ignore_eos"), None | Some(JsonVal::Null)) {
         return Err(anthropic_invalid_error("ignore_eos is not supported on /v1/messages"));
     }
-    Ok(())
+    let min_p = parse_min_p(root).ok_or_else(|| anthropic_invalid_error("min_p: expected a float in [0, 1]"))?;
+    Ok(ffi::Ds41SubmitOpts { min_p, ..Default::default() })
 }
 
 fn parse_completion_req_params(root: &JsonVal, req_id: u64) -> Result<ffi::Ds41ReqParams, String> {
@@ -1800,11 +1813,12 @@ fn parse_anthropic_stop_sequences(root: &JsonVal) -> Result<Vec<String>, String>
     }
 }
 
-fn parse_anthropic_req_params(root: &JsonVal, req_id: u64) -> Result<ffi::Ds41ReqParams, String> {
-    parse_anthropic_req_params_with(root, req_id, ignore_top_p())
-}
-
-fn parse_anthropic_req_params_with(root: &JsonVal, req_id: u64, ignore_top_p: bool) -> Result<ffi::Ds41ReqParams, String> {
+fn parse_anthropic_req_params(
+    root: &JsonVal,
+    req_id: u64,
+    token_filters: bool,
+    opts: &mut ffi::Ds41SubmitOpts,
+) -> Result<ffi::Ds41ReqParams, String> {
     let number = |key: &str, default: f64| match root.get(key) {
         None | Some(JsonVal::Null) => Ok(default),
         Some(v) => v.as_f64().filter(|x| x.is_finite())
@@ -1829,8 +1843,7 @@ fn parse_anthropic_req_params_with(root: &JsonVal, req_id: u64, ignore_top_p: bo
     };
     let top_p = number("top_p", 1.0)?;
     let top_k = integer("top_k", 0, -1, i32::MAX)?;
-    let default_temp = if !ignore_top_p && (top_p < 1.0 || top_k > 0) { 0.0 } else { 1.0 };
-    let temperature = number("temperature", default_temp)?;
+    let temperature = number("temperature", 1.0)?;
     if temperature < 0.0 || !(temperature as f32).is_finite()
         || (temperature > 0.0 && temperature as f32 == 0.0)
     {
@@ -1839,12 +1852,6 @@ fn parse_anthropic_req_params_with(root: &JsonVal, req_id: u64, ignore_top_p: bo
     if top_p as f32 <= 0.0 || top_p > 1.0 {
         return Err(anthropic_invalid_error("top_p: expected a float in (0, 1]"));
     }
-    let (top_p, top_k) = if ignore_top_p { (1.0, 0) } else { (top_p, top_k) };
-    if temperature > 0.0 && (top_p < 1.0 || top_k > 0) {
-        return Err(anthropic_invalid_error(
-            "Sampling with temperature > 0 requires top_p=1 and top_k=0 or -1. DS41_IGNORE_TOP_P=1 on the server ignores both",
-        ));
-    }
     let seed = match root.get("seed") {
         None | Some(JsonVal::Null) => Some(next_random_seed()),
         Some(JsonVal::Num(n)) => parse_seed(n),
@@ -1852,16 +1859,20 @@ fn parse_anthropic_req_params_with(root: &JsonVal, req_id: u64, ignore_top_p: bo
     }
     .ok_or_else(|| anthropic_invalid_error("seed: expected a signed or unsigned 64-bit integer"))?;
     let (thinking_on, effort) = anthropic_thinking_config(root);
-    Ok(ffi::Ds41ReqParams {
+    let params = ffi::Ds41ReqParams {
         request_id: req_id,
         seed,
         temperature: temperature as f32,
-        top_p: top_p as f32,
+        top_p: top_p_f32(top_p),
         top_k: top_k.max(0),
         max_tokens,
         reasoning_effort: effort as i32,
         thinking_mode: u8::from(thinking_on),
-    })
+    };
+    match unserved_token_filter(token_filters, &params, opts) {
+        None => Ok(params),
+        Some(name) => Err(anthropic_invalid_error(&format!("{name}: {TOKEN_FILTER_TEXT}"))),
+    }
 }
 
 #[cfg(test)]
@@ -2474,6 +2485,7 @@ struct EngineDriver {
     // DS41_VISION_ASYNC=1: images are encoded by jobs between steps, never inside a submit.
     vision_async: bool,
     grammar_enabled: bool,
+    token_filters: bool,
     max_slots: u32,
     kv_pool_tokens: u32,
     profile: bool,
@@ -2514,6 +2526,7 @@ impl EngineDriver {
         let vision_enabled = (info.capabilities & ffi::DS41_CAP_VISION_PACK_1214) != 0;
         let vision_async = engine.supports_vision_async();
         let grammar_enabled = engine.supports_grammar_mask();
+        let token_filters = engine.supports_token_filters();
         let initial_metrics = engine.metrics();
         let inbox = Arc::new(DriverQueue::default());
         let cached_metrics = Arc::new(Mutex::new(initial_metrics));
@@ -2551,6 +2564,7 @@ impl EngineDriver {
             vision_enabled,
             vision_async,
             grammar_enabled,
+            token_filters,
             max_slots: info.max_slots,
             kv_pool_tokens: info.kv_pool_tokens,
             profile: env_u32("DS41_PROFILE_STEP", 0) != 0,
@@ -3892,6 +3906,9 @@ trait EngineBackend {
     fn grammar_enabled(&self) -> bool {
         false
     }
+    fn token_filters(&self) -> bool {
+        false
+    }
     fn submit_request<'a>(
         &'a self,
         params: &ffi::Ds41ReqParams,
@@ -4038,6 +4055,10 @@ impl EngineBackend for EngineDriver {
 
     fn grammar_enabled(&self) -> bool {
         self.grammar_enabled
+    }
+
+    fn token_filters(&self) -> bool {
+        self.token_filters
     }
 
     fn submit_request<'a>(
@@ -4288,6 +4309,10 @@ impl EngineBackend for ffi::LoadedEngine {
 
     fn grammar_enabled(&self) -> bool {
         self.supports_grammar_mask()
+    }
+
+    fn token_filters(&self) -> bool {
+        self.supports_token_filters()
     }
 
     fn submit_request<'a>(
@@ -5354,7 +5379,7 @@ fn submit_error_openai(rc: i32, params: &ffi::Ds41ReqParams, prompt_len: usize) 
     if rc == ffi::DS41_ERR_INVALID_ARG {
         return http_json_error(
             "400 Bad Request",
-            "{\"error\":\"invalid request parameters (check prompt_len + max_tokens <= max_model_len, temperature >= 0, top_p in (0,1], top_k >= 0)\"}",
+            "{\"error\":\"invalid request parameters (check prompt_len + max_tokens <= max_model_len, temperature >= 0, top_p in (0,1], top_k >= 0, min_p in [0,1])\"}",
         );
     }
     if let Some(text) = vision::never_fit_text(rc) {
@@ -5430,6 +5455,8 @@ fn build_grammar_mask(
 fn prepare_chat_with_vision_and_schema(
     root: &JsonVal,
     vision_enabled: bool,
+    token_filters: bool,
+    opts: &mut ffi::Ds41SubmitOpts,
     disconnected: &dyn Fn() -> bool,
 ) -> Result<
     (
@@ -5442,6 +5469,7 @@ fn prepare_chat_with_vision_and_schema(
 > {
     let req_id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
     let mut params = parse_chat_req_params(root, req_id)?;
+    check_token_filters(token_filters, &params, opts)?;
     let compiled_schema = if json_schema::env_json_schema_enabled() {
         match root.get("response_format").filter(|v| !matches!(v, JsonVal::Null)) {
             Some(rf) => json_schema::compile_chat_response_format(rf)
@@ -5524,7 +5552,7 @@ fn prepare_chat_with_vision(
     root: &JsonVal,
     vision_enabled: bool,
 ) -> Result<(ffi::Ds41ReqParams, encoding1214::EncodedPrompt, Vec<vision::PreparedImage>), String> {
-    let (p, e, i, _) = prepare_chat_with_vision_and_schema(root, vision_enabled, &|| false)?;
+    let (p, e, i, _) = prepare_chat_with_vision_and_schema(root, vision_enabled, false, &mut Default::default(), &|| false)?;
     Ok((p, e, i))
 }
 
@@ -5633,7 +5661,7 @@ fn handle_parsed_chat<B: EngineBackend>(
     };
     opts.flags = resolved_model.glp_flag;
     let (mut params, encoded, mut images, compiled_schema) =
-        match prepare_chat_with_vision_and_schema(&root, backend.vision_enabled(), disconnected) {
+        match prepare_chat_with_vision_and_schema(&root, backend.vision_enabled(), backend.token_filters(), &mut opts, disconnected) {
             Ok(chat) => chat,
             Err(response) => return response,
         };
@@ -5747,7 +5775,7 @@ fn submit_error_anthropic(submit_rc: i32) -> String {
         return anthropic_invalid_error(&text);
     }
     if submit_rc == ffi::DS41_ERR_INVALID_ARG {
-        let msg = r#"{"type":"error","error":{"type":"invalid_request_error","message":"invalid request or unsupported top_p/top_k with temperature > 0"}}"#;
+        let msg = r#"{"type":"error","error":{"type":"invalid_request_error","message":"invalid request parameters"}}"#;
         return http_json_error("400 Bad Request", msg);
     }
     if submit_rc == ffi::DS41_ERR_ADMISSION || submit_rc == ffi::DS41_ERR_OOM_FLOOR {
@@ -5841,11 +5869,13 @@ fn handle_parsed_anthropic_messages<B: EngineBackend>(
         Ok(s) => s,
         Err(resp) => return resp,
     };
-    if let Err(resp) = reject_unsupported_anthropic_submit_opts(&root) {
-        return resp;
-    }
+    let mut submit_opts = match parse_anthropic_submit_opts(&root) {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
+    submit_opts.flags = resolved_model.glp_flag;
     let req_id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
-    let mut params = match parse_anthropic_req_params(&root, req_id) {
+    let mut params = match parse_anthropic_req_params(&root, req_id, backend.token_filters(), &mut submit_opts) {
         Ok(p) => p,
         Err(resp) => return resp,
     };
@@ -5886,10 +5916,6 @@ fn handle_parsed_anthropic_messages<B: EngineBackend>(
     if (params.max_tokens as usize) > remaining {
         params.max_tokens = remaining.min(MAX_TOKENS_CAP as usize) as i32;
     }
-    let submit_opts = ffi::Ds41SubmitOpts {
-        flags: resolved_model.glp_flag,
-        ..Default::default()
-    };
     let submit_res = backend
         .submit_request_full_cancellable(
             &params,
@@ -6269,7 +6295,7 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
     opts.flags = resolved_model.glp_flag;
     let model_esc = json_escape(&resolved_model.model_id);
     let (mut params, encoded, mut images, compiled_schema) =
-        match prepare_chat_with_vision_and_schema(&root, backend.vision_enabled(), disconnected) {
+        match prepare_chat_with_vision_and_schema(&root, backend.vision_enabled(), backend.token_filters(), &mut opts, disconnected) {
             Ok(chat) => chat,
             Err(response) => {
                 let _ = tcp.write_all(response.as_bytes());
@@ -6608,12 +6634,16 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
             return;
         }
     };
-    if let Err(resp) = reject_unsupported_anthropic_submit_opts(&root) {
-        let _ = tcp.write_all(resp.as_bytes());
-        return;
-    }
+    let mut submit_opts = match parse_anthropic_submit_opts(&root) {
+        Ok(o) => o,
+        Err(resp) => {
+            let _ = tcp.write_all(resp.as_bytes());
+            return;
+        }
+    };
+    submit_opts.flags = resolved_model.glp_flag;
     let req_id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
-    let mut params = match parse_anthropic_req_params(&root, req_id) {
+    let mut params = match parse_anthropic_req_params(&root, req_id, backend.token_filters(), &mut submit_opts) {
         Ok(p) => p,
         Err(resp) => {
             let _ = tcp.write_all(resp.as_bytes());
@@ -6675,10 +6705,6 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
 
     let submitted = trace_start.map(|_| Instant::now());
     let mut first_step = None;
-    let submit_opts = ffi::Ds41SubmitOpts {
-        flags: resolved_model.glp_flag,
-        ..Default::default()
-    };
     let submit_res = backend
         .submit_request_full_cancellable(
             &params,
@@ -7649,7 +7675,7 @@ fn serve_parsed_openai_completions_live<B: EngineBackend>(
             tokenizer,
             req_id,
             &resolved_model.model_id,
-            opts,
+            ffi::Ds41SubmitOpts { min_p: 0.0, ..opts }, // nothing is drawn here
             prompt_ids,
             echo,
             prompt_logprobs_req,
@@ -7673,7 +7699,9 @@ fn serve_parsed_openai_completions_live<B: EngineBackend>(
         return;
     }
 
-    let mut params = match parse_completion_req_params(&root, req_id) {
+    let mut params = match parse_completion_req_params(&root, req_id)
+        .and_then(|p| check_token_filters(backend.token_filters(), &p, &mut opts).map(|()| p))
+    {
         Ok(p) => p,
         Err(resp) => {
             let _ = tcp.write_all(resp.as_bytes());
@@ -10313,52 +10341,19 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     }
 
     #[test]
-    fn ignore_top_p_serves_requests_as_if_they_had_not_sent_it() {
-        let get = |json: &str, ignore| {
-            let mut body = parse_json(json).unwrap();
-            let chat = parse_chat_req_params_with(&body, 7, ignore);
-            if let JsonVal::Obj(members) = &mut body {
-                members.push(("max_tokens".into(), parse_json("64").unwrap()));
-            }
-            [chat, parse_anthropic_req_params_with(&body, 7, ignore)]
-                .map(|p| p.map(|p| (p.temperature, p.top_p, p.top_k)).map_err(|e| e.split("\r\n").next().unwrap().to_owned()))
-        };
-        let (bad, same) = (Err("HTTP/1.1 400 Bad Request".to_owned()), |v| [Ok(v), Ok(v)]);
-        for filter in [r#""top_p":0.9"#, r#""top_k":40"#, r#""top_p":0.95,"top_k":20"#] {
-            let warm = format!(r#"{{"temperature":0.7,{filter}}}"#);
-            assert_eq!(get(&warm, false), [bad.clone(), bad.clone()], "{warm}");
-            assert_eq!(get(&warm, true), same((0.7, 1.0, 0)), "{warm}");
-            assert_eq!(get(&format!(r#"{{"temperature":0,{filter}}}"#), true), same((0.0, 1.0, 0)));
-            // No temperature: the default of an endpoint without filters, and not greedy.
-            assert_eq!(get(&format!("{{{filter}}}"), true), same((1.0, 1.0, 0)));
-        }
-        for ignore in [false, true] {
-            assert_eq!(get(r#"{"temperature":0.7}"#, ignore), same((0.7, 1.0, 0)));
-            for wrong in [r#"{"top_p":0}"#, r#"{"top_p":1.5}"#, r#"{"top_p":"x"}"#, r#"{"top_k":-2}"#] {
-                assert_eq!(get(wrong, ignore), [bad.clone(), bad.clone()], "{wrong}");
-            }
-        }
-    }
-
-    #[test]
-    fn test_pass5c_top_p_top_k_rejection_and_prometheus_metrics() {
+    fn test_pass5c_top_p_top_k_and_prometheus_metrics() {
         let lib = default_lib_path();
         let eng = ffi::LoadedEngine::load(lib, 16).expect("load mock lib");
 
-        // 1. T > 0 with top_p < 1.0 must fail closed with 400 Bad Request (NOT 503!)
-        let bad_top_p = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\r\n\
-            {\"model\":\"deepseek-v4.1-flash-1214\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"max_tokens\":4,\"temperature\":0.7,\"top_p\":0.9}";
-        let r_tp = handle_http(&eng, bad_top_p);
-        assert!(r_tp.starts_with("HTTP/1.1 400 Bad Request"), "expected 400 for top_p<1 at T>0, got: {r_tp}");
-        assert!(r_tp.contains("top_p"), "missing top_p error explanation: {r_tp}");
+        // 1. top_p, top_k and min_p at T > 0
+        for fields in [r#""temperature":0.7,"top_p":0.9"#, r#""temperature":1.0,"top_k":40"#, r#""min_p":0.05"#] {
+            let req = format!("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n\
+                {{\"messages\":[{{\"role\":\"user\",\"content\":\"Hi\"}}],\"max_tokens\":4,{fields}}}");
+            let response = handle_http(&eng, &req);
+            assert!(response.starts_with("HTTP/1.1 200 OK"), "{fields}: {response}");
+        }
 
-        // 2. T > 0 with top_k > 0 must fail closed with 400 Bad Request
-        let bad_top_k = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\r\n\
-            {\"model\":\"deepseek-v4.1-flash-1214\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"max_tokens\":4,\"temperature\":1.0,\"top_p\":1.0,\"top_k\":40}";
-        let r_tk = handle_http(&eng, bad_top_k);
-        assert!(r_tk.starts_with("HTTP/1.1 400 Bad Request"), "expected 400 for top_k>0 at T>0, got: {r_tk}");
-
-        // 3. Speedbench contracts: T=0 and (T=1.0, top_p=1.0, top_k=0) MUST succeed with 200 OK
+        // 2. Speedbench contracts: T=0 and (T=1.0, top_p=1.0, top_k=0) MUST succeed with 200 OK
         let ok_t0 = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\r\n\
             {\"model\":\"deepseek-v4.1-flash-1214\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"max_tokens\":2,\"temperature\":0.0,\"top_p\":0.95}";
         assert!(handle_http(&eng, ok_t0).starts_with("HTTP/1.1 200 OK"));
@@ -10367,7 +10362,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             {\"model\":\"deepseek-v4.1-flash-1214\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"max_tokens\":2,\"temperature\":1.0,\"top_p\":1.0}";
         assert!(handle_http(&eng, ok_t1).starts_with("HTTP/1.1 200 OK"));
 
-        // 4. Prometheus metrics accurately separate accepted_tokens_total (drafts only) from emitted_tokens_total
+        // 3. Prometheus metrics accurately separate accepted_tokens_total (drafts only) from emitted_tokens_total
         let sample_m = ffi::Ds41Metrics {
             steps_total: 10,
             draft_tokens_total: 50,
@@ -10402,7 +10397,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             String::from_utf8(out).unwrap()
         };
         for fields in [
-            r#""top_p":0.95"#, r#""top_k":5"#, r#""top_k":-2"#, r#""top_k":0.5"#,
+            r#""min_p":1.5"#, r#""min_p":-0.1"#, r#""min_p":"0""#, r#""top_k":-2"#, r#""top_k":0.5"#,
             r#""top_p":0"#, r#""top_p":1.1"#, r#""temperature":-1"#, r#""temperature":1e100"#,
             r#""temperature":"0""#, r#""max_tokens":0"#, r#""max_completion_tokens":-1"#,
             r#""reasoning_effort":101"#, r#""seed":18446744073709551616"#, r#""seed":1.5"#,
@@ -10412,7 +10407,6 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             assert_eq!(request(true, fields), response);
         }
         assert_eq!(driver.metrics().emitted_tokens_total, 0);
-        assert!(request(true, r#""top_k":1"#).contains("unsupported_sampling_parameter"));
         let params = parse_chat_req_params(&parse_json(
             r#"{"seed":18446744073709551615,"top_k":-1}"#,
         ).unwrap(), 1).unwrap();
@@ -10433,6 +10427,90 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         let live = request(true, fields);
         assert!(live.contains(&format!(r#""reasoning_content":"{}""#, json_escape(reasoning))));
         assert!(!live.contains(r#""content":"#));
+    }
+
+    /// Serves top_p, top_k and min_p or not, and keeps what each request sent to the engine.
+    struct NarrowBackend {
+        served: bool,
+        seen: Mutex<Vec<(f32, f32, i32, f32)>>, // temperature, top_p, top_k, min_p
+    }
+
+    impl EngineBackend for NarrowBackend {
+        fn max_model_len(&self) -> usize {
+            4096
+        }
+        fn token_filters(&self) -> bool {
+            self.served
+        }
+        fn submit_request<'a>(&'a self, params: &ffi::Ds41ReqParams, prompt_ids: Vec<i32>) -> Result<StepRecv<'a>, i32> {
+            self.submit_request_ex(params, prompt_ids, Default::default())
+        }
+        fn submit_request_ex<'a>(
+            &'a self,
+            p: &ffi::Ds41ReqParams,
+            _prompt_ids: Vec<i32>,
+            opts: ffi::Ds41SubmitOpts,
+        ) -> Result<StepRecv<'a>, i32> {
+            self.seen.lock().unwrap().push((p.temperature, p.top_p, p.top_k, opts.min_p));
+            let (tx, rx) = mpsc::sync_channel(1);
+            let end = ffi::Ds41StepToken { request_id: 1, token_id: EOS_TOKEN_ID, is_finished: 1, finish_reason: 1, from_sam: 0, reserved: 0 };
+            tx.send(Ok(StepBatch::Wide(vec![end]))).unwrap();
+            Ok(StepRecv::Scripted { rx, finished: false, prefix: None })
+        }
+        fn metrics_snapshot(&self) -> ffi::Ds41Metrics {
+            ffi::Ds41Metrics::default()
+        }
+    }
+
+    #[test]
+    fn top_p_top_k_and_min_p_reach_the_engine_or_are_refused_by_name() {
+        let tok = default_fallback_tokenizer();
+        let send = |b: &NarrowBackend, path: &str, stream: bool, fields: &str| {
+            let prompt = if path == "/v1/completions" { r#""prompt":"Hi""# } else { r#""messages":[{"role":"user","content":"Hi"}]"# };
+            let req = http_post(path, &format!(r#"{{{prompt},"max_tokens":4,"stream":{stream}{fields}}}"#));
+            let mut out = Vec::new();
+            let live = stream && (try_serve_openai_chat_live(b, tok, &req, &mut out, &|| false)
+                || try_serve_anthropic_messages_live(b, tok, &req, &mut out, &|| false));
+            let text = if live { String::from_utf8(out).unwrap() } else { handle_http_with_backend(b, tok, false, &req, &|| false) };
+            (text, b.seen.lock().unwrap().pop())
+        };
+        for path in ["/v1/chat/completions", "/v1/completions", "/v1/messages"] {
+            for stream in [false, true] {
+                for (fields, name, want) in [
+                    ("", "", (1.0, 1.0, 0, 0.0)),
+                    (r#","top_p":1,"top_k":-1,"min_p":0"#, "", (1.0, 1.0, 0, 0.0)),
+                    (r#","top_p":null,"top_k":null,"min_p":null"#, "", (1.0, 1.0, 0, 0.0)),
+                    (r#","min_p":-0.0"#, "", (1.0, 1.0, 0, 0.0)),
+                    // Nothing changes at temperature 0, so every library takes it.
+                    (r#","temperature":0,"top_p":0.9,"top_k":20,"min_p":0.1"#, "", (0.0, 0.9, 20, 0.0)),
+                    (r#","top_p":0.9"#, "top_p", (1.0, 0.9, 0, 0.0)),
+                    (r#","top_p":0.9999999999"#, "top_p", (1.0, 0.99999994, 0, 0.0)),
+                    (r#","top_k":20"#, "top_k", (1.0, 1.0, 20, 0.0)),
+                    (r#","min_p":0.1"#, "min_p", (1.0, 1.0, 0, 0.1)),
+                    (r#","temperature":0.6,"top_p":0.95,"top_k":20,"min_p":1"#, "top_p", (0.6, 0.95, 20, 1.0)),
+                ] {
+                    for served in [true, false] {
+                        let b = NarrowBackend { served, seen: Mutex::default() };
+                        let (text, seen) = send(&b, path, stream, fields);
+                        let case = format!("{path} stream={stream} served={served} {fields}: {text}");
+                        if served || name.is_empty() {
+                            assert!(text.starts_with("HTTP/1.1 200 OK"), "{case}");
+                            assert_eq!(seen, Some(want), "{case}");
+                            assert!(seen.unwrap().3.is_sign_positive(), "{case}");
+                        } else {
+                            assert!(text.starts_with("HTTP/1.1 400 Bad Request") && text.contains(name), "{case}");
+                            assert!(text.contains(TOKEN_FILTER_TEXT) && text.contains("invalid_request_error"), "{case}");
+                            assert_eq!(seen, None, "{case}");
+                        }
+                    }
+                }
+                for bad in ["-0.1", "1.01", "\"0.1\"", "true", "[]", "1e-60"] {
+                    let b = NarrowBackend { served: true, seen: Mutex::default() };
+                    let (text, seen) = send(&b, path, stream, &format!(r#","min_p":{bad}"#));
+                    assert!(text.starts_with("HTTP/1.1 400 Bad Request") && text.contains("min_p") && seen.is_none(), "{path} {bad}: {text}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -11550,7 +11628,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             r#"{"max_tokens":131072,"temperature":0.0,"top_p":0.95,"top_k":40,"messages":[{"role":"user","content":"hi"}]}"#,
         )
         .unwrap();
-        let p_large = parse_anthropic_req_params(&ok_large, 501).unwrap();
+        let p_large = parse_anthropic_req_params(&ok_large, 501, true, &mut Default::default()).unwrap();
         assert_eq!(p_large.max_tokens, 131072);
         assert_eq!(p_large.top_k, 40);
 
@@ -11563,12 +11641,10 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             r#"{"top_p":0}"#,
             r#"{"top_p":1.1}"#,
             r#"{"top_k":-2}"#,
-            r#"{"temperature":0.7,"top_p":0.9}"#,
-            r#"{"temperature":0.7,"top_k":10}"#,
             r#"{"seed":1.5}"#,
         ] {
             let root = parse_json(bad).unwrap();
-            let err = parse_anthropic_req_params(&root, 502).err().unwrap();
+            let err = parse_anthropic_req_params(&root, 502, true, &mut Default::default()).err().unwrap();
             assert!(err.starts_with("HTTP/1.1 400 Bad Request"), "{bad}: {err}");
             assert!(err.contains("invalid_request_error"), "{bad}: {err}");
         }
@@ -11583,7 +11659,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         let e_oom = submit_error_anthropic(ffi::DS41_ERR_OOM_FLOOR);
         assert!(e_oom.starts_with("HTTP/1.1 529 Overloaded"), "{e_oom}");
         // Memory for more context can be there a moment later, so the client reads that it should try again.
-        let e_chat = submit_error_openai(ffi::DS41_ERR_OOM_FLOOR, &parse_anthropic_req_params(&parse_json("{}").unwrap(), 503).unwrap(), 1);
+        let e_chat = submit_error_openai(ffi::DS41_ERR_OOM_FLOOR, &parse_anthropic_req_params(&parse_json("{}").unwrap(), 503, true, &mut Default::default()).unwrap(), 1);
         assert!(e_chat.starts_with("HTTP/1.1 503 Service Unavailable"), "{e_chat}");
         assert!(e_oom.contains("try again in a minute") && e_chat.contains("try again in a minute"), "{e_oom} {e_chat}");
         assert!(!e_adm.contains("try again"), "{e_adm}");
@@ -11761,10 +11837,10 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         assert_eq!(big_oai.max_tokens, 131072);
         let big_comp = parse_chat_req_params(&parse_json(r#"{"max_completion_tokens":200000}"#).unwrap(), 602).unwrap();
         assert_eq!(big_comp.max_tokens, 131072);
-        let big_anth = parse_anthropic_req_params(&parse_json(r#"{"max_tokens":200000}"#).unwrap(), 603).unwrap();
+        let big_anth = parse_anthropic_req_params(&parse_json(r#"{"max_tokens":200000}"#).unwrap(), 603, true, &mut Default::default()).unwrap();
         assert_eq!(big_anth.max_tokens, 131072);
         assert!(parse_chat_req_params(&parse_json(r#"{"max_tokens":0}"#).unwrap(), 604).is_err());
-        assert!(parse_anthropic_req_params(&parse_json(r#"{"max_tokens":"64000"}"#).unwrap(), 605).is_err());
+        assert!(parse_anthropic_req_params(&parse_json(r#"{"max_tokens":"64000"}"#).unwrap(), 605, true, &mut Default::default()).is_err());
         // Clamp to remaining context when max_model_len is tight
         let tiny_cfg = ffi::EngineLoadConfig { max_model_len: 32, ..Default::default() };
         let tiny_eng = ffi::LoadedEngine::load_with_cfg(default_lib_path(), &tiny_cfg).unwrap();
@@ -13099,7 +13175,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         cache.admit(cache.source_id(&raw), vision_cache::Grid { n_vit_h: 39, n_vit_w: 39, n_llm_h: 13, n_llm_w: 13, span_tokens: 184 }, None);
         assert_eq!((run(3, Some(&mut encode), [2, 0, 0], "j"), jobs.take()), (gone, 1));
         let Err(vision::SubmitResolveError::Engine(rc)) = gone else { panic!("{gone:?}") };
-        let chat = submit_error_openai(rc, &parse_anthropic_req_params(&parse_json("{}").unwrap(), 503).unwrap(), 1);
+        let chat = submit_error_openai(rc, &parse_anthropic_req_params(&parse_json("{}").unwrap(), 503, true, &mut Default::default()).unwrap(), 1);
         assert!(chat.starts_with("HTTP/1.1 503 Service Unavailable") && chat.contains("try again in a minute"), "{chat}");
         let messages = submit_error_anthropic(rc);
         assert!(messages.starts_with("HTTP/1.1 529 Overloaded") && messages.contains("try again in a minute"), "{messages}");
@@ -14484,7 +14560,7 @@ sys.stdout.buffer.write(out.tobytes())
     fn test_v072_anthropic_defaults_effort_and_stop_sequences() {
         // 1. Anthropic missing max_tokens defaults to 8192 and temperature defaults to 1.0
         let minimal = parse_json(r#"{"messages":[{"role":"user","content":"Hi"}]}"#).unwrap();
-        let params = parse_anthropic_req_params(&minimal, 701).unwrap();
+        let params = parse_anthropic_req_params(&minimal, 701, true, &mut Default::default()).unwrap();
         assert_eq!(params.max_tokens, 8192);
         assert_eq!(params.temperature, 1.0);
 
@@ -14692,10 +14768,10 @@ sys.stdout.buffer.write(out.tobytes())
             }
         }
 
-        // 4. Anthropic top_p/top_k without explicit temperature defaults to 0.0 (greedy).
+        // 4. The Anthropic default temperature is 1, also with top_p.
         let anth_top_p = parse_json(r#"{"top_p":0.95,"messages":[{"role":"user","content":"Hi"}]}"#).unwrap();
-        let p_tp = parse_anthropic_req_params(&anth_top_p, 801).unwrap();
-        assert_eq!(p_tp.temperature, 0.0);
+        let p_tp = parse_anthropic_req_params(&anth_top_p, 801, true, &mut Default::default()).unwrap();
+        assert_eq!(p_tp.temperature, 1.0);
         assert_eq!(p_tp.top_p, 0.95);
         assert_eq!(p_tp.max_tokens, 8192);
 
@@ -16433,16 +16509,22 @@ sys.stdout.buffer.write(out.tobytes())
             cache_salt_hash: 0,
             ignore_eos: 0,
             flags: 0,
-            reserved: [1, 0, 0, 0, 0, 0],
+            reserved: [1, 0],
+            min_p: 0.0,
         };
         assert_eq!(eng.submit_ex(&p, &[10, 20], &bad_reserved).err(), Some(ffi::DS41_ERR_INVALID_ARG));
         let bad_ignore = ffi::Ds41SubmitOpts {
             cache_salt_hash: 0,
             ignore_eos: 2,
             flags: 0,
-            reserved: [0; 6],
+            reserved: [0; 2],
+            min_p: 0.0,
         };
         assert_eq!(eng.submit_ex(&p, &[10, 20], &bad_ignore).err(), Some(ffi::DS41_ERR_INVALID_ARG));
+        for min_p in [-0.1, 1.1, f32::NAN] {
+            let bad_min_p = ffi::Ds41SubmitOpts { min_p, ..Default::default() };
+            assert_eq!(eng.submit_ex(&p, &[10, 20], &bad_min_p).err(), Some(ffi::DS41_ERR_INVALID_ARG));
+        }
         assert_eq!(eng.prompt_logprobs(&[], true).err(), Some(ffi::DS41_ERR_INVALID_ARG));
         assert_eq!(eng.prompt_logprobs(&[10, -1], true).err(), Some(ffi::DS41_ERR_INVALID_ARG));
         assert_eq!(eng.prompt_logprobs(&[10, VOCAB_SIZE], true).err(), Some(ffi::DS41_ERR_INVALID_ARG));
@@ -16660,6 +16742,7 @@ sys.stdout.buffer.write(out.tobytes())
     fn chat_completions_json_schema_e2e_chat_think_stream_and_400_errors() {
         let eng = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 4).unwrap());
         assert!(eng.supports_grammar_mask(), "mock engine must advertise DS41_CAP_GRAMMAR_MASK");
+        assert!(eng.supports_token_filters());
         let driver = EngineDriver::new(Arc::clone(&eng));
         let tok = tokenizer1214::BpeTokenizer1214::builtin_fallback();
 
@@ -16874,7 +16957,7 @@ sys.stdout.buffer.write(out.tobytes())
         )
         .unwrap();
         let (_params, encoded, _imgs, compiled) =
-            prepare_chat_with_vision_and_schema(&req_override, false, &|| false).expect("parse should succeed");
+            prepare_chat_with_vision_and_schema(&req_override, false, false, &mut Default::default(), &|| false).expect("parse should succeed");
         let schema = compiled.expect("compiled schema present");
         let prompt_text = &encoded.text;
         assert!(

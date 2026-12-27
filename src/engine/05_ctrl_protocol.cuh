@@ -46,7 +46,7 @@ enum StepCmdOp : uint32_t {
     CMD_KV_VMM_SYNC              = 21, // DS41_KV_VMM: lockstep slab map (with cross-rank vote) or cold-slab unmap
     CMD_SAMPLE_FROM_HIDDEN_BATCH = 22, // A8 (DS41_SYNC_BATCH_PREFIX_SAMPLE=1): batched exact-prefix hit sampling
     CMD_PROMPT_LOGPROBS          = 23, // Exact chunked distributed FP64 prompt logprobs from last forward hidden states
-    CMD_GRAMMAR_MASK             = 24, // count = rows whose token a JSON schema refused, flags = words per mask: draw them again
+    CMD_GRAMMAR_MASK             = 24, // count = rows whose token a JSON schema refused, flags = words per mask: draw them again. flags = 0: bring their logits to rank 0
     CMD_VISION_ENCODE            = 25, // DS41_VISION_TP: lockstep 4-rank TP4 ViT + 3x3 aligner image encoding
     CMD_VISION_ENCODE_DP         = 26, // DS41_VISION_DP: each rank encodes whole images of one request (2 to 4 ranks)
 };

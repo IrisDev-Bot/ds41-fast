@@ -416,14 +416,16 @@ struct ds41_engine_t {
         std::vector<int32_t> win_rows;
         std::vector<int32_t> win_pos;
         std::vector<ds41_step_token_t> step_produced;
-        std::vector<ds41::grammar::SampledPath<ds41::runtime::TokenSampleOutput>> grammar_paths; // requests with a JSON schema
-        std::vector<int32_t> grammar_drafts;
+        std::vector<ds41::grammar::SampledPath<ds41::runtime::TokenSampleOutput>> grammar_paths; // requests with a JSON schema only
+        std::vector<ds41::grammar::SampledPath<ds41::runtime::TokenSampleOutput>> filter_paths;  // with top_p, top_k or min_p
+        std::vector<int32_t> checked_drafts;
         ds41::grammar::MaskedRedraw<ds41::runtime::TokenSampleOutput> grammar_redraw;
-        int    redrawn   = 0;   // of the last redraw_refused_locked(): rows, and the time for their masks and draws
+        ds41::grammar::FilteredRedraw<ds41::runtime::TokenSampleOutput> filter_redraw;
+        int    redrawn   = 0;   // of the last check_tokens_locked(): rows, and the time for their masks and draws
         double redraw_ms = 0.0;
         std::vector<ds41::grammar::MaskedRow> test_rows; // DS41_REDRAW_TEST: rows of the pass
         std::vector<const ds41::runtime::TokenSampleOutput*> test_want; // and what it drew, nullptr where another way verifies
-        uint64_t test_equal = 0u;
+        uint64_t test_equal = 0u, test_apart = 0u; // rows equal to those of the pass, and rows for which the pass draws no token (every request in exact block verify)
 
         void reserve_for(size_t max_slots, size_t max_rows) {
             const size_t s = std::max<size_t>(max_slots, 32u);
@@ -451,6 +453,9 @@ struct ds41_engine_t {
             win_rows.reserve(r);
             win_pos.reserve(r);
             step_produced.reserve(r);
+            grammar_paths.reserve(s);
+            filter_paths.reserve(s);
+            checked_drafts.reserve(r);
         }
     };
     DecodeHostScratch decode_scratch;

@@ -325,7 +325,7 @@ void p17c_cert_int8_m16_fused_pass1_kernel(
                 sm_seed[r], sm_pos[r], static_cast<uint32_t>(vocab_offset + c));
             gumbel_bounds_from_bits52(b52, glb, gub);
         }
-        float lb_f = -3.4e38f, ub_f = CUDART_INF_F, mid_f = -3.4e38f;
+        float lb_f = kNoLowerBound, ub_f = CUDART_INF_F, mid_f = kNoLowerBound;
         certified_score_bounds_f32(
             yf, bd, sm_xn[r], gr, sm_inv_t_rd[r], sm_inv_t_ru[r], glb, gub, lb_f, ub_f, mid_f);
         coarse_ub_f32[static_cast<size_t>(r) * V_local + c] = ub_f;
@@ -338,7 +338,7 @@ void p17c_cert_int8_m16_fused_pass1_kernel(
         }
     };
 
-    float lb_r0 = -3.4e38f, lb_r1 = -3.4e38f;
+    float lb_r0 = kNoLowerBound, lb_r1 = kNoLowerBound;
     unsigned long long sv_r0 = 0ULL, sv_r1 = 0ULL;
     eval_entry(g,     c0, d0, sc0, bd0, lb_r0, sv_r0);
     eval_entry(g,     c1, d1, sc1, bd1, lb_r0, sv_r0);
@@ -577,7 +577,7 @@ void p17c_cert_int8_m32_fused_pass1_kernel(
                 sm_seed[r], sm_pos[r], static_cast<uint32_t>(vocab_offset + c));
             gumbel_bounds_from_bits52(b52, glb, gub);
         }
-        float lb_f = -3.4e38f, ub_f = CUDART_INF_F, mid_f = -3.4e38f;
+        float lb_f = kNoLowerBound, ub_f = CUDART_INF_F, mid_f = kNoLowerBound;
         certified_score_bounds_f32(
             yf, bd, sm_xn[r], gr, sm_inv_t_rd[r], sm_inv_t_ru[r], glb, gub, lb_f, ub_f, mid_f);
         coarse_ub_f32[static_cast<size_t>(r) * V_local + c] = ub_f;
@@ -590,7 +590,7 @@ void p17c_cert_int8_m32_fused_pass1_kernel(
         }
     };
 
-    float lb_r0 = -3.4e38f, lb_r1 = -3.4e38f;
+    float lb_r0 = kNoLowerBound, lb_r1 = kNoLowerBound;
     unsigned long long sv_r0 = 0ULL, sv_r1 = 0ULL;
     #pragma unroll
     for (int ni = 0; ni < 2; ++ni) {
@@ -880,7 +880,7 @@ void p17c_cert_int8_wide_fused_pass1_kernel(
                 sm.epi.sm_seed[r], sm.epi.sm_pos[r], static_cast<uint32_t>(vocab_offset + c));
             gumbel_bounds_from_bits52(b52, glb, gub);
         }
-        float lb_f = -3.4e38f, ub_f = CUDART_INF_F, mid_f = -3.4e38f;
+        float lb_f = kNoLowerBound, ub_f = CUDART_INF_F, mid_f = kNoLowerBound;
         certified_score_bounds_f32(
             yf, bd, sm.epi.sm_xn[r], gr, sm.epi.sm_inv_t_rd[r], sm.epi.sm_inv_t_ru[r],
             glb, gub, lb_f, ub_f, mid_f);
@@ -894,7 +894,7 @@ void p17c_cert_int8_wide_fused_pass1_kernel(
         }
     };
 
-    float lb_r0 = -3.4e38f, lb_r1 = -3.4e38f;
+    float lb_r0 = kNoLowerBound, lb_r1 = kNoLowerBound;
     unsigned long long sv_r0 = 0ULL, sv_r1 = 0ULL;
     #pragma unroll
     for (int ni = 0; ni < WN_SUB; ++ni) {
@@ -988,7 +988,7 @@ __global__ void p17c_cert_int8_bounds_from_yhat_kernel(
     __shared__ float              sm_lb[256];
     __shared__ unsigned long long sm_sv[256];
 
-    float my_lb = -3.4e38f;
+    float my_lb = kNoLowerBound;
     unsigned long long my_sv = 0ULL;
     const int stride = static_cast<int>(gridDim.x) * 256;
 
@@ -1000,7 +1000,7 @@ __global__ void p17c_cert_int8_bounds_from_yhat_kernel(
             const uint64_t b52 = philox_bits52(seed, pos, static_cast<uint32_t>(vocab_offset + v));
             gumbel_bounds_from_bits52(b52, glb, gub);
         }
-        float lb_f = -3.4e38f, ub_f = CUDART_INF_F, mid_f = -3.4e38f;
+        float lb_f = kNoLowerBound, ub_f = CUDART_INF_F, mid_f = kNoLowerBound;
         certified_score_bounds_f32(
             yf, bf, xn_f, greedy, inv_t_rd, inv_t_ru, glb, gub, lb_f, ub_f, mid_f);
         ub_row[v] = ub_f;
@@ -1452,7 +1452,7 @@ void p17c_cert_split_hi4_m16_pass1_kernel(
                 sm_seed[r], sm_pos[r], static_cast<uint32_t>(vocab_offset + c));
             gumbel_bounds_from_bits52(b52, glb, gub);
         }
-        float lb_f = -3.4e38f, ub_f = CUDART_INF_F, mid_f = -3.4e38f;
+        float lb_f = kNoLowerBound, ub_f = CUDART_INF_F, mid_f = kNoLowerBound;
         certified_score_bounds_f32(
             yf, bd, sm_xn[r], gr, sm_inv_t_rd[r], sm_inv_t_ru[r], glb, gub, lb_f, ub_f, mid_f);
         coarse_ub_f32[static_cast<size_t>(r) * V_local + c] = ub_f;
@@ -1465,7 +1465,7 @@ void p17c_cert_split_hi4_m16_pass1_kernel(
         }
     };
 
-    float lb_r0 = -3.4e38f, lb_r1 = -3.4e38f;
+    float lb_r0 = kNoLowerBound, lb_r1 = kNoLowerBound;
     unsigned long long sv_r0 = 0ULL, sv_r1 = 0ULL;
     eval_entry(g,     c0, d0, sc0, bd0, lb_r0, sv_r0);
     eval_entry(g,     c1, d1, sc1, bd1, lb_r0, sv_r0);
@@ -1626,7 +1626,7 @@ __global__ void p17c_cert_split_lo4_refine_m16_kernel(
                         sm_seed[r], sm_pos[r], static_cast<uint32_t>(vocab_offset + v));
                     gumbel_bounds_from_bits52(b52, glb, gub);
                 }
-                float lb_f = -3.4e38f, ub_f = CUDART_INF_F, mid_f = -3.4e38f;
+                float lb_f = kNoLowerBound, ub_f = CUDART_INF_F, mid_f = kNoLowerBound;
                 certified_score_bounds_f32(
                     yf2, bd2, sm_xn[r], gr, sm_inv_t_rd[r], sm_inv_t_ru[r], glb, gub, lb_f, ub_f, mid_f);
                 return (ub_f >= sm_thr[r]);
@@ -2082,7 +2082,7 @@ __global__ void p17c_cert_flat_i8_refine_m16_kernel(
                         sm_seed[r], sm_pos[r], static_cast<uint32_t>(vocab_offset + v));
                     gumbel_bounds_from_bits52(b52, glb, gub);
                 }
-                float lb_f = -3.4e38f, ub_f = CUDART_INF_F, mid_f = -3.4e38f;
+                float lb_f = kNoLowerBound, ub_f = CUDART_INF_F, mid_f = kNoLowerBound;
                 certified_score_bounds_f32(
                     yf, bd, sm_xn[r], gr, sm_inv_t_rd[r], sm_inv_t_ru[r], glb, gub, lb_f, ub_f, mid_f);
                 return (ub_f >= sm_thr[r]);

@@ -181,6 +181,13 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
         eng->predraft_straggler_params   = ds41::predraft_p27d::StragglerLeadParams::from_env();
         eng->decode_scratch.reserve_for(eng->cfg.max_slots, static_cast<size_t>(eng->adaptive_max_rows));
         eng->worker_scratch.reserve_for(eng->cfg.max_slots, static_cast<size_t>(eng->adaptive_max_rows));
+        // Rows that are drawn again or go to rank 0: the memory is taken here, not when a request needs it. A step has at most
+        // decode_max_m rows, or one per chat.
+        if (cfg->rank == 0u) {
+            eng->decode_scratch.filter_redraw.reserve(ds41::kVocabSize, std::max<size_t>(static_cast<size_t>(std::max(eng->decode_max_m, 0)), eng->cfg.max_slots));
+        } else {
+            eng->cluster.reserve_worker_rows();
+        }
         eng->slice.reserve_for_max_batch();
         eng->conf_sched = ds41::BatchConfidenceSchedule::from_env();
         if (const char* sf = std::getenv("DS41_SPEC_FORK")) {
@@ -1220,10 +1227,14 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             // Opened BEFORE StartupAgreement so optional trace I/O never runs between collective startup phases.
             if (cfg->rank == 0u) eng->spec_trace.open_from_env();
             eng->redraw_test = cfg->rank == 0u && ds41::grammar::env_redraw_test();
-            if (ds41::grammar::env_redraw_test() && !eng->tp4_runtime.masked_draws_ready()) {
-                std::fprintf(stderr, "[ds41_engine] rank=%u DS41_REDRAW_TEST=1 does not go with DS41_BATCH_INVARIANT_EXACT=0 and "
-                                     "DS41_TC_DECODE_GEMV=0\n", cfg->rank);
+            if (ds41::grammar::env_redraw_test() && !eng->tp4_runtime.row_logits_ready()) {
+                std::fprintf(stderr, "[ds41_engine] rank=%u DS41_REDRAW_TEST=1 does not go with DS41_RING_DIRECT=0, DS41_RING_PREFILL_AG=0 or "
+                                     "DS41_SP_PREFILL=0, nor with both DS41_BATCH_INVARIANT_EXACT=0 and DS41_TC_DECODE_GEMV=0\n", cfg->rank);
                 return DS41_ERR_INVALID_ARG;
+            }
+            if (cfg->rank == 0u && !eng->tp4_runtime.row_logits_ready()) {
+                std::fprintf(stderr, "[ds41_engine] requests with top_p, top_k or min_p and a temperature above 0 are refused: DS41_RING_DIRECT, "
+                                     "DS41_RING_PREFILL_AG or DS41_SP_PREFILL is 0 on a Spark, or both DS41_BATCH_INVARIANT_EXACT and DS41_TC_DECODE_GEMV\n");
             }
             if (cfg->rank == 0u) {
                 try {
@@ -1440,8 +1451,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                         eng->tp4_runtime.dspark_moe_m3_pdl_layer_geometry_digest()),
                     // CMD_GRAMMAR_MASK = 24 + BlockVerifySlotReq layout check (independent FNV field).
                     static_cast<uint64_t>(sizeof(ds41::runtime::Ds41Tp4Runtime::BlockVerifySlotReq)),
-                    // Every rank draws masked rows again, so all of them need the buffers (DS41_JSON_SCHEMA).
-                    eng->tp4_runtime.masked_draws_ready() ? 1ULL : 0ULL,
+                    // Every rank takes part when rows are drawn again or their logits go to rank 0.
+                    (eng->tp4_runtime.masked_draws_ready() ? 1ULL : 0ULL) | (eng->tp4_runtime.row_logits_ready() ? 2ULL : 0ULL),
                 };
                 if (eng->tp4_runtime.dspark_moe_m3_pdl_requested() && cfg->rank == 0u) {
                     const uint32_t elig_mask = eng->tp4_runtime.dspark_moe_m3_pdl_eligible_layer_mask();
@@ -1670,7 +1681,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     static_cast<int>(cfg->world_size), std::getenv("DS41_SHARD_ATTN_DECODER"), !slice_caps.dec_cqsp64,
                     ds41::attn_shard_load::dec_cqsp64_requested()) |
                     ds41::dense_one::startup_settings(static_cast<int>(cfg->world_size), eng->tp4_weights.dense_store() != nullptr) |
-                    ds41::grammar::startup_settings(eng->tp4_runtime.masked_draws_ready());
+                    ds41::grammar::startup_settings(eng->tp4_runtime.row_logits_ready());
                 local_agree.binary_digest_u64 = ds41::prefill_slice::fold_startup_digest(
                     local_agree.binary_digest_u64, slice_caps);
                 if (eng->tp4_runtime.paired_32k_enabled()) {
@@ -2220,6 +2231,7 @@ void ds41_engine_destroy(ds41_engine_t* engine) {
     } catch (...) {
     }
     engine->log_w4_prune_stats("shutdown");
+    if (engine->redraw_test && engine->cfg.rank == 0) log_redraw_test(engine);
     engine->log_c1_spec_stats("shutdown");
     engine->log_cold_shield_stats();
     // Pass 16B: Best-effort atomic SpecMemory persistence on rank 0; exceptions MUST NEVER
@@ -2348,6 +2360,11 @@ void ds41_engine_destroy(ds41_engine_t* engine) {
     }
 }
 
+// top_p, top_k and min_p at T > 0: rank 0 has to get all logits of a row (check_tokens_locked).
+static bool serves_token_filters(const ds41_engine_t* engine) noexcept {
+    return !engine->use_tp4_runtime || engine->tp4_runtime.row_logits_ready();
+}
+
 ds41_status_t ds41_engine_info(const ds41_engine_t* engine, ds41_engine_info_t* out_info) {
     if (!engine || !out_info) return DS41_ERR_INVALID_ARG;
     std::memset(out_info, 0, sizeof(*out_info));
@@ -2364,6 +2381,7 @@ ds41_status_t ds41_engine_info(const ds41_engine_t* engine, ds41_engine_info_t* 
                              DS41_CAP_ENGRAM_DRAFT_PF | DS41_CAP_WEIGHTLESS_GLP |
                              DS41_CAP_PER_REQ_GLP |
                              (engine->use_tp4_runtime && engine->tp4_runtime.masked_draws_ready() ? DS41_CAP_GRAMMAR_MASK : 0ULL) |
+                             (serves_token_filters(engine) ? DS41_CAP_TOKEN_FILTER : 0ULL) |
                              (vis_cap ? DS41_CAP_VISION_PACK_1214 : 0ULL) |
                              (vis_cap && engine->vision_async_enabled && engine->cfg.rank == 0 ? DS41_CAP_VISION_ASYNC : 0ULL);
     out_info->startup_digest = engine->startup_digest;
@@ -2394,15 +2412,18 @@ ds41_status_t ds41_engine_info(const ds41_engine_t* engine, ds41_engine_info_t* 
 }
 
 // Sampling settings and lengths that this engine can serve.
-static bool request_in_bounds(const ds41_engine_t* engine, const ds41_req_params_t* params, size_t prompt_len, bool log) {
-    // Step 0 Fix A: Enforce exact TP4 lossless sampling contract (fail-closed on unsupported top_p/top_k at T>0)
+static bool request_in_bounds(const ds41_engine_t* engine, const ds41_req_params_t* params, const ds41_submit_opts_t* opts,
+                              size_t prompt_len, bool log) {
+    // Step 0 Fix A: Enforce exact TP4 lossless sampling contract (fail-closed on unsupported top_p/top_k/min_p at T>0)
     const char* sample_err = nullptr;
-    if (!ds41::validate_tp4_sampling_contract(params->temperature, params->top_p, params->top_k, &sample_err)) {
+    const float min_p = opts ? opts->min_p : 0.0f;
+    if (!ds41::validate_tp4_sampling_contract(params->temperature, params->top_p, params->top_k, &sample_err, min_p,
+                                              serves_token_filters(engine))) {
         if (log) std::fprintf(stderr,
-            "[ds41_engine] submit rejected req=%llu: %s (temp=%.4f top_p=%.4f top_k=%d)\n",
+            "[ds41_engine] submit rejected req=%llu: %s (temp=%.4f top_p=%.4f top_k=%d min_p=%.4f)\n",
             static_cast<unsigned long long>(params->request_id),
             sample_err ? sample_err : "invalid sampling params",
-            params->temperature, params->top_p, params->top_k);
+            params->temperature, params->top_p, params->top_k, min_p);
         return false;
     }
     if (params->max_tokens <= 0) {
@@ -2484,7 +2505,7 @@ static ds41_status_t ds41_engine_submit_internal(
         }
     }
 
-    if (!request_in_bounds(engine, params, prompt_len, /*log=*/true)) return DS41_ERR_INVALID_ARG;
+    if (!request_in_bounds(engine, params, opts, prompt_len, /*log=*/true)) return DS41_ERR_INVALID_ARG;
     const uint64_t kv_pool_tokens = (engine->use_tp4_runtime && engine->tp4_runtime.is_initialized())
         ? static_cast<uint64_t>(engine->tp4_runtime.kv_pool().kv_pool_tokens())
         : (engine->cfg.kv_pool_tokens ? static_cast<uint64_t>(engine->cfg.kv_pool_tokens) : 524288ULL);
@@ -3688,6 +3709,13 @@ static ds41_status_t ds41_engine_submit_internal(
 
         ActiveReq r;
         r.params = *params;
+        {
+            ds41::SampleParams sp{params->seed, params->temperature, params->top_p, params->top_k, opts ? opts->min_p : 0.0f};
+            r.filter = ds41::take_filter(sp, ds41::kVocabSize);
+            r.params.temperature = sp.temperature;
+            r.params.top_p = sp.top_p;
+            r.params.top_k = sp.top_k;
+        }
         r.ignore_eos = (opts != nullptr && opts->ignore_eos != 0u);
         r.cache_salt_id = req_salt_id;
         r.cache_ns_id = req_ns_id;
@@ -3698,7 +3726,6 @@ static ds41_status_t ds41_engine_submit_internal(
         }
         if (engine->c1_routing_tree && engine->moe_tetris_cfg.enabled)
             r.route_history = std::make_unique<ds41::routing::History>();
-        if (r.params.top_k < 0) r.params.top_k = 0;
         r.slot_id = slot_id;
         if (prompt_len > 0) {
             r.prompt.assign(prompt_tokens, prompt_tokens + prompt_len);
@@ -3886,7 +3913,7 @@ static uint64_t submit_shared_beginning(
 ) {
     namespace ps = ds41::prefix_split;
     if (!params || !prompt || prompt_len > static_cast<size_t>(ds41::kMaxCtx) ||
-        !request_in_bounds(engine, params, prompt_len, /*log=*/false)) { // the submit of the client reports it
+        !request_in_bounds(engine, params, opts, prompt_len, /*log=*/false)) { // the submit of the client reports it
         return 0u;
     }
     const int32_t P = static_cast<int32_t>(prompt_len);
@@ -4752,8 +4779,8 @@ ds41_status_t ds41_engine_set_request_grammar(
     try {
         std::lock_guard<std::mutex> lk(engine->mu);
         if (hooks != nullptr && (!engine->use_tp4_runtime || !engine->tp4_runtime.masked_draws_ready())) {
-            std::fprintf(stderr, "[ds41_engine] JSON schema refused: needs DS41_JSON_SCHEMA=1 at the start, and not both "
-                                 "DS41_BATCH_INVARIANT_EXACT=0 and DS41_TC_DECODE_GEMV=0\n");
+            std::fprintf(stderr, "[ds41_engine] JSON schema refused: does not go with DS41_BATCH_INVARIANT_EXACT=0 and "
+                                 "DS41_TC_DECODE_GEMV=0\n");
             return DS41_ERR_INVALID_ARG;
         }
         auto it = engine->reqs.find(request_id);

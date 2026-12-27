@@ -28,6 +28,7 @@
 
 struct MockReq {
     ds41_req_params_t params{};
+    float min_p = 0.0f;
     std::vector<int32_t> prompt;
     int32_t generated = 0;
     int32_t prefill_done = 0;
@@ -250,7 +251,7 @@ ds41_status_t ds41_engine_info(const ds41_engine_t* engine, ds41_engine_info_t* 
                              DS41_CAP_CONF_ROW_ALLOC | DS41_CAP_SHORT_PF_INTERLV |
                              DS41_CAP_ENGRAM_DRAFT_PF | DS41_CAP_WEIGHTLESS_GLP |
                              DS41_CAP_PER_REQ_GLP |
-                             DS41_CAP_GRAMMAR_MASK |
+                             DS41_CAP_GRAMMAR_MASK | DS41_CAP_TOKEN_FILTER |
                              (engine->cfg.enable_vision ? DS41_CAP_VISION_PACK_1214 : 0ULL) |
                              (engine->vision_async_enabled ? DS41_CAP_VISION_ASYNC : 0ULL);
     out_info->startup_digest = engine->startup_digest;
@@ -424,7 +425,8 @@ static ds41_status_t mock_submit(ds41_engine_t* engine, const ds41_req_params_t*
     if (!req_glp.valid) return DS41_ERR_INVALID_ARG;
     const uint64_t req_ns_id = req_glp.cache_namespace_id;
     const char* sample_err = nullptr;
-    if (!ds41::validate_tp4_sampling_contract(params->temperature, params->top_p, params->top_k, &sample_err)) {
+    if (!ds41::validate_tp4_sampling_contract(params->temperature, params->top_p, params->top_k, &sample_err,
+                                              opts ? opts->min_p : 0.0f, /*filters_served=*/true)) {
         return DS41_ERR_INVALID_ARG;
     }
     if (params->max_tokens <= 0) return DS41_ERR_INVALID_ARG;
@@ -451,6 +453,7 @@ static ds41_status_t mock_submit(ds41_engine_t* engine, const ds41_req_params_t*
     r.glp_active = req_glp.glp_active;
     r.cache_ns_id = req_ns_id;
     if (r.params.top_k < 0) r.params.top_k = 0;
+    r.min_p = opts ? opts->min_p : 0.0f;
     r.prompt.assign(prompt_tokens, prompt_tokens + prompt_len);
     r.sam.append_tokens(prompt_tokens, prompt_len);
     {
@@ -801,6 +804,7 @@ ds41_status_t ds41_engine_step_early(
     float logits[kMockVocab];
     const uint32_t g_words = ds41::grammar::vocab_words(ds41::kVocabSize);
     std::vector<uint32_t> g_mask(g_words);
+    std::vector<ds41::RankedToken> g_tokens;
     for (const auto& al : allocs) {
         if (*out_count >= max_out_tokens) break;
         auto& r = engine->reqs.at(al.request_id);
@@ -821,10 +825,12 @@ ds41_status_t ds41_engine_step_early(
                 const auto allowed_id = [&](int32_t id) -> bool {
                     return !active || ds41::grammar::bit_allowed(mask_row, g_words, id);
                 };
+                ds41::SampleParams sp{r.params.seed, r.params.temperature, r.params.top_p, r.params.top_k, r.min_p};
+                const ds41::TokenFilter filter = ds41::take_filter(sp, ds41::kVocabSize);
                 // Unarmed reasoning mode (when </think> is allowed): only emit preferred mock
-                // reasoning tokens if they are ACTUALLY allowed by the active mask (P2-01)!
+                // reasoning tokens if they are ACTUALLY allowed by the active mask (P2-01), and without a filter!
                 bool picked = false;
-                if (!active || allowed_id(kMockThinkEndId)) {
+                if (!filter.on() && (!active || allowed_id(kMockThinkEndId))) {
                     const int32_t pref = (r.generated < 2)
                         ? (static_cast<int32_t>('a') + 10 + r.generated)
                         : kMockThinkEndId;
@@ -835,10 +841,8 @@ ds41_status_t ds41_engine_step_early(
                 }
                 if (!picked) {
                     // Masked exact Philox4x32 Gumbel-Max over ALL allowed token IDs across [0, ds41::kVocabSize)
-                    const bool greedy = !(r.params.temperature > 0.0f);
-                    const double inv_t = greedy ? 1.0 : (1.0 / static_cast<double>(r.params.temperature));
-                    double best_score = -std::numeric_limits<double>::infinity();
-                    int32_t best_id = -1;
+                    // that top_p, top_k and min_p leave
+                    g_tokens.clear();
                     for (uint32_t wi = 0u; wi < g_words; ++wi) {
                         uint32_t w = active ? mask_row[wi] : 0xFFFFFFFFu;
                         while (w != 0u) {
@@ -856,17 +860,15 @@ ds41_status_t ds41_engine_step_early(
                             } else if (i >= (static_cast<int>('0') + 10) && i <= (static_cast<int>('9') + 10)) {
                                 base += 1.0f;
                             }
-                            double score = static_cast<double>(base);
-                            if (!greedy) {
-                                score = std::fma(
-                                    score, inv_t,
-                                    ds41::Philox4x32::gumbel_f64(r.params.seed, grammar_anchor_pos, static_cast<uint32_t>(i)));
-                            }
-                            if (best_id < 0 || score > best_score || (score == best_score && i < best_id)) {
-                                best_score = score;
-                                best_id = i;
-                            }
+                            g_tokens.push_back({base, i, 0u});
                         }
+                    }
+                    int32_t best_id = -1;
+                    if (sp.temperature > 0.0f) {
+                        const ds41::TokenRace race{sp.seed, grammar_anchor_pos, 1.0 / static_cast<double>(sp.temperature)};
+                        best_id = ds41::filtered_winner(g_tokens, race, filter, {}).token;
+                    } else if (!g_tokens.empty()) {
+                        best_id = std::min_element(g_tokens.begin(), g_tokens.end(), ds41::ranks_ahead)->id;
                     }
                     if (best_id < 0) {
                         grammar_fault = true;
@@ -888,7 +890,7 @@ ds41_status_t ds41_engine_step_early(
             for (int i = 0; i < kMockVocab; ++i) {
                 logits[i] = -2.0f + ((i == (((static_cast<int>(pos) + glp_shift) % 90) + 32)) ? 6.0f : 0.0f);
             }
-            ds41::SampleParams sp{r.params.seed, r.params.temperature, r.params.top_p, r.params.top_k};
+            ds41::SampleParams sp{r.params.seed, r.params.temperature, r.params.top_p, r.params.top_k, r.min_p};
             tok = ds41::sample_token_exact(logits, kMockVocab, pos, sp);
         }
 

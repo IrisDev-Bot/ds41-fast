@@ -489,7 +489,15 @@ enum class PbCertSkipReason : uint32_t {
     MExceedsCap     = 5u, // M > kMaxSupportedM (64)
     UncertFallback  = 6u, // Stage 3 per-row BF16 fallback triggered on >=1 uncertified row
     ScratchMissing  = 7u, // Device/host PB-Cert scratch missing or dtype mismatch
+    SmallTemperature = 8u, // logit / T can leave the range of FP32 (bounds_fit_temperature)
 };
+
+// The bounds of PB-Cert-BV take logit / T in FP32, which ends at 3.4e38. Below this temperature the full verifier decides.
+inline constexpr float kMinBoundsTemperature = 1e-30f;
+inline bool bounds_fit_temperature(double target_temp, double draft_temp) noexcept { // <= 0 and not finite: no such division
+    const auto fits = [](double t) { return !(t > 0.0 && t < static_cast<double>(kMinBoundsTemperature)); };
+    return fits(target_temp) && fits(draft_temp);
+}
 
 inline const char* pb_cert_skip_reason_name(uint32_t r) noexcept {
     switch (static_cast<PbCertSkipReason>(r)) {
@@ -501,6 +509,7 @@ inline const char* pb_cert_skip_reason_name(uint32_t r) noexcept {
         case PbCertSkipReason::MExceedsCap:    return "m_gt_64";
         case PbCertSkipReason::UncertFallback: return "uncert_fb";
         case PbCertSkipReason::ScratchMissing: return "scratch";
+        case PbCertSkipReason::SmallTemperature: return "small_temperature";
         default:                               return "other";
     }
 }

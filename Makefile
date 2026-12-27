@@ -736,6 +736,31 @@ $(BUILD)/test_draft_vocab_host: tests/test_draft_vocab_host.cpp $(DRAFT_VOCAB_HE
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 test-host: $(BUILD)/test_draft_vocab_host
+TOKEN_FILTER_HEADERS := include/ds41_sampler.hpp include/ds41_grammar_mask.hpp include/ds41_tp_layout.hpp include/ds41_config.h
+$(BUILD)/test_token_filter_host: tests/test_token_filter_host.cpp $(TOKEN_FILTER_HEADERS) | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+test-host: $(BUILD)/test_token_filter_host
+# The engine and runtime functions that check the tokens of a pass, cut out of the CUDA unit, with a vocabulary of 608 tokens.
+CHECKED_TOKENS_GEN := $(BUILD)/gen/checked_tokens
+$(CHECKED_TOKENS_GEN)/checked_tokens_engine.inc: src/engine/12_step_tp4.cuh src/engine/01_request_state.cuh src/engine/06_cluster_mesh.cuh src/runtime/35_slot_state.cuh tests/extract_methods.py | $(BUILD)
+	@mkdir -p $(@D)
+	python3 -B tests/extract_methods.py $< $@.tmp 'inline bool check_sampled_row(' 'inline bool draw_masked_locked(' 'inline const float* gather_logits_locked(' \
+		'inline void log_redraw_test(' 'inline bool redraw_test_locked(' 'inline bool check_tokens_locked(' 'inline void clear_checked_paths(' 'inline void add_checked_path(' \
+		'inline bool check_first_token_locked('
+	python3 -B tests/extract_methods.py src/engine/01_request_state.cuh $(@D)/checked_tokens_request.inc 'bool checks_tokens() const'
+	python3 -B tests/extract_methods.py --launches src/runtime/35_slot_state.cuh $(@D)/runtime.tmp 'bool Ds41Tp4Runtime::stored_rows_ready(' \
+		'bool Ds41Tp4Runtime::queue_stored_rows(' 'bool Ds41Tp4Runtime::sync_stored_rows(' 'bool Ds41Tp4Runtime::sample_rows_masked(' \
+		'bool Ds41Tp4Runtime::gather_row_logits(' 'bool Ds41Tp4Runtime::all_ranks_ok(' 'bool Ds41Tp4Runtime::vote_all_ranks('
+	python3 -B tests/extract_methods.py src/engine/06_cluster_mesh.cuh $(@D)/checked_tokens_mesh.inc 'bool vote_bool_all_ranks('
+	sed 's/ds41::tp::vocab_range/small_range/g' $(@D)/runtime.tmp > $(@D)/checked_tokens_runtime.inc
+	sed 's/ds41::kVocabSize/kVocabSize/g' $@.tmp > $@
+
+CHECKED_TOKENS_DEPS := tests/test_checked_tokens_host.cpp $(CHECKED_TOKENS_GEN)/checked_tokens_engine.inc $(TOKEN_FILTER_HEADERS) include/ds41_numeric_guard.hpp include/ds41_sync_opt.hpp include/ds41_fast.h
+$(BUILD)/test_checked_tokens_host: $(CHECKED_TOKENS_DEPS) | $(BUILD)
+	$(CXX) $(CXXFLAGS) -pthread -I$(CHECKED_TOKENS_GEN) $< -o $@
+
+test-host: $(BUILD)/test_checked_tokens_host
 P41F_HEADERS := include/ds41_decode_attn_swa.hpp include/ds41_router_l2_prefetch.hpp include/ds41_decode_moe_lpt.cuh include/ds41_inline_w2_scales.hpp include/ds41_c1_decode.hpp include/ds41_decode_graph.hpp include/ds41_tp_layout.hpp include/ds41_config.h
 
 $(BUILD)/test_p41f_attn_router_host: tests/test_p41f_attn_router_host.cpp $(P41F_HEADERS) | $(BUILD)
@@ -1383,6 +1408,8 @@ test-host: $(BUILD)/test_core $(BUILD)/test_dspark_adapt_blk_host $(BUILD)/test_
 	./$(BUILD)/test_lmhead_g16_host
 	./$(BUILD)/test_dspark_head_g16_host
 	./$(BUILD)/test_draft_vocab_host
+	./$(BUILD)/test_token_filter_host
+	./$(BUILD)/test_checked_tokens_host
 	./$(BUILD)/test_p41f_attn_router_host
 	./$(BUILD)/test_p41a_ring_wait_host
 	./$(BUILD)/test_l2pf_windows_host
@@ -1682,6 +1709,9 @@ $(ASAN_BUILD)/test_dspark_head_g16_host: tests/test_dspark_head_g16_host.cpp inc
 $(ASAN_BUILD)/test_draft_vocab_host: tests/test_draft_vocab_host.cpp $(DRAFT_VOCAB_HEADERS) | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) $< -o $@
 
+$(ASAN_BUILD)/test_token_filter_host: tests/test_token_filter_host.cpp $(TOKEN_FILTER_HEADERS) | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) $< -o $@
+
 $(ASAN_BUILD)/test_tp3_routing_host: $(TP3_ROUTING_HOST_DEPS) | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) $< -o $@
 
@@ -1791,6 +1821,7 @@ ASAN_BINS := \
 	$(ASAN_BUILD)/test_lmhead_g16_host \
 	$(ASAN_BUILD)/test_dspark_head_g16_host \
 	$(ASAN_BUILD)/test_draft_vocab_host \
+	$(ASAN_BUILD)/test_token_filter_host \
 	$(ASAN_BUILD)/test_kv_database_host \
 	$(ASAN_BUILD)/test_sha256_host \
 	$(ASAN_BUILD)/test_kv_nvme_l2_host \

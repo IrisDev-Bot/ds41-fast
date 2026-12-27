@@ -515,11 +515,13 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
         }
         case WorkerPollStatus::CmdGrammarMask: {
             if (!engine->use_tp4_runtime || !engine->tp4_runtime.is_initialized()) return DS41_ERR_INTERNAL;
-            const auto& rows = engine->cluster.last_worker_masked_rows();
+            const auto& rows  = engine->cluster.last_worker_masked_rows();
+            const auto& masks = engine->cluster.last_worker_masks();
             ds41::runtime::TokenSampleOutput drawn[ds41::grammar::kMaxMaskedRows];
             std::string err;
-            if (!engine->tp4_runtime.sample_rows_masked(
-                    rows.data(), static_cast<int>(rows.size()), engine->cluster.last_worker_masks().data(), drawn, &err)) {
+            if (!(masks.empty()
+                      ? engine->tp4_runtime.gather_row_logits(rows.data(), static_cast<int>(rows.size()), nullptr, &err)
+                      : engine->tp4_runtime.sample_rows_masked(rows.data(), static_cast<int>(rows.size()), masks.data(), drawn, &err))) {
                 std::fprintf(stderr, "[ds41_engine] worker rank=%u %s\n", engine->cfg.rank, err.c_str());
                 return DS41_ERR_INTERNAL;
             }

@@ -164,7 +164,7 @@ static bool test_integer_philox_gumbel_bounds_10m() {
 
 static bool test_directed_score_bounds() {
     uint64_t rng = 0x17C20000ULL;
-    const float temps[] = {0.0f, 1e-4f, 0.05f, 0.3f, 0.6f, 1.0f, 1.5f, 10.0f, 100.0f};
+    const float temps[] = {0.0f, 1e-45f, 1e-38f, 1e-37f, 1e-36f, 1e-4f, 0.05f, 0.3f, 0.6f, 1.0f, 1.5f, 10.0f, 100.0f};
     for (float T : temps) {
         const bool greedy = (T <= 0.0f);
         const double inv_t = greedy ? 1.0 : (1.0 / static_cast<double>(T));
@@ -190,7 +190,8 @@ static bool test_directed_score_bounds() {
 
             float lb = 0.0f, ub = 0.0f, mid = 0.0f;
             certified_score_bounds_f32(yf, bf, xn, greedy, inv_t_rd, inv_t_ru, glb, gub, lb, ub, mid);
-            if (!(static_cast<double>(ub) >= s_ex) || !(static_cast<double>(lb) <= s_ex)) {
+            // A row where no lower bound is proven keeps every token: ub is above kNoLowerBound.
+            if (!(static_cast<double>(ub) >= s_ex) || !(ub > kNoLowerBound) || !(static_cast<double>(lb) <= s_ex || lb == kNoLowerBound)) {
                 std::fprintf(stderr, "FAIL directed_score_bounds T=%g yf=%g y_ref=%g s_ex=%.17g lb=%.9g ub=%.9g\n",
                              T, yf, y_ref, s_ex, lb, ub);
                 return false;
@@ -207,7 +208,7 @@ static bool test_directed_score_bounds() {
         return false;
     }
 
-    std::printf("[PASS] test_directed_score_bounds (180,000 random intervals + NaN safety)\n");
+    std::printf("[PASS] test_directed_score_bounds (260,000 random intervals + NaN safety)\n");
     return true;
 }
 
@@ -262,7 +263,7 @@ static bool test_cpu_e2e_stage1_stage2_parity() {
 
     enum Mode { SHARP, PROSE, FLAT, EXACT_TIE };
     const char* mode_names[4] = {"sharp", "prose", "flat", "exact_tie"};
-    const float temps[3] = {0.0f, 0.6f, 1.0f};
+    const float temps[4] = {0.0f, 0.6f, 1.0f, 1e-38f};
 
     for (int mode = 0; mode < 4; ++mode) {
         std::vector<float> X(static_cast<size_t>(M) * K);
@@ -388,7 +389,7 @@ static bool test_cpu_e2e_stage1_stage2_parity() {
             for (int surv_cap : {V, 32}) {
                 std::vector<double>  best_lb(M, -1e300);
                 std::vector<int>     seed_v(M, 0);
-                std::vector<float>   seed_mid(M, -3.4e38f);
+                std::vector<float>   seed_mid(M, kNoLowerBound);
                 std::vector<float>   dot_hi4_all(static_cast<size_t>(M) * V, 0.0f);
                 std::vector<float>   ub_hi4_all(static_cast<size_t>(M) * V, 0.0f);
 
@@ -506,7 +507,7 @@ static bool test_cpu_e2e_stage1_stage2_parity() {
         }
     }
 
-    std::printf("[PASS] test_cpu_e2e_stage1_stage2_parity (4 modes x 3 temps x 2 surv_caps: 0 bit diffs)\n");
+    std::printf("[PASS] test_cpu_e2e_stage1_stage2_parity (4 modes x 4 temps x 2 surv_caps: 0 bit diffs)\n");
     return true;
 }
 

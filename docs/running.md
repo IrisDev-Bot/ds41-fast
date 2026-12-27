@@ -39,7 +39,7 @@ This guide builds the CUDA library and Rust frontend once, packs the model, and 
 
 **No repacking is needed.** Keep your existing packs and Engram tables. Only `ds41-serve` and `libds41_fast.so` change.
 
-**v0.20.0 has startup protocol revision 25.** Upgrade all ranks together: the launcher checks binary hashes across all nodes, and a cluster that mixes v0.20.0 with an older version refuses to start.
+**v0.20.0 has startup protocol revision 26.** Upgrade all ranks together: the launcher checks binary hashes across all nodes, and a cluster that mixes v0.20.0 with an older version refuses to start.
 
 **Always update both files together, on every node.** v0.20.0 refuses to run with the server or the library of an older version. Two versions with the same number of the C interface, such as v0.18.0 and v0.19.0, can start together, and nothing says that they do not match. The launcher only compares each file across the nodes.
 
@@ -421,7 +421,7 @@ Prompts are byte-identical, control tokens included, to the official DeepSeek-V4
 | `echo: true, logprobs: 1` | Prompt scoring on `/v1/completions`: returns the log probability of every prompt token. Non-streaming, `max_tokens` `0` or `1`. A scoring request waits until running generations finish, and new requests queue behind it until it has run |
 | `logprobs` on `/v1/chat/completions` | Not supported: the field is ignored, and the answer has no log probabilities |
 | Turn thinking off | On `/v1/chat/completions`, any of: `reasoning_effort: "none"`, `enable_thinking: false`, `thinking: false`, `thinking: {"type": "disabled"}`. `chat_template_kwargs` takes the last three too, and `thinking_mode: "chat"` |
-| `top_p`, `top_k` | Only `top_p: 1` and `top_k: 0` or `-1` when `temperature` is above 0. Anything else gets HTTP 400. If your program always sends them (OpenCode, Vibe), start the server with `DS41_IGNORE_TOP_P=1` in `DS41_ENV`: it then answers as if they had not been sent. Prompt scoring takes any valid value and ignores it |
+| `top_p`, `top_k`, `min_p` | Served exactly, also together ([order and speed](tuning.md#top_p-top_k-and-min_p)). `/v1/responses` takes only `top_p`. Without `temperature`, it is 1. At `temperature: 0` and for prompt scoring they change nothing. |
 | `frequency_penalty`, `presence_penalty`, `repetition_penalty` on `/v1/chat/completions` | Not supported: the fields are ignored |
 | `stream_options: {"include_usage": true}` | On `/v1/chat/completions` and `/v1/completions`: a stream ends with one more chunk that has the token usage and an empty `choices` list, as in the OpenAI API. Without it a stream has no usage |
 | `POST /tokenize` | `{"prompt": "...", "add_special_tokens": false}` returns `tokens`, `count` and `max_model_len` |

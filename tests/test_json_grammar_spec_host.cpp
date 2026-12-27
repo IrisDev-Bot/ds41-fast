@@ -712,6 +712,41 @@ void test_mock_engine_c_api_grammar_lifecycle() {
            (emitted[3] == kTokDigit1 || emitted[3] == kTokDigit2) && emitted[4] == kTokRBrace);
     assert(d_ctr.load() == 2); // destroy called automatically when finished!
 
+    // Grammar and filter together: of the two digits it allows, with equal logits, a filter that keeps one keeps the smaller ID.
+    {
+        std::atomic<int> done{0};
+        const auto digit = [&](uint64_t seed, float top_p, int32_t top_k, float min_p) {
+            ds41_req_params_t q = p;
+            q.request_id  = 100ULL + seed;
+            q.seed        = seed;
+            q.temperature = 1.0f;
+            q.top_p       = top_p;
+            q.top_k       = top_k;
+            ds41_submit_opts_t opts{};
+            opts.min_p = min_p;
+            assert(ds41_engine_submit_ex(eng, &q, prompt, 2, &opts, nullptr) == DS41_OK);
+            auto h = ToyGrammarCtx::make_hooks(-1, &done);
+            assert(ds41_engine_set_request_grammar(eng, q.request_id, &h) == DS41_OK);
+            std::vector<int32_t> got;
+            for (int step = 0; step < 16 && got.size() < 5u; ++step) {
+                ds41_step_token_t out[8]{};
+                size_t n = 0;
+                assert(ds41_engine_step(eng, out, 8, &n) == DS41_OK);
+                for (size_t i = 0; i < n; ++i) got.push_back(out[i].token_id);
+            }
+            assert(got.size() == 5u && got[4] == kTokRBrace);
+            return got[3];
+        };
+        int other = 0;
+        for (uint64_t seed = 1u; seed <= 40u; ++seed) {
+            assert(digit(seed, 1.0f, 1, 0.0f) == kTokDigit1 && digit(seed, 0.5f, 0, 0.0f) == kTokDigit1);
+            const int32_t free = digit(seed, 1.0f, 0, 0.0f);
+            other += free == kTokDigit2;
+            assert(digit(seed, 0.51f, 0, 0.0f) == free && digit(seed, 1.0f, 2, 1.0f) == free); // both stay
+        }
+        assert(other > 5 && other < 35);
+    }
+
     // P1-03 & P2-12: Reject self-reinstall and non-null user_ctx with null destroy!
     {
         std::atomic<int> guard_ctr{0};
@@ -777,6 +812,34 @@ void test_mock_engine_c_api_grammar_lifecycle() {
         h_rc.advance_committed  = +pos_rc_adv;
         assert(gc.install(&h_rc));
         assert(gc.advance_committed(&tok, 1u) == ds41::grammar::kAdvanceDeadEnd);
+    }
+
+    // The mock writes reasoning of its own while a grammar allows </think>. A filter comes before that: among these three tokens
+    // '}' has more than half of the mass, so top_p = 0.5 keeps it alone. top_k = 1 is no filter but temperature 0.
+    const struct { float t, top_p; int32_t top_k, want; } cases[] = {{1.0f, 1.0f, 0, 'a'}, {1.0f, 0.5f, 0, '}'}, {0.0f, 1.0f, 0, 'a'}, {1.0f, 1.0f, 1, 'a'}};
+    for (const auto& c : cases) {
+        struct ThreeTokensCtx {
+            static int32_t c_build(void*, const int32_t*, size_t nd, uint32_t words, uint32_t* m, uint8_t* act) {
+                std::memset(m, 0, (nd + 1u) * words * sizeof(uint32_t));
+                std::memset(act, 0, nd + 1u);
+                for (const uint32_t t : {uint32_t{128799u}, uint32_t{'a' + 10}, uint32_t{'}' + 10}}) m[t >> 5u] |= 1u << (t & 31u);
+                act[0] = 1u;
+                return 0;
+            }
+            static int32_t c_adv(void*, const int32_t*, size_t) { return 1; } // complete
+        };
+        ds41_grammar_hooks_t h{nullptr, &ThreeTokensCtx::c_build, &ThreeTokensCtx::c_adv, nullptr};
+        ds41_req_params_t q = p;
+        q.request_id  = 200ULL + static_cast<uint64_t>(&c - cases);
+        q.temperature = c.t;
+        q.top_p       = c.top_p;
+        q.top_k       = c.top_k;
+        assert(ds41_engine_submit(eng, &q, prompt, 2) == DS41_OK);
+        assert(ds41_engine_set_request_grammar(eng, q.request_id, &h) == DS41_OK);
+        ds41_step_token_t out[8]{};
+        size_t n = 0;
+        while (n == 0) assert(ds41_engine_step(eng, out, 8, &n) == DS41_OK);
+        assert(n == 1u && out[0].is_finished && out[0].token_id == c.want + 10);
     }
 
     // P2-01: Direct restrictive-mask mock ABI probe (ONLY token 128799 allowed) MUST emit 128799!

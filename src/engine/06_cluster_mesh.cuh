@@ -3706,9 +3706,10 @@ public:
 #endif
 
     // Rows whose token a JSON schema refused, each with its mask: every rank draws them again (sample_rows_masked).
+    // Without masks (words = 0): rows whose logits rank 0 needs (gather_row_logits).
     bool broadcast_masked_rows(const ds41::grammar::MaskedRow* rows, int n, const uint32_t* masks, uint32_t words) {
         if (!is_active() || rank_ != 0) return true;
-        if (!rows || !masks || n <= 0 || n > ds41::grammar::kMaxMaskedRows || words == 0u) return false;
+        if (!rows || (masks == nullptr) != (words == 0u) || n <= 0 || n > ds41::grammar::kMaxMaskedRows) return false;
         if (pending_trunc_.has_pending() && !flush_pending_truncate()) return false;
         const uint32_t count = static_cast<uint32_t>(n);
         const StepCmdHeader hdr{kCtrlMagic, CMD_GRAMMAR_MASK, count, words, 0u};
@@ -3718,12 +3719,16 @@ public:
         uint8_t* p = tx_cmd_buf_.data();
         std::memcpy(p, &hdr, sizeof(hdr));
         std::memcpy(p + sizeof(hdr), rows, row_bytes);
-        std::memcpy(p + sizeof(hdr) + row_bytes, masks, payload - row_bytes);
+        if (words > 0u) std::memcpy(p + sizeof(hdr) + row_bytes, masks, payload - row_bytes);
         return broadcast_ctrl_packet(p, tx_cmd_buf_.size(), /*force_tcp=*/false, /*deadline=*/nullptr, /*allow_burst=*/true);
     }
 
     const std::vector<ds41::grammar::MaskedRow>& last_worker_masked_rows() const noexcept { return worker_masked_rows_; }
     const std::vector<uint32_t>& last_worker_masks() const noexcept { return worker_masks_; }
+    void reserve_worker_rows() {
+        worker_masked_rows_.reserve(ds41::grammar::kMaxMaskedRows);
+        worker_masks_.reserve(size_t{ds41::grammar::kMaxMaskedRows} * ds41::grammar::vocab_words(ds41::kVocabSize));
+    }
 
     const std::vector<uint32_t>& last_worker_vis_positions() const noexcept { return worker_vis_positions_; }
     const std::vector<uint16_t>& last_worker_vis_embeds() const noexcept { return worker_vis_embeds_bf16_; }
@@ -4565,7 +4570,7 @@ public:
         }
         if (hdr.op == CMD_GRAMMAR_MASK) {
             if (hdr.count == 0u || hdr.count > static_cast<uint32_t>(ds41::grammar::kMaxMaskedRows) ||
-                hdr.flags != ds41::grammar::vocab_words(ds41::kVocabSize) || hdr.prompt_total_len != 0u) {
+                (hdr.flags != 0u && hdr.flags != ds41::grammar::vocab_words(ds41::kVocabSize)) || hdr.prompt_total_len != 0u) {
                 poisoned_ = true;
                 return WorkerPollStatus::Error;
             }
@@ -4575,7 +4580,7 @@ public:
             worker_masked_rows_.resize(hdr.count);
             worker_masks_.resize(static_cast<size_t>(hdr.count) * hdr.flags);
             if (!reader.read_exact(worker_masked_rows_.data(), worker_masked_rows_.size() * sizeof(worker_masked_rows_[0])) ||
-                !reader.read_exact(worker_masks_.data(), worker_masks_.size() * sizeof(worker_masks_[0]))) {
+                (!worker_masks_.empty() && !reader.read_exact(worker_masks_.data(), worker_masks_.size() * sizeof(worker_masks_[0])))) {
                 poisoned_ = true;
                 return WorkerPollStatus::Error;
             }

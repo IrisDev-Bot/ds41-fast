@@ -13,7 +13,7 @@ extern "C" {
 // every release that changes a struct, a symbol or the meaning of a value, so that ds41-serve and a
 // library of different releases refuse each other instead of running with features missing.
 // 4 (v0.20.0): up to 128 images and 26,214 image tokens per request, DS41_IMAGE_SKIPPED also if other images are missing,
-// ds41_engine_set_tokenizer, grammars without the request flag and the capability bit of v0.19.0.
+// ds41_engine_set_tokenizer, grammars without the request flag and the capability bit of v0.19.0, min_p of a request.
 #define DS41_ABI_VERSION 4u
 
 // Capability bits negotiated at startup
@@ -26,10 +26,11 @@ extern "C" {
 #define DS41_CAP_ENGRAM_DRAFT_PF   (1ULL << 6)
 #define DS41_CAP_VISION_PACK_1214  (1ULL << 7)
 #define DS41_CAP_WEIGHTLESS_GLP    (1ULL << 8)
-#define DS41_CAP_GRAMMAR_MASK      (1ULL << 9)  // ds41_engine_set_request_grammar takes hooks: DS41_JSON_SCHEMA=1 (or DS41_REDRAW_TEST=1) on every node at the start
+#define DS41_CAP_GRAMMAR_MASK      (1ULL << 9)  // ds41_engine_set_request_grammar takes hooks
 #define DS41_CAP_VISION_ASYNC      (1ULL << 10) // DS41_VISION_ASYNC=1 on rank 0: ds41_engine_vision_begin works
 #define DS41_CAP_PER_REQ_GLP       (1ULL << 11) // per-request GLP enable/disable via ds41_submit_opts_t::flags
 // 1ULL << 12 and the request flag 1u << 2: v0.19.0 only, "a grammar follows this submit". Do not use them again.
+#define DS41_CAP_TOKEN_FILTER      (1ULL << 13) // top_p < 1, top_k > 0 and min_p > 0 also at temperature > 0
 
 // Weightless GLP hook points reported in ds41_engine_info_t::glp_hook_point
 #define DS41_GLP_HOOK_NONE                0u
@@ -207,7 +208,8 @@ typedef struct ds41_submit_opts_t {
     uint64_t cache_salt_hash;     // 0 = engine default namespace; non-zero = isolated prefix-cache namespace ID
     uint8_t  ignore_eos;          // 1 = do not stop on kEosTokenId; generate until max_tokens
     uint8_t  flags;               // DS41_REQ_FLAG_* bitmask (0 = legacy engine default)
-    uint8_t  reserved[6];         // must be 0
+    uint8_t  reserved[2];         // must be 0
+    float    min_p;               // 0 = off, up to 1. Above 0 only with DS41_CAP_TOKEN_FILTER
 } ds41_submit_opts_t;
 
 // Request admission & execution (rank-invariant lockstep)
@@ -542,6 +544,7 @@ static_assert(offsetof(ds41_submit_opts_t, cache_salt_hash) == 0, "submit_opts c
 static_assert(offsetof(ds41_submit_opts_t, ignore_eos) == 8, "submit_opts ignore_eos offset");
 static_assert(offsetof(ds41_submit_opts_t, flags) == 9, "submit_opts flags offset");
 static_assert(offsetof(ds41_submit_opts_t, reserved) == 10, "submit_opts reserved offset");
+static_assert(offsetof(ds41_submit_opts_t, min_p) == 12, "submit_opts min_p offset");
 static_assert(sizeof(ds41_grammar_hooks_t) == 32, "ds41_grammar_hooks_t size");
 static_assert(sizeof(ds41_tokenizer_t) == 24, "ds41_tokenizer_t size");
 #endif

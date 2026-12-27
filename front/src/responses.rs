@@ -146,7 +146,7 @@ fn only_fields(path: &str, v: &JsonVal, known: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_request(root: JsonVal, store_enabled: bool, ignore_top_p: bool) -> Result<Request, String> {
+fn parse_request(root: JsonVal, store_enabled: bool) -> Result<Request, String> {
     let JsonVal::Obj(entries) = root else {
         return Err(invalid("body", "Expected a JSON object"));
     };
@@ -216,7 +216,6 @@ fn parse_request(root: JsonVal, store_enabled: bool, ignore_top_p: bool) -> Resu
             }
             "temperature" | "top_p" | "seed" => chat.push((key, value)),
             // Not a field of this API. The check of its value and the rest are in `parse_chat_req_params`.
-            "top_k" if ignore_top_p => chat.push((key, value)),
             "metadata" => {
                 let JsonVal::Obj(pairs) = &value else {
                     return Err(invalid(&key, "Expected an object of strings"));
@@ -1111,6 +1110,7 @@ fn prepare(
     store: &ResponseStore,
     tokenizer: &BpeTokenizer1214,
     vision_enabled: bool,
+    token_filters: bool,
     max_model_len: usize,
     disconnected: &dyn Fn() -> bool,
 ) -> Result<Prepared, String> {
@@ -1118,9 +1118,10 @@ fn prepare(
     // instructions counts when it is made.)
     let twice = root.other_fields(&["input", "instructions"]).map(heap_bytes).sum::<usize>();
     let preparing = vision::Preparing::new(disconnected, heap_bytes(&root) + twice);
-    let mut request = parse_request(root, store.enabled(), crate::ignore_top_p())?;
+    let mut request = parse_request(root, store.enabled())?;
     let req_id = crate::NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
     let mut params = crate::parse_chat_req_params(&request.chat, req_id)?;
+    crate::check_token_filters(token_filters, &params, &mut Default::default())?; // the endpoint has no min_p
     request.input.shrink_to_fit(); // the parser leaves room for more items
     let new = if request.store { waiting_bytes(&request.input) } else { 0 };
     // An earlier conversation needs a byte: it may leave the store meanwhile and counts in full then (`History::release`),
@@ -1305,7 +1306,7 @@ fn create<B: EngineBackend>(
     writer: &mut impl Write,
     disconnected: &dyn Fn() -> bool,
 ) -> Result<(), String> {
-    let p = prepare(root, store, tokenizer, backend.vision_enabled(), backend.max_model_len(), disconnected)?;
+    let p = prepare(root, store, tokenizer, backend.vision_enabled(), backend.token_filters(), backend.max_model_len(), disconnected)?;
     let Prepared { mut request, params, mut history, prompt, images, kept, kept_fields } = p;
     let resolved_model = backend
         .model_catalog()
