@@ -10,7 +10,7 @@ part == "methods" && /^    \/\/ Largest command that fits one RDMA/ { on = 0 }
 part == "methods" && /^    void log_ctrl_send_failure\(/          { on = 1; ++cuts }
 part == "methods" && /^    int num_workers\(\)/                    { on = 0 }
 part == "methods" && /^    bool broadcast_ctrl_packet\(/           { on = 1; ++cuts }
-part == "methods" && /^    \/\/ Pass 27D: Control-Plane Coalescing/ { on = 0 }
+part == "methods" && /^    \/\/ Control-Plane Coalescing/ { on = 0 }
 part == "methods" && /^    bool broadcast_forward\(/               { on = 1; ++cuts }
 part == "methods" && /^    bool broadcast_draft_dspark\(/          { on = 0 }
 part == "methods" && /^    bool broadcast_masked_rows\(/          { on = 1; ++cuts }

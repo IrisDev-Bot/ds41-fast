@@ -189,7 +189,7 @@ std::vector<Row> table() {
         {"DS41_PREFILL_MULTI_PAIR_CMD", "1", kOn, [] { return b(ds41::prefill_run::enabled_from_env()); }},
         {"DS41_RESPONSES_STORE_MAX", "512", kValue, {}, "front/src/response_store.rs", "env_u32(\"DS41_RESPONSES_STORE_MAX\", 512)"},
         // Decode
-        {"DS41_BATCH_INVARIANT_EXACT", "1", kOn, {}, flags, "if (!v || !*v) return 1; // Pass 12H: default ON"},
+        {"DS41_BATCH_INVARIANT_EXACT", "1", kOn, {}, flags, "if (!v || !*v) return 1; // default ON"},
         {"DS41_MHC_BEHIND_AR", "1", kOn, [] { return b(ds41::mhc_behind_ar::env_mhc_behind_ar()); }},
         {"DS41_MHC_SIDE_STREAM", "1", kOn, [] { return n(static_cast<int>(ds41::mhc_behind_ar::env_mhc_side_stream())); }},
         {"DS41_TP1_MHC_SIDE", "0", kOptIn, [] { return b(ds41::mhc_behind_ar::env_tp1_mhc_side()); }},
