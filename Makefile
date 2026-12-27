@@ -51,7 +51,7 @@ $(BUILD)/test_pack: tests/test_pack.cpp $(BUILD)/host/pack/pack_reader.o $(BUILD
 $(BUILD)/test_engram_uring_host: tests/test_engram_uring_host.cpp include/ds41_engram_uring.hpp include/ds41_engram_stall_log.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread tests/test_engram_uring_host.cpp -o $@
 
-$(BUILD)/test_engram_read_rings_host: tests/test_engram_read_rings_host.cpp include/ds41_engram_read_rings.hpp include/ds41_engram_uring.hpp include/ds41_engram_stall_log.hpp | $(BUILD)
+$(BUILD)/test_engram_read_rings_host: tests/test_engram_read_rings_host.cpp include/ds41_host_worker_pool.hpp include/ds41_engram_read_rings.hpp include/ds41_engram_uring.hpp include/ds41_engram_stall_log.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread tests/test_engram_read_rings_host.cpp -o $@
 
 DRAFT_LANES_DEPS := tests/test_engram_draft_lanes_host.cpp include/ds41_engram_draft_lanes.hpp include/ds41_engram_draft_prefetch.hpp include/ds41_engram_uring.hpp include/ds41_engram_stall_log.hpp include/ds41_config.h
