@@ -863,20 +863,13 @@ void test_memory_accounting_async_layout_share_and_eviction() {
     REQUIRE(lay_on.off_pre_think_cscore == lay_on.off_pre_think_ckv + 6144u);
     REQUIRE(lay_on.total_bytes == lay_off.total_bytes + 12288u);
 
-    // 3. Share eligibility & max_tokens=1 materialization.
+    // 3. Share eligibility.
     REQUIRE(pt::share_snapshot_eligible(true, false, 1000, pt::kCkptId, 999, true, true));
     REQUIRE(!pt::share_snapshot_eligible(true, false, 1000, pt::kCkptId, 999, false, true)); // disabled
     REQUIRE(!pt::share_snapshot_eligible(true, true, 1000, pt::kCkptId, 999, true, true));   // resident
     REQUIRE(!pt::share_snapshot_eligible(true, false, 1000, pt::kCkptId, 999, true, false)); // invalid delta
     REQUIRE(!pt::share_snapshot_eligible(true, false, 1000, pt::kCkptId, 1000, true, true)); // wrong hit len
     REQUIRE(pt::share_snapshot_eligible(true, false, 1000, 0, 1000, false, false));          // regular ckpt 0
-
-    const auto p_think = make_thinking_prompt(512);
-    std::vector<int32_t> p_plain = p_think;
-    p_plain.back() = 42;
-    REQUIRE(!pt::should_materialize_ckpt0_on_finish(false, true, false, p_think.data(), p_think.size(), 256));
-    REQUIRE(pt::should_materialize_ckpt0_on_finish(false, true, true, p_think.data(), p_think.size(), 256));
-    REQUIRE(!pt::should_materialize_ckpt0_on_finish(false, true, true, p_plain.data(), p_plain.size(), 256));
 
     // 4. DSpark window rewind edge cases.
     {

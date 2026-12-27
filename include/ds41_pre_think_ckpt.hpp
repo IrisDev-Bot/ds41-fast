@@ -199,20 +199,6 @@ inline constexpr bool share_snapshot_eligible(
            snap_seq_len == hit_len + 1 && pre_think_valid_for_hit;
 }
 
-// Materialize copied ckpt 0 on finish even when resident ckpt 1 is on (e.g. max_tokens=1)
-// if this prompt is eligible for a pre-<think> checkpoint.
-inline bool should_materialize_ckpt0_on_finish(
-    bool was_cancelled,
-    bool resident_enabled,
-    bool pre_think_enabled,
-    const int32_t* prompt_tokens,
-    size_t prompt_len,
-    int32_t min_prefix_tokens
-) noexcept {
-    if (was_cancelled || !resident_enabled) return true;
-    return pre_think_enabled && eligible_prompt(prompt_tokens, prompt_len, min_prefix_tokens);
-}
-
 // Deterministic per-slot capture arming from CMD_FORWARD metadata (identical on every rank).
 struct CaptureTarget {
     int32_t slot_id        = -1;

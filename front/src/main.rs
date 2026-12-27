@@ -40,6 +40,8 @@ const METRICS_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_REQ_BYTES: usize = 32 * 1024 * 1024;
 const EOS_TOKEN_ID: i32 = 1;
+/// The ids that the engine knows as `<think>` and `</think>` (`include/ds41_config.h`).
+const THINK_TOKEN_IDS: (i32, i32) = (128_821, 128_822);
 const VOCAB_SIZE: i32 = 129_280;
 const MAX_CACHE_SALT_BYTES: usize = 4096;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -8845,6 +8847,12 @@ fn peer_closed(stream: &TcpStream) -> bool {
     stream.set_nonblocking(false).is_err() || closed
 }
 
+fn think_ids_match_engine(tokenizer: &tokenizer1214::BpeTokenizer1214) -> bool {
+    let (start, end) = THINK_TOKEN_IDS;
+    tokenizer.special_token_id(encoding1214::THINK_START) == Some(start)
+        && tokenizer.special_token_id(encoding1214::THINK_END) == Some(end)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let cli = match parse_cli_args(&args) {
@@ -8958,6 +8966,10 @@ fn main() {
     if !tokenizer.eos_matches_engine() {
         eprintln!("ds41-serve: tokenizer EOS special token ID does not match engine EOS token ID ({EOS_TOKEN_ID})");
         std::process::exit(1);
+    }
+    // DS41_PRE_THINK_CKPT looks for fixed ids. With others it stores nothing, which changes no answer.
+    if std::env::var("DS41_PRE_THINK_CKPT").is_ok_and(|v| v == "1") && !think_ids_match_engine(&tokenizer) {
+        eprintln!("ds41-serve: WARNING: DS41_PRE_THINK_CKPT=1 has no effect: <think> and </think> are not {THINK_TOKEN_IDS:?} in this tokenizer");
     }
     // The engine alone decides whether it drafts from text, so its default is the only one.
     let asked_for = std::env::var("DS41_EDIT_COPY").is_ok_and(|v| !matches!(v.trim(), "" | "0"));
@@ -18042,5 +18054,28 @@ sys.stdout.buffer.write(out.tobytes())
         }
 
         let _ = std::fs::remove_file(&glp_path);
+    }
+
+    #[test]
+    fn the_think_ids_are_those_of_the_engine() {
+        let engine = include_str!("../../include/ds41_config.h");
+        let has = |name: &str, id: i32| {
+            engine.lines().any(|l| l.split_whitespace().collect::<Vec<_>>().join(" ").contains(&format!("{name} = {id};")))
+        };
+        assert!(has("kThinkStartTokenId", THINK_TOKEN_IDS.0) && has("kThinkEndTokenId", THINK_TOKEN_IDS.1));
+
+        // The built-in test vocabulary has other ids for both, a tokenizer.json with the right ones passes.
+        assert!(!think_ids_match_engine(&tokenizer1214::BpeTokenizer1214::builtin_fallback()));
+        let path = std::env::temp_dir().join(format!("ds41_think_ids_{}.json", std::process::id()));
+        for (end, want) in [(THINK_TOKEN_IDS.1, true), (THINK_TOKEN_IDS.1 + 1, false)] {
+            let json = format!(
+                r#"{{"added_tokens":[{{"id":{},"content":"<think>","special":true}},{{"id":{end},"content":"</think>","special":true}}],"model":{{"vocab":{{"a":5}},"merges":[]}}}}"#,
+                THINK_TOKEN_IDS.0
+            );
+            std::fs::write(&path, json).unwrap();
+            let tok = tokenizer1214::BpeTokenizer1214::from_hf_json(&path).unwrap();
+            assert_eq!(think_ids_match_engine(&tok), want, "</think> = {end}");
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }

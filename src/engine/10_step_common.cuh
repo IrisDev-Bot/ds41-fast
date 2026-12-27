@@ -1197,6 +1197,7 @@ inline void maybe_append_pre_think_ckpt_locked(
     }
     if (!has_ckpt0) return;
     ckpts.push_back({ds41::ParkedSlotPrefixManager::kCkptPreThink, pre_len});
+    if (engine->cfg.rank == 0) std::fprintf(stderr, "[ds41_engine] pre_think_ckpt slot=%d stored at %d\n", slot, pre_len);
 }
 
 inline bool checkpoint_slot_lockstep_locked(
