@@ -20,7 +20,7 @@ constexpr size_t P = kPageBytes;
 void test_switch() {
     const auto is = [](Switch s, bool weights, bool experts, bool speeds) { return s.weights() == weights && s.experts() == experts && s.speeds() == speeds; };
     for (const int world : {1, 2, 3, 4}) {
-        CHECK(is(switch_of(nullptr, world), world <= 3, world <= 3, world <= 3));
+        CHECK(is(switch_of(nullptr, world), true, true, true));
         CHECK(is(switch_of("0", world), false, false, true) && is(switch_of("", world), false, false, true) && is(switch_of("3", world), false, false, true));
         CHECK(is(switch_of("1", world), true, true, true) && is(switch_of("2", world), true, false, true));
         CHECK(is(switch_of("-1", world), false, false, false));

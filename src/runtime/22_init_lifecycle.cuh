@@ -1735,7 +1735,7 @@ bool Ds41Tp4Runtime::init(
                      mode == 1 ? 1 : 19, mode == 3 ? ", one query per CTA in layers 2-19" : "");
     }
     const char* search = std::getenv("DS41_KV_SEARCH_ASIDE");
-    kv_search_mode_ = ds41::longctx::kv_search_mode(search);
+    kv_search_mode_ = ds41::longctx::kv_search_mode(search, weights_->world_size());
     if (!ds41::decode_fused::decode_pdl_env_enabled()) kv_search_mode_ &= ~ds41::kv_search::kBack;
     if (search)
         std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_KV_SEARCH_ASIDE=%u\n", weights_->rank(), static_cast<unsigned>(kv_search_mode_));

@@ -231,8 +231,9 @@ std::vector<Row> table() {
         {"DS41_KV_PACKED_ONLY", "1", kOn, [] { return b(ds41::kv_layout::kv_packed_only_from_env()); }},
         {"DS41_CSA2_SHARED_BIGM", "1", kOn, [] { return b(ds41::runtime::csa2_shared_bigm_enabled()); }},
         {"DS41_LONGCTX_CERT_PRUNE", "1", kOn, {}, flags, "parse_env_tristate(\"DS41_LONGCTX_CERT_PRUNE\") != 0"},
-        {"DS41_KV_SEARCH_ASIDE", "0", kOptIn, [] {
-            return n(static_cast<int>(ds41::longctx::kv_search_mode(std::getenv("DS41_KV_SEARCH_ASIDE")))); }},
+        {"DS41_KV_SEARCH_ASIDE", "3", kOn, [] { // at four nodes only
+            const auto mode = [](int w) { return static_cast<int>(ds41::longctx::kv_search_mode(std::getenv("DS41_KV_SEARCH_ASIDE"), w)); };
+            return mode(1) || mode(2) || mode(3) ? std::string("other") : n(mode(4)); }},
         // Speculation
         {"DS41_SPEC_VERIFY_MODE", "gumbel", kValue, [] {
             return std::string(ds41::bverify::parse_spec_verify_policy_env() == ds41::bverify::SpecVerifyPolicy::Gumbel ? "gumbel" : "other"); }},
@@ -330,9 +331,8 @@ std::vector<Row> table() {
             const auto on = [](int w) { return ds41::dense_one::decide(w, true, std::getenv("DS41_DENSE_ONE_COPY")).on; };
             return on(3) || on(4) || on(1) != on(2) ? "other" : b(on(1)); }},
         {"DS41_PAGE_KINDS", "1", kOn, [] {
-            // One to three nodes. Four: off.
             const auto value = [](int w) { return ds41::page_kinds::switch_from_env(w).value; };
-            return value(1) != value(2) || value(3) != value(2) || value(4) != -1 ? "other" : n(value(2)); }},
+            return value(1) != value(2) || value(3) != value(2) || value(4) != value(2) ? "other" : n(value(2)); }},
         {"DS41_SHARD_ATTN_DECODER", "1", kOn, [] {
              return b(ds41::attn_shard_load::decide(2, std::getenv("DS41_SHARD_ATTN_DECODER"), false).on);
          }},
@@ -381,10 +381,10 @@ std::vector<Row> table() {
         {"DS41_C1_ADAPT_MAX_K", "8", kValue, [] { return n(ds41::c1::C1AdaptConfig::from_env().adapt_max_k); }},
         {"DS41_C1_PLD", "1", kOn, [] { return b(ds41::c1::C1AdaptConfig::from_env().pld_enabled); }},
         {"DS41_EDIT_COPY", "1", kOn, [] {
-             using ds41::edit_copy::Config; // off at four nodes
+             using ds41::edit_copy::Config;
              constexpr int k = ds41::kv_layout::kMaxCopyK;
              return b(Config::from_env(1).max_k == k && Config::from_env(2).max_k == k &&
-                      Config::from_env(3).max_k == k && Config::from_env(4).max_k == 0); }},
+                      Config::from_env(3).max_k == k && Config::from_env(4).max_k == k); }},
         {"DS41_C1_PLD_MAX_K", "8", kValue, [] {
              using ds41::c1::C1AdaptConfig; // at two nodes only; one, three and four keep the depth of the drafter
              return C1AdaptConfig::from_env(1).pld_max_k == 0 && C1AdaptConfig::from_env(3).pld_max_k == 0 &&
