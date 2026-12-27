@@ -14,7 +14,7 @@ Version **v0.19.0** · [Changelog](CHANGELOG.md) · [Quick start](#-quick-start)
 | **[TP=4 Switchless Ring](docs/switchless-ring.md)** | 4 Sparks, 4 cables, own build | **95.5** | 107.5&nbsp;tok/s | 93.9&nbsp;tok/s | 17,782&nbsp;tok/s |
 | **[TP=3 Switchless Ring](docs/tp3.md)** | 3 Sparks, 3 cables | **85.2** | 86.8&nbsp;tok/s | 73.8&nbsp;tok/s | 14,797&nbsp;tok/s |
 | **[TP=2](docs/tp2.md)** | 2 Sparks, 1 cable | **74.6** | 57.0&nbsp;tok/s | 50.4&nbsp;tok/s | 9,160&nbsp;tok/s |
-| **[TP=1](docs/tp1.md)** | 1 Spark | **62.3** | 20.7&nbsp;tok/s | 20.7&nbsp;tok/s | 5,335&nbsp;tok/s |
+| **[TP=1](docs/tp1.md)** | 1 Spark | **62.3** | 21.4&nbsp;tok/s | 21.2&nbsp;tok/s | 5,312&nbsp;tok/s |
 
 TP is the number of Sparks that share the model. A pack of the weights only works for the number of Sparks it was made for.
 
@@ -37,16 +37,16 @@ Default settings, vision on, CUDA 13.5.79 build, GPU clock capped at 2,200&nbsp;
 
 | Test | TP=4 Switched (v0.15.0) | TP=4 Switchless Ring (v0.17.0) | TP=3 Switchless Ring (v0.20.0) | TP=2 (v0.20.0) | TP=1 (v0.20.0) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| One stream, average | 103.1† | **107.5** | 86.8 | 57.0 | 20.7 |
-| One stream, prose | 89.7† | **93.9** | 73.8 | 50.4 | 20.7 |
-| One stream, code | 113.1† | **121.1** | 98.0 | 61.3 | 21.0 |
-| One stream, structured | 118.1† | **123.1** | 96.6 | 63.4 | 22.6 |
-| 8 streams, total | 213.7 | **215.3** | 178.0 | 119.8 | 28.8 |
+| One stream, average | 103.1† | **107.5** | 86.8 | 57.0 | 21.4 |
+| One stream, prose | 89.7† | **93.9** | 73.8 | 50.4 | 21.2 |
+| One stream, code | 113.1† | **121.1** | 98.0 | 61.3 | 22.0 |
+| One stream, structured | 118.1† | **123.1** | 96.6 | 63.4 | 23.5 |
+| 8 streams, total | 213.7 | **215.3** | 178.0 | 119.8 | 32.1 |
 | 32 streams, total | **409.2** | 403.9 | 324.9 (v0.19.0) | – | – |
 | 64 streams, total | 547.5 | **553.2** | 450.6 (v0.19.0) | – | – |
-| Cold prefill, 32K | 16,961 | **17,086** | 13,838 | 8,602 | 4,819 |
-| Cold prefill, 128K | **18,143** | 17,782 | 14,797 | 9,160 | 5,335 |
-| Cold prefill, 256K | 17,728 | **17,730** | 14,715 | 9,102 | 5,180 |
+| Cold prefill, 32K | 16,961 | **17,086** | 13,838 | 8,602 | 4,821 |
+| Cold prefill, 128K | **18,143** | 17,782 | 14,797 | 9,160 | 5,312 |
+| Cold prefill, 256K | 17,728 | **17,730** | 14,715 | 9,102 | 5,194 |
 
 One stream is [`speedbench`](https://github.com/knapcio/speedbench) quick, 30 prompts of six kinds. The other rows are [`sparkDash`](https://github.com/MiaAI-Lab/sparkDash), and prefill is the length of the prompt divided by the time to the first token. The columns come from different releases, so compare them with care ([conditions](docs/benchmarks.md#where-the-numbers-are)). †v0.14.0.
 

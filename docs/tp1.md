@@ -7,7 +7,7 @@ Other topologies: [two Sparks](tp2.md) · [three](tp3.md) · [four with a switch
 ## What you get
 
 - **The original model.** What is in RAM decides how fast a token comes, never which token.
-- **Speed:** one answer at 20.7&nbsp;tok/s on average, eight together at 28.8&nbsp;tok/s ([results](#results))
+- **Speed:** one answer at 21.4&nbsp;tok/s on average, eight together at 32.1&nbsp;tok/s ([results](#results))
 - **The same APIs** as with more Sparks: OpenAI and Anthropic, with images, tools and prefix caching
 - **1M tokens** per request, prompt and answer together, 4M tokens for all requests ([how much fits](one-and-two-sparks-details.md#memory-for-long-conversations)), and **16 request slots**
 
@@ -86,29 +86,29 @@ The server listens on `127.0.0.1:8199` only and has no authentication. To use it
 
 ## Results
 
-Measured on 2026-12-26 and 27 with v0.20.0: default settings, CUDA 13.5.79 build, vision on, GLP off, GPU clock capped at 2,200&nbsp;MHz. After the start, 6.4&nbsp;GiB of memory were free, and RAM held 132 of the 384 experts per layer on average.
+Measured on 2026-12-27 with v0.20.0: default settings, CUDA 13.5.79 build, vision on, GLP off, GPU clock capped at 2,200&nbsp;MHz. After the start, 6.3&nbsp;GiB of memory were free, and RAM held 132 of the 384 experts per layer on average.
 
 | [`speedbench`](https://github.com/knapcio/speedbench) quick, one stream | Decode |
 | :--- | ---: |
-| **All (geomean)** | **20.7&nbsp;tok/s** |
-| Code | 21.0&nbsp;tok/s |
-| Prose | 20.7&nbsp;tok/s |
-| Structured | 22.6&nbsp;tok/s |
-| Agentic | 20.0&nbsp;tok/s |
-| Long context | 19.3&nbsp;tok/s |
-| Multilingual | 20.2&nbsp;tok/s |
+| **All (geomean)** | **21.4&nbsp;tok/s** |
+| Code | 22.0&nbsp;tok/s |
+| Prose | 21.2&nbsp;tok/s |
+| Structured | 23.5&nbsp;tok/s |
+| Agentic | 21.1&nbsp;tok/s |
+| Long context | 20.0&nbsp;tok/s |
+| Multilingual | 20.7&nbsp;tok/s |
 
-30 prompts at temperature 0, up to 160 tokens per answer, first token after 2.45&nbsp;s (median).
+30 prompts at temperature 0, up to 160 tokens per answer, first token after 2.35&nbsp;s (median).
 
 | [`sparkDash`](https://github.com/MiaAI-Lab/sparkDash) prompt | 8K | 32K | 64K | 128K | 256K |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| Cold prefill, tokens / TTFT, tok/s | 3,272 | 4,819 | 5,184 | 5,335 | 5,180 |
+| Cold prefill, tokens / TTFT, tok/s | 3,306 | 4,821 | 5,161 | 5,312 | 5,194 |
 
-These prompts are synthetic. Ordinary text needs more experts from the SSD: with v0.19.0 its rate was about half of the `sparkDash` rate of that version at 32K and three quarters at 128K ([numbers](one-and-two-sparks-details.md#ordinary-text-as-a-prompt)). `sparkDash` itself reports a higher rate, because it subtracts the 1.86&nbsp;s of a very short prompt ([how](benchmarks.md#how-sparkdash-measures)): 6,635&nbsp;tok/s at 32K and 5,773&nbsp;tok/s at 128K.
+These prompts are synthetic. Ordinary text needs more experts from the SSD: with v0.19.0 its rate was about half of the `sparkDash` rate of that version at 32K and three quarters at 128K ([numbers](one-and-two-sparks-details.md#ordinary-text-as-a-prompt)). `sparkDash` itself reports a higher rate, because it subtracts the 1.80&nbsp;s of a very short prompt ([how](benchmarks.md#how-sparkdash-measures)): 6,559&nbsp;tok/s at 32K and 5,730&nbsp;tok/s at 128K.
 
 | `sparkDash`, chats at once | 4 | 8 |
 | :--- | ---: | ---: |
-| Decode together, tok/s | 28.1 | 28.8 |
+| Decode together, tok/s | 28.7 | 32.1 |
 
 Prose, temperature 1.0, 400 tokens per answer.
 
