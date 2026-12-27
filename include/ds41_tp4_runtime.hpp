@@ -379,6 +379,14 @@ inline bool compute_stage_a_layer_caps(
         avg * ds41::tp2::kNumLayers, out_caps, out_min_cap, out_max_cap, min_layer_cap, profile);
 }
 
+inline uint64_t mib_up(uint64_t bytes) noexcept { return (bytes + (1ULL << 20) - 1ULL) >> 20; }
+
+// The measured reserve includes the usual engine floor. Add only the increase, both for auto and for the advice.
+inline constexpr uint64_t kAutoHeadroomFloorMiB = 3584ULL;
+inline constexpr uint64_t headroom_for_floor(uint64_t measured_mib, uint64_t floor_mib) noexcept {
+    return measured_mib + (floor_mib > kAutoHeadroomFloorMiB ? floor_mib - kAutoHeadroomFloorMiB : 0ULL);
+}
+
 // What one rank plans its resident slots with. Exchanged between the ranks as raw bytes, so without padding.
 struct AutoSlotBudget {
     uint64_t avail_mib                = 0ULL;
@@ -389,6 +397,14 @@ struct AutoSlotBudget {
     uint64_t target_headroom_mib      = kDefaultAutoHeadroomMiB;
     uint32_t min_layer_cap            = 0u;
     uint32_t fallback_avg_cap         = 0u;
+
+    void reserve_startup(uint64_t later_bytes, uint64_t hidden_mib) noexcept {
+        // Use the engine floor before adding whole pages and Engram buffers. The measurement already includes them.
+        target_headroom_mib = headroom_for_floor(target_headroom_mib, min_free_ram_mib);
+        min_free_ram_mib += mib_up(later_bytes);
+        // The final check sees MemAvailable alone.
+        if (target_headroom_mib > min_free_ram_mib) avail_mib += std::min(hidden_mib, target_headroom_mib - min_free_ram_mib);
+    }
 
     uint32_t max_total(uint64_t carveout_bytes) const noexcept {
         return compute_auto_total_slots(avail_mib, min_free_ram_mib, aux_bytes, carveout_bytes, slot_bytes,
@@ -457,7 +473,6 @@ inline uint32_t solve_common_auto_total_slots(
 // `later_bytes`: what the start is known to take after the experts. `advice_headroom_mib`: what the automatic plan leaves
 // (auto_headroom_mib()). A start that is refused is told a setting that leaves as much, because it takes more than the known
 // part. That reserve belongs to the usual engine floor, a higher floor comes on top.
-inline constexpr uint64_t kAutoHeadroomFloorMiB = 3584ULL;
 inline bool check_tp2_mem_budget(
     uint64_t avail_mib,
     uint64_t min_free_ram_mib,
@@ -485,8 +500,7 @@ inline bool check_tp2_mem_budget(
     }
     const uint64_t aux_mib = (aux_bytes + (1ULL << 20) - 1ULL) >> 20;
     const uint64_t later_mib  = (later_bytes + (1ULL << 20) - 1ULL) >> 20;
-    const uint64_t higher_mib = floor_mib > kAutoHeadroomFloorMiB ? floor_mib - kAutoHeadroomFloorMiB : 0ULL;
-    const uint64_t keep_mib   = std::max(floor_mib + later_mib, advice_headroom_mib + higher_mib) + aux_mib;
+    const uint64_t keep_mib   = std::max(floor_mib + later_mib, headroom_for_floor(advice_headroom_mib, floor_mib)) + aux_mib;
     const uint64_t per_avg_cap_bytes =
         static_cast<uint64_t>(ds41::tp2::kNumLayers) * std::max<uint64_t>(slot_bytes, 1ULL);
     // Display memory holds experts, but not what the start needs beside them.

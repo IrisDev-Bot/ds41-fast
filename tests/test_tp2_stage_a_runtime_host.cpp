@@ -680,12 +680,17 @@ static void test_budget_counts_engram_buffers() {
                 // Automatic plans, also with a high DS41_MIN_FREE_MIB and with memory that MemAvailable does not show.
                 for (const Rows& r : rows) for (const uint64_t floor : {3584ULL, 6000ULL, 8704ULL, 12000ULL}) {
                     for (const uint64_t hidden : {0ULL, 276ULL, 9000ULL}) {
-                        const uint64_t floor_mib = floor + (whole_b + r.later_b + kMiB - 1ULL) / kMiB;
-                        const uint64_t unseen    = std::min<uint64_t>(hidden, r.head > floor_mib ? r.head - floor_mib : 0ULL);
-                        const uint32_t total = sa::solve_auto_total_slots(avail + unseen, floor_mib, aux_b, 0ULL, slot, spec.min_layer_cap,
-                                                                          spec.default_avg_cap, ds41::tp2_budget::CapProfile::Routed, r.head);
+                        sa::AutoSlotBudget b{avail, floor, aux_b, 0ULL, slot, r.head, spec.min_layer_cap, spec.default_avg_cap};
+                        b.reserve_startup(whole_b + r.later_b, hidden);
+                        const uint32_t total = sa::solve_common_auto_total_slots(&b, 1, ds41::tp2_budget::CapProfile::Routed);
                         REQ_CHECK(sa::check_tp2_mem_budget(avail, floor, uint64_t{total} * slot, aux_b + whole_b, slot,
                                                            total / tp2::kNumLayers, nullptr, nullptr, 0ULL, r.later_b, r.head));
+                        // Raising the floor leaves the same room above it, including the same share of hidden memory.
+                        const uint64_t normal = 3584ULL + sa::mib_up(whole_b + r.later_b);
+                        const uint64_t unseen = std::min<uint64_t>(hidden, r.head > normal ? r.head - normal : 0ULL);
+                        REQ_CHECK(b.target_headroom_mib == r.head + (floor - 3584ULL));
+                        REQ_CHECK(b.avail_mib == avail + unseen);
+                        REQ_CHECK(sa::mib_up(uint64_t{total} * slot + aux_b) + floor + (r.head - 3584ULL) <= avail + unseen);
                         // With the default floor the buffers change nothing in the plan of real servers.
                         if (floor == 3584ULL && hidden <= 276ULL) {
                             REQ_CHECK(total == sa::solve_auto_total_slots(avail + hidden, floor + whole_b / kMiB, aux_b, 0ULL, slot, spec.min_layer_cap,
@@ -695,6 +700,30 @@ static void test_budget_counts_engram_buffers() {
                 }
             }
         }
+    }
+    // At the launcher's 3072 + 512 MiB floor the exact common total must stay the same; a raised floor takes experts.
+    for (const int world : {1, 2}) {
+        const auto spec = ds41::tp::NvmeOffloadSpec::for_world(world);
+        const uint64_t slot = tp2::compact_slot_layout(spec.blob_offsets()).stride_bytes;
+        const uint64_t head = sa::auto_headroom_mib(world, true) - (world == 2 ? 334ULL : 0ULL); // two nodes with long chunks
+        const uint64_t later = whole_b + (world == 1 ? 654258176ULL : 255148032ULL);
+        const auto profile = ds41::tp2_budget::CapProfile::Routed;
+        std::array<sa::AutoSlotBudget, 2> old{}, now{}, raised{};
+        for (int rank = 0; rank < world; ++rank) {
+            const uint64_t hidden = rank ? 0ULL : 276ULL, avail = rank ? 96000ULL : 95000ULL;
+            const uint64_t display = (rank ? 831ULL : 2500ULL) * kMiB;
+            const uint64_t floor = 3584ULL + (later + kMiB - 1) / kMiB;
+            const uint64_t unseen = std::min<uint64_t>(hidden, head > floor ? head - floor : 0ULL);
+            old[rank] = {avail + unseen, floor, 920ULL * kMiB, display, slot, head, spec.min_layer_cap, spec.default_avg_cap};
+            now[rank] = {avail, 3584ULL, 920ULL * kMiB, display, slot, head, spec.min_layer_cap, spec.default_avg_cap};
+            raised[rank] = now[rank];
+            raised[rank].min_free_ram_mib += 1024;
+            raised[rank].reserve_startup(later, hidden);
+            now[rank].reserve_startup(later, hidden);
+        }
+        const auto total = sa::solve_common_auto_total_slots(now.data(), world, profile);
+        REQ_CHECK(total == sa::solve_common_auto_total_slots(old.data(), world, profile));
+        REQ_CHECK(total > sa::solve_common_auto_total_slots(raised.data(), world, profile));
     }
     // Two ranks with different free memory name different numbers. The smaller one passes on both.
     {

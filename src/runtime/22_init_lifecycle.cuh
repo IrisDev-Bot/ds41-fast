@@ -2766,13 +2766,11 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         (engram_.startup_spare_bytes ? uint64_t{engram_.startup_spare_bytes(cfg_.max_batch_tokens)} >> 20 : 0ULL);
     const uint64_t engram_later_bytes = engram_.startup_bytes ? uint64_t{engram_.startup_bytes(cfg_.max_batch_tokens)} : 0ULL;
     if (tp2_stage_a::is_tp2_avg_cap_auto(env_avg_cap)) {
-        // Not more than the checks below, which see MemAvailable alone, let pass. The headroom was measured with whole pages.
-        const uint64_t floor_mib  = min_free_ram_mib_ + ((whole_pages + engram_later_bytes + (1ULL << 20) - 1ULL) >> 20);
-        const uint64_t unseen_mib = std::min<uint64_t>(dense_free_mib(avail_mib), auto_headroom_mib > floor_mib ? auto_headroom_mib - floor_mib : 0ULL);
-        const tp2_stage_a::AutoSlotBudget own_budget{
-            avail_mib + unseen_mib, floor_mib, aux_tp2_bytes,
+        tp2_stage_a::AutoSlotBudget own_budget{
+            avail_mib, min_free_ram_mib_, aux_tp2_bytes,
             is_mode_a ? tp2_display_carveout_.remaining_bytes() : 0ULL, resident_slot_bytes,
             auto_headroom_mib, offload_spec.min_layer_cap, default_avg_cap};
+        own_budget.reserve_startup(whole_pages + engram_later_bytes, dense_free_mib(avail_mib));
         std::array<tp2_stage_a::AutoSlotBudget, kWorldSize> budgets{};
         budgets[0]       = own_budget;
         int budget_ranks = 1;
@@ -2796,7 +2794,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
                      static_cast<unsigned long long>(avail_mib),
                      static_cast<unsigned long long>(tp2_display_carveout_.total_bytes() >> 20),
                      static_cast<unsigned long long>(tp2_display_carveout_.remaining_bytes() >> 20),
-                     static_cast<unsigned long long>(std::max<uint64_t>(min_free_ram_mib_, auto_headroom_mib)));
+                     static_cast<unsigned long long>(std::max(own_budget.min_free_ram_mib, own_budget.target_headroom_mib)));
     } else {
         total_slots = ds41::tp2::kNumLayers * tp2_stage_a::residents_for_avg_cap(
             tp2_stage_a::resolve_tp2_avg_cap(env_avg_cap, default_avg_cap), resident_slot_bytes);

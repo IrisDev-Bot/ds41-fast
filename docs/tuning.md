@@ -21,7 +21,7 @@ These are the only settings normally configured per cluster. `DS41_HOSTS`, `DS41
 | `DS41_KV_TOKENS` | `20971520` (three Sparks: `8388608`, one and two: `4194304`) | Aggregate lossless KV pool tokens per rank (`1024..33554432`). |
 | `DS41_MAX_MODEL_LEN` | `1048576` | Maximum prompt + generation length (`1024..1048576`, `<= DS41_KV_TOKENS`). |
 | `DS41_ENGRAM_SAFETY_FLOOR_MIB` | `4096` (one or two Sparks: `3072`) | Post-runtime RAM reserve before sizing the Engram hot cache (`>= 3072`). Without the launcher the engine uses `9216`, or `3072` on one or two Sparks. |
-| `DS41_MIN_FREE_MIB` | `3072` | Preflight and watchdog `MemAvailable` floor in MiB (`>= 3072`). On three and four Sparks the preflight also checks that the pack fits above it. On one to three Sparks the launcher gives the engine a floor 512&nbsp;MiB higher, so the KV cache stops growing before the watchdog stops the server. |
+| `DS41_MIN_FREE_MIB` | `3072` | Preflight and watchdog `MemAvailable` floor in MiB (`>= 3072`). On three and four Sparks the preflight also checks that the pack fits above it. On one to three Sparks the launcher gives the engine a floor 512&nbsp;MiB higher, so the KV cache stops growing before the watchdog stops the server. On one and two Sparks, raising the floor by 1&nbsp;GiB also makes `DS41_TP2_AVG_CAP=auto` leave 1&nbsp;GiB more for it. Fewer experts fit in RAM. |
 | `DS41_PREBOOT_COMPACT` | `1` | Non-fatal pre-launch `compact_memory` pass (`0` to skip). |
 | `DS41_VERIFY_ENGRAM` | `1` (not in the example) | Before a start, each node compares its two Engram tables with the SHA-256 in `engram_manifest.json` in the pack directory. The engine cannot notice two swapped tables of the same size, and they would change the output. [More](#ds41_verify_engram) |
 
