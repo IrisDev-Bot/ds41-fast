@@ -441,7 +441,7 @@ struct VocabSyntaxTable {
             return any_digit;
         };
 
-        // Classify every token and discover canonical single-token delimiters/triggers.
+        // Pass 1: Classify every token and discover canonical single-token delimiters/triggers.
         for (int32_t v = 0; v < V; ++v) {
             const char* raw = token_strs[v];
             if (!raw || !*raw) continue;
@@ -585,7 +585,7 @@ struct VocabSyntaxTable {
             }
         }
 
-        // Auto-pair single-token XML/DSML tags (<tag> -> </tag>) and partial tags (<tag -> [tag, >]).
+        // Pass 2: Auto-pair single-token XML/DSML tags (<tag> -> </tag>) and partial tags (<tag -> [tag, >]).
         // Build a cold temporary lookup only during startup init (never on hot path!).
         std::vector<std::pair<std::string, int32_t>> str_to_id;
         str_to_id.reserve(static_cast<size_t>(V));

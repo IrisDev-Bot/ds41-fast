@@ -457,7 +457,7 @@ int main() {
         const auto r_dec = sb::resolve_cluster_agreement(all_decline, 4, w_b10);
         assert(!r_dec.pp_ok && !r_dec.transport_mismatch);
 
-        // P0-2 regression: [10 bands, 20 bands, 10 bands, 0 decline] MUST NOT suppress transport_mismatch!
+        // Pass 2 P0-2 regression: [10 bands, 20 bands, 10 bands, 0 decline] MUST NOT suppress transport_mismatch!
         const uint64_t mixed_with_zero[4] = {
             sb::pack_cluster_agreement_word(true, w_b10, false, false),
             sb::pack_cluster_agreement_word(true, w_b20, false, false),
@@ -469,7 +469,7 @@ int main() {
         const auto r_mix_from_zero = sb::resolve_cluster_agreement(mixed_with_zero, 4, 0ULL);
         assert(!r_mix_from_zero.pp_ok && r_mix_from_zero.transport_mismatch);
 
-        // P0-2 regression: SingleBatch fallback W2 band mismatch (10 vs 20) MUST fail closed even when all decline PP!
+        // Pass 2 P0-2 regression: SingleBatch fallback W2 band mismatch (10 vs 20) MUST fail closed even when all decline PP!
         const uint64_t sb10 = sb::encode_single_batch_w2_wire(16384, true, true, 10, 2097152ULL);
         const uint64_t sb20 = sb::encode_single_batch_w2_wire(16384, true, true, 20, 1048576ULL);
         assert(sb10 != 0ULL && sb20 != 0ULL && sb10 != sb20);
@@ -481,7 +481,7 @@ int main() {
         const auto r_sb_bad = sb::resolve_prefill_transport_agreement(all_zero_pp, sb_bad_arr, 4, 0ULL, sb10);
         assert(!r_sb_bad.pp_ok && r_sb_bad.transport_mismatch);
 
-        // P0-2 regressions: Mode 1 staged bands (4 vs 5) and Mode 2 P13C dispatch MUST diverge on wire!
+        // Pass 3 P0-2 regressions: Mode 1 staged bands (4 vs 5) and Mode 2 P13C dispatch MUST diverge on wire!
         const uint64_t m1_st4 = sb::encode_ordinary_split_w2_wire(
             4096, 4096, 1, false, 0, 0ULL, false, 0, 0ULL, false, 0, 3u, false, 4, false, false);
         const uint64_t m1_st5 = sb::encode_ordinary_split_w2_wire(

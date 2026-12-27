@@ -22,7 +22,7 @@
 //             and predicates `kv_norm_rope_qdq_scatter` on `slot >= 0`.
 //           * Coalesces 11-14 tiny H2D `cudaMemcpyAsync` calls into ONE single
 //             pinned `DsparkCoalescedMetaSlab` transfer + 1-CTA in-graph unpack!
-//   17F.3 — Forensic Fix for `draft = 3.8 ms (C1) / 9.5 ms (C16)` Regression:
+//   17F.3 — Forensic Fix `draft = 3.8 ms (C1) / 9.5 ms (C16)` Regression:
 //           * Wave-Parallel `dspark_markov_asym_p17f_part_kernel`: eliminates
 //             `sm_v[N_WARPS][BC_TILE][12]` SMEM explosion (frees 35+ KB -> `N_WARPS=16`
 //             at B=16!) and eliminates ALL serial Lane-0 `topk_lse_push_unique<12>`

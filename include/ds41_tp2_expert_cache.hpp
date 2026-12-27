@@ -1569,7 +1569,7 @@ private:
         const uint32_t cap = effective_cap();
         // honor MRU probation window (never evict a slot touched within the last
         // `mru_protect_steps_` steps unless all unpinned unprotected slots are in probation).
-        // deterministic fallback when all unpinned candidates are within probation.
+        // Pass 1: deterministic fallback when all unpinned candidates are within probation.
         // CoRouted needs no window in decode: its score knows which recent experts belong to the present text.
         const bool has_window = mru_protect_steps_ > 0u &&
                                 (policy_ == EvictionPolicy::DecayingLfu ||

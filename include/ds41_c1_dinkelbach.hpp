@@ -6,7 +6,7 @@
 // Namespace: ds41::c1_dink
 //
 // This is the optional ConfHead controller, NOT the default C1 renewal
-// tree. Both can use the prose prices below. Keep the
+// tree. Both can use the prose prices below. Keep the older
 // factory for existing callers. BINV planning never consumes wall time.
 //
 // Lossless & Causality Guarantees:

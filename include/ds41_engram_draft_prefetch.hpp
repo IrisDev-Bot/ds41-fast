@@ -48,7 +48,7 @@ inline constexpr bool can_use_compact_roce_m(int M, int sp_min_m) noexcept {
 }
 
 inline bool parse_engram_draft_prefetch_str(const char* v) noexcept {
-    if (!v || !*v) return true; // Default ON in
+    if (!v || !*v) return true; // Default ON
     if (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N' ||
         ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'f' || v[1] == 'F'))) {
         return false;
@@ -90,7 +90,7 @@ inline constexpr int ready_l14_depths(int B, int published, int l1_done) noexcep
 // Async background RoCE gather on isolated legacy peer_links_::qp for M <= 96 decode
 // when GPU collectives run exclusively on ring_qp (ring_direct_active && direct_mr_active).
 inline bool parse_engram_async_roce_str(const char* v) noexcept {
-    if (!v || !*v) return true; // Default ON in (0-ULP, BINV=1, isolated QP)
+    if (!v || !*v) return true; // Default ON (0-ULP, BINV=1, isolated QP)
     if (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N' ||
         ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'f' || v[1] == 'F'))) {
         return false;
@@ -109,7 +109,7 @@ inline bool engram_async_roce_enabled_from_env() noexcept {
 // owned-only 268 B entries (~51 KiB/rank @ M=32 = 5-7.5x less RoCE wire, zero 384 KiB memset/OR,
 // 1.94x smaller H2D, 0-ULP bit-identical GPU dequant!).
 inline bool parse_engram_decode_compact_roce_str(const char* v) noexcept {
-    if (!v || !*v) return true; // Default ON in (0-ULP, BINV=1)
+    if (!v || !*v) return true; // Default ON (0-ULP, BINV=1)
     if (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N' ||
         ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'f' || v[1] == 'F'))) {
         return false;

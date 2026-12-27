@@ -3,7 +3,7 @@
 `ds41-fast` is a C++/CUDA engine (`libds41_fast.so`) and a Rust server (`ds41-serve`) for **DeepSeek-V4.1-Flash-1214** on **one to four NVIDIA DGX Sparks**. One code base serves every number of Sparks.
 
 - **Transport:** 200G RoCE between the ConnectX-7 cards. Four Sparks use a [switch](tp4.md) or a [ring of cables](switchless-ring.md), three a [ring or a switch](tp3.md), two [one cable](tp2.md).
-- **Weights:** three and four Sparks hold the whole model in RAM. [One](tp1.md) and [two](tp2.md) keep the most used experts there and read the others from the SSD ([details](one-and-two-sparks-details.md)).
+- **Weights:** three and four Sparks hold all experts in RAM. [One](tp1.md) and [two](tp2.md) keep the most used experts there and read the others from the SSD ([details](one-and-two-sparks-details.md)).
 - **APIs:** OpenAI Chat Completions and Responses, Anthropic Messages, all with streaming ([running.md](running.md)).
 
 ## Where things are
@@ -18,8 +18,9 @@
 | `vision/` | Image encoder |
 | `pack/` | Turns the checkpoint into a pack for one to four Sparks |
 | `scripts/` | Start, stop, example settings, checks of a node |
-| `tests/` | `*_host` tests need only a compiler, `*_gpu` tests one GB10. The `Makefile` has a target for each |
-| `kernels/`, `sim/`, `tools/` | Reference kernels for tests, the offline simulator, tools for measurements and training |
+| `tests/` | `*_host` tests need a compiler and sometimes Python, `*_gpu` tests one GB10. `make test-host` runs all host tests |
+| `kernels/` | Kernels that the engine includes, and reference kernels for tests |
+| `sim/`, `tools/` | The offline simulator, tools for measurements and training |
 
 ## 1. Hardware & Model Invariants
 
@@ -64,7 +65,7 @@ The table above describes TP4. What changes with three ranks:
    - UE8M0 `exp_byte == 0` decodes to `2^-127` (`0x00400000`, never `0.0`); `exp_byte == 255` is the NaN sentinel (`0.0`).
    - Hybrid 1-bit (`22 B`) / 2-bit (`42 B`) / raw (`161 B`) scale encoding covers 100% of audited `1214` routed expert rows at `span <= 3`, reducing scale storage to ~15–17.5% with zero precision loss.
    - Certified CSA2 sub-page pruning uses Higham's FP32 dot cancellation bound $\gamma_D \sum |q_d| \max |k_d|$, outward rounding of `radius`/`q_norm`, GPU-matched dot order, and a `finalized` guard so open streaming sub-pages are never pruned.
-7. **Numerical Quarantine:** Requests whose hidden state, KV cache, or logits encounter NaN or Inf terminate with a typed `numerical_fault` error, reset their slot on all ranks without parking or sharing state, and leave all other concurrent requests unaffected.
+7. **Numerical Quarantine:** Requests whose hidden state, KV cache, or logits encounter NaN or Inf terminate with a typed `numerical_fault` error, reset their slot on all ranks without parking or sharing state, and leave all other concurrent requests unaffected. KV state is checked when it is stored, not when it is read ([limits](running.md#numerical-faults)).
 
 ## 3. Simulator-Gated Design Decisions
 
@@ -74,10 +75,10 @@ Optimizations enter the GPU critical path only when `sim/ds41sim` (calibrated wi
 | :--- | :--- | :--- |
 | **Hybrid 1b/2b UE8M0 Expert Scale Codes** | **KEEP** | `100%` of audited rows have `span <= 3`; cuts scale footprint to ~15–17.5% at `0 ULP`. |
 | **Grace-CPU O(1) Skeleton SAM + Gated Prose Fork** | **KEEP** | Accelerates structured/code superblocks and gated prose forks at zero extra DSpark cost. |
-| **Certified CSA2 Sub-Page Pruning (Higham)** | **KEEP** | Exact `0/512` diffs with L20 long-context indexer pruning (`DS41_LONGCTX_CERT_PRUNE=1`). |
+| **Certified CSA2 Sub-Page Pruning (Higham)** | **KEEP** | Exact `0/512` diffs with long-context indexer pruning on layers 2, 8 and 14 (`DS41_LONGCTX_CERT_PRUNE=1`). |
 | **Confidence-Scored Row Alloc & Interleaved Short Prefill** | **KEEP** | Raises concurrent aggregate decode and cuts short-prompt TTFT under load. |
 | **Draft-Time `io_uring` Engram Prefetch + APST Keepalive** | **KEEP** | Hides Layer-1 NVMe stall behind DSpark drafting and prevents NVMe idle-power spikes. |
 | **Bidirectional 2-Branch DSpark SpecTree** | **REJECTED** | Second full bidirectional DSpark pass (~3.1 ms) outweighs prose acceptance gain. |
 | **Z2B-MXFP8 Dense Bit-Plane Compression** | **REJECTED** | Unpack cost exceeds DRAM savings at GB10's 2200 MHz clock cap. |
 | **Lossy `--turbo` Modes / W6A8 Drafter Layers** | **EXCLUDED** | Violates lossless weight fidelity or degrades speculative acceptance. |
-| **GPU-Initiated RDMA Doorbell / Polling in Graphs** | **EXCLUDED** | Known GB10 hard-reset hazard; runtime uses segmented CUDA Graphs with host-coordinated RDMA. |
+| **RDMA Doorbells Rung by the GPU** | **EXCLUDED** | Known GB10 hard-reset hazard. The host posts every transfer; the GPU only polls flags in memory. |

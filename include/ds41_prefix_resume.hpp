@@ -32,7 +32,7 @@
 //     ced_exact_win_tail_for_layer(20) = 128 + 127 * 19 = 2541 rows, so
 //     P - 2541 >= s + 2540, i.e. s <= P - 5081. We use the conservative
 //     2560 (= ced_keep_tail_for_layer(20), the non-exact trim) => P - 5100.
-//   - `ds41_swa_cone::min_replay_tokens()` = 3072 only covers the encoder cone
+//   - A replay of 3072 tokens only covers the encoder cone
 //     (2540) plus page guards; it ignores the trapezoid and is NOT sufficient.
 //
 // Two exactness levels (see the DS41_PREFIX_RESUME row in docs/tuning.md):

@@ -229,7 +229,7 @@ static void test_internal_ot_fork_exhaustive_tvd_and_lift() {
                     if (p_rej0 <= 0.0) continue;
 
                     const auto q2 = softmax_f64(q0_logits.data(), V, inv_tq_sib, d1);
-                    const auto q2_pl = softmax_f64(q0_logits.data(), V, inv_tq, d1); // gamma=1 Plackett-Luce for
+                    const auto q2_pl = softmax_f64(q0_logits.data(), V, inv_tq, d1); // gamma=1 Plackett-Luce
 
                     // Stage-2 residual r2(v) = max(0, p_res(v) - q2(v))
                     std::vector<double> r2(static_cast<size_t>(V), 0.0);

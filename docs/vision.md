@@ -83,7 +83,7 @@ DS41_ENV=(DS41_VISION_DP=1)
 ```
 
 - **Which images:** a request with two or more images to encode. Image `i` goes to rank `i % world_size`, counting only images that are not cached and not inside a reused prefix. A single image stays on rank 0, as without the switch. Large and small images are not balanced against each other.
-- **Same features:** the nodes run the rank-0 encoder on the same weights and on the BF16 patches that it makes from its input as its first step. The GPU test compares the bytes (`make test-v07-vision-gpu`).
+- **Same features:** the nodes run the rank-0 encoder on the same weights and on the BF16 patches that it makes from its input as its first step. The GPU test compares the bytes (`make test-vision-gpu VISION_PACK=<pack_dir>/vision_1214.ds41`).
 - **Memory:** no extra weights, because every default `rank{r}.ds41` already holds all vision tensors. Ranks 1 and up reserve the encoder workspace that rank 0 has anyway (`211.30 MiB` each), and need up to about 95 MiB of host RAM for the pixels while they encode, on two nodes up to 128 MiB.
 - **Transport:** patches (up to 10.3 MiB per image) and features (up to 10 MiB) use the control connection. On the three-node ring that is the management LAN, so the gain depends on it.
 - **Failures:** if a node fails or stays silent, the request fails and the cluster connection is closed, as with `DS41_VISION_TP`.
@@ -122,7 +122,7 @@ DS41_ENV=(DS41_VISION_ASYNC=1)
 ```
 
 - **What changes for running streams:** while an image is encoded, each engine step takes up to `DS41_VISION_ASYNC_QUANTUM_MS` longer (default `40`, allowed 8–100). The image itself takes longer when other streams run, because it only gets that share of each step.
-- **Same features:** the slices are ranges of attention query rows. A query row reads all keys and values but no other query row, so the cuts change no bit. The host test compares the bytes on a small CPU model, and `make test-v07-vision-gpu` compares them for the real encoder.
+- **Same features:** the slices are ranges of attention query rows. A query row reads all keys and values but no other query row, so the cuts change no bit. The host test compares the bytes on a small CPU model, and `make test-vision-gpu VISION_PACK=<pack_dir>/vision_1214.ds41` compares them for the real encoder.
 - **Prefill:** a step runs an image slice or a prefill chunk, never both. While both wait they take turns.
 - **Memory:** nothing extra on the GPU. Each image needs up to about 20 MiB of host RAM while it is encoded, at most four at once; further images wait in line. If `MemAvailable` is too close to `DS41_MIN_FREE_MIB`, the image request fails with HTTP 503 and decoding goes on.
 - **Failures:** if the client disconnects or its timeout passes, the job ends shortly after. A failed job fails only its own request and is not retried. Features reach the request and the cache only after the whole image is encoded. If a GPU wait fails, the engine stops, as after any other GPU fault.

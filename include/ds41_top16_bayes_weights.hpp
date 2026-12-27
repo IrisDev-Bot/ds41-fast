@@ -4,11 +4,11 @@
 // ds41_top16_bayes_weights.hpp — Pass 26C / Pass 16D < 4 KB Bayes-Optimal
 //   Exact-Gumbel Top-16 Candidate Scorer + Dynamic Renewal Tree + PB-B18 Helper
 //
-// Zero-Overfit Live-DS41TRC2 Refit (L2-anchored warm-start from
+// Zero-Overfit Live-DS41TRC2 Refit (L2-anchored warm-start from the previous fit
 // 2.0M-step general prior, mu=0.5, strict 5-fold prompt-grouped CV across all
 // 3,303 real live 4-Spark <think> T=1.0 steps / 29 prompts / 7 diverse domains):
 //   - Weight footprint: 940 FP32 floats = 3,760 bytes (< 4 KB L1 page, ZERO pack file,
-//     0.00 us extra latency vs Pass 16D, 0-ULP CPU==GPU warp-parallel parity!)
+//     0.00 us extra latency vs the previous fit, 0-ULP CPU==GPU warp-parallel parity!)
 //   - 100% Lossless (0-ULP pointwise parity / TVD = 0.0 under Shared-Gumbel GSAMPLE=2)
 //   - Held-out 5-fold CV calibration:
 //       * ECE:   0.0337 -> 0.0032 (10.5x better calibration across all depths 0..4!)

@@ -914,7 +914,7 @@ void rt_moe_decode_w1w3_p15i_k16seq_kernel(
             store_w(wreg);
             __syncthreads();
 
-            // W1 sequential across all K-steps
+            // Pass 1: W1 sequential across all K-steps
             #pragma unroll 1
             for (int ks = 0; ks < k_steps; ++ks) {
                 const int kb0 = ks * 16;
@@ -934,7 +934,7 @@ void rt_moe_decode_w1w3_p15i_k16seq_kernel(
                 __syncthreads();
             }
 
-            // W3 sequential across all K-steps
+            // Pass 2: W3 sequential across all K-steps
             #pragma unroll 1
             for (int ks = 0; ks < k_steps; ++ks) {
                 const int kb0 = ks * 16;
@@ -1251,7 +1251,7 @@ void rt_moe_decode_w1w3_p13c_k32pp_kernel(
                 }
             };
 
-            // ALL K-steps of W1 sequentially (keeps LPDDR5X banks open on w1_e!)
+            // Pass 1: ALL K-steps of W1 sequentially (keeps LPDDR5X banks open on w1_e!)
             #pragma unroll 1
             for (int ks = 0; ks < k_steps; ++ks) {
                 const int kb0 = ks * 32;
@@ -1264,7 +1264,7 @@ void rt_moe_decode_w1w3_p13c_k32pp_kernel(
                 __syncthreads();
             }
 
-            // ALL K-steps of W3 sequentially (keeps LPDDR5X banks open on w3_e!)
+            // Pass 2: ALL K-steps of W3 sequentially (keeps LPDDR5X banks open on w3_e!)
             #pragma unroll 1
             for (int ks = 0; ks < k_steps; ++ks) {
                 const int kb0 = ks * 32;

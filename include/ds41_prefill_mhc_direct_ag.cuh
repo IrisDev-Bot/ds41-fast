@@ -277,7 +277,7 @@ __device__ __forceinline__ void dev_p21b_sinkhorn_hw16(
     out_comb[static_cast<size_t>(gm) * 16 + sl] = v;
 }
 
-// Discard dead 128B L2 cache line on ephemeral `x_scratch` after read
+// Pass 24C: Discard dead 128B L2 cache line on ephemeral `x_scratch` after Pass 2 read
 // so L2 does not waste LPDDR5X write bandwidth flushing dead scratch rows back to DRAM.
 __device__ __forceinline__ void dev_p21b_discard_l2_128b(void* ptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
@@ -779,7 +779,7 @@ __global__ __launch_bounds__(128, 2) void rt_mhc_p21b_128t_kernel(
             continue;
         }
 
-        // RMSNorm + MXFP8 Quant with COALESCED uint4 FP8 + COALESCED uint4 scale flush!
+        // Pass 2: RMSNorm + MXFP8 Quant with COALESCED uint4 FP8 + COALESCED uint4 scale flush!
         const float inv_rms = sm_x_rsqrt[row_u];
         const uint64_t x_out_pol = x_norm_evict_last ? el : ef;
         uint8_t* sm_fp8_buf = reinterpret_cast<uint8_t*>(&smA_u4[0][0][0]); // 1,024 B (16 x 64)

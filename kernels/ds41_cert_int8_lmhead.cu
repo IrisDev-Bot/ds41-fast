@@ -7,7 +7,7 @@
 //     gains 4 extra mantissa bits (7 vs 3) -> DROPS residual norm by ~10x (`~0.29%` vs `2.85%`!),
 //     making Cauchy-Schwarz + Higham bounds ~10x tighter (`||x||*B_v ~ 0.13` logit units)!
 //   - Because `ds41-fast` uses exact FP64 Philox4x32 Gumbel-Max (`argmax_v (l_v/T + g_v)`),
-//     computing `g_v` in registers during (100% hidden behind 165.5 MB DRAM read!)
+//     computing `g_v` in registers during Pass 1 (100% hidden behind 165.5 MB DRAM read!)
 //     certifies BOTH greedy `T=0` AND sampled `T=1.0` (`top_p=1.0`) with **0 ULP exactness**,
 //     pruning >99.98% of all 129,280 vocab rows at ~2.2x+ Cold-L2 speedup (`~0.72 ms` vs `1.62 ms`)!
 //   - Uses Blackwell `int8` vectorized `int4` (16B) loads + `L2::evict_first` streaming policy
@@ -161,7 +161,7 @@ __global__ void ds41_cert_int8_build_kernel(
 }
 
 // -----------------------------------------------------------------------------
-// 2. Coalesced INT8 Coarse Screen with L2::evict_first + Inline Gumbel-Max!
+// 2. Pass 1: Coalesced INT8 Coarse Screen with L2::evict_first + Inline Gumbel-Max!
 //    Supports BOTH T=0 (greedy) AND T>0 (exact Philox4x32 Gumbel-Max)!
 //    - Uses native int8->int32 `__dp4a` with quantized x_int8? No, to keep ZERO extra
 //      activation quantization error in the bound, multiplies exact FP32 `x_in` by
@@ -339,7 +339,7 @@ __global__ void ds41_cert_int8_exact_rescore_kernel(
 }
 
 // -----------------------------------------------------------------------------
-// 5. Tensor-Core Multi-Row (M_BATCH = 2..8, e.g. M=6 C1 Verify!):
+// 5. Tensor-Core Multi-Row Pass 1 (M_BATCH = 2..8, e.g. M=6 C1 Verify!):
 //    KEY MATHEMATICAL INSIGHT: Every int8 in [-127, 127] converts to BF16 with
 //    EXACT ZERO rounding error (BF16 has 8-bit significand >= 7-bit int8)!
 //    So `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` runs W_int8[16, 5120]

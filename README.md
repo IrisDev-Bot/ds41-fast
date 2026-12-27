@@ -48,7 +48,7 @@ Default settings, vision on, CUDA 13.5.79 build, GPU clock capped at 2,200&nbsp;
 | Cold prefill, 128K | **18,143** | 17,782 | 14,797 | 9,084 | 5,335 |
 | Cold prefill, 256K | 17,728 | **17,730** | 14,715 | 8,966 | 5,180 |
 
-One stream is [`speedbench`](https://github.com/knapcio/speedbench) quick, 30 prompts of six kinds. The other rows are [`sparkDash`](https://github.com/MiaAI-Lab/sparkDash). †v0.14.0.
+One stream is [`speedbench`](https://github.com/knapcio/speedbench) quick, 30 prompts of six kinds. The other rows are [`sparkDash`](https://github.com/MiaAI-Lab/sparkDash), and prefill is the length of the prompt divided by the time to the first token. The columns come from different releases, so compare them with care ([conditions](docs/benchmarks.md#where-the-numbers-are)). †v0.14.0.
 
 More: [benchmarks and methods](docs/benchmarks.md), and all results of each topology on its page.
 

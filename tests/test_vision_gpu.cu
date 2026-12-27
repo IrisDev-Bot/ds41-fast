@@ -855,7 +855,9 @@ int main(int argc, char** argv) {
     test_engram_mask_and_bias_vl_gpu();
     if (argc >= 2 && argv[1] && argv[1][0]) {
         test_full_encoder_with_pack(argv[1]);
+    } else {
+        std::printf("SKIPPED: whole encoder on the real weights (give a vision pack as argument)\n");
     }
-    std::printf("ALL v0.7 Native Vision GPU tests PASSED!\n");
+    std::printf("[PASS] test_vision_gpu\n");
     return 0;
 }

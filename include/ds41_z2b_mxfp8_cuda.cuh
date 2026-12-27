@@ -998,7 +998,7 @@ void z2b_mxfp8_decode_seq16_kernel(
 }
 
 // ============================================================================
-// Kernel 2: 1-Cooperative Zero-Split-K Decode (M <= 16, Small-N)
+// Kernel 2: 1-Pass 4-Warp Cooperative Zero-Split-K Decode (M <= 16, Small-N)
 //   Upgraded with M_LE_8 + FAST_B32 specialization + load-before-MMA!
 //   With 100 KiB SMEM carveout: 2 CTAs/SM -> 1 wave for shared_w1/w3 & wq_a+wkv_shard.
 // ============================================================================

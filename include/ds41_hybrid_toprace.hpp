@@ -173,7 +173,7 @@ DS41_P23B_HD RankTop12LseCand extract_local_hybrid_toprace_lse(
     const int32_t k_clean = hybrid_rank_k_clean(rank, world_size);
     const int32_t k_race  = hybrid_rank_k_race(rank, world_size);
 
-    // Extract exact Top-`k_clean` by clean logit `v` (descending `cand_better`).
+    // Pass 1: Extract exact Top-`k_clean` by clean logit `v` (descending `cand_better`).
     float   cv[kAsymMaxRankCands];
     int32_t cid[kAsymMaxRankCands];
     for (int32_t k = 0; k < kAsymMaxRankCands; ++k) {
@@ -196,7 +196,7 @@ DS41_P23B_HD RankTop12LseCand extract_local_hybrid_toprace_lse(
         }
     }
 
-    // Over all tokens NOT in `Clean[0..k_clean-1]`, maintain Top-`k_race` by exact
+    // Pass 2: Over all tokens NOT in `Clean[0..k_clean-1]`, maintain Top-`k_race` by exact
     // Gumbel race score `z_v / T + G_{seed, seq_pos, gid}`, folding ALL non-winning tokens
     // cancellation-free into `(res_max, res_sum)`!
     float   rs[kAsymMaxRankCands];

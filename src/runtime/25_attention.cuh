@@ -2255,7 +2255,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
         rope_in_flash = false;
     }
 
-    // The bulk opt-in alone covers only Z2B blobs. Raw FP8 still requires.
+    // The bulk opt-in alone covers only Z2B blobs. Raw FP8 still requires DS41_ATTN_WINDOW_L2PF.
     const bool line_l2pf = ds41::p20bd::env_attn_window_l2pf();
     const bool bulk_l2pf = ds41::p20bd::env_z2b_bulk_l2_prefetch();
     // Bounded so a slow pace or a large budget cannot hold s_aux_ past the window (the shared

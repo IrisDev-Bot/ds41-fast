@@ -20,7 +20,7 @@
 //          Packs `w_int8` (`165.5 MB`) IN-PLACE into `[hi4 (82.7 MB) | lo4 (82.7 MB)]`
 //          and stores `row_bound_hi4` in `row_wnorm` (`0 B` extra RAM!).
 //       2. `p17c_cert_split_hi4_m16_pass1_kernel`:
-//          reads ONLY `hi4` (`82.7 MB`, `0.34 ms` GB10 floor!) via TC
+//          Pass 1 reads ONLY `hi4` (`82.7 MB`, `0.34 ms` GB10 floor!) via TC
 //          `m16n8k16` (`hi4_q = 2*hi4 - 15` exact BF16 in 4 ALU ops!) with fused
 //          Integer-Philox LUT bounds.
 //       3. `p17c_cert_split_lo4_refine_kernel`:
@@ -132,7 +132,7 @@ __device__ __forceinline__ uint4 unpack_hi4x8_to_bf16_u4(uint32_t w) {
 }
 
 // ============================================================================
-// Stage 17C-1: Fused Blackwell TC-INT8 (`m16n8k16`) + Integer-Philox LUT
+// Stage 17C-1: Fused Blackwell TC-INT8 (`m16n8k16`) + Integer-Philox LUT Pass 1
 //   - `M <= 16`, `N_TILE = 64`, `K_OUTER = 128`, `STAGES = 2`, 256 threads/CTA
 //   - Reads `W_int8` (165.5 MB) ONCE in 128B cache-line bursts (`L2::evict_first`)
 //   - ZERO `yhat` DRAM round-trip, ZERO FP64 `log()`, ZERO per-vocab FP64 math!
@@ -387,7 +387,7 @@ void p17c_cert_int8_m16_fused_pass1_kernel(
 // ============================================================================
 // Stage 17C-1 Wide-Fused (`M in (16, 32]`):
 //   Fused Blackwell TC-INT8 (`m16n8k16`, M_TILE=32, N_TILE=64, 2x4 warps) +
-//   Integer-Philox LUT for C8 (`M=20`) & C16 (`M=32`)!
+//   Integer-Philox LUT Pass 1 for C8 (`M=20`) & C16 (`M=32`)!
 //   - Eliminates the 8.2 MB `yhat_f32` DRAM round-trip + second kernel launch
 //     between `dspark_int8_head_mma_kernel` and `p17c_cert_int8_bounds_from_yhat_kernel`!
 //   - 100% 0-ULP bit-identical MMA K-loop (`K_OUTER=128`, `STAGES=2`) and
@@ -645,7 +645,7 @@ void p17c_cert_int8_m32_fused_pass1_kernel(
 }
 
 // ============================================================================
-// Concurrent Unification Wide-Fused Certified INT8 (`M in (32, 96]`):
+// Concurrent Unification Wide-Fused Certified INT8 Pass 1 (`M in (32, 96]`):
 //   Single-read Blackwell TC-INT8 (`m16n8k16`, N_TILE=64) + Integer-Philox LUT!
 //   - Streams `W_int8` (`165.5 MB`) ONCE across ALL M rows (M_TILE in {48, 64, 96})
 //     matching `dspark_int8_head_mma_kernel` — ZERO extra weight sweeps AND ZERO
@@ -1278,7 +1278,7 @@ __global__ void p17c_cert_split_nibble_build_from_bf16_kernel(
 }
 
 // ============================================================================
-// Stage 17C-2 `hi4`-ONLY TC (`82.7 MB`!) + Fused Integer-Philox Screen
+// Stage 17C-2 Pass 1: `hi4`-ONLY TC (`82.7 MB`!) + Fused Integer-Philox Screen
 //   - Reads ONLY `hi4_plane` (`82.7 MB` -> 0.34 ms GB10 floor!)
 //   - 4 contiguous threads/row (`64 B` = 2x 32B sectors = `K = 128` weights/load!)
 //   - Optionally stores `dot_hi4_f32[m, v]` (when `STORE_DOT_HI4 == true`) so

@@ -453,7 +453,7 @@ inline bool launch_fused_qkv_shard_mxfp8(
     }
     const int N_tot = qr_local + kv_local;
     if (M <= 8) {
-        // fallback: 56 single-warp CTAs. Fused decode uses the P12 launcher.
+        // Pass 8 fallback: 56 single-warp CTAs. Fused decode uses the P12 launcher.
         dim3 grid(N_tot / 8, 1);
         rt_fused_qkv_shard_mxfp8_kernel<1, 1, 16><<<grid, 32, 0, stream>>>(
             d_act_fp8, d_act_scale, wq_fp8, wq_scale, wkv_fp8, wkv_scale,

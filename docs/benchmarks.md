@@ -9,10 +9,15 @@ This page keeps **measurements on real hardware** (Blackwell GB10) apart from **
 | Topology | Results |
 | :--- | :--- |
 | TP=4 Switched, v0.15.0 | [SparkModelBench and `sparkDash`](tp4.md#results). Everything below that names no other topology was measured on this one too |
-| TP=4 Switchless Ring, v0.18.0 | [SparkModelBench, `sparkDash`, `speedbench`, `RealMark` and Vision](switchless-ring.md#benchmarks) |
+| TP=4 Switchless Ring | [SparkModelBench from v0.18.0; `sparkDash`, `speedbench`, `RealMark` and Vision from v0.17.0](switchless-ring.md#benchmarks) |
 | TP=3 Switchless Ring, v0.20.0 | [`speedbench` and `sparkDash`](tp3.md#benchmarks); SparkModelBench and `RealMark` from v0.16.0 |
 | TP=2, v0.20.0 | [`speedbench` and `sparkDash`](tp2.md#results); SparkModelBench from v0.19.0 |
 | TP=1, v0.20.0 | [`speedbench` and `sparkDash`](tp1.md#results); SparkModelBench from v0.19.0 |
+
+**If you compare topologies:**
+
+- **`speedbench`:** TP=4 Switched used temperature 1 and three seeds, 90 runs in all. One, two and three Sparks used temperature 0 and one run per prompt in each of two starts, with up to 160 tokens per answer.
+- **Prefill:** the README divides the length of the prompt by the full time to the first token. The pages for four Sparks give the rate of `sparkDash`, which is a little higher ([why](#how-sparkdash-measures)).
 
 The tables on this page were not measured again for v0.15.0, so each one names its release. They use the [example configuration](../scripts/cluster.conf.example) with no GLP vector, and prefix caching is off (`DS41_PREFIX_PARK=0`) except in the prefix caching table.
 
@@ -110,7 +115,7 @@ Archived single-node Blackwell GB10 (`sm_121a`, driver `595.91.07`, CUDA `13.0.8
 | `mma.sync...kind::mxf8f6f4.m16n8k32.f32.e4m3.e2m1.ue8m0` | `214.00 TFLOPS` | `856.0 TFLOPS` | `2027` |
 | `mma.sync...kind::mxf8f6f4.m16n8k32.f32.e4m3.e4m3.ue8m0` | `213.68 TFLOPS` | `854.7 TFLOPS` | `2023` |
 
-- **`cudaMalloc` vs `cudaHostRegister` L2 retention:** `cudaMalloc` reached `248.0 GB/s` cold DRAM and `1,524.4 GB/s` L2-hot (`12 MB`), whereas `cudaHostRegister` reached `438.6 GB/s` (`3.5×` slower on GB10). Model weights and KV caches therefore stay strictly in `cudaMalloc`; `cudaHostRegister` is limited to `O_DIRECT` Engram and RDMA staging.
+- **`cudaMalloc` vs `cudaHostRegister` L2 retention:** `cudaMalloc` reached `248.0 GB/s` cold DRAM and `1,524.4 GB/s` L2-hot (`12 MB`), whereas `cudaHostRegister` reached `438.6 GB/s` (`3.5×` slower on GB10). Model weights and KV caches therefore stayed in `cudaMalloc` (today the KV pool uses CUDA virtual memory); `cudaHostRegister` is limited to `O_DIRECT` Engram and RDMA staging.
 - **L2 eviction hints (`L2::evict_first` / `L2::evict_last`):** Re-reading `12.8 MB` (Shared Expert + Router Gate) after streaming `64 MB` of routed MoE weights improved from `0.0397 ms` (`330.5 GB/s`) to `0.0135 ms` (`969.5 GB/s`, `2.93×`).
 - **L2 bubble-prefetch retention (`16 MB` set, `133 µs` compute bubble):** Cold DRAM read `0.0710 ms` (`236.3 GB/s`) vs L2-prefetched `0.0122 ms` (`1,374.6 GB/s`, `5.82×`).
 - **Segmented CUDA Graphs:** 80-segment 40-layer graph replay measured `0.491 ms` vs `0.536 ms` eager launch while removing host-side router-to-MoE sync bubbles without GPU-polling RDMA hazards.
@@ -140,7 +145,7 @@ For full scans with up to eight decode rows, `DS41_LONGCTX_SHARED_IDX=1` (defaul
 `DS41_LONGCTX_CERT_PRUNE=1` (default `1`) seeds each row with 2,048 exact scores per rank and screens remaining full pages via their 256 scale bytes. Skipping the 4,096 value bytes requires a strict certificate for every row using that page; partial pages and nonpositive thresholds fall back to exact scoring with no extra per-page storage.
 
 - `make -j8 test-host` exercises the packed host model and reports logical page traffic.
-- `make test-longctx-gpu` on GB10 verifies graph replays against independent MXFP4 scores and a CPU sort across all four rank offsets, timing six-row replays at 16K and 64K compressed keys for both top-512 and production top-2,048 candidate-block capacity.
+- `make test-longctx-gpu` on GB10 verifies graph replays against independent MXFP4 scores and a CPU sort across all four rank offsets, and separately times six-row replays of layer 20 at 16K and 64K keys. Pruning works on layers 2, 8 and 14 only, so these times do not show its gain.
 - For end-to-end A/B comparisons, keep `DS41_BATCH_INVARIANT_EXACT=1`, prompts, output lengths, and sampling seeds fixed across ranks, and compare decode throughput separately from prefill alongside emitted tokens and speculative acceptance counts.
 
 ### 200G ConnectX-7 RoCE Direct-4 Microbenchmarks

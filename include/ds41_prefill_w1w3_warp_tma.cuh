@@ -884,7 +884,7 @@ __global__ __maxnreg__(144) void rt_prefill_moe_w1w3_p16a_kernel(
         }
         __syncthreads();
 
-        // Epilogue exact1214 SwiGLU * rw -> 16-col amax -> smAmax[r][nw]
+        // Epilogue Pass 1: exact1214 SwiGLU * rw -> 16-col amax -> smAmax[r][nw]
         if (warp_active) {
             #pragma unroll
             for (int mi = 0; mi < M_SUB; ++mi) {
@@ -917,7 +917,7 @@ __global__ __maxnreg__(144) void rt_prefill_moe_w1w3_p16a_kernel(
         }
         __syncthreads();
 
-        // Epilogue paired 16-col amax -> exact 32-col UE8M0 scale + FP8 -> smOut
+        // Epilogue Pass 2: paired 16-col amax -> exact 32-col UE8M0 scale + FP8 -> smOut
         const int n_blk_cta = (nt * N_TILE) >> 5;
         const int nw_pair   = nw >> 1; // 0..2
         const int nw_lo     = nw & ~1;

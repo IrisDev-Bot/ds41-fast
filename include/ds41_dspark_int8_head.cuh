@@ -4806,7 +4806,7 @@ __global__ void dspark_local_asym_lse_strided_pack_kernel(
             const uint64_t seed_bi = seeds[bi];
             const uint64_t spos_bi = seq_pos_base[bi] + static_cast<uint64_t>(j);
 
-            // Per-thread local Top-K_CLEAN_HYB clean
+            // Per-thread Pass 1: local Top-K_CLEAN_HYB clean
             float   cv[K_CLEAN_HYB];
             int32_t cid[K_CLEAN_HYB];
             #pragma unroll
@@ -4823,7 +4823,7 @@ __global__ void dspark_local_asym_lse_strided_pack_kernel(
                     cv[pos] = lv; cid[pos] = gid;
                 }
             }
-            // Per-thread local Top-K_RACE_HYB outside clean + exact residual LSE
+            // Per-thread Pass 2: local Top-K_RACE_HYB outside clean + exact residual LSE
             float   rs[K_RACE_HYB];
             float   rv[K_RACE_HYB];
             int32_t rid[K_RACE_HYB];
@@ -5687,7 +5687,7 @@ __global__ void dspark_p19c_base_entropy_kernel(
         ? (d_base_b_bf16 + static_cast<size_t>(row) * static_cast<size_t>(V_local))
         : nullptr;
 
-    // exact max + optional BF16 snapshot of raw B_v
+    // Pass 1: exact max + optional BF16 snapshot of raw B_v
     float local_max_f = -INFINITY;
     for (int v = tid; v < V_local; v += 256) {
         const float lf = row_ptr[v];
@@ -5715,7 +5715,7 @@ __global__ void dspark_p19c_base_entropy_kernel(
     const bool has_max = isfinite(row_max_f);
     const double row_max_x = has_max ? (static_cast<double>(row_max_f) * inv_tq) : -1e300;
 
-    // exact FP64 sum_exp & sum_dx_exp
+    // Pass 2: exact FP64 sum_exp & sum_dx_exp
     double loc_se = 0.0;
     double loc_sdx = 0.0;
     if (has_max) {

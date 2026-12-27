@@ -105,7 +105,7 @@ inline bool env_dspark_int4_head() {
     return std::atoi(v) != 0;
 }
 inline bool env_cert_p17c_enabled() {
-    // Stage 17C-1 (TC-INT8 + Integer-Philox LUT, default ON; set =0 for legacy scalar)
+    // Pass 17C Stage 17C-1 (TC-INT8 + Integer-Philox LUT, default ON; set =0 for legacy scalar Pass 1)
     return env_flag_default_on("DS41_CERT_P17C");
 }
 inline bool env_cert_split_nibble() {

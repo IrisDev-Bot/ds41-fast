@@ -54,7 +54,7 @@
 namespace ds41::comm {
 
 // ============================================================================
-// GPU-Polled 1-Hop Direct-4 RoCE Ring (CUDA-Graph-Capturable)
+// Pass 6-Ring: GPU-Polled 1-Hop Direct-4 RoCE Ring (CUDA-Graph-Capturable)
 //
 // Eliminates all 80x per-step `cudaStreamSynchronize` calls on GB10 unified
 // Grace+Blackwell coherent memory:

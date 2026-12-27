@@ -519,7 +519,7 @@ inline PropCalMomentsShard compute_row_moments_cpu(
         return m;
     }
 
-    // exact logZ_p and logZ_r
+    // Pass 1: exact logZ_p and logZ_r
     double max_p = -1e300;
     double max_r = -1e300;
     for (int v = 0; v < V; ++v) {
@@ -552,7 +552,7 @@ inline PropCalMomentsShard compute_row_moments_cpu(
     const double log_1ma = is_mix ? std::log1p(-sam_spec.alpha) : 0.0;
     const double log_a   = is_mix ? std::log(sam_spec.alpha) : -std::numeric_limits<double>::infinity();
 
-    // accumulate exact 10 FP64 moments
+    // Pass 2: accumulate exact 10 FP64 moments
     for (int v = 0; v < V; ++v) {
         const double bv = static_cast<double>(B_logits[v]);
         const double mv = M_logits ? static_cast<double>(M_logits[v]) : 0.0;

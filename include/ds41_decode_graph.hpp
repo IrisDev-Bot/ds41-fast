@@ -28,7 +28,7 @@ namespace ds41::runtime {
 // ============================================================================
 // Single-Graph 40-Layer TP4 Decode Capture Cache (`DS41_CUDA_GRAPH=1`)
 //
-// Isolated header so merge with is trivial AND macOS host unit tests
+// Isolated header so that macOS host unit tests
 // can exercise 100% of bucket gating, key differentiation, LRU eviction,
 // generation invalidation, and capture-failure fallback without CUDA!
 // ============================================================================

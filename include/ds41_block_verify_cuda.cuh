@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// include/ds41_block_verify_cuda.cuh — GB10 sm_121a CUDA Kernels for
+// include/ds41_block_verify_cuda.cuh — GB10 sm_121a CUDA Kernels
 //   Strict FP64 Distributed Exact Block Verification + GPU-Resident 2-Round
 //   Merge Kernels (Zero Full-Vocab AllGather, CUDA Graph Capturable!)
 //
@@ -136,7 +136,7 @@ __global__ void rt_sharded_logsumexp_and_tok_part_kernel(
     const int v_start = part * chunk;
     const int v_end = min(V_local, v_start + chunk);
 
-    // Pure FP32 max_lf (0-ULP exact since inv_t > 0 => max(double(L)*inv_t) == double(max(L))*inv_t!)
+    // Pass 1: Pure FP32 max_lf (0-ULP exact since inv_t > 0 => max(double(L)*inv_t) == double(max(L))*inv_t!)
     float local_max_f = -INFINITY;
     const bool aligned4 = ((reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u);
     if (valid_t) {
@@ -189,7 +189,7 @@ __global__ void rt_sharded_logsumexp_and_tok_part_kernel(
     const bool has_max = valid_t && isfinite(part_max_f);
     const double part_max = has_max ? (static_cast<double>(part_max_f) * inv_t) : -1e300;
 
-    // Strict pure-FP64 sum of exp(double(lf) * inv_t - part_max) for all dx > -745.0
+    // Pass 2: Strict pure-FP64 sum of exp(double(lf) * inv_t - part_max) for all dx > -745.0
     //   - ZERO heuristic cutoffs (-46 / -13 eliminated!)
     //   - ZERO FP32 expf / FP32 inv_t truncation!
     //   - Matches CPU `compute_shard_lse_and_tok_cpu` to near machine epsilon (<= 1e-13)!

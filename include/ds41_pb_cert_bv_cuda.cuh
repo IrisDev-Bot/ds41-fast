@@ -1417,7 +1417,7 @@ __global__ void pb_cert_interval_lse_part_kernel(
     const int v_start = part * chunk;
     const int v_end   = min(V_local, v_start + chunk);
 
-    // Pure FP32 max_lo / max_hi (64x faster than FP64 on GB10!)
+    // Pass 1: Pure FP32 max_lo / max_hi (64x faster than FP64 on GB10!)
     // Exact FP64 scaling is restored right after reduction (`double(max_f) * inv_t`).
     float local_ml_f = -INFINITY;
     float local_mh_f = -INFINITY;
@@ -1464,7 +1464,7 @@ __global__ void pb_cert_interval_lse_part_kernel(
     const double part_ml = has_max ? (static_cast<double>(part_ml_raw) * inv_t) : -1e300;
     const double part_mh = has_max ? (static_cast<double>(part_mh_raw) * inv_t) : -1e300;
 
-    // Exact FP64 `exp()` on rescored active tokens (`is_ex == 1`, ~256/row -> 99%+ of mass!)
+    // Pass 2: Exact FP64 `exp()` on rescored active tokens (`is_ex == 1`, ~256/row -> 99%+ of mass!)
     //         + Provably Sound outward-guarded FP32 SFU `__expf` on tail tokens (`!is_ex`),
     //         skipping deep tail `dxh < -24.0` via exact upper bound `tiny_cnt * 4e-11`!
     double local_sl = 0.0;

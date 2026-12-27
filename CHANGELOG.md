@@ -45,7 +45,7 @@ Measurements and settings: [one and two Sparks](docs/one-and-two-sparks-details.
 ### New (v0.20.0)
 
 - **`top_p`, `top_k` and `min_p`** work on one to four Sparks and all endpoints ([how](docs/tuning.md#top_p-top_k-and-min_p); `/v1/responses` has only `top_p`).
-- **More pictures:** up to 128 per request, for example 40 of 1024×1024 ([limits](docs/vision.md)).
+- **More pictures:** up to 128 per request, for example 40 of 1024×1024, about 20 of them new at one time ([limits](docs/vision.md#guardrails--limits)).
 - **JSON schemas** (`DS41_JSON_SCHEMA=1`, off by default) cost 1 to 2% of the speed at temperature 0 instead of up to 26% ([how](docs/tuning.md#ds41_json_schema)).
 
 ### Fixed (v0.20.0)
@@ -54,7 +54,7 @@ Measurements and settings: [one and two Sparks](docs/one-and-two-sparks-details.
 - **Three Sparks:** no more long pauses when `DS41_PEERS` is on Wi-Fi.
 - **Three and four Sparks:** a long prompt no longer waits without end while short ones keep coming.
 - **A full drive** no longer stops the engine, and `/health` shows it when the engine has stopped.
-- **Many large pictures at once** can no longer use up the memory of the first Spark.
+- **Many large pictures at once** use much less memory on the first Spark. Requests that are still arriving do not count yet, so limit them if many clients send large pictures ([details](docs/vision.md#guardrails--limits)).
 - **Long tool arguments:** the stream sends a sign of life, so programs and proxies do not give up.
 - **Turning thinking off** works with all documented forms.
 

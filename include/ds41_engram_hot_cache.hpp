@@ -1469,7 +1469,7 @@ public:
         std::array<uint32_t, 8> chunk_t1_rej{};
         std::atomic<bool> bad_arg{false};
 
-        // Parallel validate + optional lock-free Tier-1 lookup + per-shard counting
+        // Pass 1: Parallel validate + optional lock-free Tier-1 lookup + per-shard counting
         parallel_for(n_chunks, 1u, [&](size_t cs, size_t ce) {
             for (size_t c = cs; c < ce; ++c) {
                 const size_t s = c * chunk_sz;
@@ -1532,7 +1532,7 @@ public:
             return false;
         }
 
-        // Parallel canonical-order scatter into shard buckets
+        // Pass 2: Parallel canonical-order scatter into shard buckets
         if (n_active_shards > 0u) {
             parallel_for(n_chunks, 1u, [&](size_t cs, size_t ce) {
                 for (size_t c = cs; c < ce; ++c) {
@@ -1548,7 +1548,7 @@ public:
             });
         }
 
-        // Parallel per-shard Tier-2 resolve with 4-ahead hash-bucket prefetch
+        // Pass 3: Parallel per-shard Tier-2 resolve with 4-ahead hash-bucket prefetch
         std::array<uint32_t, SessionEngramReplayCache::kMaxShards> shard_t2_hits{};
         std::array<uint32_t, SessionEngramReplayCache::kMaxShards> shard_t2_rej{};
         if (n_active_shards > 0u) {
@@ -1594,7 +1594,7 @@ public:
             batch_reject += shard_t2_rej[s];
         }
 
-        // Compact remaining misses in strictly canonical order (O(1) skip on 100% hit!)
+        // Pass 4: Compact remaining misses in strictly canonical order (O(1) skip on 100% hit!)
         const uint32_t expected_misses = count - (batch_t1 + batch_t2);
         uint32_t batch_miss = 0u;
         if (expected_misses > 0u) {
@@ -1899,7 +1899,7 @@ public:
             return false;
         }
 
-        // Validate the entire mapping BEFORE copying or committing a single byte.
+        // Pass 1: Validate the entire mapping BEFORE copying or committing a single byte.
         for (size_t idx = 0u; idx < plan.placements.size(); ++idx) {
             const auto& mp = plan.placements[idx];
             if (mp.miss_index != idx) return false;
@@ -1931,7 +1931,7 @@ public:
             }
         }
 
-        // All placements validated -> scatter exact row bytes and commit to Tier 2.
+        // Pass 2: All placements validated -> scatter exact row bytes and commit to Tier 2.
         const auto* base = static_cast<const uint8_t*>(staging_buf);
         for (const auto& mp : plan.placements) {
             const EngramMiss& m = misses[mp.miss_index];

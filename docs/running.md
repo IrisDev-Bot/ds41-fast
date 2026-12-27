@@ -66,6 +66,7 @@ Native Vision (on by default since v0.10.1) binds the 266 vision tensors zero-co
 - **Chat answers keep their spaces and new lines at both ends.** The generated tokens are the same. If your program compares whole answers, let it trim them.
 - **With `DS41_JSON_SCHEMA=1`:** a schema can no longer continue a text (`"wo_eos": true`) or answer a `task`. Such requests get HTTP `400`; before, the JSON could be broken.
 - **`/v1/messages` with `top_p` or `top_k` but no `temperature`** is now drawn at temperature 1, the default of that API. Before, the answer was the one of temperature 0. Send `"temperature": 0` to keep it.
+- **`top_p` and `top_k`** now take effect. The previous server rejected requests with active filters, so a program that used the error to detect support gets a sampled answer.
 - A positive temperature below 2<sup>−20</sup> (about 0.00000095) is rounded up to that value, so the seed can still break ties.
 - A `min_p` outside the range 0 to 1 or of the wrong type gets HTTP `400`. The previous server ignored `min_p`.
 - Programs that use the C interface with grammars: [what changes](tuning.md#ds41_json_schema).
@@ -500,7 +501,7 @@ As in the OpenAI API, `instructions`, `tools` and `reasoning` apply to one reque
 
 | Handling | Parameters |
 | :--- | :--- |
-| Rejected with HTTP `400` and the parameter name | `background`, `conversation`, `prompt`, `max_tool_calls`, `context_management`, `truncation: "auto"`, `text.format` other than `text`, `text.verbosity` other than `medium`, log probabilities, `service_tier` other than `auto` or `default`, hosted tools such as `web_search`, `allowed_tools`, `item_reference` and file inputs, `file_id`, and any unknown parameter |
+| Rejected with HTTP `400` and the parameter name | `background`, `conversation`, `prompt`, `max_tool_calls`, `context_management`, `truncation: "auto"`, `text.format` other than `text` (allowed with `DS41_JSON_SCHEMA=1`), `text.verbosity` other than `medium`, log probabilities, `service_tier` other than `auto` or `default`, hosted tools such as `web_search`, `allowed_tools`, `item_reference` and file inputs, `file_id`, and any unknown parameter |
 | No effect; listed in `ds41.ignored_parameters` | `user`, `safety_identifier`, `prompt_cache_key`, `prompt_cache_retention`, `client_metadata`, `reasoning.summary`, `include: ["reasoning.encrypted_content"]`, a tool's `strict`, image `detail` |
 | Given to the model as an instruction, not enforced; listed in `ds41.advisory_parameters` | `tool_choice` `required` or a named tool, a custom tool's grammar |
 
@@ -640,7 +641,9 @@ scripts/cluster_stop.sh --config cluster.conf
 
 Compare with the [published results](tp4.md#results) only after qualification passes. Require all requests to succeed and zero `packet_seq_err` deltas. Without the host list, the RDMA check is skipped. The full suite includes the long-context cases. To rerun those alone, use `--mode longctx` with a separate output file.
 
-The C1 harness uses T=1, thinking enabled, a 256-token limit and seeds 42–49 for prose and 142–145 for code. The full suite salts cold prompts on each run. Its solo and C8 determinism checks compare response digests. For an exactness comparison, restart with `DS41_SPEC_K=0` in the template and compare identical prompts and seeds against K=5. Verifying target logits and committed KV requires separate runtime captures.
+The C1 harness uses T=1, thinking enabled, a 256-token limit and seeds 42–49 for prose and 142–145 for code. The full suite salts cold prompts on each run. `--mode qualify` compares eight answers at once with each other at temperature 0, and with the same answer alone at temperature 1.
+
+Neither tool compares two starts, for example with and without `DS41_SPEC_K=0`: the full suite changes its prompts on every run, and the C1 harness does not save the answers. Send your own fixed prompts and seeds to both starts and compare the text.
 
 Keep configs, logs and raw receipts private. They may contain paths, SSH aliases, URLs and prompt data. Review and sanitize any excerpts before sharing.
 

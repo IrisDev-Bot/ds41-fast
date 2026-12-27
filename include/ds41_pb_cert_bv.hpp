@@ -471,7 +471,7 @@ struct DevicePbCertBvResult {
     int32_t accepted_count    = 0;
     int32_t emitted_token     = -1;
     int32_t proposed_count    = 0;
-    int32_t certified         = 0; // 1 iff 0-ULP proven exact on
+    int32_t certified         = 0; // 1 iff 0-ULP proven exact on Pass 1
     int32_t uncert_depth      = -1;
     int32_t bonus_only_uncert = 0; // 1 iff tau==K & only row K uncert; 2 iff primary cert & fork hit bonus uncert
     int32_t gumbel_uncert     = 0;

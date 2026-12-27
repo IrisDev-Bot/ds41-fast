@@ -31,7 +31,7 @@
 //   2. Note on retired `K2-OT`:
 //      - Wave 5A proved `K2-OT` is NOT globally optimal (`p=(0.4,0.4,0.2), q=(0.6,0.2,0.2)`
 //        achieves 0.984155 vs 1.000000 feasible LP transport) and required O(V log V)
-//        `std::sort`. Retired in in favor of exact O(|L|) Sparse-Support
+//        `std::sort`. Retired in favor of exact O(|L|) Sparse-Support
 //        Sequential OT-ForkVerify above.
 //   3. Exact-Convex-SAM Optimal Mixture Weight:
 //      - Closed-form concave maximizer alpha* = (p_sam_hat - q_D(s))_+ / (1 - q_D(s))
