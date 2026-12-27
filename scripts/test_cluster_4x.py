@@ -1043,6 +1043,13 @@ class LauncherTests(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("RFC 5737", res.stderr)
 
+    def test_stop_generation_must_have_a_value(self):
+        for args in (("--gen", ""), ("--gen=",), ("--gen=chosen", "--gen", "another")):
+            self.invoke(*args, script=STOP, reject="--gen")
+        for args in (("--gen", "one:2"), ("--gen=one:2",)):
+            self.assertEqual(self.invoke(*args, script=STOP).count("matching gen=one:2"), 4)
+        self.assertNotIn("matching gen=", self.invoke(script=STOP))
+
     def test_single_node_config_and_dry_run(self):
         for config in ("DS41_HOSTS=(localhost)\n", EXAMPLE1.read_text()):
             out = self.invoke("--port", "8201", config=config)
