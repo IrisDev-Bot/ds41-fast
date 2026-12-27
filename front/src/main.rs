@@ -2181,11 +2181,13 @@ impl Drop for DriverAlive {
     fn drop(&mut self) {
         let mut guard = self.queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
         self.queued_submits.store(0, Ordering::Relaxed);
-        if guard.shutdown {
-            return;
+        if !guard.shutdown {
+            self.faulted.store(true, Ordering::Release);
+            guard.faulted_rc.get_or_insert(ffi::DS41_ERR_INTERNAL);
         }
-        self.faulted.store(true, Ordering::Release);
-        guard.faulted_rc.get_or_insert(ffi::DS41_ERR_INTERNAL);
+        // A panic can come after shutdown was requested but before the driver took the inbox.
+        guard.cancels.clear();
+        guard.scoring = None;
         let left = (std::mem::take(&mut guard.submits), std::mem::take(&mut guard.prompt_logprobs), std::mem::take(&mut guard.encodes));
         drop(guard);
         drop(left); // the other ends of their channels see that no answer comes
@@ -2932,7 +2934,7 @@ impl EngineDriver {
     fn cancel(&self, req_id: u64) {
         let queue = &self.inbox;
         let mut guard = queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
-        if !guard.shutdown {
+        if !guard.shutdown && guard.faulted_rc.is_none() {
             guard.cancels.push_back(req_id);
             queue.pending.store(true, Ordering::Release);
             queue.wake.notify_one();
@@ -6248,6 +6250,16 @@ fn loopback_host(value: &str) -> bool {
         || host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
 }
 
+// HEAD keeps the headers, including the length the body would have had.
+fn omit_body_for_head(head: bool, mut reply: String) -> String {
+    if head {
+        if let Some(end) = reply.find("\r\n\r\n") {
+            reply.truncate(end + 4);
+        }
+    }
+    reply
+}
+
 fn request_target(req: &str, allow_remote_bind: bool) -> Result<(&str, &str), String> {
     let mut lines = req.lines();
     let mut parts = lines.next().unwrap_or("").split_whitespace();
@@ -6256,20 +6268,21 @@ fn request_target(req: &str, allow_remote_bind: bool) -> Result<(&str, &str), St
     let path = raw_path.split_once('?').map(|(p, _)| p).unwrap_or(raw_path);
     // Stored responses are readable and deletable, so those routes need the Host check too.
     if method == "POST" || path.starts_with("/v1/responses") {
+        let error = |status, body| omit_body_for_head(method == "HEAD", http_json_error(status, body));
         let mut seen_host = false;
         for line in lines.take_while(|line| !line.is_empty()) {
             if let Some((name, value)) = line.split_once(':') {
                 if name.trim().eq_ignore_ascii_case("host") {
                     let host = value.trim();
                     if seen_host || host.is_empty() || (!allow_remote_bind && !loopback_host(host)) {
-                        return Err(http_json_error("403 Forbidden", r#"{"error":"expected a loopback Host"}"#));
+                        return Err(error("403 Forbidden", r#"{"error":"expected a loopback Host"}"#));
                     }
                     seen_host = true;
                 }
             }
         }
         if !seen_host {
-            return Err(http_json_error("400 Bad Request", r#"{"error":"missing Host header"}"#));
+            return Err(error("400 Bad Request", r#"{"error":"missing Host header"}"#));
         }
     }
     Ok((method, path))
@@ -8142,7 +8155,8 @@ fn handle_http_with_backend<B: EngineBackend>(
         Err(response) => return response,
     };
 
-    match (method, path) {
+    const NOT_FOUND: &str = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found";
+    let reply = match (method, path) {
         ("GET", "/health") => {
             if backend.is_healthy() {
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}"
@@ -8252,7 +8266,9 @@ fn handle_http_with_backend<B: EngineBackend>(
             let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
             handle_anthropic_count_tokens(tokenizer, body, backend.vision_enabled())
         }
-        (_, path) if path == "/v1/messages" || path.starts_with("/v1/messages/") => http_json_error(
+        // A known route with an unsupported method keeps its plain 404.
+        (_, "/v1/models" | "/v1/chat/completions" | "/v1/completions" | "/v1/messages" | "/v1/messages/count_tokens") => NOT_FOUND.to_string(),
+        (_, path) if path.starts_with("/v1/messages/") => http_json_error(
             "404 Not Found",
             r#"{"type":"error","error":{"type":"not_found_error","message":"Unknown API route"}}"#,
         ),
@@ -8260,8 +8276,9 @@ fn handle_http_with_backend<B: EngineBackend>(
             "404 Not Found",
             r#"{"error":{"type":"invalid_request_error","message":"Unknown API route","param":null,"code":"not_found"}}"#,
         ),
-        _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found".to_string(),
-    }
+        _ => NOT_FOUND.to_string(),
+    };
+    omit_body_for_head(method == "HEAD", reply)
 }
 
 #[cfg(test)]
@@ -8414,6 +8431,7 @@ fn read_full_http_request_inner<R: Read>(
     mut set_timeout: impl FnMut(&mut R, Duration),
     timeout: Duration,
     max_bytes: usize,
+    head: &mut bool,
 ) -> Result<String, HttpReadError> {
     use std::io::ErrorKind;
     let deadline = Instant::now() + timeout;
@@ -8481,6 +8499,8 @@ fn read_full_http_request_inner<R: Read>(
         let scan_from = raw.len().saturating_sub(3);
         raw.extend_from_slice(&chunk[..n]);
         if header_end.is_none() {
+            // Even a bad header or an oversized request can have a valid method.
+            *head = raw.starts_with(b"HEAD ");
             if let Some(pos) = raw[scan_from..].windows(4).position(|w| w == b"\r\n\r\n") {
                 let hend = scan_from + pos + 4;
                 if hend > max_bytes {
@@ -8583,7 +8603,7 @@ fn read_full_http_request_inner<R: Read>(
     String::from_utf8(raw).map_err(|_| HttpReadError::BadRequest("invalid UTF-8 in HTTP request"))
 }
 
-fn read_full_http_request_tcp(stream: &mut TcpStream) -> Result<String, HttpReadError> {
+fn read_full_http_request_tcp(stream: &mut TcpStream, head: &mut bool) -> Result<String, HttpReadError> {
     read_full_http_request_inner(
         stream,
         |s| {
@@ -8595,6 +8615,7 @@ fn read_full_http_request_tcp(stream: &mut TcpStream) -> Result<String, HttpRead
         },
         READ_TIMEOUT,
         MAX_REQ_BYTES,
+        head,
     )
 }
 
@@ -8613,12 +8634,13 @@ fn read_full_http_request_rw<S: Read + Write>(
         |_, _| {},
         timeout,
         max_bytes,
+        &mut false,
     )
 }
 
 #[cfg(test)]
 fn read_full_http_request(stream: &mut impl Read) -> Result<String, HttpReadError> {
-    read_full_http_request_inner(stream, |_| Ok(()), |_, _| {}, READ_TIMEOUT, MAX_REQ_BYTES)
+    read_full_http_request_inner(stream, |_| Ok(()), |_, _| {}, READ_TIMEOUT, MAX_REQ_BYTES, &mut false)
 }
 
 #[cfg(test)]
@@ -8627,7 +8649,7 @@ fn read_full_http_request_with_limits(
     timeout: Duration,
     max_bytes: usize,
 ) -> Result<String, HttpReadError> {
-    read_full_http_request_inner(stream, |_| Ok(()), |_, _| {}, timeout, max_bytes)
+    read_full_http_request_inner(stream, |_| Ok(()), |_, _| {}, timeout, max_bytes, &mut false)
 }
 
 fn env_u32(name: &str, default: u32) -> u32 {
@@ -8999,10 +9021,21 @@ fn main() {
         };
         let Some(conn_guard) = HttpConnGuard::try_acquire(&active_http_conns, max_http_conns) else {
             let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
-            let resp = http_json_error(
-                "503 Service Unavailable",
-                r#"{"error":"too many concurrent connections"}"#,
-            );
+            // Never wait for a request on the accept thread. Until the method rules out HEAD,
+            // send only the status and close, without promising any body length.
+            let mut method = [0; 5];
+            let n = if stream.set_nonblocking(true).is_ok() {
+                let n = stream.peek(&mut method).unwrap_or(0);
+                let _ = stream.set_nonblocking(false);
+                n
+            } else {
+                0
+            };
+            let resp = if b"HEAD ".starts_with(&method[..n]) {
+                "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n".to_string()
+            } else {
+                http_json_error("503 Service Unavailable", r#"{"error":"too many concurrent connections"}"#)
+            };
             let _ = stream.write_all(resp.as_bytes());
             let _ = stream.flush();
             continue;
@@ -9025,35 +9058,26 @@ fn main() {
                 eprintln!("ds41-serve: cannot set socket write timeout: {err}");
                 return;
             }
-            match read_full_http_request_tcp(&mut s) {
+            let mut head = false;
+            match read_full_http_request_tcp(&mut s, &mut head) {
                 Ok(req) => {
                     let disconnected = || peer_closed(&s);
                     let mut writer = &s;
                     serve_owned_http_request(&drv, &tok, allow_remote_bind, req, &mut writer, &disconnected);
                 }
-                Err(HttpReadError::BadRequest(msg)) => {
-                    let body = format!(r#"{{"error":"{}"}}"#, json_escape(msg));
-                    let resp = http_json_error("400 Bad Request", &body);
-                    let _ = s.write_all(resp.as_bytes());
+                Err(err) => {
+                    let resp = match err {
+                        HttpReadError::BadRequest(msg) =>
+                            http_json_error("400 Bad Request", &format!(r#"{{"error":"{}"}}"#, json_escape(msg))),
+                        HttpReadError::PayloadTooLarge =>
+                            http_json_error("413 Payload Too Large", r#"{"error":"request payload too large"}"#),
+                        HttpReadError::TimedOut =>
+                            http_json_error("408 Request Timeout", r#"{"error":"request read timeout"}"#),
+                        HttpReadError::EofOrIo => return,
+                    };
+                    let _ = s.write_all(omit_body_for_head(head, resp).as_bytes());
                     let _ = s.flush();
                 }
-                Err(HttpReadError::PayloadTooLarge) => {
-                    let resp = http_json_error(
-                        "413 Payload Too Large",
-                        r#"{"error":"request payload too large"}"#,
-                    );
-                    let _ = s.write_all(resp.as_bytes());
-                    let _ = s.flush();
-                }
-                Err(HttpReadError::TimedOut) => {
-                    let resp = http_json_error(
-                        "408 Request Timeout",
-                        r#"{"error":"request read timeout"}"#,
-                    );
-                    let _ = s.write_all(resp.as_bytes());
-                    let _ = s.flush();
-                }
-                Err(HttpReadError::EofOrIo) => {}
             }
         });
         if let Err(err) = spawned {
@@ -9063,16 +9087,28 @@ fn main() {
 
     eprintln!("ds41-serve rank={} received shutdown signal; draining and destroying engine cleanly", cli.rank);
     drop(listener);
-    let drain_deadline = Instant::now() + Duration::from_secs(5);
-    while active_http_conns.load(Ordering::Acquire) > 0 && Instant::now() < drain_deadline {
-        std::thread::sleep(Duration::from_millis(20));
+    shutdown_server(driver, engine, &active_http_conns, Duration::from_secs(5));
+}
+
+fn drain_http(active: &AtomicUsize, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while active.load(Ordering::Acquire) > 0 {
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else { break };
+        std::thread::sleep(left.min(Duration::from_millis(20)));
     }
+}
+
+fn shutdown_server(driver: Arc<EngineDriver>, engine: Arc<ffi::LoadedEngine>, active: &AtomicUsize, grace: Duration) {
+    drain_http(active, grace);
     // Explicitly shut down and join the driver thread even if a slow HTTP socket survived the
     // drain window; this cancels active requests and releases the driver's Arc<LoadedEngine>
     // so `drop(engine)` deterministically runs `ds41_engine_destroy()` and broadcasts CmdShutdown.
     driver.shutdown();
     drop(driver);
     drop(engine);
+    // Let handlers send their last replies (including a cancelled scoring's 503).
+    // Give them one shared deadline, after the workers have been told to stop.
+    drain_http(active, Duration::from_millis(500));
 }
 
 #[cfg(test)]
@@ -9339,14 +9375,14 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         let get = |path| handle_http_with_tokenizer(
             &eng, default_fallback_tokenizer(), &format!("GET {path} HTTP/1.1\r\n\r\n"),
         );
-        for path in ["/v1/chat/bad?private", "/v1/messages", "/v1/messages/bad", "/v1/messages2"] {
+        for path in ["/v1/chat/bad?private", "/v1/messages/bad", "/v1/messages2"] {
             let r = get(path);
             assert!(r.starts_with("HTTP/1.1 404 Not Found\r\nContent-Type: application/json"), "{r}");
             assert!(!r.contains("private"));
             let body = parse_json(r.split_once("\r\n\r\n").unwrap().1).unwrap();
             let e = body.get("error").unwrap();
             assert!(e.get("message").unwrap().as_str().is_some());
-            if matches!(path, "/v1/messages" | "/v1/messages/bad") {
+            if path == "/v1/messages/bad" {
                 assert_eq!(body.get("type").unwrap().as_str(), Some("error"));
                 assert_eq!(e.get("type").unwrap().as_str(), Some("not_found_error"));
             } else {
@@ -9356,6 +9392,42 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         }
         assert!(get("/v1/models").starts_with("HTTP/1.1 200 "));
         assert!(get("/v10/bad").ends_with("\r\n\r\nNot Found"));
+    }
+
+    #[test]
+    fn wrong_method_on_a_known_route_keeps_the_plain_404() {
+        let driver = EngineDriver::new(Arc::new(ffi::LoadedEngine::load(default_lib_path(), 1).unwrap()));
+        for target in ["POST /v1/models", "OPTIONS /v1/chat/completions", "GET /v1/messages?private",
+                       "GET /v1/messages/count_tokens", "GET /v1/completions"] {
+            let req = format!("{target} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            let mut out = Vec::new();
+            serve_owned_http_request(&driver, default_fallback_tokenizer(), false, req, &mut out, &|| false);
+            assert_eq!(out, b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found", "{target}");
+        }
+    }
+
+    #[test]
+    fn head_has_no_body_even_on_errors() {
+        let driver = EngineDriver::new(Arc::new(ffi::LoadedEngine::load(default_lib_path(), 1).unwrap()));
+        for (path, host, status) in [
+            ("/v1/models", "localhost", 404), ("/v1/messages/bad", "localhost", 404),
+            ("/v1/missing", "localhost", 404), ("/missing", "localhost", 404),
+            ("/v1/responses/test", "localhost", 404), ("/v1/responses", "example.org", 403),
+        ] {
+            let req = format!("HEAD {path}?private HTTP/1.1\r\nHost: {host}\r\n\r\n");
+            let mut out = Vec::new();
+            serve_owned_http_request(&driver, default_fallback_tokenizer(), false, req, &mut out, &|| false);
+            let reply = String::from_utf8(out).unwrap();
+            assert!(reply.starts_with(&format!("HTTP/1.1 {status} ")), "{reply}");
+            assert_eq!(reply.split_once("\r\n\r\n").unwrap().1, "", "{path}");
+            if path == "/v1/models" {
+                assert!(reply.contains("Content-Length: 9\r\n") && !reply.contains("application/json"), "{reply}");
+            }
+        }
+        let mut bad = &b"HEAD / HTTP/1.1\r\nContent-Length: bad\r\n\r\n"[..];
+        let mut head = false;
+        let err = read_full_http_request_inner(&mut bad, |_| Ok(()), |_, _| {}, READ_TIMEOUT, MAX_REQ_BYTES, &mut head);
+        assert!(head && matches!(err, Err(HttpReadError::BadRequest(_))));
     }
 
     #[test]
@@ -12423,6 +12495,78 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             assert!(stops_at_once(&driver, &engine), "the stop waited for the whole prompt");
             let r = scoring.join().unwrap();
             assert!(matches!(r, Err(GenerationError::EngineError(ffi::DS41_ERR_CANCELLED))), "{:?}", r.err());
+        });
+    }
+
+    #[test]
+    fn shutdown_waits_only_for_open_connections_and_only_until_the_deadline() {
+        let start = Instant::now();
+        drain_http(&AtomicUsize::new(0), Duration::from_secs(5));
+        assert!(start.elapsed() < Duration::from_millis(400));
+        let start = Instant::now();
+        drain_http(&AtomicUsize::new(2), Duration::from_millis(40));
+        assert!((Duration::from_millis(40)..Duration::from_secs(1)).contains(&start.elapsed()));
+    }
+
+    #[test]
+    fn shutdown_sends_the_cancelled_scoring_reply_before_returning() {
+        let engine = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 4).unwrap());
+        let driver = Arc::new(EngineDriver::with_coalesce_us(Arc::clone(&engine), 0));
+        engine.mock_steps(0);
+        let active = Arc::new(AtomicUsize::new(0));
+        let guard = HttpConnGuard::try_acquire(&active, 1).unwrap();
+        let (server, mut client) = socket_pair();
+        client.write_all(http_post("/v1/completions", r#"{"prompt":"Hello","echo":true,"max_tokens":0,"logprobs":0}"#).as_bytes()).unwrap();
+        let drv = Arc::clone(&driver);
+        let handler = std::thread::spawn(move || {
+            let _guard = guard;
+            let mut socket = server;
+            let req = read_full_http_request(&mut socket).unwrap();
+            // The driver can finish before the handler gets to write its cancellation.
+            serve_owned_http_request(&drv, default_fallback_tokenizer(), false, req, &mut socket, &|| {
+                if drv.inbox.inbox.lock().unwrap().shutdown {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                false
+            });
+        });
+        wait_for("scoring runs", || engine.mock_scorings() == 1);
+        shutdown_server(driver, engine, &active, Duration::ZERO);
+        assert_eq!(active.load(Ordering::Acquire), 0, "server exited before the reply");
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).unwrap();
+        handler.join().unwrap();
+        let (headers, body) = reply.split_once("\r\n\r\n").unwrap();
+        assert!(headers.starts_with("HTTP/1.1 503 ") && headers.contains(&format!("Content-Length: {}", body.len())), "{reply}");
+        let json = parse_json(body).unwrap();
+        assert_eq!(json.get("error").unwrap().get("code").unwrap().as_str(), Some("cancelled"));
+    }
+
+    #[test]
+    fn shutdown_panic_releases_the_waiting_requests() {
+        let engine = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 4).unwrap());
+        let driver = EngineDriver::with_coalesce_us(Arc::clone(&engine), 0);
+        engine.mock_steps(0);
+        let limit = Duration::from_secs(3);
+        std::thread::scope(|s| {
+            let running = s.spawn(|| driver.eval_prompt_logprobs(vec![10, 20], false, LONG, &|| false));
+            wait_for("scoring runs", || engine.mock_scorings() == 1);
+            let queued = s.spawn(|| driver.eval_prompt_logprobs(vec![20, 30], false, limit, &|| false));
+            let submit = s.spawn(|| driver.submit_request_ex_cancellable(
+                &short_req(1, 1), vec![0, 42], ffi::Ds41SubmitOpts::default(), limit, &|| false,
+            ).err());
+            wait_for("both wait", || {
+                let g = driver.inbox.inbox.lock().unwrap();
+                g.prompt_logprobs.len() == 1 && g.submits.len() == 1
+            });
+            driver.inbox.panic.store(true, Ordering::Release);
+            assert!(stops_at_once(&driver, &engine)); // cancel the running job, then panic taking the inbox
+            assert!(driver.inbox.inbox.is_poisoned(), "the driver did not panic under the inbox lock");
+            assert_eq!(running.join().unwrap().err(), Some(GenerationError::EngineError(ffi::DS41_ERR_CANCELLED)));
+            assert_eq!(queued.join().unwrap().err(), Some(GenerationError::EngineError(ffi::DS41_ERR_INTERNAL)));
+            assert_eq!(submit.join().unwrap(), Some(GenerationError::EngineError(ffi::DS41_ERR_INTERNAL)));
+            assert_eq!(driver.queue_depth(), 0);
+            assert!(driver.is_healthy());
         });
     }
 

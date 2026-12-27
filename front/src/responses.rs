@@ -1492,7 +1492,7 @@ pub fn serve<B: EngineBackend>(
         _ => Some(error("404 Not Found", "invalid_request_error", None, None, &format!("Unknown route: {method} {path}"))),
     };
     if let Some(reply) = reply {
-        let _ = crate::write_sse_frame(writer, &reply);
+        let _ = crate::write_sse_frame(writer, &crate::omit_body_for_head(method == "HEAD", reply));
     }
     None
 }
