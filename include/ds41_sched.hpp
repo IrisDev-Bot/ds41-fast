@@ -491,9 +491,10 @@ inline std::vector<PrefillSlicePlan> plan_interleaved_prefill(
     auto by_id = [](const PrefillQueueItem& a, const PrefillQueueItem& b) {
         return a.request_id < b.request_id;
     };
-    // With one_group: first come, first served, because newer ones with smaller IDs may keep coming.
+    // When some have to wait, newer prompts with smaller IDs must not keep passing them.
+    const bool by_arrival = order.one_group || (max_short_per_step > 0 && shorts.size() > static_cast<size_t>(max_short_per_step));
     std::sort(shorts.begin(), shorts.end(), [&](const auto& a, const auto& b) {
-        return order.one_group && a.arrival != b.arrival ? a.arrival < b.arrival : by_id(a, b);
+        return by_arrival && a.arrival != b.arrival ? a.arrival < b.arrival : by_id(a, b);
     });
     std::sort(longs.begin(), longs.end(), [&](const auto& a, const auto& b) {
         if (order.srtf) {

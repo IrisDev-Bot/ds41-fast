@@ -137,6 +137,30 @@ static std::vector<PrefillSlicePlan> legacy_plan(const std::vector<PrefillQueueI
     return out;
 }
 
+static void test_short_queue() {
+    // Without batching only four fit. Four newer IDs below 100 arrive on every turn.
+    for (auto order : {kRr, kSrtf}) {
+        PrefillFairness fair;
+        std::vector<PrefillQueueItem> q{{200, 50000, 50000}};
+        for (uint64_t i = 0; i < 13; ++i) q.push_back({100 + i, 100, 100, 0, 0, 1 + i});
+        for (unsigned turn = 0; turn < 5; ++turn) {
+            for (uint64_t i = 1; i <= 4; ++i) {
+                const auto n = 4 * turn + i;
+                q.push_back({n, 64, 64, 0, 0, 20 + n});
+            }
+            const auto p = ds41::plan_interleaved_prefill(q, kChunk, 256, 4, &fair, order);
+            if (turn == 3) {
+                CHECK(p.size() == 1 && p[0].request_id == 200 && p[0].chunk_tokens == kChunk);
+                continue;
+            }
+            CHECK(p.size() == 4 && p[0].request_id == 100 + 4 * std::min(turn, 3u));
+            for (const auto& s : p) for (auto& r : q) if (r.request_id == s.request_id) r.remaining_tokens = 0;
+        }
+        // All fit, so keep the old order.
+        CHECK(plan({{30, 64, 64, 0, 0, 1}, {20, 64, 64, 0, 0, 2}}, order)[0].request_id == 20);
+    }
+}
+
 static void test_flag_off_is_legacy() {
     std::mt19937 rng(20u);
     PrefillFairness a, b, c;
@@ -716,6 +740,7 @@ int main() {
     test_long_chunks();
     test_order();
     test_leader_priority();
+    test_short_queue();
     test_flag_off_is_legacy();
     test_chunks_do_not_depend_on_order();
     test_wait_bound();
