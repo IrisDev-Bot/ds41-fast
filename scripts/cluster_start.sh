@@ -584,6 +584,8 @@ warn_legacy_config() {
     base="$(basename "$p")"
     # Strip transport tags like -sparknet-v080 so they do not trip the ds41-fast v0.6..v0.20.1 check.
     check_base="$(printf '%s' "$base" | sed -E 's/sparknet[-_]v[0-9]+(\.[0-9]+)*//g')"
+    # v0.20.1 and v0.20.2 came with the ds41-serve of v0.20.0, so a server with that number in its name is not old.
+    [[ "$p" == "$DS41_SERVE_BIN" ]] && check_base="$(printf '%s' "$check_base" | sed -E 's/v0(\.20\.|20)[01]//g')"
     if [[ "$check_base" =~ (v0\.[6-9]|v0\.1[0-9]|v0\.20\.[01]|v0[6-9]0|v01[0-9]|v020[01]) ]]; then
       old_bins+=("$base")
     fi
