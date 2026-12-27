@@ -937,11 +937,8 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
     // kept rows alone, at every M: a batch of short prompts and a continuation equal the sharded chunk or
     // the single prompt they stand for. One node has no sharded chunk: there all rows, those of decode
     // steps too, get the bytes of the third writer.
-    const bool sharded_odd_cont = ds41::pre_think_ckpt::sharded_odd_continuation_needs_pack356_form(
-        pre_think_ckpt_enabled_, shard_kv, ratio, h_positions[0]);
-    const auto form = kv_layout::kv_write_form(
-        weights_->world_size(), M, force_prefill_class_active_ || sharded_odd_cont,
-        kv_pool_.has_active_fork());
+    const auto form = kv_layout::kv_write_form(weights_->world_size(), M, force_prefill_class_active_,
+                                               kv_pool_.has_active_fork());
     bool comp_contig = form.eight_rows && env_prefill_opt_enabled() &&
                        (lw.idx_wk.dtype == ds41::pack::DTYPE_BF16) &&
                        (ratio == 1 || ratio == 2);

@@ -21,6 +21,7 @@
 // ============================================================================
 
 #include "ds41_config.h"
+#include "ds41_decode_graph.hpp"
 #include "ds41_pre_think_ckpt.hpp"
 #include "ds41_prefix_limits.hpp"
 #include "ds41_prefix_resume.hpp"
@@ -671,10 +672,10 @@ void test_bit_exact_state_reference_model() {
     // Covers odd/even P1, 1-row cont (extra=0), 2-row cont, 127/128 SWA wrap,
     // chunk-boundary crossing (16384 -> hit=16383, first_chunk=1!), and wg_rows in {1, 512}.
     const Case cases[] = {
-        {300,   0, 1},   // even P1, P2 = P1 (1-row continuation flipping <think>-></think>)
-        {301,   0, 1},   // odd  P1, P2 = P1 (1-row continuation)
-        {300,   1, 512}, // even P1, 2-row continuation, wg_rows=512
-        {301,   1, 512}, // odd  P1, 2-row continuation, wg_rows=512
+        {600,   0, 1},   // even P1, P2 = P1 (1-row continuation flipping <think>-></think>)
+        {601,   0, 1},   // odd  P1, P2 = P1 (1-row continuation)
+        {600,   1, 512}, // even P1, 2-row continuation, wg_rows=512
+        {601,   1, 512}, // odd  P1, 2-row continuation, wg_rows=512
         {512, 127, 1},   // even P1, 128-row continuation
         {512, 128, 1},   // even P1, 129-row continuation
         {513, 128, 1},   // odd  P1, 129-row continuation
@@ -741,7 +742,7 @@ void test_bit_exact_state_reference_model() {
 }
 
 // ----------------------------------------------------------------------------
-// Test 4: Capture target arming, SP owner rank (W=1..4), and KV write form
+// Test 4: Capture target arming, SP owner rank (W=1..4)
 // ----------------------------------------------------------------------------
 void test_sp_capture_targets_and_owner_ranks() {
     std::vector<pt::CaptureTarget> out;
@@ -779,18 +780,18 @@ void test_sp_capture_targets_and_owner_ranks() {
     }
 
     // 4. Batched short prefill (slice_tails_only=true, prompt_total_len=0/1) with mixed slots:
-    //    slot 1: P=400 even <think> (needs_carry=true)
-    //    slot 2: P=403 odd  <think> (needs_carry=false)
-    //    slot 5: P=502 non-<think>  (is_think_end=false)
+    //    slot 1: P=600 even <think> (needs_carry=true)
+    //    slot 2: P=603 odd  <think> (needs_carry=false)
+    //    slot 5: P=702 non-<think>  (is_think_end=false)
     {
         const int32_t slots[6] = {1, 1, 2, 2, 5, 5};
         const int32_t toks[6]  = {10, ds41::kThinkStartTokenId, 20, ds41::kThinkStartTokenId, 30, 999};
-        const int32_t pos[6]   = {398, 399, 401, 402, 500, 501};
+        const int32_t pos[6]   = {598, 599, 601, 602, 700, 701};
         pt::find_capture_targets(slots, toks, pos, 6, 1u, false, true, false, 64, out);
         REQUIRE(out.size() == 3u);
-        REQUIRE(out[0].slot_id == 1 && out[0].prompt_seq_len == 400 && out[0].is_think_end && out[0].needs_carry);
-        REQUIRE(out[1].slot_id == 2 && out[1].prompt_seq_len == 403 && out[1].is_think_end && !out[1].needs_carry);
-        REQUIRE(out[2].slot_id == 5 && out[2].prompt_seq_len == 502 && !out[2].is_think_end && !out[2].needs_carry);
+        REQUIRE(out[0].slot_id == 1 && out[0].prompt_seq_len == 600 && out[0].is_think_end && out[0].needs_carry);
+        REQUIRE(out[1].slot_id == 2 && out[1].prompt_seq_len == 603 && out[1].is_think_end && !out[1].needs_carry);
+        REQUIRE(out[2].slot_id == 5 && out[2].prompt_seq_len == 702 && !out[2].is_think_end && !out[2].needs_carry);
     }
 
     // 5. SP owner rank calculation across W = 1..4 and even/odd strides!
@@ -808,13 +809,6 @@ void test_sp_capture_targets_and_owner_ranks() {
     REQUIRE(!pt::sp_carry_owner(-1, 64, 4).valid());
     REQUIRE(!pt::sp_carry_owner(10, 0, 4).valid());
     REQUIRE(!pt::sp_carry_owner(400, 64, 4).valid());
-
-    // 6. Sharded odd-continuation KV write form parity guard.
-    REQUIRE(!pt::sharded_odd_continuation_needs_pack356_form(false, true, 2, 15999));
-    REQUIRE(!pt::sharded_odd_continuation_needs_pack356_form(true, false, 2, 15999));
-    REQUIRE(!pt::sharded_odd_continuation_needs_pack356_form(true, true, 1, 15999));
-    REQUIRE(!pt::sharded_odd_continuation_needs_pack356_form(true, true, 2, 16000));
-    REQUIRE(pt::sharded_odd_continuation_needs_pack356_form(true, true, 2, 15999));
 }
 
 // ----------------------------------------------------------------------------
@@ -916,6 +910,72 @@ void test_memory_accounting_async_layout_share_and_eviction() {
     }
 }
 
+// ----------------------------------------------------------------------------
+// Test 6: Two turns of a chat with the ids of the model's own tokenizer
+// ----------------------------------------------------------------------------
+// The other tests take the ids of <think> and </think> from ds41_config.h, so they also pass with wrong ones.
+// Here every id is written out as the front end encodes the chat with the tokenizer.json of the model
+// (sha256 c90dfa01249db1be...): system "You are brief.", user "Name a river.", answer "The Vistula." with
+// thinking, user "And a lake?". The thinking of the first answer is dropped in the second prompt.
+void test_two_turns_with_real_token_ids() {
+    using Mgr = ds41::ParkedSlotPrefixManager;
+    const std::vector<int32_t> head = {
+        0, 128799, 77666, 288, 9504, 482, 28, 223, 1892, 343, 16801, 223, 19, 15, 1457, 14, 270, 4077, 270, 1990,
+        14, 270, 850, 15146, 270, 22805, 868, 3476, 477, 9708, 16, 128803};
+    const std::vector<int32_t> question = {3240, 260, 12334, 16};
+    const std::vector<int32_t> end_1    = {128804, 128821};
+    const std::vector<int32_t> rest_2   = {128804, 128822, 671, 721, 435, 4171, 16, 1, 128803, 4195, 260, 21432, 33,
+                                           128804, 128821};
+    // The question is repeated until the prompt is long enough for a checkpoint; `pad` makes both parities.
+    for (const int32_t pad : {0, 1}) {
+        std::vector<int32_t> p1 = head;
+        for (int i = 0; i < 150; ++i) p1.insert(p1.end(), question.begin(), question.end());
+        p1.insert(p1.end(), static_cast<size_t>(pad), 16);
+        std::vector<int32_t> p2 = p1;
+        p1.insert(p1.end(), end_1.begin(), end_1.end());
+        p2.insert(p2.end(), rest_2.begin(), rest_2.end());
+        const int32_t P1 = static_cast<int32_t>(p1.size()), P2 = static_cast<int32_t>(p2.size());
+
+        // The engine arms the capture and keeps checkpoint 0 for it.
+        REQUIRE(pt::eligible_prompt(p1.data(), p1.size(), 256));
+        const std::vector<int32_t> slots(p1.size(), 3);
+        std::vector<int32_t> pos(p1.size());
+        for (int32_t i = 0; i < P1; ++i) pos[static_cast<size_t>(i)] = i;
+        std::vector<pt::CaptureTarget> out;
+        pt::find_capture_targets(slots.data(), p1.data(), pos.data(), P1, static_cast<uint32_t>(P1), true, false,
+                                 false, 64, out);
+        REQUIRE(out.size() == 1u && out[0].is_think_end && out[0].prompt_seq_len == P1);
+        REQUIRE(out[0].needs_carry == (P1 % 2 == 0));
+
+        // Turn 1 ends and is parked with what was captured; turn 2 takes over all but the last token of turn 1.
+        std::vector<int32_t> hist = p1;
+        hist.insert(hist.end(), {32, 4124, 3287, 344, 4313, 16, 128822, 671, 721, 435, 4171, 16});
+        std::vector<Mgr::CheckpointEntry> ckpts = {{0, P1}, {1, static_cast<int32_t>(hist.size())}};
+        if (out[0].is_think_end) ckpts.push_back({Mgr::kCkptPreThink, P1 - 1});
+        Mgr mgr(256);
+        REQUIRE(mgr.park_slot(3, hist, ckpts));
+        pr::Provenance prov{};
+        prov.relaxed_end = P1;
+        const pr::DispatchThresholds disp = pr::with_class_min(pr::DispatchThresholds{}, pr::kDefaultClassMinRows);
+        const auto m = mgr.find_longest_match_if(p2.data(), p2.size(), [&](const Mgr::MatchResult& c) {
+            return pr::checkpoint_gate(c.ckpt_id, c.hit_len, P2, 16384, prov, disp, true).allowed();
+        });
+        REQUIRE(m.found && m.slot_id == 3 && m.ckpt_id == Mgr::kCkptPreThink && m.hit_len == P1 - 1);
+    }
+
+    // Shorter prompts get no checkpoint 0, so nothing is captured for them either.
+    for (const int32_t len : {300, 511, 512}) {
+        const auto p = make_thinking_prompt(len);
+        const bool want = ds41::runtime::ResidentSlotCheckpointMeta::should_copy_prompt_ckpt0(len, 256);
+        REQUIRE(want == (len == 512));
+        REQUIRE(pt::eligible_prompt(p.data(), p.size(), 256) == want);
+        const int32_t slot = 0, tok = p.back(), pos = len - 1;
+        std::vector<pt::CaptureTarget> out;
+        pt::find_capture_targets(&slot, &tok, &pos, 1, static_cast<uint32_t>(len), true, false, false, 64, out);
+        REQUIRE(out.size() == 1u && out[0].is_think_end == want);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -924,6 +984,7 @@ int main() {
     test_bit_exact_state_reference_model();
     test_sp_capture_targets_and_owner_ranks();
     test_memory_accounting_async_layout_share_and_eviction();
-    std::fprintf(stderr, "PASS test_pre_think_ckpt_host (all 5 suites)\n");
+    test_two_turns_with_real_token_ids();
+    std::fprintf(stderr, "PASS test_pre_think_ckpt_host (all 6 suites)\n");
     return 0;
 }

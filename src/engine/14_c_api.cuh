@@ -1301,10 +1301,14 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     std::fprintf(stderr, "[ds41_engine] rank=0 DS41_L20_CKPT=1 (step %d, %llu MiB per rank)\n", st.step(),
                                  static_cast<unsigned long long>(st.capacity() >> 20));
                 }
-                if (!eng->prefix_park_enabled && eng->tp4_runtime.pre_think_ckpt_enabled()) {
+                // Most follow-ups of a chat are short continuations: without them the capture would cost and not pay.
+                if (!eng->prefix_micro_cont_enabled && ds41::pre_think_ckpt::enabled_from_env()) {
+                    std::fprintf(stderr,
+                        "[ds41_engine] rank=%u WARNING: DS41_PRE_THINK_CKPT=1 is ignored: it needs DS41_PREFIX_MICRO_CONT=1 "
+                        "and what that needs\n", cfg->rank);
                     eng->tp4_runtime.set_pre_think_ckpt_enabled(false);
                 }
-                eng->pre_think_ckpt_enabled = eng->prefix_park_enabled && eng->tp4_runtime.pre_think_ckpt_enabled();
+                eng->pre_think_ckpt_enabled = eng->tp4_runtime.pre_think_ckpt_enabled();
                 if (cfg->rank == 0 && eng->pre_think_ckpt_enabled) {
                     std::fprintf(stderr, "[ds41_engine] rank=0 DS41_PRE_THINK_CKPT=1 (continuation checkpoint at P-1, +12 KiB/even prompt)\n");
                 }

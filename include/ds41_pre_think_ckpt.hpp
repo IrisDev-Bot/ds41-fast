@@ -4,8 +4,8 @@
 // (`DS41_PRE_THINK_CKPT`, strictly OFF when unset; `"1"` enables).
 //
 // In a non-tool multi-turn thinking chat, the follow-up prompt strips prior
-// thinking and replaces the previous prompt's trailing `<think>` (128798) with
-// `</think>` (128799), so LCP(prompt_1, prompt_2) = P_1 - 1. That misses
+// thinking and replaces the previous prompt's trailing `<think>` (128821) with
+// `</think>` (128822), so LCP(prompt_1, prompt_2) = P_1 - 1. That misses
 // `ckpt 0` (at P_1) by one token and forces a cone replay (5.1K–6.5K rows) or
 // a full cold prefill.
 //
@@ -96,9 +96,10 @@ inline constexpr int32_t storage_ckpt_id(int32_t ckpt_id) noexcept {
     return is_pre_think_ckpt(ckpt_id) ? 0 : ckpt_id;
 }
 
-// True when a prompt ends with `<think>` and `prompt_len - 1 >= min_prefix_tokens`.
+// True when a prompt ends with `<think>`, is long enough for checkpoint 0 (which carries the delta)
+// and `prompt_len - 1 >= min_prefix_tokens`.
 inline bool eligible_prompt(const int32_t* tokens, size_t prompt_len, int32_t min_prefix_tokens) noexcept {
-    if (!tokens || prompt_len < 2u || min_prefix_tokens <= 0) return false;
+    if (!tokens || prompt_len < static_cast<size_t>(ds41::kPromptCkptMinTokens) || min_prefix_tokens <= 0) return false;
     if (prompt_len - 1u < static_cast<size_t>(min_prefix_tokens)) return false;
     return tokens[prompt_len - 1u] == ds41::kThinkStartTokenId;
 }
@@ -253,7 +254,7 @@ inline void find_capture_targets(
         } else if (skip_lm_head) {
             continue;
         }
-        const bool think_end = (seq_end >= 2) && (token_ids[m] == ds41::kThinkStartTokenId);
+        const bool think_end = (seq_end >= ds41::kPromptCkptMinTokens) && (token_ids[m] == ds41::kThinkStartTokenId);
         CaptureTarget t{};
         t.slot_id = sl;
         t.prompt_seq_len = seq_end;
@@ -276,19 +277,6 @@ inline constexpr SpCarryOwner sp_carry_owner(int32_t batch_row, int32_t sp_strid
     const int32_t r = batch_row / sp_stride;
     if (r < 0 || r >= world_size) return {};
     return {r, batch_row - r * sp_stride};
-}
-
-// On world > 1, a sharded continuation starting at odd position (P_1 - 1) falls back from
-// local-pair 356B to FP32 AllGather + KV pool writer. For M > kPrefillBatchMaxRows (2048),
-// keep the sharded-chunk byte form (keep_neg_zero = true, single-encoded index key, no prefix
-// repack) so bytes match cold prefill's pack_356b writer identically.
-inline constexpr bool sharded_odd_continuation_needs_pack356_form(
-    bool pre_think_enabled,
-    bool shard_kv,
-    int ratio,
-    int32_t pos0
-) noexcept {
-    return pre_think_enabled && shard_kv && ratio == 2 && pos0 > 0 && (pos0 & 1) != 0;
 }
 
 } // namespace ds41::pre_think_ckpt
