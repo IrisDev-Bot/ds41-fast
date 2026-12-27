@@ -167,6 +167,7 @@ void test_r16b_gpu_host_parity() {
             CHECK(gpu_cB[bi]  == ref_cB,  "GPU c_B[j][H] must match host exact");
             CHECK(gpu_cM[bi]  == ref_cM,  "GPU c_M[j][H] must match host exact");
             for (int r = 0; r < 16; ++r) {
+                CHECK(std::isfinite(gpu_h[bi * 16 + r]), "GPU h_j must be finite");
                 max_h_err = std::max(max_h_err, std::fabs(gpu_h[bi * 16 + r] - ref_h[r]));
             }
 
@@ -189,6 +190,7 @@ void test_r16b_gpu_host_parity() {
                                d_draft_out + static_cast<size_t>(bi * K + j) * V_local,
                                V_local * sizeof(float), cudaMemcpyDeviceToHost));
             for (int v = 0; v < V_local; ++v) {
+                CHECK(std::isfinite(gpu_z[static_cast<size_t>(v)]), "GPU logits must be finite");
                 max_z_err = std::max(max_z_err, std::fabs(gpu_z[static_cast<size_t>(v)] - ref_z[static_cast<size_t>(v)]));
             }
         }

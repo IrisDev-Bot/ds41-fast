@@ -450,11 +450,12 @@ static void test_full_encoder_with_pack(const char* pack_path) {
             auto encode_tp1 = [&](const std::vector<float>& patches) {
                 __nv_bfloat16* d_span_tp1 = alloc_bf16(span_elems);
                 assert(enc.encode_span_from_host_patches(patches.data(), grid, d_span_tp1, nullptr, VisionConfig1214{}, &err));
-                auto out = from_bf16_vec(download_bf16(d_span_tp1, span_elems));
+                auto out = download_bf16(d_span_tp1, span_elems);
                 cudaFree(d_span_tp1);
                 return out;
             };
-            const auto f_tp1 = encode_tp1(h_patches_f32);
+            const auto b_tp1 = encode_tp1(h_patches_f32); // the BF16 words, so that +0 and -0 differ
+            const auto f_tp1 = from_bf16_vec(b_tp1);
             // DS41_VISION_DP worker: BF16 patches in, the same bytes out, and no growth of the reserved memory.
             {
                 const size_t reserved = enc.reserved_workspace_bytes();
@@ -463,7 +464,7 @@ static void test_full_encoder_with_pack(const char* pack_path) {
                 assert(cudaMemcpy(d_patches, h_patches_bf16.data(), patch_elems * 2u, cudaMemcpyHostToDevice) == cudaSuccess);
                 assert(enc.encode_and_assemble_span_bf16(d_patches, grid, d_span, nullptr, VisionConfig1214{}, &err));
                 assert(cudaDeviceSynchronize() == cudaSuccess);
-                assert(from_bf16_vec(download_bf16(d_span, span_elems)) == f_tp1);
+                assert(std::memcmp(download_bf16(d_span, span_elems).data(), b_tp1.data(), span_elems * 2u) == 0);
                 assert(enc.reserved_workspace_bytes() == reserved);
             }
             // DS41_VISION_ASYNC: the same bytes in resumable units, with a sync after each, in the reserved memory.
@@ -495,7 +496,7 @@ static void test_full_encoder_with_pack(const char* pack_path) {
                 assert(cudaDeviceSynchronize() == cudaSuccess);
                 enc.drop_units();
                 assert(enc.open_job() == 0u && enc.reserved_workspace_bytes() == reserved);
-                for (size_t i = 0u; i < span_elems; ++i) assert(cpu_ref::bf16_to_f32(span[i]) == f_tp1[i]);
+                assert(std::memcmp(span.data(), b_tp1.data(), span_elems * 2u) == 0);
                 cudaFree(d_other);
             }
             // Noise floor: what TP1 itself does when one input value per patch moves by one BF16 ULP. TP4 sums
@@ -504,7 +505,7 @@ static void test_full_encoder_with_pack(const char* pack_path) {
             for (size_t i = 97u; i < patch_elems; i += VisionConfig1214::kPatchDim) {
                 h_patches_ulp[i] = cpu_ref::bf16_to_f32(static_cast<uint16_t>(h_patches_bf16[i] ^ 1u));
             }
-            const double noise = rel_l2(encode_tp1(h_patches_ulp), f_tp1);
+            const double noise = rel_l2(from_bf16_vec(encode_tp1(h_patches_ulp)), f_tp1);
 
             // Run all 4 TP4 ranks in lockstep via a 4-thread canonical ((r0+r1)+(r2+r3)) FP32 AllReduce barrier
             std::mutex ar_mu;

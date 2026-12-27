@@ -2036,8 +2036,7 @@ int main() {
     test_part17d_c_qkv_direct_mr(cl);
     test_200_step_cuda_graph_replay(cl, fx);
     test_c1_rdma_stripe(cl, fx);
-    if (std::getenv("DS41_P17D_NO_BENCH")) return 0;
-    run_cold_l2_benchmarks(cl, fx);
+    if (!std::getenv("DS41_P17D_NO_BENCH")) run_cold_l2_benchmarks(cl, fx);
 
     for (int r = 0; r < 4; ++r) fx[r].destroy();
     cl.destroy();

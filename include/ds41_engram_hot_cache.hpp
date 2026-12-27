@@ -79,9 +79,9 @@ inline constexpr size_t kDefaultTier2BudgetBytes     = 192ull * 1024ull * 1024ul
 inline constexpr size_t kDefaultCombinedBudgetBytes  = 448ull * 1024ull * 1024ull; // 448 MiB (< 500 MiB/rank)
 inline constexpr size_t kMaxEntryBytes               = 1u << 24;                   // 16 MiB hard row bound
 
-// Engine-side 4 GiB default hot-RAM Engram cache with MemAvailable safety clamp
+// Size of the hot-RAM Engram cache if the free memory is not known, with MemAvailable safety clamp
 // (never exceeds max(256 MiB, (MemAvailable - 16384 MiB) / 4), preserving >= 8 GiB RAM floor).
-inline constexpr size_t kDefaultEngineCacheMiB       = 4096u;  // 4 GiB default
+inline constexpr size_t kDefaultEngineCacheMiB       = 4096u;  // 4 GiB
 inline constexpr size_t kMinSafeEngineCacheMiB       = 256u;   // Lower safe cap under tight RAM
 inline constexpr size_t kMemAvailableReserveMiB      = 16384u; // 16 GiB safety reserve (8 GiB floor + 8 GiB margin)
 inline constexpr size_t kMaxEngineCacheMiB           = 16384u; // 16 GiB hard upper bound

@@ -558,9 +558,9 @@ static void test_gpu_e2e_zero_tvd(bool sanitizer_mode) {
         }
     }
 
-    std::printf("  PASS (trials=%d, emitted=%d, forks=%d, fork_hits=%d, pointwise_diffs=%d, TVD=0.000)\n",
-                kTrials, total_emitted, fork_fires, fork_hits, pointwise_diffs);
     GPU_CHECK(pointwise_diffs == 0, "E2E GPU verify_shared_gumbel_exact_with_fork had %d pointwise diffs!", pointwise_diffs);
+    std::printf("  PASS, host verifier (trials=%d, emitted=%d, forks=%d, fork_hits=%d, other tokens=0)\n",
+                kTrials, total_emitted, fork_fires, fork_hits);
 
     CUDA_CHECK(cudaFree(d_logits));
     CUDA_CHECK(cudaFree(d_temp));

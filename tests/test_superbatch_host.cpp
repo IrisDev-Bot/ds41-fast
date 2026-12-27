@@ -58,6 +58,14 @@ void test_superbatch_host_helpers() {
     auto p131 = SuperbatchPlan16K::build(131072, 0, /*worst_free_mib=*/16384);
     CHECK_TRUE(p131.used_16k_superbatch && p131.chunks.size() == 8u && p131.moe_weight_gb_saved > 300.0,
                "131K prompt with 16 GiB free uses 8 x 16K chunks and saves >300 GB cold MoE reads/rank");
+    {
+        const uint64_t floor = p131.extra_ram_mib_vs_8k + 8192u; // the smallest free memory for 16K chunks
+        for (const bool enough : {true, false}) {
+            const auto p = SuperbatchPlan16K::build(131072, 0, floor - (enough ? 0u : 1u), 8192u);
+            CHECK_TRUE(p.used_16k_superbatch == enough && p.chunks.size() == (enough ? 8u : 16u),
+                       "one MiB below the floor the chunks are 8K");
+        }
+    }
 
     // Cyclic-4 CED invariants on M = 3769, 4096, 8192 for every arbitrary trim_off
     for (int M : {3769, 4096, 8192}) {
