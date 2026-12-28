@@ -39,7 +39,7 @@ This guide builds the CUDA library and Rust frontend once, packs the model, and 
 
 **No repacking is needed.** Keep your existing packs and Engram tables. Only `ds41-serve` and `libds41_fast.so` change.
 
-**v0.20.2 has startup protocol revision 27, as v0.20.1.** Upgrade all ranks together: the launcher checks binary hashes across all nodes.
+**v0.20.2 has startup protocol revision 27, as v0.20.1; the next version has 28.** Upgrade all ranks together: the launcher checks binary hashes across all nodes.
 
 **Always update both files together, on every node.** Since v0.20.0 the server and the library refuse to run with one of v0.19.0 or older. Two versions with the same number of the C interface, such as v0.18.0 and v0.19.0, can start together, and nothing says that they do not match. The launcher only compares each file across the nodes.
 
