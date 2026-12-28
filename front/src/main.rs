@@ -2195,6 +2195,16 @@ struct DriverInbox {
 }
 
 impl DriverInbox {
+    /// Back to the front, in their order. Whoever gave up while the driver had them is gone: nobody looks for these here.
+    fn return_submits(&mut self, jobs: &mut VecDeque<SubmitJob>, queued: &AtomicU64) {
+        while let Some(job) = jobs.pop_back() {
+            if !job.cancelled.load(Ordering::Acquire) {
+                self.submits.push_front(job);
+            }
+        }
+        queued.store(self.submits.len() as u64, Ordering::Relaxed);
+    }
+
     fn return_scores(&mut self, jobs: &mut VecDeque<PromptLogprobsJob>) {
         while let Some(job) = jobs.pop_back() {
             if !job.cancelled.load(Ordering::Acquire) {
@@ -3204,11 +3214,27 @@ fn send_early(
     }
 }
 
-/// At least half of `prompt` is also the beginning of `old`: the same question again, or the same chat with another one.
-fn begins_like(prompt: &[i32], old: &[i32]) -> bool {
-    let half = prompt.len().div_ceil(2);
-    prompt.get(..half) == old.get(..half)
+/// What a request in the engine has asked, to know it again.
+struct Asked {
+    prompt: Vec<i32>,
+    salt: u64,
+    pictures: Vec<vision_cache::SourceId>,
 }
+
+impl Asked {
+    /// `job` asks the same again, or goes on with the same chat, and has something to gain from the cache.
+    fn again(&self, job: &SubmitJob) -> bool {
+        let pictures = job.images.iter().map(|i| &i.source_id);
+        let same = || self.prompt.iter().zip(&job.prompt_ids).take_while(|(a, b)| a == b).count();
+        self.salt == job.opts.cache_salt_hash
+            && pictures.eq(&self.pictures)
+            && !self.pictures.contains(&[0; 32]) // not known without the picture cache
+            && matches!(same(), n @ 1024.. if n * 10 >= self.prompt.len().min(job.prompt_ids.len()) * 9)
+    }
+}
+
+/// So long do resends wait for their cancelled requests, all together.
+const RESEND_WAIT: Duration = Duration::from_secs(1);
 
 fn driver_loop(
     engine: Arc<ffi::LoadedEngine>,
@@ -3223,7 +3249,8 @@ fn driver_loop(
 ) {
     let mut active_senders: HashMap<u64, SyncSender<StepResult>> = HashMap::new();
     let mut draining_cancels: HashSet<u64> = HashSet::new();
-    let mut prompts: HashMap<u64, Vec<i32>> = HashMap::new(); // of the requests in these two
+    let mut asked: HashMap<u64, Asked> = HashMap::new(); // of the requests in these two
+    let mut resend_until: Option<Instant> = None;
     let mut out_buf = vec![ffi::Ds41StepToken::default(); 2048];
     let mut zero_drain_streak: usize = 0;
     let mut faulted_rc: Option<i32> = None;
@@ -3311,7 +3338,8 @@ fn driver_loop(
     };
 
     loop {
-        prompts.retain(|id, _| active_senders.contains_key(id) || draining_cancels.contains(id));
+        asked.retain(|id, _| active_senders.contains_key(id) || draining_cancels.contains(id));
+        resend_until = resend_until.filter(|_| !draining_cancels.is_empty());
         let was_idle = active_senders.is_empty() && draining_cancels.is_empty() && encodes.borrow().is_empty()
             && waiting.borrow().is_empty();
         let pending = if !was_idle && !queue.pending.load(Ordering::Acquire) {
@@ -3465,7 +3493,7 @@ fn driver_loop(
         // A resend that arrives with the cancel of the request it replaces (client Esc + retry)
         // must be admitted after the cancelled slot is finished and parked, so that it hits the
         // cached prefix: step once first and admit these submits in the next iteration. If the slot is
-        // still not finished then, only the resend goes on waiting (`resends` below).
+        // still not finished then, the resend waits for `RESEND_WAIT` at most, and those behind it (below).
         let mut pending_submits = pending.submits;
         let mut pending_prompt_logprobs = pending.prompt_logprobs;
         if engine_cancelled
@@ -3473,11 +3501,8 @@ fn driver_loop(
             && faulted_rc.is_none()
         {
             let mut guard = queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
-            while let Some(job) = pending_submits.pop_back() {
-                guard.submits.push_front(job);
-            }
+            guard.return_submits(&mut pending_submits, &queued_submits);
             guard.return_scores(&mut pending_prompt_logprobs);
-            queued_submits.store(guard.submits.len() as u64, Ordering::Relaxed);
             queue.pending.store(true, Ordering::Release);
         }
 
@@ -3507,9 +3532,10 @@ fn driver_loop(
                 }
                 // Let callers remove their prompts even during a long scoring.
                 guard.return_scores(&mut pending_prompt_logprobs);
-                while let Some(job) = pending_submits.pop_back() {
-                    returned.push(Arc::clone(&job.cancelled));
-                    guard.submits.push_front(job);
+                returned = pending_submits.iter().map(|job| Arc::clone(&job.cancelled)).collect();
+                guard.return_submits(&mut pending_submits, &queued_submits);
+                while let Some(job) = encodes.borrow_mut().take_back() {
+                    guard.encodes.push_front(job);
                 }
                 queue.pending.store(true, Ordering::Release);
                 guard.scoring = Some(Arc::clone(&lp_job.cancelled));
@@ -3560,6 +3586,7 @@ fn driver_loop(
             if guard.shutdown {
                 continue;
             }
+            guard.encodes.drain(..).for_each(|req| encodes.borrow_mut().push(req));
             // Otherwise the submits that came with this scoring start now, those that came later after the next one.
             let came_with_it = |job: &SubmitJob| returned.iter().any(|c| Arc::ptr_eq(c, &job.cancelled));
             while guard.submits.front().is_some_and(came_with_it) {
@@ -3579,22 +3606,11 @@ fn driver_loop(
                     let _ = rem_sub.reply_rc.send(reply);
                 }
             } else {
-                while let Some(mut job) = pending_submits.pop_back() {
-                    if job.cancelled.load(Ordering::SeqCst) {
-                        let reply = SubmitReply::failed(ffi::DS41_ERR_CANCELLED, &mut job);
-                        let _ = job.reply_rc.send(reply);
-                    } else {
-                        guard.submits.push_front(job);
-                    }
-                }
-                queued_submits.store(guard.submits.len() as u64, Ordering::Relaxed);
+                guard.return_submits(&mut pending_submits, &queued_submits);
                 queue.pending.store(true, Ordering::Release);
             }
         }
         let mut submit_terminal_cleanup: Option<(Vec<u64>, Vec<u64>)> = None;
-        // Resends whose cancelled request still has its slot: a pass that was paused first runs to its end, which can take
-        // several steps. Before that they would find nothing in the cache. They come back with every step.
-        let mut resends: VecDeque<SubmitJob> = VecDeque::new();
         // Those in the waiting list go first, but not before a scoring that waits for the engine to drain.
         waiting.borrow_mut().sweep();
         loop {
@@ -3606,10 +3622,19 @@ fn driver_loop(
             let from_list = waited.is_some();
             let Some(job) = waited.or_else(|| pending_submits.pop_front()) else { break };
             if !from_list {
-                let resend = |id: &u64| prompts.get(id).is_some_and(|old| begins_like(&job.prompt_ids, old));
-                if faulted_rc.is_none() && draining_cancels.iter().any(resend) {
-                    resends.push_back(job);
-                    continue;
+                // A paused pass of the cancelled request first runs to its end, which can take several steps. Before that
+                // its resend would find nothing in the cache. Nobody overtakes it.
+                let too_early = |id: &u64| asked.get(id).is_some_and(|old| old.again(&job));
+                if faulted_rc.is_none()
+                    && resend_until.is_none_or(|t| Instant::now() < t)
+                    && draining_cancels.iter().any(too_early)
+                {
+                    resend_until.get_or_insert_with(|| Instant::now() + RESEND_WAIT);
+                    pending_submits.push_front(job);
+                    let mut guard = queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.return_submits(&mut pending_submits, &queued_submits);
+                    queue.pending.store(true, Ordering::Release);
+                    break;
                 }
                 if faulted_rc.is_none() { // a terminal fault already cleared the count
                     queued_submits.fetch_sub(1, Ordering::Relaxed);
@@ -3681,7 +3706,9 @@ fn driver_loop(
                     .or_else(|| ex_cached.map(|c| synthesize_prefix_info(prompt_len, c)));
                 let reused = prefix.map_or(0, |p| p.reused_tokens as usize);
                 ledger.admitted(req_id, job.reserve, prompt_len.saturating_sub(reused));
-                prompts.insert(req_id, std::mem::take(&mut job.prompt_ids)); // nobody needs it back
+                let pictures = job.images.iter().map(|i| i.source_id).collect();
+                let prompt = std::mem::take(&mut job.prompt_ids); // nobody needs it back
+                asked.insert(req_id, Asked { prompt, salt: job.opts.cache_salt_hash, pictures });
             } else if let Some(crc) = cancel_after_admit_rc {
                 if crc == ffi::DS41_OK {
                     draining_cancels.insert(req_id);
@@ -3713,19 +3740,6 @@ fn driver_loop(
                 }
                 slot_membership_changed = true;
             }
-        }
-        if let Some(frc) = faulted_rc {
-            for mut job in resends {
-                let reply = SubmitReply::failed(frc, &mut job);
-                let _ = job.reply_rc.send(reply);
-            }
-        } else if !resends.is_empty() {
-            let mut guard = queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
-            while let Some(job) = resends.pop_back() {
-                guard.submits.push_front(job);
-            }
-            queued_submits.store(guard.submits.len() as u64, Ordering::Relaxed);
-            queue.pending.store(true, Ordering::Release);
         }
         if let Some((ca, cd)) = submit_terminal_cleanup {
             cleanup_terminal_fault(ca, cd);
@@ -5582,7 +5596,8 @@ fn anthropic_thinking_config(root: &JsonVal) -> (bool, u32) {
 fn http_json_error(status: &str, body: &str) -> String {
     // An error text can repeat a part of the request, for example an unknown role. Of a long one the beginning is enough.
     let cut = (body.len() > 8192 && !status.starts_with('2')).then(|| {
-        parse_json(body).map_or(r#"{"error":"bad request"}"#.to_string(), |mut error| {
+        let mut parser = JsonParser { left: usize::MAX, ..JsonParser::new(body) }; // the request may have used up its values
+        parser.parse_val(0).map_or(r#"{"error":"bad request"}"#.to_string(), |mut error| {
             error.cut_texts(1024);
             error.to_json_string()
         })
@@ -8559,6 +8574,7 @@ fn step_chunked_decoder(
     state: &mut ChunkDecodeState,
     hend: usize,
     max_bytes: usize,
+    make_room: &mut dyn FnMut(usize) -> Result<(), HttpReadError>,
 ) -> Result<bool, HttpReadError> {
     let mut cursor = 0usize;
     let res: Result<bool, HttpReadError> = loop {
@@ -8601,12 +8617,13 @@ fn step_chunked_decoder(
                 if chunk_size == 0 {
                     *state = ChunkDecodeState::Trailers;
                 } else {
-                    if hend
-                        .checked_add(decoded.len())
-                        .and_then(|n| n.checked_add(chunk_size))
-                        .is_none_or(|n| n > max_bytes)
-                    {
+                    let total = (hend + decoded.len()).saturating_add(chunk_size);
+                    if total > max_bytes {
                         break Err(HttpReadError::PayloadTooLarge);
+                    }
+                    // Nobody knows how much still comes behind this chunk.
+                    if let Err(e) = make_room(if total > limits::DEFAULT_BODY_BYTES { max_bytes } else { total }) {
+                        break Err(e);
                     }
                     *state = ChunkDecodeState::Data {
                         remaining: chunk_size,
@@ -8726,10 +8743,7 @@ fn read_full_http_request_inner<R: Read>(
         if is_chunked {
             let hend = header_end.unwrap();
             chunk_buf.extend_from_slice(&chunk[..n]);
-            let done = step_chunked_decoder(&mut chunk_buf, &mut decoded_body, &mut chunk_state, hend, max_bytes)?;
-            if hend + decoded_body.len() > limits::DEFAULT_BODY_BYTES {
-                make_room(max_bytes)?; // it does not say how much comes
-            }
+            let done = step_chunked_decoder(&mut chunk_buf, &mut decoded_body, &mut chunk_state, hend, max_bytes, &mut make_room)?;
             // Bytes behind the end of the request don't count.
             if wire_bytes_read - if done { chunk_buf.len() } else { 0 } > max_chunked_wire {
                 return Err(HttpReadError::PayloadTooLarge);
@@ -8813,6 +8827,7 @@ fn read_full_http_request_inner<R: Read>(
                         &mut chunk_state,
                         hend,
                         max_bytes,
+                        &mut make_room,
                     )?;
                     if wire_bytes_read - if done { chunk_buf.len() } else { 0 } > max_chunked_wire {
                         return Err(HttpReadError::PayloadTooLarge);
@@ -12160,6 +12175,14 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
                 limits::release_large();
             }
         }
+        // Almost only headers, and the whole body comes in one read with their end.
+        for (header_bytes, is_large) in [(32 * MIB - 100, false), (32 * MIB - 50, true)] {
+            let start = "POST /tokenize HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nX: ";
+            let all = [start.as_bytes(), &vec![b'a'; header_bytes - start.len() - 4], b"\r\n\r\n64\r\n", &large[..100], b"\r\n0\r\n\r\n"].concat();
+            read_full_http_request_with_limits(&mut all[..200].chain(&all[200..]), Duration::from_secs(60), 48 * MIB).unwrap();
+            assert_eq!(elsewhere(&length, &large).is_err(), is_large, "{header_bytes}");
+            limits::release_large();
+        }
         assert_eq!(read("Content-Length: 60000000", b""), Err(HttpReadError::PayloadTooLarge));
         // Its values are counted, whatever their kind. Those of a smaller one are not.
         for value in ["0,", "[],", "{\"\":0},"] {
@@ -12175,6 +12198,8 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         let two = format!("\"{}\",", "x,:[{".repeat(4 * MIB));
         assert!(parse_json(&format!("[{}{two}{two}0]", "0,".repeat(limits::MAX_VALUES - 4))).is_ok(), "what is in a text does not count");
         assert!(limits::check_values().is_ok() && parse_json("0").is_err(), "that was the last one");
+        let error = http_json_error("400 Bad Request", &format!(r#"{{"error":{{"type":"invalid","message":"{}"}}}}"#, "x".repeat(9000)));
+        assert!(error.len() < 2000 && error.contains(r#""type":"invalid","message":"xxx"#), "{error}");
         limits::release_large();
         // All tool calls of a request count together. A smaller request may have as many as it likes.
         let call = |n: usize| format!(r#"{{"function":{{"name":"f","arguments":"{{\"a\":[{}0]}}"}}}}"#, "0,".repeat(n));
@@ -13354,39 +13379,57 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
 
     /// The slot of a cancelled prompt can need several steps to end: its pass was paused and first runs to its end.
     #[test]
-    fn a_resend_waits_until_the_cancelled_slot_is_in_the_cache() {
-        let engine = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 4).unwrap());
+    fn a_resend_waits_a_second_at_most_for_its_cancelled_request() {
+        let engine = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 8).unwrap());
         let driver = EngineDriver::with_coalesce_us(Arc::clone(&engine), 0);
-        let submit = |id, prompt: &[i32]| driver.submit_once(&short_req(id, 40), prompt.to_vec(), Vec::new(), ffi::Ds41SubmitOpts::default(), None);
-        engine.mock_steps(0);
-        let old = submit(1, &[0, 5, 6, 7]);
-        let other = submit(2, &[0, 8, 9]);
-        assert_eq!((old.2.rc, other.2.rc), (ffi::DS41_OK, ffi::DS41_OK));
-        std::thread::scope(|s| {
-            driver.cancel(1);
-            let again = s.spawn(|| submit(3, &[0, 5, 6, 7]));
-            let next_question = s.spawn(|| submit(4, &[0, 5, 6, 40, 41]));
-            wait_for("both wait", || driver.queue_depth() == 2 || again.is_finished() && next_question.is_finished());
-            // Many steps later they still wait. Whoever asks something else does not.
-            assert_eq!(submit(5, &[0, 5, 50, 51, 52, 53]).2.rc, ffi::DS41_OK);
-            std::thread::sleep(Duration::from_millis(50));
-            let waited = !again.is_finished() && !next_question.is_finished() && driver.queue_depth() == 2;
-            engine.mock_steps(u32::MAX);
-            for resend in [again, next_question] {
-                let (rx, _, reply) = resend.join().unwrap();
-                assert_eq!((reply.rc, read_all(&rx)), (ffi::DS41_OK, Ok(40)));
-            }
-            assert!(waited, "taken before the cancelled one had ended");
-            assert_eq!(read_all(&other.0), Ok(40));
-        });
+        let submit = |id, prompt: &[i32], salt| {
+            let opts = ffi::Ds41SubmitOpts { cache_salt_hash: salt, ..Default::default() };
+            driver.submit_once(&short_req(id, 40), prompt.to_vec(), Vec::new(), opts, None)
+        };
+        let old: Vec<i32> = std::iter::once(0).chain((0..1200).map(|i| 5 + i % 90)).collect();
+        let next = [&old[..1150], &[7; 400][..]].concat();
+        for in_time in [true, false] {
+            engine.mock_steps(0);
+            let first = submit(1, &old, 0);
+            let other = submit(2, &[0, 8, 9], 0);
+            assert_eq!((first.2.rc, other.2.rc), (ffi::DS41_OK, ffi::DS41_OK));
+            std::thread::scope(|s| {
+                driver.cancel(1);
+                // Neither a probe nor another salt nor a chat that only begins like it waits.
+                let start = Instant::now();
+                assert_eq!(submit(3, &[0, 42], 0).2.rc, ffi::DS41_OK);
+                assert_eq!(submit(4, &old, 9).2.rc, ffi::DS41_OK);
+                assert_eq!(submit(5, &[&old[..1050], &[7; 400][..]].concat(), 0).2.rc, ffi::DS41_OK);
+                assert!(start.elapsed() < RESEND_WAIT / 2, "{:?}", start.elapsed());
+                let (start, submit, next) = (Instant::now(), &submit, &next);
+                let again = s.spawn(move || (submit(6, next, 0), start.elapsed()));
+                wait_for("it waits", || driver.queue_depth() == 1 || again.is_finished());
+                let behind = s.spawn(move || (submit(7, &[0, 42], 0), start.elapsed()));
+                wait_for("both wait", || driver.queue_depth() == 2 || again.is_finished());
+                if in_time {
+                    engine.mock_steps(u32::MAX);
+                }
+                let (again, behind) = (again.join().unwrap(), behind.join().unwrap());
+                assert_eq!((again.0.2.rc, behind.0.2.rc), (ffi::DS41_OK, ffi::DS41_OK));
+                for t in [again.1, behind.1] {
+                    assert_eq!(t < RESEND_WAIT, in_time, "{t:?}");
+                    assert!(t < 5 * RESEND_WAIT, "{t:?}");
+                }
+                engine.mock_steps(u32::MAX);
+                for rx in [again.0.0, behind.0.0, other.0] {
+                    assert_eq!(read_all(&rx), Ok(40));
+                }
+            });
+            wait_for("the engine is empty", || engine.metrics().active_slots == 0);
+        }
         assert_eq!(driver.queue_depth(), 0);
     }
 
     /// A client that has left leaves nothing behind, also while the driver scores a long prompt and looks at nothing else.
     #[test]
     fn who_gives_up_leaves_the_inbox_during_a_scoring() {
-        let engine = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 4).unwrap());
-        let driver = EngineDriver::with_coalesce_us(Arc::clone(&engine), 0);
+        // Each picture takes a few seconds.
+        let (engine, driver) = vision_async_driver(ffi::MockVision { sleep_us: 300_000, ..Default::default() });
         engine.mock_steps(0);
         let gone = [(); 3].map(|()| AtomicBool::new(false));
         let left = |i: usize| gone[i].load(Ordering::Acquire);
@@ -13395,8 +13438,19 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             driver.submit_once_wait(&short_req(id, 3), vec![0, 42, i as i32], Vec::new(), ffi::Ds41SubmitOpts::default(), None, Some((deadline, may_stay)), None)
                 .map(|r| r.2.rc)
         };
+        let picture = &|tag: &str, may_stay: &dyn Fn() -> bool| {
+            let raw = vision::parse_data_image_url(&tagged_png_url(tag)).unwrap();
+            let mut img = vision::resolve_image(raw, vision_cache::global()).unwrap();
+            driver.encode_image(img.take_encode_input().ok().unwrap(), Some((Instant::now() + LONG, may_stay))).is_ok()
+        };
+        let encodes = || driver.inbox.inbox.lock().unwrap().encodes.len();
         let waiting = |n| driver.inbox.inbox.lock().unwrap().submits.len() == n && driver.queue_depth() == n as u64;
         std::thread::scope(|s| {
+            // The engine has as many pictures as it takes, so the driver keeps the next two.
+            let full: Vec<_> = (0..4).map(|i| s.spawn(move || picture(&format!("full-{i}"), &|| false))).collect();
+            wait_for("the encoder is full", || (1..=4).all(|job| engine.vision_poll(job, &mut []).is_ok()));
+            let mut pictures = vec![s.spawn(|| picture("leaves-1", &|| left(2))), s.spawn(|| picture("stays", &|| false))];
+            std::thread::sleep(Duration::from_millis(500));
             let first = s.spawn(|| driver.eval_prompt_logprobs(vec![10, 20], false, LONG, &|| left(0)));
             wait_for("the first scoring runs", || engine.mock_scorings() == 1);
             s.spawn(|| driver.eval_prompt_logprobs(vec![10, 20], false, LONG, &|| left(1)));
@@ -13407,12 +13461,19 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             gone[0].store(true, Ordering::Release);
             wait_for("the second scoring runs", || engine.mock_scorings() == 2);
             all.push(s.spawn(|| ask(4, 2, &|| left(2))));
+            pictures.push(s.spawn(|| picture("leaves-2", &|| left(2))));
             wait_for("all wait", || waiting(3));
+            let handed_back = (0..2000).any(|_| encodes() == 3 || { std::thread::sleep(Duration::from_millis(5)); false });
             gone[2].store(true, Ordering::Release);
-            let freed = (0..2000).any(|_| waiting(1) || { std::thread::sleep(Duration::from_millis(5)); false });
+            let freed = (0..2000).any(|_| waiting(1) && encodes() == 1 || { std::thread::sleep(Duration::from_millis(5)); false });
+            engine.mock_vision_async(&ffi::MockVision::default());
             gone[1].store(true, Ordering::Release);
             engine.mock_steps(u32::MAX);
-            assert!(freed, "their prompts stay until the scoring ends");
+            assert!(handed_back, "the driver keeps pictures that came with the scoring");
+            assert!(freed, "their prompts and pictures stay until the scoring ends");
+            let ends: Vec<_> = pictures.into_iter().map(|t| t.join().unwrap()).collect();
+            assert_eq!(ends, [false, true, false], "pictures");
+            assert!(full.into_iter().all(|t| t.join().unwrap()));
             let ends: Vec<_> = all.into_iter().map(|t| t.join().unwrap()).collect();
             assert_eq!(ends, [Err(GenerationError::Disconnected), Ok(ffi::DS41_OK), Err(GenerationError::Disconnected)]);
             assert!(first.join().unwrap().is_err());

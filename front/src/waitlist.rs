@@ -301,6 +301,18 @@ mod tests {
     const MINUTE: Duration = Duration::from_secs(60);
 
     #[test]
+    fn who_gave_up_does_not_come_back_to_the_inbox() {
+        let mut inbox = crate::DriverInbox::default();
+        let (count, now) = (AtomicU64::new(3), Instant::now());
+        let mut taken: VecDeque<_> = [10, 20, 30].map(|n| job(n, now).0).into();
+        inbox.submits.push_back(job(40, now).0);
+        taken[1].cancelled.store(true, Ordering::Release);
+        inbox.return_submits(&mut taken, &count);
+        assert_eq!(inbox.submits.iter().map(|j| j.prompt_ids.len()).collect::<Vec<_>>(), [10, 30, 40]);
+        assert_eq!((taken.len(), count.into_inner()), (0, 3));
+    }
+
+    #[test]
     fn a_returning_request_keeps_its_turn_but_never_pushes_others_out() {
         let mut list = list(3, 400, MINUTE);
         let t = Instant::now();

@@ -679,6 +679,12 @@ impl EncodeQueue {
         self.waiting.push_back(req);
     }
 
+    /// The last job that the engine does not have yet and somebody still waits for.
+    pub fn take_back(&mut self) -> Option<EncodeRequest> {
+        self.waiting.retain(|req| !req.cancelled.load(Ordering::Acquire));
+        self.waiting.pop_back()
+    }
+
     /// Give up cancelled jobs, answer finished ones and start waiting ones. Call it before every step.
     pub fn service(&mut self, engine: &ffi::LoadedEngine) {
         let now = std::time::Instant::now();
