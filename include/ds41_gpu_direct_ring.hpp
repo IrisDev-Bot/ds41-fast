@@ -491,6 +491,7 @@ enum ClusterCapFlags : uint32_t {
     kClusterCapLptWormhole2W    = 1u << 15,
     kClusterCapVisionRoceBcast  = 1u << 16,
     kClusterCapGraphFoldShort    = 1u << 17,
+    kClusterCapTp2WaveReset = 1u << 19,
 };
 
 inline constexpr uint32_t kClusterCapValidMask =
@@ -511,6 +512,7 @@ inline constexpr uint32_t kClusterCapValidMask =
     kClusterCapRdmaCtrl |
     kClusterCapLptWormhole2W |
     kClusterCapGraphFoldShort |
+    kClusterCapTp2WaveReset |
     kClusterCapVisionRoceBcast;
 
 struct ClusterCollectiveCaps {

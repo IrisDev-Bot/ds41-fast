@@ -272,7 +272,7 @@ bool Ds41Tp4Runtime::tp2_copy_cold(const std::vector<uint16_t>& cold_eids, int b
     }
     uint16_t eids[kNumRoutedExperts];
     const int n = ds41::tp2_prefill_tma::plan_copies(cold_eids, rows, static_cast<int>(tp2_copy_refs_.size()), eids);
-    uint32_t* const d_pool_used = d_tp2_work_ctrs_ + 4 * (1 + bank); // every launch of the wave clears it again
+    uint32_t* const d_pool_used = d_tp2_work_ctrs_ + 4 * (1 + bank); // each user clears its own counter
     for (int i = 0; i < n; ++i) {
         uint8_t* const to = tp2_copy_refs_[static_cast<size_t>(i)];
         if (!check_cuda(ds41::tp2_split_moe::launch_tp2_fill_resident_slot(
@@ -331,13 +331,16 @@ bool Ds41Tp4Runtime::tp2_launch_wave(const Tp2PrefillChunk& c, int s, int ei_beg
     const int32_t* const offs = (c.joined ? d_tp2_join_tab_ + kNumRoutedExperts : d_expert_offs_) + ei_begin;
     const int32_t* const act  = (c.joined ? d_tp2_join_tab_ : d_active_exp_) + ei_begin;
     *h_num = ei_count;
-    if (!check_cuda(cudaMemsetAsync(ctrs, 0, 4u * sizeof(uint32_t), stream_), "tp2 wave work_ctrs", err_out) ||
+    const bool scalar = !c.joined && !tp2_wave_tma_ok(c);
+    // TMA W1/W3 uses no counter. The tile splitter can clear the only word W2 reads.
+    const bool reset = scalar || !comm_.tp2_wave_reset;
+    if ((reset && !check_cuda(cudaMemsetAsync(ctrs, 0, 4u * sizeof(uint32_t), stream_), "tp2 wave work_ctrs", err_out)) ||
         !check_cuda(cudaMemcpyAsync(d_num, h_num, sizeof(int32_t), cudaMemcpyHostToDevice, stream_),
                     "tp2 wave num_sub", err_out)) {
         return false;
     }
 
-    if (!c.joined && !tp2_wave_tma_ok(c)) {
+    if (scalar) {
         const uint8_t** const slots = d_tp2_pf_slot_ptrs_ + static_cast<size_t>(bank) * kNumRoutedExperts;
         return check_cuda(ds41::tp2_split_moe::launch_tp2_prefill_w1w3_slots(
                               c.act_fp8, c.act_scale, d_expert_rows_, d_pair_rw_, offs, act, /*d_ei_map=*/nullptr,
@@ -354,7 +357,7 @@ bool Ds41Tp4Runtime::tp2_launch_wave(const Tp2PrefillChunk& c, int s, int ei_beg
     if (with_w2) {
         rt_moe_split_sparse_dense_w1w3_kernel<<<1, kNumRoutedExperts, 0, stream_>>>(
             offs, d_num, 0, tma::kTileRows, tma::kTileCap, d_moe_sparse_ei_, d_moe_num_sparse_,
-            d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_, nullptr);
+            d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_, reset ? nullptr : ctrs);
     }
     Tp2WaveLaunch w{};
     w.act_fp8     = c.act_fp8;
@@ -414,7 +417,7 @@ void Ds41Tp4Runtime::tp2_begin_seed_chunk(const int32_t* slot_ids, const int32_t
 // and before the event that frees the slot.
 bool Ds41Tp4Runtime::tp2_admit_seed(const ds41::tp2::PrefillAdmitEntry& seed, const uint8_t* src, int bank,
                                     std::string* err_out) {
-    uint32_t* const d_pool_used = d_tp2_work_ctrs_ + 4 * (1 + bank); // free again: every launch clears it first
+    uint32_t* const d_pool_used = d_tp2_work_ctrs_ + 4 * (1 + bank); // free after the wave
     const bool ok = src != nullptr && tp2_proxy_.admit_prefill_expert(seed, [&](uint8_t* dst_ref) {
         return check_cuda(ds41::tp2_split_moe::launch_tp2_fill_resident_slot(
                               dst_ref, src, static_cast<size_t>(tp2_pool_backing_.slot_bytes), d_pool_used,

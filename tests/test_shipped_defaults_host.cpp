@@ -514,6 +514,7 @@ std::vector<Row> table() {
              const char* const raw = std::getenv("DS41_TP2_PREFILL_PIPE");
              return ds41::tp2_prefill_tma::parse_pipe(raw, 2304) ? std::string("other") : b(ds41::tp2_prefill_tma::parse_pipe(raw, 1152)); }},
         {"DS41_TP2_PREFILL_TMA_ROWS", "768", kValue, [] { return n(ds41::tp2_prefill_tma::parse_min_rows(std::getenv("DS41_TP2_PREFILL_TMA_ROWS"), 1152)); }},
+        {"DS41_TP2_WAVE_RESET", "0", kOptIn, [] { return b(ds41::tp2_prefill_tma::env_wave_reset()); }},
         {"DS41_TP2_WS_LOAN", "1", kOn, [] {
              ds41::tp2_ws::Mode mode{};
              return ds41::tp2_ws::parse_mode(std::getenv("DS41_TP2_WS_LOAN"), mode) ? n(static_cast<int>(mode)) : std::string("refused");

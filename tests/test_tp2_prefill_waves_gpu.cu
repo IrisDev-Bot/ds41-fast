@@ -43,6 +43,7 @@
 
 namespace ds41::runtime {
 #include "ds41_tp2_prefill_tma.cuh"
+#include "wave_split.inc"
 }
 
 namespace {
@@ -200,6 +201,16 @@ struct Rig {
     Buf<uint32_t> ticket, ctr;
     Buf<w::P24dWorkItem> items{size_t(kCap)};
     Buf<int32_t> jobs{1}, tile_ei{size_t(tma::kTileCap)}, tile_moff{size_t(tma::kTileCap)};
+    Buf<int32_t> sparse{size_t(kE)}, n_sparse{1};
+    void reset_wave(const int32_t* offs, const int32_t* count, int32_t* tiles, bool with_w2, cudaStream_t stream) {
+        CHECK_CUDA(cudaMemsetAsync(ctr.p, 0x55, ctr.bytes(), stream));
+        if (with_w2) {
+            ds41::runtime::rt_moe_split_sparse_dense_w1w3_kernel<<<1, kE, 0, stream>>>(
+                offs, count, 0, tma::kTileRows, tma::kTileCap, sparse.p, n_sparse.p,
+                tile_ei.p, tile_moff.p, tiles, ctr.p);
+            CHECK_CUDA(cudaGetLastError());
+        }
+    }
     Buf<const uint8_t*> table{2 * size_t(kE)};
     Buf<tma::WaveTable> maps{2};
     // queued_sweep(): one set of pinned tables per bank, one tile list on the device for all waves. joined_sweep(): one set
@@ -408,10 +419,7 @@ struct Rig {
                     push(maps.p + bank, &h.table, 1);
                 }
                 push(wave_experts.p, &h.experts, 1);
-                push(wave_tiles.p, &h.tiles, 1);
-                push(tile_ei.p, h.ei, size_t(h.tiles));
-                push(tile_moff.p, h.moff, size_t(h.tiles));
-                CHECK_CUDA(cudaMemsetAsync(ctr.p, 0, ctr.bytes(), compute));
+                reset_wave(offs.p + at, wave_experts.p, wave_tiles.p, true, compute);
                 Tp2WaveLaunch l{};
                 l.shared = of_chunk.shared[0]; l.M = std::min(int(row), w::kP43aMaxM); l.inter = kI;
                 l.expert_rows = j_rows.p; l.pair_rw = j_rw.p; l.pair_slot = j_slot.p;
@@ -473,10 +481,14 @@ struct Rig {
                 };
                 push(maps.p + bank, &h.table, 1);
                 push(wave_experts.p + bank, &h.experts, 1);
-                push(wave_tiles.p + bank, &h.tiles, 1);
-                push(tile_ei.p, h.ei, size_t(h.tiles));
-                push(tile_moff.p, h.moff, size_t(h.tiles));
-                CHECK_CUDA(cudaMemsetAsync(ctr.p, 0, ctr.bytes(), compute));
+                if (!time) {
+                    reset_wave(c.csr.offs + part.ei_begin, wave_experts.p + bank, wave_tiles.p + bank, !one_w2, compute);
+                } else {
+                    push(wave_tiles.p + bank, &h.tiles, 1);
+                    push(tile_ei.p, h.ei, size_t(h.tiles));
+                    push(tile_moff.p, h.moff, size_t(h.tiles));
+                    CHECK_CUDA(cudaMemsetAsync(ctr.p, 0, ctr.bytes(), compute));
+                }
                 const auto l = wave_launch(c, part.ei_begin, part.ei_count, bank, 0, alias, plan.waves.size() == 1,
                                            wave_experts.p + bank, wave_tiles.p + bank);
                 CHECK_CUDA(one_w2 ? ds41::runtime::launch_tp2_wave_w1w3(l, compute) : ds41::runtime::launch_tp2_prefill_wave_tma(l, compute));
@@ -666,7 +678,9 @@ struct Rig {
         const int n_tiles = tiles(c, lo, count, ei.data(), moff.data());
         CHECK_CUDA(cudaMemcpy(tile_ei.p, ei.data(), size_t(n_tiles) * 4, cudaMemcpyHostToDevice));
         CHECK_CUDA(cudaMemcpy(tile_moff.p, moff.data(), size_t(n_tiles) * 4, cudaMemcpyHostToDevice));
-        const auto l = wave_launch(c, lo, count, bank, first_row, alias, only, d_count, num(n_tiles));
+        auto* n = num(n_tiles);
+        if (only && one_fence) reset_wave(offs, d_count, n, true, nullptr);
+        const auto l = wave_launch(c, lo, count, bank, first_row, alias, only, d_count, n);
         CHECK_CUDA(ds41::runtime::launch_tp2_prefill_wave_tma(l, nullptr));
         CHECK_CUDA(cudaDeviceSynchronize()); // the host tiles of the next wave overwrite these
     }
@@ -1137,6 +1151,6 @@ int main(int argc, char** argv) {
         checks += several_chunks(rig, {&a, &b, &c, &d, &y}, /*joined_only=*/true);
         checks += several_chunks(rig, {&a, &c, &d, &f, &two}, /*joined_only=*/true);
     }
-    std::printf("PASS test_tp2_prefill_waves_gpu, width %d: %d comparisons, 0 ULP\n", kI, checks);
+    std::printf("PASS test_tp2_prefill_waves_gpu, width %d: %d comparisons, 0 ULP\nPASS\n", kI, checks);
     return 0;
 }

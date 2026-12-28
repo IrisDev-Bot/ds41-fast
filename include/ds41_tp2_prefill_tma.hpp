@@ -35,6 +35,11 @@ inline constexpr int kTileRows  = 128;                    // rows of one P24A ti
 inline constexpr int kW1w3Rows  = 96;                     // rows of one P43A tile
 inline constexpr int kW1w3Cols  = 192;                    // columns of one P43A tile
 
+inline bool env_wave_reset() noexcept {
+    const char* v = std::getenv("DS41_TP2_WAVE_RESET");
+    return v && !std::strcmp(v, "1");
+}
+
 // DS41_TP2_PREFILL_TMA: 1 (default) = P43A + P24A, 0 = the scalar slot kernels. The output is the same.
 inline bool parse_enabled(const char* raw) noexcept {
     return !raw || raw[0] == '\0' || std::strcmp(raw, "0") != 0;
