@@ -2868,6 +2868,14 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 return sam_chain_tokens[static_cast<size_t>(j - k_neural)];
             }
 
+            // Where draft_token_at takes it from.
+            int32_t& draft_slot_at(int j, std::vector<int32_t>& draft_toks, int max_k_n) noexcept {
+                if (draft_source == ds41::c1::DraftSource::PLD) return pld_result.tokens[j];
+                if (used_copy_draft) return copy_tokens[static_cast<size_t>(j)];
+                if (j < k_neural) return draft_toks[static_cast<size_t>(neural_idx) * static_cast<size_t>(max_k_n) + j];
+                return sam_chain_tokens[static_cast<size_t>(j - k_neural)];
+            }
+
             // The last draft is the end of the answer. The row in front of it checks it, and it gets no row of its own.
             bool end_draft = false;
             int32_t rows() const { return k_slot + (end_draft ? 0 : 1); }
@@ -6030,6 +6038,39 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 }
             }
 
+            // Here all rows of the step stand together, whatever drafted them, and no other rank has seen them. A token that does
+            // not exist would stop the engine in the pass. Its request ends with the next step and shows nothing of this one.
+            // Until then token 0 takes the place, also where the check of the drafts reads it, so the shape of the step stays.
+            if (!ds41::numeric_guard::all_in_vocab(v_tokens.data(), total_verify_rows, ds41::kVocabSize)) {
+                const auto outside = [](int32_t tok) { return tok < 0 || tok >= ds41::kVocabSize; };
+                const auto quarantine = [&](const SpecDecodeSlot& sds, int32_t& tok, const char* what, int j) {
+                    engine->reqs.at(sds.req_id).fault = ds41::numeric_guard::Fault::kUncertified;
+                    std::fprintf(stderr, "[ds41_engine] numerical fault rank=0 req=%llu slot=%d pos=%d: %s %d is token %d, outside the vocabulary: request quarantined\n",
+                                 static_cast<unsigned long long>(sds.req_id), sds.slot_id, sds.base_pos, what, j, tok);
+                    tok = 0;
+                };
+                for (auto& sds : dec_slots) {
+                    int32_t* const rows = v_tokens.data() + sds.batch_offset;
+                    if (outside(rows[0])) quarantine(sds, rows[0], "row", 0);
+                    for (int j = 0; j < sds.rows() - 1; ++j) {
+                        if (!outside(rows[j + 1])) continue;
+                        quarantine(sds, rows[j + 1], "draft", j);
+                        sds.draft_slot_at(j, draft_toks, max_k_neural) = 0;
+                        if (outside(sds.sam_specs[j].sam_tok)) sds.sam_specs[j] = {};
+                    }
+                }
+                for (int32_t fi = 0; fi < fork_active_count; ++fi) { // forks belong to the only chat of the step
+                    const int32_t flen = (fi == 0 && fork_lens[0] >= 1) ? fork_lens[0] : 1;
+                    for (int32_t fj = 0; fj < flen; ++fj) {
+                        int32_t& tok = v_tokens[static_cast<size_t>(fork_sib_batch_rows[fi] + fj)];
+                        if (!outside(tok)) continue;
+                        quarantine(dec_slots[0], tok, "fork", fi);
+                        (fj == 0 ? fork_alt_toks[fi] : fork_cont_toks[fj - 1]) = 0;
+                        (fj == 0 ? pending_prepare_fork_cmd.alt_tok[fi] : pending_prepare_fork_cmd.cont_tok[fj - 1]) = 0;
+                    }
+                }
+            }
+
             // Signal Rank-0 draft prefetch to stop immediately (non-blocking!),
             // send ONE fused `CmdForward` (+ inline `snapshot_spec`) FIRST so Ranks 1..3 stop their draft
             // prefetch and start L1 batch prefetch in lockstep (eliminating the +0.66-0.88 ms Rank-0 skew!),
@@ -6062,7 +6103,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             if (pipe && !glp_decode_mixed && binv_exact && use_gumbel_top8_step && !keep_logits_eff && !any_checked_verify && !dp &&
                 !ds41::p36a::profile_requested(std::getenv("DS41_DECODE_STAGE_PROF")) &&
                 dec_slots.size() == 1 && B_snap == 1 && neural_slot_ids.size() == 1 &&
-                !dec_slots[0].use_block_verify && !dec_slots[0].end_draft) {
+                !dec_slots[0].use_block_verify && !dec_slots[0].end_draft && !engine->reqs.at(dec_slots[0].req_id).faulted()) {
                 // 8-row GPU pipeline cannot commit 9 primary rows (K=8): bypass cleanly.
                 if (dec_slots[0].k_slot >= ds41::c1_pipe::kTile || total_verify_rows > ds41::c1_pipe::kTile) {
                     if (engine->c1_adapt_cfg.spec_stats) {
@@ -6679,7 +6720,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         std::fprintf(stderr, "[ds41_engine] numerical fault rank=0 slot=%d check=uncertified log-only: no exact residual\n",
                                      sds.slot_id);
                 } else if (used_bv) {
-                    r.fault = bv_outs[static_cast<size_t>(sds.bv_idx)].fault;
+                    if (!r.faulted()) r.fault = bv_outs[static_cast<size_t>(sds.bv_idx)].fault;
                     if (!r.faulted() && !all_block_verify_exec) {
                         const int eff_end = compute_eff_end();
                         const int prim_end = std::min<int>(accepted_primary + 1, eff_end);
