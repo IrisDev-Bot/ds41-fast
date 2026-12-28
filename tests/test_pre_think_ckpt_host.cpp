@@ -178,6 +178,25 @@ void test_env_and_startup_agreement() {
     REQUIRE(!ds41::verify_cluster_agreement(mixed, 4, &agree_err));
     REQUIRE(agree_err.find("binary_digest_u64") != std::string::npos);
 
+    // One rank with another setting: the message names it, whichever is the default.
+    for (int w = 2; w <= 4; ++w) {
+        for (const bool rank0_on : {false, true}) {
+            ds41::StartupAgreement two[4] = {r0, r0, r0, r0};
+            for (int r = 0; r < w; ++r) {
+                const bool on = r == w - 1 ? !rank0_on : rank0_on;
+                two[r].world_size = static_cast<uint8_t>(w);
+                two[r].binary_digest_u64 = fold(two[r].binary_digest_u64, pt::startup_tag(on));
+                two[r].settings = pt::startup_settings(w, on);
+            }
+            agree_err.clear();
+            REQUIRE(!ds41::verify_cluster_agreement(two, w, &agree_err));
+            REQUIRE(agree_err.find("different values of DS41_PRE_THINK_CKPT: set it to the same value") != std::string::npos);
+            two[w - 1] = two[0];
+            REQUIRE(ds41::verify_cluster_agreement(two, w, &agree_err));
+        }
+        REQUIRE(pt::startup_settings(w, pt::enabled(nullptr, w)) == 0u);
+    }
+
     // All 4 ranks enable DS41_PRE_THINK_CKPT=1 -> agreement succeeds!
     ds41::StartupAgreement all_on[4] = {r0, r0, r0, r0};
     for (auto& a : all_on) a.binary_digest_u64 = fold(a.binary_digest_u64, pt::startup_tag(true));

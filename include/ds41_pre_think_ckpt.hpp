@@ -36,6 +36,7 @@
 
 #include "ds41_config.h"
 #include "ds41_prefix_resume.hpp"
+#include "ds41_startup_agree.hpp"
 
 #include <algorithm>
 #include <array>
@@ -69,6 +70,11 @@ inline bool enabled(const char* v, int world_size) noexcept {
 
 inline bool enabled_from_env(int world_size) noexcept {
     return enabled(std::getenv("DS41_PRE_THINK_CKPT"), world_size);
+}
+
+// Names the setting in the message when the ranks differ. No bit: the rank has the default.
+inline uint32_t startup_settings(int world_size, bool on) noexcept {
+    return on == enabled(nullptr, world_size) ? 0u : static_cast<uint32_t>(STARTUP_SETTING_PRE_THINK_CKPT);
 }
 
 // Requires DS41_PREFIX_PARK (on unless explicitly "0").
