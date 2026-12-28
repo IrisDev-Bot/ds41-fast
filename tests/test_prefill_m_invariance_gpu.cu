@@ -1154,8 +1154,8 @@ int compare_short(Rig& rig, const std::vector<int>& lens) {
         const int m = lens[i], end = base.at + m;
         CHECK_TRUE(m >= 255 && m <= 2561, "short: row count");
         PromptState ref;
-        for (int mask : {0, 1}) {
-            if (mask && m >= 640) continue;
+        for (int mask : {0, 1, 2, 3}) {
+            if ((mask == 1 && m >= 640) || (mask == 2 && m < 640)) continue;
             setenv(name, std::to_string(mask).c_str(), 1);
             rig.prewarm();
             TurnBase after;
@@ -1164,12 +1164,17 @@ int compare_short(Rig& rig, const std::vector<int>& lens) {
                                base.at ? &base : nullptr, &after);
             cur.snap = std::move(after.snap);
             const bool split = m >= 640 || ((mask & 1) && m >= 256);
+            int blocks = 20;
+            while (blocks < 37 && m <= 128 + 127 * (38 - blocks)) ++blocks;
+            const int decoder = split && (mask & 2) ? blocks - 20 : 0;
             for (const auto& d : cur.es.chunk_diags.back()) {
                 CHECK_TRUE(d.pp_mode == 0 && d.ma == m && (d.sp_layers > 0) == split, "short: split");
+                CHECK_TRUE(d.block_decoder == decoder && d.block_local_idx == (end > 512 ? decoder / 4 : 0),
+                           "short: decoder or local search count");
             }
             if (!mask) { ref = std::move(cur); continue; }
             const auto diff = prompt_diffs(ref, cur, end);
-            std::printf("short %d+%d mask=%d %s\n", base.at, m, mask,
+            std::printf("short %d+%d mask=%d dec=%d %s\n", base.at, m, mask, decoder,
                         diff.empty() ? "SAME" : diff.c_str());
             CHECK_TRUE(diff.empty(), "short: state differs from stock");
             reinterpret_cast<uint8_t*>(cur.es.last_logits[3].data())[0] ^= 1;
@@ -1189,7 +1194,7 @@ int compare_short(Rig& rig, const std::vector<int>& lens) {
             return std::move(v[0]);
         };
         const auto ref = vision("0");
-        CHECK_TRUE(prompt_diffs(ref, vision("1"), 400).empty(), "short: vision class changed");
+        CHECK_TRUE(prompt_diffs(ref, vision("3"), 400).empty(), "short: vision class changed");
     }
     if (old) setenv(name, saved.c_str(), 1);
     else unsetenv(name);

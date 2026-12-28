@@ -3882,8 +3882,9 @@ bool Ds41Tp4Runtime::forward_tokens(
     if (short_first) short_prefill_said_ |= 1 << short_prefill_;
     if (short_first || (short_prefill_ && ds41::pp_prof::env_pp_profile_level() >= 2)) {
         const auto& d = last_prefill_diag_;
-        std::fprintf(stderr, "[ds41_pp_xray] rank=%d M=%d short=%d sp=%d cyclic=%d\n",
-                     weights_->rank(), M, short_prefill_, d.sp_layers, d.c4_layers);
+        std::fprintf(stderr, "[ds41_pp_xray] rank=%d M=%d short=%d sp=%d cyclic=%d block_dec=%d local_idx=%d\n",
+                     weights_->rank(), M, short_prefill_, d.sp_layers, d.c4_layers,
+                     d.block_decoder, d.block_local_idx);
     }
 
     const int final_off = ced_view.cur_off;

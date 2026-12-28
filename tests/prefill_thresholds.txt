@@ -277,8 +277,10 @@
 1 ds41_prefill_cqsp64_enc.cuh: kOneRankMinRows = 1025
 1 ds41_prefill_ctrl.hpp: kBurstMaxBytes = 2
 1 ds41_prefill_cyclic4_ced.cuh: kCyclic3MinRows = 500
+1 ds41_prefill_cyclic4_ced.cuh: kShortMaxRows = 2560
+1 ds41_prefill_cyclic4_ced.cuh: m < force_prefill_fast::kSp256MinRows
 1 ds41_prefill_cyclic4_ced.cuh: m < prefix_resume::kSpMinRows
-1 ds41_prefill_cyclic4_ced.cuh: m >= force_prefill_fast::kSp256MinRows
+1 ds41_prefill_cyclic4_ced.cuh: m > kShortMaxRows
 4 ds41_prefill_dense_persist.cuh: 16 < rows
 1 ds41_prefill_dense_persist.cuh: M >= kMinRows
 1 ds41_prefill_dense_persist.cuh: kMinRows = 512

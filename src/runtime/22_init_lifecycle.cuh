@@ -3861,7 +3861,7 @@ bool Ds41Tp4Runtime::prewarm_prefill_cluster_agreed(std::string* error) {
         return fail("CQSP-64 startup stream or transport fault");
     short_prefill_mask_ = mask;
     if (const char* v = std::getenv("DS41_SHORT_PREFILL"); v && *v && weights_->rank() == 0) {
-        std::fprintf(stderr, "[ds41_tp4] DS41_SHORT_PREFILL=%s: parts in use %d (1 split from %d rows)\n", v, mask, force_prefill_fast::kSp256MinRows);
+        std::fprintf(stderr, "[ds41_tp4] DS41_SHORT_PREFILL=%s: parts in use %d (1 split from %d rows, 2 decoder attention)\n", v, mask, force_prefill_fast::kSp256MinRows);
     }
     return true;
 }

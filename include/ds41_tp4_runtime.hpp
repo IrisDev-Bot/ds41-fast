@@ -2678,6 +2678,7 @@ struct PrefillDiag {
     int cublaslt_gemms = 0;         // Projections that ran in cuBLASLt (0 for chunks of <= 2,048 rows, BINV=1)
     int sp_layers = 0;              // Single-batch layers that ran sequence-parallel, Cyclic-4 included
     int c4_layers = 0;              // Of these, layers in Cyclic-4 SP (CED trapezoid)
+    int block_decoder = 0, block_local_idx = 0;
 
     void reset() noexcept { *this = PrefillDiag{}; }
 };

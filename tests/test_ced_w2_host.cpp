@@ -71,20 +71,36 @@ void short_chunks() {
     const char* name = "DS41_SHORT_PREFILL";
     unsetenv(name);
     assert(!short_mask(4));
-    for (const char* v : {"", "0", "01", "2", "1x", "-1"}) {
+    for (const char* v : {"", "0", "01", "4", "3x", "-1"}) {
         setenv(name, v, 1);
         assert(!short_mask(4));
     }
-    setenv(name, "1", 1);
-    assert(!short_mask(1) && !short_mask(2) && !short_mask(3) && short_mask(4) == 1);
-    unsetenv(name);
-    for (int m = 1; m <= 2561; ++m) {
-        assert(short_pass(1, m, true, true, true) == (m >= 256 && m < 640));
-        assert(!short_pass(0, m, true, true, true));
-        assert(!short_pass(1, m, false, true, true));
-        assert(!short_pass(1, m, true, false, true));
-        assert(!short_pass(1, m, true, true, false));
+    for (int mask = 1; mask <= 3; ++mask) {
+        const char v[] = {char('0' + mask), 0};
+        setenv(name, v, 1);
+        assert(!short_mask(1) && !short_mask(2) && !short_mask(3) && short_mask(4) == mask);
+        for (int m = 1; m <= 2561; ++m) {
+            const int want = m < 256 || m > 2560 ? 0 : m < 640 ? 3 : 2;
+            assert(short_pass(mask, m, true, true, true) == (mask & want));
+            assert(!short_pass(mask, m, false, true, true));
+            assert(!short_pass(mask, m, true, false, true));
+            assert(!short_pass(mask, m, true, true, false));
+        }
     }
+    unsetenv(name);
+    for (int src : {20, 24, 28, 32, 36}) {
+        const auto ready = [](int l) { return l <= 36; };
+        for (int m = 256; m <= 2560; ++m) {
+            bool whole = true;
+            for (int l = src; l < src + 4; ++l)
+                whole &= l < 37 && m <= 128 + 127 * (38 - l);
+            assert(block_index_local(src, m, ready) == whole);
+            for (int missing = src; missing < src + 4; ++missing)
+                assert(!block_index_local(src, m, [=](int l) { return l != missing; }));
+        }
+    }
+    // At 510 the input window still fits L35, but its queries have changed owners.
+    assert(ced_win_tail(35) >= 510 && !block_index_local(32, 510, [](int) { return true; }));
 }
 
 void mode1() {
