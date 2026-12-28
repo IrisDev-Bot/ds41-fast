@@ -1346,21 +1346,13 @@ bool Ds41KvPool::prepare_fork_slots(
             for (int src = 0; src < kNumKvSources; ++src) {
                 const auto& src_tbl = host_page_tables_[src_slot][src];
                 auto& dst_tbl       = host_page_tables_[fork_slot][src];
-                dst_tbl.clear();
                 const int sh = plans[f][src].shared;
                 const int nd = plans[f][src].needed;
-                for (int p = 0; p < sh; ++p) {
-                    dst_tbl.push_back(src_tbl[static_cast<size_t>(p)]);
+                if (!kv_layout::kv_build_fork_table(dst_tbl, src_tbl, plans[f][src], fk.shared_pages[src],
+                                                    [this] { return pop_free_page_(); })) {
+                    rollback_forks();
+                    return false;
                 }
-                for (int p = sh; p < nd; ++p) {
-                    const int32_t pg = pop_free_page_();
-                    if (pg < 0) {
-                        rollback_forks();
-                        return false;
-                    }
-                    dst_tbl.push_back(pg);
-                }
-                fk.shared_pages[src] = sh;
                 fk.cow_page_idx[src] = (sh < nd) ? sh : -1;
 
                 // If `src_slot` already has committed entries inside tail page `sh`, COW-copy that single 64-tok page!
@@ -1572,13 +1564,7 @@ bool Ds41KvPool::finish_fork_slots(int src_slot, int winner_idx, cudaStream_t st
         if (fork_slot < 0 || fork_slot >= max_slots_) continue;
         for (int src = 0; src < kNumKvSources; ++src) {
             auto& tbl = host_page_tables_[fork_slot][src];
-            const int sh = fk.shared_pages[src];
-            for (int p = static_cast<int>(tbl.size()) - 1; p >= sh; --p) {
-                if (tbl[static_cast<size_t>(p)] >= 0) {
-                    push_free_page_(tbl[static_cast<size_t>(p)]);
-                }
-            }
-            tbl.clear();
+            kv_layout::kv_release_fork_table(tbl, fk.shared_pages[src], [this](int32_t pg) { push_free_page_(pg); });
             slot_comp_len_[fork_slot][src] = 0;
         }
         slot_seq_len_[fork_slot] = 0;
