@@ -326,7 +326,7 @@ bool Ds41Tp4Runtime::tp2_launch_wave(const Tp2PrefillChunk& c, int s, int ei_beg
                                      bool cold, bool only, bool with_w2, std::string* err_out,
                                      const int32_t* w13_map, int w13_count) {
     const int I_rank = nvme_spec().inter_per_rank;
-    // The early launch has no bank event. Keep its pinned count separate too.
+    // The early launch does not wait for the event of its bank, so its pinned count is another one.
     int32_t* const h_num = w13_map && !with_w2 ? h_tp2_pf_num_active_ : h_tp2_pf_num_sub_ + kTp2MaxWaveLaunches * bank + s;
     int32_t* const d_num = d_tp2_pf_num_sub_ + bank;
     uint32_t* const ctrs = d_tp2_work_ctrs_ + 4 * (1 + bank);
@@ -407,14 +407,8 @@ bool Ds41Tp4Runtime::tp2_seeds_from(int rows) const noexcept {
 
 // Before a prefill chunk whose sweeps may keep experts: their counts, and whether a new conversation starts.
 void Ds41Tp4Runtime::tp2_begin_seed_chunk(const int32_t* slot_ids, const int32_t* positions, int rows, bool final_chunk) noexcept {
-    if (tp2_early_w13_rows_ && forward_is_prefill_) {
-        tp2_early_w13_chunk_ = false;
-        if (slot_ids[0] >= 0 && slot_ids[0] < kMaxSlots && slot_ids[0] == slot_ids[rows - 1]) {
-            auto& next = tp2_early_w13_next_[static_cast<size_t>(slot_ids[0])];
-            tp2_early_w13_chunk_ = ds41::tp2_wave_lm::early_w13_chunk(tp2_early_w13_rows_, rows, positions[0], next, final_chunk);
-            next = final_chunk ? 0 : positions[rows - 1] + 1;
-        }
-    }
+    // Beside a chat that writes, the reads and the waves stay as they are.
+    tp2_early_w13_chunk_ = tp2_alone_ && ds41::tp2_wave_lm::short_last_chunk(tp2_early_w13_rows_, rows, positions[0], final_chunk);
     if (!tp2_seeds_from(rows)) return;
     const bool fresh = tp2_prefill_hist_.begin_chunk(slot_ids[0], positions[0], slot_ids[rows - 1], positions[rows - 1],
                                                      static_cast<uint64_t>(rows));
@@ -745,7 +739,7 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
         bool early = false;
         ~DrainOnFailure() {
             if (!rt) return;
-            // No bank event covers the first launch on a read fault.
+            // Its event may be missing.
             if (early && cudaStreamSynchronize(rt->stream_) != cudaSuccess) rt->mark_teardown_quarantined();
             (void)rt->drain_tp2_pf_prestream();
         }
@@ -940,16 +934,22 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
         if (tp2_early_w13_chunk_ && forward_is_prefill_ && n_chunks == 1 && !bind_csr && !any_tma && !one_w2 &&
             rows <= tp2_early_w13_rows_ && wl::early_w13_layer(plan.total_active_hot, plan.total_active_cold)) {
             const auto& c = chunks[0];
+            // A wave without cold experts, so the stream knows that the GPU has work and does not cut the next one short.
+            const uint64_t id = tp2_pf_stream_.next_id();
+            const int table = static_cast<int>(id & 1u);
             drain_on_failure.early = true;
             tp2_trace('H', layer, 0, 0, plan.total_active_hot, true);
             const int hot = wl::resident_w13_map(h_tp2_pf_ei_map_, c.active_exp.data(), c.n_act, resident.data(),
                                                  tp2_slot_table_host_->hot_slot_ptrs[layer]);
             if (!check_cuda(cudaMemcpyAsync(d_tp2_pf_ei_map_, h_tp2_pf_ei_map_, c.n_act * sizeof(int32_t),
                                             cudaMemcpyHostToDevice, stream_), "tp2 wave expert map", err_out) ||
-                !check_cuda(cudaMemcpyAsync(d_tp2_pf_slot_ptrs_, h_tp2_pf_ei_map_ + kNumRoutedExperts,
-                                            kNumRoutedExperts * sizeof(const uint8_t*), cudaMemcpyHostToDevice, stream_),
+                !check_cuda(cudaMemcpyAsync(d_tp2_pf_slot_ptrs_ + static_cast<size_t>(table) * kNumRoutedExperts,
+                                            h_tp2_pf_ei_map_ + kNumRoutedExperts, kNumRoutedExperts * sizeof(const uint8_t*), cudaMemcpyHostToDevice, stream_),
                             "tp2 wave resident slots", err_out) ||
-                !tp2_launch_wave(c, 0, 0, hot, 0, true, false, /*with_w2=*/false, err_out, d_tp2_pf_ei_map_, hot)) return false;
+                !tp2_launch_wave(c, 0, 0, hot, table, true, false, /*with_w2=*/false, err_out, d_tp2_pf_ei_map_, hot) ||
+                !tp2_pf_stream_.launched(id, 0u, 0u, {}, [&] {
+                    return check_cuda(cudaEventRecord(tp2_pf_bank_ev_[table], stream_), "tp2 stream record early", err_out);
+                })) return false;
             tp2_trace('J', layer, 0, 0, hot, true);
             cold_map = d_tp2_pf_ei_map_ + hot;
         }

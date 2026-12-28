@@ -2900,6 +2900,8 @@ public:
     // After the step: passes outside of one, such as the replay of a cached prompt, start no new conversation.
     void tp2_clear_lone_request() noexcept { tp2_alone_ = false; }
     void tp2_end_new_chat() noexcept { tp2_new_chat_.end(); }
+    // The other rank has to know that this prompt runs alone.
+    bool tp2_tell_lone_request() const noexcept { return tp2_alone_ && tp2_early_w13_rows_ > 0; }
     void tp2_set_decode_active(bool active) noexcept {
         if (!nvme_offload_active_ || active == tp2_decode_active_flag_) return;
         tp2_decode_active_flag_ = active;
@@ -6125,7 +6127,6 @@ private:
     void tp2_trace_forget_events() noexcept;
     uint32_t tp2_overflow_staging_slots_ = 0u;
     int      tp2_early_w13_rows_         = 0;    // DS41_PREFILL_EARLY_W13, scalar waves only
-    std::array<int32_t, kMaxSlots> tp2_early_w13_next_{}; // unfinished prompt ends, by slot
     bool     tp2_early_w13_chunk_        = false;
     uint32_t tp2_prefill_seed_max_       = 0u;   // experts per layer and sweep, 0 = off
     int      tp2_prefill_seed_rows_      = 128;  // from this many prompt rows on, set with the line above

@@ -623,7 +623,7 @@ std::vector<Row> table() {
         {"DS41_TEST_IDLE_LOAD_FAULT", "0", kTest, {}, "src/runtime/26d_tp2_idle_load.cuh", "std::getenv(\"DS41_TEST_IDLE_LOAD_FAULT\")"},
         {"DS41_PREFILL_STREAM", "1", kOn, [] { return b(ds41::tp2_wave_lm::env_prefill_stream()); }},
         {"DS41_PREFILL_EARLY_W13", "0", kOptIn, [] {
-             return n(static_cast<int>(ds41::tp2_wave_lm::early_w13_vote(std::getenv("DS41_PREFILL_EARLY_W13"), 768) >> 3)); }},
+             return n(static_cast<int>(ds41::tp2_wave_lm::early_w13_vote(std::getenv("DS41_PREFILL_EARLY_W13")) >> 3)); }},
         {"DS41_TP2_PREFILL_ONE_W2", "1", kOn, [] {
              // On at two nodes only.
              using namespace ds41::tp2_one_w2;

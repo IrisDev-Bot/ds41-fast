@@ -357,6 +357,24 @@ void a_right_guess_is_read_once() {
     CHECK(rig.stream.stats().read == 6u);
 }
 
+// DS41_PREFILL_EARLY_W13: a wave without cold experts keeps the GPU busy, so the next one waits until it is full.
+void a_wave_of_residents_counts_as_work() {
+    std::vector<uint16_t> needed;
+    for (uint16_t e = 0u; e < 30u; ++e) needed.push_back(e);
+    for (const bool busy : {false, true}) for (uint32_t seed = 1u; seed <= 8u; ++seed) {
+        Rig rig(40u, seed, false);
+        rig.stream.begin_layer(1, needed);
+        CHECK(rig.stream.next_id() == 1u && rig.stream.launched(1u, 0u, 0u, {}, [] { return true; }));
+        if (!busy) rig.gpu_done.store(1u);
+        const uint32_t n = rig.stream.next_wave(0u, {20u, 2u});
+        CHECK(busy ? n == 20u : n >= 2u && n < 20u);
+        for (uint32_t e = 0u; e < n; ++e) CHECK(holds(rig.stream.slot_ref(1, needed[e]), 1u, needed[e]));
+        CHECK(rig.stream.next_id() == 2u && rig.stream.launched(2u, 0u, n, {}, [] { return true; }));
+        rig.gpu_done.store(2u);
+        CHECK(rig.stream.drain() && rig.drive->in_flight() == 0u);
+    }
+}
+
 // A chunk in parts: every row once, and each part keeps the kernel of the whole chunk.
 void a_split_chunk_has_every_row_once() {
     for (const int rows : {4096, 8192, 12288, 16384}) for (int rank = 0; rank < 2; ++rank) {
@@ -592,6 +610,7 @@ int main() {
     for (const uint64_t slot : {kRaw, kCompact}) {
         g_slot = slot;
         a_right_guess_is_read_once();
+        a_wave_of_residents_counts_as_work();
         a_failed_read_ends_the_sweep();
         a_reset_takes_back_a_failed_read();
         an_idle_load_fits_into_every_stream();

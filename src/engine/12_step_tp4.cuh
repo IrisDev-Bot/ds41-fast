@@ -2005,7 +2005,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             engine->tp4_runtime.set_next_vision_class(force_vis_class);
             if (force_vis_class) vis_tx_guard.local_inject_armed = true;
             const uint32_t class_flags = (force_vis_class ? kFwdFlagVisionClass : 0u) |
-                                         (force_prefill_class ? kFwdFlagForcePrefillClass : 0u);
+                                         (force_prefill_class ? kFwdFlagForcePrefillClass : 0u) |
+                                         (engine->tp4_runtime.tp2_tell_lone_request() ? kFwdFlagLoneRequest : 0u);
 
             // DS41_PREFILL_SLICE: no resident stream means no cuts, and then nothing below changes.
             r.stepped = true;

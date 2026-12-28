@@ -541,7 +541,8 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     const auto split_prefill_mhc = [&](const DenseTensorView& fn, const DenseTensorView& norm,
                                        const __nv_bfloat16* hilo) {
         return ds41::force_prefill_fast::mhc_on(
-                   ds41::force_prefill_fast::mask(), force_prefill_kernels, sp_active, M, M_q, prefill_mhc_rows_) &&
+                   ds41::force_prefill_fast::mask(), force_prefill_kernels, sp_active, M, M_q,
+                   vis_chunk_active_ ? 0 : prefill_mhc_rows_) &&
                mhc_behind_ar_ && has_p17b_scratch && env_batch_invariant_exact() > 0 && env_prefill_mhc_p13e() &&
                H == kHiddenSize && fn.dtype == ds41::pack::DTYPE_F32 && norm.dtype == ds41::pack::DTYPE_BF16 &&
                (mhc_onthefly_fp32_ || hilo != nullptr);

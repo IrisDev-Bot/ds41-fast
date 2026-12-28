@@ -455,24 +455,23 @@ bool mapped_sweep(const Prompt& p, int step, Damage damage) {
 
 void test_resident_w13() {
     for (const char* v : {"", "0", "1", "99", "768", "2000", "-200", "100x", "99999999999"})
-        CHECK(!wl::early_w13_vote(v, 768));
-    CHECK(!wl::early_w13_vote(nullptr, 768) && !wl::early_w13_vote("300", 300));
-    const uint64_t v = wl::early_w13_vote("300", 768);
+        CHECK(!wl::early_w13_vote(v));
+    CHECK(!wl::early_w13_vote(nullptr));
+    const uint64_t v = wl::early_w13_vote("300");
     const uint64_t votes[] = {v | 1 | (378ULL << 16), v | 6 | (360ULL << 32)};
-    const uint64_t split[] = {v, wl::early_w13_vote("200", 768)}, off[] = {v, 0};
-    CHECK(wl::early_w13_agreed(2, votes) == 300 && !wl::early_w13_agreed(2, split));
-    CHECK(!wl::early_w13_agreed(2, nullptr) && !wl::early_w13_agreed(2, off));
-    for (int world : {1, 3, 4}) CHECK(!wl::early_w13_agreed(world, votes));
+    const uint64_t split[] = {v, wl::early_w13_vote("200")}, off[] = {v, 0};
+    CHECK(wl::early_w13_agreed(votes) == 300 && !wl::early_w13_agreed(split));
+    CHECK(!wl::early_w13_agreed(nullptr) && !wl::early_w13_agreed(off));
+    for (int world : {1, 2, 3, 4}) CHECK(ds41::tp::tp_feature_policy(world).early_w13 == (world == 2));
     CHECK(!wl::early_w13_layer(0, 100) && !wl::early_w13_layer(100, 0) && !wl::early_w13_layer(100, 1));
     CHECK(wl::early_w13_layer(100, 2));
     for (int limit : {100, 200, 300, 600, 767}) {
-        CHECK(wl::early_w13_vote(std::to_string(limit).c_str(), 768) == uint64_t(limit) << 3);
-        CHECK(wl::early_w13_chunk(limit, 100, 16384, -1, true));
-        CHECK(wl::early_w13_chunk(limit, limit, 100000, -1, true));
-        CHECK(!wl::early_w13_chunk(limit, limit + 1, 16384, -1, true));
-        CHECK(!wl::early_w13_chunk(limit, 300, 16384, 16384, true));
-        CHECK(!wl::early_w13_chunk(limit, 300, 16384, -1, false));
-        CHECK(!wl::early_w13_chunk(limit, 300, 0, -1, true));
+        CHECK(wl::early_w13_vote(std::to_string(limit).c_str()) == uint64_t(limit) << 3);
+        CHECK(wl::short_last_chunk(limit, 100, 16384, true));
+        CHECK(wl::short_last_chunk(limit, limit, 100000, true));
+        CHECK(!wl::short_last_chunk(limit, limit + 1, 16384, true));
+        CHECK(!wl::short_last_chunk(limit, 300, 16384, false));
+        CHECK(!wl::short_last_chunk(limit, 300, 0, true));
     }
     std::mt19937 rng(59);
     for (int m : {100, 200, 300, 600, 767}) {
@@ -680,6 +679,7 @@ void test_wiring() {
     CHECK(has(waves, "w13_map && !with_w2 ? h_tp2_pf_num_active_") && has(waves, "cold_map += wave.num_active_cold()"));
     CHECK(has(waves, "w13_map ? d_active_exp_ : act, w13_map") && has(waves, "offs, act, ei_count, slots, d_expert_rows_"));
     CHECK(has(waves, "early && cudaStreamSynchronize(rt->stream_)") && has(init, "wl::early_w13_agreed("));
+    CHECK(has(waves, "tp2_early_w13_chunk_ = tp2_alone_ && ") && has(waves, "tp2_pf_stream_.launched(id, 0u, 0u, {}, [&] {\n                    return"));
     CHECK(has(moe, "run_tp2_prefill_wave_sweep(") && has(fwd, "run_tp2_prefill_wave_sweep("));
     CHECK(has(fwd, "drain_tp2_pf_prestream("));
     CHECK(has(init, "plan_prefill_banks(") && has(init, "DS41_TP2_CAP_PROFILE") && has(init, "drain_tp2_pf_prestream("));

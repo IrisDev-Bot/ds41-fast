@@ -103,25 +103,26 @@ inline bool env_prefill_stream() noexcept {
 }
 
 // Bits 3..12 of the resident slot vote. Never decide from a local read completion.
-inline uint64_t early_w13_vote(const char* raw, int tma_min) noexcept {
+inline uint64_t early_w13_vote(const char* raw) noexcept {
     int rows = 0;
     if (!raw) return 0;
     for (; *raw; ++raw) {
         if (*raw < '0' || *raw > '9') return 0;
         rows = 10 * rows + *raw - '0';
-        if (rows > 767 || rows >= tma_min) return 0;
+        if (rows > 767) return 0;
     }
     return rows >= 100 ? static_cast<uint64_t>(rows) << 3 : 0;
 }
 
-inline int early_w13_agreed(int world, const uint64_t* all) noexcept {
-    if (world != 2 || !all) return 0;
+inline int early_w13_agreed(const uint64_t* all) noexcept {
+    if (!all) return 0;
     const auto rows = [](uint64_t vote) { return static_cast<int>((vote >> 3) & 1023u); };
     return rows(all[0]) == rows(all[1]) ? rows(all[0]) : 0;
 }
 
-inline bool early_w13_chunk(int limit, int rows, int pos, int next, bool final_chunk) noexcept {
-    return final_chunk && rows >= 100 && rows <= limit && pos > 0 && pos != next;
+// The last chunk of a prompt, short and not the first one.
+inline bool short_last_chunk(int limit, int rows, int pos, bool final_chunk) noexcept {
+    return final_chunk && rows >= 100 && rows <= limit && pos > 0;
 }
 
 inline bool early_w13_layer(int hot, int cold) noexcept {
