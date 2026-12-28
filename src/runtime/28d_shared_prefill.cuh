@@ -408,6 +408,15 @@ struct Ds41Tp4Runtime::ShareOps {
             return true;
         };
         (void)bind_part(0);
+        struct ClearCopies {
+            std::vector<uint8_t*>* refs = nullptr;
+            ~ClearCopies() { if (refs) refs->clear(); }
+        } clear;
+        if (rt.tp2_shared_copy_range_.begin && rt.tp2_join_on_ && rt.tp2_copy_refs_.empty()) {
+            clear.refs = &rt.tp2_copy_refs_;
+            ds41::tp2_prefill_tma::shared_copy_refs(l, rows, rt.tp2_ws_owner_, rt.tp2_shared_copy_range_,
+                rt.tp2_ws_slots_, rt.tp2_pf_slot_index_, rt.tp2_pool_backing_.resident_slot_stride(), rt.tp2_copy_slots_, *clear.refs);
+        }
         const bool ok = rt.run_tp2_prefill_wave_sweep(l, rt.tp2_prestream_after(l, rows), rt.tp2_bulk_cold(l, rows),
                                                       chunks.data(), static_cast<int>(chunks.size()), bind_part, err_out);
         bind(-1);

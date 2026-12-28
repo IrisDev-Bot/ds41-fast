@@ -282,6 +282,12 @@ bool Ds41Tp4Runtime::tp2_copy_cold(const std::vector<uint16_t>& cold_eids, int b
         }
         cold[eids[i]] = to;
     }
+    if (tp2_wave_trace_ && n > 0) {
+        const auto at = reinterpret_cast<uintptr_t>(ds41::tp2::slot_ref_address(tp2_copy_refs_[0]));
+        const bool scratch = at >= tp2_shared_copy_range_.begin && at < tp2_shared_copy_range_.end;
+        tp2_wave_trace_->text += "{\"k\":\"Y\",\"b\":" + std::to_string(bank) + ",\"copied\":" + std::to_string(n) +
+            ",\"to\":\"" + (scratch ? "scratch" : "slots") + "\"}\n";
+    }
     return true;
 }
 
@@ -816,7 +822,8 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
             }
         }
         for (int e = 0; e < kNumRoutedExperts; ++e) t += (e ? "," : "") + std::to_string(pairs[static_cast<size_t>(e)]);
-        t += "]}\n";
+        t += "]";
+        t += "}\n";
     }
     if (forward_is_prefill_) tp2_idle_.note_prompt(static_cast<uint32_t>(layer), active.data(), rows);
     std::vector<ds41::tp2::PrefillAdmitEntry> seeds;

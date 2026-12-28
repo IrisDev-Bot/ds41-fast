@@ -1163,6 +1163,9 @@ bool Ds41Tp4Runtime::init(
         d_moe_pair_out_    = sptrs.moe_pair_out;
         d_moe_out_band_    = sptrs.moe_out_band;
 
+        tp2_shared_copy_range_ = ds41::tp2_prefill_tma::shared_copy_range(
+            W, ws_loan ? std::getenv("DS41_PREFILL_SHARED_COPY") : nullptr,
+            reinterpret_cast<uintptr_t>(d_pf_scratch_arena_), arena.mark(), reinterpret_cast<uintptr_t>(d_o_local_));
         if (pf_scratch_enabled_) {
             std::fprintf(stderr,
                          "[ds41_tp4] rank=%d DS41_PF_SCRATCH=1 (arena %.2f MiB, c4_topk %.2f MiB, separate %.2f MiB, net_saved %.2f MiB for max_M=%d)\n",
@@ -2580,9 +2583,17 @@ bool Ds41Tp4Runtime::resolve_tp2_compact_slots(bool is_mode_a, bool& out_compact
     const uint64_t early = tp_policy_.short_last_chunk && is_mode_a && wl::env_prefill_stream() && wl::env_tp2_prefill_eid_wave()
         ? wl::early_w13_vote(std::getenv("DS41_PREFILL_EARLY_W13"))
         : 0ULL;
+    namespace ws = ds41::tp2_ws;
+    const auto output = [&](const __nv_bfloat16* p) {
+        const uintptr_t at = reinterpret_cast<uintptr_t>(p);
+        return ws::Span{at, at + static_cast<size_t>(c4_cand_sp_cap_) * kHiddenSize * sizeof(*p)};
+    };
+    const ws::SpOutputs outputs{output(d_sub_out_bf16_), output(d_sub_out_band_bf16_)};
+    const uint64_t sp = tp_policy_.sp_prefill && !ced_cyclic4_on()
+        ? ws::sp_vote(std::getenv("DS41_TP2_SP_SCRATCH"), is_mode_a && tp2_ws_mode_ != ws::Mode::Off, outputs) : 0ULL;
     uint64_t own_vote = early | ds41::tp2_ws::slot_vote(
         local_ok != 0ULL, loan_slots(layout.stride_bytes), loan_slots(layout.raw.slot_bytes), auto_cap,
-        tp2_stage_a::large_banks_fit(weights_->world_size(), is_mode_a, auto_cap, read_host_mem_available_mib_cqsp64()));
+        tp2_stage_a::large_banks_fit(weights_->world_size(), is_mode_a, auto_cap, read_host_mem_available_mib_cqsp64())) | sp;
     if (tp_policy_.sharded_engram && wait) own_vote |= ds41::tp2_ws::kVoteEngramWait;
     std::array<uint64_t, kWorldSize> votes{};
     const bool can_vote = static_cast<bool>(comm_.allgather_host_small);
@@ -2604,6 +2615,17 @@ bool Ds41Tp4Runtime::resolve_tp2_compact_slots(bool is_mode_a, bool& out_compact
     if (early != 0ULL) {
         std::fprintf(stderr, "[ds41_tp2] rank=%d DS41_PREFILL_EARLY_W13=%d agreed=%d\n", weights_->rank(),
                      static_cast<int>(early >> 3), tp2_early_w13_rows_);
+    }
+    const uint32_t before = out_loan;
+    if (ws::sp_agreed(weights_->world_size(), all, outputs, out_compact ? layout.stride_bytes : layout.raw.slot_bytes,
+                      tp2_ws_tails_, out_loan)) {
+        // Only the cyclic indexer uses these. Release before measuring MemAvailable for the expert slabs.
+        for (auto** p : {&d_c4_cblk_sp_, &d_c4_ccnt_sp_, &d_c4_local_topk_, &d_c4_local_topk_n_}) {
+            if (*p && !check_cuda(cudaFree(*p), "free the cyclic scratch", err_out)) return false;
+            *p = nullptr;
+        }
+        c4_cand_sp_cap_ = 0;
+        std::fprintf(stderr, "[ds41_tp2] rank=%d cyclic scratch released, %u SP loan slots\n", weights_->rank(), out_loan - before);
     }
     if (local_ok != 0ULL && !out_compact) {
         why = can_vote ? "the peer rank needs raw slots" : "no collective to agree with the peer rank";
@@ -2743,7 +2765,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     // memory from the contiguous slabs of mode A.
     tp1_lm_subs_     = is_mode_a ? ds41::tp1_lm::max_subchunks_from_env(weights_->world_size()) : 0;
     tp1_lm_tail_     = tp1_lm_subs_ > 0 && ds41::tp1_lm::short_tail_from_env(weights_->world_size());
-    tp2_copy_slots_  = tp1_lm_subs_ > 0 ? ds41::tp1_lm::copy_slots_from_env(weights_->world_size()) : 0;
+    tp2_copy_slots_  = tp1_lm_subs_ > 0 || tp2_shared_copy_range_.begin ? ds41::tp1_lm::copy_slots_from_env(weights_->world_size()) : 0;
     share_max_parts_ = is_mode_a ? ds41::shared_prefill::max_parts_from_env(weights_->world_size()) : 0;
 
     tp2_staging_slots_ = tp2_stage_a::resolve_tp2_staging_slots_for_mode(
@@ -3572,6 +3594,22 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     }
 
     tp2_pf_tma_ready_ = init_tp2_prefill_tma(caps);
+    if (weights_->world_size() == 1 && ds41::parse_bool_with_default(std::getenv("DS41_PREFILL_SHARED_COPY"), false)) {
+        std::vector<uint8_t*> refs;
+        ds41::tp2_ws::Owner full;
+        full.large = 1; // as in a shared pass
+        if (tp2_join_on_ && share_max_parts_ > 1) {
+            ds41::tp2_prefill_tma::shared_copy_refs(0, ds41::tp2_prefill_tma::kSharedCopyMinRows, full, tp2_shared_copy_range_, tp2_ws_slots_,
+                tp2_pf_slot_index_, tp2_pool_backing_.resident_slot_stride(), tp2_copy_slots_, refs);
+        }
+        if (refs.empty()) {
+            std::fprintf(stderr, "[ds41_tp2] WARNING: DS41_PREFILL_SHARED_COPY has no effect: needs DS41_PREFILL_SHARED, "
+                         "DS41_PREFILL_JOIN_CHUNKS, DS41_PREFILL_COPY_COLD, DS41_TP2_WS_LOAN and free scratch memory\n");
+        } else {
+            std::fprintf(stderr, "[ds41_tp2] shared prefill passes copy cold experts to %zu scratch slots of %llu B\n", refs.size(),
+                         static_cast<unsigned long long>(tp2_pool_backing_.resident_slot_stride()));
+        }
+    }
     // It needs the slots of the stream, and the seed's reason not to run on Mode B holds here too.
     tp2_idle_.init(is_mode_a && tp2_pf_stream_.ready() && ds41::tp2::is_co_routed(eviction)
         ? ds41::tp2_idle::parse_per_layer(std::getenv("DS41_TP2_IDLE_LOAD"), weights_->world_size()) : 0u,

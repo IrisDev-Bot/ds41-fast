@@ -5767,6 +5767,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             bool    fork_is_wpr_promo[kMaxWireForkBranches]   = {false, false, false, false};
             int32_t fork_cont_toks[ds41::ytree_p28a::kMaxContSteps] = {-1, -1};
             bool    fork_stochastic_w1 = false;
+            const bool solo_prep = ds41::multislot_sync::solo_prep(
+                engine->kv_solo_prep, static_cast<int>(engine->cfg.world_size),
+                engine->tp4_runtime.kv_batch_snapshot_enabled(), snap_slot_ids.size(), dec_slots.size() == 1u);
             WireForkCmd pending_prepare_fork_cmd{};
             const bool sam_fork_compatible =
                 dec_slots.empty() ? false :
@@ -5976,7 +5979,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     const bool fork_pages_ok = (growth + private_pages >= 0) &&
                         (growth + private_pages <= pool.free_mapped_pages());
                     if (fork_pages_ok &&
-                        exec_prepare_fork_locked(engine, fc)) {
+                        exec_prepare_fork_locked(engine, fc, solo_prep)) {
                         engine->step_committed_mutation = true;
                         pending_prepare_fork_cmd = fc;
                         fork_active_count = fc.num_forks;
@@ -6185,7 +6188,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             engine->step_committed_mutation = true;
             if (B_snap > 0) {
                 auto tsnap = dp ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                if (engine->tp4_runtime.kv_batch_snapshot_enabled() && B_snap > 1) {
+                if (solo_prep || (engine->tp4_runtime.kv_batch_snapshot_enabled() && B_snap > 1)) {
                     if (!engine->tp4_runtime.kv_pool().snapshot_slots_for_spec_batch(
                             snap_slot_ids.data(), snap_ks.data(), B_snap, engine->tp4_runtime.stream())) {
                         std::fprintf(stderr, "[ds41_engine] rank=0 batch spec snapshot failed: tearing down mesh\n");

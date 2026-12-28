@@ -255,6 +255,7 @@ struct ds41_engine_t {
     uint64_t proposal_step_id = 0u;
     bool proposal_calibrate_enabled = false; // DS41_PROPOSAL_CALIBRATE (default 0 / OFF unless =1)
     bool spec_fork_enabled = true;           // DS41_SPEC_FORK (default 1, selective 1-row fork-verify for B==1)
+    bool kv_solo_prep = ds41::multislot_sync::env_kv_solo_prep();
     ds41::spec_fork::SelectiveForkConfig spec_fork_cfg{}; // DS41_SPEC_FORK_P1_MAX / P2_MIN
     ds41::ot_fork::SparseOtForkConfig sparse_ot_fork_cfg{}; // DS41_BV_SPARSE_OT_FORK=1, DS41_BV_FORK_MAX_F=1/2
     ds41::c1_dink::C1DinkelbachController c1_dink_ctrl{}; // DS41_C1_DINKELBACH causal C1 Dynamic-K + Joint Fork

@@ -392,6 +392,7 @@ std::vector<Row> table() {
         {"DS41_DSPARK_HEAD_G16", "0", kOptIn, [] { return b(ds41::dspark_g16::env_enabled(ds41::kWorldSize)); }},
         {"DS41_HFD_FASTWEIGHTS", "1", kOn, [] { return b(ds41::hfd::env_hfd_fastweights_enabled(ds41::kWorldSize)); }},
         {"DS41_KV_BATCH_SNAPSHOT", "1", kOn, [] { return b(ds41::multislot_sync::env_kv_batch_snapshot()); }},
+        {"DS41_KV_SOLO_PREP", "0", kOptIn, [] { return b(ds41::multislot_sync::env_kv_solo_prep()); }},
         {"DS41_MULTISLOT_SYNC_OPT", "0", kOptIn, [] { return b(ds41::multislot_sync::env_multislot_sync_opt()); }},
         {"DS41_DSPARK_PROLOGUE_COMMIT_FIX", "0", kOptIn, [] { return b(ds41::multislot_sync::env_dspark_prologue_commit_fix()); }},
         {"DS41_DSPARK_C8_ADAPT_BLK", "1", kOn, [] { return b(ds41::conc_unify::EffectiveConfig::from_env().dspark_c8_adapt_blk); }},
@@ -530,6 +531,7 @@ std::vector<Row> table() {
              int rows = 0;
              return ds41::tp2_ws::parse_head_rows(std::getenv("DS41_TP2_WS_LOAN_ROWS"), rows) ? n(rows) : std::string("refused");
          }},
+        {"DS41_TP2_SP_SCRATCH", "0", kOptIn, [] { return n(static_cast<int>(ds41::tp2_ws::sp_vote(std::getenv("DS41_TP2_SP_SCRATCH"), false, {}) >> 48)); }},
         {"DS41_TP2_PREFILL_SEED_ROWS", "1", kValue, [] {
              return n(ds41::tp2_wave_lm::parse_tp2_prefill_seed_rows_env(std::getenv("DS41_TP2_PREFILL_SEED_ROWS"), 1)); }},
         {"DS41_TP2_NEW_CHAT", "1", kOn, [] {
@@ -608,6 +610,7 @@ std::vector<Row> table() {
              using namespace ds41::tp1_lm;
              return b(copy_slots_from_env(1) == kCopySlots && copy_slots_from_env(2) == 0);
          }},
+        {"DS41_PREFILL_SHARED_COPY", "0", kOptIn, [] { return b(ds41::tp2_prefill_tma::shared_copy_range(1, std::getenv("DS41_PREFILL_SHARED_COPY"), 4096u, 1u, 8192u).begin != 0u); }},
         {"DS41_TP1_LAYER_MAJOR_TAIL", "1", kOn, [] {
              // On at one node only.
              using ds41::tp1_lm::short_tail_from_env;

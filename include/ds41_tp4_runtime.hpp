@@ -1734,7 +1734,7 @@ public:
     static constexpr int kMaxForkBranches = kv_layout::kMaxForkBranches;
     bool prepare_fork_slot(int src_slot, int fork_slot, int base_pos, int j_star, cudaStream_t stream);
     bool finish_fork_slot(int src_slot, int fork_slot, bool took_sibling, int base_pos, int j_star, cudaStream_t stream);
-    bool prepare_fork_slots(int src_slot, int num_forks, const int* fork_slots, int base_pos, const int* j_stars, cudaStream_t stream, const int* fork_lens = nullptr);
+    bool prepare_fork_slots(int src_slot, int num_forks, const int* fork_slots, int base_pos, const int* j_stars, cudaStream_t stream, const int* fork_lens = nullptr, bool solo_prep = false);
     bool finish_fork_slots(int src_slot, int winner_idx, cudaStream_t stream, int win_fork_kv_len = 1, bool device_committed = false);
     bool has_active_fork() const noexcept { return num_active_forks_ > 0; }
     // Rows from `pos` on are drafts that may be taken back.
@@ -6272,8 +6272,8 @@ private:
     float*           d_tp2_join_pair_rw_     = nullptr;
     uint8_t*         d_tp2_join_pair_slot_   = nullptr;
 
-    // DS41_PREFILL_COPY_COLD: slots in device memory for the cold experts of a joined wave. The layer-major pass borrows
-    // them with its frames (Tp1LmOps::borrow) and gives them back with them, so the list is empty outside of that pass.
+    // DS41_PREFILL_COPY_COLD: slots borrowed with the layer-major frames, or from scratch for one shared sweep.
+    ds41::tp2_ws::Span    tp2_shared_copy_range_{};
     int                   tp2_copy_slots_ = 0;
     std::vector<uint8_t*> tp2_copy_refs_;
 };

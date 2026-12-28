@@ -2090,6 +2090,10 @@ test-tp1-block-w2-gpu: $(BUILD)/test_tp2_prefill_waves_gpu_2304
 test-tp2-early-w13-gpu: $(BUILD)/test_tp2_prefill_waves_gpu_1152
 	./$(BUILD)/test_tp2_prefill_waves_gpu_1152 --early-w13
 
+.PHONY: test-tp1-shared-copy-gpu
+test-tp1-shared-copy-gpu: $(BUILD)/test_tp2_prefill_waves_gpu_2304
+	./$< --shared-copy
+
 .PHONY: test-tp2-prefill-waves-gpu check-tp2-prefill-waves-sass
 # The W2 kernel of DS41_TP2_PREFILL_W2_HINTS, see check-decode-evict-first-sass.
 check-tp2-prefill-waves-sass: $(BUILD)/test_tp2_prefill_waves_gpu_1152
@@ -2175,8 +2179,8 @@ test-offload-router-pred-gpu: $(BUILD)/test_offload_router_pred_gpu
 test-tp1-rotate-idle-gpu: $(BUILD)/test_tp2_early_promote_gpu
 	./$(BUILD)/test_tp2_early_promote_gpu idle
 
-.PHONY: test-tp2-early-promote-gpu
-$(BUILD)/test_tp2_early_promote_gpu: tests/test_tp2_early_promote_gpu.cu include/ds41_tp2_split_moe.cuh include/ds41_tp2_compact_slot.hpp include/ds41_tp2_doorbell_abi.hpp $(TP2_QUIESCE_DEPS) | $(BUILD)
+.PHONY: test-tp2-early-promote-gpu test-tp2-sp-scratch-gpu
+$(BUILD)/test_tp2_early_promote_gpu: tests/test_tp2_early_promote_gpu.cu include/ds41_tp2_split_moe.cuh include/ds41_tp2_compact_slot.hpp include/ds41_tp2_doorbell_abi.hpp include/ds41_tp2_ws_loan.hpp include/ds41_tp_layout.hpp $(TP2_QUIESCE_DEPS) | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) -I$(BUILD)/gen $< -o $@
 
 test-tp2-early-promote-gpu: $(BUILD)/test_tp2_early_promote_gpu
@@ -2188,6 +2192,9 @@ $(BUILD)/test_offload_tail_price_gpu: tests/test_offload_tail_price_gpu.cu inclu
 
 test-offload-tail-price-gpu: $(BUILD)/test_offload_tail_price_gpu
 	./$(BUILD)/test_offload_tail_price_gpu
+
+test-tp2-sp-scratch-gpu: $(BUILD)/test_tp2_early_promote_gpu
+	./$(BUILD)/test_tp2_early_promote_gpu --sp-scratch
 
 # DS41_TP2_COMBINE_TX on one GB10: the bytes in the send buffer, the request for the ring, and the time of both paths.
 .PHONY: test-tp2-combine-tx-gpu
@@ -2381,6 +2388,15 @@ $(BUILD)/test_drive_over_gpu_write_gpu: tests/test_drive_over_gpu_write_gpu.cu t
 
 test-drive-over-gpu-write-gpu: $(BUILD)/test_drive_over_gpu_write_gpu
 	./$(BUILD)/test_drive_over_gpu_write_gpu $(DRIVE_OVER_GPU_ARGS)
+
+.PHONY: test-kv-solo-prep-gpu
+# Compiles the runtime itself, so it can run beside a build of the library in the same folder.
+KV_SOLO_PREP_SRCS := src/ds41_tp4_runtime.cu src/ds41_page_kinds.cu src/tp2_expert_offload.cpp src/gb10_display_carveout.cpp src/pack_vmm_loader.cpp src/ds41_glp.cpp
+$(BUILD)/test_kv_solo_prep_gpu: tests/test_kv_solo_prep_gpu.cu $(KV_SOLO_PREP_SRCS) $(wildcard src/runtime/*.cuh) $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) $< $(KV_SOLO_PREP_SRCS) -lcuda -lpthread -ldl -o $@
+
+test-kv-solo-prep-gpu: $(BUILD)/test_kv_solo_prep_gpu
+	./$<
 
 .PHONY: test-early-work-gpu
 $(BUILD)/test_early_work_gpu: tests/test_early_work_gpu.cu $(BUILD)/ds41_tp4_runtime.o $(BUILD)/ds41_page_kinds.o $(BUILD)/tp2_expert_offload.o $(BUILD)/gb10_display_carveout.o $(LIB_CUDA_HDRS) | $(BUILD)
