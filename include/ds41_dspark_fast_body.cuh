@@ -1716,6 +1716,7 @@ void dspark_markov_asym_p17f_part_kernel(
                     if (do_hyb_bi) {
                         pv  = (has_prev && lane < K_HYB_TOT) ? sm_top_v[bi][lane]  : neg_inf;
                         pid = (has_prev && lane < K_HYB_TOT) ? sm_top_id[bi][lane] : -1;
+                        __syncwarp(); // every lane has read the list of the last wave, lane 0 overwrites it
                         #pragma unroll
                         for (int k = 0; k < K_CLEAN_HYB; ++k) {
                             float   cv  = pv;
@@ -1787,6 +1788,7 @@ void dspark_markov_asym_p17f_part_kernel(
                     pid = (has_prev && lane < K_LOCAL) ? sm_top_id[bi][lane] : -1;
                     did_extract = (!has_prev || (__any_sync(0xFFFFFFFFu, any_beat_lane) != 0));
                     if (did_extract) {
+                        __syncwarp(); // every lane has read the list of the last wave, lane 0 overwrites it
                         #pragma unroll
                         for (int k = 0; k < K_LOCAL; ++k) {
                             float   cv  = pv;

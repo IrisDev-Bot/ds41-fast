@@ -2327,6 +2327,7 @@ void dspark_markov_argmax_batched_part_kernel(
                             my_id = oid;
                         }
                     }
+                    __syncwarp(); // every lane has read the entry
                     if (lane == 0) {
                         sm_s[wid][bi] = my_s;
                         sm_id[wid][bi] = my_id;
@@ -2403,6 +2404,7 @@ void dspark_markov_argmax_batched_part_kernel(
                                 my_id = oid;
                             }
                         }
+                        __syncwarp(half_mask); // every lane has read the entry
                         if (l16 == 0) {
                             sm_s[wid][bi] = my_s;
                             sm_id[wid][bi] = my_id;
@@ -4573,6 +4575,7 @@ void dspark_markov_asym_lse_clean_batched_part_kernel(
 
                 // Push ONLY beating lanes into sm_v/sm_id in canonical lane order (evicted items fold into tm/ts!)
                 if (beat_mask != 0u) {
+                    __syncwarp(); // every lane has read the last entry
                     float tm = (lane == 0) ? sm_tmax[wid][bi] : 0.0f;
                     float ts = (lane == 0) ? sm_tsum[wid][bi] : 0.0f;
                     uint32_t m = beat_mask;
@@ -4654,6 +4657,7 @@ void dspark_markov_asym_lse_clean_batched_part_kernel(
                     }
 
                     if (beat_mask != 0u) {
+                        __syncwarp(half_mask); // every lane has read the last entry
                         float tm = (l16 == 0) ? sm_tmax[wid][bi] : 0.0f;
                         float ts = (l16 == 0) ? sm_tsum[wid][bi] : 0.0f;
                         uint32_t m = beat_mask;
