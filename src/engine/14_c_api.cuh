@@ -4650,8 +4650,8 @@ ds41_status_t ds41_engine_submit_images(
         engine, params, prompt_tokens, prompt_len, images, num_images, nullptr, nullptr);
 }
 
-// One and two ranks load the vision encoder on demand. If it did not fit next to parked prompts and nothing is running,
-// drop as many of them as it takes and try once more.
+// If an image (on one and two ranks with the vision encoder, which is loaded on demand) did not fit next to parked prompts
+// and nothing is running, drop as many of them as it takes and try once more.
 static ds41_status_t submit_images_make_room(
     ds41_engine_t* engine,
     const ds41_req_params_t* params,
@@ -4667,7 +4667,7 @@ static ds41_status_t submit_images_make_room(
             engine, params, prompt_tokens, prompt_len, images, num_images, opts, out_cached_tokens);
     };
     const ds41_status_t st = submit();
-    if (st != DS41_ERR_OOM_FLOOR || !engine->vision_offload_lazy) return st;
+    if (st != DS41_ERR_OOM_FLOOR) return st;
     {
         std::lock_guard<std::mutex> lk(engine->mu);
         const uint64_t need_mib = engine->vision_refused_need_mib;
