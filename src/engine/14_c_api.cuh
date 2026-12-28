@@ -2607,10 +2607,18 @@ static ds41_status_t ds41_engine_submit_internal(
             }
             return rows * static_cast<size_t>(ds41::kHiddenSize) * sizeof(uint16_t);
         };
+        // Rows of the images of running requests.
+        auto outstanding_vis_bytes = [&]() {
+            uint64_t bytes = 0ULL;
+            for (const auto& [_, existing] : engine->reqs) bytes += static_cast<uint64_t>(existing.vis_embeds.nbytes);
+            return bytes;
+        };
+        // Nobody else has to finish for this to change: only a longer cached prefix helps.
+        auto too_many_images = [&](int32_t start) { return needed_vis_bytes(start) > ds41::vision::kVisionMaxOutstandingSlabBytes; };
         // Watchdog-safe aggregate vision slab & live MemAvailable admission plus a check that every
         // needed image has pixel data. Runs before any slot mutation or ViT encoding, and again if
         // a planned reuse fell back to an earlier start.
-        auto admit_images = [&](int32_t start) -> ds41_status_t {
+        auto admit_images = [&](int32_t start, int32_t prefix_slot) -> ds41_status_t {
             bool have_data = true;
             for (size_t i = 0u; i < num_images; ++i) {
                 images[i].result = image_needed(i, start) ? 0u : DS41_IMAGE_SKIPPED;
@@ -2618,6 +2626,12 @@ static ds41_status_t ds41_engine_submit_internal(
                     images[i].result = DS41_IMAGE_NEEDED;
                     have_data = false;
                 }
+            }
+            if (too_many_images(start)) {
+                std::fprintf(stderr, "[ds41_engine] submit_vl rejected req=%llu: %zu MiB of image rows behind the reused %d tokens, "
+                             "at most 256 MiB\n", static_cast<unsigned long long>(params->request_id),
+                             (needed_vis_bytes(start) + 1048575u) >> 20, start);
+                return DS41_ERR_IMAGE_DATA;
             }
             if (!have_data) return DS41_ERR_IMAGE_DATA;
             // DS41_VISION_ASYNC: the encoder workspace holds a half-encoded image that this one would overwrite.
@@ -2634,16 +2648,13 @@ static ds41_status_t ds41_engine_submit_internal(
             }
             const size_t vis_slab_bytes = needed_vis_bytes(start);
             if (vis_slab_bytes == 0u || !engine->use_tp4_runtime) return DS41_OK;
-            uint64_t outstanding_vis_bytes = 0ULL;
-            for (const auto& [_, existing] : engine->reqs) {
-                outstanding_vis_bytes += static_cast<uint64_t>(existing.vis_embeds.nbytes);
-            }
-            if (outstanding_vis_bytes + static_cast<uint64_t>(vis_slab_bytes) >
+            const uint64_t outstanding = outstanding_vis_bytes();
+            if (outstanding + static_cast<uint64_t>(vis_slab_bytes) >
                 ds41::vision::kVisionMaxOutstandingSlabBytes) {
                 std::fprintf(stderr,
                     "[ds41_engine] submit_vl rejected req=%llu: outstanding vision slabs %llu + %zu > %llu cap\n",
                     static_cast<unsigned long long>(params->request_id),
-                    static_cast<unsigned long long>(outstanding_vis_bytes),
+                    static_cast<unsigned long long>(outstanding),
                     vis_slab_bytes,
                     static_cast<unsigned long long>(ds41::vision::kVisionMaxOutstandingSlabBytes));
                 return DS41_ERR_OOM_FLOOR;
@@ -2676,6 +2687,7 @@ static ds41_status_t ds41_engine_submit_internal(
                 }
                 if (avail_mib < floor_mib + need_mib) {
                     engine->vision_refused_need_mib = floor_mib + need_mib;
+                    engine->vision_refused_keep_slot = too_many_images(0) ? prefix_slot : -1;
                     std::fprintf(stderr,
                         "[ds41_engine] submit_vl rejected req=%llu: MemAvailable=%zu MiB < floor(%llu)+need(%zu) MiB\n",
                         static_cast<unsigned long long>(params->request_id),
@@ -2890,6 +2902,18 @@ static ds41_status_t ds41_engine_submit_internal(
             rq.disp = prefix_dispatch_thresholds(engine, req_glp_active);
             rq.parked_tokens = resume_plan.found ? resume_plan.keep_len : (park_match.found ? park_match.hit_len : 0);
             rq.parked_start = resume_plan.found ? resume_plan.replay_start : (park_match.found ? park_match.hit_len : 0);
+            // A request that waits for another one brings all its images, in case the other one fails. If they do not fit, it
+            // starts now from what is cached.
+            if (has_vision) {
+                uint64_t patches = 0ULL;
+                for (size_t i = 0u; i < num_images; ++i) {
+                    const auto& im = images[i];
+                    if (!im.patches_f32 && !im.features_bf16) patches += static_cast<uint64_t>(im.n_vit_h) * im.n_vit_w;
+                }
+                const uint64_t bytes = needed_vis_bytes(0);
+                rq.may_hold = ds41::vision::images_fit_at_once(bytes / (ds41::kHiddenSize * sizeof(uint16_t)), patches) &&
+                              outstanding_vis_bytes() + bytes <= ds41::vision::kVisionMaxOutstandingSlabBytes;
+            }
             inflight = pr::choose_live_donor(rq, live_prefix_donors_locked(engine, internal),
                 [&](const pr::LiveDonor& d, int32_t common) { return image_reuse_cap(d.slot_id, common).cap; });
             if (inflight.action == pr::InflightAction::kAttach &&
@@ -2973,9 +2997,12 @@ static ds41_status_t ds41_engine_submit_internal(
             compute_share_plan();
             drop_unsafe_consuming();
         };
+        auto planned_start = [&]() -> int32_t {
+            return resume_plan.found ? resume_plan.replay_start : (park_match.found ? park_match.hit_len : 0);
+        };
         if (has_vision) {
             const ds41_status_t st = admit_images(
-                resume_plan.found ? resume_plan.replay_start : (park_match.found ? park_match.hit_len : 0));
+                planned_start(), resume_plan.found ? resume_donor : (park_match.found ? park_match.slot_id : -1));
             if (st != DS41_OK) return st;
         }
 
@@ -3040,6 +3067,9 @@ static ds41_status_t ds41_engine_submit_internal(
             budget = make_budget();
             if (budget.tokens > kv_pool_tokens) return DS41_ERR_ADMISSION;
             for (;;) {
+                // The reuse fell back to less than the images allow. Give up before the cached conversation is evicted for a
+                // cold prefill that cannot start: the client can try again.
+                if (has_vision && too_many_images(planned_start())) return DS41_ERR_OOM_FLOOR;
                 const int32_t keep = current_keep_slot();
                 if (!budget.fits(pool, kv_pool_tokens, other_parked_kv())) {
                     const int32_t victim = engine->parked_mgr.select_lru_evict_slot(keep);
@@ -3346,7 +3376,7 @@ static ds41_status_t ds41_engine_submit_internal(
         if (has_vision) {
             const int32_t start = resumed_parked ? resume_plan.replay_start
                                                  : (adopted_parked ? park_match.hit_len : 0);
-            const ds41_status_t ast = admit_images(start);
+            const ds41_status_t ast = admit_images(start, -1);
             if (ast != DS41_OK) return fail_with_rollback(ast);
             const size_t vis_slab_bytes = needed_vis_bytes(start);
             vis_positions.reserve(vis_slab_bytes / (static_cast<size_t>(ds41::kHiddenSize) * sizeof(uint16_t)));
@@ -4626,7 +4656,7 @@ static ds41_status_t submit_images_make_room(
         const uint64_t need_mib = engine->vision_refused_need_mib;
         engine->vision_refused_need_mib = 0u;
         if (need_mib == 0u || engine_has_terminal_fault(engine)) return st;
-        const auto room = make_room_for_vision_locked(engine, need_mib);
+        const auto room = make_room_for_vision_locked(engine, need_mib, engine->vision_refused_keep_slot);
         if (room == ds41::kv_vmm::MakeRoom::kFatal) {
             if (engine->cluster.is_active()) abort_cluster_fatal_locked(engine);
             return DS41_ERR_INTERNAL;

@@ -41,10 +41,10 @@ inline constexpr uint32_t kVisionAlignerInDim    = kVisionHidden * kVisionDownsa
 inline constexpr uint32_t kVisionMaxTokens       = 1024u;
 inline constexpr uint32_t kVisionMaxVitDim       = kVisionMaxTokens * kVisionDownsampleRatio; // 3072 (covers 1x16384..16384x1)
 inline constexpr uint32_t kVisionMaxPatches      = 16384u; // actual max over all span<=1024 grids is 9189 (3x3063)
-inline constexpr uint32_t kVisionMaxImagesPerReq = 128u;
+inline constexpr uint32_t kVisionMaxImagesPerReq = 1024u;
 inline constexpr uint64_t kVisionMaxOutstandingSlabBytes = 256ULL * 1024ULL * 1024ULL; // 256 MiB aggregate VL slab cap
-// 26,214: all image rows of a request fit in the slab cap, also with no cached prefix. A chunk never sends more than
-// kVisionRoceMaxRows of them to the other ranks.
+// 26,214: the rows of the images behind the reused prefix of a request fit in the slab cap. Images inside it need no rows and
+// do not count. A chunk never sends more than kVisionRoceMaxRows of them to the other ranks.
 inline constexpr uint32_t kVisionMaxTokensPerReq =
     static_cast<uint32_t>(kVisionMaxOutstandingSlabBytes / (static_cast<uint64_t>(ds41::kHiddenSize) * 2u));
 inline constexpr uint32_t kVisionMinPixels       = 295936u; // 544 * 544
@@ -170,7 +170,14 @@ struct ImageSpanMeta {
     uint32_t span_len   = 0u;
 };
 
-// Fail-closed validation of all image spans against prompt_tokens.
+// Can a request bring all its images at once, as it must without a cached prefix? `missing_patches`: of the images that came
+// with neither pixels nor rows. The HTTP server decodes 256 MiB of pixels for a request, more only if it was told to.
+inline constexpr bool images_fit_at_once(uint64_t rows, uint64_t missing_patches) noexcept {
+    return rows <= kVisionMaxTokensPerReq &&
+           missing_patches * kVisionPatchDim * sizeof(float) <= 256ULL * 1024ULL * 1024ULL;
+}
+
+// Fail-closed validation of all image spans against prompt_tokens. How many rows of them are needed is not known here.
 inline bool validate_vl_image_spans(
     const int32_t* prompt_tokens,
     size_t prompt_len,
@@ -184,7 +191,6 @@ inline bool validate_vl_image_spans(
         return false;
     }
     uint64_t prev_end = 0ULL;
-    uint64_t total_span_tokens = 0ULL;
     if (num_spans > kVisionMaxImagesPerReq) {
         if (err_out) *err_out = "too many image spans in request";
         return false;
@@ -206,11 +212,6 @@ inline bool validate_vl_image_spans(
         const uint32_t exp_len = num_image_tokens(s.n_llm_h, s.n_llm_w);
         if (exp_len > kVisionMaxTokens || s.span_len != exp_len) {
             if (err_out) *err_out = "image span_len mismatch or exceeds max_image_tokens";
-            return false;
-        }
-        total_span_tokens += static_cast<uint64_t>(exp_len);
-        if (total_span_tokens > kVisionMaxTokensPerReq) {
-            if (err_out) *err_out = "total image span tokens exceeds per-request limit (" + std::to_string(kVisionMaxTokensPerReq) + ")";
             return false;
         }
         const uint64_t st = static_cast<uint64_t>(s.span_start);

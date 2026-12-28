@@ -467,7 +467,6 @@ fn check_tool_outputs(items: &[&JsonVal], path: &dyn Fn(usize) -> String) -> Res
 struct Conversation<'a> {
     messages: Vec<ChatMessage>,
     images: Vec<vision::PreparedImage>,
-    image_tokens: u32,
     vision_enabled: bool,
     preparing: &'a vision::Preparing<'a>,
     /// The last message is an assistant turn that following assistant items extend.
@@ -518,7 +517,7 @@ impl Conversation<'_> {
                     self.ignored_detail |= field(part, "detail").is_some_and(|d| d.as_str() != Some("auto"));
                     // Same decoder, limits and errors as the chat API.
                     let prepare = || vision::resolve_image_until(vision::data_url_payload(url)?, crate::vision_cache::global(), self.preparing);
-                    let image = crate::add_image(self.vision_enabled, &mut self.images, &mut self.image_tokens, self.preparing, prepare);
+                    let image = crate::add_image(self.vision_enabled, &mut self.images, self.preparing, prepare);
                     blocks.push(image.map_err(|e| {
                         if crate::vision::is_overload(&e) {
                             error("503 Service Unavailable", "server_error", Some(&path), None, &e)
@@ -650,7 +649,6 @@ fn build_conversation<'a>(
     let mut c = Conversation {
         messages: Vec::new(),
         images: Vec::new(),
-        image_tokens: 0,
         vision_enabled,
         preparing,
         open_turn: false,

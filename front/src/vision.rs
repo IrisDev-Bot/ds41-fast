@@ -21,9 +21,10 @@ pub const VISION_MAX_VIT_DIM: u32 = VISION_MAX_IMAGE_TOKENS * VISION_DOWNSAMPLE_
 pub const VISION_MAX_PATCHES: u64 = 16_384;
 pub const VISION_MIN_PIXELS: u32 = 295_936; // 544 * 544
 
-pub const MAX_IMAGES_PER_REQUEST: usize = 128;
-/// Rows of 10 KiB in the 256 MiB that the engine has for them, and as many as the feature cache holds.
-pub const MAX_VISION_TOKENS_PER_REQUEST: u32 = 26_214;
+pub const MAX_IMAGES_PER_REQUEST: usize = 1024;
+/// Tokens of the images behind the reused prefix: rows of 10 KiB in the 256 MiB that the engine has for them, and as many as the
+/// feature cache holds.
+pub const MAX_NEW_VISION_TOKENS: u32 = 26_214;
 pub const MAX_CONCURRENT_IMAGE_DECODES: usize = 2;
 pub const MAX_BASE64_BYTES: usize = 24 * 1024 * 1024; // 24 MiB base64 (~18 MiB raw)
 pub const MAX_RAW_IMAGE_BYTES: usize = 18 * 1024 * 1024;
@@ -73,6 +74,14 @@ struct DecodePermit(&'static DecodeSemaphore);
 
 /// Front end only: the images of one request alone need more than the budget. This number minus the MiB is the error code.
 const IMAGES_NEVER_FIT: i32 = -1_000_000;
+/// The same for their rows in the engine. This number minus the tokens is the error code.
+const ROWS_NEVER_FIT: i32 = -10_000_000;
+
+/// Can the engine take the rows of these images, those behind the reused prefix, at all? If not, the code for `never_fit_text`.
+fn rows_can_fit<'a>(images: impl Iterator<Item = &'a PreparedImage>) -> Result<(), i32> {
+    let tokens: u32 = images.map(|i| i.span_tokens).sum();
+    if tokens > MAX_NEW_VISION_TOKENS { Err(ROWS_NEVER_FIT - tokens as i32) } else { Ok(()) }
+}
 
 /// Do the pixels of these images fit into the budget at all? If not, the code for `never_fit_text`.
 pub fn pixels_can_fit<'a>(images: impl Iterator<Item = &'a PreparedImage>) -> Result<(), i32> {
@@ -81,8 +90,13 @@ pub fn pixels_can_fit<'a>(images: impl Iterator<Item = &'a PreparedImage>) -> Re
 }
 
 pub fn never_fit_text(rc: i32) -> Option<String> {
+    let old = "Old images of the conversation count again if it is no longer cached, for example after a restart of the server: remove some of them or start a new conversation";
+    if rc < ROWS_NEVER_FIT {
+        let need = ROWS_NEVER_FIT - rc;
+        return Some(format!("the images that the server has to read for this request have {need} tokens, and it takes {MAX_NEW_VISION_TOKENS} at a time: send new images over several turns. {old}"));
+    }
     let (need, cap) = (IMAGES_NEVER_FIT.saturating_sub(rc), crate::limits::host_patch_bytes() >> 20);
-    (need > 0).then(|| format!("the pixels of the images in this request need {need} MiB, the server takes {cap} MiB at a time: send fewer or smaller ones, or raise DS41_VISION_HOST_MIB on the server"))
+    (need > 0).then(|| format!("the pixels of the images in this request need {need} MiB, the server takes {cap} MiB at a time: send fewer or smaller ones, or raise DS41_VISION_HOST_MIB on the server. {old}"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -812,6 +826,8 @@ pub fn submit_resolving_with<T>(
         if rc != ffi::DS41_ERR_IMAGE_DATA {
             return Err(SubmitResolveError::Engine(rc));
         }
+        // Nothing to decode if the images behind the reused prefix are too many.
+        rows_can_fit(images.iter().filter(|i| i.result != ffi::DS41_IMAGE_SKIPPED)).map_err(SubmitResolveError::Engine)?;
         // The pixels that the next submit needs: with encoder jobs only those of cached images to compare. Never those of
         // images in the reused prefix.
         let carried = images.iter().filter(|i| i.result != ffi::DS41_IMAGE_SKIPPED).filter(|i| {

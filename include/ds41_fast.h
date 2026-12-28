@@ -14,7 +14,9 @@ extern "C" {
 // library of different releases refuse each other instead of running with features missing.
 // 4 (v0.20.0): up to 128 images and 26,214 image tokens per request, DS41_IMAGE_SKIPPED also if other images are missing,
 // ds41_engine_set_tokenizer, grammars without the request flag and the capability bit of v0.19.0, min_p of a request.
-#define DS41_ABI_VERSION 4u
+// 5 (v0.20.4): up to 1,024 images per request. The 26,214 image tokens count only behind the reused prefix, and more of them there
+// give DS41_ERR_IMAGE_DATA.
+#define DS41_ABI_VERSION 5u
 
 // Capability bits negotiated at startup
 #define DS41_CAP_LOSSLESS_0ULP     (1ULL << 0)
@@ -290,6 +292,8 @@ ds41_status_t ds41_engine_submit_vl(
 //   - neither: allowed if the image lies entirely inside the reused prefix. Otherwise the submit
 //     fails with DS41_ERR_IMAGE_DATA and result = DS41_IMAGE_NEEDED for every missing image,
 //     DS41_IMAGE_SKIPPED for every image inside the reused prefix (the next submit can leave out its pixels).
+// Images that are not SKIPPED may have 26,214 tokens together. With more the submit fails with DS41_ERR_IMAGE_DATA, too, whatever
+// data they have: add up their span_len. The same request fits only if more of it is in the prefix cache.
 // `source_id` identifies the pixels exactly: SHA-256 over the source bytes and the preprocessing
 // identity. It is compared, with position, length and grid, before a cached prefix is reused.
 // All-zero = unknown: the image never matches a cached one.

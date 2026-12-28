@@ -130,7 +130,7 @@ static std::string write_synthetic_glp_v3_file(const std::string& tag, float alp
 
 static void test_abi_and_flag_resolution() {
     // 1. Backwards-compatible C ABI layout check
-    static_assert(DS41_ABI_VERSION == 4u, "a new ABI version needs a line in ds41_fast.h, and the same number in front/src/ffi.rs");
+    static_assert(DS41_ABI_VERSION == 5u, "a new ABI version needs a line in ds41_fast.h, and the same number in front/src/ffi.rs");
     static_assert(sizeof(ds41_submit_opts_t) == 16u, "ds41_submit_opts_t size must remain 16");
     static_assert(offsetof(ds41_submit_opts_t, cache_salt_hash) == 0u, "");
     static_assert(offsetof(ds41_submit_opts_t, ignore_eos) == 8u, "");

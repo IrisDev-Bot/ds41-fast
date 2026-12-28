@@ -756,6 +756,23 @@ static void test_choice_image_cap() {
     REQUIRE(with({a}, {b}).action == pr::InflightAction::kNone);
 }
 
+// A request whose images do not fit without a prefix must not wait: it gets what the donor holds now, or nothing.
+static void test_choice_without_waiting() {
+    DonorFixture f;
+    const pr::InflightChoice done = f.choose();
+    f.rq.may_hold = false;
+    REQUIRE(f.choose().action == pr::InflightAction::kAttach && f.choose().plan.keep_len == done.plan.keep_len);
+    for (const int32_t n : {0, kC, 2 * kC}) {
+        f.done(n);
+        f.rq.may_hold = true;
+        REQUIRE(f.choose().action == pr::InflightAction::kHold);
+        f.rq.may_hold = false;
+        const pr::InflightChoice now = f.choose();
+        REQUIRE(now.action == (n > 0 ? pr::InflightAction::kAttach : pr::InflightAction::kNone));
+        REQUIRE(now.plan.keep_len <= n && now.plan.replay_start <= now.plan.keep_len);
+    }
+}
+
 static void test_choice_prefers_best_donor() {
     DonorFixture f;
     Tokens longer = prompt_of(1, 60000, 500, 1), shorter = prompt_of(1, 30000, 9000, 6);
@@ -1291,6 +1308,7 @@ int main() {
         test_choice_isolation_and_eligibility();
         test_choice_thresholds();
         test_choice_image_cap();
+        test_choice_without_waiting();
         test_choice_prefers_best_donor();
         test_predicted_provenance_is_exact();
         test_case_a_attach_to_decoding_leader();

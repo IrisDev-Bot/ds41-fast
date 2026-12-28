@@ -418,13 +418,18 @@ static void test_narrow_grids_caps_checkpoint_and_agreement() {
         assert(validate_vl_image_spans(prompt.data(), prompt.size(), &span, 1u, &err));
     }
 
-    // 2. Limits of a request: 128 images, and 26,214 image tokens, whose rows fill the slab cap (28 x 968 is above)
+    // 2. Limits of a request: 1,024 images. Their tokens do not count here, because most of them may lie in the reused prefix.
+    //    What a request brings itself: 26,214 image tokens, whose rows fill the slab cap (28 x 968 is above), and 256 MiB of pixels.
     {
         ImageGridPlan plan{};
         assert(plan_image_grid_1214(3840u, 2160u, plan));
         const uint32_t s = plan.span_tokens; // ~1000 tokens
         const size_t n_imgs = (kVisionMaxTokensPerReq / s) + 1u;
         assert(kVisionMaxTokensPerReq == 26214u && n_imgs == 28u && n_imgs <= kVisionMaxImagesPerReq);
+        const uint64_t patches = uint64_t(plan.n_vit_h) * plan.n_vit_w;
+        assert(images_fit_at_once(27u * s, 0u) && !images_fit_at_once(28u * s, 0u));
+        assert(images_fit_at_once(26214u, 0u) && !images_fit_at_once(26215u, 0u));
+        assert(images_fit_at_once(27u * s, 13u * patches) && !images_fit_at_once(27u * s, 14u * patches));
         std::vector<int32_t> prompt(n_imgs * s + 16u, ds41::kImageTokenId);
         std::vector<ImageSpanMeta> spans;
         for (size_t i = 0u; i < n_imgs; ++i) {
@@ -432,9 +437,7 @@ static void test_narrow_grids_caps_checkpoint_and_agreement() {
                              static_cast<uint32_t>(i * s), s});
         }
         std::string err;
-        assert(!validate_vl_image_spans(prompt.data(), prompt.size(), spans.data(), spans.size(), &err));
-        assert(err.find("26214") != std::string::npos);
-        assert(validate_vl_image_spans(prompt.data(), prompt.size(), spans.data(), spans.size() - 1u, &err));
+        assert(validate_vl_image_spans(prompt.data(), prompt.size(), spans.data(), spans.size(), &err));
 
         const VisionGrid1214 small{39u, 39u}; // 184 tokens
         const uint32_t len = num_image_tokens(13u, 13u);

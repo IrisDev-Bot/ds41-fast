@@ -986,11 +986,11 @@ fn parse_image_block_to_prepared(item: &JsonVal, request: &vision::Preparing) ->
     vision::resolve_image_until(base64, vision_cache::global(), request)
 }
 
-/// Adds one image to those of the request, within the limits for all of them.
+/// Adds one image to those of the request. How many tokens they may have is known only when the engine has looked for a cached
+/// prefix (`vision::submit_resolving_with`): images inside it do not count.
 fn add_image(
     vision_enabled: bool,
     images: &mut Vec<vision::PreparedImage>,
-    total_vis_tokens: &mut u32,
     request: &vision::Preparing,
     prepare: impl FnOnce() -> Result<vision::PreparedImage, String>,
 ) -> Result<encoding1214::ContentBlock, String> {
@@ -1002,16 +1002,7 @@ fn add_image(
         return Err(format!("too many images in request (max {})", vision::MAX_IMAGES_PER_REQUEST));
     }
     request.check()?;
-    let prepared = prepare()?;
-    let next_total = total_vis_tokens.saturating_add(prepared.span_tokens);
-    if next_total > vision::MAX_VISION_TOKENS_PER_REQUEST {
-        return Err(format!(
-            "total image tokens ({next_total}) exceeds per-request limit ({})",
-            vision::MAX_VISION_TOKENS_PER_REQUEST
-        ));
-    }
-    *total_vis_tokens = next_total;
-    images.push(prepared);
+    images.push(prepare()?);
     Ok(encoding1214::ContentBlock::Image(images.len() - 1))
 }
 
@@ -1022,7 +1013,6 @@ fn parse_content_blocks_with_images(
     mark_unsupported: bool,
     vision_enabled: bool,
     images: &mut Vec<vision::PreparedImage>,
-    total_vis_tokens: &mut u32,
     request: &vision::Preparing,
 ) -> Result<Vec<encoding1214::ContentBlock>, String> {
     let clean = |s: &str| -> String {
@@ -1057,7 +1047,7 @@ fn parse_content_blocks_with_images(
                     "thinking" | "redacted_thinking" => {}
                     "image" | "image_url" => {
                         let prepare = || parse_image_block_to_prepared(item, request);
-                        blocks.push(add_image(vision_enabled, images, total_vis_tokens, request, prepare)?);
+                        blocks.push(add_image(vision_enabled, images, request, prepare)?);
                     }
                     "tool_result" => {
                         let sub = match item.get("content") {
@@ -1067,7 +1057,6 @@ fn parse_content_blocks_with_images(
                                 true,
                                 vision_enabled,
                                 images,
-                                total_vis_tokens,
                                 request,
                             )?,
                             None => Vec::new(),
@@ -1310,18 +1299,15 @@ fn parse_chat_messages_until(
     let request = vision::Preparing::new(disconnected, response_store::heap_bytes(root) + twice);
     let mut msgs = Vec::new();
     let mut images = Vec::new();
-    let mut total_vis_tokens = 0u32;
     // Support Anthropic top-level `"system"` string or content-block array.
     if let Some(sys_val) = root.get("system") {
         let mut sys_imgs = Vec::new();
-        let mut sys_vis_tokens = 0u32;
         let blocks = parse_content_blocks_with_images(
             sys_val,
             true,
             false,
             vision_enabled,
             &mut sys_imgs,
-            &mut sys_vis_tokens,
             &request,
         )?;
         if !sys_imgs.is_empty() {
@@ -1359,7 +1345,6 @@ fn parse_chat_messages_until(
                 matches!(role.as_str(), "user" | "tool"),
                 vision_enabled,
                 &mut images,
-                &mut total_vis_tokens,
                 &request,
             )?,
             None => Vec::new(),
@@ -12733,25 +12718,20 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             parse_chat_messages_with_images(&parse_json(&body).unwrap(), true)
                 .map(|(_, images)| images.iter().map(|i| i.span_tokens).sum::<u32>())
         };
-        assert_eq!(parse(&[(13, 13); 128]), Ok(128 * 184));
-        assert_eq!(parse(&[(13, 13); 129]).unwrap_err(), "too many images in request (max 128)");
-        let mut shapes = vec![(1, 1021); 25]; // 1,024 tokens each
-        shapes.push((17, 35)); // 614
-        assert_eq!(parse(&shapes), Ok(26_214));
-        shapes[25] = (1, 612); // 615
-        assert_eq!(parse(&shapes).unwrap_err(), "total image tokens (26215) exceeds per-request limit (26214)");
+        // Whether their tokens are too many is known only when the engine has looked for a cached prefix.
+        assert_eq!(parse(&[(1, 1021); 1024]), Ok(1024 * 1024));
+        assert_eq!(parse(&[(13, 13); 1025]).unwrap_err(), "too many images in request (max 1024)");
     }
 
-    /// 127 images in the conversation and a new one: patches only for the new one, if either the prefix or the encoded images
-    /// are still there.
+    /// Images of a conversation that is cached need no patches and do not count, however many there are.
     #[test]
     fn old_images_of_a_long_conversation_need_no_patches() {
         let load = || {
             let cfg = ffi::EngineLoadConfig { max_slots: 4, enable_vision: true, ..Default::default() };
             ffi::LoadedEngine::load_with_cfg(default_lib_path(), &cfg).unwrap()
         };
-        // The images of a request with `n` of them that had patches.
-        let ask = |engine: &ffi::LoadedEngine, cache: &vision_cache::FeatureCache, n: usize| {
+        // The images of a request with `n` of them that had patches, and its status.
+        let submit = |engine: &ffi::LoadedEngine, cache: &vision_cache::FeatureCache, n: usize| {
             let mut prompt = vec![0];
             let images = (0..n).map(|i| {
                 let raw = vision::parse_data_image_url(&tagged_png_url(&format!("history-{i}"))).unwrap();
@@ -12768,23 +12748,50 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
                 let (rc, _) = engine_submit(engine, &short_req(id, 1), &p, &mut imgs, &ffi::Ds41SubmitOpts::default());
                 (rc, (), p, imgs)
             });
-            assert_eq!(rc, Ok(()));
             while engine.metrics().active_slots > 0 {
                 engine.step(&mut std::array::from_fn::<_, 8, _>(|_| ffi::Ds41StepToken::default())).unwrap();
             }
+            (decoded, rc)
+        };
+        let ask = |engine: &ffi::LoadedEngine, cache: &vision_cache::FeatureCache, n: usize| {
+            let (decoded, rc) = submit(engine, cache, n);
+            assert_eq!(rc, Ok(()), "{n} images");
             decoded
         };
         // No encoded images are kept, as on one Spark: the prefix alone is enough.
         let bare = vision_cache::FeatureCache::new(0, 0, false, Box::new(|| None));
-        // With them the prefix is not needed: the default of DS41_VISION_CACHE_MIB holds as many as a request may have.
+        // With them the prefix is not needed: the default of DS41_VISION_CACHE_MIB holds as many as a request may bring.
         let kept = vision_cache::FeatureCache::new(256 << 20, 0, false, Box::new(|| None));
-        assert!(u64::from(vision::MAX_VISION_TOKENS_PER_REQUEST) * 10_240 <= 256 << 20);
+        assert!(u64::from(vision::MAX_NEW_VISION_TOKENS) * 10_240 <= 256 << 20);
         for cache in [&bare, &kept] {
             cache.activate(b"w");
             let engine = load();
             assert_eq!([30, 60, 90, 120, 127, 128].map(|n| ask(&engine, cache, n)), [30, 30, 30, 30, 7, 1]);
         }
         assert_eq!(ask(&load(), &kept, 128), 0, "without the prefix");
+        // 184 tokens each: 142 images have 26,128 tokens, 143 have 26,312.
+        let engine = load();
+        assert_eq!([60, 120, 142, 143, 200].map(|n| ask(&engine, &bare, n)), [60, 60, 22, 1, 57]);
+        // Nobody has the conversation any more. Nothing is decoded for a request that cannot fit, and it says what to do.
+        let lost = |n| {
+            let (decoded, rc) = submit(&load(), &bare, n);
+            (decoded, vision::never_fit_text(rc.unwrap_err()).unwrap())
+        };
+        let (decoded, text) = lost(200);
+        assert_eq!(decoded, 0);
+        assert!(text.contains("have 36800 tokens, and it takes 26214 at a time") && text.contains("start a new conversation"), "{text}");
+        assert!(lost(143).1.contains("have 26312 tokens"));
+        assert!(lost(142).1.contains("need 485 MiB, the server takes 256 MiB at a time"));
+        // The same with all rows at hand, as with a larger DS41_VISION_CACHE_MIB.
+        let large = vision_cache::FeatureCache::new(1 << 30, 0, false, Box::new(|| None));
+        large.activate(b"w");
+        let other = load();
+        assert_eq!([60, 120, 142, 143].map(|n| ask(&other, &large, n)), [60, 60, 22, 1]);
+        assert_eq!(ask(&load(), &large, 142), 0);
+        let (decoded, rc) = submit(&load(), &large, 143);
+        assert!(decoded == 0 && vision::never_fit_text(rc.unwrap_err()).unwrap().contains("have 26312 tokens"));
+        // The conversation is still cached: the next message goes through.
+        assert_eq!(ask(&engine, &bare, 201), 1);
     }
 
     /// More pixels than the server takes at a time: 400 with the numbers if this request alone needs them, 503 if others hold them.
@@ -12822,6 +12829,22 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         drop(others);
         assert!(chat(&one).starts_with("HTTP/1.1 200 "));
         assert!(chat(&body("never", 75)).starts_with("HTTP/1.1 200 "));
+        // More tokens than the engine takes, all three APIs. The images are known, so nothing is decoded.
+        let known = vision_cache::global();
+        for i in 0..143 {
+            let raw = vision::parse_data_image_url(&tagged_png_url(&format!("rows-{i}"))).unwrap();
+            let grid = vision_cache::Grid { n_vit_h: 39, n_vit_w: 39, n_llm_h: 13, n_llm_w: 13, span_tokens: 184 };
+            known.admit(known.source_id(&raw), grid, None);
+        }
+        let many = body("rows", 143);
+        let parts = (0..143).map(|i| format!(r#"{{"type":"input_image","image_url":"{}"}}"#, tagged_png_url(&format!("rows-{i}")))).collect::<Vec<_>>();
+        let input = format!(r#"{{"model":"deepseek-v4.1-flash-1214","store":false,"input":[{{"role":"user","content":[{}]}}]}}"#, parts.join(","));
+        let request = format!("POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{input}", input.len());
+        let mut out = Vec::new();
+        assert!(responses::serve(&engine, tok, responses::store(), false, request, &mut out, &|| false).is_none());
+        for r in [chat(&many), handle_anthropic_messages(&engine, tok, &many, &|| false), String::from_utf8(out).unwrap()] {
+            assert!(r.starts_with("HTTP/1.1 400 ") && r.contains("have 26312 tokens, and it takes 26214 at a time"), "{r}");
+        }
         // Images of the conversation that nobody holds any more count as well: 74 known ones and two new ones.
         let bare = vision_cache::FeatureCache::new(0, 0, false, Box::new(|| None));
         bare.activate(b"w");
