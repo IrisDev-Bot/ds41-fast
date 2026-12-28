@@ -589,6 +589,9 @@ fn pretokenize_stage2<'a>(seg: &'a str, has_non_ascii: bool, out: &mut Vec<&'a s
     }
 }
 
+const HUGE_WORD_BYTES: usize = 1 << 20;
+static HUGE_WORD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Exact 3-stage DeepSeek-V4.1-Flash-1214 pre-tokenizer (streaming, zero intermediate Vecs):
 ///   1. Split `\p{N}{1,3}` (digits in chunks of 1..3)
 ///   2. Split `[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+`
@@ -1042,6 +1045,8 @@ impl BpeTokenizer1214 {
     }
 
     fn encode_chunk_heap(&self, bytes: &[u8], out: &mut Vec<i32>) {
+        // The lists below take about 37 bytes for each byte of the word, 1.1 GB at 30 MiB. So only one huge word at a time.
+        let _alone = (bytes.len() >= HUGE_WORD_BYTES).then(|| HUGE_WORD.lock().unwrap_or_else(|e| e.into_inner()));
         // General O(L log L) doubly-linked list + min-heap for arbitrarily long chunks
         let n = bytes.len();
         const NONE: usize = usize::MAX;
@@ -1978,6 +1983,31 @@ mod tests {
                 assert_eq!(got, expected, "piece {:?}", &text[..n]);
             }
         }
+    }
+
+    #[test]
+    fn one_huge_word_at_a_time() {
+        let tok = rich_test_tokenizer();
+        let encode = |bytes: usize| {
+            let mut out = Vec::new();
+            tok.encode_chunk_heap(&vec![b'0'; bytes], &mut out);
+            out.len()
+        };
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let other = HUGE_WORD.lock().unwrap_or_else(|e| e.into_inner());
+            let huge = s.spawn(|| {
+                let tokens = encode(HUGE_WORD_BYTES);
+                done.store(true, Ordering::Release);
+                tokens
+            });
+            assert!(encode(HUGE_WORD_BYTES - 1) > 0, "a smaller one does not wait");
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let too_early = done.load(Ordering::Acquire);
+            drop(other);
+            assert!(huge.join().unwrap() > 0);
+            assert!(!too_early, "two at once");
+        });
     }
 
     #[test]
