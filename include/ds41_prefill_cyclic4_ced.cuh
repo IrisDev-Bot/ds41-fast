@@ -105,19 +105,20 @@ inline constexpr int ced_compute_tail(int layer_id) noexcept {
 //      DS41_FORCE_PREFILL_FAST it leaves chunks with images and the reads of the Engram store as they are.
 //   2  layers 20 to 36 keep their queries and their top-k on the rank that owns the rows, until the first
 //      row is trimmed. Three ranks always do that for the attention.
+//   4  640 to 2,560 rows take the paired W2 tiles and the sized W1/W3 queues of the cyclic tail in every layer.
 // No bit changes the output. The ranks agree on the mask in prewarm_prefill_cluster_agreed().
-enum ShortPrefill { kSplit256 = 1, kBlockDecoder = 2 };
+enum ShortPrefill { kSplit256 = 1, kBlockDecoder = 2, kBlockExperts = 4 };
 inline constexpr int kShortMaxRows = 2560;
 
 inline int short_mask(int world) noexcept {
     const char* v = std::getenv("DS41_SHORT_PREFILL");
-    if (world != ds41::kWorldSize || !v || *v < '1' || *v > '3' || v[1]) return 0;
+    if (world != ds41::kWorldSize || !v || *v < '1' || *v > '7' || v[1]) return 0;
     return *v - '0';
 }
 
 inline constexpr int short_pass(int mask, int m, bool text, bool final, bool single) noexcept {
     if (!text || !final || !single || m < force_prefill_fast::kSp256MinRows || m > kShortMaxRows) return 0;
-    return mask & (m < prefix_resume::kSpMinRows ? kSplit256 | kBlockDecoder : kBlockDecoder);
+    return mask & (m < prefix_resume::kSpMinRows ? kSplit256 | kBlockDecoder : kBlockDecoder | kBlockExperts);
 }
 
 // Do layers source to source + 3 all find the top-k of their queries on the rank that searched it? The queries of the

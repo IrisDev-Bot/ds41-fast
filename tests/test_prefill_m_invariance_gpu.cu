@@ -1154,10 +1154,20 @@ int compare_short(Rig& rig, const std::vector<int>& lens) {
         const int m = lens[i], end = base.at + m;
         CHECK_TRUE(m >= 255 && m <= 2561, "short: row count");
         PromptState ref;
-        for (int mask : {0, 1, 2, 3}) {
-            if ((mask == 1 && m >= 640) || (mask == 2 && m < 640)) continue;
-            setenv(name, std::to_string(mask).c_str(), 1);
-            rig.prewarm();
+        for (int setting : {0, 1, 2, 4, 7, -1}) {
+            const bool missing = setting == -1;
+            const int mask = missing ? 0 : setting;
+            if (missing && (base.at || m != 640 || std::getenv("MINV_PACK"))) continue;
+            if ((mask == 1 && m >= 640) || ((mask == 2 || mask == 4) && m < 640)) continue;
+            setenv(name, std::to_string(missing ? 4 : mask).c_str(), 1);
+            if (missing) {
+                auto lw = rig.ws[3].layer(7);
+                lw.experts.tma_w1w3_valid = false;
+                rig.ws[3].set_manual_layer(7, lw);
+                rig.prewarm();
+                lw.experts.tma_w1w3_valid = true;
+                rig.ws[3].set_manual_layer(7, lw);
+            } else rig.prewarm();
             TurnBase after;
             PromptState cur;
             cur.es = run_turns(rig, {end}, &log, false, nullptr, nullptr, base.at && m <= 1024,
@@ -1167,14 +1177,16 @@ int compare_short(Rig& rig, const std::vector<int>& lens) {
             int blocks = 20;
             while (blocks < 37 && m <= 128 + 127 * (38 - blocks)) ++blocks;
             const int decoder = split && (mask & 2) ? blocks - 20 : 0;
+            const int experts = (mask & 4) && m >= 640 && m <= 2560 ? blocks : 0;
             for (const auto& d : cur.es.chunk_diags.back()) {
                 CHECK_TRUE(d.pp_mode == 0 && d.ma == m && (d.sp_layers > 0) == split, "short: split");
                 CHECK_TRUE(d.block_decoder == decoder && d.block_local_idx == (end > 512 ? decoder / 4 : 0),
                            "short: decoder or local search count");
+                CHECK_TRUE(d.block_p24b == experts && d.block_p24d == experts, "short: expert kernels");
             }
-            if (!mask) { ref = std::move(cur); continue; }
+            if (!mask && !missing) { ref = std::move(cur); continue; }
             const auto diff = prompt_diffs(ref, cur, end);
-            std::printf("short %d+%d mask=%d dec=%d %s\n", base.at, m, mask, decoder,
+            std::printf("short %d+%d mask=%d dec=%d experts=%d %s\n", base.at, m, mask, decoder, experts,
                         diff.empty() ? "SAME" : diff.c_str());
             CHECK_TRUE(diff.empty(), "short: state differs from stock");
             reinterpret_cast<uint8_t*>(cur.es.last_logits[3].data())[0] ^= 1;
@@ -1194,7 +1206,7 @@ int compare_short(Rig& rig, const std::vector<int>& lens) {
             return std::move(v[0]);
         };
         const auto ref = vision("0");
-        CHECK_TRUE(prompt_diffs(ref, vision("3"), 400).empty(), "short: vision class changed");
+        CHECK_TRUE(prompt_diffs(ref, vision("7"), 400).empty(), "short: vision class changed");
     }
     if (old) setenv(name, saved.c_str(), 1);
     else unsetenv(name);

@@ -3800,8 +3800,16 @@ bool Ds41Tp4Runtime::prewarm_prefill_cluster_agreed(std::string* error) {
     using Plan = std::array<uint8_t, prefill_cqsp64::kDecCqsp64EndLayer + 1>;
     Plan plan{};
     plan.back() = enc | (dec << 1) | (phys << 2) | (sp << 3) | (all_chunks << 4);
-    // The high bits offer the parts of DS41_SHORT_PREFILL. Only parts that every rank offers are used.
+    // The three high bits offer the parts of DS41_SHORT_PREFILL. Only parts that every rank offers are used.
     int mask = sp ? cyclic4_ced::short_mask(W) : 0;
+    if (mask & cyclic4_ced::kBlockExperts) {
+        bool ready = p24d_smem_ok_ && d_p16a_work_items_ && d_p16a_num_work_ && d_moe_sparse_ei_ &&
+                     env_prefill_moe_hybrid_w1w3() && ds41::p37b::ced_sized_w1w3() &&
+                     prefill_moe_tma::env_moe_tma_w1w3_mode() && prefill_w1w3_p24d::env_w1w3_p24d_mode();
+        for (int l = cfg_.start_layer; ready && l < cfg_.end_layer; ++l)
+            ready = weights_->has_layer(l) && weights_->layer(l).experts.tma_w1w3_valid;
+        if (!ready) mask &= ~cyclic4_ced::kBlockExperts;
+    }
     plan.back() |= mask << 5;
     for (int l = 0; l < prefill_cqsp64::kDecCqsp64EndLayer; ++l) {
         const auto& lw = rt.weights_->layer(l);
@@ -3861,7 +3869,8 @@ bool Ds41Tp4Runtime::prewarm_prefill_cluster_agreed(std::string* error) {
         return fail("CQSP-64 startup stream or transport fault");
     short_prefill_mask_ = mask;
     if (const char* v = std::getenv("DS41_SHORT_PREFILL"); v && *v && weights_->rank() == 0) {
-        std::fprintf(stderr, "[ds41_tp4] DS41_SHORT_PREFILL=%s: parts in use %d (1 split from %d rows, 2 decoder attention)\n", v, mask, force_prefill_fast::kSp256MinRows);
+        std::fprintf(stderr, "[ds41_tp4] DS41_SHORT_PREFILL=%s: parts in use %d (1 split from %d rows, 2 decoder attention, "
+                     "4 experts)\n", v, mask, force_prefill_fast::kSp256MinRows);
     }
     return true;
 }

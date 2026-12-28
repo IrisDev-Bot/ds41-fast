@@ -1200,8 +1200,10 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             (void)rt->drain_tp2_pf_prestream();
         }
     } one_w2_guard{one_w2 ? this : nullptr};
+    const bool block_experts = (short_prefill_ & cyclic4_ced::kBlockExperts) &&
+        sp_active && !sp_cyclic4 && M >= ds41::prefix_resume::kSpMinRows && !env_prefill_w2_l2pin();
     const bool use_ced_w2_p24b =
-        sp_cyclic4 && direct_mr_plan.valid && direct_mr_plan.c4_trim_off >= 0 &&
+        direct_mr_plan.valid && (block_experts || (sp_cyclic4 && direct_mr_plan.c4_trim_off >= 0)) &&
         ds41::ced_w2_p24b::should_use_ced_w2_direct_mr_p24b(
             M, H, I_rank, direct_mr_plan.band_cols, cfg_.max_batch_tokens,
             ds41::ced_w2_p24b::env_ced_w2_p24b(),
@@ -2308,8 +2310,8 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             // The waves have done it.
         } else if (use_p16h_hybrid_a4) {
             namespace p24d = ds41::prefill_w1w3_p24d;
-            const bool ced = (sp_cyclic4 || force_prefill_kernels) &&
-                layer_id >= kNumEncoderLayers && layer_id < kNumLayers && M > 128;
+            const bool ced = (block_experts && use_ced_w2_p24b) || ((sp_cyclic4 || force_prefill_kernels) &&
+                layer_id >= kNumEncoderLayers && layer_id < kNumLayers && M > 128);
             const int cutoff = ced || hybrid_768 ? ds41::ced_w2_p24b::env_ced_w1w3_p24b_sparse_m() : 16;
             const int mapped = ds41::p37b::p13_rows(cutoff);
             // tile_moe_ready_ has checked the terms of `sized` for hybrid_768.
@@ -2320,6 +2322,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                     reinterpret_cast<uintptr_t>(d_act_fp8_), reinterpret_cast<uintptr_t>(d_act_scale_),
                     d_p16a_work_items_ && d_p16a_num_work_, p16a_work_cap_));
             if (sized) {
+                if (block_experts && use_ced_w2_p24b) ++last_prefill_diag_.block_p24d;
                 p24d::rt_p24d_build_work_96_kernel<<<1, kNumRoutedExperts, 0, stream_>>>(
                     d_expert_offs_, num_active, p24d::compute_n_tiles_192(I_rank), p16a_work_cap_, false,
                     static_cast<p24d::P24dWorkItem*>(d_p16a_work_items_), d_p16a_num_work_, true, cutoff,
@@ -2775,6 +2778,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 return false;
             }
             if (use_ced_w2_p24b) {
+                if (block_experts) ++last_prefill_diag_.block_p24b;
                 rt_moe_build_tiles_seq_kernel<<<1, kNumRoutedExperts, 0, stream_>>>(
                     d_expert_offs_, d_num_active_,
                     ds41::ced_w2_p24b::task_rows(M, pair_m32, persist_m32), 4096,
