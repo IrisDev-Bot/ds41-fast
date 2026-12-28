@@ -3221,8 +3221,10 @@ fn driver_loop(
     let mut trace: Option<C1Trace> = None;
     let mut last_metrics_refresh = Instant::now();
     let encodes = RefCell::new(vision::EncodeQueue::default());
+    // Only with weights that stay in memory: a submit that cannot read them again would stop the engine, a job fails alone.
     let vision_step = std::env::var("DS41_VISION_STEP").as_deref() == Ok("1")
-        && engine.supports_vision_async() && !vision_cache::global().verify();
+        && engine.supports_vision_async() && engine.info().vision_weights_zero_copy == 1
+        && !vision_cache::global().verify();
     let waiting = RefCell::new(waiting);
     let mut room = false; // a place got free since the waiting list was last served
     // Split terminal fault publication from potentially blocking native cleanup so `/health`
@@ -3575,11 +3577,11 @@ fn driver_loop(
         let mut submit_terminal_cleanup: Option<(Vec<u64>, Vec<u64>)> = None;
         // Those in the waiting list go first, but not before a scoring that waits for the engine to drain.
         waiting.borrow_mut().sweep();
-        // A ready request alone, or just one new picture in this turn, can skip the round trip
+        // A request that is alone, with one new picture or with all of them ready, can skip the round trip
         // through the job queue. A paused job owns the encoder until service releases it.
-        let direct = vision_step && encodes.borrow().is_empty() && waiting.borrow().is_empty() && {
+        let direct = vision_step && solo && encodes.borrow().is_empty() && waiting.borrow().is_empty() && {
             let mut fresh = pending_submits.iter().flat_map(|j| &j.images).filter(|i| i.features.is_none());
-            fresh.clone().nth(1).is_none() || (solo && fresh.all(|i| !i.patches_f32.is_empty()))
+            fresh.clone().nth(1).is_none() || fresh.all(|i| !i.patches_f32.is_empty())
         };
         loop {
             let serve_list = room && !scoring_waiting_for_drain && !waiting.borrow().is_empty();
@@ -12933,30 +12935,34 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         assert!(cached_rows(pair[0]).as_ref() == Some(&expected[0]));
         cache.forget_all();
         engine.mock_steps(1);
-        let text = driver.submit(&short_req(11, 9), vec![0, 11]).unwrap();
+        let text = driver.submit(&short_req(11, 10), vec![0, 11]).unwrap();
         assert_eq!(text.recv_timeout(LONG).unwrap().unwrap().len(), 1);
-        let single = pictures(12, &["step-one"]).unwrap();
-        assert!(cached_rows("step-one").is_some());
         std::thread::scope(|s| {
+            // Beside a running answer even one picture is a job, so it meets the planted failure.
+            let single = s.spawn(|| pictures(12, &["step-one"]));
+            wait_for("job of the single picture queued", || engine.vision_poll(1, &mut []).is_ok());
+            engine.mock_steps(1);
+            assert_eq!(single.join().unwrap().unwrap_err(), ffi::DS41_ERR_INTERNAL);
+            assert!(cached_rows("step-one").is_none());
             let failed = s.spawn(|| pictures(13, &pair));
-            wait_for("first job queued", || engine.vision_poll(1, &mut []).is_ok());
+            wait_for("first job queued", || engine.vision_poll(2, &mut []).is_ok());
             engine.mock_steps(1);
             assert_eq!(failed.join().unwrap().unwrap_err(), ffi::DS41_ERR_INTERNAL);
             assert!(pair.iter().all(|tag| cached_rows(tag).is_none()));
             engine.mock_vision_async(&ffi::MockVision { unit_us: 200_000, ..Default::default() });
             let burst = s.spawn(|| pictures(14, &pair));
-            let units = || engine.vision_poll(2, &mut []).map(|st| st.units_done);
+            let units = || engine.vision_poll(3, &mut []).map(|st| st.units_done);
             wait_for("second job queued", || units() == Ok(0));
             engine.mock_steps(1);
             wait_for("paused job", || units() == Ok(1));
             let beside = s.spawn(|| pictures(15, &["step-c"]));
-            wait_for("single waits for the workspace", || engine.vision_poll(3, &mut []).is_ok());
+            wait_for("single waits for the workspace", || engine.vision_poll(4, &mut []).is_ok());
             engine.mock_steps(6);
-            assert_eq!(read_all(&text).unwrap(), 8);
+            assert_eq!(read_all(&text).unwrap(), 9);
             assert_eq!(units(), Ok(7));
             assert!(cached_rows(pair[0]).is_none());
             engine.mock_steps(u32::MAX);
-            for rx in [single, burst.join().unwrap().unwrap(), beside.join().unwrap().unwrap()] {
+            for rx in [burst.join().unwrap().unwrap(), beside.join().unwrap().unwrap()] {
                 assert_eq!(read_all(&rx).unwrap(), 3);
             }
         });
