@@ -365,6 +365,7 @@ struct Tp2NvmeProxyConfig {
     uint32_t history_max                 = 0u;      // Most of them planned from the served requests, 0 = only doorbell hints
     bool     lookahead_whole             = false;   // Read W2 ahead too, once W13 of every guess is on its way
     bool     lookahead_tail              = false;   // Start behind the last W2 bytes of a demand read, not after them
+    bool     count_named                 = false;   // DS41_OFFLOAD_ROUTER_PRED_MIX with a profile: how many misses the plan had named
     bool     enable_role_major_pipeline  = true;    // Stage B W2: two-phase W13 (6 MiB) -> W2 (3 MiB) early wakeup
     uint64_t spin_budget_ns              = 2000000ULL; // 2 ms hot spin before short sleep
     uint32_t idle_sleep_us               = 50u;
@@ -379,7 +380,7 @@ struct Tp2NvmeProxyStats {
     uint64_t w13_early_wakeups      = 0ULL;
     uint64_t total_lookups          = 0ULL;
     uint64_t total_cold_misses      = 0ULL;
-    uint64_t next_named             = 0ULL; // profile only: misses in the preceding plan for this layer
+    uint64_t next_named             = 0ULL; // count_named only: misses in the preceding plan for this layer
     uint64_t history_named          = 0ULL; // of total_cold_misses: the guess from past requests named them, whether it was read or not
     uint64_t total_cold_experts_read = 0ULL;
     uint64_t total_cold_bytes_read  = 0ULL;
@@ -1702,7 +1703,7 @@ private:
 
         // The guesses end here. Chunks that are still in flight stay in the background; nothing below waits for one
         // unless this request uses its bytes.
-        const uint32_t jobs = la_count_;
+        const uint32_t jobs = cfg_.count_named ? la_count_ : 0u;
         la_count_ = 0u;
         if (lookahead_enabled_ && !is_faulted()) (void)collect_lookahead_locked(/*wait=*/false);
 
@@ -1744,7 +1745,7 @@ private:
         ++stats_.requests_handled;
         stats_.total_lookups     += (res.hot_eids.size() + res.cold_eids.size());
         stats_.total_cold_misses += res.cold_eids.size();
-        if (profile_nvme_ && jobs != 0u) {
+        if (jobs != 0u) {
             for (uint16_t eid : res.cold_eids) {
                 // One name even when W13 and W2 have separate jobs. Count it before any new plan replaces this one.
                 stats_.next_named += std::any_of(la_jobs_.begin(), la_jobs_.begin() + jobs, [&](const LookaheadJob& j) {
@@ -2235,7 +2236,7 @@ private:
                      "cold_exp=%llu cold_mib=%.1f nvme_wait_ms=%.2f eff_gbps=%.2f "
                      "avg_w13_ms=%.3f role_major=%llu prob_hits=%llu "
                      "ahead_exp=%llu ahead_mib=%.1f ahead_hit_mib=%.1f "
-                     "ahead_w2_mib=%.1f ahead_far=%llu far_hits=%llu gap_ms=%.1f gap_idle_ms=%.1f step_gap_ms=%.1f next_named=%llu misses=%llu\n",
+                     "ahead_w2_mib=%.1f ahead_far=%llu far_hits=%llu gap_ms=%.1f gap_idle_ms=%.1f step_gap_ms=%.1f\n",
                      cfg_.rank, cfg_.pin_cpu,
                      static_cast<unsigned long long>(stats_.requests_handled),
                      static_cast<unsigned long long>(stats_.lru_only_requests),
@@ -2250,9 +2251,11 @@ private:
                      static_cast<unsigned long long>(stats_.lookahead_far_issued),
                      static_cast<unsigned long long>(stats_.probation_far_hits),
                      static_cast<double>(stats_.gap_ns) / 1e6, static_cast<double>(stats_.gap_idle_ns) / 1e6,
-                     static_cast<double>(stats_.step_gap_ns) / 1e6,
-                     static_cast<unsigned long long>(stats_.next_named),
-                     static_cast<unsigned long long>(stats_.total_cold_misses));
+                     static_cast<double>(stats_.step_gap_ns) / 1e6);
+        if (cfg_.count_named) {
+            std::fprintf(out, "[ds41_tp2] rank=%u guesses for the next layer named %llu of %llu misses\n", cfg_.rank,
+                         static_cast<unsigned long long>(stats_.next_named), static_cast<unsigned long long>(stats_.total_cold_misses));
+        }
         if (backing_.cells != nullptr) {
             std::fprintf(out, "[ds41_tp2] rank=%u rotating slots: %llu experts stayed where they were read, for %llu of them another one moved, %llu of these were left for behind the read\n",
                          cfg_.rank, static_cast<unsigned long long>(stats_.turned_in_place + stats_.turned_with_move),
