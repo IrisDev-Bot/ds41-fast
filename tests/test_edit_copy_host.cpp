@@ -457,8 +457,8 @@ static void test_out_of_memory() {
     CHECK(ds41::edit_copy::take(d, 11, ids) && ids.size() == 11 && ids[0] == 100 && ids[10] == 110, "the tokens of a copy");
     std::ifstream api("src/engine/14_c_api.cuh"), step("src/engine/12_step_tp4.cuh");
     const std::string c_api((std::istreambuf_iterator<char>(api)), {}), s12((std::istreambuf_iterator<char>(step)), {});
-    CHECK(c_api.find("engine->tokenizer = *tokenizer;\n        const uint8_t* text = nullptr;") != std::string::npos &&
-          c_api.find("(void)tokenizer->token_text(tokenizer->ctx, 0, &text);") != std::string::npos, "the texts exist before the first answer");
+    const size_t texts = c_api.find("(void)tokenizer->token_text(tokenizer->ctx, 0, &text);");
+    CHECK(texts != std::string::npos && c_api.find("engine->tokenizer = *tokenizer;", texts) != std::string::npos, "the texts exist before the tokenizer is used");
     CHECK(s12.find("ds41::edit_copy::take(draft, k, sds.copy_tokens)") != std::string::npos &&
           s12.find("ds41::edit_copy::take(draft, n, sds.sam_chain_tokens)") != std::string::npos &&
           s12.find("assign(draft.token") == std::string::npos, "the step takes the tokens of a copy with take()");

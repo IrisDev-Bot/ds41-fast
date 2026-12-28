@@ -5508,9 +5508,9 @@ ds41_status_t ds41_engine_set_tokenizer(ds41_engine_t* engine, const ds41_tokeni
     if (!engine || !tokenizer || !tokenizer->token_text || !tokenizer->encode) return DS41_ERR_INVALID_ARG;
     try {
         std::lock_guard<std::mutex> lk(engine->mu);
-        engine->tokenizer = *tokenizer;
         const uint8_t* text = nullptr; // the first call builds the table of the texts: now, not in the middle of an answer
         if (engine->edit_copy_cfg.max_k > 0) (void)tokenizer->token_text(tokenizer->ctx, 0, &text);
+        engine->tokenizer = *tokenizer; // only if that worked
         return DS41_OK;
     } catch (...) {
         return DS41_ERR_INTERNAL;

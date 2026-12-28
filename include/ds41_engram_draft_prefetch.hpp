@@ -29,9 +29,20 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <vector>
 
 namespace ds41::engram_dpf {
+
+// Reads for drafts are only a head start. Without memory for them both layers stop, and the step reads what is missing.
+template <class Work>
+inline void run_draft_prefetch(std::atomic<bool>& stop, Work&& work) {
+    try {
+        work();
+    } catch (const std::bad_alloc&) {
+        stop.store(true, std::memory_order_release);
+    }
+}
 
 inline constexpr int    kMaxDraftBatch     = 32;
 inline constexpr int    kMaxDraftDepth     = 16;
