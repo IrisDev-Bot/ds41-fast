@@ -512,9 +512,10 @@ struct Tails {
                 finished_ids.clear();
                 for (size_t j = 0; j < produced.size(); ++j) {
                     const bool copy = static_cast<int>(j) < right && static_cast<int>(j) >= kept[i];
+                    CHECK(produced[j].request_id == sds.req_id, "a token of chat %d goes to chat %d", static_cast<int>(sds.req_id), static_cast<int>(produced[j].request_id));
                     CHECK(produced[j].token_id == r.truth[static_cast<size_t>(before) + j], "token %zu", j);
                     CHECK(produced[j].from_sam == copy, "token %zu of %d from the drafter: marked %d", j, kept[i], produced[j].from_sam);
-                    out[static_cast<size_t>(sds.req_id)].push_back(produced[j].token_id);
+                    out.at(static_cast<size_t>(produced[j].request_id)).push_back(produced[j].token_id);
                     copied += copy;
                 }
                 partly += right > kept[i] && right < sds.k_slot;
