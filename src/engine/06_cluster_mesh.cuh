@@ -939,9 +939,14 @@ public:
     void note_collective_sync() noexcept {
         // Every synchronous 4-rank collective proves all workers have already consumed
         // every prior RDMA and TCP control command in strict FIFO order.
+        note_commands_read();
+        ctrl_synced_epoch_ = ctrl_broadcast_epoch_;
+    }
+    // All workers have read the commands so far, but may still work on the last one or owe an answer: only the room in the
+    // control channel is free again. has_unsynced_broadcast() stays true, so a failed submit still ends the session.
+    void note_commands_read() noexcept {
         unacked_rdma_ctrl_ = 0u;
         tcp_barrier_needed_ = false;
-        ctrl_synced_epoch_ = ctrl_broadcast_epoch_;
     }
     void poison_and_abort_ctrl() noexcept {
         poisoned_ = true;
@@ -3755,6 +3760,7 @@ public:
     const std::vector<uint16_t>& last_worker_vis_encode_patches() const noexcept { return worker_vis_encode_patches_bf16_; }
     const std::vector<ds41::vision_dp::WireVisionEncodeHeader>& last_worker_vis_dp_batch() const noexcept { return worker_vis_dp_batch_; }
     void release_worker_vis_encode_patches() noexcept { std::vector<uint16_t>().swap(worker_vis_encode_patches_bf16_); }
+    bool last_worker_cmd_tcp() const noexcept { return last_cmd_tcp_; }
     uint32_t last_worker_fwd_vis_seq() const noexcept { return worker_fwd_vis_seq_; }
     WirePrefillSlice last_worker_prefill_slice() const noexcept { return worker_prefill_slice_; }
     WirePaired32k last_worker_paired_32k() const noexcept { return worker_paired_32k_; }
@@ -4699,6 +4705,7 @@ public:
 
         auto consume_rdma_pkt = [&](const uint8_t* pkt, size_t pkt_len) -> WorkerPollStatus {
             ctrl_spin_active_ = true;
+            last_cmd_tcp_ = false;
             if (roce_prefill_ctrl_ && ds41::prefill_ctrl::is_burst_frame(pkt, pkt_len)) {
                 const auto burst_dl = std::chrono::steady_clock::now() +
                     std::chrono::milliseconds(ds41::prefill_ctrl::kBurstTimeoutMs);
@@ -4834,6 +4841,7 @@ public:
                     }
                     continue;
                 }
+                last_cmd_tcp_ = true;
                 return parse_ctrl_cmd_body(
                     hdr, reader, out_slot_id, out_spec_k, out_slots, out_tokens, out_positions,
                     out_sample_params, out_trunc_items, out_has_sp, out_fwd_flags, out_prompt_total_len,
@@ -10784,6 +10792,7 @@ private:
     uint32_t rdma_tx_seq_ = 0u;
     uint32_t unacked_rdma_ctrl_ = 0u;
     bool tcp_barrier_needed_ = false;
+    bool last_cmd_tcp_ = false; // worker: how its last command came
     bool roce_prefill_ctrl_ = false;         // DS41_ROCE_PREFILL_CTRL, same on all ranks (startup agreement)
     bool roce_prefill_burst_logged_ = false;
     std::vector<uint8_t> tx_burst_frame_;    // rank 0: the frame being sent

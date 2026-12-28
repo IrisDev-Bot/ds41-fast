@@ -2468,14 +2468,17 @@ inline bool late_command_vote_locked(ds41_engine_t* engine, bool tcp_picture = f
                                                  : ds41::vision_roce::kVisionStagedForwardDeadlineMs);
     const bool ok = engine->tp4_runtime.vote_all_ranks(true, &all, /*work_queued=*/true) && all;
     engine->cluster.set_host_wait_ms(0);
+    const auto waited = static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count());
     if (!ok) {
-        std::fprintf(stderr, "[ds41_engine] rank=%u: not every rank has the command of rank 0 (waited %lld ms)\n", engine->cfg.rank,
-                     static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                         std::chrono::steady_clock::now() - t0).count()));
-    } else if (engine->cfg.rank == 0) {
-        engine->cluster.note_collective_sync(); // all have read it, so the next command need not ask over TCP
+        std::fprintf(stderr, "[ds41_engine] rank=%u: not every rank has the command of rank 0 (waited %lld ms)\n", engine->cfg.rank, waited);
+        return false;
     }
-    return ok;
+    if (waited >= 1000) { // the late rank is the one without this line
+        std::fprintf(stderr, "[ds41_engine] rank=%u: waited %lld ms until every rank had the command of rank 0\n", engine->cfg.rank, waited);
+    }
+    if (engine->cfg.rank == 0) engine->cluster.note_commands_read(); // not a finished command: a shared encode still owes its replies
+    return true;
 }
 
 // Every rank, behind its own part of an eviction with a tx_id: the GPU has finished the reset, then all ranks vote on the ring
