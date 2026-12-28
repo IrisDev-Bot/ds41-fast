@@ -387,6 +387,7 @@ bool Ds41Tp4Runtime::tp2_launch_wave(const Tp2PrefillChunk& c, int s, int ei_beg
     w.inter_fp8   = back(d_moe_act_fp8_, skip);
     w.inter_scale = back(d_moe_act_sc_, skip / 32u);
     w.joined      = c.joined;
+    w.block_w2    = tma::use_block_w2(tp1_block_w2_, c.joined != nullptr, c.M);
     w.band        = d_moe_out_band_;
     w.ticket      = d_tp2_pf_ticket_ + tp2_ticket_words(c.first_row);
     w.w2_ctr      = ctrs;
@@ -783,6 +784,7 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
     if (tp2_wave_trace_) {
         std::string& t = tp2_wave_trace_->text;
         t += "{\"k\":\"X\",\"L\":" + std::to_string(layer) + ",\"M\":" + std::to_string(rows) +
+             (ds41::tp2_prefill_tma::use_block_w2(tp1_block_w2_, joined, rows) ? ",\"block_w2\":1" : "") +
              ",\"new_chat\":" + (tp2_seeds_from(rows) && tp2_new_chat_.active() ? "1" : "0") + ",\"res\":\"";
         for (int e = 0; e < kNumRoutedExperts; ++e) t += resident[static_cast<size_t>(e)] ? '1' : '0';
         t += "\",\"pairs\":[";
@@ -1118,6 +1120,13 @@ bool Ds41Tp4Runtime::init_tp2_join() {
         cudaMalloc(reinterpret_cast<void**>(&d_tp2_join_expert_rows_), pairs * sizeof(int32_t)) == cudaSuccess &&
         cudaMalloc(reinterpret_cast<void**>(&d_tp2_join_pair_rw_), pairs * sizeof(float)) == cudaSuccess &&
         cudaMalloc(reinterpret_cast<void**>(&d_tp2_join_pair_slot_), pairs) == cudaSuccess) {
+        const char* block = std::getenv("DS41_TP1_BLOCK_W2");
+        tp1_block_w2_ = ds41::tp2_prefill_tma::parse_block_w2(block, weights_->world_size(), tp2_w2_one_fence_);
+        if (tp1_block_w2_) {
+            tp1_block_w2_ = init_tp1_block_w2() == cudaSuccess;
+            if (!tp1_block_w2_) (void)cudaGetLastError();
+            std::fprintf(stderr, "[ds41_tp2] DS41_TP1_BLOCK_W2 active=%d\n", int(tp1_block_w2_));
+        }
         return true;
     }
     (void)cudaGetLastError();

@@ -192,6 +192,13 @@ inline bool parse_join(const char* raw, int world_size) noexcept {
 }
 inline bool join_from_env(int world_size) noexcept { return parse_join(std::getenv("DS41_PREFILL_JOIN_CHUNKS"), world_size); }
 
+inline bool parse_block_w2(const char* raw, int world_size, bool one_fence) noexcept {
+    return world_size == 1 && one_fence && raw && std::strcmp(raw, "1") == 0;
+}
+inline bool use_block_w2(bool enabled, bool joined, int rows) noexcept {
+    return enabled && joined && rows >= 2 * kJoinRows;
+}
+
 // A copy to device memory costs an expert about as much as reading its weights twice, so it pays from the third tile of
 // W1/W3 on: with 192 rows a copied expert took 5 % longer, with 256 rows 8 % less, with 1,024 rows 54 % less
 // (tests/bench_tp1_super_csr_gpu.cu).

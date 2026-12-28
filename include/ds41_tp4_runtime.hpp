@@ -6240,6 +6240,7 @@ private:
 
     // DS41_PREFILL_JOIN_CHUNKS: one CSR over all chunks of a sweep
     bool             tp2_join_on_       = false;
+    bool             tp1_block_w2_      = false;
     Tp2PrefillChunk  tp2_join_{};                 // its tables
     ds41::tp2_prefill_tma::JoinedRows tp2_join_rows_{};
     int32_t*         h_tp2_join_tab_    = nullptr; // pinned: active experts, offsets, then JoinFirst
