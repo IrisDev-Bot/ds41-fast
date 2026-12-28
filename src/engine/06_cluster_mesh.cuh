@@ -2489,6 +2489,16 @@ public:
                                      /*allow_burst=*/true);
     }
 
+    // How long a worker waits for the rest of a burst that begins with `cmd`: as long as rank 0 may take to send it. A command of
+    // broadcast_late_ctrl_packet() gets the time of its caller, because the vote behind it waits for a late rank, too.
+    static int64_t burst_limit_ms(const StepCmdHeader& cmd) noexcept {
+        if (cmd.op == CMD_VISION_CHUNK || cmd.op == CMD_VISION_ENCODE ||
+            (cmd.op == CMD_FORWARD && (cmd.flags & kFwdFlagHasVisionChunk) != 0u)) {
+            return ds41::vision_roce::kVisionStagedForwardDeadlineMs;
+        }
+        return cmd.op == CMD_PROMPT_LOGPROBS ? ds41::kv_vmm::kDefaultTxTimeoutMs : ds41::prefill_ctrl::kBurstTimeoutMs;
+    }
+
     // One message in one control slot to every worker. Returns once all sends have completed, so `msg` can be
     // reused. `cmd` is the command it belongs to, for the log: `msg` itself or, in a burst, the whole command.
     bool send_rdma_ctrl_message(
@@ -2559,8 +2569,7 @@ public:
         const std::chrono::steady_clock::time_point* deadline
     ) {
         const auto t0 = std::chrono::steady_clock::now();
-        auto burst_dl = t0 + std::chrono::milliseconds(ds41::prefill_ctrl::kBurstTimeoutMs);
-        if (deadline && *deadline < burst_dl) burst_dl = *deadline;
+        const auto burst_dl = deadline ? *deadline : t0 + std::chrono::milliseconds(ds41::prefill_ctrl::kBurstTimeoutMs);
         if (!ds41::prefill_ctrl::send_burst(
                 cmd, len, rdma_ctrl_max_payload(), rdma_tx_seq_, tx_burst_frame_,
                 [&](const void* frame, size_t frame_len) {
@@ -4715,8 +4724,11 @@ public:
             ctrl_spin_active_ = true;
             last_cmd_tcp_ = false;
             if (roce_prefill_ctrl_ && ds41::prefill_ctrl::is_burst_frame(pkt, pkt_len)) {
-                const auto burst_dl = std::chrono::steady_clock::now() +
-                    std::chrono::milliseconds(ds41::prefill_ctrl::kBurstTimeoutMs);
+                StepCmdHeader cmd{}; // the first frame begins with it
+                if (pkt_len >= sizeof(ds41::prefill_ctrl::BurstFrameHdr) + sizeof(cmd)) {
+                    std::memcpy(&cmd, pkt + sizeof(ds41::prefill_ctrl::BurstFrameHdr), sizeof(cmd));
+                }
+                const auto burst_dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(burst_limit_ms(cmd));
                 if (!ds41::prefill_ctrl::recv_burst(
                         rx_burst_, rdma_ctrl_sync_.rdma_rx_seq, pkt, pkt_len, rdma_ctrl_max_payload(),
                         poll_rdma_ctrl, rdma_msg_consumed,
