@@ -4472,6 +4472,20 @@ static __global__ void ds41_ring_reduce_rs_f32_to_bf16_kernel(
     }
 }
 
+// Where the direct reduce stores row `row` of a strided output. The first type is the default and keeps the machine code of
+// its kernels: it is empty and comes last.
+struct RingRowsInOrder {
+    __device__ __forceinline__ static int cols(int band_cols) { return band_cols; }
+    __device__ __forceinline__ uint64_t operator()(uint64_t row) const { return row; }
+};
+// DS41_PREFILL_W2_GROUP. Its bands have one width: a division by a constant pays for the table.
+struct RingRowsFromTable {
+    static constexpr int kBandCols = 512;
+    const int32_t* to;
+    __device__ __forceinline__ static int cols(int) { return kBandCols; }
+    __device__ __forceinline__ uint64_t operator()(uint64_t row) const { return static_cast<uint64_t>(__ldg(to + row)); }
+};
+
 // Direct-MR Prefill RS Reduce + Stitch-Free RNE BF16 Pack kernel!
 //   - Reads own quarter directly from compact `d_local_q_f32[0..q_elems)` (1/4 size!)
 //     and 3 remote quarters from `ds->rx_buf[sidx][0..2]` via `__ldcv`.
@@ -4479,7 +4493,7 @@ static __global__ void ds41_ring_reduce_rs_f32_to_bf16_kernel(
 //   - Supports BOTH contiguous output (`dst_row_stride == 0`) AND direct stitch-free
 //     strided output (`dst_row_stride > 0`, with optional Split-AB `d_out_bf16_b` at
 //     `row >= split_ma_sp`), completely eliminating `rt_sp_stitch_nbands_bf16_kernel`!
-template <int W = 4>
+template <int W = 4, class Rows = RingRowsInOrder>
 __device__ __forceinline__ void ds41_ring_reduce_rs_f32_to_bf16_direct_body(
     const float* __restrict__ r0,
     const float* __restrict__ r1,
@@ -4491,7 +4505,8 @@ __device__ __forceinline__ void ds41_ring_reduce_rs_f32_to_bf16_direct_body(
     int dst_row_stride,
     int band_cols,
     int band_col_base,
-    int split_ma_sp
+    int split_ma_sp,
+    Rows to_row
 ) {
     const uint64_t tid    = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
@@ -4530,7 +4545,7 @@ __device__ __forceinline__ void ds41_ring_reduce_rs_f32_to_bf16_direct_body(
                 d2[i] = pack;
             }
         } else {
-            const uint64_t band_v4 = static_cast<uint64_t>(band_cols >> 2);
+            const uint64_t band_v4 = static_cast<uint64_t>(Rows::cols(band_cols) >> 2);
             const uint64_t row_v4  = static_cast<uint64_t>(dst_row_stride >> 2);
             const uint64_t base_v4 = static_cast<uint64_t>(band_col_base >> 2);
             uint2* __restrict__ d2_a = reinterpret_cast<uint2*>(d_out_bf16);
@@ -4555,7 +4570,7 @@ __device__ __forceinline__ void ds41_ring_reduce_rs_f32_to_bf16_direct_body(
                     const uint64_t rb = row - static_cast<uint64_t>(split_ma_sp);
                     d2_b[rb * row_v4 + base_v4 + col] = pack;
                 } else {
-                    d2_a[row * row_v4 + base_v4 + col] = pack;
+                    d2_a[to_row(row) * row_v4 + base_v4 + col] = pack;
                 }
             }
         }
@@ -4576,14 +4591,14 @@ __device__ __forceinline__ void ds41_ring_reduce_rs_f32_to_bf16_direct_body(
                     const uint64_t rb = row - static_cast<uint64_t>(split_ma_sp);
                     d_out_bf16_b[rb * static_cast<uint64_t>(dst_row_stride) + static_cast<uint64_t>(band_col_base) + col] = bv;
                 } else {
-                    d_out_bf16[row * static_cast<uint64_t>(dst_row_stride) + static_cast<uint64_t>(band_col_base) + col] = bv;
+                    d_out_bf16[to_row(row) * static_cast<uint64_t>(dst_row_stride) + static_cast<uint64_t>(band_col_base) + col] = bv;
                 }
             }
         }
     }
 }
 
-template <int W = 4>
+template <int W = 4, class Rows = RingRowsInOrder>
 static __global__ void ds41_ring_reduce_rs_f32_to_bf16_direct_kernel(
     GpuDirectRingControl* __restrict__ ctrl,
     const float* __restrict__ d_local_q_f32,
@@ -4595,7 +4610,8 @@ static __global__ void ds41_ring_reduce_rs_f32_to_bf16_direct_kernel(
     int band_col_base,
     int split_ma_sp,
     uint64_t seq_lag = 0ull,
-    const GpuRingDevState* __restrict__ ds = nullptr
+    const GpuRingDevState* __restrict__ ds = nullptr,
+    Rows to_row = Rows{}
 ) {
     int self_rank = 0;
     const float* r[4];
@@ -4629,13 +4645,13 @@ static __global__ void ds41_ring_reduce_rs_f32_to_bf16_direct_kernel(
 
     ds41_ring_reduce_rs_f32_to_bf16_direct_body<W>(
         r[0], r[1], r[2], r[3],
-        d_out_bf16, d_out_bf16_b, q_elems, dst_row_stride, band_cols, band_col_base, split_ma_sp);
+        d_out_bf16, d_out_bf16_b, q_elems, dst_row_stride, band_cols, band_col_base, split_ma_sp, to_row);
 }
 
 // FlashOverlap Decoupled W2 TX per-band reduce kernel: isolated from the legacy
 // coupled kernel above (zero OFF-path branch/parameter impact) while sharing the
 // exact same 0-ULP canonical reduction body!
-template <int W = 4>
+template <int W = 4, class Rows = RingRowsInOrder>
 static __global__ void ds41_ring_reduce_rs_f32_to_bf16_direct_band_kernel(
     const float* __restrict__ d_local_q_f32,
     __nv_bfloat16* __restrict__ d_out_bf16,
@@ -4646,7 +4662,8 @@ static __global__ void ds41_ring_reduce_rs_f32_to_bf16_direct_band_kernel(
     int band_col_base,
     int split_ma_sp,
     const GpuRingDevState* __restrict__ ds,
-    uint32_t band_slot
+    uint32_t band_slot,
+    Rows to_row = Rows{}
 ) {
     if (!ds || band_slot >= kGpuDirectRingDecoupledBandSlots) return;
     if (ds->w2_decoupled_rx_ok[band_slot] == 0u) return;
@@ -4662,7 +4679,7 @@ static __global__ void ds41_ring_reduce_rs_f32_to_bf16_direct_band_kernel(
     if constexpr (W == 4) r[ring_peer_rank(self_rank, 2)] = reinterpret_cast<const float*>(ds->rx_buf[sidx][2]);
     ds41_ring_reduce_rs_f32_to_bf16_direct_body<W>(
         r[0], r[1], r[2], r[3],
-        d_out_bf16, d_out_bf16_b, q_elems, dst_row_stride, band_cols, band_col_base, split_ma_sp);
+        d_out_bf16, d_out_bf16_b, q_elems, dst_row_stride, band_cols, band_col_base, split_ma_sp, to_row);
 }
 
 // Vectorized 128-bit `float4` `__ldcv` 4-way canonical FP32 AllReduce body (rank-ordered inputs):

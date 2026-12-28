@@ -2322,6 +2322,13 @@ struct Tp4CommHooks {
         size_t q_elems, int dst_row_stride, int band_cols, int band_col_base,
         int split_ma_sp, cudaStream_t stream, uint32_t band_slot
     )> w2_direct_mr_wait_reduce_band;
+    // DS41_PREFILL_W2_GROUP, two ranks: either of the two above, but row i of the output goes to row d_rows[i].
+    // `band_slot` < 0 is the first one, which reads `seq_lag`.
+    std::function<bool(
+        const float* d_local_q_f32, uint16_t* d_out_bf16, const int32_t* d_rows,
+        size_t q_elems, int dst_row_stride, int band_cols, int band_col_base,
+        cudaStream_t stream, uint64_t seq_lag, int band_slot
+    )> w2_direct_mr_wait_reduce_to_rows;
 
     // Fused Direct-MR Piggyback Certified 0-ULP CDFP-16 W2 Hooks (opt-in DS41_W2_DIRECT_MR_CDFP16=1).
     // Enabled ONLY when all 4 ranks agree on kClusterCapW2DirectMrCdfp16 & P16lDirectMrWorkspace is ready.
