@@ -171,14 +171,15 @@ struct ImageSpanMeta {
     uint32_t span_len   = 0u;
 };
 
-// The images of a request behind some position of its prompt. `patches`: of those that need pixels.
+// The images of a request behind some position of its prompt. `patches`: of those that need pixels. `missing`: images that came
+// with neither pixels nor rows.
 struct NewImages {
-    uint64_t images = 0u, rows = 0u, patches = 0u;
+    uint64_t images = 0u, rows = 0u, patches = 0u, missing = 0u;
     // Otherwise only a longer cached prefix helps.
     constexpr bool allowed() const noexcept { return images <= kVisionMaxNewImages && rows <= kVisionMaxTokensPerReq; }
-    // Can the request bring them at once? The HTTP server decodes 256 MiB of pixels for it, more only if it was told to.
-    constexpr bool fit_at_once() const noexcept {
-        return allowed() && patches * kVisionPatchDim * sizeof(float) <= 256ULL * 1024ULL * 1024ULL;
+    // Can the request bring them at once, with `host_mib` MiB of pixels at most (ds41_submit_opts_t)?
+    constexpr bool fit_at_once(uint32_t host_mib) const noexcept {
+        return allowed() && (missing == 0u || patches * kVisionPatchDim * sizeof(float) <= (host_mib != 0u ? uint64_t{host_mib} : 256ULL) << 20);
     }
 };
 

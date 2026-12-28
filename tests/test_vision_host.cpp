@@ -428,11 +428,19 @@ static void test_narrow_grids_caps_checkpoint_and_agreement() {
         const size_t n_imgs = (kVisionMaxTokensPerReq / s) + 1u;
         assert(kVisionMaxTokensPerReq == 26214u && n_imgs == 28u && n_imgs <= kVisionMaxImagesPerReq);
         const uint64_t patches = uint64_t(plan.n_vit_h) * plan.n_vit_w;
-        const auto fit = [](uint64_t images, uint64_t rows, uint64_t pixels) { return NewImages{images, rows, pixels}.fit_at_once(); };
+        const auto fit = [](uint64_t images, uint64_t rows, uint64_t pixels, uint32_t mib = 0u) { return NewImages{images, rows, pixels, 1u}.fit_at_once(mib); };
         assert(fit(27u, 27u * s, 0u) && !fit(28u, 28u * s, 0u));
         assert(fit(26u, 26214u, 0u) && !fit(26u, 26215u, 0u) && fit(128u, 128u * 184u, 0u) && !fit(129u, 129u * 184u, 0u));
         assert(fit(27u, 27u * s, 13u * patches) && !fit(27u, 27u * s, 14u * patches));
         assert((NewImages{27u, 27u * s, 14u * patches}.allowed()));
+        // A server that was told to take more: 27 full HD images at once with 512 MiB. The other limits stay.
+        ImageGridPlan full{};
+        assert(plan_image_grid_1214(1920u, 1080u, full) && full.span_tokens == 968u);
+        const uint64_t hd = uint64_t(full.n_vit_h) * full.n_vit_w;
+        assert(fit(13u, 13u * 968u, 13u * hd, 256u) && !fit(14u, 14u * 968u, 14u * hd, 256u) && !fit(14u, 14u * 968u, 14u * hd));
+        assert(fit(27u, 27u * 968u, 27u * hd, 512u) && !fit(27u, 27u * 968u, 27u * hd, 500u));
+        assert(!fit(28u, 28u * 968u, 0u, 1024u));
+        assert((NewImages{26u, 26u * 968u, 26u * hd, 0u}.fit_at_once(256u))); // it has them all already
         std::vector<int32_t> prompt(n_imgs * s + 16u, ds41::kImageTokenId);
         std::vector<ImageSpanMeta> spans;
         for (size_t i = 0u; i < n_imgs; ++i) {

@@ -135,7 +135,7 @@ static void test_abi_and_flag_resolution() {
     static_assert(offsetof(ds41_submit_opts_t, cache_salt_hash) == 0u, "");
     static_assert(offsetof(ds41_submit_opts_t, ignore_eos) == 8u, "");
     static_assert(offsetof(ds41_submit_opts_t, flags) == 9u, "");
-    static_assert(offsetof(ds41_submit_opts_t, reserved) == 10u, "");
+    static_assert(offsetof(ds41_submit_opts_t, vision_host_mib) == 10u, "");
     static_assert((DS41_CAP_PER_REQ_GLP & (DS41_CAP_PER_REQ_GLP - 1ULL)) == 0ULL, "power of two");
 
     // 2. resolve_request_glp: stock engine (no --glp loaded)

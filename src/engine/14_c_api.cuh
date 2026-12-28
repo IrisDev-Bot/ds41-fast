@@ -2491,9 +2491,7 @@ static ds41_status_t ds41_engine_submit_internal(
     }
     if (opts) {
         if (opts->ignore_eos > 1u) return DS41_ERR_INVALID_ARG;
-        for (size_t i = 0; i < sizeof(opts->reserved); ++i) {
-            if (opts->reserved[i] != 0u) return DS41_ERR_INVALID_ARG;
-        }
+        if (opts->vision_host_mib > 1024u) return DS41_ERR_INVALID_ARG;
     }
     const bool engine_glp_active =
         engine->glp_file.enabled && !engine->glp_file.is_noop() && engine->glp_steered_layers > 0u;
@@ -2621,10 +2619,12 @@ static ds41_status_t ds41_engine_submit_internal(
                 if (!image_needed(i, start)) continue;
                 ++n.images;
                 n.rows += im.span_len;
+                if (!im.patches_f32 && !im.features_bf16) ++n.missing;
                 if (im.patches_f32 || (!im.features_bf16 && !engine->vision_async_enabled)) n.patches += static_cast<uint64_t>(im.n_vit_h) * im.n_vit_w;
             }
             return n;
         };
+        const auto images_fit_from = [&](int32_t start) { return new_images(start).fit_at_once(opts ? opts->vision_host_mib : 0u); };
         // Watchdog-safe aggregate vision slab & live MemAvailable admission plus a check that every
         // needed image has pixel data. Runs before any slot mutation or ViT encoding, and again if
         // a planned reuse fell back to an earlier start.
@@ -2698,7 +2698,7 @@ static ds41_status_t ds41_engine_submit_internal(
                 }
                 if (avail_mib < floor_mib + need_mib) {
                     engine->vision_refused_need_mib = floor_mib + need_mib;
-                    engine->vision_refused_keep_slot = new_images(0).allowed() ? -1 : prefix_slot;
+                    engine->vision_refused_keep_slot = images_fit_from(0) ? -1 : prefix_slot;
                     std::fprintf(stderr,
                         "[ds41_engine] submit_vl rejected req=%llu: MemAvailable=%zu MiB < floor(%llu)+need(%zu) MiB\n",
                         static_cast<unsigned long long>(params->request_id),
@@ -2916,7 +2916,7 @@ static ds41_status_t ds41_engine_submit_internal(
             rq.parked_start = resume_plan.found ? resume_plan.replay_start : (park_match.found ? park_match.hit_len : 0);
             // A request that waits for another one brings all its images, in case the other one fails. If they do not fit, it
             // starts now from what is cached. If that is too little, it can come again once the other one has read them.
-            rq.may_hold = !has_vision || (new_images(0).fit_at_once() &&
+            rq.may_hold = !has_vision || (images_fit_from(0) &&
                 outstanding_vis_bytes() + needed_vis_bytes(0) <= ds41::vision::kVisionMaxOutstandingSlabBytes);
             const auto donors = live_prefix_donors_locked(engine, internal);
             const auto cap_of = [&](const pr::LiveDonor& d, int32_t common) { return image_reuse_cap(d.slot_id, common).cap; };
@@ -2924,7 +2924,7 @@ static ds41_status_t ds41_engine_submit_internal(
             if (!rq.may_hold) {
                 rq.may_hold = true;
                 const auto later = pr::choose_live_donor(rq, donors, cap_of);
-                images_fit_later = later.action == pr::InflightAction::kHold && new_images(later.plan.replay_start).fit_at_once();
+                images_fit_later = later.action == pr::InflightAction::kHold && images_fit_from(later.plan.replay_start);
             }
             if (inflight.action == pr::InflightAction::kAttach &&
                 !donor_history_matches_locked(engine, inflight.slot_id, prompt_tokens, inflight.plan.keep_len)) {
@@ -3011,7 +3011,7 @@ static ds41_status_t ds41_engine_submit_internal(
             return resume_plan.found ? resume_plan.replay_start : (park_match.found ? park_match.hit_len : 0);
         };
         if (has_vision) {
-            if (images_fit_later && !new_images(planned_start()).fit_at_once()) return DS41_ERR_OOM_FLOOR;
+            if (images_fit_later && !images_fit_from(planned_start())) return DS41_ERR_OOM_FLOOR;
             const ds41_status_t st = admit_images(
                 planned_start(), resume_plan.found ? resume_donor : (park_match.found ? park_match.slot_id : -1));
             if (st != DS41_OK) return st;
@@ -3081,7 +3081,7 @@ static ds41_status_t ds41_engine_submit_internal(
             for (;;) {
                 // The reuse fell back to less than the images allow. Give up before the cached conversation is evicted for a
                 // cold prefill that cannot start. The client can try again, but not if it lacks a place that nobody else has.
-                if (has_vision && !new_images(planned_start()).allowed()) {
+                if (has_vision && !images_fit_from(planned_start())) {
                     return no_place && engine->reqs.empty() ? admit_images(planned_start(), -1) : DS41_ERR_OOM_FLOOR;
                 }
                 const int32_t keep = current_keep_slot();
@@ -4287,9 +4287,7 @@ ds41_status_t ds41_engine_prompt_logprobs_ex(
     }
     if (opts) {
         if (opts->ignore_eos > 1u) return DS41_ERR_INVALID_ARG;
-        for (size_t i = 0; i < sizeof(opts->reserved); ++i) {
-            if (opts->reserved[i] != 0u) return DS41_ERR_INVALID_ARG;
-        }
+        if (opts->vision_host_mib > 1024u) return DS41_ERR_INVALID_ARG;
     }
     const bool engine_glp_active =
         engine->glp_file.enabled && !engine->glp_file.is_noop() && engine->glp_steered_layers > 0u;

@@ -890,10 +890,9 @@ static bool dp_worker(int fd, uint32_t rank, uint32_t world, const DpBatch& batc
 }
 
 static void test_dp_exchange_matches_single_rank() {
-    constexpr uint32_t kMost = 256u; // twice as many of these small ones have more tokens than a request may bring
     size_t exchanges = 0u;
     for (uint32_t world = 2u; world <= 4u; ++world) {
-        for (uint32_t count = 2u; count <= kMost; count = count < 16u ? count + 1u : count * 2u) {
+        for (uint32_t count = 2u; count <= kVisionMaxNewImages; count = count < 16u ? count + 1u : count * 2u) {
             const DpImages in(count);
             const dp::Plan plan{world, count};
             AckMesh m;
@@ -936,7 +935,7 @@ static void test_dp_exchange_matches_single_rank() {
             ++exchanges;
         }
     }
-    std::printf("[PASS] test_dp_exchange_matches_single_rank (%zu exchanges, 2..4 ranks x 2..%u images)\n", exchanges, kMost);
+    std::printf("[PASS] test_dp_exchange_matches_single_rank (%zu exchanges, 2..4 ranks x 2..%u images)\n", exchanges, kVisionMaxNewImages);
 }
 
 static void test_dp_exchange_failures() {
