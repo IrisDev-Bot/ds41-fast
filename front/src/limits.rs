@@ -64,7 +64,7 @@ impl Limits {
         if more == 0 || free.is_some_and(|free| more as u64 <= free) {
             return (self, None);
         }
-        let free = free.map_or("the free RAM is unknown".to_string(), |f| format!("only {} MiB are free above DS41_MIN_FREE_MIB", f >> 20));
+        let free = free.map_or("the free RAM is unknown".to_string(), |f| format!("only {} MiB are free above DS41_MIN_FREE_MIB and the work memory of two picture decoders", f >> 20));
         (
             Self { host_patch_bytes: DEFAULT_HOST_PATCH_BYTES, body_bytes: self.body_bytes.min(DEFAULT_BODY_BYTES) },
             Some(format!(
@@ -90,12 +90,12 @@ impl Limits {
     }
 }
 
-/// The RAM above the floor of the server.
+/// The RAM above the floor of the server and above what the decoders of pictures may need.
 fn free_ram() -> Option<u64> {
     if cfg!(test) {
         return Some(1 << 30);
     }
-    crate::vision_cache::mem_available().map(|a| a.saturating_sub(crate::vision_cache::min_free_bytes()))
+    crate::vision_cache::mem_available().map(|a| a.saturating_sub(crate::vision_cache::min_free_bytes() + crate::vision::DECODING_BYTES as u64))
 }
 
 /// How many JSON values a text of this size may hold.

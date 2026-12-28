@@ -32,6 +32,8 @@ pub const MAX_RAW_IMAGE_BYTES: usize = 18 * 1024 * 1024;
 pub const MAX_IMAGE_DIM: u32 = 16_384;
 pub const MAX_IMAGE_PIXELS: u64 = 32_000_000;
 const DECODE_MEM_BUDGET: usize = 192 * 1024 * 1024;
+/// What all decoders together take for a moment, whatever the format: 568 MiB. What goes above the default limits leaves them room.
+pub const DECODING_BYTES: usize = MAX_CONCURRENT_IMAGE_DECODES * (DECODE_MEM_BUDGET + 3 * MAX_IMAGE_PIXELS as usize);
 
 extern "C" {
     fn ds41_img_info(
@@ -300,7 +302,7 @@ pub fn free_ram_limit(held: usize, need: usize, max: usize) -> usize {
     if held.saturating_add(need) <= MIN_KEPT_FILE_BYTES {
         MIN_KEPT_FILE_BYTES
     } else {
-        kept_file_limit(held, crate::vision_cache::mem_available(), crate::vision_cache::min_free_bytes(), max)
+        kept_file_limit(held, crate::vision_cache::mem_available(), crate::vision_cache::min_free_bytes() + DECODING_BYTES as u64, max)
     }
 }
 
@@ -355,7 +357,7 @@ pub fn count_kept(bytes: usize) -> VisionHostReservation {
     VisionHostGuard { counter: &KEPT_FILE_BYTES, bytes }
 }
 
-/// Bytes of a PNG or JPEG whose pixels the engine may ask for later. They count until they are dropped.
+/// Bytes of a picture file whose pixels the engine may ask for later. They count until they are dropped.
 #[derive(Debug)]
 struct KeptFile {
     bytes: Vec<u8>,
@@ -1388,7 +1390,7 @@ fn pack_patches_f32(rgb: &[u8], best_w: u32, best_h: u32, n_vit_h: u32, n_vit_w:
     out
 }
 
-/// Full end-to-end preprocessing from raw PNG/JPEG bytes to `PreparedImage`.
+/// Full end-to-end preprocessing from raw PNG/JPEG/WebP bytes to `PreparedImage`.
 #[cfg(test)]
 pub fn prepare_image_from_bytes(raw: &[u8]) -> Result<PreparedImage, String> {
     prepare_image_from_bytes_with_permit(raw.to_vec(), DecodePermit::acquire_until(None, &|| false).unwrap())
