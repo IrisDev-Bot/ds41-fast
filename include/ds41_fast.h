@@ -14,7 +14,9 @@ extern "C" {
 // library of different releases refuse each other instead of running with features missing.
 // 4 (v0.20.0): up to 128 images and 26,214 image tokens per request, DS41_IMAGE_SKIPPED also if other images are missing,
 // ds41_engine_set_tokenizer, grammars without the request flag and the capability bit of v0.19.0, min_p of a request.
-#define DS41_ABI_VERSION 4u
+// 6: ds41_engine_set_request_grammar_v2, for hooks that begin later or end earlier (a budget for the thinking). Not 5: that is
+// the number of the picture repair without this function, and the two must refuse each other.
+#define DS41_ABI_VERSION 6u
 
 // Capability bits negotiated at startup
 #define DS41_CAP_LOSSLESS_0ULP     (1ULL << 0)
