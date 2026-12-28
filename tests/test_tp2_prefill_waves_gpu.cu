@@ -25,6 +25,7 @@
 //        --time-w2: 3 with the shared expert in front against 5, in milliseconds.
 //        --time-rows: a layer in the scalar and in the tensor-core kernels, in milliseconds, on captured routings.
 //        --time-hints: 5 without and with L2 hints, in milliseconds, on captured routings (width 1152, repository root).
+//        --time-block REPS: joined 32K sweep, ordinary and blocked W2 (width 2304, repository root).
 // Exit code: 0 = every byte equal, 1 = a difference or a CUDA error.
 #ifndef DS41_FIXTURE_INTER
 #define DS41_FIXTURE_INTER 1152 // 2304: the slots of one node
@@ -243,14 +244,15 @@ struct Rig {
     }
 
     // Clears what a sweep writes and plans its waves.
-    wl::AscendingEidWavePlan begin(const std::vector<Chunk*>& chunks, const std::array<bool, kE>& resident, bool alias) {
+    wl::AscendingEidWavePlan begin(const std::vector<Chunk*>& chunks, const std::array<bool, kE>& resident, bool alias,
+                                   int bank = kBank) {
         std::array<bool, kE> active{};
         for (Chunk* c : chunks) {
             for (int32_t e : c->act) active[size_t(e)] = true;
             if (alias) CHECK_CUDA(cudaMemcpyAsync(c->out.p, c->shared.p, c->out.bytes(), cudaMemcpyDeviceToDevice, nullptr));
             else c->out.fill(0x55);
         }
-        auto plan = wl::plan_ascending_eid_waves(resident, active, kBank, /*bulk=*/true);
+        auto plan = wl::plan_ascending_eid_waves(resident, active, bank, /*bulk=*/true);
         CHECK_TRUE(plan.valid, "wave plan");
         inter.fill(0x55); inter_sc.fill(0x55); ticket.fill(0);
         return plan;
@@ -331,13 +333,13 @@ struct Rig {
     // number of launches. `queued`: nothing waits for the GPU between the waves, as in the runtime. Bank slots and copy
     // slots then get new experts while earlier waves are still running. Otherwise every launch ends before the next one.
     int joined_sweep(const std::vector<Chunk*>& chunks, const std::array<bool, kE>& resident, bool alias, Form form, int cap,
-                     bool queued) {
+                     bool queued, bool block = false, std::array<double, 2>* ms = nullptr) {
         struct Tables {
             int M = 0, n_act = 0;
             std::array<int32_t, kE> active_exp{};
             std::array<int32_t, kE + 1> expert_offs{};
         };
-        const auto plan = begin(chunks, resident, alias);
+        const auto plan = begin(chunks, resident, alias, ms ? 18 : kBank);
         std::vector<Tables> of(chunks.size());
         size_t all = 0;
         for (size_t s = 0; s < chunks.size(); ++s) {
@@ -375,6 +377,10 @@ struct Rig {
         CHECK_CUDA(cudaDeviceSynchronize()); // the setup ran on the default stream
         holds.fill(-1);
         int launches = 0, copy_waves = 0;
+        if (ms) {
+            copy_marks_used = 0;
+            CHECK_CUDA(cudaEventRecord(from, compute));
+        }
         for (size_t wi = 0; wi < plan.waves.size(); ++wi) {
             const auto& wave = plan.waves[wi];
             const size_t bank = wi & 1u;
@@ -423,12 +429,24 @@ struct Rig {
                 l.work_items = items.p; l.num_work = jobs.p; l.work_cap = kCap;
                 l.inter_fp8 = inter.p - size_t(p0) * kI; l.inter_scale = inter_sc.p - size_t(p0) * kKBlks;
                 l.w2_ctr = ctr.p; l.sm_count = kSms; l.one_fence = one_fence; l.joined = &of_chunk;
-                CHECK_CUDA(ds41::runtime::launch_tp2_prefill_wave_tma(l, compute));
+                l.block_w2 = tma::use_block_w2(block, true, l.M);
+                CHECK_TRUE(l.block_w2 == block, "blocked W2 eligibility");
+                if (ms) {
+                    CHECK_CUDA(ds41::runtime::launch_tp2_wave_w1w3(l, compute));
+                    CHECK_CUDA(cudaEventRecord(copy_mark(), compute));
+                    CHECK_CUDA(ds41::runtime::launch_tp2_wave_output(l, compute));
+                    CHECK_CUDA(cudaEventRecord(copy_mark(), compute));
+                } else CHECK_CUDA(ds41::runtime::launch_tp2_prefill_wave_tma(l, compute));
                 if (!queued) CHECK_CUDA(cudaDeviceSynchronize());
                 at += n;
             }
             CHECK_CUDA(cudaEventRecord(used[bank], compute));
             overlapped += wi > 0 && cudaEventQuery(used[bank ^ 1u]) == cudaErrorNotReady;
+        }
+        if (ms) {
+            CHECK_CUDA(cudaEventRecord(this->to, compute));
+            *ms = {event_ms(from, this->to), 0.};
+            for (size_t i = 0; i < copy_marks_used; i += 2) (*ms)[1] += event_ms(copy_marks[i], copy_marks[i + 1]);
         }
         check_tickets();
         CHECK_TRUE(copy_cold == 0 || copy_waves >= 3, "the copy slots were not used by three waves");
@@ -1027,6 +1045,73 @@ void time_hints(int reps, const std::vector<int>& rows) {
     }
 }
 
+void time_block(int reps) {
+    CHECK_TRUE(kI == tma::kInterTp1 && reps > 0, "use width 2304 and positive repetitions");
+    CHECK_CUDA(ds41::runtime::init_tp1_block_w2());
+    const Slots slots(2300);
+    Rig rig(slots, tma::kJoinRows, 4 * tma::kJoinRows);
+    { // One wave, six launches, an incomplete tile and a short fourth chunk.
+        const auto full = hot_six(tma::kJoinRows, 0);
+        Chunk a(full, 1), b(full, 2), c(full, 3), d(hot_six(129, 0), 4);
+        const std::vector<Chunk*> chunks{&a, &b, &c, &d};
+        std::array<bool, kE> on{};
+        on.fill(true);
+        on[3] = false;
+        std::vector<std::vector<float>> ref;
+        for (bool block : {false, true}) {
+            CHECK_TRUE(rig.joined_sweep(chunks, on, false, Form::kRaw, 98304, true, block) == 6, "pair cap");
+            for (size_t s = 0; s < chunks.size(); ++s) {
+                if (!block) ref.push_back(chunks[s]->out.get());
+                else chunks[s]->out.compare(ref[s], "blocked W2 short tail");
+            }
+        }
+    }
+    const auto routes = load_routes("tests/w1w3_routes_32k.txt");
+    int layers[2]{};
+    double saved[2][2]{};
+    for (const auto& r : routes) {
+        const int text = r.text == "code";
+        CHECK_TRUE((text || r.text == "prose") && r.layer == layers[text], "route order");
+        ++layers[text];
+        const auto tok = realize_counts(kMaxM, r.cnt, 501324u + r.layer);
+        const auto cut = tok.begin() + tma::kJoinRows;
+        Chunk a(Tokens(tok.begin(), cut), 7000u + r.layer), b(Tokens(cut, tok.end()), 8000u + r.layer);
+        const auto on = residents(128, 5u + r.layer);
+        const auto run = [&](bool block) {
+            std::array<double, 2> ms{};
+            const int launches = rig.joined_sweep({&a, &b}, on, true, Form::kCompactFile, 98304, true, block, &ms);
+            CHECK_TRUE(launches > 2, "expected several waves");
+            return ms;
+        };
+        run(false);
+        const auto first = a.out.get(), second = b.out.get();
+        const auto compare = [&] {
+            a.out.compare(first, "joined W2 first chunk");
+            b.out.compare(second, "joined W2 second chunk");
+        };
+        run(true);
+        compare();
+        std::vector<double> delta[2];
+        for (int i = 0; i < reps; ++i) {
+            std::array<double, 2> ms[2];
+            for (int j = 0; j < 2; ++j) {
+                const int arm = j ^ ((i + r.layer) & 1);
+                ms[arm] = run(arm != 0);
+                if (i == reps - 1) compare();
+            }
+            for (int j = 0; j < 2; ++j) delta[j].push_back(ms[0][j] - ms[1][j]);
+            std::printf("block %s L%d pair %d sweep %.4f %.4f W2 %.4f %.4f ms\n", r.text.c_str(), r.layer, i,
+                        ms[0][0], ms[1][0], ms[0][1], ms[1][1]);
+        }
+        for (int j = 0; j < 2; ++j) saved[text][j] += median(delta[j]);
+    }
+    for (int i : {0, 1}) {
+        CHECK_TRUE(layers[i] == 20, "expected 20 layers");
+        std::printf("%s 32K saved over 20 layers: sweep %.3f ms, W2 %.3f ms, 0 ULP\n",
+                    i ? "code" : "prose", saved[i][0], saved[i][1]);
+    }
+}
+
 // Only a print: what the second fence costs. All waves of a chunk, W1/W3 and the copies of the test included.
 void time_fences(Rig& rig, Chunk& c) {
     double ms[2] = {1e30, 1e30};
@@ -1054,7 +1139,8 @@ int main(int argc, char** argv) {
     if (argc > 2 && std::strcmp(argv[1], "--time-hints") == 0) { hint_reps = std::atoi(argv[2]); argc -= 2; argv += 2; }
     int row_reps = 0;
     if (argc > 2 && std::strcmp(argv[1], "--time-rows") == 0) { row_reps = std::atoi(argv[2]); argc -= 2; argv += 2; }
-    if (argc > 1) {
+    const bool block = argc == 3 && std::strcmp(argv[1], "--time-block") == 0;
+    if (argc > 1 && !block) {
         rows.clear();
         for (int i = 1; i < argc; ++i) rows.push_back(std::atoi(argv[i]));
     }
@@ -1071,6 +1157,10 @@ int main(int argc, char** argv) {
     using namespace ds41::runtime;
     CHECK_CUDA(init_tp2_wave_w2(kI));
     CHECK_CUDA(init_tp2_join_kernels(kI));
+    if (block) {
+        time_block(std::atoi(argv[2]));
+        return 0;
+    }
     for (const cudaError_t e : { // the bands of banded_w2()
              cudaFuncSetAttribute((rt_prefill_moe_w2_p24a_kernel<true, true, false, false, P24aRawTx, false, false, false, kI>),
                                   cudaFuncAttributeMaxDynamicSharedMemorySize, 65536),
