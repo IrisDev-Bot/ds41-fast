@@ -698,6 +698,13 @@ void test_wiring() {
     const auto w13 = kernels.find("inline cudaError_t launch_tp2_wave_w1w3(");
     CHECK(w13 != std::string::npos && kernels.find("w2_ctr", w13) == std::string::npos);
     CHECK(has(read_text("include/ds41_prefill_w2_l2reuse.cuh"), "atomicAdd(work_ctr, 1u)"));
+    // Chunks that run one by one after all: the command of their pass did not tell the other rank about a lone request.
+    for (const char* path : {"src/runtime/28c_tp1_layer_major.cuh", "src/runtime/28d_shared_prefill.cuh"}) {
+        const std::string text = read_text(path);
+        const size_t from = text.find("const auto one_by_one = [&](const char* reason) {");
+        const size_t clear = text.find("if (weights_->world_size() > 1) tp2_alone_ = false;", from);
+        CHECK(from != std::string::npos && clear < text.find("forward_tokens(", from));
+    }
     CHECK(has(read_text("src/runtime/26d_tp2_idle_load.cuh"), "cudaMemsetAsync(ctrs + 1, 0,"));
     CHECK(has(read_text("include/ds41_tp2_split_moe.cuh"), "cudaMemsetAsync(d_pool_used, 0, sizeof(uint32_t), stream)"));
     CHECK(has(waves, "fill_wave_table(") && has(waves, "launch_tp2_prefill_wave_tma("));

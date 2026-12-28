@@ -401,5 +401,7 @@
 1 ds41_tp2_prefill_tma.hpp: kMinRowsTwoNodes = 768
 1 ds41_tp2_prefill_tma.hpp: kPipeMinRowsOneNode = 16384
 1 ds41_tp2_prefill_tma.hpp: kPipeMinRowsTwoNodes = 10240
+1 ds41_tp2_prefill_tma.hpp: kSharedCopyMinRows = 48000
 1 ds41_tp2_prefill_tma.hpp: kTileRows = 128
 1 ds41_tp2_prefill_tma.hpp: kW1w3Rows = 96
+1 ds41_tp2_prefill_tma.hpp: rows < kSharedCopyMinRows
