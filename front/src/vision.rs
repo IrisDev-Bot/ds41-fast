@@ -79,7 +79,7 @@ const IMAGES_NEVER_FIT: i32 = -1_000_000;
 const TOO_MANY_NEW: i32 = -10_000_000;
 
 /// Can the engine take these images, those behind the reused prefix, at all? If not, the code for `never_fit_text`.
-fn new_can_fit<'a>(images: impl Iterator<Item = &'a PreparedImage>) -> Result<(), i32> {
+pub fn new_can_fit<'a>(images: impl Iterator<Item = &'a PreparedImage>) -> Result<(), i32> {
     let (count, tokens) = images.fold((0, 0), |(n, t), i| (n + 1, t + i.span_tokens));
     if count > MAX_NEW_IMAGES || tokens > MAX_NEW_VISION_TOKENS { Err(TOO_MANY_NEW) } else { Ok(()) }
 }

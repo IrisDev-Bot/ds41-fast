@@ -2899,7 +2899,6 @@ static ds41_status_t ds41_engine_submit_internal(
         // budget, but resolve_inflight_holds_locked keeps it out of the prefill queue. Either choice
         // first displaces the parked plan and gives it back if it cannot be admitted.
         ds41::prefix_resume::InflightChoice inflight{};
-        bool images_fit_later = false;
         if (reuse_ok && prefix_inflight_active(engine) && !engine->reqs.empty() && prompt_len > 0 &&
             prompt_len <= static_cast<size_t>(std::numeric_limits<int32_t>::max()) &&
             !(park_match.found && park_match.exact_full_prompt)) {
@@ -2915,17 +2914,11 @@ static ds41_status_t ds41_engine_submit_internal(
             rq.parked_tokens = resume_plan.found ? resume_plan.keep_len : (park_match.found ? park_match.hit_len : 0);
             rq.parked_start = resume_plan.found ? resume_plan.replay_start : (park_match.found ? park_match.hit_len : 0);
             // A request that waits for another one brings all its images, in case the other one fails. If they do not fit, it
-            // starts now from what is cached. If that is too little, it can come again once the other one has read them.
+            // starts now from what is cached.
             rq.may_hold = !has_vision || (images_fit_from(0) &&
                 outstanding_vis_bytes() + needed_vis_bytes(0) <= ds41::vision::kVisionMaxOutstandingSlabBytes);
-            const auto donors = live_prefix_donors_locked(engine, internal);
-            const auto cap_of = [&](const pr::LiveDonor& d, int32_t common) { return image_reuse_cap(d.slot_id, common).cap; };
-            inflight = pr::choose_live_donor(rq, donors, cap_of);
-            if (!rq.may_hold) {
-                rq.may_hold = true;
-                const auto later = pr::choose_live_donor(rq, donors, cap_of);
-                images_fit_later = later.action == pr::InflightAction::kHold && images_fit_from(later.plan.replay_start);
-            }
+            inflight = pr::choose_live_donor(rq, live_prefix_donors_locked(engine, internal),
+                [&](const pr::LiveDonor& d, int32_t common) { return image_reuse_cap(d.slot_id, common).cap; });
             if (inflight.action == pr::InflightAction::kAttach &&
                 !donor_history_matches_locked(engine, inflight.slot_id, prompt_tokens, inflight.plan.keep_len)) {
                 inflight = pr::InflightChoice{};
@@ -3011,7 +3004,17 @@ static ds41_status_t ds41_engine_submit_internal(
             return resume_plan.found ? resume_plan.replay_start : (park_match.found ? park_match.hit_len : 0);
         };
         if (has_vision) {
-            if (images_fit_later && !images_fit_from(planned_start())) return DS41_ERR_OOM_FLOOR;
+            if (reuse_ok && engine->use_tp4_runtime && engine->prefix_park_enabled && !images_fit_from(planned_start())) {
+                // They may fit once a running request with the same beginning has ended. Until then the client can try again.
+                ds41::prefix_resume::InflightRequest rq{};
+                rq.prompt = prompt_tokens;
+                rq.prompt_len = static_cast<int32_t>(prompt_len);
+                rq.namespace_id = req_ns_id;
+                rq.salt_id = req_salt_id;
+                const int32_t shared = ds41::prefix_resume::shared_with_running(rq, live_prefix_donors_locked(engine, internal),
+                    [&](const ds41::prefix_resume::LiveDonor& d, int32_t common) { return image_reuse_cap(d.slot_id, common).cap; });
+                if (images_fit_from(shared)) return DS41_ERR_OOM_FLOOR;
+            }
             const ds41_status_t st = admit_images(
                 planned_start(), resume_plan.found ? resume_donor : (park_match.found ? park_match.slot_id : -1));
             if (st != DS41_OK) return st;

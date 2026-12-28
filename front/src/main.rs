@@ -1993,9 +1993,10 @@ fn engine_submit(
     if !opts.is_default() {
         return (ffi::DS41_ERR_NOT_FOUND, None);
     }
-    // This call cannot ask for missing pixels.
+    // This call cannot ask for missing pixels, and all images are new for it.
     if images.iter().any(|img| img.patches_f32.is_empty()) {
-        return (vision::pixels_can_fit(images.iter()).err().unwrap_or(ffi::DS41_ERR_OOM_FLOOR), None);
+        let fit = vision::new_can_fit(images.iter()).and_then(|()| vision::pixels_can_fit(images.iter()));
+        return (fit.err().unwrap_or(ffi::DS41_ERR_OOM_FLOOR), None);
     }
     let c_imgs: Vec<ffi::Ds41ImageInput> = images
         .iter()
@@ -12945,6 +12946,16 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         let (rc, _) = engine_submit(&old, &short_req(1, 1), &ids, &mut images, &ffi::Ds41SubmitOpts::default());
         assert!(vision::never_fit_text(rc).unwrap().contains("need 260 MiB"));
         drop(images);
+        // 129 of them never fit, whatever the server takes: the first one has no pixels then.
+        limits::Limits { host_patch_bytes: 512 << 20 }.set();
+        let urls: Vec<_> = (0..129).map(|i| tagged_png_url(&format!("many-{i}"))).collect();
+        let files: Vec<_> = urls.iter().map(|u| vision::data_url_payload(u).unwrap()).collect();
+        let mut images = vision::prepare_images(&files, &bare, &vision::Preparing::new(&|| false, 0)).unwrap();
+        assert!(images[0].patches_f32.is_empty());
+        let (rc, _) = engine_submit(&old, &short_req(1, 1), &ids, &mut images, &ffi::Ds41SubmitOpts::default());
+        assert!(vision::never_fit_text(rc).is_some_and(|text| text.contains("too many new images")), "{rc}");
+        drop(images);
+        limits::Limits { host_patch_bytes: limits::DEFAULT_HOST_PATCH_BYTES }.set();
 
         // DS41_VISION_CACHE_VERIFY=1: cached images bring their pixels, 75 of them at most. Without the ones in the prefix.
         let verify = vision_cache::FeatureCache::new(1 << 30, 0, true, Box::new(|| None));
