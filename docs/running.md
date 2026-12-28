@@ -58,6 +58,10 @@ scripts/cluster_start.sh --config cluster.conf
 
 Native Vision (on by default since v0.10.1) binds the 266 vision tensors zero-copy from the `rank0.ds41` you already have; no repacking is needed. When upgrading from v0.10.0 to v0.10.1, update the launcher and `ds41-serve` together on all nodes (`libds41_fast.so` is unchanged).
 
+### Upgrading to v0.20.4
+
+The same steps as for v0.20.3 below. Both files are new, and v0.20.4 refuses to run with a server, a library or another Spark of an older version. Packs and settings stay as they are.
+
 ### Upgrading to v0.20.3
 
 1. Stop all Sparks: `scripts/cluster_stop.sh --config cluster.conf`
