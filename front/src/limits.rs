@@ -115,6 +115,15 @@ pub fn set_values_left(left: usize) {
     LARGE_REQUEST.with(|r| if let Some(l) = r.borrow_mut().as_mut() { l.left = left });
 }
 
+/// For JSON that an earlier request brought: it does not count for this one.
+pub fn uncounted<T>(read: impl FnOnce() -> T) -> T {
+    let left = values_left();
+    set_values_left(usize::MAX);
+    let read = read();
+    set_values_left(left);
+    read
+}
+
 /// For JSON inside a text, where an error of the parser otherwise means that it is only a text.
 pub fn check_values() -> Result<(), String> {
     if values_left() == 0 { Err(too_many_values()) } else { Ok(()) }

@@ -664,7 +664,7 @@ fn build_conversation<'a>(
         c.push("system", vec![text]);
     }
     for (i, item) in items.into_iter().enumerate() {
-        c.item(item, &path(i))?;
+        if i < known { crate::limits::uncounted(|| c.item(item, &path(i))) } else { c.item(item, &path(i)) }?;
     }
     // Merge first: the images must follow the prompt order of the sorted tool outputs.
     c.messages = normalize_messages(std::mem::take(&mut c.messages));

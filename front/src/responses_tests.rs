@@ -1017,4 +1017,12 @@ fn json_in_the_arguments_of_a_large_request_is_counted() {
         crate::limits::release_large();
         assert_eq!(large, answer.contains(" 400 ") && answer.contains("more than 500000 values"), "{}", &answer[..answer.len().min(300)]);
     }
+    // But not those of the conversation behind it: this request brings as many as it may.
+    let (b, st) = (Backend::new(&[("a", 1), ("b", 1)]), new_store());
+    let first = post(&b, &st, r#"{"input":[{"type":"function_call","call_id":"c","name":"f","arguments":"{\"a\":1}"},{"type":"function_call_output","call_id":"c","output":"x"}]}"#);
+    let zeros = "0,".repeat(crate::limits::MAX_VALUES - 5);
+    assert!(crate::limits::reserve_large(33 << 20));
+    let answer = http(&b, &st, "POST", ROUTE, &format!(r#"{{"previous_response_id":"{}","input":"b","client_metadata":[{zeros}0]}}"#, text(&first, "id")));
+    crate::limits::release_large();
+    assert!(answer.contains(" 200 "), "{:.300}", answer);
 }
