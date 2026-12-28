@@ -80,7 +80,7 @@ impl Constraint {
     pub fn hooks(&self, max_tokens: i32) -> Option<(ffi::OwnedGrammarHooks, Option<ffi::FreeTokens>)> {
         let schema = self.schema.as_ref().map(|mask| SchemaSession::new(Arc::clone(mask)));
         let budget = self.budget.as_ref().filter(|b| b.ends_before(max_tokens));
-        match budget.and_then(|b| b.think_end.map(|end| Thinking::new(b, end))) {
+        match budget.and_then(|b| b.think_end.map(|end| Thinking::new(b, end, max_tokens))) {
             Some(thinking) => {
                 let first_checked = budget.map_or(0, |b| b.tokens);
                 let free = schema.is_none().then_some(ffi::FreeTokens { first_checked, last: thinking.think_end });
@@ -104,14 +104,16 @@ struct Thinking {
     char_parts: Arc<HashMap<i32, Vec<u8>>>,
     /// Tokens that may still come. None after `</think>`.
     left: Option<usize>,
+    /// Tokens until `max_tokens` ends the request.
+    room: usize,
     /// The bytes of a character that is not complete yet.
     open_char: Vec<u8>,
 }
 
 impl Thinking {
-    fn new(budget: &Budget, think_end: i32) -> Self {
+    fn new(budget: &Budget, think_end: i32, max_tokens: i32) -> Self {
         let char_parts = Arc::clone(&budget.char_parts);
-        Self { think_end, char_parts, left: Some(budget.tokens as usize), open_char: Vec::new() }
+        Self { think_end, char_parts, left: Some(budget.tokens as usize), room: max_tokens.max(0) as usize, open_char: Vec::new() }
     }
 
     /// The budget is used up: from here on only what `allowed` says.
@@ -120,11 +122,20 @@ impl Thinking {
     }
 
     /// The tokens that may come at the end: those that go on with the open character and bring nothing else, or else `</think>`.
-    /// A character has at most four bytes, so `</think>` comes after at most three such tokens.
+    /// A character has at most four bytes, so `</think>` comes after at most three such tokens. Those that `max_tokens` would cut
+    /// off before the end of the character are not begun; there is a token for every single byte.
     fn allowed(&self) -> Vec<i32> {
+        let length = match self.open_char.first() {
+            Some(0xF0..) => 4,
+            Some(0xE0..) => 3,
+            _ => 2,
+        };
         let goes_on = |bytes: &[u8]| match std::str::from_utf8(&[&self.open_char, bytes].concat()) {
             Ok(text) => text.chars().count() == 1,
-            Err(e) => e.valid_up_to() == 0 && e.error_len().is_none(),
+            Err(e) => {
+                let missing = length - (self.open_char.len() + bytes.len()).min(length);
+                e.valid_up_to() == 0 && e.error_len().is_none() && missing < self.room
+            }
         };
         let mut tokens = Vec::new();
         if !self.open_char.is_empty() {
@@ -143,6 +154,7 @@ impl Thinking {
             return;
         }
         *left = left.saturating_sub(1);
+        self.room = self.room.saturating_sub(1);
         let Some(bytes) = self.char_parts.get(&token) else { return self.open_char.clear() };
         self.open_char.extend_from_slice(bytes);
         while let Err(e) = std::str::from_utf8(&self.open_char) {
@@ -227,7 +239,7 @@ mod tests {
     }
 
     fn session(tokens: u32) -> BudgetSession {
-        BudgetSession { thinking: Thinking::new(&budget(tokens), END), schema: None }
+        BudgetSession { thinking: Thinking::new(&budget(tokens), END, i32::MAX), schema: None }
     }
 
     impl BudgetSession {
@@ -295,13 +307,28 @@ mod tests {
         assert_eq!(rows(&session(3), &[50, 51, 53, 51, 52, 1]), [None, None, None, go_on(), go_on(), only_end(), None]);
     }
 
+    /// `max_tokens` ends the request in the middle of the character, or with it.
+    #[test]
+    fn a_character_that_max_tokens_would_cut_is_not_gone_on_with() {
+        for (max_tokens, begun, want) in [
+            (2, &[50][..], vec![END]), // one token is left and two bytes are missing: no half a character more, but the end
+            (3, &[50], vec![51, 52]),
+            (3, &[50, 51], vec![51, 52]),
+        ] {
+            let mut s = BudgetSession { thinking: Thinking::new(&budget(1), END, max_tokens), schema: None };
+            assert_eq!(rows(&s, begun)[begun.len()], Some(want.clone()), "{max_tokens} {begun:?}, with drafts");
+            assert_eq!(s.advance_committed(begun), AdvanceStatus::Continue);
+            assert_eq!(rows(&s, &[]), [Some(want)], "{max_tokens} {begun:?}");
+        }
+    }
+
     #[test]
     fn a_character_that_no_token_finishes_does_not_wait() {
         let parts = |parts: &[(i32, &[u8])]| Arc::new(parts.iter().map(|(t, b)| (*t, b.to_vec())).collect::<HashMap<_, _>>());
         let more: [(i32, &[u8]); 4] = [(50, &[0xE2, 0x82]), (53, &[0xAC, 0xE2]), (54, &[0xAC, b'A']), (55, &[0xAC])];
         for (known, want) in [(&more[..], 55), (&more[..3], END)] {
             let b = Budget { char_parts: parts(known), ..budget(1) };
-            let mut s = BudgetSession { thinking: Thinking::new(&b, END), schema: None };
+            let mut s = BudgetSession { thinking: Thinking::new(&b, END, 100), schema: None };
             assert_eq!(rows(&s, &[50]), [None, Some(vec![want])]);
             assert_eq!(s.advance_committed(&[50]), AdvanceStatus::Continue);
             assert_eq!(s.clone_with(&[54]), AdvanceStatus::DeadEnd);
