@@ -1809,35 +1809,36 @@ fn parse_completion_req_params(root: &JsonVal, req_id: u64) -> Result<ffi::Ds41R
     Ok(p)
 }
 
+/// All stop sequences of a request together. It keeps them as long as it runs and looks for them behind every token.
+const MAX_STOP_BYTES: usize = 64 << 10;
+
+fn stop_texts(items: &[JsonVal], not_a_text: &str) -> Result<Vec<String>, String> {
+    let (mut texts, mut bytes) = (Vec::new(), 0);
+    for item in items {
+        let text = item.as_str().ok_or(not_a_text)?;
+        bytes += text.len();
+        if bytes > MAX_STOP_BYTES {
+            return Err(format!("more than {} KiB in all stop sequences together", MAX_STOP_BYTES >> 10));
+        }
+        if !text.is_empty() {
+            texts.push(text.to_string());
+        }
+    }
+    Ok(texts)
+}
+
 fn parse_openai_stop_sequences(root: &JsonVal) -> Result<Vec<String>, String> {
     let invalid = |msg: &str| {
         sampling_error("stop", msg, "invalid_request_error")
     };
     match root.get("stop") {
         None | Some(JsonVal::Null) => Ok(Vec::new()),
-        Some(JsonVal::Str(s)) => {
-            if s.is_empty() {
-                Ok(Vec::new())
-            } else {
-                Ok(vec![s.clone()])
-            }
-        }
+        Some(one @ JsonVal::Str(_)) => stop_texts(std::slice::from_ref(one), "").map_err(|e| invalid(&e)),
         Some(JsonVal::Arr(arr)) => {
             if arr.len() > 16 {
                 return Err(invalid("Expected at most 16 stop sequences"));
             }
-            let mut out = Vec::with_capacity(arr.len());
-            for item in arr {
-                match item {
-                    JsonVal::Str(s) => {
-                        if !s.is_empty() {
-                            out.push(s.clone());
-                        }
-                    }
-                    _ => return Err(invalid("Expected every stop sequence to be a string")),
-                }
-            }
-            Ok(out)
+            stop_texts(arr, "Expected every stop sequence to be a string").map_err(|e| invalid(&e))
         }
         _ => Err(invalid("Expected a string or array of strings")),
     }
@@ -1850,18 +1851,7 @@ fn parse_anthropic_stop_sequences(root: &JsonVal) -> Result<Vec<String>, String>
             if arr.len() > 64 {
                 return Err(anthropic_invalid_error("stop_sequences: expected at most 64 entries"));
             }
-            let mut out = Vec::with_capacity(arr.len());
-            for item in arr {
-                match item {
-                    JsonVal::Str(s) => {
-                        if !s.is_empty() {
-                            out.push(s.clone());
-                        }
-                    }
-                    _ => return Err(anthropic_invalid_error("stop_sequences: expected an array of strings")),
-                }
-            }
-            Ok(out)
+            stop_texts(arr, "expected an array of strings").map_err(|e| anthropic_invalid_error(&format!("stop_sequences: {e}")))
         }
         _ => Err(anthropic_invalid_error("stop_sequences: expected an array of strings")),
     }
@@ -16878,6 +16868,23 @@ sys.stdout.buffer.write(out.tobytes())
                 let ids = mixed_ids(&[(true, "</think><｜DSML｜ calls><｜DSML｜ invoke name=\"w\"></｜DSML｜ invoke></｜DSML｜ calls>")]);
                 let (_, _, calls, ..) = serve(api, stream, batches_of(&ids, size, 1), extra);
                 assert!(calls.len() == 1 && calls[0].3, "{api} {stream} {size}");
+            }
+        }
+    }
+
+    #[test]
+    fn all_stop_words_together_have_one_limit() {
+        for (last, fine) in [(16_384, true), (16_385, false)] {
+            let (a, b) = ("a".repeat(16_384), "b".repeat(last));
+            let list = |name: &str| parse_json(&format!(r#"{{"{name}":["{a}","","{a}","{a}","{b}"]}}"#)).unwrap();
+            let one = parse_json(&format!(r#"{{"stop":"{a}{a}{a}{b}"}}"#)).unwrap();
+            let answers = [parse_openai_stop_sequences(&list("stop")), parse_anthropic_stop_sequences(&list("stop_sequences")),
+                           parse_openai_stop_sequences(&one)];
+            for (got, texts) in answers.into_iter().zip([4, 4, 1]) {
+                match got {
+                    Ok(got) => assert!(fine && got.len() == texts),
+                    Err(e) => assert!(!fine && e.starts_with("HTTP/1.1 400 ") && e.contains("more than 64 KiB in all stop sequences together"), "{e}"),
+                }
             }
         }
     }

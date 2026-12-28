@@ -30,6 +30,7 @@
 - **`DS41_SPEC_VERIFY_MODE=block` and `c1_block` on two to four Sparks:** one Spark that is short of memory could make all of them wait for good. These modes now run with `DS41_PROPCAL_ONLINE` off, and nothing has to be changed. Only a server with `DS41_PROPCAL_ONLINE=1` in its settings no longer starts with them and says why. The same goes for two combinations of `token`, `block` or `c1_block` with other settings that are off by default. The default `gumbel` is not affected.
 - **Stop and ask again:** a question sent again while its long prompt was still being read, next to a running answer, could start from nothing. Now it waits until what was read is in the cache.
 - **Clients that leave during a long scoring** (`prompt_logprobs`) left their prompts and pictures in memory until it ended. Now they go at once.
+- **Stop sequences** may have 64&nbsp;KiB together. Above that a request gets HTTP&nbsp;400. Before, only the size of the request limited them, and each running answer kept them twice.
 
 ## v0.20.3 — 2026-12-28
 
