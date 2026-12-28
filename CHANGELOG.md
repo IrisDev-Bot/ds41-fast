@@ -7,17 +7,19 @@ The generated tokens stay the same. Measured with one chat over 30 prompts, with
 **Faster**
 
 - **Four Sparks, +1.2%:** more weights are loaded beside the attention ([`DS41_ATTN_L2PF_MB=12`](docs/tuning.md#ds41_attn_l2pf_mb)). Two Sparks have it already.
+- **Four Sparks, +0.5%, prose +1%:** while a text uses Latin letters, the draft model leaves out the tokens of other scripts ([`DS41_DRAFT_VOCAB`](docs/tuning.md#ds41_draft_vocab)). One and two Sparks have it already. With 4 and 8 chats there was no clear difference. It takes about 290&nbsp;MB per Spark. `0` on all four switches it off. The setting must be the same on all Sparks, otherwise the start stops and names it. The start log of each Spark says how many rows its drafts read, or why it is not active.
 - **One Spark, +0.9%:** a new expert stays where it was read, without a copy ([`DS41_TP1_ROTATE_SLOTS`](docs/one-and-two-sparks-details.md#experts-that-stay-where-they-were-read)). `0` switches it off.
 - **One Spark, +0.7%:** guesses of the next experts learn from their last errors ([`DS41_OFFLOAD_ROUTER_PRED_LEARN`](docs/one-and-two-sparks-details.md#read-ahead-for-the-next-layer)). `0` switches it off. I measured the two for one Spark one at a time, not yet together.
 
 **Fixed**
 
 - `reasoning_effort` in `chat_template_kwargs` counts, too. The field at the top level wins if both are there.
-- `/v1/responses`: when the engine fails in the middle of a stream, the text so far is closed and listed in the answer.
+- `/v1/responses`: when the engine fails in the middle of a stream, the text or function call so far is closed and listed in the answer. The input of a custom tool stays open, so that no client runs half of it.
 - When one of the readers of Engram rows breaks, later prompts no longer read these rows twice. Too little memory in one of them no longer ends the server at once.
-- The launcher no longer calls the server of v0.20.0 to v0.20.2 old. All three have the same one.
 - `DS41_PAGE_KINDS=0` no longer measures the memory at the start. An empty value now means the default.
 - The start log also shows `DS41_KV_SEARCH_ASIDE` when it is on by default.
+
+**Upgrade:** replace `ds41-serve` and `libds41_fast.so` on all Sparks together and update `scripts/`. The packs stay the same. On one Spark the engine locks about 11&nbsp;GiB more RAM (calculated), so `ulimit -l` should say `unlimited` ([why](docs/tp1.md#if-the-start-fails)).
 
 ## v0.20.2 — 2026-12-27
 
