@@ -791,17 +791,10 @@ bool Ds41Tp4Runtime::init(
         static_assert(ds41::router_guard::kBadRowFault == ds41::comm::kRingStatusBadRow, "one code for a damaged row");
         uint32_t* bad_row_word = comm_.ring_fault_dev;
         if (bad_row_word == nullptr && comm_.check_fault) {
-            // Several nodes without the GPU ring: a long prompt still exchanges its experts, over the host.
-            bad_row_word = &h_fault_sink_->ring_word;
-            comm_.check_fault = [this, check = comm_.check_fault]() {
-                if (h_fault_sink_ != nullptr && __atomic_load_n(&h_fault_sink_->ring_word, __ATOMIC_ACQUIRE) != 0u) {
-                    std::fprintf(stderr, "[ds41_tp4] rank=%d FATAL: %s\n", weights_->rank(),
-                                 ds41::comm::ring_status_name(ds41::comm::kRingStatusBadRow));
-                    if (comm_.poison_ring) comm_.poison_ring();
-                    return false;
-                }
-                return check();
-            };
+            bad_row_word = &h_fault_sink_->ring_word; // several nodes without the GPU ring
+            ds41::router_guard::check_ring_word(comm_, [this] {
+                return h_fault_sink_ != nullptr ? __atomic_load_n(&h_fault_sink_->ring_word, __ATOMIC_ACQUIRE) : 0u;
+            }, weights_->rank());
         }
         if (!check_cuda(cudaMemcpyToSymbol(ds41::router_guard::g_ring_fault, &bad_row_word, sizeof(bad_row_word)),
                         "set ring fault word", err_out)) {

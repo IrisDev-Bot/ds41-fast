@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <random>
 #include <vector>
 
@@ -336,6 +337,29 @@ void test_ring_rows_never_filled() {
 
 } // namespace
 
+// Without the GPU ring the word of a refused row is looked at by all three checks, after the transport's own check:
+// that one may wait for the pass that writes the word.
+void test_ring_word_without_ring() {
+    struct Hooks {
+        std::function<bool()> check_fault, probe_fault;
+        std::function<bool(void*, void*)> check_fault_joined;
+        std::function<void()> poison_ring;
+    };
+    for (const bool transport_ok : {true, false}) for (const bool bad_row : {false, true}) for (int which = 0; which < 3; ++which) {
+        uint32_t word = 0u;
+        int asked = 0, poisoned = 0;
+        const auto transport = [&] { ++asked; if (bad_row) word = ds41::router_guard::kBadRowFault; return transport_ok; };
+        Hooks h{transport, transport, [&](void* a, void* b) { return a == &word && b == &asked && transport(); }, [&] { ++poisoned; }};
+        ds41::router_guard::check_ring_word(h, [&] { return word; }, 0);
+        const bool ok = which == 0 ? h.check_fault() : which == 1 ? h.probe_fault() : h.check_fault_joined(&word, &asked);
+        CHECK(ok == (transport_ok && !bad_row), "a refused row fails the check that ends its own pass");
+        CHECK(asked == 1 && poisoned == (transport_ok && bad_row && which != 1 ? 1 : 0), "the transport is asked once, a probe stops nothing");
+    }
+    Hooks none; // a transport without checks gets none
+    ds41::router_guard::check_ring_word(none, [] { return 1u; }, 0);
+    CHECK(!none.check_fault && !none.probe_fault && !none.check_fault_joined, "no check is made up");
+}
+
 // The scratch of P21B on one rank is d_o_local_, 16 MiB with DS41_SCRATCH_FIT. It holds the pre-mix of every grid, and in
 // the arena it is clear of what the shared expert and the CSR of the layer before have there. The other inputs of the
 // kernel (d_sub_out_, the frames, d_h4_*) are not in the arena.
@@ -389,6 +413,7 @@ int main() {
     test_twosum_vs_fp64_rsqrt_exact();
     test_packed_csr_ab_offset_math();
     test_ring_rows_never_filled();
+    test_ring_word_without_ring();
     test_one_rank_scratch();
 
     if (g_failures > 0) {

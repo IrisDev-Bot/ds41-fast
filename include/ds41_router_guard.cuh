@@ -30,6 +30,7 @@
 #include <cuda_runtime.h>
 #endif
 #include <cstdint>
+#include <cstdio>
 
 namespace ds41::router_guard {
 
@@ -51,6 +52,26 @@ struct FaultSink {
     uint32_t router_row; // same
     uint32_t ring_word;  // stands in for the ring's fault word when several nodes run without the GPU ring
 };
+
+// Several nodes without the GPU ring still exchange the experts of a long prompt, over the host. The word for a
+// refused row is then FaultSink::ring_word, and every check at the end of a pass or a slice looks at it, after
+// the transport's own check. The caller has waited for the kernels.
+template <class Hooks, class Read>
+void check_ring_word(Hooks& hooks, Read word, int rank) {
+    const auto add = [&](auto& check, auto poison) {
+        if (!check) return;
+        check = [check, word, rank, poison](auto... streams) -> bool {
+            if (!check(streams...)) return false;
+            if (word() == 0u) return true;
+            std::fprintf(stderr, "[ds41_tp4] rank=%d FATAL: damaged expert numbers in a received row\n", rank);
+            if (poison) poison();
+            return false;
+        };
+    };
+    add(hooks.check_fault, hooks.poison_ring);
+    add(hooks.check_fault_joined, hooks.poison_ring);
+    add(hooks.probe_fault, decltype(hooks.poison_ring){}); // a probe only asks
+}
 
 #if defined(__CUDACC__)
 #define DS41_RING_ROW_HD __host__ __device__ __forceinline__
