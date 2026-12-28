@@ -58,7 +58,7 @@ These switches matter only with three Sparks, or work differently there:
 | `DS41_SP_PREFILL` | `1` | `0` returns to one all-reduce of all rows per sublayer |
 | `DS41_PAGE_KINDS` | `1` | The start sorts the memory so that the weights read faster: 4.3 to 4.8% less time per step. The start takes 12 to 16&nbsp;s longer for that, and 0.2 to 0.4&nbsp;GiB less memory stays free ([details](tuning.md#ds41_page_kinds)); `0` = off |
 | `DS41_VISION_DP` | `0` | `1` spreads the images of a request [over all three Sparks](vision.md#several-images-at-once-on-three-or-four-nodes-ds41_vision_dp1) |
-| `DS41_VISION_ASYNC` | `0` | `1` encodes images in slices of up to 40 ms between decode steps, so other streams do not wait for the whole image ([vision.md](vision.md#images-without-a-decode-pause-ds41_vision_async1)). Works the same with four Sparks |
+| `DS41_VISION_ASYNC` | `0` | `1` encodes images in slices of about 40 ms between decode steps, so other streams do not wait for the whole image ([vision.md](vision.md#images-without-a-decode-pause-ds41_vision_async)). On by default with one, two and four Sparks, not run on three yet |
 | `DS41_TP3_RANK2_BALANCE` | `0` | `1` gives rank 2, which has 8 attention heads fewer, more of two other projections. The output stays the same |
 | `DS41_TP3_ROUTER_RANK2` | `2` | Rank 2 computes the MoE router for all three ranks in decode passes up to 32 rows (`1` limits to 16 rows, `0` disables), with one small exchange per layer. The output stays bit-identical |
 | `DS41_TP3_QTAIL_HEADS` | `auto` | Rank 2 computes the last 6 (up to 12 rows) or 4 (13–32 rows) Q heads of ranks 0 and 1 and sends them over the ring (`2`, `4`, `6` fix the count; `0` disables). The output stays bit-identical |

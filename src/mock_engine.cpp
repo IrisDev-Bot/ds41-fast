@@ -58,7 +58,7 @@ struct ds41_mock_vision_t {
     uint32_t sleep_us;    // real time of one unit
     uint32_t fail_unit;   // this unit of every job fails (UINT32_MAX = none)
     uint32_t lost_unit;   // the GPU wait after this unit fails (UINT32_MAX = none)
-    uint32_t reserved;
+    uint32_t lost_begin;  // 1: the engine is lost while a job is started
     uint64_t avail_mib;   // MemAvailable of the memory check
 };
 
@@ -263,10 +263,11 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
         auto eng = std::make_unique<ds41_engine_t>();
         eng->cfg = *cfg;
         if (cfg->enable_vision != 0u) {
-            const bool async = ds41::vision_job::env_enabled();
+            // Here the jobs run only if a test asks for them, with "1" or with ds41_mock_vision_async.
+            const auto async = ds41::vision_job::env_setting();
             if (ds41::vision_job::conflicts_with_tp(async, ds41::vision_tp::env_vision_tp())) return DS41_ERR_INVALID_ARG;
             eng->vision_async_quantum_ms = ds41::vision_job::env_quantum_ms();
-            if (async) mock_enable_vision_async(eng.get());
+            if (async == ds41::vision_job::Setting::On) mock_enable_vision_async(eng.get());
         }
         if (has_glp_path) {
             std::string glp_err;
@@ -556,7 +557,11 @@ static ds41_status_t mock_submit(ds41_engine_t* engine, const ds41_req_params_t*
                 have_data = false;
             }
         }
-        if (!have_data || !fresh.allowed()) return DS41_ERR_IMAGE_DATA;
+        // With the jobs as on a machine with `avail_mib` free after the start, else the smallest limit.
+        const auto& mock = engine->vision_mock;
+        const uint64_t rows = engine->vision_async_enabled && mock.avail_mib > engine->cfg.min_free_ram_mib
+            ? ds41::vision::vision_row_limit(mock.avail_mib - engine->cfg.min_free_ram_mib) : ds41::vision::kVisionMinRowLimitBytes;
+        if (!have_data || !fresh.allowed(ds41::vision::vision_tokens_in(rows))) return DS41_ERR_IMAGE_DATA;
         for (size_t i = 0u; engine->vision_units.active() && i < num_images; ++i) {
             if (images[i].result == DS41_IMAGE_ENCODED) return DS41_ERR_ADMISSION; // the encoder holds a paused job
         }
@@ -694,6 +699,7 @@ ds41_status_t ds41_engine_vision_begin(ds41_engine_t* engine, const ds41_vision_
     try {
         std::lock_guard<std::mutex> lk(engine->mu);
         if (!engine->vision_async_enabled) return DS41_ERR_INVALID_ARG;
+        if (engine->vision_mock.lost_begin != 0u) return DS41_ERR_INTERNAL;
         ds41::vision_job::Request q{};
         std::memcpy(q.source.data(), req->source_id, q.source.size());
         q.n_vit_h = req->n_vit_h;

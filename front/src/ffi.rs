@@ -95,7 +95,7 @@ pub struct Ds41EngineInfo {
     pub glp_hook_point: u8,
     pub vision_active: u8,
     pub vision_weights_zero_copy: u8,
-    pub info_reserved: u8,
+    pub vision_row_limit_units: u8,
     pub engine_name: [c_char; 64],
 }
 
@@ -140,7 +140,7 @@ const _: () = {
     assert!(std::mem::offset_of!(Ds41EngineInfo, glp_hook_point) == 52);
     assert!(std::mem::offset_of!(Ds41EngineInfo, vision_active) == 53);
     assert!(std::mem::offset_of!(Ds41EngineInfo, vision_weights_zero_copy) == 54);
-    assert!(std::mem::offset_of!(Ds41EngineInfo, info_reserved) == 55);
+    assert!(std::mem::offset_of!(Ds41EngineInfo, vision_row_limit_units) == 55);
     assert!(std::mem::offset_of!(Ds41EngineInfo, engine_name) == 56);
 };
 
@@ -581,14 +581,14 @@ pub struct MockVision {
     pub sleep_us: u32,
     pub fail_unit: u32,
     pub lost_unit: u32,
-    pub reserved: u32,
+    pub lost_begin: u32,
     pub avail_mib: u64,
 }
 
 #[cfg(test)]
 impl Default for MockVision {
     fn default() -> Self {
-        Self { enable: 1, unit_us: 8000, sleep_us: 0, fail_unit: u32::MAX, lost_unit: u32::MAX, reserved: 0, avail_mib: 1 << 20 }
+        Self { enable: 1, unit_us: 8000, sleep_us: 0, fail_unit: u32::MAX, lost_unit: u32::MAX, lost_begin: 0, avail_mib: 1 << 20 }
     }
 }
 

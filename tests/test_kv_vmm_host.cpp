@@ -1772,6 +1772,23 @@ static void test_make_room_idle() {
             REQ_CHECK(b.free < kNeed);
         }
     }
+    { // A request that maps more context memory than the headroom takes the room of its image again. The second time room for
+        // both is made (`submit_images_make_room`).
+        constexpr uint64_t kFloor = 3584u, kNeed = kFloor + 90u, kSlab = 45u;
+        for (const uint64_t own : {1u, 4u, 5u, 7u, 40u}) {
+            Box b{kFloor + 37u, 0u, std::vector<uint64_t>(34u, 2u * kSlab)};
+            int rounds = 0;
+            for (bool fits = false; !fits; ++rounds) {
+                REQ_CHECK(rounds < 2);
+                const uint64_t spare = ds41::kv_vmm::spare_slabs(2, rounds == 0 ? 0 : static_cast<int>(own) * 2048, 2048);
+                REQ_CHECK(run(b, kNeed, spare * kSlab + 32u) == MakeRoom::kEnough);
+                fits = b.free >= kNeed + own * kSlab;
+                if (!fits) { b.free -= own * kSlab; b.empty += own * kSlab; } // refused, and what it mapped is empty again
+            }
+            REQ_CHECK(rounds == (own <= 4u ? 1 : 2)); // prompts of two slabs go one by one, so there is a little more
+        }
+        REQ_CHECK(ds41::kv_vmm::spare_slabs(2, 1, 2048) == 4u && ds41::kv_vmm::spare_slabs(0, 2049, 2048) == 3u);
+    }
     // Nothing is dropped when it cannot help.
     { Box b{4000u, 90u, {300u}}; REQ_CHECK(run(b, 4682u, 0u) == MakeRoom::kShort && b.shrinks == 0 && b.evicts == 0); }
     { Box b{4597u, 0u, {45u, 45u}}; REQ_CHECK(run(b, 4682u, 0u, /*known=*/false) == MakeRoom::kShort && b.shrinks == 0); }

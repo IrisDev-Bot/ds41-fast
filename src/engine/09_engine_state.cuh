@@ -484,8 +484,9 @@ struct ds41_engine_t {
     bool                            vision_pack_sharded = false;
     bool                            has_all_bias_vl = false;
     bool                            vision_offload_lazy = false;
+    uint64_t                        vision_row_limit_bytes = ds41::vision::kVisionMinRowLimitBytes;
     uint64_t                        vision_refused_need_mib = 0u; // MemAvailable that the last refused image needed
-    int32_t                         vision_refused_keep_slot = -1; // the parked prefix without which that request never fits
+    ds41::vision_job::WaitingPrefixes vision_waiting_prefixes; // rank 0: room for an image is made without them
     uint32_t                        vision_idle_unload_sec = ds41::vision_offload::kDefaultIdleUnloadSec;
     std::chrono::steady_clock::time_point vision_last_used_tp{};
     bool                            vision_has_last_used = false;

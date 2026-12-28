@@ -100,11 +100,11 @@ Default ON (`1`). The 32 attention layers of the ViT are most of the work for a 
 DS41_ENV=(DS41_VISION_VIT_MMA=0)
 ```
 
-- **Where it works:** on any number of nodes, alone or with `DS41_VISION_DP=1`, `DS41_VISION_TP=1` (4 heads per rank), or `DS41_VISION_ASYNC=1`. All ranks need the same value; ranks that differ do not start.
+- **Where it works:** on any number of nodes, alone or with `DS41_VISION_DP=1`, `DS41_VISION_TP=1` (4 heads per rank), or `DS41_VISION_ASYNC`. All ranks need the same value; ranks that differ do not start.
 - **How:** a thread block computes 128 patches of one head and reads the keys and values in tiles of 64. Scores, softmax sums and the output stay in FP32. The attention weights are rounded to FP16 for the last product, and the values are converted from BF16 to FP16.
 - **Memory:** none beyond the existing workspace. A thread block uses 32 KiB of shared memory.
 - **Rounding vs. scalar fallback:** because of FP16 conversion, features differ slightly by rounding from `DS41_VISION_VIT_MMA=0` (verified min cosine `0.99999986` against FP64 reference; bench tolerance `2e-3` or one BF16 step). Set `DS41_VISION_VIT_MMA=0` on every rank for legacy scalar compatibility.
-- **Part of an image:** the kernel computes any query-row range on 128-row tiles, so it pairs directly with `DS41_VISION_ASYNC=1`.
+- **Part of an image:** the kernel computes any query-row range on 128-row tiles, so it pairs directly with `DS41_VISION_ASYNC`.
 
 On one GB10 this checks the results against the default kernel and an FP64 reference, then prints the times of both and the speedup at 544×544, 756×756 and 1400×1400 (verified 36.6×–38.3× speedup, 8,198 ms → 214 ms at 1400×1400, min cosine 0.99999986):
 
@@ -113,21 +113,22 @@ make bench-vision-vit-mma-gpu
 make bench-vision-vit-mma-gpu VIT_MMA_ARGS="--pack <pack_dir>/vision_1214.ds41"   # also whole images, real weights
 ```
 
-### Images without a decode pause (`DS41_VISION_ASYNC=1`)
+### Images without a decode pause (`DS41_VISION_ASYNC`)
 
-Opt-in, default `0`, the same on one to four nodes. Without it rank 0 encodes an image inside the submit, and every running stream waits until the whole ViT is done: about 0.2 s at 544×544 pixels and about 8.4 s at 1400×1400. With it the image becomes a job that runs in slices between decode steps:
+On by default with one, two and four Sparks. On three it is off, because it has not run there yet; `1` turns it on. Rank 0 encodes the new images of a request one after another, in slices between decode steps, so running streams go on. With `0` it encodes all of them inside the submit, and every running stream waits (3.9 s for 20 of 1024×1024 on three Sparks):
 
 ```bash
-DS41_ENV=(DS41_VISION_ASYNC=1)
+DS41_ENV=(DS41_VISION_ASYNC=0)
 ```
 
-- **What changes for running streams:** while an image is encoded, each engine step takes up to `DS41_VISION_ASYNC_QUANTUM_MS` longer (default `40`, allowed 8–100). The image itself takes longer when other streams run, because it only gets that share of each step.
+- **What changes for running streams:** while an image is encoded, each engine step takes about `DS41_VISION_ASYNC_QUANTUM_MS` longer (default `40`, allowed 8–100). The image itself takes longer when other streams run, because it only gets that share of each step. Without images nothing changes.
+- **One and two Sparks** load the encoder with the first image, and again after a minute without images. Running streams wait for that, about 0.6 s.
 - **Same features:** the slices are ranges of attention query rows. A query row reads all keys and values but no other query row, so the cuts change no bit. The host test compares the bytes on a small CPU model, and `make test-vision-gpu VISION_PACK=<pack_dir>/vision_1214.ds41` compares them for the real encoder.
 - **Prefill:** a step runs an image slice or a prefill chunk, never both. While both wait they take turns.
-- **Memory:** nothing extra on the GPU. Each image needs up to about 20 MiB of host RAM while it is encoded, at most four at once; further images wait in line. If `MemAvailable` is too close to `DS41_MIN_FREE_MIB`, the image request fails with HTTP 503 and decoding goes on.
+- **Memory:** nothing extra on the GPU. Each image needs up to about 20 MiB of host RAM while it is encoded, at most four at once; further images wait in line. If that is not free, an idle server first drops stored conversations. Otherwise the request gets the `503` and decoding goes on.
 - **Failures:** if the client disconnects or its timeout passes, the job ends shortly after. A failed job fails only its own request and is not retried. Features reach the request and the cache only after the whole image is encoded. If a GPU wait fails, the engine stops, as after any other GPU fault.
-- All ranks need the same two values; ranks that differ do not start. `DS41_VISION_TP=1` and `--shard-vision` packs are refused, because rank 0 then has only a slice of the weights.
-- With `DS41_VISION_DP=1` as well, images still go through rank 0's slices, one after the other.
+- All ranks need the same two values; ranks that differ do not start.
+- **Off** beside `DS41_VISION_TP=1`, a `--shard-vision` pack and `DS41_VISION_DP=1`, which encode the images in their own way. With `DS41_VISION_ASYNC=1` in the list, the first two do not start, and beside `DS41_VISION_DP=1` all images go through rank 0's slices.
 - `DS41_VISION_CACHE_VERIFY=1` still encodes inside the submit. Such a request gets HTTP 503 while a job is half done.
 
 The log line `vision job=... done: ... units in ... slices, gpu ... ms, wall ... ms` shows the encoder time and how long the image took in total.
@@ -194,23 +195,23 @@ To check, send four batches of eight images twice in the same order. Change the 
 | Image file | `18 MiB` | Frontend |
 | Input image size | `32 MP`, max side `16,384` | Frontend (`192 MiB` decoder budget) |
 | Tokens per image span | `1,024` | Grid planner + engine |
-| Tokens of its new images | `26,214` | Frontend + engine |
-| HTTP request | `32 MiB`, about 24 MiB of image files ([can be raised](#raise-the-two-limits)) | Frontend |
+| Tokens of its new images | `26,214` to `131,072`, by free RAM; three Sparks `26,214` | Frontend + engine |
+| HTTP request | `128 MiB`, about 96 MiB of image files ([needs free RAM](#the-size-of-a-request)); three Sparks `32 MiB` | Frontend |
 | ViT grid side | `3,072` (max `16,384` patches) | Frontend + engine |
 | Concurrent image decodes | `2` | Frontend, held through decode and resize |
-| Outstanding vision buffers | `256 MiB` total | Frontend + engine |
-| Free RAM needed to admit an image | `min_free_ram_mib + 4 × slab + 64 MiB` | Checked before encoding. If nothing is running, the server first drops stored conversations to make room |
+| Outstanding vision buffers | `256 MiB` to `2 GiB` of features in the engine, by free RAM; `256` to `1,024 MiB` of pixels in the frontend (`DS41_VISION_HOST_MIB`) | Frontend + engine |
+| Free RAM needed to admit an image | `min_free_ram_mib + 5 × slab + 64 MiB` | Checked before encoding. If nothing is running, the server first drops stored conversations to make room |
 
 **A conversation may hold many more images than one request can bring.** Old images in the [prefix cache](#prefix-reuse-and-feature-cache) need no work and do not count as new. So an agent can go on adding pictures until the context is full, there are 1,024 of them, or the HTTP request is too large: a client sends all old files again each time.
 
-New images also need memory for their pixels, 256 MiB for all requests together ([can be raised](#raise-the-two-limits)). That is the smaller limit:
+How many tokens the new images of a request may have depends on the RAM that is free once the server has started, because the encoded images wait there for the prefill. With three Sparks it is always 26,214. `ds41-serve limits:` in the log shows it as `new_vision_tokens`:
 
-| Image size | Tokens | New images per request | At one moment |
+| Image size | Tokens | At least (26,214 tokens) | With 10&nbsp;GiB free above the floor (131,072) |
 | :--- | ---: | ---: | ---: |
-| 544×544 | 184 | 128 | 75 |
-| 800×600 | 317 | 82 | 45 |
-| 1024×1024 | 652 | 40 | 20 |
-| 1920×1080, 4K | 968 | 27 | 13 |
+| 544×544 | 184 | 128 | 128 |
+| 800×600 | 317 | 82 | 128 |
+| 1024×1024 | 652 | 40 | 128 |
+| 1920×1080, 4K | 968 | 27 | 128 |
 
 If one request needs more, the answer is a `400` that says so: send the images over several turns. If other requests hold the memory, or another request with the same conversation is not finished yet, the answer is a `503`, or a `529` on `/v1/messages`, with `Retry-After`: try again.
 
@@ -222,31 +223,25 @@ All requests together may keep 256 MiB, and up to 1 GiB if enough RAM is free. A
 
 New images are decoded two at a time. A request that waits for this keeps its own text, but not the decoded file of the image that waits.
 
-These requests have a limit of their own: 256 MiB together, and up to 2 GiB if enough RAM is free. That is 12 to about 100 requests with an image of 15 MiB each. Above that the answer is the `503` or `529`, too. Requests that are still arriving do not count yet, up to 32&nbsp;MiB each (larger ones do, see below): if many clients send large images at the same moment, limit them in front of the server.
+These requests have a limit of their own: 256 MiB together, and up to 2 GiB if enough RAM is free. That is 12 to about 100 requests with an image of 15 MiB each. Above that the answer is the `503` or `529`, too. Requests that are still arriving do not count yet, up to 32&nbsp;MiB each and one larger one: if many clients send large images at the same moment, limit them in front of the server.
 
-With `DS41_VISION_ASYNC=1` the images are encoded one after another and give their memory back. So one request can bring more new images than the last column.
+### The size of a request
 
-### Raise the two limits
+An agent sends all files of a chat again in every turn. The server takes requests up to 128&nbsp;MiB, about 96&nbsp;MiB of files or 60 screenshots of 1.5&nbsp;MB (`DS41_HTTP_BODY_MIB`, `1` to `256`). With three Sparks the default is 32&nbsp;MiB.
 
-One request with many new pictures, for example 43 of 1280×720, needs 462&nbsp;MiB for their pixels and gets a `400` with the defaults. The first Spark can take more:
+- **Above 32&nbsp;MiB** a request needs twice its size in free RAM above `DS41_MIN_FREE_MIB`, and 568&nbsp;MiB beside it for two picture decoders. The RAM is taken only when such a request comes. If it is not there, the answer is a `413` with the numbers. Expect that on one Spark, where the experts fill the RAM, and on any number of them once stored conversations do: none is dropped for the size of a request. Send fewer or smaller files then.
+- One such request is read at a time. The next one gets a `503` with `Retry-After`. It has 30&nbsp;seconds to arrive and one more for each MiB that is there, so 8&nbsp;Mbit/s are enough.
+- The room is for pictures: at most 32&nbsp;MiB of text (33&nbsp;MiB with what the chat format adds) and 500,000 JSON values, else a `400`. The conversation behind a `previous_response_id` does not count. With 15&nbsp;million such values in it, reading took 1&nbsp;GiB. Smaller requests are read as before.
+- A client that is still sending when it gets a `413` or `503` usually sees the answer, but not always: the server reads on for 5&nbsp;seconds, for up to 8 such clients at once.
 
-```bash
-# cluster.conf, next to what DS41_ENV already has
-DS41_ENV=(DS41_VISION_HOST_MIB=512 DS41_HTTP_BODY_MIB=64)
-```
+### The memory for pixels
 
-| Setting | Default | Range | What it limits |
-| :--- | ---: | ---: | :--- |
-| `DS41_VISION_HOST_MIB` | `256` | `256` to `1024` | Pixels of new images, all requests together |
-| `DS41_HTTP_BODY_MIB` | `32` | `1` to `128` | One HTTP request. Above it the answer is a `413` with the limit |
+New images wait with their pixels, 256&nbsp;MiB for all requests together. The images of one request take turns, so it matters only for many requests at once and with `DS41_VISION_ASYNC=0`, the default on three Sparks. Then one request can bring 13 new full HD images, not the 27 of the table above. The first Spark can take more, up to 1,024.
+
+Add `DS41_VISION_HOST_MIB=512` **inside** the parentheses of your `DS41_ENV=( ... )` in `cluster.conf`. A second `DS41_ENV=` line would replace all your other settings.
 
 - A value outside the range stops the start and names the setting.
-- What goes above the defaults needs free RAM above `DS41_MIN_FREE_MIB`. After loading the model the server checks for it, counting a larger request twice and leaving 568&nbsp;MiB for the two pictures that can be decoded at the same time. If there is too little, or the free RAM is unknown, the defaults stay and the log says so; `ds41-serve limits:` shows what is used. On one Spark the experts fill the RAM, so expect that there.
-- The free RAM is checked again for each request. If stored conversations have filled it meanwhile, the limit for the pixels falls back to as little as 256&nbsp;MiB, and a request that needs more gets the `503` until RAM is free again: send fewer new images at once.
-- One request above 32&nbsp;MiB is read and prepared at a time. The next one gets a `503` with `Retry-After`, also when RAM got short later. So one slow upload can keep the others out for up to 30&nbsp;seconds.
-- **The room above 32&nbsp;MiB is for pictures.** A larger request may hold 32&nbsp;MiB of text (its whole prompt 33&nbsp;MiB, with what the chat format adds) and 500,000 JSON values, the ones in the `arguments` of its tool calls included; with more it gets a `400`. So reading one takes about 520&nbsp;MiB at most (measured with 128&nbsp;MiB of text, numbers, nested lists, tool calls and pictures). Without that limit 128&nbsp;MiB of tiny lists would take 8&nbsp;GiB. Requests up to 32&nbsp;MiB are read as before. The conversation behind a `previous_response_id` is not counted: with 15&nbsp;million values in the arguments of its tool calls reading such a request took 1&nbsp;GiB.
-- A client that is still sending when it gets a `413` or `503` usually sees the answer, but not always: the server reads on for 5&nbsp;seconds, for up to 8 such clients at once.
-- The other limits stay: 1,024 images, 128 of them new, with 26,214 tokens. All limits are the same for PNG, JPEG and WebP.
+- A value above 256 needs free RAM: the whole value, 568&nbsp;MiB for two picture decoders, and `DS41_MIN_FREE_MIB` + 512. For `512` with the default floor that is 4,664&nbsp;MiB. The server checks it at the start and again for each request. If there is too little, 256&nbsp;MiB stay.
 
 Requests with images are parked in the prefix cache together with their image spans, and no prefix is reused at or after an image that differs ([details](#prefix-reuse-and-feature-cache)). `DS41_PREFIX_XMODAL=0` keeps them out of the cache.
 

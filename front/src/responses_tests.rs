@@ -1043,7 +1043,7 @@ fn json_in_the_arguments_of_a_large_request_is_counted() {
     let body = format!(r#"{{"input":[{call},{}]}}"#, call.replace(r#""c""#, r#""d""#));
     let _alone = crate::limits::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     for large in [false, true] {
-        assert!(!large || crate::limits::reserve_large(33 << 20));
+        assert!(!large || crate::limits::reserve_large(33 << 20).is_ok());
         let answer = http(&Backend::new(&[("a", 1)]), &new_store(), "POST", ROUTE, &body);
         crate::limits::release_large();
         assert_eq!(large, answer.contains(" 400 ") && answer.contains("more than 500000 values"), "{}", &answer[..answer.len().min(300)]);
@@ -1052,7 +1052,7 @@ fn json_in_the_arguments_of_a_large_request_is_counted() {
     let (b, st) = (Backend::new(&[("a", 1), ("b", 1)]), new_store());
     let first = post(&b, &st, r#"{"input":[{"type":"function_call","call_id":"c","name":"f","arguments":"{\"a\":1}"},{"type":"function_call_output","call_id":"c","output":"x"}]}"#);
     let zeros = "0,".repeat(crate::limits::MAX_VALUES - 5);
-    assert!(crate::limits::reserve_large(33 << 20));
+    assert!(crate::limits::reserve_large(33 << 20).is_ok());
     let answer = http(&b, &st, "POST", ROUTE, &format!(r#"{{"previous_response_id":"{}","input":"b","client_metadata":[{zeros}0]}}"#, text(&first, "id")));
     crate::limits::release_large();
     assert!(answer.contains(" 200 "), "{:.300}", answer);

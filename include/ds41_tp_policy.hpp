@@ -87,6 +87,7 @@ struct TpFeaturePolicy {
     bool whole_mhc        = false; // W = 1: a prefill chunk has all rows on this rank for its mHC steps (DS41_PREFILL_MHC_W1)
     bool renamed_copies   = false; // W = 3: when no earlier text fits word for word, drafts from one with other names (SkeletonSamIndex)
     bool cancel_ends_now  = false; // W in {1, 2, 4}: a cancelled prompt ends in the step that saw it, not in the next one
+    bool picture_defaults = false; // W in {1, 2, 4}: images in slices by default, and more rows of new images if the RAM allows it
 
     // Any projection that reads only this rank's rows and gathers the rest.
     constexpr bool sharded_reads() const noexcept { return sharded_qkv || sharded_engram || sharded_main_proj; }
@@ -118,6 +119,7 @@ constexpr TpFeaturePolicy tp_feature_policy(TpCapabilities c) noexcept {
     p.whole_mhc         = c.world_size == 1;
     p.renamed_copies    = c.world_size == 3; // costs more than it brings on the others, not measured on three
     p.cancel_ends_now   = eq_shares; // has not run on three ranks
+    p.picture_defaults  = eq_shares; // the same. Change it together with default_body_bytes() in front/src/limits.rs
     return p;
 }
 constexpr TpFeaturePolicy tp_feature_policy(int world_size) noexcept { return tp_feature_policy(TpCapabilities{world_size, 0}); }

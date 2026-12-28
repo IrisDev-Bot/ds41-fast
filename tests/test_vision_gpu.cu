@@ -468,7 +468,12 @@ static void test_full_encoder_with_pack(const char* pack_path) {
                 assert(enc.reserved_workspace_bytes() == reserved);
             }
             // DS41_VISION_ASYNC: the same bytes in resumable units, with a sync after each, in the reserved memory.
-            for (const uint32_t rows : {64u, 1024u}) {
+            for (const bool mma : {false, true}) for (const uint32_t rows : {64u, 1024u}) { // mma: DS41_VISION_VIT_MMA, on by default
+                enc.set_vit_mma(mma);
+                __nv_bfloat16* d_whole = alloc_bf16(span_elems);
+                assert(enc.encode_span_from_host_patches(h_patches_f32.data(), grid, d_whole, nullptr, VisionConfig1214{}, &err));
+                const auto whole = download_bf16(d_whole, span_elems);
+                cudaFree(d_whole);
                 namespace vj = ds41::vision_job;
                 const size_t reserved = enc.reserved_workspace_bytes();
                 const vj::UnitPlan plan{grid.n_vit_h, grid.n_vit_w, rows};
@@ -496,9 +501,10 @@ static void test_full_encoder_with_pack(const char* pack_path) {
                 assert(cudaDeviceSynchronize() == cudaSuccess);
                 enc.drop_units();
                 assert(enc.open_job() == 0u && enc.reserved_workspace_bytes() == reserved);
-                assert(std::memcmp(span.data(), b_tp1.data(), span_elems * 2u) == 0);
+                assert(whole.size() == span_elems && std::memcmp(span.data(), whole.data(), span_elems * 2u) == 0);
                 cudaFree(d_other);
             }
+            enc.set_vit_mma(false);
             // Noise floor: what TP1 itself does when one input value per patch moves by one BF16 ULP. TP4 sums
             // in another order, so 32 BF16 layers amplify its rounding differences in the same way.
             auto h_patches_ulp = h_patches_f32;

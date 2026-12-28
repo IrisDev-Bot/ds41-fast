@@ -24,10 +24,8 @@ pub const VISION_MAX_PATCHES: u64 = 16_384;
 pub const VISION_MIN_PIXELS: u32 = 295_936; // 544 * 544
 
 pub const MAX_IMAGES_PER_REQUEST: usize = 1024;
-/// Of them so many can lie behind the reused prefix, with so many tokens together: rows of 10 KiB in the 256 MiB that the engine
-/// has for them, and as many as the feature cache holds.
+/// Of them so many can lie behind the reused prefix, with `limits::new_vision_tokens` together.
 pub const MAX_NEW_IMAGES: usize = 128;
-pub const MAX_NEW_VISION_TOKENS: u32 = 26_214;
 pub const MAX_CONCURRENT_IMAGE_DECODES: usize = 2;
 pub const MAX_BASE64_BYTES: usize = 24 * 1024 * 1024; // 24 MiB base64 (~18 MiB raw)
 pub const MAX_RAW_IMAGE_BYTES: usize = 18 * 1024 * 1024;
@@ -100,11 +98,11 @@ const TOO_MANY_NEW: i32 = -10_000_000;
 /// Can the engine take these images, those behind the reused prefix, at all? If not, the code for `never_fit_text`.
 pub fn new_can_fit<'a>(images: impl Iterator<Item = &'a PreparedImage>) -> Result<(), i32> {
     let (count, tokens) = images.fold((0, 0), |(n, t), i| (n + 1, t + i.span_tokens));
-    if count > MAX_NEW_IMAGES || tokens > MAX_NEW_VISION_TOKENS { Err(TOO_MANY_NEW) } else { Ok(()) }
+    if count > MAX_NEW_IMAGES || tokens > crate::limits::new_vision_tokens() { Err(TOO_MANY_NEW) } else { Ok(()) }
 }
 
 /// Prepares the images of a request. `files`: their base64 texts in the order of the prompt. The last one comes first, because only
-/// the last images can be new if the request is to go through: MAX_NEW_IMAGES with MAX_NEW_VISION_TOKENS together. The ones before
+/// the last images can be new if the request is to go through: MAX_NEW_IMAGES with `limits::new_vision_tokens` together. The ones before
 /// them need only their size and identity. So a request never holds more than one with nothing but new images, and no more images
 /// are decoded. An error comes with the index of the image.
 pub fn prepare_images(files: &[&str], cache: &FeatureCache, request: &Preparing) -> Result<Vec<PreparedImage>, (usize, String)> {
@@ -115,7 +113,7 @@ pub fn prepare_images(files: &[&str], cache: &FeatureCache, request: &Preparing)
             request.check()?;
             let mut img = if can_be_new { resolve_image_until(file, cache, request)? } else { resolve_size(file, cache, request)? };
             tokens += img.span_tokens;
-            if can_be_new && tokens > MAX_NEW_VISION_TOKENS {
+            if can_be_new && tokens > crate::limits::new_vision_tokens() {
                 can_be_new = false;
                 img = PreparedImage::from_grid(img.grid(), img.source_id, None, Vec::new())?;
             }
@@ -136,7 +134,7 @@ pub fn pixels_can_fit<'a>(images: impl Iterator<Item = &'a PreparedImage>) -> Re
 pub fn never_fit_text(rc: i32) -> Option<String> {
     let old = "Old images of the conversation count again if it is no longer cached, for example after a restart of the server: remove some of them or start a new conversation";
     if rc == TOO_MANY_NEW {
-        return Some(format!("too many new images for one request: the server reads up to {MAX_NEW_IMAGES} at a time, with {MAX_NEW_VISION_TOKENS} tokens together. Send new images over several turns. {old}"));
+        return Some(format!("too many new images for one request: the server reads up to {MAX_NEW_IMAGES} at a time, with {} tokens together. Send new images over several turns. {old}", crate::limits::new_vision_tokens()));
     }
     let (need, cap) = (IMAGES_NEVER_FIT.saturating_sub(rc), crate::limits::host_patch_bytes() >> 20);
     (need > 0).then(|| format!("the pixels of the images in this request need {need} MiB, the server takes {cap} MiB at a time: send fewer or smaller ones, or raise DS41_VISION_HOST_MIB on the server. {old}"))
@@ -330,7 +328,7 @@ const MAX_PREPARING_BYTES: usize = 2 << 30;
 static PREPARING_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 /// The limit while `held` bytes are kept: with them MemAvailable stays above `floor`.
-fn kept_file_limit(held: usize, available: Option<u64>, floor: u64, max: usize) -> usize {
+pub(crate) fn kept_file_limit(held: usize, available: Option<u64>, floor: u64, max: usize) -> usize {
     let bytes = available.map_or(0, |a| (held as u64).saturating_add(a).saturating_sub(floor));
     (bytes as usize).clamp(MIN_KEPT_FILE_BYTES, max)
 }
@@ -748,7 +746,9 @@ impl EncodeQueue {
     }
 
     /// Give up cancelled jobs, answer finished ones and start waiting ones. Call it before every step.
-    pub fn service(&mut self, engine: &ffi::LoadedEngine) {
+    /// Returns DS41_ERR_INTERNAL if the engine was lost while it started a job.
+    pub fn service(&mut self, engine: &ffi::LoadedEngine) -> Option<i32> {
+        let mut lost = None;
         let now = std::time::Instant::now();
         for (job, mut req) in std::mem::take(&mut self.running) {
             let done = if req.cancelled.load(Ordering::Acquire) {
@@ -812,10 +812,12 @@ impl EncodeQueue {
                     break;
                 }
                 Err(rc) => {
+                    lost = lost.or((rc == ffi::DS41_ERR_INTERNAL).then_some(rc));
                     let _ = req.reply.send(Err(SubmitResolveError::Engine(rc)));
                 }
             }
         }
+        lost
     }
 
     /// Answer everyone with `rc` without calling the engine (it has failed, or abort_all follows).
