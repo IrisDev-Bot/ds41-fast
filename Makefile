@@ -2282,6 +2282,11 @@ $(BUILD)/test_vision_gpu: tests/test_vision_gpu.cu vision/ds41_vision_loader.cpp
 test-vision-gpu: $(BUILD)/test_vision_gpu
 	./$< $(VISION_PACK)
 
+.PHONY: test-vision-step-gpu
+test-vision-step-gpu: $(BUILD)/test_vision_gpu
+	test -n "$(VISION_PACK)"
+	./$< --step "$(VISION_PACK)"
+
 # DS41_VISION_VIT_MMA=1 against the scalar ViT attention on one GPU: parity (full, query ranges, 4 heads), then
 # time per layer at 544x544, 756x756 and 1400x1400. VIT_MMA_ARGS="--reps 9 --check --grid 93x93", and
 # "--pack <pack_dir>/vision_1214.ds41" for whole images on the real weights.

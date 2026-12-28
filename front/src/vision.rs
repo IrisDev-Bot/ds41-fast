@@ -515,6 +515,15 @@ impl PreparedImage {
         })
     }
 
+    pub fn prepare_submit(&mut self, cache: &FeatureCache, jobs: bool) {
+        self.withhold_patches = jobs && self.features.is_none();
+        if self.withhold_patches {
+            self.features_out = None;
+        } else if !self.patches_f32.is_empty() && self.features.is_none() && self.features_out.is_none() {
+            self.features_out = cache.output_buffer(self.span_tokens);
+        }
+    }
+
     /// Hands the patches over to an encoder job.
     pub fn take_encode_input(&mut self) -> Result<EncodeInput, SubmitResolveError> {
         let rows = FeatureBuf::zeroed(self.span_tokens as usize * FEATURE_DIM)
@@ -859,8 +868,8 @@ pub fn submit_resolving_until<T>(
 /// images). If the engine needs pixels of a deferred image (DS41_ERR_IMAGE_DATA: it is not
 /// inside the reused prefix), decode it here, on the HTTP thread, and submit again.
 ///
-/// With `encode` (DS41_VISION_ASYNC=1) no submit carries patches to encode: the images the engine asks
-/// for go through `encode` first, one after the other, and are submitted as features.
+/// With `encode` the driver may let ready patches through. Images the engine asks for go
+/// through `encode` one after the other and are submitted as features.
 pub fn submit_resolving_with<T>(
     cache: &FeatureCache,
     mut prompt: Vec<i32>,
@@ -870,16 +879,11 @@ pub fn submit_resolving_with<T>(
     mut encode: Option<&mut EncodeFn>,
     mut submit: impl FnMut(Vec<i32>, Vec<PreparedImage>) -> (i32, T, Vec<i32>, Vec<PreparedImage>),
 ) -> Result<T, SubmitResolveError> {
-    // Every failed attempt gets pixels for at least one more image.
-    for _ in 0..=images.len() {
+    let mut attempts = images.len() + 1;
+    while attempts > 0 {
+        attempts -= 1;
         for img in &mut images {
-            img.withhold_patches = encode.is_some() && img.features.is_none();
-            if img.withhold_patches {
-                continue;
-            }
-            if !img.patches_f32.is_empty() && img.features.is_none() && img.features_out.is_none() {
-                img.features_out = cache.output_buffer(img.span_tokens);
-            }
+            img.prepare_submit(cache, encode.is_some());
         }
         let (rc, out, p, imgs) = submit(prompt, images);
         prompt = p;
@@ -944,6 +948,12 @@ pub fn submit_resolving_with<T>(
                     next.map(|i| i.release_pixels()).is_some()
                 };
                 img.materialize_until(deadline, disconnected, &mut make_room)?;
+                if encode.is_some() && !img.withhold_patches && img.features.is_none() {
+                    // A lone deferred picture can now submit directly. Allow a job if the encoder
+                    // got busy during decode. Materializing it consumed its only file.
+                    attempts += 1;
+                    continue;
+                }
             }
             if img.features.is_some() {
                 continue; // the engine encodes it again and compares
