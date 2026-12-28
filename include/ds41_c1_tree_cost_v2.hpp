@@ -371,8 +371,8 @@ struct TreeCostV2Config {
     }
 
     // Temperatures at which four ranks use that plan, without thinking. Calculated from recorded drafts of fresh short prompts:
-    // lower end: 0.80, 0.85 and 1.0 all gained, 0.70 is not known yet. Upper end: nothing is known above 1.0.
-    static constexpr float kFourPlanFrom = 0.80f, kFourPlanTo = 1.00f;
+    // 0.70, 0.80, 0.85 and 1.0 all gained. Nothing is known below 0.70 and above 1.0, so both ends stand there.
+    static constexpr float kFourPlanFrom = 0.70f, kFourPlanTo = 1.00f;
 
     // Is a sampled request planned that way in this step? `thinking`: it is between <think> and </think>, where the plan gained
     // nothing on four ranks. One and two ranks use it at every temperature above 0, for thinking too.

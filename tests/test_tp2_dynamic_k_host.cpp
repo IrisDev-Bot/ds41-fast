@@ -695,8 +695,8 @@ void test_sampled_stream_plan() {
         for (const float t : {0.1f, 0.7f, 0.95f, 1.0f, 1.5f}) CHECK(on.corrects_sibling(t) && !off.corrects_sibling(t));
         // Only at the temperatures known to gain, and not while the model thinks. One and two ranks: at all above 0.
         const auto step = on.for_step(-1.0, 1, 1, false);
-        for (const float t : {0.80f, 0.81f, 0.85f, 0.9f, 1.0f}) CHECK(step.plans_sampled(t, false) && !step.plans_sampled(t, true));
-        for (const float t : {0.0f, 0.1f, 0.6f, 0.7f, 0.79f, 1.01f, 1.5f, NAN}) CHECK(!step.plans_sampled(t, false) && !step.plans_sampled(t, true));
+        for (const float t : {0.70f, 0.71f, 0.8f, 0.85f, 0.9f, 1.0f}) CHECK(step.plans_sampled(t, false) && !step.plans_sampled(t, true));
+        for (const float t : {0.0f, 0.1f, 0.6f, 0.69f, 1.01f, 1.5f, NAN}) CHECK(!step.plans_sampled(t, false) && !step.plans_sampled(t, true));
         CHECK(!on.for_step(-1.0, 2, 2, false).plans_sampled(1.0f, false) && !off.for_step(-1.0, 1, 1, false).plans_sampled(1.0f, false));
         for (const int w : {1, 2}) for (const bool thinking : {false, true}) {
             const auto s = config(w, "1").for_step(0.02, 1, 1, false);
