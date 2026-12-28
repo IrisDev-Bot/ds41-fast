@@ -2638,6 +2638,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     tp2_promo_in_wait_           = 0; // both also for a runtime that starts again with more nodes and returns below
     tp2_engram_in_wait_          = 0;
     tp2_pass_open_               = false;
+    tp2_rotate_idle_             = false;
     tp1_lm_subs_                 = 0;
     share_max_parts_             = 0;
     tp2_carveout_resident_bytes_ = 0ULL;
@@ -3500,6 +3501,15 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     tp2_decode_doorbell_flags_ = ds41::tp2_split_moe::decode_doorbell_flags(
         pcfg.enable_role_major_pipeline, is_mode_a, weights_->world_size(), std::getenv("DS41_TP2_EARLY_PROMOTE"),
         tp2_promo_in_wait_ != 0);
+    const char* idle = std::getenv("DS41_TP1_ROTATE_IDLE");
+    tp2_rotate_idle_ = weights_->world_size() == 1 && idle && std::strcmp(idle, "1") == 0 &&
+        tp2_drive_cells_ && tp2_drive_cells_.may_swap() && !pcfg.movers_behind_bytes &&
+        (tp2_decode_doorbell_flags_ & ds41::tp2::kTp2DoorbellFlagEarlyPromote) != 0u;
+    if (tp2_rotate_idle_ && pcfg.keep_guesses) { // both leave experts in the cells of the misses
+        if (err_out) *err_out = "DS41_TP1_ROTATE_IDLE=1 and DS41_OFFLOAD_KEEP_GUESSES=1 use the same buffers, choose one of them";
+        return false;
+    }
+    if (idle && std::strcmp(idle, "1") == 0) std::fprintf(stderr, "[ds41_tp2] DS41_TP1_ROTATE_IDLE active=%d\n", int(tp2_rotate_idle_));
     if (!tp2_proxy_.init(pcfg,
                          &tp2_cache_dir_,
                          &tp2_uring_,

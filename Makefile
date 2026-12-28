@@ -2161,6 +2161,10 @@ test-offload-router-pred-gpu: $(BUILD)/test_offload_router_pred_gpu
 	./$(BUILD)/test_offload_router_pred_gpu
 
 # DS41_TP2_EARLY_PROMOTE: the two halves of a promotion write the same bytes as one copy. No model needed.
+.PHONY: test-tp1-rotate-idle-gpu
+test-tp1-rotate-idle-gpu: $(BUILD)/test_tp2_early_promote_gpu
+	./$(BUILD)/test_tp2_early_promote_gpu idle
+
 .PHONY: test-tp2-early-promote-gpu
 $(BUILD)/test_tp2_early_promote_gpu: tests/test_tp2_early_promote_gpu.cu include/ds41_tp2_split_moe.cuh include/ds41_tp2_compact_slot.hpp include/ds41_tp2_doorbell_abi.hpp $(TP2_QUIESCE_DEPS) | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) -I$(BUILD)/gen $< -o $@
