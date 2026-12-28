@@ -124,10 +124,10 @@ pub fn too_many_values() -> String {
     format!("more than {MAX_VALUES} values in a request above {} MiB", DEFAULT_BODY_BYTES / MIB)
 }
 
-/// The room above the default size is for pictures. Text takes many times its size when it becomes tokens. With the default size
-/// there is nothing to check. 1 MiB more for what the prompt adds to the text of a smaller request.
+/// The room above the default size is for pictures. Text takes many times its size when it becomes tokens. In a smaller request
+/// there is nothing to check. 1 MiB more for what the prompt adds to the text.
 pub fn check_text(bytes: usize) -> Result<(), String> {
-    if bytes > DEFAULT_BODY_BYTES + MIB && body_bytes() > DEFAULT_BODY_BYTES {
+    if bytes > DEFAULT_BODY_BYTES + MIB && LARGE_REQUEST.with(|r| r.borrow().is_some()) {
         return Err(format!("more than {} MiB of text", DEFAULT_BODY_BYTES / MIB));
     }
     Ok(())

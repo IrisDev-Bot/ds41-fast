@@ -12240,19 +12240,26 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         }
         limits::Limits::from_env().unwrap().set();
         assert_eq!((limits::host_patch_bytes(), limits::body_bytes()), (512 << 20, 64 << 20));
-        // Pictures may fill it, text may not: it takes many times its size when it becomes tokens.
+        // A smaller request is read as before, also if the prompt adds much to it: here the tags of 60,000 parameters.
+        let params: Vec<_> = (0..60_000).map(|i| format!("\"k{i:05}\":{i}")).collect();
+        let call = format!(r#"{{"type":"tool_use","id":"t","name":"f","input":{{{}}}}}"#, params.join(","));
+        let body = format!(r#"{{"messages":[{{"role":"user","content":"{}"}},{{"role":"assistant","content":[{call}]}}]}}"#, "x".repeat(31 << 20));
+        assert!(body.len() < 32 << 20);
+        let prompt = |body: &str| encoding1214::encode_normalized(&parse_chat_messages(&parse_json(body)?)?, false, 0);
+        assert!(prompt(&body).unwrap().text.len() > 34 << 20);
+        // Pictures may fill a larger one, text may not: it takes many times its size when it becomes tokens.
+        assert!(limits::reserve_large(33 << 20));
         assert!(parse_json(&format!("[\"{}\"]", "x".repeat(34 << 20))).err().unwrap().contains("more than 32 MiB of text"));
         let chat = |mib: usize| {
             let text = "x".repeat(mib << 20);
-            let body = format!(r#"{{"messages":[{{"role":"user","content":"{text}"}},{{"role":"user","content":"{text}"}}]}}"#);
-            let messages = parse_chat_messages(&parse_json(&body)?)?;
-            encoding1214::encode_normalized(&messages, false, 0)
+            prompt(&format!(r#"{{"messages":[{{"role":"user","content":"{text}"}},{{"role":"user","content":"{text}"}}]}}"#))
         };
         assert!(chat(15).is_ok());
         assert!(chat(17).err().unwrap().contains("more than 32 MiB of text"));
         let role = "r".repeat(33 << 20); // the longest text that is allowed, and more words around it
         let error = anthropic_invalid_error(&format!("Unsupported role: {role}"));
         assert!(error.len() < 2000 && error.contains(r#""type":"invalid_request_error","message":"Unsupported role: rrr"#), "{error:.200}");
+        limits::release_large();
         let small = |patches: usize| {
             let img = vision_cache::Grid { n_vit_h: 39, n_vit_w: 39, n_llm_h: 13, n_llm_w: 13, span_tokens: 184 };
             let bare = vision_cache::FeatureCache::new(0, 0, false, Box::new(|| None));
