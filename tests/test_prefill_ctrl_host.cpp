@@ -282,6 +282,7 @@ public:
             return WorkerPollStatus::CmdPrefillResume;
         }
         if (hdr.op == CMD_EVICT_PARKED) return WorkerPollStatus::CmdEvictParked;
+        if (hdr.op == CMD_RESET_SLOT) return (out_slot_id = int32_t(hdr.count), out_fwd_flags = hdr.flags, WorkerPollStatus::CmdResetSlot);
 #include "prefill_ctrl_forward.inc"
 #include "prefill_ctrl_masked.inc"
 #include "prefill_ctrl_late.inc"
@@ -387,7 +388,8 @@ struct ds41_engine_t {
     Mesh& cluster;
     struct { uint32_t rank, min_free_ram_mib; } cfg;
     struct Runtime {
-        std::function<bool(bool, bool*, bool)> vote_all_ranks;
+        std::function<bool(bool, bool*, bool)> vote;
+        bool vote_all_ranks(bool yes, bool* all, bool work_queued = false) { return vote(yes, all, work_queued); }
         struct Pool { void set_vmm_faulted() noexcept {} } pool;
         Pool& kv_pool() noexcept { return pool; }
         bool is_initialized() const noexcept { return true; }
@@ -421,7 +423,7 @@ inline bool nvme_kv_cancel_and_check_fence_locked(ds41_engine_t*, int32_t) noexc
 inline void clear_slot_checkpoints_locked(ds41_engine_t*, int32_t) noexcept {}
 inline bool kv_vmm_is_faulted(const ds41_engine_t* e) noexcept { return e->kv_vmm_faulted; }
 inline uint8_t kv_vmm_local_pressure_flag(const ds41_engine_t*, uint64_t) noexcept { return 0u; }
-inline bool reset_slot_lockstep_locked(ds41_engine_t*, int32_t) noexcept { return false; } // without DS41_KV_VMM
+inline bool reset_slot_lockstep_locked(ds41_engine_t* e, int32_t slot) { return e->cluster.broadcast_reset_slot(slot); } // nobody votes
 inline void abort_cluster_fatal_locked(ds41_engine_t* e) noexcept {
     e->terminal_fault = e->fatal_faulted = true;
     e->cluster.abort_after_vision_fault();
@@ -2118,7 +2120,7 @@ struct SimVotes {
 // The engine's late_command_vote_locked() on one rank.
 bool shipped_vote(Mesh& m, SimVotes& votes, bool tcp_picture = false) {
     engine::ds41_engine_t e(m);
-    e.tp4_runtime.vote_all_ranks = [&](bool yes, bool* all, bool work_queued) {
+    e.tp4_runtime.vote = [&](bool yes, bool* all, bool work_queued) {
         CHECK(yes && work_queued && m.host_wait == std::chrono::milliseconds(tcp_picture ? 3600 : 600));
         *all = votes.wait(m.rank_, m.world_size_, m.host_wait);
         return *all;
@@ -2320,11 +2322,12 @@ struct EncodeRanks {
     std::vector<std::thread> threads;
     engine::ds41_engine_t head{c.head};
 
-    // rdma = false: no RDMA control channel. tcp_patches: no RDMA for pictures.
-    EncodeRanks(bool rdma, bool tcp_patches, std::chrono::milliseconds late = {}) {
+    // rdma = false: no RDMA control channel. tcp_patches: no RDMA for pictures. vmm: DS41_KV_VMM.
+    EncodeRanks(bool rdma, bool tcp_patches, bool vmm, std::chrono::milliseconds late = {}) {
+        head.kv_vmm_enabled = vmm;
         c.head.rdma_ctrl_enabled_ = rdma;
         c.head.patches_over_tcp = tcp_patches;
-        head.tp4_runtime.vote_all_ranks = ring_vote(c.head);
+        head.tp4_runtime.vote = ring_vote(c.head);
         for (auto& wp : c.workers) {
             wp->rdma_ctrl_enabled_ = rdma;
             threads.emplace_back([this, tcp_patches, late, w = wp.get()] { work(*w, tcp_patches, late); });
@@ -2346,11 +2349,15 @@ private:
     }
     void work(Mesh& w, bool tcp_patches, std::chrono::milliseconds late) {
         engine::ds41_engine_t e(w);
-        e.tp4_runtime.vote_all_ranks = ring_vote(w);
+        e.tp4_runtime.vote = ring_vote(w);
         while (!stop.load()) {
-            const WorkerPollStatus st = poll_worker(w, 20).st;
+            const Got g = poll_worker(w, 20);
+            const WorkerPollStatus st = g.st;
             if (st == WorkerPollStatus::Timeout) continue;
-            if (st == WorkerPollStatus::CmdVisionEncode) {
+            if (st == WorkerPollStatus::CmdResetSlot) {
+                ++evictions;
+                CHECK(g.flags == 0u || reset_slot_verified_lockstep_locked(&e, g.slot_id));
+            } else if (st == WorkerPollStatus::CmdVisionEncode) {
                 const auto hdr = w.worker_vis_encode_hdr_;
                 CHECK(((hdr.flags & ds41::vision_tp::kVisionEncodeFlagRoce) == 0u) == tcp_patches);
                 CHECK(!tcp_patches || w.worker_vis_encode_patches_bf16_ == std::vector<uint16_t>(hdr.patch_bytes / 2u, 0x3f80u));
@@ -2371,17 +2378,18 @@ private:
 // Rank 1 answers a shared encode late, and rank 0 has no memory for the text of that error. The rollback of the slot is an
 // eviction with a vote of its own. If that went out, it would mark the encode as answered, the client would get "too little
 // memory, try again", and the next picture would read the old reply. The session has to end instead.
+// The same without the elastic memory (DS41_KV_VMM=0), where the rollback is a reset.
 void test_shared_encode_owes_replies() {
-    for (const bool rdma : {true, false}) for (const bool tcp : {false, true}) for (const bool kept : {true, false}) {
+    for (const bool vmm : {true, false}) for (const bool rdma : {true, false}) for (const bool tcp : {false, true}) for (const bool kept : {true, false}) {
         for (const bool no_memory : {false, true}) {
-            EncodeRanks r(rdma, tcp, std::chrono::milliseconds(500)); // the limit is 300
+            EncodeRanks r(rdma, tcp, vmm, std::chrono::milliseconds(500)); // the limit is 300
             if (no_memory) r.head.vision_encoder.last_step = [] { t_no_memory = 1; };
             ds41_status_t st = DS41_OK;
             const std::string log = stderr_of([&] { st = submit_shared_encode(r.head, kept); });
             CHECK(t_no_memory == 0 && st == DS41_ERR_INTERNAL && r.c.head.poisoned_ && r.evictions == 0);
             CHECK(times(log, "no acknowledgment (timeout") == (no_memory ? 0 : 1));
         }
-        EncodeRanks r(rdma, tcp);
+        EncodeRanks r(rdma, tcp, vmm);
         CHECK(submit_shared_encode(r.head, kept) == DS41_OK && r.evictions == 0 && r.head.slot_in_use[1] == 1u);
         // All replies are in: too little memory after that costs only this request, and the next picture reads its own replies.
         CHECK(submit_shared_encode(r.head, kept, 0, [] { throw std::bad_alloc(); }) == DS41_ERR_OOM_FLOOR);
@@ -2394,10 +2402,10 @@ void test_shared_encode_owes_replies() {
 // Each allocation of rank 0 between the command and the last reply fails once. Before the first byte the request alone fails.
 // After it the session ends. A session that has ended is never reported as "too little memory, try again".
 void test_shared_encode_without_memory() {
-    for (const bool rdma : {true, false}) for (const bool tcp : {false, true}) for (const bool kept : {true, false}) {
+    for (const bool vmm : {true, false}) for (const bool rdma : {true, false}) for (const bool tcp : {false, true}) for (const bool kept : {true, false}) {
         int failed = 0;
         for (int k = 1;; ++k) {
-            EncodeRanks r(rdma, tcp);
+            EncodeRanks r(rdma, tcp, vmm);
             const size_t sent = r.c.tcp_bytes();
             const uint32_t posted = r.c.posted();
             ds41_status_t st = DS41_OK;

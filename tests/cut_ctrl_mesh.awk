@@ -7,8 +7,8 @@
 #   -v part=epoch     whether rank 0 has an unfinished command
 #   -v part=vote      late_command_vote_locked() of src/engine/10_step_common.cuh
 #   -v part=acks      wait_vision_encode_acks()
-#   -v part=evict     broadcast_evict_parked()
-#   -v part=rollback  the eviction of a slot with its vote, and the end of a session, of src/engine/10_step_common.cuh
+#   -v part=evict     broadcast_evict_parked() and broadcast_reset_slot()
+#   -v part=rollback  the reset and the eviction of a slot with their votes, and the end of a session, of src/engine/10_step_common.cuh
 #   -v part=slot      from the submit in src/engine/14_c_api.cuh: the guard of the slot,
 #   -v part=replies   the guard of replies that workers owe,
 #   -v part=encode    a shared encode from the command to the last reply
@@ -51,8 +51,14 @@ part == "acks" && /^    bool wait_vision_encode_acks\(/ { on = 1; ++cuts }
 part == "acks" && /^    \/\/ P1-1: Coordinated abort/ { on = 0 }
 part == "evict" && /^    bool broadcast_evict_parked\($/ { on = 1; ++cuts }
 part == "evict" && /^    uint32_t last_worker_evict_vmm_tx_id\(/ { on = 0 }
+part == "evict" && /^    bool broadcast_reset_slot\(/ { on = 1; ++cuts }
+part == "evict" && /^    \/\/ DS41_PREFILL_SLICE: continue the suspended/ { on = 0 }
 part == "rollback" && /^inline void latch_kv_vmm_fatal_locked\(.*\{$/ { on = 1; ++cuts }
 part == "rollback" && /^inline uint8_t kv_vmm_local_pressure_flag\(/ { on = 0 }
+part == "rollback" && /^inline bool reset_slot_local_locked\(/ { on = 1; ++cuts }
+part == "rollback" && /^inline bool reset_slot_lockstep_locked\(/ { on = 0 }
+part == "rollback" && /^inline bool reset_slot_verified_lockstep_locked\(/ { on = 1; ++cuts }
+part == "rollback" && /^\/\/ Chunk-class thresholds for the gate/ { on = 0 }
 part == "rollback" && /^struct KvVmmRing \{/ { on = 1; ++cuts }
 part == "rollback" && /^\/\/ Every rank has a command that may go over TCP/ { on = 0 }
 part == "rollback" && /^inline bool kv_vmm_evict_vote_locked\(/ { on = 1; ++cuts }
@@ -70,4 +76,4 @@ part == "fault" && /^    \/\/ WH-10: Control-plane metadata/       { on = 0 }
 part == "fault" && /^    void quiesce_and_poison_ring\(\)/         { on = 1; ++cuts }
 part == "fault" && /^    void record_ring_pending_stream\(/       { on = 0 }
 on { print }
-END { if (on || cuts != (part == "methods" ? 10 : part == "rollback" ? 3 : part == "fault" || part == "late" ? 2 : 1)) { print "cut_ctrl_mesh.awk: piece missing" > "/dev/stderr"; exit 1 } }
+END { if (on || cuts != (part == "methods" ? 10 : part == "rollback" ? 5 : part == "fault" || part == "late" || part == "evict" ? 2 : 1)) { print "cut_ctrl_mesh.awk: piece missing" > "/dev/stderr"; exit 1 } }
