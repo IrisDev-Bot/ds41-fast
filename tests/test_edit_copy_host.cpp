@@ -101,6 +101,54 @@ static void test_long_line() {
         CHECK(found || d.n == 0, "no guess instead of a value that is too far away");
     }
 }
+// The value begins `at` bytes behind the start of its line: it is drafted as a whole or not at all, also where the limit
+// cuts it or one of its letters.
+static void test_cut_at_the_limit() {
+    for (const std::string town : {"Sopot", "Pozna\xC5\x84", "Kyoto \xE4\xBA\xAC"})
+        for (const std::string fill : {"x", "\xC5\xBC"}) // the letters in front of it, one and two bytes long
+            for (size_t at = 15970; at <= 16012; ++at) {
+                std::string p = "id,name,town,sum\n", a = "[\n", name;
+                while (name.size() + 6 + fill.size() <= at) name += fill;
+                name.resize(at - 6, ' '); // behind "4285," and in front of ","
+                for (int i = 0; i < 6; ++i) {
+                    p += std::to_string(4100 + i * 37) + "," + (i == 5 ? name : kNames[i]) + "," + (i == 5 ? town : kTowns[i]) + "," + std::to_string(17 * i + 230) + "\n";
+                    a += "  {\n    \"town\": \"" + (i == 5 ? std::string() : std::string(kTowns[i]) + "\",\n    \"number\": " + std::to_string(4100 + i * 37) + "\n  },\n");
+                }
+                Toy toy;
+                EditCopy e(tokenizer(toy));
+                for (const int32_t t : toy.encode(p)) e.append(t);
+                e.begin_answer();
+                e.append(0);
+                for (const int32_t t : toy.encode(a)) e.append(t);
+                const Draft d = e.propose(8);
+                std::string text;
+                for (int i = 0; i < d.n; ++i) text += toy.tok[static_cast<size_t>(d.token[i])];
+                const bool whole = at + town.size() < 16000; // the comma behind it is in reach
+                CHECK(whole ? text.compare(0, town.size(), town) == 0 : text.empty(), "%zu bytes at %zu: '%s'", town.size(), at, text.c_str());
+            }
+}
+// Columns are counted from the start of a line. The town stands so far inside its line that this start is not looked for,
+// so it gives no place for the name behind it, above all not the one of another column.
+static void test_no_start_of_line() {
+    for (const size_t len : {size_t{100}, size_t{3000}}) {
+        std::string p = "id,note,town,name,rank,sum\n", a = "[\n", note = "short";
+        for (int i = 0; i < 6; ++i) {
+            if (i == 5) while (note.size() < len) note += " x";
+            p += std::to_string(4100 + i * 37) + "," + note + "," + kTowns[i] + "," + kNames[i] + "," + "rank" + kTowns[9 - i] + "," + std::to_string(17 * i + 230) + "\n";
+            a += "  {\n    \"town\": \"" + std::string(kTowns[i]) + "\",\n    \"name\": \"" + (i == 5 ? std::string() : std::string(kNames[i]) + "\"\n  },\n");
+        }
+        Toy toy;
+        EditCopy e(tokenizer(toy));
+        for (const int32_t t : toy.encode(p)) e.append(t);
+        e.begin_answer();
+        e.append(0);
+        for (const int32_t t : toy.encode(a)) e.append(t);
+        const Draft d = e.propose(8);
+        std::string text;
+        for (int i = 0; i < d.n; ++i) text += toy.tok[static_cast<size_t>(d.token[i])];
+        CHECK(len == 100 ? text.compare(0, 6, "Feliks") == 0 : text.empty(), "behind %zu bytes: '%s'", len, text.c_str());
+    }
+}
 static void test_renamed_word() {
     std::string p = "def load(path):\n", a;
     for (int i = 0; i < 9; ++i) p += "    " + std::string(kNames[i]) + " = parse(path, " + kTowns[i] + ")\n";
@@ -613,6 +661,8 @@ int main() {
     test_records(3000);
     test_numbered_lines();
     test_long_line();
+    test_cut_at_the_limit();
+    test_no_start_of_line();
     test_renamed_word();
     test_special_tokens();
     test_first_copy();

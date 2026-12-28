@@ -157,7 +157,7 @@ typedef struct ds41_step_token_t {
     int32_t  token_id;
     uint8_t  is_finished;
     uint8_t  finish_reason;       // 0=none, 1=eos or grammar completion (retain token_id whenever token_id != EOS), 2=length, 3=cancelled, 4=fault (numerical or grammar)
-    uint8_t  from_sam;            // 1 if drafted by Skeleton SAM
+    uint8_t  from_sam;            // 1 if it was a draft copied from earlier text, 0 if the draft model or the target gave it
     uint8_t  reserved;            // finish_reason 4: 1=NaN/Inf, 2=uncertified sample, 3=grammar callback/mask failure; else 0
 } ds41_step_token_t;
 

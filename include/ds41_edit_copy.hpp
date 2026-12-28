@@ -398,6 +398,7 @@ private:
         while (s > stop && text_[s - 1] != '\n' && text_[s - 1] != 0xFF) --s;
         return s;
     }
+    bool starts_line(uint32_t s) const noexcept { return s == 0 || text_[s - 1] == '\n' || text_[s - 1] == 0xFF; }
     // Column of the value [s, s + n) of the source.
     Place place_of(uint32_t s, uint32_t n) const noexcept {
         Place r{};
@@ -416,6 +417,7 @@ private:
         r.ok = true;
         return r;
     }
+    // `line` comes from line_start(). Backward it stops at a line that begins further in front.
     bool move_lines(uint32_t& line, int d) const noexcept {
         const uint32_t from = line;
         for (; d > 0; --d) {
@@ -423,7 +425,7 @@ private:
             if (line >= answer_ || line - from > kNear) return false;
             ++line;
         }
-        for (; d < 0; ++d) { if (line == 0 || from - line > kNear) return false; line = line_start(line - 1); }
+        for (; d < 0 && starts_line(line); ++d) { if (line == 0 || from - line > kNear) return false; line = line_start(line - 1); }
         return line < answer_;
     }
     int lines_between(uint32_t a, uint32_t b) const noexcept { // lines from the line of a to the line of b
@@ -435,7 +437,7 @@ private:
         return neg ? -n : n;
     }
     bool field_in_line(uint32_t line, const Place& pl, uint32_t& s, uint32_t& n) const noexcept { // n = kEnd: no such column
-        const uint32_t stop_at = answer_ - line > kNear ? line + kNear : answer_; // what lies further on in the line is not looked for
+        const uint32_t stop_at = answer_ - line > kNear ? line + kNear : answer_; // `line` is the start of a line
         uint32_t i = line;
         for (int c = 0; c < pl.col; ++i) {
             if (i >= stop_at || text_[i] == '\n' || text_[i] == 0xFF) { n = kEnd; return false; }
@@ -492,6 +494,7 @@ private:
             uint32_t line = pl.line; int d = 1;
             if (a) { d = lines_between(a->src0, was.src); line = line_start(a->src); if (d > 400 || d < -400) return false; }
             if (!move_lines(line, d)) { n = kEnd; return false; }
+            if (!starts_line(line)) { n = 0; return false; } // no column can be counted
             return field_in_line(line, pl, s, n);
         }
         uint32_t k0;

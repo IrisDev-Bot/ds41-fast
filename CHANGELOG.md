@@ -15,8 +15,8 @@
 **Faster**
 
 - **Four Sparks, `top_p`, `top_k` and `min_p`:** most tokens need no second read of the head ([`DS41_FILTER_PASS_LIST`](docs/tuning.md#ds41_filter_pass_list)). With `top_p` 0.95: +3.3, +1.6 and +3.0% with 1, 4 and 8 chats, measured with our own test texts. The answers stay the same. Update all nodes together: v0.20.3 on one of them is refused.
-- **Fewer wrong guesses with one or two chats:** one of the sources of guessed tokens is gone. It looked for earlier text of the same shape with other names in it, and about 1 of 6 guesses was right, less than they cost. Calculated from recorded answers: +0.1 to +0.2% with one chat, +0.5 to +0.9% with two. Not measured on Sparks yet. The answers stay the same. Found by Christopher Owen, `@christopherowen`.
-- **Tables with a line of several MB:** copied drafts with changes (`DS41_EDIT_COPY`) read the whole line again for every token, up to 4&nbsp;ms of CPU time at 4&nbsp;MB. Now they stop after 16,000 bytes. Found by Christopher Owen, `@christopherowen`.
+- **Fewer wrong guesses with one or two chats:** one of the sources of guessed tokens is gone. It looked for earlier text of the same shape with other names in it, and about 1 of 6 guesses was right, less than they cost. Calculated from recorded answers: +0.1 to +0.2% with one chat, +0.5 to +0.9% with two. Not measured on Sparks yet. The answers stay the same; only with [`DS41_SPEC_VERIFY_MODE`](docs/tuning.md) set to something else than its default `gumbel` and a temperature above 0, the same seed can give another, equally right text. Found by Christopher Owen, `@christopherowen`.
+- **Tables with a line of several MB:** copied drafts with changes (`DS41_EDIT_COPY`) read the whole line again for every token, up to 4&nbsp;ms of CPU time at 4&nbsp;MB. Now they look at the first 16,000 bytes of a line, and they no longer take a value from the wrong column when a line is long. Found by Christopher Owen, `@christopherowen`.
 
 **Fixed**
 
