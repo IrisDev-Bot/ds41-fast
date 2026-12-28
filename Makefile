@@ -2334,12 +2334,17 @@ test-l2pf-windows-gpu: $(BUILD)/test_l2pf_windows_gpu
 	./$<
 
 # DS41_PAGE_KINDS on one GB10: bytes, speed of one kind against both, memory given back.
-.PHONY: test-page-kinds-gpu
+.PHONY: test-page-kinds-gpu test-page-kinds-postload-gpu
 $(BUILD)/test_page_kinds_gpu: tests/test_page_kinds_gpu.cu $(BUILD)/ds41_page_kinds.o $(LIB_CUDA_HDRS) | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) $< $(BUILD)/ds41_page_kinds.o -lcuda -o $@
 
 test-page-kinds-gpu: $(BUILD)/test_page_kinds_gpu
 	./$<
+
+test-page-kinds-postload-gpu: $(BUILD)/test_page_kinds_gpu
+	@out=$$(./$< --postload 2>&1); rc=$$?; printf '%s\n' "$$out"; \
+	test $$rc -eq 0 || exit $$rc; \
+	echo "$$out" | grep -q 'postload=1 .*return order=0,2,1' || { echo 'INCONCLUSIVE: no change of order'; exit 3; }
 
 # Compiles the runtime TU into the test; the other library objects satisfy its host references.
 .PHONY: test-numeric-quarantine-gpu

@@ -27,6 +27,30 @@ void test_switch() {
     }
 }
 
+void test_postload() {
+    CHECK(postload_mode(nullptr) == 0 && postload_mode("") == 0 && postload_mode("0") == 0);
+    CHECK(postload_mode("1") == 1 && postload_mode("2") == 2);
+    CHECK(!postload_mode("10") && !postload_mode(" 1") && !postload_mode("-1") && !postload_mode("3"));
+    using Order = std::array<size_t, 3>;
+    const Order old{0, 1, 2}, changed{0, 2, 1};
+    Piles p;
+    p.page[0].resize(17);
+    for (size_t draft : {1u, 2u}) for (size_t a = 0; a < 9; ++a) for (size_t b = 0; b < 9; ++b) {
+        p.draft = draft;
+        p.page[1].resize(a);
+        p.page[2].resize(b);
+        CHECK(return_order(p, 0) == old && return_order(p, 2) == old);
+        const auto valid = [&](Order order) {
+            if (order != old && order != changed) return false;
+            if (!a || !b) return order == old;
+            return p.page[order.back()].size() >= b && (order.back() == draft || p.page[draft].size() < b);
+        };
+        CHECK(valid(return_order(p, 1)));
+        CHECK(!valid({1, 2, 0}) && !valid({0, 1, 1})); // unclear first out, or one pile twice
+        if (draft == 1 && a && b) CHECK(!valid(a < b ? changed : old));
+    }
+}
+
 void test_layers_of() {
     CHECK(layers_of(0u, {}).empty());
     CHECK((layers_of(P + 1u, {}) == std::vector<int>{kCold, kCold}));
@@ -164,6 +188,7 @@ void test_unclear() {
 int main() {
     test_unclear();
     test_switch();
+    test_postload();
     test_layers_of();
     test_piles();
     test_border();
