@@ -386,10 +386,11 @@ $(COPY_STEP_GEN)/read.inc: src/engine/12_step_tp4.cuh src/engine/14_c_api.cuh te
 		live 'const int32_t slot_live        =' \
 		accept 'if (packet) {\naccepted_primary = packet->accepted_primary;' \
 		commit 'for (int j = 0; j < stream_count; ++j) {' \
-		trace 'q.neural   ='
+		trace 'q.neural   =' \
+		guard 'if (!ds41::numeric_guard::all_in_vocab(v_tokens.data(), total_verify_rows, ds41::kVocabSize)) {'
 	python3 -B tests/extract_methods.py --each src/engine/14_c_api.cuh $(@D) read 'eng->copy_draft_max_chats ='
 
-COPY_STEP_DEPS := tests/test_copy_step_host.cpp tests/edit_copy_toy.hpp $(COPY_STEP_GEN)/read.inc include/ds41_edit_copy.hpp include/ds41_prompt_lookup.hpp include/ds41_profiled_budget.hpp include/ds41_dspark_adapt_blk.hpp include/ds41_c1_adaptive_depth.hpp include/ds41_request_spec_state.hpp include/ds41_spec.hpp include/ds41_spec_memory.hpp include/ds41_spec_trace.hpp include/ds41_stochastic_sam.hpp include/ds41_tp2_dynamic_k.hpp include/ds41_tp2_knapsack_k.hpp include/ds41_kv_layout.hpp include/ds41_corpus_suffix.hpp include/ds41_draft_end.hpp include/ds41_tp2_cold_shield.hpp include/ds41_block_verify.hpp include/ds41_fast.h
+COPY_STEP_DEPS := tests/test_copy_step_host.cpp tests/edit_copy_toy.hpp $(COPY_STEP_GEN)/read.inc include/ds41_edit_copy.hpp include/ds41_prompt_lookup.hpp include/ds41_profiled_budget.hpp include/ds41_dspark_adapt_blk.hpp include/ds41_c1_adaptive_depth.hpp include/ds41_request_spec_state.hpp include/ds41_spec.hpp include/ds41_spec_memory.hpp include/ds41_spec_trace.hpp include/ds41_stochastic_sam.hpp include/ds41_tp2_dynamic_k.hpp include/ds41_tp2_knapsack_k.hpp include/ds41_kv_layout.hpp include/ds41_corpus_suffix.hpp include/ds41_draft_end.hpp include/ds41_tp2_cold_shield.hpp include/ds41_block_verify.hpp include/ds41_numeric_guard.hpp include/ds41_fast.h
 $(BUILD)/test_copy_step_host: $(COPY_STEP_DEPS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) -I$(COPY_STEP_GEN) $< -o $@
 test-host: $(BUILD)/test_copy_step_host

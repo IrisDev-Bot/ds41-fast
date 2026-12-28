@@ -6056,7 +6056,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         if (!outside(rows[j + 1])) continue;
                         quarantine(sds, rows[j + 1], "draft", j);
                         sds.draft_slot_at(j, draft_toks, max_k_neural) = 0;
-                        if (outside(sds.sam_specs[j].sam_tok)) sds.sam_specs[j] = {};
+                        // A copy may be longer than the drafter's own drafts. Only these have an entry here.
+                        if (j < ds41::runtime::kMaxSpecK && outside(sds.sam_specs[j].sam_tok)) sds.sam_specs[j] = {};
                     }
                 }
                 for (int32_t fi = 0; fi < fork_active_count; ++fi) { // forks belong to the only chat of the step

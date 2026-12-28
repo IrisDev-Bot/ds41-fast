@@ -1,11 +1,12 @@
 // Host test of the lines of the decode step that give several chats at once their copied drafts (DS41_EDIT_COPY_CHATS,
-// DS41_COPY_DRAFT_CHATS). tests/extract_methods.py cuts them out of the engine, so the lines that ship run here.
+// DS41_COPY_DRAFT_CHATS), and of the guard against drafts that do not exist. tests/extract_methods.py cuts them out of the engine, so the lines that ship run here.
 #include "../include/ds41_c1_adaptive_depth.hpp"
 #include "../include/ds41_corpus_suffix.hpp"
 #include "../include/ds41_draft_end.hpp"
 #include "../include/ds41_dspark_adapt_blk.hpp"
 #include "../include/ds41_edit_copy.hpp"
 #include "../include/ds41_fast.h"
+#include "../include/ds41_numeric_guard.hpp"
 #include "../include/ds41_profiled_budget.hpp"
 #include "../include/ds41_prompt_lookup.hpp"
 #include "../include/ds41_request_spec_state.hpp"
@@ -524,7 +525,82 @@ static void test_tails() {
     CHECK(t.behind > t.behind_cut && t.behind_cut && t.copied && t.partly, "every case came up");
 }
 
+// A copied token that does not exist, at every depth of the longest copy: only its chat ends, token 0 takes its place, and
+// nothing else of the slot changes. The entries per depth of the drafter's own tokens end before a long copy does.
+static void test_guard() {
+    constexpr int kLong = ds41::kv_layout::kMaxCopyK, max_k_neural = 5;
+    static_assert(kLong == 15 && ds41::runtime::kMaxSpecK == 8);
+    struct Chat {
+        ds41::numeric_guard::Fault fault = ds41::numeric_guard::Fault::kNone;
+        bool faulted() const { return fault == ds41::numeric_guard::Fault::kUncertified; }
+    };
+    struct { std::map<uint64_t, Chat> reqs; } state;
+    auto* engine = &state;
+#include "slot.inc"
+    ;
+    const int fork_active_count = 0;
+    int32_t fork_lens[4]{}, fork_alt_toks[4]{}, fork_cont_toks[8]{};
+    const int32_t fork_sib_batch_rows[4]{};
+    struct { int32_t alt_tok[4], cont_tok[8]; } pending_prepare_fork_cmd{};
+    for (int depth = 1; depth <= kLong; ++depth) for (const bool behind : {false, true}) for (const int32_t bad : {ds41::kVocabSize, -1}) {
+        if (behind && depth > ds41::runtime::kMaxSpecK) continue; // a copy behind the drafter ends there
+        state.reqs = {{0u, {}}, {1u, {}}};
+        std::vector<int32_t> draft_toks(static_cast<size_t>(max_k_neural), 100), v_tokens;
+        std::vector<SpecDecodeSlot> dec_slots(2);
+        for (size_t i = 0; i < 2; ++i) {
+            auto& sds = dec_slots[i];
+            sds.req_id = i;
+            sds.batch_offset = static_cast<int32_t>(v_tokens.size());
+            sds.used_copy_draft = !behind || i == 1;
+            if (sds.used_copy_draft) {
+                sds.draft_source = ds41::c1::DraftSource::EditCopy;
+                sds.k_slot = kLong;
+                sds.copy_tokens.assign(static_cast<size_t>(kLong), 200);
+            } else {
+                sds.neural_idx = 0;
+                sds.k_neural = max_k_neural;
+                sds.sam_chain_tokens.assign(3, 300);
+                sds.k_slot = max_k_neural + 3;
+            }
+            // What stands behind the entries of the drafter's tokens looks like a token that does not exist.
+            std::fill(std::begin(sds.p19c_h_bucket), std::end(sds.p19c_h_bucket), uint8_t{0xff});
+            std::fill(std::begin(sds.p19c_sam_order), std::end(sds.p19c_sam_order), -1);
+            std::fill(std::begin(sds.p19c_sam_cross), std::end(sds.p19c_sam_cross), uint8_t{0xff});
+            std::fill(std::begin(sds.draft_survival), std::end(sds.draft_survival), -1.0f);
+            for (auto& spec : sds.sam_specs) spec = ds41::stoch_sam::SamProposalSpec::point_mass(400, 7);
+            if (i == 0) {
+                sds.draft_slot_at(depth - 1, draft_toks, max_k_neural) = bad;
+                if (depth <= ds41::runtime::kMaxSpecK) sds.sam_specs[depth - 1].sam_tok = bad;
+            }
+            v_tokens.push_back(500);
+            for (int j = 0; j < sds.rows() - 1; ++j) v_tokens.push_back(sds.draft_token_at(j, draft_toks, max_k_neural));
+        }
+        const auto rows_before = v_tokens;
+        const int total_verify_rows = static_cast<int>(v_tokens.size());
+        const std::string log = logged([&] {
+#include "guard.inc"
+        });
+        CHECK(log.find("req=0 ") != std::string::npos && log.find(": draft " + std::to_string(depth - 1) + " is token " + std::to_string(bad)) != std::string::npos, "depth %d: %s", depth, log.c_str());
+        CHECK(state.reqs[0].faulted() && !state.reqs[1].faulted(), "depth %d: only the chat of the bad token ends", depth);
+        for (int row = 0; row < total_verify_rows; ++row)
+            CHECK(v_tokens[static_cast<size_t>(row)] == (row == depth ? 0 : rows_before[static_cast<size_t>(row)]), "depth %d: row %d", depth, row);
+        for (size_t i = 0; i < 2; ++i) {
+            const auto& sds = dec_slots[i];
+            for (int j = 0; j < sds.k_slot; ++j)
+                CHECK(sds.draft_token_at(j, draft_toks, max_k_neural) == v_tokens[static_cast<size_t>(sds.batch_offset + 1 + j)], "depth %d: draft %d of chat %zu", depth, j, i);
+            for (int j = 0; j < ds41::runtime::kMaxSpecK; ++j) {
+                const bool cleared = i == 0 && j == depth - 1;
+                const auto& spec = sds.sam_specs[j];
+                CHECK(cleared ? spec.sam_tok == -1 && spec.kind == ds41::stoch_sam::SamProposalKind::PureNeural : spec.sam_tok == 400 && spec.match_order == 7, "depth %d: entry %d of chat %zu", depth, j, i);
+                CHECK(sds.p19c_h_bucket[j] == 0xff && sds.p19c_sam_order[j] == -1 && sds.p19c_sam_cross[j] == 0xff && sds.draft_survival[j] == -1.0f,
+                      "depth %d: something behind the entries of chat %zu changed", depth, i);
+            }
+        }
+    }
+}
+
 int main() {
+    test_guard();
     test_lookup();
     test_tails();
     test_steps(1200, 1);
