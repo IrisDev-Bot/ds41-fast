@@ -2067,8 +2067,8 @@ fn engine_submit_with_grammar(
     if rc != ffi::DS41_OK {
         return (rc, None, None);
     }
-    if let Some(hooks) = grammar.and_then(|g| g.hooks(params.max_tokens)) {
-        let grc = engine.set_request_grammar(params.request_id, Some(hooks));
+    if let Some((hooks, first_checked)) = grammar.and_then(|g| g.hooks(params.max_tokens)) {
+        let grc = engine.set_request_grammar(params.request_id, Some(hooks), first_checked);
         if grc != ffi::DS41_OK {
             let cancel_rc = engine.cancel(params.request_id);
             let out_rc = if cancel_rc == ffi::DS41_ERR_INTERNAL {
@@ -2815,7 +2815,7 @@ impl EngineDriver {
         prompt_ids: Vec<i32>,
         images: Vec<vision::PreparedImage>,
         opts: ffi::Ds41SubmitOpts,
-        grammar: Option<Arc<json_schema::SchemaMask>>,
+        grammar: Option<think_budget::Constraint>,
         timeout: Duration,
         disconnected: &dyn Fn() -> bool,
         may_wait: bool,

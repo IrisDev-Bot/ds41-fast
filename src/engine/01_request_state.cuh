@@ -205,7 +205,7 @@ struct ActiveReq {
     // top_p, top_k and min_p. `params` does not hold them: the pass and the drafter work as without them.
     ds41::TokenFilter     filter;
     // A token of the pass is not final before rank 0 has checked it, so nothing may commit or reuse it earlier.
-    bool checks_tokens() const noexcept { return grammar.active() || filter.on(); }
+    bool checks_tokens() const noexcept { return grammar.checks(generated) || filter.on(); }
     bool                  stepped = false;
 };
 

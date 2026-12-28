@@ -2,8 +2,9 @@
 """Checks thinking_token_budget on a running server: python3 tests/live_think_budget.py http://127.0.0.1:8199 [chats at once]
 
 The thinking up to the budget must be the same text as without one, alone and with several chats at once, at temperature 0 and 1.
-Temperature 1 needs the default DS41_SPEC_VERIFY_MODE=gumbel.
-Then a tool call behind the budget, and the speed of one chat with a budget it does not reach. Run it on an idle server.
+Then chats without a budget next to one with it, a tool call behind the budget, and the speed of a lone chat that never reaches
+its budget. Run it on an idle server with one, two and four Sparks, each time once for every DS41_SPEC_VERIFY_MODE (gumbel, token,
+block, c1_block). With c1_block pass 1 as chats at once: the text of a seed depends on their number there.
 """
 import json
 import sys
@@ -81,6 +82,31 @@ for at_once in sorted({1, CHATS}):
         for ok, what in pool.map(same_until_budget, jobs):
             check(ok, what)
 
+print("-- chats without a budget next to one with it")
+
+
+def neighbours(budget):
+    """The texts and the time of all but the first of the chats, which start together."""
+    start = time.monotonic()
+    with ThreadPoolExecutor(CHATS) as pool:
+        first = pool.submit(ask, PROMPTS[0], 700, budget, 1)
+        others = [pool.submit(ask, PROMPTS[i % len(PROMPTS)], 700, None, 1) for i in range(1, CHATS)]
+        texts = [o.result()[0] for o in others]
+        seconds = time.monotonic() - start
+        first.result()
+    return texts, seconds
+
+
+if CHATS > 1:
+    alone, _ = neighbours(None)
+    seconds = {None: [], 650: []}
+    for budget in (None, 650, 650, None) * 2:
+        texts, took = neighbours(budget)
+        seconds[budget].append(took)
+        check(texts == alone, f"budget of the first chat {budget}: the texts of the others are the same")
+    plain, beside = (sum(seconds[b]) / len(seconds[b]) for b in (None, 650))
+    print(f"the others need {plain:.2f} s, next to a budget {beside:.2f} s ({(beside / plain - 1) * 100:+.1f} %)")
+
 print("-- tool calls behind the budget")
 for budget in (0, 64, 256):
     message, choice, n = ask("Create hello.py, a script that prints the first 20 primes. Use the tool.", 2048, budget, tools=TOOLS)
@@ -91,7 +117,7 @@ for budget in (0, 64, 256):
         ok = False
     check(ok, f"budget {budget}: {n} tokens of thinking, reached={choice.get('thinking_budget_reached')}, {choice['finish_reason']}")
 
-print("-- one chat, tokens per second (the hooks are on, but the budget of 599 of 600 tokens is hardly reached)")
+print("-- one chat, tokens per second (a budget of 599 of 600 tokens)")
 rate(None)
 rates = {None: [], 599: []}
 for budget in (None, 599, 599, None) * 3:

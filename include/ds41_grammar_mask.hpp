@@ -30,6 +30,7 @@ namespace ds41::grammar {
 inline constexpr int32_t kAdvanceContinue = 0;
 inline constexpr int32_t kAdvanceComplete = 1;
 inline constexpr int32_t kAdvanceDeadEnd  = -1;
+inline constexpr int32_t kAdvanceFree     = 2; // all later tokens are free: the hooks go
 
 inline bool env_redraw_test() noexcept { const char* v = std::getenv("DS41_REDRAW_TEST"); return v && std::strcmp(v, "1") == 0; }
 inline constexpr TokenFilter kRedrawTestFilters[] = {{0.95f, 0, 0.0f}, {0.9f, 0, 0.0f}, {1.0f, 20, 0.0f}, {1.0f, 0, 0.05f}, {0.8f, 40, 0.01f}};
@@ -118,7 +119,7 @@ public:
     GrammarController(const GrammarController&) = delete;
     GrammarController& operator=(const GrammarController&) = delete;
 
-    GrammarController(GrammarController&& other) noexcept : hooks_(other.hooks_) {
+    GrammarController(GrammarController&& other) noexcept : hooks_(other.hooks_), first_checked_(other.first_checked_) {
         other.hooks_ = ds41_grammar_hooks_t{};
     }
 
@@ -126,6 +127,7 @@ public:
         if (this != &other) {
             reset();
             hooks_ = other.hooks_;
+            first_checked_ = other.first_checked_;
             other.hooks_ = ds41_grammar_hooks_t{};
         }
         return *this;
@@ -135,9 +137,18 @@ public:
         return hooks_.build_verify_masks != nullptr && hooks_.advance_committed != nullptr;
     }
 
+    // Whether a step of a request that has `generated` tokens needs the masks.
+    bool checks(int32_t generated) const noexcept { return active() && generated >= first_checked_; }
+
+    // How many tokens a step that does not check may still commit. The next one needs a mask.
+    int32_t room(int32_t generated) const noexcept {
+        return active() && generated < first_checked_ ? first_checked_ - generated : std::numeric_limits<int32_t>::max();
+    }
+
     void reset() noexcept {
         const ds41_grammar_hooks_t old = hooks_;
         hooks_ = ds41_grammar_hooks_t{};
+        first_checked_ = 0;
         if (old.destroy != nullptr) {
             try {
                 old.destroy(old.user_ctx);
@@ -149,7 +160,8 @@ public:
 
     // Takes ownership of `hooks`. Validates operational callbacks, requires `destroy != nullptr`
     // whenever `user_ctx != nullptr`, and rejects self-reinstallation of an already-owned context.
-    bool install(const ds41_grammar_hooks_t* hooks) noexcept {
+    // The first `first_checked` tokens are free: the engine draws them as without hooks and only reports them.
+    bool install(const ds41_grammar_hooks_t* hooks, uint32_t first_checked = 0u) noexcept {
         if (hooks == nullptr) {
             reset();
             return true;
@@ -165,6 +177,7 @@ public:
         }
         reset();
         hooks_ = *hooks;
+        first_checked_ = static_cast<int32_t>(std::min<uint32_t>(first_checked, std::numeric_limits<int32_t>::max()));
         return true;
     }
 
@@ -191,8 +204,8 @@ public:
         if (!tokens) return kAdvanceDeadEnd;
         try {
             const int32_t rc = hooks_.advance_committed(hooks_.user_ctx, tokens, num_tokens);
-            // Accept ONLY explicit continue (0) or complete (1); any other code fails closed!
-            return (rc == kAdvanceContinue || rc == kAdvanceComplete) ? rc : kAdvanceDeadEnd;
+            // Accept ONLY continue (0), complete (1) and free (2); any other code fails closed!
+            return (rc == kAdvanceContinue || rc == kAdvanceComplete || rc == kAdvanceFree) ? rc : kAdvanceDeadEnd;
         } catch (...) {
             return kAdvanceDeadEnd;
         }
@@ -200,6 +213,29 @@ public:
 
 private:
     ds41_grammar_hooks_t hooks_{};
+    int32_t first_checked_ = 0;
+};
+
+// What a step without masks has accepted, cut to `room` tokens. If the last one left is a draft, the step ends as if the target
+// had drawn that token itself: the KV rows and the state of the drafter then follow from the count, as after any refused draft.
+struct AcceptedStep {
+    int     tokens   = 0;     // that the step commits
+    int     drafts   = 0;     // accepted in the main path
+    bool    sibling  = false; // a fork goes on behind them
+    int32_t fork     = -1;
+    int32_t cut_hit  = 0;     // draft_end, cold_shield
+    int32_t end_hit  = 0;
+
+    void cut(int32_t room) noexcept {
+        if (tokens <= room) return;
+        tokens  = room;
+        cut_hit = end_hit = 0;
+        if (tokens <= drafts + 1) {
+            drafts  = tokens - 1;
+            sibling = false;
+            fork    = -1;
+        }
+    }
 };
 
 // The pass draws every token without a mask, with the recorded graph and the 4-bit head. The noise of a token depends only on

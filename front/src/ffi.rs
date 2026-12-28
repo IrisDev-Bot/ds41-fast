@@ -391,7 +391,7 @@ type FnBuildVerifyMasks = unsafe extern "C" fn(
 type FnAdvanceCommitted = unsafe extern "C" fn(*mut c_void, *const i32, usize) -> i32;
 type FnDestroyGrammar = unsafe extern "C" fn(*mut c_void);
 type FnSetRequestGrammar =
-    unsafe extern "C" fn(*mut c_void, u64, *const Ds41GrammarHooks) -> i32;
+    unsafe extern "C" fn(*mut c_void, u64, *const Ds41GrammarHooks, u32) -> i32;
 
 /// `ds41_tokenizer_t` (optional symbol `ds41_engine_set_tokenizer`).
 #[repr(C)]
@@ -433,7 +433,7 @@ unsafe extern "C" fn tokenizer_encode(ctx: *const c_void, text: *const u8, len: 
     ids.len() as i32
 }
 
-/// `ds41_grammar_hooks_t` (optional symbol `ds41_engine_set_request_grammar`).
+/// `ds41_grammar_hooks_t` (optional symbol `ds41_engine_set_request_grammar_from`).
 /// Raw C descriptor; do not copy/clone because `user_ctx` has single-owner lifetime semantics.
 #[repr(C)]
 pub struct Ds41GrammarHooks {
@@ -751,7 +751,7 @@ impl LoadedEngine {
             let fn_set_stream_slack: Option<FnSetStreamSlack> =
                 sym("ds41_engine_set_stream_slack").ok().map(|p| std::mem::transmute::<*mut c_void, FnSetStreamSlack>(p));
             let fn_set_request_grammar: Option<FnSetRequestGrammar> =
-                sym("ds41_engine_set_request_grammar").ok().map(|p| std::mem::transmute::<*mut c_void, FnSetRequestGrammar>(p));
+                sym("ds41_engine_set_request_grammar_from").ok().map(|p| std::mem::transmute::<*mut c_void, FnSetRequestGrammar>(p));
             let fn_set_tokenizer: Option<FnSetTokenizer> =
                 sym("ds41_engine_set_tokenizer").ok().map(|p| std::mem::transmute::<*mut c_void, FnSetTokenizer>(p));
 
@@ -1305,22 +1305,22 @@ impl LoadedEngine {
             && (self.info().capabilities & DS41_CAP_GRAMMAR_MASK) != 0
     }
 
-    /// Attach or clear per-request constrained grammar callbacks.
+    /// Attach or clear per-request constrained grammar callbacks. They allow everything for the first `first_checked` tokens.
     /// Ownership of `hooks` transfers to the engine only when this returns `DS41_OK`; on any
     /// error `hooks` is dropped automatically and releases its context exactly once.
-    pub fn set_request_grammar(&self, req_id: u64, hooks: Option<OwnedGrammarHooks>) -> i32 {
+    pub fn set_request_grammar(&self, req_id: u64, hooks: Option<OwnedGrammarHooks>, first_checked: u32) -> i32 {
         let Some(f) = self.fn_set_request_grammar else {
             return DS41_ERR_INVALID_ARG;
         };
         match hooks {
             Some(owned) => {
-                let rc = unsafe { f(self.eng, req_id, &owned.0 as *const Ds41GrammarHooks) };
+                let rc = unsafe { f(self.eng, req_id, &owned.0 as *const Ds41GrammarHooks, first_checked) };
                 if rc == DS41_OK {
                     std::mem::forget(owned);
                 }
                 rc
             }
-            None => unsafe { f(self.eng, req_id, std::ptr::null()) },
+            None => unsafe { f(self.eng, req_id, std::ptr::null(), 0) },
         }
     }
 

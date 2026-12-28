@@ -1,6 +1,7 @@
 #include "ds41_fast.h"
 #include "ds41_grammar_mask.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <cmath>
@@ -11,7 +12,10 @@
 #include <new>
 #include <random>
 #include <stdexcept>
+#include <utility>
 #include <vector>
+
+extern "C" ds41_status_t ds41_mock_drafts(ds41_engine_t* engine, uint32_t drafts); // src/mock_engine.cpp
 
 namespace {
 
@@ -654,6 +658,114 @@ void test_exact_equivalence_m1_vs_m6_tp4_with_rejection_and_think() {
     }
 }
 
+// Like a budget for the thinking: the tokens before `first` are free, the one behind them must be `kEnd`, the rest is free again.
+struct EndAfter {
+    static constexpr int32_t kEnd = 128799;
+    int32_t first;
+    std::vector<int32_t> seen;
+    int  masks = 0;
+    int* gone;
+
+    static ds41_grammar_hooks_t hooks(EndAfter* self) {
+        return {self,
+            [](void* ctx, const int32_t*, size_t drafts, uint32_t words, uint32_t* masks, uint8_t* active) -> int32_t {
+                auto& s = *static_cast<EndAfter*>(ctx);
+                ++s.masks;
+                assert(static_cast<int32_t>(s.seen.size()) == s.first); // never earlier
+                std::fill_n(active, drafts + 1, uint8_t{0});
+                std::fill_n(masks, words, 0u);
+                masks[kEnd / 32] = 1u << (kEnd % 32);
+                active[0] = 1;
+                return 0;
+            },
+            [](void* ctx, const int32_t* tokens, size_t n) -> int32_t {
+                auto& s = *static_cast<EndAfter*>(ctx);
+                s.seen.insert(s.seen.end(), tokens, tokens + n);
+                return s.seen.back() == kEnd ? ds41::grammar::kAdvanceFree : ds41::grammar::kAdvanceContinue;
+            },
+            [](void* ctx) { ++*static_cast<EndAfter*>(ctx)->gone; }};
+    }
+};
+
+void test_step_cut_before_a_mask() {
+    using ds41::grammar::AcceptedStep;
+    const auto cut = [](AcceptedStep s, int32_t room) { s.cut(room); return s; };
+    const auto is = [](const AcceptedStep& s, int tokens, int drafts, int32_t fork, int32_t end_hit) {
+        return s.tokens == tokens && s.drafts == drafts && s.sibling == (fork >= 0) && s.fork == fork && s.cut_hit == 0 && s.end_hit == end_hit;
+    };
+    // Five drafts and the token of the target.
+    const AcceptedStep plain{6, 5, false, -1, 0, 0};
+    for (int32_t room : {6, 7, std::numeric_limits<int32_t>::max()}) assert(is(cut(plain, room), 6, 5, -1, 0));
+    for (int32_t room = 1; room <= 5; ++room) assert(is(cut(plain, room), room, room - 1, -1, 0));
+    // Two drafts, then fork 1 with its root and two more tokens.
+    const AcceptedStep fork{5, 2, true, 1, 0, 0};
+    assert(is(cut(fork, 5), 5, 2, 1, 0) && is(cut(fork, 4), 4, 2, 1, 0));
+    assert(is(cut(fork, 3), 3, 2, -1, 0) && is(cut(fork, 1), 1, 0, -1, 0));
+    assert(is(cut({4, 3, false, -1, 0, 1}, 4), 4, 3, -1, 1) && is(cut({4, 3, false, -1, 1, 1}, 2), 2, 1, -1, 0));
+
+    int gone = 0;
+    EndAfter ctx{5, {}, 0, &gone};
+    const auto h = EndAfter::hooks(&ctx);
+    ds41::grammar::GrammarController g;
+    assert(!g.checks(0) && g.room(0) == std::numeric_limits<int32_t>::max());
+    assert(g.install(&h, 5u));
+    assert(!g.checks(0) && !g.checks(4) && g.checks(5) && g.room(0) == 5 && g.room(4) == 1);
+    assert(g.room(5) == std::numeric_limits<int32_t>::max()); // the masks take over
+    ds41::grammar::GrammarController moved(std::move(g));
+    assert(moved.room(3) == 2 && !g.checks(9));
+    moved.reset();
+    assert(gone == 1 && !moved.checks(9));
+}
+
+// On an engine that drafts: the free tokens are the ones of a request without hooks, no mask is asked for before they are used
+// up, and the hooks are gone behind the forced token. A request in the same batch does not change.
+void test_free_first_tokens(ds41_engine_t* eng) {
+    const auto run = [&](float temperature, int32_t first, uint32_t drafts, int* masks) {
+        assert(ds41_mock_drafts(eng, drafts) == DS41_OK);
+        int gone = 0;
+        EndAfter ctx{first, {}, 0, &gone};
+        const int32_t prompt[2] = {0, 10};
+        for (uint64_t id : {70ULL, 71ULL}) {
+            ds41_req_params_t p{};
+            p.request_id  = id;
+            p.seed        = 7;
+            p.temperature = temperature;
+            p.top_p       = 1.0f;
+            p.max_tokens  = 24;
+            assert(ds41_engine_submit(eng, &p, prompt, 2) == DS41_OK);
+        }
+        if (first >= 0) {
+            const auto h = EndAfter::hooks(&ctx);
+            assert(ds41_engine_set_request_grammar_from(eng, 70, &h, static_cast<uint32_t>(first)) == DS41_OK);
+        }
+        std::vector<int32_t> got[2];
+        for (int step = 0; step < 64; ++step) {
+            ds41_step_token_t out[64]{};
+            size_t n = 0;
+            assert(ds41_engine_step(eng, out, 64, &n) == DS41_OK);
+            for (size_t i = 0; i < n; ++i) got[out[i].request_id - 70].push_back(out[i].token_id);
+            assert(gone == (first >= 0 && static_cast<int32_t>(got[0].size()) > first ? 1 : 0));
+        }
+        assert(ds41_mock_drafts(eng, 0) == DS41_OK);
+        if (masks) *masks = ctx.masks;
+        if (first >= 0) assert(static_cast<int32_t>(ctx.seen.size()) == first + 1);
+        return std::pair{got[0], got[1]};
+    };
+    for (float temperature : {0.0f, 1.0f}) {
+        const auto [free, neighbour] = run(temperature, -1, 0, nullptr);
+        assert(free.size() > 12u);
+        for (uint32_t drafts : {0u, 1u, 3u, 7u}) {
+            for (int32_t first = 0; first < 12; ++first) {
+                int masks = 0;
+                const auto [cut, same] = run(temperature, first, drafts, &masks);
+                assert(same == neighbour && masks == 1 && cut[static_cast<size_t>(first)] == EndAfter::kEnd);
+                assert(std::equal(free.begin(), free.begin() + first, cut.begin()));
+                assert(std::equal(free.begin() + first + 1, free.end(), cut.begin() + first + 1, cut.end())); // drawn by position
+            }
+        }
+    }
+}
+
 void test_mock_engine_c_api_grammar_lifecycle() {
     ds41_init_cfg_t cfg{};
     cfg.abi_version   = DS41_ABI_VERSION;
@@ -914,6 +1026,7 @@ void test_mock_engine_c_api_grammar_lifecycle() {
         assert(ds41_engine_abort_all(eng) == DS41_OK);
     }
 
+    test_free_first_tokens(eng);
     ds41_engine_destroy(eng);
 }
 
@@ -921,11 +1034,12 @@ void test_mock_engine_c_api_grammar_lifecycle() {
 
 int main() {
     test_controller_raii();
+    test_step_cut_before_a_mask();
     test_redraw_equals_masks_in_the_pass();
     test_ced_forced_token_predicate_integration();
     test_tp4_sharded_masked_argmax_0ulp_parity_and_fault_guard();
     test_exact_equivalence_m1_vs_m6_tp4_with_rejection_and_think();
     test_mock_engine_c_api_grammar_lifecycle();
-    std::printf("PASS: test_json_grammar_spec_host (all 5 suites)\n");
+    std::printf("PASS: test_json_grammar_spec_host (all 7 suites)\n");
     return 0;
 }

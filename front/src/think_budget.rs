@@ -1,7 +1,8 @@
 //! `thinking_token_budget` of a request: at most so many tokens of thinking, then `</think>`, then the answer.
 //!
-//! It uses the grammar hooks of the engine. Before the budget is used up they allow everything. The one row behind it allows
-//! only `</think>`, and the engine cuts drafts that go on. If the budget ends inside a character, the character is finished first.
+//! It uses the grammar hooks of the engine. The engine checks no token before the budget is used up, unless there is a schema, too.
+//! The one row behind it allows only `</think>`, and then the hooks go. If the budget ends inside a character, the character is
+//! finished first.
 
 use crate::json_schema::{AdvanceStatus, GrammarSession, SchemaMask, SchemaSession};
 use crate::{encoding1214, ffi, tokenizer1214::BpeTokenizer1214, JsonVal};
@@ -63,12 +64,20 @@ impl Constraint {
         Ok((schema.is_some() || budget.is_some()).then_some(Self { schema, budget }))
     }
 
-    pub fn hooks(&self, max_tokens: i32) -> Option<ffi::OwnedGrammarHooks> {
+    pub fn has_schema(&self) -> bool {
+        self.schema.is_some()
+    }
+
+    /// With the number of tokens that nobody has to check.
+    pub fn hooks(&self, max_tokens: i32) -> Option<(ffi::OwnedGrammarHooks, u32)> {
         let schema = self.schema.as_ref().map(|mask| SchemaSession::new(Arc::clone(mask)));
         let budget = self.budget.as_ref().filter(|b| b.ends_before(max_tokens));
         match budget.and_then(|b| b.think_end.map(|end| Thinking::new(b, end))) {
-            Some(thinking) => Some(BudgetSession { thinking, schema }.into_c_hooks()),
-            None => schema.map(GrammarSession::into_c_hooks),
+            Some(thinking) => {
+                let free = if schema.is_none() { budget.map_or(0, |b| b.tokens) } else { 0 };
+                Some((BudgetSession { thinking, schema }.into_c_hooks(), free))
+            }
+            None => schema.map(|s| (s.into_c_hooks(), 0)),
         }
     }
 }
@@ -167,7 +176,7 @@ impl GrammarSession for BudgetSession {
                 }
             }
         }
-        AdvanceStatus::Continue
+        if self.thinking.left.is_none() && self.schema.is_none() { AdvanceStatus::Free } else { AdvanceStatus::Continue }
     }
 }
 
@@ -209,7 +218,7 @@ mod tests {
         assert_eq!(rows(&s, &[3, 4]), [None, only_end(), None]);
         assert_eq!(s.advance_committed(&[3]), AdvanceStatus::Continue);
         assert_eq!(rows(&s, &[4]), [only_end(), None]);
-        assert_eq!(s.advance_committed(&[END, 1, 2, 3, 4]), AdvanceStatus::Continue);
+        assert_eq!(s.advance_committed(&[END, 1, 2, 3, 4]), AdvanceStatus::Free);
         assert_eq!(rows(&s, &[1, 2, 3, 4]), vec![None; 5], "the answer is free");
     }
 
@@ -219,7 +228,8 @@ mod tests {
         assert_eq!(rows(&s, &[1]), [Some(vec![END]), None]);
         assert_eq!(s.advance_committed(&[1]), AdvanceStatus::DeadEnd);
         let mut s = session(2);
-        assert_eq!(s.advance_committed(&[1, END, 1, 1, 1]), AdvanceStatus::Continue);
+        assert_eq!(s.advance_committed(&[1]), AdvanceStatus::Continue);
+        assert_eq!(s.advance_committed(&[END]), AdvanceStatus::Free);
         // A vocabulary without the token cannot be masked.
         assert!(s.build_verify_masks_into(&[], 1, &mut [0], &mut [0]).is_err());
     }
@@ -266,6 +276,7 @@ mod tests {
         assert!(new(&b, 1, 9, false).is_err());
         assert!(new(&Some(Budget { think_end: None, ..budget(8) }), 1, 9, true).is_err());
         let c = Constraint { schema: None, budget: b };
-        assert!(c.hooks(8).is_none() && c.hooks(9).is_some());
+        assert!(c.hooks(8).is_none());
+        assert_eq!(c.hooks(9).unwrap().1, 8, "the first eight tokens are free");
     }
 }

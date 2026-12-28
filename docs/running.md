@@ -514,11 +514,11 @@ One event can be a transient memory error. Repeated events point to a damaged pa
 `max_tokens` counts the thinking and the answer together, so long thinking can use it up before a tool call starts. `"thinking_token_budget": 6144` ends the thinking after 6,144 tokens at the latest. The model then goes on with the answer or the tool call. It works on `/v1/chat/completions`, `/v1/messages` and `/v1/responses`, also with streams, tools, stop words and a JSON schema.
 
 - **It counts inside `max_tokens`.** Leave room for the answer. A budget as large as `max_tokens` changes nothing. `0` starts the answer at once.
-- **Until the budget is used up the text is the same** as without one, always at temperature 0. With a higher temperature and a seed that holds for the default `DS41_SPEC_VERIFY_MODE=gumbel`. In the other modes the text can differ from the start.
+- **Until the budget is used up the text is the same** as without one, also with a seed and a higher temperature. The one exception is a request with an enforced JSON schema and a `DS41_SPEC_VERIFY_MODE` other than the default `gumbel`: a schema alone already changes the seeded text there.
 - **Then only `</think>` is allowed,** in the middle of a sentence if need be, but not inside a character: up to three more tokens finish it. `reasoning_tokens` counts all of these tokens, `</think>` included.
 - **The answer says if it happened:** `"thinking_budget_reached": true` or `false`, only for requests with a budget. It is also true if the model ended its thinking by itself exactly there. It is next to `finish_reason`, next to `stop_reason`, or in the `ds41` object of `/v1/responses`. In a stream it comes in the last chunk with a choice, in `message_delta` or in the last event.
 - **The answer can be worse or missing.** The model did not plan to stop there, and it can still run into `max_tokens`.
-- **Speed:** a single chat can be slower with a budget from its first token on, because some extra drafts are off, as with a JSON schema. In the other verify modes the chats next to it can be slower, too. Not measured yet.
+- **Speed:** as without a budget, up to the last few tokens before it and again behind `</think>`. Other chats are not slowed down. Not measured yet.
 - **`thinking.budget_tokens` of `/v1/messages` is something else:** as before, it only picks the reasoning effort.
 
 ## Responses API

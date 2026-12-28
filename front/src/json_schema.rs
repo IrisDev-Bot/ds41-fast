@@ -3182,6 +3182,8 @@ pub enum AdvanceStatus {
     Continue,
     Complete,
     DeadEnd,
+    /// Everything is allowed from here on.
+    Free,
 }
 
 /// What the engine asks about the tokens of one request (`ds41_grammar_hooks_t`).
@@ -3392,6 +3394,7 @@ unsafe extern "C" fn c_advance_committed<S: GrammarSession>(
             AdvanceStatus::Continue => 0,
             AdvanceStatus::Complete => 1,
             AdvanceStatus::DeadEnd => -1,
+            AdvanceStatus::Free => 2,
         }
     }));
     res.unwrap_or(-1)
@@ -4049,7 +4052,7 @@ mod tests {
                             break;
                         }
                     }
-                    AdvanceStatus::DeadEnd => panic!("M=1 hit dead-end"),
+                    AdvanceStatus::DeadEnd | AdvanceStatus::Free => panic!("M=1 hit dead-end"),
                 }
             }
 
@@ -4149,7 +4152,7 @@ mod tests {
                                 break;
                             }
                         }
-                        AdvanceStatus::DeadEnd => panic!("M=6 hit dead-end"),
+                        AdvanceStatus::DeadEnd | AdvanceStatus::Free => panic!("M=6 hit dead-end"),
                     }
                 }
                 if finished {

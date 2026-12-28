@@ -524,12 +524,24 @@ typedef struct ds41_grammar_hooks_t {
     void (*destroy)(void* user_ctx);
 } ds41_grammar_hooks_t;
 
+// `advance_committed` returns 0 = go on, 1 = the document is complete and the request ends, 2 = all later tokens are free: the
+// engine destroys the hooks and draws as without them. Anything else ends the request with a fault.
+//
 // Optional symbol (resolve with dlsym): attach constrained-grammar callbacks to a freshly admitted
 // request before it begins decoding (or clear with hooks == NULL). Without DS41_CAP_GRAMMAR_MASK, hooks get DS41_ERR_INVALID_ARG.
 ds41_status_t ds41_engine_set_request_grammar(
     ds41_engine_t*              engine,
     uint64_t                    request_id,
     const ds41_grammar_hooks_t* hooks
+);
+
+// The same for hooks that allow everything for the first `first_checked` tokens. Up to there the request runs like one without
+// hooks, with every fast path of its own and of the requests next to it. `advance_committed` gets these tokens, too.
+ds41_status_t ds41_engine_set_request_grammar_from(
+    ds41_engine_t*              engine,
+    uint64_t                    request_id,
+    const ds41_grammar_hooks_t* hooks,
+    uint32_t                    first_checked
 );
 
 #ifdef __cplusplus

@@ -3,7 +3,7 @@
 //! Only the driver thread touches the list. The thread of each request waits for its answer as before and watches its client.
 //! Nothing is sent to the client before the engine has taken the request, so a refusal after the wait is still a plain 503 or 529.
 
-use crate::{env_u32, ffi, max_http_connections, SubmitJob, SubmitReply};
+use crate::{env_u32, ffi, max_http_connections, think_budget::Constraint, SubmitJob, SubmitReply};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::net::TcpStream;
@@ -157,7 +157,7 @@ impl WaitList {
             && !self.shared.closed.load(Ordering::Acquire)
             && job.arrived.is_some()
             && job.client.socket.is_some()
-            && job.grammar.is_none() // nobody counts the memory of a compiled schema
+            && !job.grammar.as_ref().is_some_and(Constraint::has_schema) // nobody counts the memory of a compiled schema
             && job.prompt_ids.len().saturating_add(job.params.max_tokens.max(0) as usize) <= self.limits.tokens
     }
 

@@ -438,6 +438,10 @@ inline bool advance_req_grammar_locked(
         out_complete = true;
         return true;
     }
+    if (rc == ds41::grammar::kAdvanceFree) {
+        r.grammar.reset();
+        return true;
+    }
     r.fault = ds41::numeric_guard::Fault::kGrammar;
     std::fprintf(stderr, "[ds41_engine] grammar dead-end rank=0 req=%llu slot=%d pos=%d tok=%d rc=%d: request quarantined\n",
                  static_cast<unsigned long long>(id), r.slot_id, r.next_pos, tok, rc);
@@ -5989,7 +5993,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     }
                 } else {
                     const auto& req = engine->reqs.at(dec_slots[0].req_id);
-                    if (!req.ignore_eos) {
+                    // The GPU commits up to a tile by itself, so not where a token of it could need a mask.
+                    if (!req.ignore_eos && req.grammar.room(req.generated) > ds41::c1_pipe::kTile) {
                         pipe_cmd = ds41::c1_pipe::flags(max_k_neural, req.params.max_tokens - req.generated);
                     }
                 }
@@ -6475,6 +6480,16 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         }
                     }
                 }
+                if (!packet && !r.checks_tokens()) { // hooks with free first tokens: stop where the next one needs a mask
+                    ds41::grammar::AcceptedStep step{step_emit_n, accepted_primary, took_sibling, hit_fork_idx, cut_hit, end_hit};
+                    step.cut(r.grammar.room(r.generated));
+                    step_emit_n      = step.tokens;
+                    accepted_primary = step.drafts;
+                    took_sibling     = step.sibling;
+                    hit_fork_idx     = step.fork;
+                    cut_hit          = step.cut_hit;
+                    end_hit          = step.end_hit;
+                }
                 // Opt-in unbiased global 4-rank `DS41TRC2` trace dump (`DS41_TRACE_DUMP_PATH`, strictly OFF by default!)
                 // Not for a request with a schema or a filter: its token may come from a second draw, which these logits do not explain.
                 if (engine->trace_dump_enabled && engine->trace_dump_file.is_open() && !r.checks_tokens() &&
@@ -6553,7 +6568,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 // step's tokens stay internal (they only keep the KV bookkeeping consistent) and the
                 // request ends in the next step.
                 const bool grammar_inc_check =
-                    r.grammar.active() && !used_bv && !used_fork_exact_fp64 && !packet;
+                    r.grammar.active() && r.checks_tokens() && !used_bv && !used_fork_exact_fp64 && !packet;
                 auto compute_eff_end = [&]() -> int {
                     if (packet) return packet->emitted;
                     int end_n = 0;

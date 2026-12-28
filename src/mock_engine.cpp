@@ -706,12 +706,21 @@ ds41_status_t ds41_engine_set_request_grammar(
     uint64_t request_id,
     const ds41_grammar_hooks_t* hooks
 ) {
+    return ds41_engine_set_request_grammar_from(engine, request_id, hooks, 0u);
+}
+
+ds41_status_t ds41_engine_set_request_grammar_from(
+    ds41_engine_t* engine,
+    uint64_t request_id,
+    const ds41_grammar_hooks_t* hooks,
+    uint32_t first_checked
+) {
     if (!engine) return DS41_ERR_INVALID_ARG;
     std::lock_guard<std::mutex> lk(engine->mu);
     auto it = engine->reqs.find(request_id);
     if (it == engine->reqs.end()) return DS41_ERR_NOT_FOUND;
     if (it->second.stepped || it->second.cancelled) return DS41_ERR_INVALID_ARG;
-    if (!it->second.grammar.install(hooks)) return DS41_ERR_INVALID_ARG;
+    if (!it->second.grammar.install(hooks, first_checked)) return DS41_ERR_INVALID_ARG;
     return DS41_OK;
 }
 
@@ -826,6 +835,7 @@ ds41_status_t ds41_engine_step_early(
         ds41::SampleParams sp{r.params.seed, r.params.temperature, r.filter.top_p, r.filter.top_k, r.filter.min_p};
         return ds41::sample_token_exact(logits, kMockVocab, pos, sp);
     };
+    int32_t room = 0; // of the step of a request
     for (const auto& al : allocs) for (size_t row = 0; row <= draft_rows; ++row) {
         if (*out_count >= max_out_tokens) break;
         auto& r = engine->reqs.at(al.request_id);
@@ -839,7 +849,8 @@ ds41_status_t ds41_engine_step_early(
         if (row == 0u) {
             for (size_t j = 0; j < draft_rows; ++j) drafts[j] = draw_plain(r, pos + j);
             std::fill(g_active.begin(), g_active.end(), uint8_t{0});
-            grammar_fault = r.grammar.active() &&
+            room = r.grammar.room(r.generated);
+            grammar_fault = r.grammar.checks(r.generated) &&
                 !r.grammar.build_verify_masks(drafts.data(), draft_rows, g_words, g_masks.data(), g_active.data());
         }
         if (grammar_fault || g_active[row] != 0u) { // a row without a mask is drawn like without a grammar
@@ -903,7 +914,8 @@ ds41_status_t ds41_engine_step_early(
         if (r.grammar.active() && !grammar_fault) {
             const int32_t g_rc = r.grammar.advance_committed(&tok, 1u);
             grammar_complete = g_rc == ds41::grammar::kAdvanceComplete;
-            grammar_fault    = !grammar_complete && g_rc != ds41::grammar::kAdvanceContinue;
+            grammar_fault    = !grammar_complete && g_rc != ds41::grammar::kAdvanceContinue && g_rc != ds41::grammar::kAdvanceFree;
+            if (g_rc == ds41::grammar::kAdvanceFree) r.grammar.reset();
         }
 
         if (grammar_fault) {
@@ -931,7 +943,7 @@ ds41_status_t ds41_engine_step_early(
             out_tokens[(*out_count)++] = st;
         }
         if (done) finished_ids.push_back(al.request_id);
-        if (done || row >= draft_rows || tok != drafts[row]) break; // the rows behind a refused draft do not count
+        if (done || row >= draft_rows || tok != drafts[row] || static_cast<int32_t>(row) + 1 >= room) break; // the rows behind a refused draft do not count
     }
 
     for (uint64_t id : finished_ids) engine->reqs.erase(id);

@@ -4807,6 +4807,15 @@ ds41_status_t ds41_engine_set_request_grammar(
     uint64_t request_id,
     const ds41_grammar_hooks_t* hooks
 ) {
+    return ds41_engine_set_request_grammar_from(engine, request_id, hooks, 0u);
+}
+
+ds41_status_t ds41_engine_set_request_grammar_from(
+    ds41_engine_t* engine,
+    uint64_t request_id,
+    const ds41_grammar_hooks_t* hooks,
+    uint32_t first_checked
+) {
     if (!engine) return DS41_ERR_INVALID_ARG;
     try {
         std::lock_guard<std::mutex> lk(engine->mu);
@@ -4820,7 +4829,7 @@ ds41_status_t ds41_engine_set_request_grammar(
         if (it->second.stepped || it->second.cancelled || it->second.faulted()) {
             return DS41_ERR_INVALID_ARG;
         }
-        if (!it->second.grammar.install(hooks)) {
+        if (!it->second.grammar.install(hooks, first_checked)) {
             return DS41_ERR_INVALID_ARG;
         }
         return DS41_OK;
