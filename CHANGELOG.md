@@ -5,6 +5,7 @@
 **Fixed**
 
 - **Sorted memory with kernel 7.0 and driver 580:** three of four Sparks threw the sorting away, because the kind of 2.6 to 5.0% of the memory pages stayed unclear and 2% was the limit. Now it counts whether enough pages of a known kind are there for the weights ([`DS41_PAGE_KINDS`](docs/tuning.md#ds41_page_kinds)). As on all sorted machines, 0.3 to 0.5&nbsp;GiB less stay free then on four Sparks. Sorting decides only where the weights lie, not what they are: on one Spark three test texts were the same as with v0.20.3.
+- **`DS41_SPEC_VERIFY_MODE=token`, `block` and `c1_block` on one Spark:** the first request with a temperature stopped the engine (`token id -2013235812 is outside the vocabulary`), in v0.19.0 to v0.20.3. The default `gumbel` and two to four Sparks were not affected.
 
 ## v0.20.3 — 2026-12-28
 

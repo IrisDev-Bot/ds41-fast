@@ -2782,7 +2782,7 @@ test-tp3-width-gpu: $(TP3_WIDTH_GPU) $(BUILD)/test_tp3_sharded_reads_gpu
 	set -e; for t in $^; do ./$$t; done
 
 # Kernels against a reference, bit for bit, on one GB10. No network and no model pack.
-KERNEL_PARITY_GPU := $(addprefix $(BUILD)/,test_asym_bayes_gpu test_block_verify_gpu test_ced_w2_slots_gpu test_cqsp64_enc_gpu test_direct_mr_cdfp16_gpu test_direct_mr_lpt_gpu test_dspark_epilogue_gpu test_expert_tile_order_gpu test_kv_pair_carry_gpu test_moe_tma_gpu test_res16_adapter_gpu test_res16_recurrent_gpu test_tma_gemm_gpu)
+KERNEL_PARITY_GPU := $(addprefix $(BUILD)/,test_asym_bayes_gpu test_block_verify_gpu test_ced_w2_slots_gpu test_cqsp64_enc_gpu test_direct_mr_cdfp16_gpu test_direct_mr_lpt_gpu test_dspark_epilogue_gpu test_dspark_qmix_packets_gpu test_expert_tile_order_gpu test_kv_pair_carry_gpu test_moe_tma_gpu test_res16_adapter_gpu test_res16_recurrent_gpu test_tma_gemm_gpu)
 .PHONY: test-kernel-parity-gpu
 $(KERNEL_PARITY_GPU): $(BUILD)/%_gpu: tests/%_gpu.cu src/gpu_direct_ring.cpp $(LIB_CUDA_HDRS) | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) $< src/gpu_direct_ring.cpp -lcublasLt -lcublas -libverbs -lcuda -lpthread -ldl -o $@
