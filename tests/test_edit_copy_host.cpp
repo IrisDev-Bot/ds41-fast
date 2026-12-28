@@ -80,6 +80,114 @@ static void test_numbered_lines() {
     const Walk w = walk(toy, p, a, a.find("3. "));
     CHECK(w.covered() > 0.85, "numbered lines: covered %.2f", w.covered());
 }
+// DS41_EDIT_COPY_GUTTER: an answer copies lines of a file that a tool showed with a number in front of each.
+struct Pair { // the same request with the rule off and on
+    Toy toy;
+    std::unique_ptr<EditCopy> e[2];
+    std::vector<int32_t> ids;
+    Pair(const std::string& prompt, const std::string& answer) {
+        const auto p = toy.encode(prompt); ids = toy.encode(answer);
+        for (const int on : {0, 1}) { ds41::edit_copy::Params q; q.gutter = on; e[on] = std::make_unique<EditCopy>(tokenizer(toy), q); e[on]->store_prompt(p.data(), p.size()); e[on]->catch_up(); }
+    }
+    void append(int32_t t) { for (auto& x : e) x->append(t); }
+    std::string text(const Draft& d) const { std::string s; for (int i = 0; i < d.n; ++i) s += toy.tok[static_cast<size_t>(d.token[i])]; return s; }
+};
+static bool same(const Draft& a, const Draft& b) { return a.n == b.n && std::equal(a.token, a.token + a.n, b.token) && std::equal(a.p, a.p + a.n, b.p) && std::equal(a.why, a.why + a.n, b.why); }
+static const std::vector<std::string> kCode{"def first(value):", "    return longer_name(value)", "    # change the bound here", "", "if enabled:", "\tprint(first(value))", "", "", "else:",
+                                            "    return empty_result()", "class Second(First):", "    def last(self):", "        self.closed = True"};
+static std::string numbered(const std::vector<std::string>& lines, int from, const std::string& sep, size_t width, char fill, const std::string& nl) {
+    std::string p;
+    for (const auto& l : lines) { std::string n = std::to_string(from++); if (n.size() < width) n.insert(0, width - n.size(), fill); p += n + sep + l + nl; }
+    return p;
+}
+static void test_line_numbers() {
+    struct Form { const char* sep; size_t width; char fill; };
+    for (const Form f : {Form{"\t", 0, ' '}, {"\t", 6, ' '}, {"→", 6, ' '}, {"→", 0, ' '}, {": ", 0, ' '}, {":", 0, ' '}, {"| ", 5, '0'}, {" | ", 0, ' '}}) for (const std::string nl : {"\n", "\r\n"}) for (const int from : {1, 95, 999994}) {
+        const std::string p = "<file>\n" + numbered(kCode, from, f.sep, f.width, f.fill, nl);
+        std::string a;
+        for (const auto& l : kCode) a += l + nl;
+        // Behind the first line break the next line is drafted as it stands behind its number, wherever a step begins.
+        Pair q(p, a);
+        std::vector<size_t> at{0}; // where the tokens begin
+        for (const int32_t t : q.ids) at.push_back(at.back() + q.toy.tok[static_cast<size_t>(t)].size());
+        for (size_t i = 0; i < q.ids.size(); ++i) {
+            for (const int ahead : {0, 1, 2}) {
+                const size_t j = i + static_cast<size_t>(ahead);
+                if (at[i] < kCode[0].size() + nl.size() || j >= q.ids.size()) continue;
+                const Draft d = q.e[1]->propose(15, q.ids.data() + i, ahead);
+                const std::string x = q.text(d), rest = a.substr(at[j]);
+                CHECK(rest.compare(0, x.size(), x) == 0, "'%s' from %d, token %zu + %d: '%s' instead of '%.40s'", f.sep, from, i, ahead, x.c_str(), rest.c_str());
+                CHECK(d.n >= std::min<int>(8, static_cast<int>(q.ids.size() - j) - 2), "'%s' from %d, token %zu + %d: only %d tokens", f.sep, from, i, ahead, d.n);
+            }
+            q.append(q.ids[i]);
+        }
+        // An answer that keeps the numbers gets the drafts it got before.
+        Pair k(p, p);
+        for (const int32_t t : k.ids) { CHECK(same(k.e[0]->propose(15), k.e[1]->propose(15)), "'%s' from %d: another draft for a line with its number", f.sep, from); k.append(t); }
+    }
+}
+// What the draft goes on with once the answer has ended a line. `off`: the drafts are the ones without the rule.
+static void test_line_numbers_kept() {
+    const std::string a = "watch the first request finish\n", b = "check the second response time\n", c = "look at the third one as well\n";
+    const auto next = [&](const std::string& p, const std::string& answer, bool* off = nullptr) {
+        Pair q(p, answer);
+        if (off) *off = true;
+        for (const int32_t t : q.ids) { q.append(t); if (off) *off &= same(q.e[0]->propose(15), q.e[1]->propose(15)); }
+        return q.text(q.e[1]->propose(15));
+    };
+    const auto starts = [](const std::string& s, const std::string& with) { return !with.empty() && s.compare(0, with.size(), with) == 0; };
+    CHECK(starts(next("7\t" + a + "8\t" + b, a), "check the second"), "the first line is enough");
+    CHECK(starts(next("7\t" + a + "8\t" + b, "x = \"" + a.substr(6)), "check the second"), "a line copied from its middle on");
+    CHECK(starts(next("7\t" + a + "8\t        " + b, a), "        check"), "the spaces behind the number belong to the text");
+    CHECK(starts(next("7\t8080: the first port\n8\t" + b, "8080: the first port\n"), "check the second"), "a number of the text with another separator");
+    // Is the space behind a colon one of the text? The first line of an answer often stands behind other text: `12: text` then.
+    CHECK(starts(next("7:    " + a + "8:    " + b, "    " + a), "    check"), "the number and a colon, indented text");
+    CHECK(starts(next("7:     " + a + "8:     " + b, "    " + a), "    check"), "the number, a colon and a space, indented text");
+    CHECK(starts(next("7:     " + a + "8:     " + b, "    changed: " + a), "    check"), "the same behind a longer line");
+    CHECK(starts(next("7:    " + a + "8: " + b, "    changed: " + a), " check"), "an indented line behind a longer one");
+    CHECK(starts(next("7: " + a + "8: " + b, "x = \"" + a), "check"), "a first line behind other text");
+    CHECK(starts(next("7:" + a + "8:    " + b, a), "    check"), "only the next line is indented");
+    CHECK(starts(next("7:    " + a + "8:" + b, "    " + a), "check"), "the next line is not indented");
+    CHECK(starts(next("7:    " + a + "8:" + b, "x = \"" + a), "check"), "the same behind other text");
+    CHECK(starts(next("7:" + a + "8:    " + b, "    " + a), "    check"), "only the next line is indented, and the answer more");
+    CHECK(starts(next("7: " + a + "8: " + b, "    " + a), "check"), "the answer is indented more");
+    // The file was read twice, and an earlier edit has the text without numbers.
+    CHECK(starts(next("7\t" + a + "8\t" + b + "9\t" + c + "again\n7\t" + a + "8\t" + b + "9\t" + c, a), "check the second"), "two places with numbers");
+    CHECK(starts(next("7\t" + a + "8\t" + b + "9\t" + c + "edit\n" + a + b + c, a), "check the second"), "one place with numbers, one without");
+    CHECK(next("7\t" + a + "8\t" + b + "again\n7\t" + a + "8\t" + c, a).empty(), "two places that go on differently behind the numbers");
+    { // the field of the earlier text begins behind the number, too
+        const std::string p = "7\t" + a + "8\t" + b;
+        Pair q(p, a);
+        for (const int32_t t : q.ids) q.append(t);
+        CHECK(q.e[1]->cursor().h == p.find("check") && q.e[1]->cursor().ft == p.find("check"), "at %u, field at %u", q.e[1]->cursor().h, q.e[1]->cursor().ft);
+    }
+    bool off = false;
+    std::string far; // too long to look for its start, whichever byte the search ends at
+    for (int i = 0; i < 1500; ++i) far += "7\t";
+    (void)next("Copy it.\n", "7\t" + a + "8\t" + b + a, &off); CHECK(off, "numbers of the answer itself");
+    for (const std::string& p : {"7\t" + far + "x" + a + "8\t" + b, "7\t" + a + "9\t" + b, "7\t" + a + "7\t" + b, "7\t" + a + "8: " + b, "7\t" + a + b, a + "8\t" + b, "7. " + a + "8. " + b, "7," + a + "8," + b, "07:14:58 " + a + "07:14:59 " + b,
+                                 "7\t" + a + "0000000008\t" + b, "7-" + a + "8-" + b, "7\t" + far + " " + a + "8\t" + b}) {
+        (void)next(p, a + b, &off); CHECK(off, "no numbers of a tool: %.30s", p.c_str());
+        (void)next(p, p, &off); CHECK(off, "the same, with the numbers: %.30s", p.c_str());
+    }
+    // Numbers that belong to the text and stay in the answer, also where the line was changed or left its beginning out.
+    for (const std::string sep : {": ", " | ", "\t"}) {
+        const std::string log = "1" + sep + a + "2" + sep + b + "3" + sep + c;
+        (void)next(log, log, &off); CHECK(off, "a log with its numbers");
+        (void)next(log, "1" + sep + "changed: " + a + "2" + sep + b, &off); CHECK(off, "a changed line with its number");
+        (void)next(log, "4" + sep + a + "5" + sep + b, &off); CHECK(off, "lines with other numbers");
+    }
+}
+static void test_line_numbers_switch() {
+    using ds41::edit_copy::Config;
+    const auto at = [](const char* v) { v ? setenv("DS41_EDIT_COPY_GUTTER", v, 1) : unsetenv("DS41_EDIT_COPY_GUTTER"); bool on = true; for (int w = 1; w <= 4; ++w) on &= Config::from_env(w).gutter; unsetenv("DS41_EDIT_COPY_GUTTER"); return on; };
+    for (const char* v : {static_cast<const char*>(nullptr), "", "0", "2", "yes"}) CHECK(!at(v), "off: %s", v ? v : "unset");
+    CHECK(at("1") && !ds41::edit_copy::Params{}.gutter, "on with 1 only");
+    setenv("DS41_EDIT_COPY", "12", 1); CHECK(at("1") && !at("0"), "with a number of tokens"); unsetenv("DS41_EDIT_COPY");
+    std::ifstream f("src/engine/14_c_api.cuh");
+    const std::string api((std::istreambuf_iterator<char>(f)), {});
+    CHECK(api.find("copies.gutter = engine->edit_copy_cfg.gutter;") != std::string::npos && api.find("}}, copies);") != std::string::npos, "a request gets the switch");
+}
 // The next value of a column is looked for in the first 16,000 bytes of its line, so a line of several MB costs nothing.
 static void test_long_line() {
     for (const size_t len : {size_t{100}, size_t{15000}, size_t{20000}}) {
@@ -411,8 +519,11 @@ static void test_random(uint32_t seed) { // pieces of earlier text with random c
     Toy toy;
     std::string all;
     const auto noise = [&](int n) { std::string s; while (n-- > 0) s += kBytes[r(static_cast<int>(sizeof(kBytes)) - 1)]; return s; };
-    EditCopy e(tokenizer(toy)), twin(tokenizer(toy));
+    ds41::edit_copy::Params params;
+    params.gutter = seed % 2;
+    EditCopy e(tokenizer(toy), params), twin(tokenizer(toy), params);
     all = noise(400);
+    if (params.gutter) for (int i = 0; i < 30; ++i) all += std::to_string(i + 90) + "\t" + noise(r(12)) + "\n";
     const auto prompt = toy.encode(all);
     for (const int32_t t : prompt) e.append(t);
     e.begin_answer(); twin.store_prompt(prompt.data(), prompt.size());
@@ -705,6 +816,9 @@ int main() {
     test_records(0);
     test_records(3000);
     test_numbered_lines();
+    test_line_numbers();
+    test_line_numbers_kept();
+    test_line_numbers_switch();
     test_long_line();
     test_cut_at_the_limit();
     test_no_start_of_line();

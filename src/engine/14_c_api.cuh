@@ -3856,6 +3856,8 @@ static ds41_status_t ds41_engine_submit_internal(
             if (!engine->first_token_first) r.sam_prompt.flush(*r.sam, r.prompt);
         }
         if (engine->edit_copy_cfg.max_k > 0 && engine->tokenizer.encode != nullptr) {
+            ds41::edit_copy::Params copies;
+            copies.gutter = engine->edit_copy_cfg.gutter;
             r.edit_copy = std::make_unique<ds41::edit_copy::EditCopy>(ds41::edit_copy::Tokenizer{
                 &engine->tokenizer,
                 [](void* t, int32_t id) {
@@ -3867,7 +3869,7 @@ static ds41_status_t ds41_engine_submit_internal(
                 [](void* t, const uint8_t* text, int len, int32_t* out, int cap) {
                     const auto* tk = static_cast<const ds41_tokenizer_t*>(t);
                     return static_cast<int>(tk->encode(tk->ctx, text, static_cast<size_t>(len), out, static_cast<size_t>(cap)));
-                }});
+                }}, copies);
         }
         r.c1_adapt_state.reset(engine->spec_k > 0 ? engine->spec_k : 5);
         r.margin_irls.reset(static_cast<uint32_t>(r.prompt.size()), /*warm_start=*/true);
