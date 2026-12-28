@@ -2208,10 +2208,11 @@ inline bool fault_cleanup_pending_locked(const ds41_engine_t* engine) noexcept {
 }
 
 // Rank 0, at the end of a step that began with a suspended pass: which of its owners were cancelled and can end now? None if the
-// pass goes on or somebody has a fault, and nobody whom another request waits for: the next step looks after these.
+// pass goes on or somebody has a fault, and nobody whom another request waits for: the next step looks after these. Three nodes
+// leave all of them to the next step: this has not run there.
 inline std::vector<uint64_t> cancelled_owners_to_end_locked(const ds41_engine_t* engine) {
     std::vector<uint64_t> ids;
-    if (engine->slice.active() || fault_cleanup_pending_locked(engine)) return ids;
+    if (engine->cfg.world_size == 3u || engine->slice.active() || fault_cleanup_pending_locked(engine)) return ids;
     for (const auto& p : engine->slice.parts) { // several parts may be of one prompt
         const uint64_t id = p.request_id;
         const auto owner = engine->reqs.find(id);

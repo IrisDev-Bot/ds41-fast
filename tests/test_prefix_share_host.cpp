@@ -449,7 +449,7 @@ struct ds41_engine_t {
         bool has_pending_truncate() const { return false; }
         bool flush_pending_truncate() { return true; }
     } cluster;
-    struct { uint32_t rank = 1; } cfg; // not 0: no log lines
+    struct { uint32_t rank = 1, world_size = 4; } cfg; // not rank 0: no log lines
     struct { int cancel_parks = 0, cancel_parks_resume_only = 0; } prefix_stats;
     StepProfileStats decode_prof;
     ParkedSlotPrefixManager parked_mgr;
@@ -771,9 +771,10 @@ static int32_t resend_starts_at(const ds41_engine_t& e, const std::vector<int32_
 static void test_resend_finds_the_pass_of_a_cancelled_prompt() {
     enum Case { kPlain, kNotCancelled, kFaulted, kOtherRankFaulted, kNeighbourFaulted, kAwaited, kInternal,
                 kTwoPrompts, kTwoPromptsOneFaulted, kTwoPromptsOneCancelled, kCases };
-    for (const bool end_early : {true, false}) for (const bool whole : {true, false}) for (int c = 0; c < kCases; ++c) {
+    for (const uint32_t nodes : {4u, 3u}) for (const bool end_early : {true, false}) for (const bool whole : {true, false}) for (int c = 0; c < kCases; ++c) {
         if (!whole && c == kOtherRankFaulted) continue; // rank 0 hears of it with the sample behind the prompt
         ds41_engine_t e;
+        e.cfg.world_size = nodes;
         e.end_early_enabled = end_early;
         e.run(1, 0, std::vector<int32_t>(3000, 5), 40); // another chat that writes
         const bool two = c >= kTwoPrompts;
@@ -823,8 +824,9 @@ static void test_resend_finds_the_pass_of_a_cancelled_prompt() {
             continue;
         }
         const int32_t parked = whole ? rows : rows - 2560; // the last row of the prompt, or as far as a replay may use it
-        const bool now = c == kPlain || c == kTwoPrompts || (c == kTwoPromptsOneFaulted && !whole);
-        const bool now2 = now || c == kTwoPromptsOneCancelled;
+        // Three nodes leave it to the next step, as all did before.
+        const bool now = nodes != 3u && (c == kPlain || c == kTwoPrompts || (c == kTwoPromptsOneFaulted && !whole));
+        const bool now2 = now || (nodes != 3u && c == kTwoPromptsOneCancelled);
         REQUIRE(e.reqs.count(2) == !now2 && resend_starts_at(e, prompt2) == (now2 ? parked : 0));
         if (two) REQUIRE(e.reqs.count(4) == !now && resend_starts_at(e, prompt4) == (now ? parked : 0));
         if (c == kTwoPromptsOneCancelled) REQUIRE(!e.reqs.at(4).cancelled && !e.reqs.at(4).faulted() && e.tp4_runtime.pool.slot_seq_len(3) == rows);
