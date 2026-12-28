@@ -121,7 +121,7 @@ inline ds41_status_t worker_advance_prefill_slice_locked(ds41_engine_t* engine, 
 }
 
 // A fault while a picture waits for its forward: says whether this rank got the command late (the other ranks waited, see
-// late_command_vote_locked), and whether it was busy or stopped before that.
+// late_command_vote_locked), and whether it was busy or stopped before that. "ms ago" counts from the end of that vote and the copy.
 inline void log_staged_picture(const ds41_engine_t* engine) noexcept {
     std::fprintf(stderr,
         "[ds41_engine] worker rank=%u: got the picture command %lld ms ago over %s; the look for commands that found it took %lld ms and came %lld ms after the one before\n",
