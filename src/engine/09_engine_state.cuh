@@ -329,6 +329,8 @@ struct ds41_engine_t {
     // DS41_PREFIX_MICRO_CONT (default 1): checkpoint continuations of <= 1024 rows.
     // ds41_engine_create clears it if this configuration cannot run them exactly.
     bool prefix_micro_cont_enabled = ds41::prefix_resume::micro_cont_enabled_from_env();
+    // DS41_PREFIX_SCAN_SKIP (default 0, rank 0): see prefix_resume::skip_parked_scan.
+    bool prefix_scan_skip = ds41::prefix_resume::scan_skip_from_env();
     // DS41_PREFIX_PASS_COST (default 1, rank 0): no reuse that takes longer than a cold prefill
     // (include/ds41_reuse_cost.hpp).
     bool prefix_pass_cost_enabled = ds41::reuse_cost::enabled_from_env();

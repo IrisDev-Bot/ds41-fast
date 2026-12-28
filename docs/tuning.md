@@ -63,6 +63,7 @@ What a server does with none of these set (`0` also stands for unset, except whe
 | `DS41_PREFIX_INFLIGHT_SHARE` | `1` | on | Requests that arrive together prefill a shared prefix once |
 | `DS41_PREFIX_MICRO_CONT` | `1` | on | Continues a cached prompt by up to 1,024 rows without a replay |
 | `DS41_PREFIX_PASS_COST` | `1` | on | One node: a cached part is used only if that is faster than a cold prefill |
+| `DS41_PREFIX_SCAN_SKIP` | `0` | opt-in | A prompt whose checkpoint leaves about 5.1K tokens or fewer to compute does not search the other stored conversations, none of them can save more. Rank 0 only. Same choice, same output bits |
 | `DS41_PRE_THINK_CKPT` | `1` | on | One, two and four nodes, `0` = off: continues a thinking chat without tools right before the last `<think>`. Three nodes: default `0`, not run there |
 | `DS41_L20_CKPT` | `0` | opt-in | Resumes a prompt that leaves a cached one shortly before its end without a replay |
 | `DS41_L20_CKPT_STEP` | `2048` | value | Distance of these checkpoints in tokens |

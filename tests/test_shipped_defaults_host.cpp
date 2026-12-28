@@ -172,6 +172,7 @@ std::vector<Row> table() {
         {"DS41_PREFIX_INFLIGHT_SHARE", "1", kOn, [] { return b(ds41::prefix_resume::inflight_share_enabled_from_env()); }},
         {"DS41_PREFIX_MICRO_CONT", "1", kOn, [] { return b(ds41::prefix_resume::micro_cont_enabled_from_env()); }},
         {"DS41_PREFIX_PASS_COST", "1", kOn, [] { return b(ds41::reuse_cost::enabled_from_env()); }},
+        {"DS41_PREFIX_SCAN_SKIP", "0", kOptIn, [] { return b(ds41::prefix_resume::scan_skip_from_env()); }},
         {"DS41_PRE_THINK_CKPT", "1", kOn, [] {
             using ds41::pre_think_ckpt::enabled_from_env;
             // Not with three nodes.
