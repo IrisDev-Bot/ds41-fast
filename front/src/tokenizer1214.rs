@@ -10,6 +10,7 @@ use crate::encoding1214::{EncodedPrompt, DSML_TOKEN, EOS_TOKEN, THINK_END};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::fs;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -1507,7 +1508,7 @@ impl BpeTokenizer1214 {
     pub fn decode(&self, ids: &[i32]) -> String {
         let mut bytes = Vec::new();
         let mut out = String::new();
-        self.decode_step(ids, &mut bytes, true, &mut out, |_| {});
+        self.decode_step(ids, &mut bytes, true, &mut out, 0..0, |_| {});
         out
     }
 
@@ -1523,25 +1524,26 @@ impl BpeTokenizer1214 {
         is_done: bool,
         out_delta: &mut String,
     ) {
-        self.decode_step(ids, pending_bytes, is_done, out_delta, |_| {});
+        self.decode_step(ids, pending_bytes, is_done, out_delta, 0..0, |_| {});
     }
 
     /// `decode_incremental_step` that also marks where `｜DSML｜` and `</think>` came from their
-    /// own token IDs. The text is identical.
+    /// own token IDs. The text is identical, except at `forced`, see `Budget::forced`.
     pub fn decode_marked_step(
         &self,
         ids: &[i32],
         pending_bytes: &mut Vec<u8>,
         is_done: bool,
         out_delta: &mut MarkedText,
+        forced: Range<usize>,
     ) {
         let (text, marks) = out_delta.parts_mut();
-        self.decode_step(ids, pending_bytes, is_done, text, |at| marks.push(at));
+        self.decode_step(ids, pending_bytes, is_done, text, forced, |at| marks.push(at));
     }
 
-    pub fn decode_marked(&self, ids: &[i32]) -> MarkedText {
+    pub fn decode_marked(&self, ids: &[i32], forced: Range<usize>) -> MarkedText {
         let mut out = MarkedText::default();
-        self.decode_marked_step(ids, &mut Vec::new(), true, &mut out);
+        self.decode_marked_step(ids, &mut Vec::new(), true, &mut out, forced);
         out
     }
 
@@ -1558,7 +1560,7 @@ impl BpeTokenizer1214 {
         for (i, &id) in ids.iter().enumerate() {
             let mut piece = String::new();
             let is_last = flush_final && (i + 1 == ids.len());
-            self.decode_step(&[id], pending_bytes, is_last, &mut piece, |_| {});
+            self.decode_step(&[id], pending_bytes, is_last, &mut piece, 0..0, |_| {});
             out.push(piece);
         }
         out
@@ -1580,13 +1582,14 @@ impl BpeTokenizer1214 {
         pending_bytes: &mut Vec<u8>,
         is_done: bool,
         out_delta: &mut String,
+        forced: Range<usize>,
         mut on_control: impl FnMut(usize),
     ) {
-        for &id in ids {
+        for (i, &id) in ids.iter().enumerate() {
             if let Some(tok) = self.id_to_tok.get(&id) {
                 if self.special_vocab.get(tok) == Some(&id) {
-                    if tok == THINK_END {
-                        // A budget can end the thinking inside a character: what is there of it is not shown.
+                    if tok == THINK_END && forced.contains(&i) {
+                        // The budget ended the thinking inside a character: what is there of it is not shown.
                         flush_utf8_streaming(pending_bytes, false, out_delta);
                         pending_bytes.clear();
                     }
@@ -1990,17 +1993,19 @@ mod tests {
         }
     }
 
-    /// A thinking budget can end the thinking there. Only the character that no token finished any more is left out.
+    /// Only the character that no token finished any more is left out, and only where a budget forced the end.
     #[test]
-    fn half_a_character_before_the_end_of_the_thinking_is_not_shown() {
+    fn half_a_character_before_a_forced_end_of_the_thinking_is_not_shown() {
         let tok = rich_test_tokenizer();
         let byte = |b: u8| 10 + i32::from(b); // see rich_test_tokenizer
         let end = tok.special_token_id(THINK_END).unwrap();
         for (bytes, shown) in [(&b"a\xe2"[..], "a"), (b"a\xe2\x82", "a"), (b"a\xff\xf0\x9f", "a\u{fffd}"), ("a\u{20ac}".as_bytes(), "a\u{20ac}")] {
             let ids: Vec<i32> = bytes.iter().map(|&b| byte(b)).chain([end, byte(b'b')]).collect();
             let want = format!("{shown}{THINK_END}b");
-            assert_eq!(tok.decode_marked(&ids).as_str(), want);
-            assert_eq!(tok.decode_tokens_incremental_with_pending(&ids, &mut Vec::new(), true).concat(), want);
+            assert_eq!(tok.decode_marked(&ids, bytes.len()..bytes.len() + 1).as_str(), want);
+            for forced in [0..0, 0..bytes.len(), bytes.len() + 1..99] {
+                assert_eq!(tok.decode_marked(&ids, forced).as_str(), tok.decode(&ids));
+            }
         }
     }
 

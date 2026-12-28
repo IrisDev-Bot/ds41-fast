@@ -718,11 +718,12 @@ struct JsonParser<'a> {
     pos: usize,
     /// `limits::values_left`
     left: usize,
+    spare_text: usize, // for the words of an error around the text of a request
 }
 
 impl<'a> JsonParser<'a> {
     fn new(s: &'a str) -> Self {
-        Self { s, b: s.as_bytes(), pos: 0, left: limits::values_left() }
+        Self { s, b: s.as_bytes(), pos: 0, spare_text: 0, left: limits::values_left() }
     }
     fn skip_ws(&mut self) {
         while self.pos < self.b.len() && matches!(self.b[self.pos], b' ' | b'\n' | b'\r' | b'\t') {
@@ -742,7 +743,7 @@ impl<'a> JsonParser<'a> {
         match ch {
             b'"' => {
                 let text = self.parse_str()?;
-                limits::check_text(text.len())?;
+                limits::check_text(text.len().saturating_sub(self.spare_text))?;
                 Ok(JsonVal::Str(text))
             }
             b'{' => self.parse_obj(depth + 1),
@@ -1966,9 +1967,8 @@ type StepResult = Result<StepBatch, i32>;
 
 /// Admission result sent back by the driver thread: the engine status plus, on success, the
 /// prefix-cache outcome read right after submit (before any step can finish the request).
-/// The images come back too: for a retry with the pixels the engine asked for, and so that the HTTP
-/// thread, not the driver, stores features and frees the buffers. So does the prompt if the engine
-/// did not take the request.
+/// The prompt and images come back too: for a retry with the pixels the engine asked for, and so
+/// that the HTTP thread, not the driver, stores features and frees the buffers.
 struct SubmitReply {
     rc: i32,
     prefix: Option<ffi::Ds41PrefixInfo>,
@@ -2195,10 +2195,13 @@ struct DriverInbox {
 }
 
 impl DriverInbox {
-    /// Back to the front, in their order. Whoever gave up while the driver had them is gone: nobody looks for these here.
+    /// Back to the front, in their order, without those who gave up while the driver had them: nobody looks for these here.
     fn return_submits(&mut self, jobs: &mut VecDeque<SubmitJob>, queued: &AtomicU64) {
-        while let Some(job) = jobs.pop_back() {
-            if !job.cancelled.load(Ordering::Acquire) {
+        while let Some(mut job) = jobs.pop_back() {
+            if job.cancelled.load(Ordering::Acquire) {
+                let reply = SubmitReply::failed(ffi::DS41_ERR_CANCELLED, &mut job);
+                let _ = job.reply_rc.send(reply);
+            } else {
                 self.submits.push_front(job);
             }
         }
@@ -3214,28 +3217,6 @@ fn send_early(
     }
 }
 
-/// What a request in the engine has asked, to know it again.
-struct Asked {
-    prompt: Vec<i32>,
-    salt: u64,
-    pictures: Vec<vision_cache::SourceId>,
-}
-
-impl Asked {
-    /// `job` asks the same again, or goes on with the same chat, and has something to gain from the cache.
-    fn again(&self, job: &SubmitJob) -> bool {
-        let pictures = job.images.iter().map(|i| &i.source_id);
-        let same = || self.prompt.iter().zip(&job.prompt_ids).take_while(|(a, b)| a == b).count();
-        self.salt == job.opts.cache_salt_hash
-            && pictures.eq(&self.pictures)
-            && !self.pictures.contains(&[0; 32]) // not known without the picture cache
-            && matches!(same(), n @ 1024.. if n * 10 >= self.prompt.len().min(job.prompt_ids.len()) * 9)
-    }
-}
-
-/// So long do resends wait for their cancelled requests, all together.
-const RESEND_WAIT: Duration = Duration::from_secs(1);
-
 fn driver_loop(
     engine: Arc<ffi::LoadedEngine>,
     queue: Arc<DriverQueue>,
@@ -3249,8 +3230,6 @@ fn driver_loop(
 ) {
     let mut active_senders: HashMap<u64, SyncSender<StepResult>> = HashMap::new();
     let mut draining_cancels: HashSet<u64> = HashSet::new();
-    let mut asked: HashMap<u64, Asked> = HashMap::new(); // of the requests in these two
-    let mut resend_until: Option<Instant> = None;
     let mut out_buf = vec![ffi::Ds41StepToken::default(); 2048];
     let mut zero_drain_streak: usize = 0;
     let mut faulted_rc: Option<i32> = None;
@@ -3338,8 +3317,6 @@ fn driver_loop(
     };
 
     loop {
-        asked.retain(|id, _| active_senders.contains_key(id) || draining_cancels.contains(id));
-        resend_until = resend_until.filter(|_| !draining_cancels.is_empty());
         let was_idle = active_senders.is_empty() && draining_cancels.is_empty() && encodes.borrow().is_empty()
             && waiting.borrow().is_empty();
         let pending = if !was_idle && !queue.pending.load(Ordering::Acquire) {
@@ -3492,8 +3469,7 @@ fn driver_loop(
 
         // A resend that arrives with the cancel of the request it replaces (client Esc + retry)
         // must be admitted after the cancelled slot is finished and parked, so that it hits the
-        // cached prefix: step once first and admit these submits in the next iteration. If the slot is
-        // still not finished then, the resend waits for `RESEND_WAIT` at most, and those behind it (below).
+        // cached prefix: step once first and admit these submits in the next iteration.
         let mut pending_submits = pending.submits;
         let mut pending_prompt_logprobs = pending.prompt_logprobs;
         if engine_cancelled
@@ -3622,20 +3598,6 @@ fn driver_loop(
             let from_list = waited.is_some();
             let Some(job) = waited.or_else(|| pending_submits.pop_front()) else { break };
             if !from_list {
-                // A paused pass of the cancelled request first runs to its end, which can take several steps. Before that
-                // its resend would find nothing in the cache. Nobody overtakes it.
-                let too_early = |id: &u64| asked.get(id).is_some_and(|old| old.again(&job));
-                if faulted_rc.is_none()
-                    && resend_until.is_none_or(|t| Instant::now() < t)
-                    && draining_cancels.iter().any(too_early)
-                {
-                    resend_until.get_or_insert_with(|| Instant::now() + RESEND_WAIT);
-                    pending_submits.push_front(job);
-                    let mut guard = queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.return_submits(&mut pending_submits, &queued_submits);
-                    queue.pending.store(true, Ordering::Release);
-                    break;
-                }
                 if faulted_rc.is_none() { // a terminal fault already cleared the count
                     queued_submits.fetch_sub(1, Ordering::Relaxed);
                 }
@@ -3700,15 +3662,11 @@ fn driver_loop(
                 trace = timing.map(|(queued, start)| C1Trace::new(req_id, queued, start));
                 active_senders.insert(req_id, job.tok_tx);
                 slot_membership_changed = true;
-                let prompt_len = job.prompt_ids.len();
                 prefix = engine
                     .prefix_info(req_id)
-                    .or_else(|| ex_cached.map(|c| synthesize_prefix_info(prompt_len, c)));
+                    .or_else(|| ex_cached.map(|c| synthesize_prefix_info(job.prompt_ids.len(), c)));
                 let reused = prefix.map_or(0, |p| p.reused_tokens as usize);
-                ledger.admitted(req_id, job.reserve, prompt_len.saturating_sub(reused));
-                let pictures = job.images.iter().map(|i| i.source_id).collect();
-                let prompt = std::mem::take(&mut job.prompt_ids); // nobody needs it back
-                asked.insert(req_id, Asked { prompt, salt: job.opts.cache_salt_hash, pictures });
+                ledger.admitted(req_id, job.reserve, job.prompt_ids.len().saturating_sub(reused));
             } else if let Some(crc) = cancel_after_admit_rc {
                 if crc == ffi::DS41_OK {
                     draining_cancels.insert(req_id);
@@ -4913,21 +4871,24 @@ fn decode_step_with_stop_filter(
     completion_tokens: &mut usize,
     raw_delta: &mut dsml_parser::MarkedText,
     filtered_delta: &mut dsml_parser::MarkedText,
+    budget: &Option<think_budget::Budget>,
 ) -> (Option<u8>, bool) {
     filtered_delta.clear();
     if !stop_filter.is_active() {
         step_tok_ids.clear();
+        let forced = think_budget::Budget::forced(budget, *completion_tokens);
         let done_opt = accumulate_step_tokens(toks, step_tok_ids, completion_tokens);
         if let Some(all_toks) = rendered_tokens.as_deref_mut() {
             all_toks.extend_from_slice(step_tok_ids);
         }
-        tokenizer.decode_marked_step(step_tok_ids, pending_bytes, done_opt.is_some(), filtered_delta);
+        tokenizer.decode_marked_step(step_tok_ids, pending_bytes, done_opt.is_some(), filtered_delta, forced);
         return (done_opt, false);
     }
 
     for t in toks {
         let mut is_fin = None;
         let mut visible_id: Option<i32> = None;
+        let forced = think_budget::Budget::forced(budget, *completion_tokens);
         if t.is_finished != 0 {
             if t.finish_reason != 3 {
                 *completion_tokens += 1;
@@ -4949,8 +4910,8 @@ fn decode_step_with_stop_filter(
         }
         raw_delta.clear();
         match visible_id {
-            Some(id) => tokenizer.decode_marked_step(&[id], pending_bytes, is_fin.is_some(), raw_delta),
-            None => tokenizer.decode_marked_step(&[], pending_bytes, is_fin.is_some(), raw_delta),
+            Some(id) => tokenizer.decode_marked_step(&[id], pending_bytes, is_fin.is_some(), raw_delta, forced),
+            None => tokenizer.decode_marked_step(&[], pending_bytes, is_fin.is_some(), raw_delta, 0..0),
         }
         if stop_filter.push(raw_delta, is_fin.is_some(), filtered_delta) {
             return (is_fin, true);
@@ -5042,6 +5003,7 @@ fn run_stream_to_completion_with_stops_and_pending(
                 &mut completion_tokens,
                 raw_delta,
                 filtered,
+                &None,
             );
             if stop_hit {
                 let matched = filter.matched().map(str::to_string);
@@ -5596,7 +5558,7 @@ fn anthropic_thinking_config(root: &JsonVal) -> (bool, u32) {
 fn http_json_error(status: &str, body: &str) -> String {
     // An error text can repeat a part of the request, for example an unknown role. Of a long one the beginning is enough.
     let cut = (body.len() > 8192 && !status.starts_with('2')).then(|| {
-        let mut parser = JsonParser { left: usize::MAX, ..JsonParser::new(body) }; // the request may have used up its values
+        let mut parser = JsonParser { left: usize::MAX, spare_text: 1 << 20, ..JsonParser::new(body) }; // the request may have used up its limits
         parser.parse_val(0).map_or(r#"{"error":"bad request"}"#.to_string(), |mut error| {
             error.cut_texts(1024);
             error.to_json_string()
@@ -5988,7 +5950,7 @@ fn handle_parsed_chat<B: EngineBackend>(
         }
     };
 
-    let mut completion = tokenizer.decode_marked(&gen.tokens);
+    let mut completion = tokenizer.decode_marked(&gen.tokens, think_budget::Budget::forced(&budget, 0));
     let trunc_stop = dsml_parser::truncate_at_stop_sequence(&mut completion, thinking_on, &stop_sequences);
     let matched_stop = trunc_stop.or(early_stop);
     let parsed = dsml_parser::parse_completion(&completion, thinking_on, tools_enabled);
@@ -6210,7 +6172,7 @@ fn handle_parsed_anthropic_messages<B: EngineBackend>(
         }
     };
 
-    let mut completion = tokenizer.decode_marked(&gen.tokens);
+    let mut completion = tokenizer.decode_marked(&gen.tokens, think_budget::Budget::forced(&budget, 0));
     let trunc_stop = dsml_parser::truncate_at_stop_sequence(&mut completion, thinking_on, &stop_sequences);
     let matched_stop = trunc_stop.or(early_stop);
     // Arguments are serialized directly from this request and never cached.
@@ -6719,6 +6681,7 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
             &mut completion_tokens,
             &mut raw_delta,
             &mut filtered_delta,
+            &budget,
         );
         let effective_done = done_opt.is_some() || stop_hit;
         if stop_hit && done_opt.is_none() {
@@ -7102,6 +7065,7 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
             &mut completion_tokens,
             &mut raw_delta,
             &mut filtered_delta,
+            &budget,
         );
         let effective_done = done_opt.is_some() || stop_hit;
         if stop_hit && done_opt.is_none() {
@@ -7716,7 +7680,7 @@ fn handle_completion_prompt_logprobs<B: EngineBackend>(
             let hit_eos = !ignore_eos && next_tok == EOS_TOKEN_ID;
             let mut marked = dsml_parser::MarkedText::default();
             if next_tok != EOS_TOKEN_ID {
-                tokenizer.decode_marked_step(&[next_tok], &mut pending_bytes, true, &mut marked);
+                tokenizer.decode_marked_step(&[next_tok], &mut pending_bytes, true, &mut marked, 0..0);
             }
             let matched_stop = dsml_parser::truncate_at_stop_sequence(&mut marked, false, stop_sequences);
             let reason = if matched_stop.is_some() || hit_eos { "stop" } else { "length" };
@@ -8101,7 +8065,7 @@ fn serve_parsed_openai_completions_live<B: EngineBackend>(
             }
         };
         let mut raw_text = dsml_parser::MarkedText::default();
-        tokenizer.decode_marked_step(&gen.tokens, &mut echo_pending_bytes, true, &mut raw_text);
+        tokenizer.decode_marked_step(&gen.tokens, &mut echo_pending_bytes, true, &mut raw_text, 0..0);
         let trunc_stop =
             dsml_parser::truncate_at_stop_sequence(&mut raw_text, false, &stop_sequences);
         let matched_stop = trunc_stop.or(early_stop);
@@ -8204,6 +8168,7 @@ fn serve_parsed_openai_completions_live<B: EngineBackend>(
             &mut completion_tokens,
             &mut raw_delta,
             &mut filtered_delta,
+            &None,
         );
         if stop_hit && done_opt.is_none() {
             stream.cancel_for_stop();
@@ -12289,6 +12254,9 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         };
         assert!(chat(15).is_ok());
         assert!(chat(17).err().unwrap().contains("more than 32 MiB of text"));
+        let role = "r".repeat(33 << 20); // the longest text that is allowed, and more words around it
+        let error = anthropic_invalid_error(&format!("Unsupported role: {role}"));
+        assert!(error.len() < 2000 && error.contains(r#""type":"invalid_request_error","message":"Unsupported role: rrr"#), "{error:.200}");
         let small = |patches: usize| {
             let img = vision_cache::Grid { n_vit_h: 39, n_vit_w: 39, n_llm_h: 13, n_llm_w: 13, span_tokens: 184 };
             let bare = vision_cache::FeatureCache::new(0, 0, false, Box::new(|| None));
@@ -13375,54 +13343,6 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             let answer = answer.join().unwrap();
             assert_eq!((answer.rc, answer.prompt_ids), (ffi::DS41_ERR_INTERNAL, vec![0, 42]), "taken by the engine, or lost");
         });
-    }
-
-    /// The slot of a cancelled prompt can need several steps to end: its pass was paused and first runs to its end.
-    #[test]
-    fn a_resend_waits_a_second_at_most_for_its_cancelled_request() {
-        let engine = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 8).unwrap());
-        let driver = EngineDriver::with_coalesce_us(Arc::clone(&engine), 0);
-        let submit = |id, prompt: &[i32], salt| {
-            let opts = ffi::Ds41SubmitOpts { cache_salt_hash: salt, ..Default::default() };
-            driver.submit_once(&short_req(id, 40), prompt.to_vec(), Vec::new(), opts, None)
-        };
-        let old: Vec<i32> = std::iter::once(0).chain((0..1200).map(|i| 5 + i % 90)).collect();
-        let next = [&old[..1150], &[7; 400][..]].concat();
-        for in_time in [true, false] {
-            engine.mock_steps(0);
-            let first = submit(1, &old, 0);
-            let other = submit(2, &[0, 8, 9], 0);
-            assert_eq!((first.2.rc, other.2.rc), (ffi::DS41_OK, ffi::DS41_OK));
-            std::thread::scope(|s| {
-                driver.cancel(1);
-                // Neither a probe nor another salt nor a chat that only begins like it waits.
-                let start = Instant::now();
-                assert_eq!(submit(3, &[0, 42], 0).2.rc, ffi::DS41_OK);
-                assert_eq!(submit(4, &old, 9).2.rc, ffi::DS41_OK);
-                assert_eq!(submit(5, &[&old[..1050], &[7; 400][..]].concat(), 0).2.rc, ffi::DS41_OK);
-                assert!(start.elapsed() < RESEND_WAIT / 2, "{:?}", start.elapsed());
-                let (start, submit, next) = (Instant::now(), &submit, &next);
-                let again = s.spawn(move || (submit(6, next, 0), start.elapsed()));
-                wait_for("it waits", || driver.queue_depth() == 1 || again.is_finished());
-                let behind = s.spawn(move || (submit(7, &[0, 42], 0), start.elapsed()));
-                wait_for("both wait", || driver.queue_depth() == 2 || again.is_finished());
-                if in_time {
-                    engine.mock_steps(u32::MAX);
-                }
-                let (again, behind) = (again.join().unwrap(), behind.join().unwrap());
-                assert_eq!((again.0.2.rc, behind.0.2.rc), (ffi::DS41_OK, ffi::DS41_OK));
-                for t in [again.1, behind.1] {
-                    assert_eq!(t < RESEND_WAIT, in_time, "{t:?}");
-                    assert!(t < 5 * RESEND_WAIT, "{t:?}");
-                }
-                engine.mock_steps(u32::MAX);
-                for rx in [again.0.0, behind.0.0, other.0] {
-                    assert_eq!(read_all(&rx), Ok(40));
-                }
-            });
-            wait_for("the engine is empty", || engine.metrics().active_slots == 0);
-        }
-        assert_eq!(driver.queue_depth(), 0);
     }
 
     /// A client that has left leaves nothing behind, also while the driver scores a long prompt and looks at nothing else.
@@ -14918,6 +14838,21 @@ sys.stdout.buffer.write(out.tobytes())
     }
 
     impl EngineBackend for ScriptedBackend {
+        fn budget_enabled(&self) -> bool {
+            true
+        }
+
+        /// The script says what comes, whatever would be allowed.
+        fn submit_request_with_grammar<'a>(
+            &'a self,
+            params: &ffi::Ds41ReqParams,
+            prompt_ids: Vec<i32>,
+            _images: Vec<vision::PreparedImage>,
+            _grammar: Option<think_budget::Constraint>,
+        ) -> Result<StepRecv<'a>, i32> {
+            self.submit_request(params, prompt_ids)
+        }
+
         fn max_model_len(&self) -> usize {
             self.max_model_len
         }
@@ -16902,17 +16837,24 @@ sys.stdout.buffer.write(out.tobytes())
             assert_eq!((r.as_str(), t.as_str()), ("myśl 🚀", "zażółć 🦀"));
             assert_eq!(calls[0].2, "{\"ż\":\"łódź 🚀\"}");
         }
-        // A character cut off by </think> is left out, by another control token it becomes U+FFFD; the token itself still counts.
+        // A character cut off by a control token becomes U+FFFD; the token itself still counts.
         let tok = default_fallback_tokenizer();
         let mut ids = tok.encode_literal_bpe("🚀");
         ids.truncate(2);
-        let half = ids.clone();
         ids.extend(mixed_ids(&[(true, "</think>ok")]));
-        ids.extend(half);
-        ids.extend(mixed_ids(&[(true, "<｜DSML｜ calls><｜DSML｜ invoke name=\"w\"></｜DSML｜ invoke></｜DSML｜ calls>")]));
         for size in [1, 2, 3, 64] {
-            let (r, t, calls, ..) = serve("anthropic", true, batches_of(&ids, size, 1), "");
-            assert_eq!((r.as_str(), t.as_str(), calls.len()), ("", "ok\u{FFFD}", 1), "size={size}");
+            let (r, t, ..) = serve("anthropic", true, batches_of(&ids, size, 1), "");
+            assert_eq!((r.as_str(), t.as_str()), ("\u{FFFD}", "ok"), "size={size}");
+        }
+        // Not if the budget ended the thinking there: behind its last token, or behind up to three more that finish a character.
+        for (budget, want) in [("null", "\u{FFFD}"), ("1", ""), ("2", ""), ("3", "\u{FFFD}")] {
+            for (api, stream, size) in ["openai", "anthropic"].into_iter().flat_map(|api| [(api, false, 1), (api, true, 1), (api, true, 64)]) {
+                for stop in ["", if api == "openai" { ",\"stop\":\"x\"" } else { ",\"stop_sequences\":[\"x\"]" }] {
+                    let extra = format!(",\"thinking_token_budget\":{budget}{stop}");
+                    let (r, t, ..) = serve(api, stream, batches_of(&ids, size, 1), &extra);
+                    assert_eq!((r.as_str(), t.as_str()), (want, "ok"), "{api} {stream} {size} {extra}");
+                }
+            }
         }
     }
 
@@ -16984,7 +16926,7 @@ sys.stdout.buffer.write(out.tobytes())
             }
             let ids = mixed_ids(&parts);
             let stops = if case % 3 == 0 { vec!["STOP".to_string()] } else { Vec::new() };
-            let mut full_text = tok.decode_marked(&ids);
+            let mut full_text = tok.decode_marked(&ids, 0..0);
             assert_eq!(full_text.as_str(), tok.decode(&ids));
             let stop = dsml_parser::truncate_at_stop_sequence(&mut full_text, true, &stops);
             let full = dsml_parser::parse_completion(&full_text, true, true);
@@ -16996,7 +16938,7 @@ sys.stdout.buffer.write(out.tobytes())
                 let n = (1 + next(9)).min(ids.len() - at);
                 let last = at + n == ids.len();
                 let (mut d, mut f) = (dsml_parser::MarkedText::default(), dsml_parser::MarkedText::default());
-                tok.decode_marked_step(&ids[at..at + n], &mut pending, last, &mut d);
+                tok.decode_marked_step(&ids[at..at + n], &mut pending, last, &mut d, 0..0);
                 hit = filter.push(&d, last, &mut f);
                 st.push(&f, last || hit, &format_non_string_param_json, &mut evs);
                 at += n;

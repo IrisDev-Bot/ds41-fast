@@ -1204,6 +1204,7 @@ fn generate(
     tokenizer: &BpeTokenizer1214,
     params: &ffi::Ds41ReqParams,
     has_tools: bool,
+    budget: &Option<Budget>,
     out: &mut Output,
     usage: &mut Usage,
     disconnected: &dyn Fn() -> bool,
@@ -1250,6 +1251,7 @@ fn generate(
                 &mut usage.output,
                 &mut raw,
                 &mut text,
+                budget,
             );
             parser.push(&text, false, &crate::format_non_string_param_json, &mut events);
             if was_thinking {
@@ -1410,7 +1412,7 @@ fn create<B: EngineBackend>(
         }
     }
     let mut send = |frames: Option<&str>| crate::write_sse_frame(writer, frames.unwrap_or(crate::OPENAI_SSE_KEEPALIVE));
-    let result = generate(&mut stream, tokenizer, &params, has_tools, &mut out, &mut usage, disconnected, &mut send);
+    let result = generate(&mut stream, tokenizer, &params, has_tools, &envelope.budget, &mut out, &mut usage, disconnected, &mut send);
     // Stop the engine before storing: an early stop leaves the request running.
     drop(stream);
     let status = match result {

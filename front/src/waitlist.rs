@@ -304,12 +304,14 @@ mod tests {
     fn who_gave_up_does_not_come_back_to_the_inbox() {
         let mut inbox = crate::DriverInbox::default();
         let (count, now) = (AtomicU64::new(3), Instant::now());
-        let mut taken: VecDeque<_> = [10, 20, 30].map(|n| job(n, now).0).into();
+        let (mut taken, replies): (VecDeque<_>, Vec<_>) = [10, 20, 30].map(|n| job(n, now)).into_iter().unzip();
         inbox.submits.push_back(job(40, now).0);
         taken[1].cancelled.store(true, Ordering::Release);
         inbox.return_submits(&mut taken, &count);
         assert_eq!(inbox.submits.iter().map(|j| j.prompt_ids.len()).collect::<Vec<_>>(), [10, 30, 40]);
         assert_eq!((taken.len(), count.into_inner()), (0, 3));
+        let answers = replies.iter().map(|r| r.try_recv().ok().map(|a| a.rc)).collect::<Vec<_>>();
+        assert_eq!(answers, [None, Some(ffi::DS41_ERR_CANCELLED), None]);
     }
 
     #[test]
