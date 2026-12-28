@@ -176,13 +176,61 @@ struct Layout {
     }
 };
 
-int main() {
+// Leave more pages of kind 1 by putting a large expert block in the last layer.
+static int postload(uint32_t* d_wrong) {
+    constexpr size_t draft = size_t{256} << 20, experts = size_t{12} << 30;
+    constexpr size_t head = 32320u * 2880u;
+    const std::vector<pk::Span> spans{{0, draft, pk::kDraft}, {draft, experts, 39 + pk::kBlock}};
+    std::vector<uint32_t> ref(head / 4u), got(ref.size());
+    for (const char* mode : {"2", "1"}) {
+        go(setenv("DS41_PAGE_KINDS_POSTLOAD", mode, 1) == 0, "setenv");
+        const auto slab = pk::alloc(draft + experts, spans, {}, 4096u, 0);
+        if (declined(slab)) return 3;
+        go(slab.p && !slab.lost && !pk::held_mib(), "slab without stock");
+        auto* src = static_cast<uint32_t*>(slab.p);
+        fill_words<<<192, 256>>>(src, draft / 4u);
+        CK(cudaGetLastError());
+        CK(cudaDeviceSynchronize());
+        std::this_thread::sleep_for(std::chrono::seconds(3));
+        uint32_t* dst = nullptr;
+        CK(cudaMalloc(&dst, head));
+        CK(cudaMemcpy(dst, src, head, cudaMemcpyDeviceToDevice));
+        const auto wrong = [&]() {
+            uint32_t bad = 0u;
+            CK(cudaMemset(d_wrong, 0, 4));
+            any_wrong<<<192, 256>>>(dst, head / 4u, d_wrong);
+            CK(cudaGetLastError());
+            CK(cudaMemcpy(&bad, d_wrong, 4, cudaMemcpyDeviceToHost));
+            return bad;
+        };
+        CHECK(!wrong());
+        CK(cudaMemcpy(got.data(), dst, head, cudaMemcpyDeviceToHost));
+        if (*mode == '2') ref = got;
+        else CHECK(got == ref);
+        const auto pages = pages_of(dst, 0u, head / pk::kPageBytes);
+        std::printf("postload=%s draft with head %.1f GB/s\n", mode,
+                    set_speed(both(pages, pages_of(src, 0u, kSet - pages.size()))));
+        CK(cudaMemset(dst, 1, 1));
+        CHECK(wrong() == 1u);
+        CK(cudaFree(dst));
+        pk::release(src);
+        CHECK(!pk::slabs_held() && !pk::held_mib());
+    }
+    return g_fail ? 1 : 0;
+}
+
+int main(int argc, char** argv) {
     constexpr uint64_t kKeepMiB = 4096u;
     CK(cudaSetDevice(0));
     uint32_t* d_wrong = nullptr;
     CK(cudaMalloc(&d_wrong, 4));
     // cudaMalloc does not refuse memory that is not there: Linux would end processes instead.
     if (free_mib() < 60u << 10) { std::fprintf(stderr, "too little free memory\n"); return 2; }
+    if (argc == 2 && std::strcmp(argv[1], "--postload") == 0) {
+        const int rc = postload(d_wrong);
+        CK(cudaFree(d_wrong));
+        return rc;
+    }
     const Layout w(size_t{5} << 30);
     void* plain = nullptr;
     CK(cudaMalloc(&plain, w.bytes));

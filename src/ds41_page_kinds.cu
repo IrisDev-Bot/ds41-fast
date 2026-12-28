@@ -253,7 +253,11 @@ void build(Pages& slab, const std::vector<int>& layer, const LayerBytes& later, 
         stay[k] = keep[k] == 0u ? 0u : pages_for(keep[k]) + 8u; // a page on the border of two blobs may be of either
         stay[0] += stay[k] - std::min(stay[k], piles.page[k].size()); // rather an unclear page than one of the other kind
     }
-    for (size_t k = 0; k < 3u; ++k) {
+    const int mode = blocks && !raw ? postload_mode(std::getenv("DS41_PAGE_KINDS_POSTLOAD")) : 0;
+    const auto order = return_order(piles, mode);
+    if (mode) std::fprintf(stderr, "[ds41_memory] rank=%d postload=%d draft=%zu spare pages=%zu/%zu unclear=%zu return order=0,%zu,%zu\n",
+                           rank, mode, piles.draft, piles.page[1].size(), piles.page[2].size(), piles.page[0].size(), order[1], order[2]);
+    for (const size_t k : order) {
         for (; piles.page[k].size() > stay[k]; piles.page[k].pop_back()) need(pool->give_back(piles.page[k].back()), "no way back");
         stock += piles.page[k].size();
     }
