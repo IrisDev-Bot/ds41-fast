@@ -1662,10 +1662,10 @@ bool Ds41Tp4Runtime::init_draft_vocab(std::string* err_out) {
     }
     const auto& g16_view = weights_->lmhead_g16();
     const int shard = weights_->head_weight().rows, D_mk = dspark_mk_i8_d_mk_;
-    if (dv::form_of(mode, weights_->world_size(), dspark_head_g16_, dspark_head_bf16_refine_) == dv::Form::Packed) {
-        return init_draft_vocab_packed(mode, err_out);
-    }
-    const char* why = weights_->world_size() == 4 ? "with four nodes it needs DS41_DSPARK_HEAD_G16=0"
+    const dv::Form form = dv::form_of(mode, weights_->world_size(), dspark_head_g16_, dspark_head_bf16_refine_);
+    if (form == dv::Form::Packed) return init_draft_vocab_packed(mode, err_out);
+    // Only the 4-bit draft head of three and four nodes has no form. Three have one if it refines from head.weight.
+    const char* why = form == dv::Form::None ? "with this number of nodes it needs DS41_DSPARK_HEAD_G16=0"
         : g16_view.row_ids == nullptr ? "it needs DS41_LMHEAD_G16"
         : !dspark_head_g16_ || !dspark_head_bf16_refine_ || !owned_dspark_int8_head_.row_scale ? "it needs DS41_DSPARK_HEAD_G16 and DS41_DSPARK_HEAD_BF16_REFINE"
         : !dspark_mk_int8_ready_ || dspark_mk_i8_v_local_ != shard || D_mk % 16 != 0 ? "it needs the INT8 Markov table, 16 columns or a multiple"

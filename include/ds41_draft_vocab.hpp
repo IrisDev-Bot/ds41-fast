@@ -9,9 +9,9 @@
 // reads these rows only: the same kernels, fewer rows. The target reads the whole plane and maps its rows back. Which ids
 // are kept follows from the tokenizer and Unicode (tools/make_draft_vocab.py).
 //
-// Three and four nodes: on by default with four, not measured with three. There the drafter has its own copies of the head (Packed5 and Packed7 up to 8 rows, INT8
-// above) and the target falls back to Packed7, so neither they nor the 4-bit plane change their order. The kept rows get
-// copies of their own instead, see PackedTables: about 285 MB per rank on four nodes.
+// Three and four nodes: on by default with four, not measured with three. There the drafter has its own copies of the head
+// (Packed5 and Packed7 up to 8 rows, INT8 above) and the target falls back to Packed7, so neither they nor the 4-bit plane
+// change their order. The kept rows get copies of their own instead, see PackedTables: about 285 MB per rank on four nodes.
 //
 // What changes. A draft never proposes a dropped token, and the drop leaves its small share of the probability to the
 // others. Drafts only guess: with Shared-Gumbel verification every output token comes from the scan of the target over
