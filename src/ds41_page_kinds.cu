@@ -21,7 +21,7 @@
 namespace ds41::page_kinds {
 namespace {
 
-constexpr double kSortMs     = 6000.0; // 90 GiB take 2.5 s
+constexpr double kSortMs     = 8000.0; // 90 GiB take 2.5 s, 5.5 s where a page read lately is faster
 
 std::atomic<int>  g_steps_left{-1};
 std::atomic<bool> g_fail_unmap{false}; // for tests: the next one fails
