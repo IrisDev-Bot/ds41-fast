@@ -2334,6 +2334,13 @@ $(BUILD)/test_mhc_sharded_gpu: tests/test_mhc_sharded_gpu.cu tests/mhc_gpu_fixtu
 test-mhc-sharded-gpu: $(BUILD)/test_mhc_sharded_gpu
 	./$<
 
+.PHONY: test-tp1-keep-guesses-gpu
+$(BUILD)/test_tp1_keep_guesses_gpu: tests/test_tp1_keep_guesses_gpu.cu $(BUILD)/tp2_expert_offload.o $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $< $(BUILD)/tp2_expert_offload.o -lcuda -lpthread -ldl -o $@
+
+test-tp1-keep-guesses-gpu: $(BUILD)/test_tp1_keep_guesses_gpu
+	./$(BUILD)/test_tp1_keep_guesses_gpu
+
 # The drive writes over blocks that the GPU wrote before (DS41_TP1_ROTATE_SLOTS). One Spark with the experts file of one rank,
 # which is only read, 11 GB of free memory, no model. DRIVE_OVER_GPU_ARGS="--seconds 240".
 .PHONY: test-drive-over-gpu-write-gpu

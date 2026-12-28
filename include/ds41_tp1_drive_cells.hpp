@@ -25,6 +25,10 @@ inline constexpr uint32_t kRotateSlotsMax = 16u;
 
 inline constexpr uint32_t kRotateSlotsDefault = 8u; // one node, +0.9 % tokens per second
 
+inline bool keep_guesses_from_env(int world_size, const char* env) noexcept {
+    return world_size == 1 && env && env[0] == '1' && env[1] == '\0';
+}
+
 inline uint32_t rotate_limit(const char* env, uint32_t limit) noexcept {
     uint32_t n = 0u;
     for (; env && *env; ++env) {
@@ -164,7 +168,10 @@ public:
 private:
     size_t home_at(uint32_t layer, uint32_t slot) const noexcept { return size_t{layer} * slots_ + slot; }
     size_t ring_at(Ring r, uint32_t position) const noexcept {
-        return size_t{kNumLayers} * slots_ + (r == Ring::Miss ? 0u : misses_) + position;
+        // Shared read-ahead wraps once into the Miss ring. Both names always resolve to the same position.
+        const size_t base = size_t{kNumLayers} * slots_;
+        if (r == Ring::Miss) return base + position;
+        return base + (position < ahead_ ? misses_ + position : position - ahead_);
     }
 
     uint32_t slots_ = 0u, misses_ = 0u, ahead_ = 0u;

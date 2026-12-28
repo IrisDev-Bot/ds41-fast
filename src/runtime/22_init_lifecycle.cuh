@@ -3488,6 +3488,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     pcfg.history_max        = read_ahead.history_max;
     pcfg.lookahead_whole    = tp2_router_pred_.enabled && tp2_router_pred_.whole;
     pcfg.lookahead_tail     = ahead_tail;
+    pcfg.keep_guesses = ds41::tp2::keep_guesses_from_env(weights_->world_size(), std::getenv("DS41_OFFLOAD_KEEP_GUESSES"));
     pcfg.movers_behind_bytes = ds41::tp2::rotate_behind_from_env(std::getenv("DS41_TP1_ROTATE_BEHIND_MIB"));
     pcfg.enable_role_major_pipeline =
         ds41::tp::expert_blob_form(slot_bytes).valid() &&
