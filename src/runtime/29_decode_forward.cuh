@@ -1820,7 +1820,7 @@ bool Ds41Tp4Runtime::forward_tokens(
             // forward below. No read is open after any other batch.
             if (!finish_tp2_prefill_reads(err_out)) return false;
             if (do_head && !skip_target_sample_eff && sample_params && M <= lmhead_g16_max_rows_ &&
-                (weights_->world_size() == 1 || use_graph_ring_argmax) && // then the winners on the GPU are those of all ranks
+                (weights_->world_size() <= 1 || use_graph_ring_argmax) && // then the winners on the GPU are those of all ranks
                 lm_head_path(M, keep_full_logits_graph_ok) == ds41::lmhead_g16::HeadPath::kG16 &&
                 !queue_token_lists(sample_params, M, err_out)) return false;
 
