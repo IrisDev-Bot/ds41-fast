@@ -170,7 +170,7 @@ make -B -j1 lib-cuda \
 
 **Deploy:** either install `build-135/libds41_fast.so` over `~/ds41-run/libds41_fast.so` on all nodes, or point `DS41_LIB` in `cluster.conf` at it.
 
-The `lib-cuda` rule links `libcudart` statically (`--cudart=static`) and emits native `sm_121a` cubins with no embedded PTX so the resulting library runs directly on R595 drivers. At runtime, set `DS41_CUDA_LIB_DIR` in `cluster.conf` to the directory whose `libcublasLt.so.13` (and, when vision is enabled, matching `libcublas.so.13`) you want `dlopen` to resolve: `"$CUDA135/targets/sbsa-linux/lib"` (copied to the same path on all nodes) for `13.11.0.59`, or `/usr/local/cuda-13.0/lib64` for `13.1.1.3`. Ensure neither `libcublasLt.so.13` nor `libcublas.so.13` sits beside `libds41_fast.so`. To roll back to the CUDA 13.0 baseline, rebuild into `BUILD=build-130` with the default `CUDA_HOME=/usr/local/cuda` and redeploy `libds41_fast.so`.
+The `lib-cuda` rule links `libcudart` statically (`--cudart=static`) and emits native `sm_121a` cubins with no embedded PTX so the resulting library runs directly on R595 drivers. At runtime, set `DS41_CUDA_LIB_DIR` in `cluster.conf` to the directory whose `libcublasLt.so.13` you want `dlopen` to resolve. For pictures, put the `libcublas.so.13` of the same version beside it: with two different versions the server can end during a picture or when the picture part is unloaded. One and two Sparks unload it 60&nbsp;s after the last picture by default (`DS41_VISION_IDLE_UNLOAD_SEC`), three and four keep it loaded. The log warns when file names or versions show a difference. For copies without version numbers in their names it cannot tell: in one folder they give no warning, in separate folders they may give one although they fit. These folders hold both: `"$CUDA135/targets/sbsa-linux/lib"` (copied to the same path on all nodes) for `13.11.0.59`, or `/usr/local/cuda-13.0/lib64` for `13.1.1.3`. Ensure neither `libcublasLt.so.13` nor `libcublas.so.13` sits beside `libds41_fast.so`. To roll back to the CUDA 13.0 baseline, rebuild into `BUILD=build-130` with the default `CUDA_HOME=/usr/local/cuda` and redeploy `libds41_fast.so`.
 
 <a id="2-pin-the-checkpoint-and-pack-all-four-ranks"></a>
 
@@ -260,7 +260,7 @@ The [published TP=4 numbers](tp4.md#results) use the [CUDA 13.5.79 build](#optio
 # Keep the array on one line. Fast-stack flags are now built-in C++/Rust defaults.
 DS41_ENV=(DS41_SPEC_K=5 DS41_ENGRAM_CACHE_MIB=8192 DS41_DRIVER_BURST_CAP_US=12000 DS41_ROCE_QP_TIMEOUT=14)
 # With the CUDA 13.5.79 build, also set these two (same paths on all nodes).
-# DS41_CUDA_LIB_DIR holds libcublasLt 13.11.0.59 or 13.1.1.3 (/usr/local/cuda-13.0/lib64).
+# DS41_CUDA_LIB_DIR holds libcublasLt and libcublas, both 13.11.0.59 or both 13.1.1.3 (/usr/local/cuda-13.0/lib64).
 DS41_CUDA_LIB_DIR=/path/to/cuda-13.5/lib64
 DS41_LIB=/path/to/ds41-fast/build-135/libds41_fast.so
 # Benchmarks only: add DS41_PREFIX_PARK=0 so every prompt is cold.

@@ -30,6 +30,7 @@ Thank you to the DGX Spark builders who published their code, notes and measurem
 - **Matt Suiche and the Weightless project** ([`msuiche/weightless`](https://github.com/msuiche/weightless)) — Created the **GLP (GGUF Layer Projection)** vector format and specification. Implemented clean-room here as [opt-in steering](docs/glp.md) since v0.7.0.
 - **Cohorra** ([`Cohorra/cohorra-ds41-fast`](https://github.com/Cohorra/cohorra-ds41-fast), MIT, © 2026 Cohorra) — A fork of ds41-fast for four Sparks. Its smaller draft vocabulary (`DS41_DSPARK_VOCAB_PRUNE`) showed what that is worth on four Sparks, and its launch settings use `DS41_ATTN_L2PF_MB=12` with 4 CTAs there. `DS41_DRAFT_VOCAB` has its own token list and code. No code copied.
 
+- **Adam Lau (`@we11adam`)** — Found and first repaired the crash after pictures when `libcublas` and `libcublasLt` have different versions ([#85](https://github.com/knapcio/ds41-fast/pull/85)).
 - **Community issue reports &amp; testing** — Thank you to `@wyiky` (issue&nbsp;#51), `@seth586` (issue&nbsp;#54), `@pedrib` (issue&nbsp;#59, dual stock + Weightless GLP serving), `@zhengzhanpeng` (issue&nbsp;#61) and `@FedotCompot` (issue&nbsp;#63) for feature requests, bug reports, diagnostics, and deployment feedback. Thank you to Martin Monperrus (`@monperrus`) for the fix of tool markup in requests without tools (PR&nbsp;#62).
 
 ## Algorithmic & Systems Foundations
