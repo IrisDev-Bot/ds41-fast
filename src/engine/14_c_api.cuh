@@ -2697,8 +2697,8 @@ static ds41_status_t ds41_engine_submit_internal(
             const size_t vis_slab_bytes = needed_vis_bytes(start);
             if (vis_slab_bytes == 0u || !engine->use_tp4_runtime) return admitted();
             const uint64_t outstanding = outstanding_vis_bytes();
-            if (outstanding + static_cast<uint64_t>(vis_slab_bytes) >
-                engine->vision_row_limit_bytes) {
+            // At the ask only the RAM counts: while the images are encoded, the rows of running requests go away.
+            if (have_data && outstanding + static_cast<uint64_t>(vis_slab_bytes) > engine->vision_row_limit_bytes) {
                 std::fprintf(stderr,
                     "[ds41_engine] submit_vl rejected req=%llu: outstanding vision slabs %llu + %zu > %llu cap\n",
                     static_cast<unsigned long long>(params->request_id),

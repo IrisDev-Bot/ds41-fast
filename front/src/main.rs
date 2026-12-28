@@ -12187,7 +12187,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             limits::release_large();
         }
         assert_eq!(read("Content-Length: 60000000", b""), Err(HttpReadError::PayloadTooLarge));
-        // It has more time than a smaller one.
+        // It has more time than a smaller one, for the bytes that are there: the pause comes before the last one.
         struct Late<'a>(&'a [u8]);
         impl Read for Late<'_> {
             fn read(&mut self, to: &mut [u8]) -> std::io::Result<usize> {
@@ -12197,7 +12197,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         }
         for (bytes, fine) in [(MIB, false), (40 * MIB, true)] {
             let head = format!("POST /tokenize HTTP/1.1\r\nContent-Length: {}\r\n\r\n", bytes + 1);
-            let mut late = head.as_bytes().chain(Late(b"{")).chain(&large[..bytes]);
+            let mut late = head.as_bytes().chain(&large[1..bytes]).chain(Late(b"{")).chain(&large[..1]);
             let got = read_full_http_request_with_limits(&mut late, Duration::from_millis(200), 48 * MIB).map(|r| r.len());
             assert_eq!(got, if fine { Ok(head.len() + 1 + bytes) } else { Err(HttpReadError::TimedOut) });
             limits::release_large();
