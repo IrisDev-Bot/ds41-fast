@@ -390,14 +390,15 @@ def compute_env_parity_digest(env: Dict[str, str]) -> Dict[str, Any]:
 def run_doctor(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
     min_free = args.min_free_mib
     if min_free is None:
-        min_free = 3072 if args.world_size == 2 else 8192
+        min_free = 3072  # the default of the launcher, for every number of Sparks
+    cable = args.world_size > 1 or bool(args.roce_ifaces)  # one Spark needs none
 
     checks: List[Dict[str, Any]] = [
         check_mem_available(Path(args.meminfo), min_free),
         check_kernel_reserve(Path(args.meminfo), Path(args.osrelease), Path(args.cmdline), Path(args.boot_dir)),
         check_watermark_boost(Path(args.watermark_boost_path)),
-        check_roce_mtu(Path(args.sys_net), args.roce_ifaces, args.expected_mtu),
-        check_roce_counters(Path(args.sys_ib)),
+        *([check_roce_mtu(Path(args.sys_net), args.roce_ifaces, args.expected_mtu),
+           check_roce_counters(Path(args.sys_ib))] if cable else []),
         check_pack_presence(Path(args.pack_dir) if args.pack_dir else None, args.rank, args.world_size),
         compute_env_parity_digest(dict(os.environ)),
     ]
@@ -416,9 +417,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--world-size", type=int, default=2, choices=(1, 2, 3, 4))
     p.add_argument("--rank", type=int, default=None, help="Check a single rank pack file (default: all ranks)")
     p.add_argument("--pack-dir", type=str, default=None, help="Directory containing rank{r}.ds41 / rank{r}.experts.bin")
-    p.add_argument("--min-free-mib", type=int, default=None, help="Minimum MemAvailable MiB (default: 3072 TP=2, 8192 TP=4)")
+    p.add_argument("--min-free-mib", type=int, default=None, help="Minimum MemAvailable MiB (default: 3072)")
     p.add_argument("--expected-mtu", type=int, default=9000, help="Expected RoCE interface MTU (default: 9000)")
-    p.add_argument("--roce-ifaces", nargs="*", default=[], help="Explicit RoCE interface names to inspect")
+    p.add_argument("--roce-ifaces", nargs="*", default=[], help="Explicit RoCE interface names to inspect (one Spark: checked only if given)")
     p.add_argument("--meminfo", type=str, default="/proc/meminfo")
     p.add_argument("--osrelease", type=str, default="/proc/sys/kernel/osrelease")
     p.add_argument("--cmdline", type=str, default="/proc/cmdline")

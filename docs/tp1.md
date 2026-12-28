@@ -49,7 +49,7 @@ The pack then has [ten files](one-and-two-sparks-details.md#files-of-a-pack). If
 Optional check of the memory, a kernel setting and the pack:
 
 ```bash
-python3 scripts/fleet-doctor.py --world-size 1 --pack-dir "$PACK" --expected-mtu 1500
+python3 scripts/fleet-doctor.py --world-size 1 --pack-dir "$PACK"
 ```
 
 <a id="configure-and-start"></a>

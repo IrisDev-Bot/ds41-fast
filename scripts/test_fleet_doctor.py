@@ -77,5 +77,37 @@ class KernelReserveTest(unittest.TestCase):
         self.assertEqual((rc, check["status"]), (0, "skip"))
 
 
+class NumberOfSparksTest(unittest.TestCase):
+    def failed(self, sparks, mib, ports=(), args=()):
+        """The checks that fail with this much free memory and these network ports (name, MTU)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "meminfo").write_text(f"MemTotal:       {SPARK_KB} kB\nMemAvailable:   {mib * 1024} kB\n")
+            for name, mtu in ports:
+                (root / "net" / name).mkdir(parents=True)
+                (root / "net" / name / "mtu").write_text(f"{mtu}\n")
+            res = subprocess.run(
+                [sys.executable, "-B", DOCTOR, "--json", "--world-size", str(sparks), "--meminfo", root / "meminfo",
+                 "--osrelease", root / "none", "--cmdline", root / "none", "--boot-dir", root,
+                 "--watermark-boost-path", root / "none", "--sys-net", root / "net", "--sys-ib", root / "none", *args],
+                capture_output=True, text=True, timeout=15)
+            self.assertEqual(res.stderr, "")
+            failed = [c["name"] for c in json.loads(res.stdout)["checks"] if c["status"] == "fail"]
+            self.assertEqual(res.returncode, 1 if failed else 0)
+            return failed
+
+    def test_memory_floor_is_that_of_the_launcher(self):
+        for sparks in (1, 2, 3, 4):
+            self.assertEqual(self.failed(sparks, 3072), [])
+            self.assertEqual(self.failed(sparks, 3071), ["mem_available"])
+
+    def test_one_spark_needs_no_cable(self):
+        mixed = [("enp1s0f0np0", 9000), ("enp1s0f1np1", 1500)]
+        self.assertEqual(self.failed(1, 100000, mixed), [])
+        self.assertEqual(self.failed(1, 100000, mixed, ["--roce-ifaces", "enp1s0f1np1"]), ["roce_mtu"])  # asked for
+        for sparks in (2, 3, 4):
+            self.assertEqual(self.failed(sparks, 100000, mixed), ["roce_mtu"])
+            self.assertEqual(self.failed(sparks, 100000, mixed, ["--roce-ifaces", "enp1s0f0np0"]), [])
+
 if __name__ == "__main__":
     unittest.main()
