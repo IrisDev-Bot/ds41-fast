@@ -5885,6 +5885,9 @@ private:
     void tp2_begin_seed_chunk(const int32_t* slot_ids, const int32_t* positions, int rows) noexcept;
     bool tp2_admit_seed(const ds41::tp2::PrefillAdmitEntry& seed, const uint8_t* src, int bank,
                          std::string* err_out);
+    struct GuessInput { const __nv_bfloat16 *first, *second; };
+    bool guesses_layer(int target, int M, const __nv_bfloat16* x) const;
+    bool fork_guess(cudaStream_t& on, std::string* err_out);
     bool run_nvme_offload_moe_routed(
         int layer_id,
         int M,
@@ -5901,17 +5904,17 @@ private:
         const std::function<bool()>& start_shared,  // DS41_OFFLOAD_DOORBELL_FIRST, else it does nothing
         const std::function<bool()>& finish_shared, // starts it as well if nobody has
         bool shared_beside,                         // it runs on s_aux_, not on stream_ in finish_shared()
-        const __nv_bfloat16* d_x_norm,
+        GuessInput input,
         float* d_moe_out,
         const ds41::tp2_split_moe::Tp2CombineTx& moe_tx, // on(): the decode split sends its sum itself, d_moe_out stays as it is
         bool one_w2,
         std::string* err_out
     );
     // Launches the guess of the cold experts of `layer_id + 1` on `s_aux_`, behind the request that `stream_` has just
-    // posted. `launched` = false when this layer or pass does not predict. The caller joins `s_aux_` before `d_x_norm`
+    // posted. `launched` = false when this layer or pass does not predict. The caller joins `s_aux_` before the inputs
     // or the request number change.
     bool launch_offload_router_pred(
-        int layer_id, int M, const __nv_bfloat16* d_x_norm, bool& launched, std::string* err_out);
+        int layer_id, int M, GuessInput input, bool& launched, std::string* err_out);
 
     // One prefill chunk of a layer for the TP=2 wave sweep (src/runtime/26b_tp2_prefill_waves.cuh).
     struct Tp2PrefillChunk {

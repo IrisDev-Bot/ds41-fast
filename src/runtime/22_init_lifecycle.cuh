@@ -3518,7 +3518,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
             if (!tp2_router_pred_.predicts(target - 1, 1) || !weights_->has_layer(target) || !weights_->has_layer(target - 1)) continue;
             const LayerWeights& to = weights_->layer(target);
             const LayerWeights& from = weights_->layer(target - 1);
-            // Guesses only happen for bf16 gates (`usable` in launch_offload_router_pred).
+            // Guesses only happen for bf16 gates (guesses_layer).
             if (to.ffn_gate_weight.dtype != ds41::pack::DTYPE_BF16) continue;
             const bool norms = to.ffn_norm.dtype == ds41::pack::DTYPE_BF16 && from.ffn_norm.dtype == ds41::pack::DTYPE_BF16;
             if (!check_cuda(ds41::guess_gate::launch_build(
@@ -3562,10 +3562,11 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
                  ds41::tp2::eviction_policy_name(eviction));
     if (tp2_proxy_.lookahead_enabled()) {
         std::fprintf(stderr,
-                     "[ds41_tp2] rank=%d next-layer read-ahead on: up to %u experts per layer, %llu MiB, w2=%d reach=%d first=%d tail=%d gate4=%d learn=%d, guessed %s\n",
+                     "[ds41_tp2] rank=%d next-layer read-ahead on: up to %u experts per layer, %llu MiB, w2=%d reach=%d first=%d tail=%d gate4=%d learn=%d%s, guessed %s\n",
                      weights_->rank(), read_ahead.max_guesses, static_cast<unsigned long long>(ahead_bytes >> 20),
                      tp2_router_pred_.whole ? 1 : 0, tp2_router_pred_.two_layers ? 2 : 1, static_cast<int>(tp2_router_pred_.start),
                      pcfg.lookahead_tail ? 1 : 0, d_tp2_pred_gate4_ != nullptr ? 1 : 0, d_tp2_pred_correction_ != nullptr ? 1 : 0,
+                     tp2_router_pred_.mix ? " mix=1" : "",
                      tp2_router_pred_.by_misses    ? "by the router of the next layer while experts are missing that past requests do not name, else from past requests (DS41_OFFLOAD_ROUTER_PRED=0: only those, DS41_TP2_LOOKAHEAD_MAX=0 turns it off)"
                      : read_ahead.history_max > 0u ? "from past requests (DS41_TP2_LOOKAHEAD_MAX=0 turns it off)"
                                              : "by the router of the next layer (DS41_OFFLOAD_ROUTER_PRED=0 turns it off)");

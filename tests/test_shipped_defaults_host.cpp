@@ -464,6 +464,8 @@ std::vector<Row> table() {
             // On at one node only.
             const auto on = [](int w) { return ds41::router_pred::config_from_env(w).learn; };
             return on(2) || on(3) || on(4) ? "other" : b(on(1)); }},
+        {"DS41_OFFLOAD_ROUTER_PRED_MIX", "0", kOptIn, [] {
+            return b(ds41::router_pred::config_from_env(1).mix || ds41::router_pred::config_from_env(2).mix); }},
         {"DS41_OFFLOAD_DOORBELL_FIRST", "1", kOn, [] {
             // On at one node only.
             const auto on = [](int w) { return ds41::router_pred::doorbell_first_from(w, std::getenv("DS41_OFFLOAD_DOORBELL_FIRST")); };

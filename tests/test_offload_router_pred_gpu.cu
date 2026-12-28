@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <random>
 #include <vector>
@@ -82,8 +83,8 @@ static void test_doorbell_first(int width, std::mt19937& rng) {
     cudaEvent_t fork, join;
     CU(cudaStreamCreate(&s));
     CU(cudaStreamCreate(&side));
-    CU(cudaEventCreate(&fork));
-    CU(cudaEventCreate(&join));
+    CU(cudaEventCreateWithFlags(&fork, cudaEventDisableTiming));
+    CU(cudaEventCreateWithFlags(&join, cudaEventDisableTiming));
 
     const auto f32 = [&](int i) { return reinterpret_cast<float*>(out + at[i]); };
     const auto i32 = [&](int i) { return reinterpret_cast<int32_t*>(out + at[i]); };
@@ -100,19 +101,59 @@ static void test_doorbell_first(int width, std::mt19937& rng) {
         CU(cudaStreamSynchronize(s));
         return h;
     };
+    // Capture the extra fork and the normal fork. Only the hint may change on replay.
+    namespace gm = ds41::guess_mix;
+    const bool small = width == ds41::tp::NvmeOffloadSpec::for_world(2).inter_per_rank;
+    __nv_bfloat16* streams;
+    uint8_t* copy;
+    float* raw;
+    const uint8_t** hot;
+    uint64_t* seq;
+    Tp2DoorbellAbi* db;
+    CU(cudaMalloc(&streams, gm::bytes(4 * rp::kMaxRows)));
+    CU(cudaMemcpy(streams, hg.data(), gm::bytes(4 * rp::kMaxRows), cudaMemcpyHostToDevice));
+    float* partials;
+    constexpr size_t used = size_t(rp::kMaxRows) * K * H * sizeof(float);
+    CU(cudaMalloc(&partials, used + gm::bytes(rp::kMaxRows)));
+    CU(cudaMemset(partials, 0xA5, used));
+    auto* mixed = gm::scratch(partials);
+    CU(cudaMalloc(&copy, ds41::guess_gate::kLayerBytes));
+    CU(cudaMalloc(&raw, rp::raw_bytes(true)));
+    CU(cudaMemset(raw, 0, rp::raw_bytes(true)));
+    CU(cudaMalloc(&hot, size_t(E) * sizeof(*hot)));
+    CU(cudaMemset(hot, 0, size_t(E) * sizeof(*hot)));
+    CU(cudaMalloc(&seq, sizeof(*seq)));
+    CU(cudaMemset(seq, 1, sizeof(*seq)));
+    CU(cudaHostAlloc(&db, sizeof(*db), cudaHostAllocMapped));
+    std::memset(db, 0, sizeof(*db));
+    const auto* here = gate + 64 * H;
+    const auto* next = here + H;
+    rp::Extras extras{};
+    if (small) {
+        CU(ds41::guess_gate::launch_build(gate, next, here, copy, s));
+        extras.gate4 = copy;
+    }
+    const auto router = [&](int m, bool alone) {
+        if (alone) {
+            CU(df::launch_binv_router_only_gemv_p17e(x, gate, f32(0), m, width, H, s));
+        } else {
+            CU(df::launch_binv_cosched_shared_w1w3_plus_router_gemv_p17e(a, sa, w1, s1, w3, s3, f32(1), arrive, out + at[2], out + at[3],
+                                                                         width, x, gate, f32(0), m, H, s));
+        }
+        csr(m);
+    };
+    const auto shared = [&](int m) {
+        CU(df::launch_shared_w1w3_swiglu_quant_p12(a, sa, w1, s1, w3, s3, f32(1), arrive, out + at[2], out + at[3], m, width, H, side));
+    };
     (void)read();
     std::vector<uint8_t> first;
     for (int m = 1; m <= kMaxM; ++m) {
-        CU(df::launch_binv_cosched_shared_w1w3_plus_router_gemv_p17e(a, sa, w1, s1, w3, s3, f32(1), arrive, out + at[2], out + at[3],
-                                                                     width, x, gate, f32(0), m, H, s));
-        csr(m);
+        router(m, false);
         const auto grid = read();
-        // The launch order of src/runtime/26_moe.cuh.
-        CU(df::launch_binv_router_only_gemv_p17e(x, gate, f32(0), m, width, H, s));
-        csr(m);
+        router(m, true);
         CU(cudaEventRecord(fork, s));
         CU(cudaStreamWaitEvent(side, fork, 0));
-        CU(df::launch_shared_w1w3_swiglu_quant_p12(a, sa, w1, s1, w3, s3, f32(1), arrive, out + at[2], out + at[3], m, width, H, side));
+        shared(m);
         CU(cudaEventRecord(join, side));
         CU(cudaStreamWaitEvent(s, join, 0));
         const auto split = read();
@@ -121,12 +162,43 @@ static void test_doorbell_first(int width, std::mt19937& rng) {
             std::fprintf(stderr, "FAIL doorbell first: width %d, %d rows, output %d differs\n", width, m, i);
             std::exit(1);
         }
+        if (m <= rp::kMaxRows) {
+            cudaGraph_t graph;
+            cudaGraphExec_t exec;
+            CU(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
+            CU(cudaEventRecord(fork, s));
+            CU(cudaStreamWaitEvent(side, fork, 0));
+            CU(gm::launch(streams, x, here, gm::output_norm(small, here, next), mixed, 7, m, side));
+            router(m, !small);
+            CU(cudaEventRecord(fork, s));
+            CU(cudaStreamWaitEvent(side, fork, 0));
+            CU(rp::launch_nvme_predict_next_layer_cold(mixed, gate, bias, ds41::pack::DTYPE_F32, hot, seq, db, raw,
+                                                       8, m, width, small ? 3u : 5u, side, nullptr, false, true, extras));
+            if (!small) shared(m);
+            CU(cudaEventRecord(join, side));
+            CU(cudaStreamWaitEvent(s, join, 0));
+            CU(cudaStreamEndCapture(s, &graph));
+            CU(cudaGraphInstantiate(&exec, graph, 0));
+            for (int repeat = 0; repeat < 2; ++repeat) {
+                const uint64_t before = db->prefetch_seq;
+                CU(cudaGraphLaunch(exec, s));
+                CHECK(read() == (small ? grid : split));
+                CHECK(db->prefetch_seq == before + 2 && db->prefetch_layer == 8u && db->prefetch_count > 0u);
+            }
+            CU(cudaGraphExecDestroy(exec));
+            CU(cudaGraphDestroy(graph));
+        }
         if (m == 1) first = grid;
         else CHECK(std::memcmp(first.data() + at[2], grid.data() + at[2], size_t(width)) == 0); // a row does not depend on m
     }
     CHECK(size_t(std::count(first.begin() + long(at[2]), first.begin() + long(at[2]) + width, uint8_t(0xCC))) < size_t(width) / 4);
     for (void* p : {(void*)x, (void*)gate, (void*)bias, (void*)a, (void*)sa, (void*)w1, (void*)s1, (void*)w3, (void*)s3, (void*)arrive,
                     (void*)ctr, (void*)out}) CU(cudaFree(p));
+    std::vector<uint8_t> guard(used);
+    CU(cudaMemcpy(guard.data(), partials, used, cudaMemcpyDeviceToHost));
+    CHECK(std::all_of(guard.begin(), guard.end(), [](uint8_t v) { return v == 0xA5; }));
+    for (void* p : {(void*)streams, (void*)partials, (void*)copy, (void*)raw, (void*)hot, (void*)seq}) CU(cudaFree(p));
+    CU(cudaFreeHost(db));
     CU(cudaEventDestroy(fork));
     CU(cudaEventDestroy(join));
     CU(cudaStreamDestroy(side));
@@ -312,6 +384,80 @@ static void test_small_gate_and_correction() {
                 kPasses + rp::kMaxRows, hints, corrected, worst);
 }
 
+// The input of the guess against its twin: 1 to 16 rows, every pair of layers, a column without a scale, and rows without a usable
+// direction, which must be the input as it is: streams of zeros, with a NaN, with an infinity, and in the end parts that cancel.
+static void test_mix() {
+    namespace gm = ds41::guess_mix;
+    constexpr int H = ds41::kHiddenSize, S = ds41::kHcMult * H, M = rp::kMaxRows;
+    std::mt19937 rng(31u);
+    std::normal_distribution<float> gauss(0.0f, 1.0f);
+    std::vector<__nv_bfloat16> streams(size_t(M) * S), x(size_t(M) * H), norm(size_t(2) * H), got(size_t(M) * H);
+    for (int m = 0; m < M; ++m) { // rows of very different size, row 5 empty
+        const float size = m == 5 ? 0.0f : std::exp2(float(3 * (m % 7) - 9));
+        for (int i = 0; i < S; ++i) streams[size_t(m) * S + size_t(i)] = __float2bfloat16(size * gauss(rng));
+    }
+    streams[size_t(6) * S + 11] = __float2bfloat16(std::numeric_limits<float>::quiet_NaN());
+    streams[size_t(7) * S + size_t(3 * H + 5)] = __float2bfloat16(std::numeric_limits<float>::infinity());
+    for (auto& v : x) v = __float2bfloat16(0.5f * gauss(rng));
+    for (auto& v : norm) v = __float2bfloat16(0.5f + 0.1f * gauss(rng));
+    norm[77] = __float2bfloat16(0.0f);
+    __nv_bfloat16 *d_streams, *d_x, *d_norm, *d_out;
+    CU(cudaMalloc(&d_streams, streams.size() * 2));
+    CU(cudaMalloc(&d_x, x.size() * 2));
+    CU(cudaMalloc(&d_norm, norm.size() * 2));
+    CU(cudaMalloc(&d_out, gm::bytes(M)));
+    CU(cudaMemcpy(d_streams, streams.data(), streams.size() * 2, cudaMemcpyHostToDevice));
+    CU(cudaMemcpy(d_x, x.data(), x.size() * 2, cudaMemcpyHostToDevice));
+    CU(cudaMemcpy(d_norm, norm.data(), norm.size() * 2, cudaMemcpyHostToDevice));
+    cudaStream_t st;
+    CU(cudaStreamCreate(&st));
+    CHECK(gm::launch(d_streams, d_x, d_norm, d_norm + H, d_out, ds41::kNumLayers - 1, 1, st) == cudaErrorInvalidValue);
+    CHECK(gm::launch(d_streams, d_x, d_norm, d_norm + H, d_out, 7, M + 1, st) == cudaErrorInvalidValue);
+    CHECK(gm::launch(d_streams, d_x, d_norm, d_norm + H, d_out + 1, 0, 1, st) == cudaErrorInvalidValue);
+    const auto up = [](const std::vector<__nv_bfloat16>& v) {
+        std::vector<float> f(v.size());
+        for (size_t i = 0; i < v.size(); ++i) f[i] = __bfloat162float(v[i]);
+        return f;
+    };
+    const std::vector<float> fs = up(streams), fx = up(x), fn = up(norm);
+    std::vector<float> want(H);
+    double worst = 0.0;
+    for (bool small : {false, true}) for (int l = 0; l + 1 < ds41::kNumLayers; ++l) {
+        const int rows = 1 + (l * 5) % M;
+        CU(cudaMemset(d_out, 0xFF, gm::bytes(M))); // NaN in every row that is not written
+        CU(gm::launch(d_streams, d_x, d_norm, gm::output_norm(small, d_norm, d_norm + H), d_out, l, rows, st));
+        CU(cudaStreamSynchronize(st));
+        CU(cudaMemcpy(got.data(), d_out, got.size() * 2, cudaMemcpyDeviceToHost));
+        const std::vector<float> g = up(got);
+        for (int m = 0; m < M; ++m) {
+            const float* row = g.data() + size_t(m) * H;
+            if (m >= rows) { CHECK(std::isnan(row[0]) && std::isnan(row[H - 1])); continue; }
+            gm::mix_host(fs.data() + size_t(m) * S, fx.data() + size_t(m) * H, fn.data(), fn.data() + (small ? 0 : H), gm::kMix[l], want.data());
+            for (int c = 0; c < H; ++c) {
+                CHECK(std::isfinite(row[c]) && std::isfinite(want[size_t(c)]));
+                worst = std::max(worst, std::fabs(double(row[c]) - want[size_t(c)]) / (1e-3 + std::fabs(want[size_t(c)])));
+            }
+            if (m >= 5 && m <= 7) CHECK(std::memcmp(row, fx.data() + size_t(m) * H, size_t(H) * 4) == 0);
+        }
+    }
+    CHECK(worst < 1.0 / 200.0); // BF16 rounds to 1/256
+    for (int c = 0; c < H; ++c) {
+        for (int k = 0; k < 4; ++k) streams[size_t(k * H + c)] = __float2bfloat16(k == 0 ? -1.046875f : k == 3 ? 0.0f : 1.0f);
+        x[size_t(c)] = __float2bfloat16(-1.0f);
+        norm[size_t(c)] = norm[size_t(H + c)] = __float2bfloat16(1.0f);
+    }
+    CU(cudaMemcpy(d_streams, streams.data(), size_t(S) * 2, cudaMemcpyHostToDevice));
+    CU(cudaMemcpy(d_x, x.data(), size_t(H) * 2, cudaMemcpyHostToDevice));
+    CU(cudaMemcpy(d_norm, norm.data(), norm.size() * 2, cudaMemcpyHostToDevice));
+    CU(gm::launch(d_streams, d_x, d_norm, d_norm + H, d_out, 7, 1, st));
+    CU(cudaStreamSynchronize(st));
+    CU(cudaMemcpy(got.data(), d_out, size_t(H) * 2, cudaMemcpyDeviceToHost));
+    CHECK(std::memcmp(got.data(), x.data(), size_t(H) * 2) == 0);
+    CU(cudaStreamDestroy(st));
+    for (void* p : {(void*)d_streams, (void*)d_x, (void*)d_norm, (void*)d_out}) CU(cudaFree(p));
+    std::printf("PASS input of the guess: %d pairs of layers, within %.1e of the twin\n", ds41::kNumLayers - 1, worst);
+}
+
 // Time of the guess alone, one launch at a time: the full gate in two kernels, in one, and the small gate, for 1 to 16 rows.
 static void time_guesses() {
     constexpr int E = ds41::kNumRoutedExperts, H = ds41::kHiddenSize, kLayers = 32;
@@ -386,6 +532,7 @@ static void time_guesses() {
 }
 
 int main() {
+    test_mix();
     test_small_gate_and_correction();
     time_guesses();
     for (const int w : {1, 2}) {
