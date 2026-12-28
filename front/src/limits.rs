@@ -16,7 +16,7 @@ pub const SMALL_BODY_BYTES: usize = 32 * MIB;
 /// to about 250 in memory.
 pub const MAX_VALUES: usize = 500_000;
 
-/// Larger requests have not run on three Sparks. The engine has its part of this in `TpFeaturePolicy::picture_defaults`.
+/// Larger requests have not run on three Sparks. Change it together with `picture_defaults` in include/ds41_tp_policy.hpp.
 fn default_body_bytes(world_size: u32) -> usize {
     if world_size == 3 { SMALL_BODY_BYTES } else { DEFAULT_BODY_BYTES }
 }

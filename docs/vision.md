@@ -195,8 +195,8 @@ To check, send four batches of eight images twice in the same order. Change the 
 | Image file | `18 MiB` | Frontend |
 | Input image size | `32 MP`, max side `16,384` | Frontend (`192 MiB` decoder budget) |
 | Tokens per image span | `1,024` | Grid planner + engine |
-| Tokens of its new images | `26,214` to `131,072`, by free RAM | Frontend + engine |
-| HTTP request | `128 MiB`, about 96 MiB of image files ([needs free RAM](#the-size-of-a-request)) | Frontend |
+| Tokens of its new images | `26,214` to `131,072`, by free RAM; three Sparks `26,214` | Frontend + engine |
+| HTTP request | `128 MiB`, about 96 MiB of image files ([needs free RAM](#the-size-of-a-request)); three Sparks `32 MiB` | Frontend |
 | ViT grid side | `3,072` (max `16,384` patches) | Frontend + engine |
 | Concurrent image decodes | `2` | Frontend, held through decode and resize |
 | Outstanding vision buffers | `256 MiB` to `2 GiB` of features in the engine, by free RAM; `256` to `1,024 MiB` of pixels in the frontend (`DS41_VISION_HOST_MIB`) | Frontend + engine |
@@ -236,7 +236,7 @@ An agent sends all files of a chat again in every turn. The server takes request
 
 ### The memory for pixels
 
-New images wait with their pixels, 256&nbsp;MiB for all requests together. The images of one request take turns, so it matters only for many requests at once and with `DS41_VISION_ASYNC=0`. Then one request can bring 13 full HD images. The first Spark can take more, up to 1,024.
+New images wait with their pixels, 256&nbsp;MiB for all requests together. The images of one request take turns, so it matters only for many requests at once and with `DS41_VISION_ASYNC=0`, the default on three Sparks. Then one request can bring 13 new full HD images, not the 27 of the table above. The first Spark can take more, up to 1,024.
 
 Add `DS41_VISION_HOST_MIB=512` **inside** the parentheses of your `DS41_ENV=( ... )` in `cluster.conf`. A second `DS41_ENV=` line would replace all your other settings.
 

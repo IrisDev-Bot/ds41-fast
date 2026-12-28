@@ -117,7 +117,7 @@ constexpr TpFeaturePolicy tp_feature_policy(TpCapabilities c) noexcept {
     p.roce_td_verbs     = two;
     p.whole_mhc         = c.world_size == 1;
     p.cancel_ends_now   = eq_shares; // has not run on three ranks
-    p.picture_defaults  = eq_shares; // the same. The server has its part in front/src/limits.rs (default_body_bytes)
+    p.picture_defaults  = eq_shares; // the same. Change it together with default_body_bytes() in front/src/limits.rs
     return p;
 }
 constexpr TpFeaturePolicy tp_feature_policy(int world_size) noexcept { return tp_feature_policy(TpCapabilities{world_size, 0}); }
