@@ -30,6 +30,7 @@
 //                                  one kernel that picks itself. Default: 0, but 1 at W=2 with DS41_OFFLOAD_ROUTER_PRED=2
 //   DS41_OFFLOAD_ROUTER_PRED_LEARN 1 = add to a guess how far the last guesses for this layer were off, see Correction.
 //                                  Default: 1 at W=1. Only there, and only with all scores
+//   DS41_OFFLOAD_ROUTER_PRED_TILE  1 = correct each full-gate tile before the last block picks. Default: 0
 //   DS41_OFFLOAD_DOORBELL_FIRST    see doorbell_first_from() below
 //
 // Reads go in the order W13 of the next layer, its W2, W13 of the layer after. The drive has room for them: in half of
@@ -77,6 +78,7 @@ struct Config {
     bool     gate4          = false; // DS41_OFFLOAD_ROUTER_PRED_GATE4
     bool     learn          = false; // DS41_OFFLOAD_ROUTER_PRED_LEARN
     bool     by_misses      = false; // DS41_OFFLOAD_ROUTER_PRED=2 on two nodes: see GuessSwitch
+    bool     tile           = false;
 
     constexpr bool one_kernel() const noexcept { return gate4 || start == Start::Fused; }
 
@@ -135,7 +137,7 @@ inline constexpr uint64_t kDefaultSkip = (1ULL << 0) | (1ULL << 1) | (1ULL << 15
 inline Config resolve_config(int world_size, const char* on, const char* k, const char* skip,
                              const char* reach = nullptr, const char* w2 = nullptr,
                              const char* first = nullptr, const char* gate4 = nullptr,
-                             const char* learn = nullptr) noexcept {
+                             const char* learn = nullptr, const char* tile = nullptr) noexcept {
     const auto is_one = [](const char* v) noexcept { return v != nullptr && v[0] == '1' && v[1] == '\0'; };
     Config c{};
     if (!ds41::tp::uses_nvme_offload(world_size)) return c;
@@ -161,6 +163,7 @@ inline Config resolve_config(int world_size, const char* on, const char* k, cons
     }
     // No layer guesses: no small gates to allocate. GuessSwitch was measured with them.
     c.gate4 = c.enabled && c.layers != 0ULL && ((gate4 != nullptr && gate4[0] != '\0') ? is_one(gate4) : c.by_misses);
+    c.tile = c.learn && c.start == Start::Fused && !c.gate4 && is_one(tile);
     return c;
 }
 
@@ -182,7 +185,8 @@ inline Config config_from_env(int world_size, bool all_scores = true) noexcept {
                           std::getenv("DS41_OFFLOAD_ROUTER_PRED_K"), std::getenv("DS41_OFFLOAD_ROUTER_PRED_SKIP"),
                           std::getenv("DS41_OFFLOAD_ROUTER_PRED_REACH"), std::getenv("DS41_OFFLOAD_ROUTER_PRED_W2"),
                           std::getenv("DS41_OFFLOAD_ROUTER_PRED_FIRST"), std::getenv("DS41_OFFLOAD_ROUTER_PRED_GATE4"),
-                          all_scores ? std::getenv("DS41_OFFLOAD_ROUTER_PRED_LEARN") : "0");
+                          all_scores ? std::getenv("DS41_OFFLOAD_ROUTER_PRED_LEARN") : "0",
+                          std::getenv("DS41_OFFLOAD_ROUTER_PRED_TILE"));
 }
 
 // ---------------------------------------------------------------------------
