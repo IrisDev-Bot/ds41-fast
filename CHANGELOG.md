@@ -1119,7 +1119,6 @@ Outputs matched cold prefill on all 18 validation cases (`T=0` and seeded `T=1`,
 - The failed-admission rollback path of prefix resume is covered by host tests; no admission vote failed in the cluster runs.
 - The BF16 all-gather of `DS41_GLP_FUSED` is covered by host tests and end-to-end output hashes; there is no GPU buffer-level comparison yet.
 
-
 ## v0.7.4 — 2026-12-17
 
 Adds an opt-in switchless four-Spark ring, fixes two numerical parity bugs and several CUDA and RoCE races, and lowers small-batch GLP decode overhead.
