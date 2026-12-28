@@ -718,17 +718,20 @@ struct JsonParser<'a> {
     pos: usize,
     /// `limits::values_left`
     left: usize,
-    spare_text: usize, // for the words of an error around the text of a request
+    own: bool, // JSON of the server itself, an error for example: it can repeat texts of a request, and more words around them
 }
 
 impl<'a> JsonParser<'a> {
     fn new(s: &'a str) -> Self {
-        Self { s, b: s.as_bytes(), pos: 0, spare_text: 0, left: limits::values_left() }
+        Self { s, b: s.as_bytes(), pos: 0, own: false, left: limits::values_left() }
     }
     fn skip_ws(&mut self) {
         while self.pos < self.b.len() && matches!(self.b[self.pos], b' ' | b'\n' | b'\r' | b'\t') {
             self.pos += 1;
         }
+    }
+    fn check_text(&self, text: &str) -> Result<(), String> {
+        if self.own { Ok(()) } else { limits::check_text(text.len()) }
     }
     fn parse_val(&mut self, depth: usize) -> Result<JsonVal, String> {
         if depth > 64 {
@@ -743,7 +746,7 @@ impl<'a> JsonParser<'a> {
         match ch {
             b'"' => {
                 let text = self.parse_str()?;
-                limits::check_text(text.len().saturating_sub(self.spare_text))?;
+                self.check_text(&text)?;
                 Ok(JsonVal::Str(text))
             }
             b'{' => self.parse_obj(depth + 1),
@@ -924,6 +927,7 @@ impl<'a> JsonParser<'a> {
         loop {
             self.skip_ws();
             let k = self.parse_str()?;
+            self.check_text(&k)?;
             self.skip_ws();
             if self.b.get(self.pos) != Some(&b':') {
                 return Err("expected ':' in JSON object".to_string());
@@ -5558,7 +5562,7 @@ fn anthropic_thinking_config(root: &JsonVal) -> (bool, u32) {
 fn http_json_error(status: &str, body: &str) -> String {
     // An error text can repeat a part of the request, for example an unknown role. Of a long one the beginning is enough.
     let cut = (body.len() > 8192 && !status.starts_with('2')).then(|| {
-        let mut parser = JsonParser { left: usize::MAX, spare_text: 1 << 20, ..JsonParser::new(body) }; // the request may have used up its limits
+        let mut parser = JsonParser { left: usize::MAX, own: true, ..JsonParser::new(body) }; // the request may have used up its limits
         parser.parse_val(0).map_or(r#"{"error":"bad request"}"#.to_string(), |mut error| {
             error.cut_texts(1024);
             error.to_json_string()
@@ -12266,6 +12270,12 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         let role = "r".repeat(32 << 20); // the longest text that is allowed, and more words around it
         let error = anthropic_invalid_error(&format!("Unsupported role: {role}"));
         assert!(error.len() < 2000 && error.contains(r#""type":"invalid_request_error","message":"Unsupported role: rrr"#), "{error:.200}");
+        // The name of a member is a text, too. An error can hold more than one of them.
+        let named = |bytes: usize| parse_json(&format!("{{\"{}\":1}}", "k".repeat(bytes)));
+        assert!(named(32 << 20).is_ok());
+        assert!(named((32 << 20) + 1).err().unwrap().contains("more than 32 MiB of text"));
+        let error = http_json_error("400 Bad Request", &format!(r#"{{"error":{{"message":"{role}, {role}","type":"invalid_request_error"}}}}"#));
+        assert!(error.len() < 2000 && error.contains(r#""type":"invalid_request_error""#), "{error:.200}");
         limits::release_large();
         let small = |patches: usize| {
             let img = vision_cache::Grid { n_vit_h: 39, n_vit_w: 39, n_llm_h: 13, n_llm_w: 13, span_tokens: 184 };
