@@ -202,6 +202,7 @@ std::vector<Row> table() {
         {"DS41_TP1_MHC_SIDE", "0", kOptIn, [] { return b(ds41::mhc_behind_ar::env_tp1_mhc_side()); }},
         {"DS41_KV_WRITE_SIDE_STREAM", "1", kOn, {}, flags, "return env_flag_default_on(\"DS41_KV_WRITE_SIDE_STREAM\")"},
         {"DS41_GRAPH_NODE_PRIO", "0", kOptIn, [] { return b(ds41::mhc_behind_ar::env_graph_node_prio()); }},
+        {"DS41_GRAPH_FOLD_SHORT", "0", kOptIn, {}, "include/ds41_decode_graph.hpp", "const char* v = std::getenv(\"DS41_GRAPH_FOLD_SHORT\");\n    return v && v[0] == '1' && !v[1];"},
         {"DS41_MHC_SHARDED", "1", kOn, [] { return b(ds41::mhc_sharded::env_mhc_sharded()); }},
         {"DS41_L2PF_WINDOWS", "31", kOn, [] { return n(ds41::l2pf_windows::parse(std::getenv("DS41_L2PF_WINDOWS"))); }},
         {"DS41_EARLY_WORK", "15", kOn, [] { return std::to_string(ds41::early_work::mask() & ds41::early_work::kAll); }},

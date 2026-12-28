@@ -372,6 +372,43 @@ void test_decode_graph_cache_logic() {
             if (handle > 0 && destroyed) ++(*destroyed);
         }
     };
+    unsetenv("DS41_GRAPH_FOLD_SHORT");
+    REQUIRE(!env_graph_fold_short());
+    setenv("DS41_GRAPH_FOLD_SHORT", "1", 1);
+    REQUIRE(env_graph_fold_short());
+    unsetenv("DS41_GRAPH_FOLD_SHORT");
+    for (int w = 1; w <= 4; ++w)
+        for (int r = 0; r < w; ++r) REQUIRE(tp::attn_shard(r, w).heads % 8 == 0);
+    for (int flags = 0; flags < 32; ++flags) {
+        for (int m : {0, 1, 7, 128, 129, kDecodeGraphMaxM}) {
+            const bool fold = flags == 31 && m > 0 && m <= 128;
+            for (int pos : {0, 31, 32, 511, 512, 16384})
+                REQUIRE(decode_graph_short_ctx(pos, m, flags & 1, flags & 2, flags & 4, flags & 8, flags & 16)
+                        == (pos < 32 && !fold));
+        }
+    }
+    for (bool fold : {false, true}) {
+        SpeculativeDecodeGraphCacheT<int, DestroyCounter> opened;
+        for (int pos : {31, 32, 31}) {
+            DecodeGraphKey k{};
+            k.M = 4;
+            k.generation = opened.generation();
+            k.short_idx_skip = decode_short_idx_skip_mask(pos, true);
+            k.short_ctx = decode_graph_short_ctx(pos, k.M, fold, true, true, true, true);
+            opened.advance_capture_step();
+            for (int seg : {1, 2, 3}) {
+                auto key = make_decode_graph_segment_key(k, seg, 3);
+                int handle;
+                if (!opened.find(key, handle)) {
+                    REQUIRE(opened.should_capture_on_miss(key));
+                    opened.insert(key, seg);
+                }
+                key.kernel_flags ^= 64u;
+                REQUIRE(!opened.find(key, handle)); // planted 16K alias
+            }
+        }
+        REQUIRE(opened.stats().captures == (fold ? 3u : 6u));
+    }
     int destroyed_count = 0;
     DecodeGraphCacheT<int, DestroyCounter> cache(DestroyCounter{&destroyed_count}, /*max_entries=*/4u, /*strict=*/false);
 
@@ -559,6 +596,19 @@ void test_p0_1_cluster_capability_agreement() {
         c.rabenseifner_min_elems = 128u * 5120u;
         return c;
     };
+
+    for (int w = 1; w <= 4; ++w) {
+        ClusterCollectiveCaps caps[4]{}, agreed{};
+        for (auto& c : caps) {
+            c = make_full();
+            c.flags = kClusterCapValidMask;
+        }
+        REQUIRE(agree_cluster_collective_caps(caps, w, &agreed));
+        REQUIRE(agreed.flags == kClusterCapValidMask);
+        caps[w - 1].flags = 0;
+        REQUIRE(agree_cluster_collective_caps(caps, w, &agreed));
+        REQUIRE(agreed.flags == 0);
+    }
 
     // 6a. Happy path: all 4 identical -> exact match, zero mismatch!
     {

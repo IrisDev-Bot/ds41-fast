@@ -86,6 +86,7 @@ What a server does with none of these set (`0` also stands for unset, except whe
 | `DS41_TP1_MHC_SIDE` | `0` | opt-in | One node only: decode mHC projections beside the attention core and the router |
 | `DS41_KV_WRITE_SIDE_STREAM` | `1` | on | Compressed KV source writes on the aux stream (decode) |
 | `DS41_GRAPH_NODE_PRIO` | `0` | opt-in | Decode/draft CUDA graphs use stream node priority (mid-priority main, high side streams) |
+| `DS41_GRAPH_FOLD_SHORT` | `0` | opt-in | Decode steps of up to 128 rows below token position 32 use the recorded CUDA graphs of the later positions, so a short prompt does not record them twice. Only if all nodes ask for it. Same output bits |
 | `DS41_MHC_SHARDED` | `1` | on | Rank-sharded attention mHC projection on the Direct-MR q AllGather (four nodes: 288 B/row/rank, two: 480). Three nodes: only with `DS41_TP3_RANK2_BALANCE=1` |
 | `DS41_L2PF_WINDOWS` | `31` | on | L2 prefetch in all four wait windows, and after the MoE one |
 | `DS41_EARLY_WORK` | `15` | on | Engram, draft-window and prefetch work before a decode step needs it |

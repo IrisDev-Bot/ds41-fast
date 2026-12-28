@@ -2357,6 +2357,7 @@ struct Tp4CommHooks {
     // Inspect the mapped fault word after a system-release publication without
     // draining later work already queued on the decode stream.
     std::function<bool()> check_queued_fault;
+    bool graph_fold_short = false;
 };
 
 // Header-only helper to bind `DualRailRoceLink` peers into `Tp4CommHooks`

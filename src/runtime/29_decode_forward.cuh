@@ -1494,7 +1494,10 @@ bool Ds41Tp4Runtime::forward_tokens(
             const bool lctx_on = env_longctx_opt();
             DecodeGraphKey gkey_base{};
             gkey_base.M                  = M;
-            gkey_base.short_ctx          = (max_pos_batch < 32) ? 1u : 0u;
+            const bool skip_idx = env_decode_short_idx_skip();
+            const bool invariant = env_batch_invariant_exact() > 0;
+            gkey_base.short_ctx = decode_graph_short_ctx(max_pos_batch, M, comm_.graph_fold_short, invariant,
+                                                         lctx_on, kv_pool_.d_comp_kv_fp4_pool() != nullptr, skip_idx);
             gkey_base.has_spec_snapshot  = kv_pool_.has_active_fork() ? 2u : (kv_pool_.has_any_spec_snapshot() ? 1u : 0u);
             gkey_base.do_head            = do_head ? 1u : 0u;
             gkey_base.engram_mask        = 0u;
@@ -1504,7 +1507,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                 (env_l2pf() ? 4u : 0u) |
                 (env_decode_fused() ? 8u : 0u) |
                 (lctx_on ? 16u : 0u) |
-                ((env_batch_invariant_exact() > 0) ? 32u : 0u) |
+                (invariant ? 32u : 0u) |
                 ((max_pos_batch >= 16384) ? 64u : 0u) |
                 ((lctx_on && min_pos_batch >= 16384) ? 128u : 0u));
             gkey_base.keep_full_logits   = keep_full_logits_graph_ok ? 1u : 0u;
@@ -1518,7 +1521,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                 (d_lm_arg_local_ != nullptr) && (d_lm_arg_gather_ != nullptr) &&
                 graph_ring_argmax_;
             gkey_base.short_idx_skip     = static_cast<uint8_t>(
-                decode_short_idx_skip_mask(max_pos_batch, env_decode_short_idx_skip()) |
+                decode_short_idx_skip_mask(max_pos_batch, skip_idx) |
                 (use_pb_cert_stage1_graph ? 0x04u : 0x00u) |
                 (use_graph_ring_argmax ? 0x08u : 0x00u) |
                 (static_cast<uint8_t>(ds41::p17g::parse_head_split_env()) << 4) |
