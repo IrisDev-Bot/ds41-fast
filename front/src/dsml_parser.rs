@@ -1284,13 +1284,13 @@ impl PostThinkStopFilter {
             return false;
         }
         self.buf.push(delta);
-        loop {
+        'text: {
             if self.in_thinking {
                 // `</think>` arrives as one token: either it is here or nothing has to wait.
                 let close = self.buf.find(&THINK_CLOSE);
                 self.buf.move_prefix(close.unwrap_or(self.buf.len()), out);
                 if close.is_none() {
-                    break;
+                    break 'text;
                 }
                 (self.in_thinking, self.behind_thinking) = (false, true);
             }
@@ -1307,7 +1307,7 @@ impl PostThinkStopFilter {
                         if cut > 0 {
                             self.buf.move_prefix(cut, out);
                         }
-                        break;
+                        break 'text;
                     }
                 }
                 self.buf.move_prefix(pos, out);
@@ -1317,7 +1317,7 @@ impl PostThinkStopFilter {
             }
             if is_done {
                 self.buf.move_prefix(self.buf.len(), out);
-                break;
+                break 'text;
             }
             let hb = self
                 .stops
@@ -1329,7 +1329,6 @@ impl PostThinkStopFilter {
             if cut > 0 {
                 self.buf.move_prefix(cut, out);
             }
-            break;
         }
         self.matched.is_some()
     }

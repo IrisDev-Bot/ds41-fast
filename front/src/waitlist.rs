@@ -55,16 +55,18 @@ pub struct Client {
     pub socket: Option<TcpStream>,
     /// The request has been in the list and has not started yet.
     waited: Arc<AtomicBool>,
+    /// The engine had no place for this job, and it is tried again.
+    pub refused: bool,
 }
 
 impl Client {
     pub fn new(bytes: usize, socket: &TcpStream) -> Self {
-        Self { bytes, socket: socket.try_clone().ok(), waited: Arc::default() }
+        Self { bytes, socket: socket.try_clone().ok(), ..Self::default() }
     }
 
-    /// What a stop of the server says to a request that has not started: one that waited can come again (503).
+    /// What a stop of the server says to a request that has not started: one that waited for a place can come again (503).
     pub fn stopped_rc(&self) -> i32 {
-        if self.waited.load(Ordering::Relaxed) { ffi::DS41_ERR_ADMISSION } else { ffi::DS41_ERR_INTERNAL }
+        if self.refused || self.waited.load(Ordering::Relaxed) { ffi::DS41_ERR_ADMISSION } else { ffi::DS41_ERR_INTERNAL }
     }
 
     fn has_left(&self) -> bool {
@@ -85,7 +87,7 @@ pub fn set_client(client: Client) {
 pub fn client() -> Client {
     CLIENT.with(|c| {
         let c = c.borrow();
-        Client { bytes: c.bytes, socket: c.socket.as_ref().and_then(|s| s.try_clone().ok()), waited: Arc::clone(&c.waited) }
+        Client { bytes: c.bytes, socket: c.socket.as_ref().and_then(|s| s.try_clone().ok()), waited: Arc::clone(&c.waited), refused: false }
     })
 }
 
