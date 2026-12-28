@@ -235,6 +235,7 @@ DS41_ENV=(DS41_VISION_HOST_MIB=512)
 
 - A value outside the range stops the start and names the setting.
 - What goes above 256&nbsp;MiB needs free RAM above `DS41_MIN_FREE_MIB`. After loading the model the server checks for it and leaves 568&nbsp;MiB for the two pictures that can be decoded at the same time. If there is too little, or the free RAM is unknown, 256&nbsp;MiB stay and the log says so; `ds41-serve limits:` shows what is used. On one Spark the experts fill the RAM, so expect that there.
+- The free RAM is checked again for each request. If stored conversations have filled it meanwhile, the limit falls back to as little as 256&nbsp;MiB, and a request that needs more gets the `503` until RAM is free again: send fewer new images at once.
 
 Requests with images are parked in the prefix cache together with their image spans, and no prefix is reused at or after an image that differs ([details](#prefix-reuse-and-feature-cache)). `DS41_PREFIX_XMODAL=0` keeps them out of the cache.
 
