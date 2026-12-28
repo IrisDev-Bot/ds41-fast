@@ -2192,8 +2192,13 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     cfg->rank, cfg->world_size, eng->c1_opt_tree_cfg.long_drafts ? 1 : 0);
             }
             if (eng->c1_tree_cost_v2.enabled && eng->c1_tree_cost_v2.sampled_stream) {
-                std::fprintf(stderr, "[ds41_engine] rank=%u/%u sampled_stream_plan=1 (one chat above temperature 0, least depth 0) second_candidate=%d\n",
-                    cfg->rank, cfg->world_size, eng->c1_tree_cost_v2.sampled_sibling ? 1 : 0);
+                using Plan = ds41::c1::TreeCostV2Config;
+                char where[80] = "temperature above 0";
+                if (cfg->world_size == 4) {
+                    std::snprintf(where, sizeof where, "without thinking, temperature %.2f to %.2f", Plan::kFourPlanFrom, Plan::kFourPlanTo);
+                }
+                std::fprintf(stderr, "[ds41_engine] rank=%u/%u sampled_stream_plan=1 (one chat, %s, least depth 0) second_candidate=%d\n",
+                    cfg->rank, cfg->world_size, where, eng->c1_tree_cost_v2.sampled_sibling ? 1 : 0);
             }
             if (eng->tp4_runtime.gumbel_1ag_ready() || eng->tp4_runtime.dspark_k7_protect_mask_enabled()) {
                 std::fprintf(stderr, "[ds41_engine] rank=%u/%u dspark_draft gumbel_1ag=%d k7_protect_mask=%d\n",

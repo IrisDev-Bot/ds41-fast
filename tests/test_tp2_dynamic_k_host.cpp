@@ -693,6 +693,16 @@ void test_sampled_stream_plan() {
             CHECK(a.digest_u64() == on.digest_u64()); // the step is no part of the agreement
         }
         for (const float t : {0.1f, 0.7f, 0.95f, 1.0f, 1.5f}) CHECK(on.corrects_sibling(t) && !off.corrects_sibling(t));
+        // Only at the temperatures known to gain, and not while the model thinks. One and two ranks: at all above 0.
+        const auto step = on.for_step(-1.0, 1, 1, false);
+        for (const float t : {0.80f, 0.81f, 0.85f, 0.9f, 1.0f}) CHECK(step.plans_sampled(t, false) && !step.plans_sampled(t, true));
+        for (const float t : {0.0f, 0.1f, 0.6f, 0.7f, 0.79f, 1.01f, 1.5f, NAN}) CHECK(!step.plans_sampled(t, false) && !step.plans_sampled(t, true));
+        CHECK(!on.for_step(-1.0, 2, 2, false).plans_sampled(1.0f, false) && !off.for_step(-1.0, 1, 1, false).plans_sampled(1.0f, false));
+        for (const int w : {1, 2}) for (const bool thinking : {false, true}) {
+            const auto s = config(w, "1").for_step(0.02, 1, 1, false);
+            for (const float t : {0.01f, 0.6f, 1.0f, 1.5f}) CHECK(s.plans_sampled(t, thinking));
+            CHECK(!s.plans_sampled(0.0f, thinking) && !config(w, "1").for_step(0.02, 2, 2, false).plans_sampled(1.0f, thinking));
+        }
 
         // Plans of an independent Python version of the same rule: random starts at temperature 1 and these prices.
         const struct { double tokens_per_ms; float conf[5]; double p1[5], p2[5], p3[5]; int k, fork; } starts[] = {
@@ -707,7 +717,6 @@ void test_sampled_stream_plan() {
         {0.0827, {0.7405f, 0.7283f, 0.781f, 0.6f, 0.6918f}, {0.9018, 0.6485, 0.7293, 0.8461, 0.8084}, {0.0415, 0.2065, 0.1594, 0.0638, 0.1292}, {0.0415, 0.128, 0.0038, 0.0156, 0.0234}, 5, 1},
         {0.0334, {0.8587f, 0.8488f, 0.6609f, 0.584f, 0.8668f}, {0.9365, 0.8838, 0.8969, 0.8088, 0.7725}, {0.0016, 0.0528, 0.0419, 0.0248, 0.1914}, {0.0016, 0.0476, 0.0419, 0.0248, 0.0084}, 5, 4},
         };
-        const auto step = on.for_step(-1.0, 1, 1, false);
         for (const auto& s : starts) {
             double p[5], q[5], r[5];
             std::copy(s.p1, s.p1 + 5, p); std::copy(s.p2, s.p2 + 5, q); std::copy(s.p3, s.p3 + 5, r);
@@ -825,10 +834,12 @@ void test_sampled_stream_plan() {
 
     // The engine: planned only for one sampled stream, no cut before the plan, and the probe of the governor keeps a draft.
     const std::string e12 = read_text_file("src/engine/12_step_tp4.cuh");
-    CHECK(e12.find("const bool sampled_plan = routing_step && step_tree_cost_v2.enabled && step_tree_cost_v2.sampled_plan &&\n"
-                   "                                          r0_mut.params.temperature > 0.0f;") != std::string::npos);
+    CHECK(e12.find("const bool sampled_plan = routing_step && step_tree_cost_v2.enabled &&\n"
+                   "                                          step_tree_cost_v2.plans_sampled(r0_mut.params.temperature, r0_mut.thinks());") != std::string::npos);
     CHECK(e12.find("!sampled_plan ? engine->c1_tree_min_k : is_tp2_probe(dec_slots[0]) ? 1 : 0);") != std::string::npos);
     CHECK(e12.find("if (!sampled_plan && engine->c1_c2t_calib_cfg.temp_eligible(") != std::string::npos);
+    const std::string e01 = read_text_file("src/engine/01_request_state.cuh"); // every token of the answer passes here, also the first
+    CHECK(e01.find("if (tok == ds41::kThinkStartTokenId || tok == ds41::kThinkEndTokenId) think_mark = tok;") != std::string::npos);
     CHECK(read_text_file("src/engine/14_c_api.cuh").find("if (eng->c1_tree_cost_v2.enabled && eng->c1_tree_cost_v2.sampled_stream) {") != std::string::npos); // the start log says so
     // Next to other requests it plans at their prices from the first step on.
     CHECK(e12.find("if (step_tree_cost_v2.sampled_stream && !step_tree_cost_v2.stream_prices && renewal.steps == 0u &&") != std::string::npos);

@@ -370,6 +370,17 @@ struct TreeCostV2Config {
         return sampled_sibling && (offload_world != 2 || temperature < 0.95f);
     }
 
+    // Temperatures at which four ranks use that plan, without thinking. Calculated from recorded drafts of fresh short prompts:
+    // lower end: 0.80, 0.85 and 1.0 all gained, 0.70 is not known yet. Upper end: nothing is known above 1.0.
+    static constexpr float kFourPlanFrom = 0.80f, kFourPlanTo = 1.00f;
+
+    // Is a sampled request planned that way in this step? `thinking`: it is between <think> and </think>, where the plan gained
+    // nothing on four ranks. One and two ranks use it at every temperature above 0, for thinking too.
+    bool plans_sampled(float temperature, bool thinking) const noexcept {
+        if (!sampled_plan || !(temperature > 0.0f)) return false;
+        return offload_world != 0 || (!thinking && temperature >= kFourPlanFrom && temperature <= kFourPlanTo);
+    }
+
     // The prices of one step. The ones measured with one stream hold only while one request is live: with several, the
     // scheduler can still hand out a batch of one, so `before_split` counts the runnable requests before it split them.
     // They are for greedy requests: the planner of sampled ones estimates each draft differently, and there they gained

@@ -159,7 +159,13 @@ struct ActiveReq {
 
     // Shared committed-token hook: feeds per-request SAM + PLD (or legacy copy_drafter when PLD is off).
     // Must ONLY be called on real committed tokens (never rejected drafts, discarded forks, or quarantined output).
+    // Between <think> (often the last token of the prompt) and </think>.
+    int32_t think_mark = 0; // the last of the two that this request generated, 0 = none
+    bool thinks() const {
+        return (think_mark ? think_mark : prompt.empty() ? 0 : prompt.back()) == ds41::kThinkStartTokenId;
+    }
     void on_committed_token(int32_t tok) {
+        if (tok == ds41::kThinkStartTokenId || tok == ds41::kThinkEndTokenId) think_mark = tok;
         sam_prompt.flush(sam, prompt);
         sam.append_tokens(&tok, 1);
         ds41::edit_copy::commit(edit_copy, prompt, tok);

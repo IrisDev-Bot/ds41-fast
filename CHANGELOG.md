@@ -8,7 +8,7 @@
 
 **Added**
 
-- **Better plan for drafts on four Sparks (`DS41_SAMPLED_STREAM_PLAN=1`, off):** with a temperature above 0, one chat can plan its drafts with the better estimate that one and two Sparks already use. No speed measured yet. Same output.
+- **Better plan for drafts on four Sparks (`DS41_SAMPLED_STREAM_PLAN=1`, off):** at temperatures from 0.80 to 1.0 and without thinking, one chat can plan its drafts with the better estimate that one and two Sparks already use. No speed measured yet. Same output.
 
 ## v0.20.3 — 2026-12-28
 
