@@ -352,7 +352,10 @@ std::vector<Row> table() {
         {"DS41_SYNC_BATCH_PREFIX_SAMPLE", "0", kOptIn, [] { return b(ds41::sync_opt::env_sync_batch_prefix_sample()); }},
         {"DS41_DECODE_BLOCKING_SYNC", "0", kOptIn, [] { return b(ds41::sync_opt::env_decode_blocking_sync()); }},
         {"DS41_JSON_SCHEMA", "0", kOptIn, {}, "front/src/json_schema.rs", "std::env::var(\"DS41_JSON_SCHEMA\").ok().as_deref() == Some(\"1\")"},
-        {"DS41_FILTER_SHORTLIST", "1", kOn, [] { return b(ds41::grammar::env_filter_short_list()); }},
+        {"DS41_FILTER_SHORTLIST", "1", kOn, [] {
+             using ds41::grammar::env_filter_short_list;
+             // Not with three nodes.
+             return env_filter_short_list(3) ? std::string("other") : b(env_filter_short_list(1) && env_filter_short_list(2) && env_filter_short_list(4)); }},
         {"DS41_MHC_SIDE_STREAM_PREFILL", "0", kOptIn, [] {
             return b(ds41::mhc_behind_ar::parse_mhc_side_stream_prefill(std::getenv("DS41_MHC_SIDE_STREAM_PREFILL"))); }},
         {"DS41_C1_TREE_COST_V2", "1", kOn, [] { return b(ds41::c1::TreeCostV2Config::from_env().enabled); }},
