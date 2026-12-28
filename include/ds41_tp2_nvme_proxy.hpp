@@ -1867,24 +1867,26 @@ private:
         // The last promotion is done. Only outstanding chunks can leave too few places for a wide request.
         if (cfg_.keep_guesses) {
             const uint32_t need = std::min(nm, backing_.demand_staging_slots);
-            size_t taken = need; // positions that this request needs or that the drive still writes
-            if (need + kReadAheadLane > probation_.size() || nm > need) {
-                const size_t writing = std::count_if(probation_.begin(), probation_.end(), [](const auto& p) { return p.inflight != 0u; });
-                if (need + writing <= probation_.size()) {
-                    taken += writing;
-                } else if (!collect_lookahead_locked(true)) {
+            // Positions that this request needs or that the drive still writes, each one once.
+            size_t taken = need + std::count_if(probation_.begin(), probation_.end(), [](const auto& p) { return p.inflight != 0u; });
+            for (uint32_t i = 0u; i < need; ++i) {
+                const int32_t s = find_probation_locked(layer, res.admissions[i].expert_id);
+                taken -= s >= 0 && probation_[s].inflight != 0u;
+            }
+            if (taken > probation_.size()) {
+                if (!collect_lookahead_locked(true)) {
                     reject(NvmeFaultCode::IoError);
                     return;
                 }
+                taken = need;
             }
             la_first_tick_ = probation_tick_ + 1ULL;
             for (uint32_t i = 0u; i < nm; ++i) {
-                // Hits behind the staging ring stay as long as the misses in front of them have places without them.
-                if (i >= need && taken >= probation_.size()) break;
                 pb_slots[i] = find_probation_locked(layer, res.admissions[i].expert_id);
                 if (pb_slots[i] < 0) continue;
+                // A finished hit behind the staging ring stays as long as the misses in front of it have places without it.
+                if (i >= need && probation_[pb_slots[i]].inflight == 0u && taken++ >= probation_.size()) continue;
                 probation_[pb_slots[i]].busy_seq = req_seq;
-                taken += i >= need;
             }
         }
 
@@ -1964,7 +1966,7 @@ private:
         // Only a role-major read can take over chunks in flight. For the others, and before a copy into a Mode B
         // resident slot, the bytes of a hit have to be there first.
         const auto copies_hit = [&](uint32_t i) noexcept {
-            return !(cfg_.keep_guesses && mode_a) && pb_slots[i] >= 0 && dst_ptrs[i] != backing_.probation_slot_ptr(static_cast<uint32_t>(pb_slots[i]));
+            return !mode_a && pb_slots[i] >= 0 && dst_ptrs[i] != backing_.probation_slot_ptr(static_cast<uint32_t>(pb_slots[i]));
         };
         bool settle_first = false;
         for (uint32_t i = 0u; i < nm; ++i) settle_first |= pb_slots[i] >= 0 && (!role_major_ || copies_hit(i));
