@@ -535,7 +535,7 @@ An ID only finds the stored items. Every request renders and tokenizes the whole
 | Variable | Default | Effect |
 | :--- | ---: | :--- |
 | `DS41_RESPONSES_STORE_MAX` | `512` | Stored responses; the least recently used goes first. `0` disables storage |
-| `DS41_RESPONSES_STORE_MIB` | `256` | Memory for stored items and responses on rank 0, shared history counted once. While `MemAvailable` is below `DS41_MIN_FREE_MIB`, a store above a quarter of this keeps its size: a new response is always stored, and the oldest ones make room |
+| `DS41_RESPONSES_STORE_MIB` | `256` | Memory for stored items and responses on rank 0, shared history counted once. While `MemAvailable` is below `DS41_MIN_FREE_MIB` + 512, a store above a quarter of this keeps its size: a new response is always stored, and the oldest ones make room |
 | `DS41_RESPONSES_TTL_SECS` | `3600` | Idle time before a response is dropped. `0` disables expiry |
 
 **Privacy:** the server has no authentication, and clients are not isolated from each other. Any client that can reach the port and has a response ID can read, continue or delete that conversation. IDs are 128-bit random values, so treat them as secrets and keep them out of shared logs.

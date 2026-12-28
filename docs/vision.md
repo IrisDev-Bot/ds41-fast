@@ -124,7 +124,7 @@ DS41_ENV=(DS41_VISION_ASYNC=1)
 - **What changes for running streams:** while an image is encoded, each engine step takes up to `DS41_VISION_ASYNC_QUANTUM_MS` longer (default `40`, allowed 8–100). The image itself takes longer when other streams run, because it only gets that share of each step.
 - **Same features:** the slices are ranges of attention query rows. A query row reads all keys and values but no other query row, so the cuts change no bit. The host test compares the bytes on a small CPU model, and `make test-vision-gpu VISION_PACK=<pack_dir>/vision_1214.ds41` compares them for the real encoder.
 - **Prefill:** a step runs an image slice or a prefill chunk, never both. While both wait they take turns.
-- **Memory:** nothing extra on the GPU. Each image needs up to about 20 MiB of host RAM while it is encoded, at most four at once; further images wait in line. If `MemAvailable` is too close to `DS41_MIN_FREE_MIB`, the image request fails with HTTP 503 and decoding goes on.
+- **Memory:** nothing extra on the GPU. Each image needs up to about 20 MiB of host RAM while it is encoded, at most four at once; further images wait in line. If `MemAvailable` is too close to `DS41_MIN_FREE_MIB` + 512, the image request fails with HTTP 503 and decoding goes on.
 - **Failures:** if the client disconnects or its timeout passes, the job ends shortly after. A failed job fails only its own request and is not retried. Features reach the request and the cache only after the whole image is encoded. If a GPU wait fails, the engine stops, as after any other GPU fault.
 - All ranks need the same two values; ranks that differ do not start. `DS41_VISION_TP=1` and `--shard-vision` packs are refused, because rank 0 then has only a slice of the weights.
 - With `DS41_VISION_DP=1` as well, images still go through rank 0's slices, one after the other.
@@ -234,7 +234,7 @@ DS41_ENV=(DS41_VISION_HOST_MIB=512)
 ```
 
 - A value outside the range stops the start and names the setting.
-- What goes above 256&nbsp;MiB needs free RAM above `DS41_MIN_FREE_MIB`. After loading the model the server checks for it and leaves 568&nbsp;MiB for the two pictures that can be decoded at the same time. If there is too little, or the free RAM is unknown, 256&nbsp;MiB stay and the log says so; `ds41-serve limits:` shows what is used. On one Spark the experts fill the RAM, so expect that there.
+- What goes above 256&nbsp;MiB needs free RAM above `DS41_MIN_FREE_MIB` + 512. After loading the model the server checks for it and leaves 568&nbsp;MiB for the two pictures that can be decoded at the same time. If there is too little, or the free RAM is unknown, 256&nbsp;MiB stay and the log says so; `ds41-serve limits:` shows what is used. On one Spark the experts fill the RAM, so expect that there.
 - The free RAM is checked again for each request. If stored conversations have filled it meanwhile, the limit falls back to as little as 256&nbsp;MiB, and a request that needs more gets the `503` until RAM is free again: send fewer new images at once.
 
 Requests with images are parked in the prefix cache together with their image spans, and no prefix is reused at or after an image that differs ([details](#prefix-reuse-and-feature-cache)). `DS41_PREFIX_XMODAL=0` keeps them out of the cache.
