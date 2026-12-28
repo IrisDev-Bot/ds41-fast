@@ -38,6 +38,14 @@ inline std::vector<int> parse_roots(const char* e) {
     return out;
 }
 
+// What rank 0 did behind the pass for JSON schemas, top_p, top_k and min_p. Part of "commit".
+struct Redraw {
+    int    rows       = 0;   // drawn again (schemas), or gathered (the filters)
+    double ms         = 0.0; // the whole time: masks, draws, gathers
+    double filter_ms  = 0.0; // of that the filters on the CPU
+    int    short_rows = 0;   // rows that DS41_FILTER_SHORTLIST settled without the full filter
+};
+
 struct Step {
     using Clock = std::chrono::steady_clock;
     uint64_t req = 0;
@@ -55,8 +63,7 @@ struct Step {
     int      verified = 0, neural = 0, rows = 1, accepted = 0, forks = 0;
     bool     fork_hit = false;
     std::vector<int32_t> emitted;
-    int      redrawn = 0;        // rows whose token a JSON schema refused
-    double   redraw_ms = 0.0;    // its masks and these draws, part of "commit"
+    Redraw   redraw;
     double   p_cold = 0.0;
     Clock::time_point begin{}, draft0{}, draft1{}, fwd0{}, fwd1{};
 };
@@ -72,6 +79,7 @@ struct BatchStep {
     };
     int    rows = 0;                // verified rows with the roots
     int    drafters = 0, depth = 0; // requests and depth of the draft pass
+    Redraw redraw;
     double p_cold = 0.0;
     Step::Clock::time_point begin{}, fwd0{}, fwd1{};
     std::vector<Request> requests;
@@ -144,11 +152,12 @@ public:
                      s.accepted, s.forks, s.fork_hit ? 1 : 0);
         list(s.emitted.data(), static_cast<int>(s.emitted.size()));
         // Milliseconds: since the last step ended, plan, draft, prepare, verify pass, commit.
-        std::fprintf(f_, ",\"t\":[%.3f,%.3f,%.3f,%.3f,%.3f,%.3f],\"rd\":[%d,%.3f],\"lk\":%llu,\"ms\":%llu,\"nw\":%.3f,\"pc\":%.4f}\n",
+        std::fprintf(f_, ",\"t\":[%.3f,%.3f,%.3f,%.3f,%.3f,%.3f],\"lk\":%llu,\"ms\":%llu,\"nw\":%.3f,\"pc\":%.4f",
                      have_end_ ? ms_between(end_, s.begin) : -1.0, ms_between(s.begin, s.draft0), ms_between(s.draft0, s.draft1),
-                     ms_between(s.draft1, s.fwd0), ms_between(s.fwd0, s.fwd1), ms_between(s.fwd1, now), s.redrawn, s.redraw_ms,
+                     ms_between(s.draft1, s.fwd0), ms_between(s.fwd0, s.fwd1), ms_between(s.fwd1, now),
                      static_cast<unsigned long long>(lookups - lookups_), static_cast<unsigned long long>(misses - misses_),
                      static_cast<double>(wait_ns - wait_ns_) * 1e-6, s.p_cold);
+        end_line(s.redraw);
         lookups_ = lookups;
         misses_ = misses;
         wait_ns_ = wait_ns;
@@ -170,10 +179,11 @@ public:
             first = false;
         }
         // Milliseconds: since the last step ended, up to the verify pass, verify pass, commit.
-        std::fprintf(f_, "],\"t\":[%.3f,%.3f,%.3f,%.3f],\"lk\":%llu,\"ms\":%llu,\"nw\":%.3f,\"pc\":%.4f}\n",
+        std::fprintf(f_, "],\"t\":[%.3f,%.3f,%.3f,%.3f],\"lk\":%llu,\"ms\":%llu,\"nw\":%.3f,\"pc\":%.4f",
                      have_end_ ? ms_between(end_, s.begin) : -1.0, ms_between(s.begin, s.fwd0), ms_between(s.fwd0, s.fwd1),
                      ms_between(s.fwd1, now), static_cast<unsigned long long>(lookups - lookups_),
                      static_cast<unsigned long long>(misses - misses_), static_cast<double>(wait_ns - wait_ns_) * 1e-6, s.p_cold);
+        end_line(s.redraw);
         lookups_ = lookups;
         misses_ = misses;
         wait_ns_ = wait_ns;
@@ -185,6 +195,9 @@ public:
 private:
     void note_request(uint64_t req) noexcept {
         if (seen_ == 0u || last_req_ != req) { last_req_ = req; ++seen_; }
+    }
+    void end_line(const Redraw& r) {
+        std::fprintf(f_, ",\"rd\":[%d,%.3f,%.3f,%d]}\n", r.rows, r.ms, r.filter_ms, r.short_rows);
     }
     void put(int32_t v) { std::fprintf(f_, "%d", v); }
     void put(float v)   { std::fprintf(f_, "%.5g", static_cast<double>(v)); }

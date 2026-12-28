@@ -427,6 +427,7 @@ struct ds41_engine_t {
         std::vector<ds41::grammar::MaskedRow> test_rows; // DS41_REDRAW_TEST: rows of the pass
         std::vector<const ds41::runtime::TokenSampleOutput*> test_want; // and what it drew, nullptr where another way verifies
         uint64_t test_equal = 0u, test_apart = 0u; // rows equal to those of the pass, and rows for which the pass draws no token (every request in exact block verify)
+        uint64_t test_filtered = 0u, test_short[std::size(ds41::grammar::kRedrawTestFilters)]{}; // rows at T > 0, and those of them that the short list settles, for each filter of the test
 
         void reserve_for(const ds41_engine_t& engine) {
             // Up to 16 chats can fill the whole pass even with a smaller adaptive limit.

@@ -754,7 +754,7 @@ CHECKED_TOKENS_GEN := $(BUILD)/gen/checked_tokens
 $(CHECKED_TOKENS_GEN)/checked_tokens_engine.inc: src/engine/12_step_tp4.cuh src/engine/01_request_state.cuh src/engine/06_cluster_mesh.cuh src/runtime/35_slot_state.cuh src/runtime/01_device_primitives.cuh tests/extract_methods.py | $(BUILD)
 	@mkdir -p $(@D)
 	python3 -B tests/extract_methods.py $< $@.tmp 'inline bool check_sampled_row(' 'inline bool draw_masked_locked(' 'inline const float* gather_logits_locked(' \
-		'inline void log_redraw_test(' 'inline bool redraw_test_locked(' 'inline bool check_tokens_locked(' 'inline void clear_checked_paths(' 'inline void add_checked_path(' \
+		'inline void log_redraw_test(' 'inline bool filter_test_locked(' 'inline bool redraw_test_locked(' 'inline bool check_tokens_locked(' 'inline void clear_checked_paths(' 'inline void add_checked_path(' \
 		'inline bool check_first_token_locked('
 	python3 -B tests/extract_methods.py src/engine/01_request_state.cuh $(@D)/checked_tokens_request.inc 'bool checks_tokens() const'
 	python3 -B tests/extract_methods.py src/runtime/01_device_primitives.cuh $(@D)/checked_tokens_cuda.inc \

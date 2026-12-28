@@ -1226,6 +1226,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                                      "DS41_SP_PREFILL=0, nor with both DS41_BATCH_INVARIANT_EXACT=0 and DS41_TC_DECODE_GEMV=0\n", cfg->rank);
                 return DS41_ERR_INVALID_ARG;
             }
+            eng->decode_scratch.filter_redraw.short_list = ds41::grammar::env_filter_short_list();
             if (cfg->rank == 0u && !eng->tp4_runtime.row_logits_ready()) {
                 std::fprintf(stderr, "[ds41_engine] requests with top_p, top_k or min_p and a temperature above 0 are refused: DS41_RING_DIRECT, "
                                      "DS41_RING_PREFILL_AG or DS41_SP_PREFILL is 0 on a Spark, or both DS41_BATCH_INVARIANT_EXACT and DS41_TC_DECODE_GEMV\n");

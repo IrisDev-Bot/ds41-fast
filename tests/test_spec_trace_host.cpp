@@ -32,17 +32,24 @@ int main() {
         s.req = 10; s.pos = 3; s.source = 'n'; s.drafted = 2; s.draft[0] = 4; s.draft[1] = 5; s.conf[0] = 0.5f;
         s.emitted = {4};
         t.write(s, 100, 10, 2000000);
+        s.redraw = {3, 4.5, 0.25, 2};
         t.write(s, 150, 12, 3000000);
+        BatchStep b;
+        b.redraw = {8, 9.5, 1.5, 7};
+        b.requests.resize(2);
+        t.write(b, 150, 12, 3000000);
         t.first_token(11, 7, 9, 1, 2.5);
         assert(t.root_depth(11) == 7 && t.root_depth(12) == 5);
     }
     std::ifstream f(path);
     const std::string all((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    assert(std::count(all.begin(), all.end(), '\n') == 4);
+    assert(std::count(all.begin(), all.end(), '\n') == 5);
     assert(all.find("{\"req\":10,\"T\":0.000,\"seed\":7,\"root\":5,\"prompt\":[1,2,3]}") == 0);
     assert(all.find("\"d\":[4,5],\"c\":[0.5,0]") != std::string::npos);
     assert(all.find("\"lk\":50,\"ms\":2,\"nw\":1.000") != std::string::npos); // differences, not totals
     assert(all.find("{\"first\":11,\"tok\":[7,9],\"rd\":[1,2.500]}\n") != std::string::npos);
+    assert(all.find(",\"rd\":[0,0.000,0.000,0]}\n") != std::string::npos && all.find(",\"rd\":[3,4.500,0.250,2]}\n") != std::string::npos);
+    assert(all.find("{\"C\":2,") != std::string::npos && all.find(",\"rd\":[8,9.500,1.500,7]}\n") != std::string::npos);
     std::remove(path.c_str());
     std::cout << "spec_trace: all tests passed\n";
     return 0;

@@ -264,9 +264,42 @@ inline const float* gather_logits_locked(ds41_engine_t* engine, const ds41::gram
 }
 
 inline void log_redraw_test(const ds41_engine_t* engine) {
+    const auto& dsc = engine->decode_scratch;
     std::fprintf(stderr, "[ds41_engine] redraw test: %llu rows the same as in the pass, %llu more the same on GPU and CPU\n",
-                 static_cast<unsigned long long>(engine->decode_scratch.test_equal),
-                 static_cast<unsigned long long>(engine->decode_scratch.test_apart));
+                 static_cast<unsigned long long>(dsc.test_equal), static_cast<unsigned long long>(dsc.test_apart));
+    for (size_t k = 0; k < std::size(ds41::grammar::kRedrawTestFilters); ++k) {
+        const auto& f = ds41::grammar::kRedrawTestFilters[k];
+        std::fprintf(stderr, "[ds41_engine] redraw test: top_p %g top_k %d min_p %g: both ways of the filter the same, the short list settled %llu of %llu rows\n",
+                     static_cast<double>(f.top_p), f.top_k, static_cast<double>(f.min_p), static_cast<unsigned long long>(dsc.test_short[k]),
+                     static_cast<unsigned long long>(dsc.test_filtered));
+    }
+}
+
+// The full filter and the one with the short list in front give the same token and score, for the filters of the test and with
+// every second token refused. `drawn`: what the pass drew.
+inline bool filter_test_locked(ds41_engine_t* engine, const float* logits, const ds41::grammar::MaskedRow& row,
+                               const ds41::FilteredDraw& drawn) {
+    static const std::vector<uint32_t> half(ds41::grammar::vocab_words(ds41::kVocabSize), 0x55555555u);
+    auto& dsc = engine->decode_scratch;
+    const ds41::TokenRace race{row.seed, static_cast<uint64_t>(row.position), 1.0 / static_cast<double>(row.temperature)};
+    std::vector<ds41::RankedToken> kept;
+    for (size_t k = 0; k < std::size(ds41::grammar::kRedrawTestFilters); ++k) {
+        const auto& f = ds41::grammar::kRedrawTestFilters[k];
+        for (const uint32_t* allowed : {half.data(), static_cast<const uint32_t*>(nullptr)}) {
+            int settled = 0;
+            const auto full  = ds41::draw_filtered(logits, ds41::kVocabSize, allowed, race, f, drawn, kept);
+            const auto quick = ds41::draw_filtered_short(logits, ds41::kVocabSize, allowed, race, f, drawn, kept, settled);
+            if (quick.token != full.token || quick.bad != full.bad || std::memcmp(&quick.score, &full.score, sizeof(double)) != 0) {
+                std::fprintf(stderr, "[ds41_engine] FATAL redraw test: slot=%d pos=%d T=%g top_p %g top_k %d min_p %g%s: token %d score %.17g, with the short list %d %.17g\n",
+                             row.slot, row.position, row.temperature, static_cast<double>(f.top_p), f.top_k, static_cast<double>(f.min_p),
+                             allowed ? ", half of the tokens" : "", full.token, full.score, quick.token, quick.score);
+                return false;
+            }
+            if (!allowed) dsc.test_short[k] += static_cast<uint64_t>(settled);
+        }
+    }
+    ++dsc.test_filtered;
+    return true;
 }
 
 // DS41_REDRAW_TEST=1: every row of the pass, drawn again with a mask that allows all tokens, gives the same token and score. So
@@ -307,6 +340,8 @@ inline bool redraw_test_locked(ds41_engine_t* engine) {
                              row.slot, row.position, row.batch_row, row.temperature, want->token_id, want->best_score, got[i].token_id, got[i].best_score);
                 return false;
             }
+            if (row.temperature > 0.0f && !filter_test_locked(engine, logits + static_cast<size_t>(i) * ds41::kVocabSize, row,
+                                                              {want->token_id, want->best_score, false})) return false;
             if (++(pass ? dsc.test_equal : dsc.test_apart) % 1000u == 0u) log_redraw_test(engine);
         }
     }
@@ -340,6 +375,11 @@ inline bool check_tokens_locked(ds41_engine_t* engine) {
                      static_cast<unsigned long long>(p.request), r.slot_id, r.next_pos);
     }
     return ok;
+}
+
+inline ds41::spec_trace::Redraw last_redraw(const ds41_engine_t* engine) { // of the last check_tokens_locked(), for DS41_SPEC_TRACE
+    const auto& dsc = engine->decode_scratch;
+    return {dsc.redrawn, dsc.redraw_ms, dsc.filter_redraw.cpu_ms, dsc.filter_redraw.settled};
 }
 
 inline void clear_checked_paths(ds41_engine_t* engine) {
@@ -2621,8 +2661,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 trace.begin  = trace_t0;
                 trace.draft0 = trace.draft1 = trace.fwd0 = trace_fwd0;
                 trace.fwd1   = trace_fwd1;
-                trace.redrawn   = dsc.redrawn;
-                trace.redraw_ms = dsc.redraw_ms;
+                trace.redraw = last_redraw(engine);
                 if (!rq.faulted() && !fout.sampled[0].faulted()) trace.emitted.assign(1u, fout.sampled[0].token_id);
                 const auto st = engine->tp4_runtime.nvme_offload_stats();
                 engine->spec_trace.write(trace, st.total_lookups, st.total_cold_misses, st.total_nvme_wait_ns);
@@ -2633,6 +2672,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 trace.begin  = trace_t0;
                 trace.fwd0   = trace_fwd0;
                 trace.fwd1   = trace_fwd1;
+                trace.redraw = last_redraw(engine);
                 trace.requests.resize(static_cast<size_t>(M));
                 for (int i = 0; i < M; ++i) {
                     trace.requests[static_cast<size_t>(i)].req     = decode_ids[static_cast<size_t>(i)];
@@ -6237,8 +6277,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     dsc.test_want.push_back(all_block_verify_exec ? nullptr : &fout.sampled[b]);
                 }
                 if (!check_tokens_locked(engine)) return DS41_ERR_INTERNAL;
-                trace.redrawn   = dsc.redrawn;
-                trace.redraw_ms = dsc.redraw_ms;
+                trace.redraw = trace_b.redraw = last_redraw(engine);
             }
 
             // 3d. Exact Lossless Prefix Verification + Fork Sibling Commit + Metrics + Lockstep KV Rollback
