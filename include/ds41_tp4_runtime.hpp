@@ -2922,6 +2922,10 @@ public:
     }
 #ifdef DS41_TEST_HOOKS
     void set_swa_boundary_ag_enabled(bool en) noexcept { swa_boundary_ag_enabled_ = en; }
+    // Last 128 rows of the last prefill for the draft model: [128, taps, 5120].
+    const __nv_bfloat16* dspark_seed_rows() const noexcept { return d_dspark_seed_taps_; }
+    const uint8_t* l20_ckpt_data() const noexcept { return d_l20_ckpt_; }
+    ds41::l20_ckpt::Store& l20_ckpt_store() noexcept { return l20_store_; }
 #endif
     const ds41::paired_32k::Paired32kDiag& paired_32k_diag() const noexcept { return paired_32k_diag_; }
     void reset_paired_32k_diag() noexcept { paired_32k_diag_.reset(); }
@@ -3797,6 +3801,8 @@ public:
     // `child_slot` was given the first hit_len tokens of `donor_slot` by other means.
     void l20_ckpt_inherit(int child_slot, int donor_slot, int hit_len);
     bool l20_ckpt_active() const noexcept { return l20_store_.ready(); }
+    // Parts of DS41_SHORT_PREFILL that all ranks agreed on.
+    int short_prefill_parts() const noexcept { return short_prefill_mask_; }
     uint64_t l20_ckpt_startup_tag() const noexcept;
     const ds41::l20_ckpt::Store& l20_ckpt_store() const noexcept { return l20_store_; }
     // One host collective: every rank contributes local_ok. Returns false only if the transport

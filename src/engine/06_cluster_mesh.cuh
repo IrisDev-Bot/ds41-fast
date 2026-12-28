@@ -1103,6 +1103,8 @@ public:
                ring_proxy_.direct_mr_active() &&
                (M >= 1 && M <= ds41::engram_dpf::kCompactRoceMaxM) &&
                (M <= 96 || ring_decode_ag_enabled_) &&
+               // DS41_SHORT_PREFILL splits chunks of this size. With one of these off the split uses the links of the Engram thread.
+               (M <= 96 || (ring_prefill_ag_enabled_ && ring_prefill_rs_enabled_)) &&
                (static_cast<size_t>(M) * ds41::kHiddenSize <= ring_max_elems_);
     }
     // True iff ALL prefill GPU collectives (AG/A2A/RS/Direct-MR) run on GPU-Direct Ring QPs,

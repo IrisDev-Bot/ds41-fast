@@ -533,8 +533,8 @@ $(BUILD)/test_cqsp64_policy_host: tests/test_cqsp64_policy_host.cpp include/ds41
 $(BUILD)/test_res16_adapter_host: tests/test_res16_adapter_host.cpp include/ds41_res16_adapter.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_res16_adapter_host.cpp -o $@
 
-$(BUILD)/test_ced_engram_host: tests/test_ced_engram_host.cpp include/ds41_prefill_cqsp64_enc.cuh include/ds41_tp_layout.hpp include/ds41_prefill_cyclic4_ced.cuh include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_engram_draft_prefetch.hpp include/ds41_engram_hot_cache.hpp include/ds41_engram_p32k_double_buf.hpp include/ds41_engram_uring.hpp include/ds41_engram_stall_log.hpp include/ds41_config.h | $(BUILD)
-	$(CXX) $(CXXFLAGS) -pthread tests/test_ced_engram_host.cpp -o $@
+$(BUILD)/test_ced_engram_host: tests/test_ced_engram_host.cpp $(BUILD)/gen/prefill_ctrl_async.inc include/ds41_prefill_cqsp64_enc.cuh include/ds41_tp_layout.hpp include/ds41_prefill_cyclic4_ced.cuh include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_engram_draft_prefetch.hpp include/ds41_engram_hot_cache.hpp include/ds41_engram_p32k_double_buf.hpp include/ds41_engram_uring.hpp include/ds41_engram_stall_log.hpp include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) -I$(BUILD)/gen -pthread tests/test_ced_engram_host.cpp -o $@
 
 $(BUILD)/test_c16_cliff_host: tests/test_c16_cliff_host.cpp include/ds41_pdl_fused_epilogue.cuh include/ds41_decode_fused.cuh include/ds41_decode_evict_first.hpp include/ds41_z2b_runtime_bridge.cuh include/ds41_decode_moe_lpt.cuh include/ds41_moe_w2_geom.hpp include/ds41_c1_dinkelbach.hpp include/ds41_decode_graph.hpp include/ds41_tp_layout.hpp include/ds41_spec.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_c16_cliff_host.cpp -o $@
@@ -2368,9 +2368,9 @@ $(BUILD)/test_prefill_m_invariance_gpu: tests/test_prefill_m_invariance_gpu.cu t
 
 .PHONY: test-short-prefill-gpu
 test-short-prefill-gpu: $(BUILD)/test_prefill_m_invariance_gpu
-	DS41_SHORT_PREFILL=3 ./$< micro:16384,16640,16897,17296,17805,18444,19211
-	DS41_SHORT_PREFILL=7 ./$< micro:16384,16640,16897,17296,17805,18444,19211
-	DS41_FORCE_PREFILL_FAST=15 DS41_SP_MIN_M=640 ./$< short:255,256,383,400,509,510,639,640,641,768,769,1000,1017,1018,2000,2400,2560,2561 short:16384,256,400,640,767,1000,2000
+	DS41_SHORT_PREFILL=3 ./$< micro:16384,16640,16897,17296,17805,18444,19211 replay:24097,-20992,33168
+	DS41_SHORT_PREFILL=7 ./$< micro:16384,16640,16897,17296,17805,18444,19211 replay:24097,-20992,33168
+	DS41_FORCE_PREFILL_FAST=15 DS41_SP_MIN_M=640 ./$< short:255,256,383,400,509,510,639,640,641,768,769,1000,1017,1018,2000,2400,2560,2561 short:16384,256,400,640,767,1000,2000 short:65536,400,1000,2000
 	MINV_GLP=1 DS41_FORCE_PREFILL_FAST=15 DS41_SP_MIN_M=640 ./$< short:257,639,642,1025,2033,2034
 
 test-prefill-m-invariance-gpu: $(BUILD)/test_prefill_m_invariance_gpu

@@ -14,6 +14,7 @@
 #   -v part=encode    a shared encode from the command to the last reply
 #   -v part=oom       and what follows std::bad_alloc
 #   -v part=fault     members of ClusterMesh that poison the mesh
+#   -v part=async     whether the Engram thread may exchange the rows of a short chunk over the host links
 # Fails if a piece is missing, for example after a rename.
 part == "methods" && /^    bool rdma_ctrl_links_ready\(\) const/   { on = 1; ++cuts }
 part == "methods" && /^    \/\/ Largest command that fits one RDMA/ { on = 0 }
@@ -69,5 +70,7 @@ part == "fault" && /^    void abort_after_vision_fault\(\)/        { on = 1; ++c
 part == "fault" && /^    \/\/ WH-10: Control-plane metadata/       { on = 0 }
 part == "fault" && /^    void quiesce_and_poison_ring\(\)/         { on = 1; ++cuts }
 part == "fault" && /^    void record_ring_pending_stream\(/       { on = 0 }
+part == "async" && /^    bool can_async_engram_roce\(/ { on = 1; ++cuts }
+part == "async" && /^    \/\/ True iff ALL prefill GPU collectives/ { on = 0 }
 on { print }
 END { if (on || cuts != (part == "methods" ? 10 : part == "rollback" ? 3 : part == "fault" || part == "late" ? 2 : 1)) { print "cut_ctrl_mesh.awk: piece missing" > "/dev/stderr"; exit 1 } }
