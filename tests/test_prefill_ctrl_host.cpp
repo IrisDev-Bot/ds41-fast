@@ -2176,7 +2176,8 @@ bool send_encode(Mesh& head, uint32_t seq) {
 
 // A picture and its forward on four ranks. TCP to rank 1 is later than the vote waits. The commands, the vote with its limit,
 // the abort and the ring log are the engine's, the links and the doorbells of the GPU are not. Returns the log.
-std::string picture_with_late_tcp(bool rdma_ctrl, size_t rows, std::array<bool, 4>& done) {
+// `tcp_picture`: the picture itself goes over TCP, and no vote comes between it and its forward.
+std::string picture_with_late_tcp(bool rdma_ctrl, size_t rows, std::array<bool, 4>& done, bool tcp_picture = false) {
     Cluster c(4, Cluster::Net::Sparknet, true);
     constexpr uint64_t kOp = 1113859u;
     std::vector<Mesh*> ranks{&c.head};
@@ -2205,17 +2206,18 @@ std::string picture_with_late_tcp(bool rdma_ctrl, size_t rows, std::array<bool, 
             threads.emplace_back([&, r] {
                 Mesh& w = *ranks[size_t(r)];
                 CHECK(poll_worker(w, 5000).st == WorkerPollStatus::CmdVisionChunk && w.worker_vis_chunk_seq_ == 7u &&
-                      w.worker_vis_roce_mode_ && same_vec(w.worker_vis_positions_, pos) && w.last_cmd_tcp_ == !rdma_ctrl);
-                if (shipped_vote(w, votes)) {
-                    signal(w); // the broadcast of the rows
-                    done[size_t(r)] = same_got(poll_worker(w, 5000), ref) && shipped_vote(w, votes);
+                      w.worker_vis_roce_mode_ == !tcp_picture && same_vec(w.worker_vis_positions_, pos) && w.last_cmd_tcp_ == (!rdma_ctrl || tcp_picture));
+                if (tcp_picture || shipped_vote(w, votes)) {
+                    if (!tcp_picture) signal(w); // the broadcast of the rows
+                    done[size_t(r)] = same_got(poll_worker(w, 5000), ref) && w.last_cmd_tcp_ == (!rdma_ctrl || tcp_picture) && shipped_vote(w, votes);
                 }
                 if (!done[size_t(r)]) w.abort_after_vision_fault();
             });
         }
-        CHECK(send_picture(c.head, pos, 7u));
-        if (shipped_vote(c.head, votes)) {
-            signal(c.head);
+        const std::vector<uint16_t> embeds(tcp_picture ? rows * size_t(ds41::kHiddenSize) : 0u, 0x3f80u);
+        CHECK(tcp_picture ? c.head.broadcast_vision_chunk(pos.data(), embeds.data(), uint32_t(rows), 7u) : send_picture(c.head, pos, 7u));
+        if (tcp_picture || shipped_vote(c.head, votes)) {
+            if (!tcp_picture) signal(c.head);
             done[0] = broadcast(c.head, f) && shipped_vote(c.head, votes);
         }
         if (!done[0]) c.head.abort_after_vision_fault();
@@ -2237,6 +2239,25 @@ void test_picture_with_late_tcp() {
         CHECK((done == std::array<bool, 4>{true, true, true, true}));
     }
     std::printf("[PASS] TCP to one rank later than the vote waits: the log of #80 without RDMA control, no fault with it\n");
+}
+
+// The same with the settings that ship, on both cablings of four ranks. On a ring pictures use the cables. Behind a switch they
+// go over TCP unless DS41_VISION_ROCE_BCAST=1, and so does the forward behind them: there a late network still ends the session.
+void test_picture_with_shipped_settings() {
+    namespace vr = ds41::vision_roce;
+    ::unsetenv("DS41_VISION_ROCE_BCAST");
+    ::unsetenv("DS41_RING4_VISION_ROCE");
+    struct Case { bool ring, bcast, survives; };
+    for (const Case& k : {Case{true, false, true}, Case{false, false, false}, Case{false, true, true}}) {
+        if (k.bcast) ::setenv("DS41_VISION_ROCE_BCAST", "1", 1);
+        const bool roce = vr::vision_roce_requested(vr::env_vision_roce_mesh(4), vr::env_ring4_vision_roce(), k.ring);
+        ::unsetenv("DS41_VISION_ROCE_BCAST");
+        std::array<bool, 4> done{};
+        const std::string log = picture_with_late_tcp(true, 5u, done, !roce);
+        CHECK(roce == k.survives && (done == std::array<bool, 4>{k.survives, true, k.survives, k.survives})); // the late rank goes on alone
+        CHECK(times(log, "not every rank has the command of rank 0") == (k.survives ? 0 : 3));
+    }
+    std::printf("[PASS] a late network, settings as shipped: a ring goes on, a switch only with DS41_VISION_ROCE_BCAST=1\n");
 }
 
 // One picture after the other, each step read and voted on before the next, as with the default settings.
@@ -2566,6 +2587,7 @@ int main() {
     test_failed_channel_on_worker();
     test_never_agreed_is_tcp();
     test_picture_with_late_tcp();
+    test_picture_with_shipped_settings();
     test_late_commands_without_tcp();
     test_shared_encode_owes_replies();
     test_shared_encode_without_memory();

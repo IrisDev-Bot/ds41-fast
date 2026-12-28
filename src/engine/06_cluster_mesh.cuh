@@ -3407,7 +3407,7 @@ public:
     }
 
     // Before a command with `bytes` of data that the workers answer: takes the memory for it and a held-back truncate. So bad_alloc
-    // comes while nobody owes an answer. The session goes on, except with DS41_KV_VMM=0 and a reused prefix: its reset has no vote.
+    // comes while nobody owes an answer, and the session goes on.
     void reserve_answered_command(size_t bytes) {
         constexpr size_t kHeaders = 4096u;
         tx_cmd_buf_.reserve(kHeaders + bytes);
