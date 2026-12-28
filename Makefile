@@ -299,12 +299,20 @@ $(BUILD)/gen/reap_ended.inc: src/engine/12_step_tp4.cuh tests/extract_methods.py
 	@mkdir -p $(@D)
 	python3 -B tests/extract_methods.py $< $@ 'if (it->second.cancelled || it->second.faulted()) {'
 
+$(BUILD)/gen/cancelled_pass.inc: src/engine/12_step_tp4.cuh tests/extract_methods.py | $(BUILD)
+	@mkdir -p $(@D)
+	python3 -B tests/extract_methods.py --each $< $(@D) pass_was_suspended 'const bool pass_was_suspended =' cancelled_pass 'if (pass_was_suspended) {'
+
+$(BUILD)/gen/chunk_done/complete_chunk.inc: src/engine/12_step_tp4.cuh tests/extract_methods.py | $(BUILD)
+	@mkdir -p $(@D)
+	python3 -B tests/extract_methods.py --each $< $(@D) complete_chunk 'auto complete_chunk =' check_sampled_row 'inline bool check_sampled_row('
+
 $(BUILD)/gen/inflight_holds.inc: src/engine/10_step_common.cuh tests/extract_methods.py | $(BUILD)
 	@mkdir -p $(@D)
 	python3 -B tests/extract_methods.py $< $@ 'inline bool has_numerical_fault(' 'inline bool fault_cleanup_pending_locked(' \
-		'inline bool resolve_inflight_holds_locked('
+		'inline std::vector<uint64_t> cancelled_owners_to_end_locked(' 'inline bool resolve_inflight_holds_locked('
 
-PREFIX_SHARE_DEPS := tests/test_prefix_share_host.cpp $(BUILD)/gen/finish_request.inc $(BUILD)/gen/inflight_holds.inc $(BUILD)/gen/reap_ended.inc include/ds41_fast.h include/ds41_prefix_cancel_park.hpp include/ds41_prefix_limits.hpp include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_numeric_guard.hpp include/ds41_spec.hpp include/ds41_config.h
+PREFIX_SHARE_DEPS := tests/test_prefix_share_host.cpp $(BUILD)/gen/finish_request.inc $(BUILD)/gen/inflight_holds.inc $(BUILD)/gen/reap_ended.inc $(BUILD)/gen/cancelled_pass.inc $(BUILD)/gen/chunk_done/complete_chunk.inc include/ds41_prefix_image.hpp include/ds41_glp.hpp include/ds41_fast.h include/ds41_prefix_cancel_park.hpp include/ds41_prefix_limits.hpp include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_numeric_guard.hpp include/ds41_spec.hpp include/ds41_config.h
 
 $(BUILD)/test_prefix_share_host: $(PREFIX_SHARE_DEPS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) -I$(BUILD)/gen $< -o $@

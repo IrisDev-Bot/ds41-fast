@@ -2207,6 +2207,23 @@ inline bool fault_cleanup_pending_locked(const ds41_engine_t* engine) noexcept {
     return std::any_of(engine->reqs.begin(), engine->reqs.end(), [](const auto& r) { return has_numerical_fault(r.second); });
 }
 
+// Rank 0, at the end of a step that began with a suspended pass: which of its owners were cancelled and can end now? None if the
+// pass goes on or somebody has a fault, and nobody whom another request waits for: the next step looks after these.
+inline std::vector<uint64_t> cancelled_owners_to_end_locked(const ds41_engine_t* engine) {
+    std::vector<uint64_t> ids;
+    if (engine->slice.active() || fault_cleanup_pending_locked(engine)) return ids;
+    for (const auto& p : engine->slice.parts) { // several parts may be of one prompt
+        const uint64_t id = p.request_id;
+        const auto owner = engine->reqs.find(id);
+        if (owner == engine->reqs.end() || !owner->second.cancelled || owner->second.split_key != 0ULL) continue;
+        const bool awaited = std::any_of(engine->reqs.begin(), engine->reqs.end(), [&](const auto& r) {
+            return r.second.inflight_hold.active() && r.second.inflight_hold.leader_id == id;
+        });
+        if (!awaited && std::find(ids.begin(), ids.end(), id) == ids.end()) ids.push_back(id);
+    }
+    return ids;
+}
+
 // Rank 0, between two commands of a step: every held request whose leader completed a chunk or left
 // either attaches, waits on, or joins the prefill queue. Returns false only on a fatal error.
 inline bool resolve_inflight_holds_locked(ds41_engine_t* engine, const std::vector<uint64_t>& req_ids) {

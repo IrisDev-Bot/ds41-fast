@@ -599,29 +599,10 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     finished_ids.clear();
     std::unordered_set<uint64_t> just_prefilled;
 
-    // 1. Emit cancelled completions first in canonical order (fail-closed flush pending trunc first!)
-    auto& slice = engine->slice;
-    for (uint64_t id : req_ids) {
-        auto it = engine->reqs.find(id);
-        if (it == engine->reqs.end()) continue;
-        // DS41_PREFILL_SLICE: a suspended chunk still owns its slot. It first runs to its end below
-        // (at most one chunk, as without slicing) and is reaped by the next step.
-        if (slice.suspended_part(id) != nullptr) continue;
-        if (engine->prefix_split_enabled) {
-            namespace ps = ds41::prefix_split;
-            const auto self = split_party(engine, id, it->second);
-            const auto awaited = [&](uint64_t serial) { return split_awaited_locked(engine, serial); };
-            const auto give_up = [&](ActiveReq& internal) {
-                engine->split_ledger.forget(internal.split_key);
-                internal.cancelled = true;
-            };
-            if (ps::given_up(self, awaited)) give_up(it->second);
-            const auto lead = self.leader != 0u ? engine->reqs.find(it->second.inflight_hold.leader_id) : engine->reqs.end();
-            if (lead != engine->reqs.end() && ps::stays_with_leader(self, split_party(engine, lead->first, lead->second), awaited)) {
-                give_up(lead->second);
-                continue;
-            }
-        }
+    // Ends a request that was cancelled or has faulted: its last message, and its slot goes to the cache or is free.
+    const auto reap_ended_request = [&](uint64_t id) -> ds41_status_t {
+        const auto it = engine->reqs.find(id);
+        if (it == engine->reqs.end()) return DS41_OK;
         if (it->second.cancelled || it->second.faulted()) {
             if (engine->cluster.has_pending_truncate() && !engine->cluster.flush_pending_truncate()) {
                 return DS41_ERR_INTERNAL;
@@ -643,6 +624,33 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 finished_ids.push_back(id);
             }
         }
+        return DS41_OK;
+    };
+
+    // 1. Emit cancelled completions first in canonical order (fail-closed flush pending trunc first!)
+    auto& slice = engine->slice;
+    for (uint64_t id : req_ids) {
+        auto it = engine->reqs.find(id);
+        if (it == engine->reqs.end()) continue;
+        // DS41_PREFILL_SLICE: a suspended chunk still owns its slot. It first runs to its end below
+        // (at most one chunk, as without slicing) and is reaped at the end of that step or by the next one.
+        if (slice.suspended_part(id) != nullptr) continue;
+        if (engine->prefix_split_enabled) {
+            namespace ps = ds41::prefix_split;
+            const auto self = split_party(engine, id, it->second);
+            const auto awaited = [&](uint64_t serial) { return split_awaited_locked(engine, serial); };
+            const auto give_up = [&](ActiveReq& internal) {
+                engine->split_ledger.forget(internal.split_key);
+                internal.cancelled = true;
+            };
+            if (ps::given_up(self, awaited)) give_up(it->second);
+            const auto lead = self.leader != 0u ? engine->reqs.find(it->second.inflight_hold.leader_id) : engine->reqs.end();
+            if (lead != engine->reqs.end() && ps::stays_with_leader(self, split_party(engine, lead->first, lead->second), awaited)) {
+                give_up(lead->second);
+                continue;
+            }
+        }
+        if (reap_ended_request(id) != DS41_OK) return DS41_ERR_INTERNAL;
     }
 
     // 1b. Task D / A8: Exact full-prompt parked-slot hits skip ALL 40 layers
@@ -841,6 +849,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             ? psl::plan_dual_regime_prefill(slice.cfg.dual_regime, resident_decoders, engine->max_prefill_chunk, /*next_layer=*/0,
                                             engine->max_prefill_chunk, /*has_tail=*/true, slice.cfg.min_rows).chunk_cap
             : INT32_MAX;
+    const bool pass_was_suspended = slice.active();
     bool slice_owner_cancelled = slice.active(); // with several prompts: all of them
     if (slice.active()) {
         for (const auto& p : slice.parts) {
@@ -1099,14 +1108,15 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 r.prompt_ckpt_len != prompt_sz) {
                 r.pending_prompt_ckpt = true;
             }
-            if (r.cancelled) return DS41_OK; // cancelled while suspended: reaped by the next step
             if (static_cast<int>(fout.sampled.size()) < chunk) {
                 std::fprintf(stderr, "[ds41_engine] rank=0 missing sampled output on prefill completion\n");
                 return DS41_ERR_INTERNAL;
             }
             auto last_row = fout.sampled[static_cast<size_t>(chunk - 1)];
-            if (!check_first_token_locked(engine, request_id, r, last_row)) return DS41_ERR_INTERNAL;
+            if (!r.cancelled && !check_first_token_locked(engine, request_id, r, last_row)) return DS41_ERR_INTERNAL;
+            // Always, also if nobody wants the token: this is how rank 0 hears of a fault on another rank.
             if (!check_sampled_row(r, request_id, last_row)) return DS41_OK;
+            if (r.cancelled) return DS41_OK; // while suspended: reaped at the end of this step
             if (r.split_key != 0ULL) { // no token: the next step parks it with the checkpoint of its prompt end
                 r.cancelled = true;
                 return DS41_OK;
@@ -7420,6 +7430,13 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     // 4. Finish any remaining completed requests: Park for exact 0-ULP prefix reuse (Task D) or reset in lockstep!
     if (!flush_pending_async_checkpoint_locked(engine)) {
         return DS41_ERR_INTERNAL;
+    }
+    // Prompts that were cancelled while their pass was suspended, and the pass has ended in this step. A resend that came with
+    // the cancel is admitted before the next step, so the rows must be in the cache by now.
+    if (pass_was_suspended) {
+        for (uint64_t id : cancelled_owners_to_end_locked(engine)) {
+            if (reap_ended_request(id) != DS41_OK) return DS41_ERR_INTERNAL;
+        }
     }
     for (uint64_t id : finished_ids) {
         if (finish_request_tp4_locked(engine, id) != DS41_OK) {

@@ -12,6 +12,7 @@
 #include "ds41_fast.h"
 #include "ds41_numeric_guard.hpp"
 #include "ds41_prefix_cancel_park.hpp"
+#include "ds41_prefix_image.hpp"
 #include "ds41_prefix_limits.hpp"
 #include "ds41_prefix_resume.hpp"
 #include "ds41_spec.hpp"
@@ -26,6 +27,7 @@
 #include <memory>
 #include <random>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #define REQUIRE(cond)                                                                \
@@ -385,6 +387,12 @@ struct ResidentSlotCheckpointMeta {
     static bool env_enabled() { return true; }
     static bool should_copy_prompt_ckpt0(int32_t, int32_t) { return true; }
 };
+struct TokenSampleOutput {
+    int32_t token_id = -1;
+    double best_score = 0;
+    bool faulted() const { return numeric_guard::score_faulted(best_score); }
+};
+struct ForwardOutput { std::vector<TokenSampleOutput> sampled; };
 } // namespace ds41::runtime
 struct StepProfileStats {
     bool enabled = false;
@@ -401,7 +409,12 @@ struct ActiveReq {
     bool live_donor_refused = false, has_vision = false;
     std::vector<uint32_t> vis_positions;
     std::shared_ptr<int> vis_embeds;
-    int images = 0;
+    prefix_image::Marks images;
+    struct { uint64_t seed = 0; } params;
+    struct { bool active() const { return false; } } grammar;
+    struct { void append_token(int32_t, uint64_t) {} } kv;
+    int generated = 0;
+    bool glp_active = false;
     std::chrono::steady_clock::time_point inflight_hold_t0{};
     uint64_t admit_serial = 0, split_key = 0, cache_ns_id = 0, cache_salt_id = 0, live_donor_serial = 0;
     ParkedSlotPrefixManager::ShareLink share_link{}, live_donor_parked{};
@@ -423,6 +436,8 @@ struct ds41_engine_t {
         const Pool& kv_pool() const { return pool; }
         bool a7_async_ckpt_enabled() const { return false; }
         bool async_ckpt_faulted() const { return false; }
+        int faulted_slot = -1; // rank 0's own share of the slot
+        bool slot_state_faulted(int slot) const { return slot == faulted_slot; }
     } tp4_runtime;
     struct Checkpoint {
         int32_t seq_len = 0;
@@ -446,11 +461,23 @@ struct ds41_engine_t {
     bool prefix_park_enabled = true, prefix_cancel_park_enabled = true, prefix_split_enabled = false, batch_invariant_exact = true;
     int prefix_resume_level = 2, end_early_releases = 0;
     bool prefix_inflight_share_enabled = true, kv_vmm_enabled = false, step_committed_mutation = false;
-    struct { const int* suspended_part(uint64_t) const { return nullptr; } } slice;
-    struct { uint64_t prefix_cache_hits = 0; } metrics;
+    struct {
+        struct Part { uint64_t request_id; int rows; };
+        std::vector<Part> parts;
+        bool suspended = false;
+        bool active() const { return suspended; }
+        const Part* suspended_part(uint64_t id) const {
+            const auto p = std::find_if(parts.begin(), parts.end(), [&](const Part& q) { return q.request_id == id; });
+            return suspended && p != parts.end() ? &*p : nullptr;
+        }
+    } slice;
+    struct { uint64_t prefix_cache_hits = 0, prefix_cache_misses = 0; } metrics;
+    bool use_tp4_runtime = true, prefix_micro_cont_enabled = true;
+    int max_prefill_chunk = 16384, first_tokens = 0;
+    uint64_t faults_while_writing = 0; // this one, in the decode of the step
     uint64_t prefix_resume_hits = 0, prefix_resume_saved_tokens = 0;
     std::vector<uint8_t> slot_in_use = std::vector<uint8_t>(kSlots, 1u);
-    std::vector<int> slot_images = std::vector<int>(kSlots);
+    std::vector<prefix_image::Marks> slot_images = std::vector<prefix_image::Marks>(kSlots);
 
     // A request whose prompt is in the KV memory and that has written `answer` tokens. With `donor` its first `kept` tokens
     // come from that parked slot.
@@ -523,6 +550,58 @@ static ds41_status_t reap_ended(ds41_engine_t* engine, uint64_t id, std::vector<
                                 std::vector<uint64_t>& finished_ids) {
     const auto it = engine->reqs.find(id);
 #include "reap_ended.inc"
+    return DS41_OK;
+}
+
+// What complete_chunk needs besides.
+static void log_prefill_digest_locked(ds41_engine_t*, int32_t, int32_t, int, uint32_t) {}
+static pr::DispatchThresholds prefix_dispatch_thresholds(const ds41_engine_t*, bool) { return pr::with_class_min({}, pr::kDefaultClassMinRows); }
+static bool prefix_digest_enabled() { return false; }
+inline bool is_vision_chunk(const ds41_engine_t*, const ActiveReq&, int32_t, int32_t) { return false; }
+inline int32_t short_prompt_rows(const ds41_engine_t*) { return 512; }
+static bool check_first_token_locked(ds41_engine_t* e, uint64_t, const ActiveReq&, runtime::TokenSampleOutput&) { return ++e->first_tokens > 0; }
+static bool advance_req_grammar_locked(ActiveReq&, uint64_t, int32_t, bool&) { return true; }
+static ds41_status_t emit_first_token_locked(ds41_engine_t*, uint64_t id, ActiveReq& r, int32_t tok, bool, bool,
+                                             std::vector<ds41_step_token_t>& produced, std::vector<uint64_t>&) {
+    r.generated++;
+    produced.push_back({id, tok, 0, 0, 0, 0});
+    return DS41_OK;
+}
+#include "chunk_done/check_sampled_row.inc"
+
+// One step of rank 0, as far as a suspended pass goes: the first loop, the rest of the pass if it `ends`, and the end of the
+// step. The code is that of the engine but for the loops around it. `other_rank_fault`: the last row of these requests has
+// the score that a rank with NaN/Inf leaves in the common sample.
+static ds41_status_t step(ds41_engine_t* engine, std::vector<ds41_step_token_t>& produced, bool ends = true,
+                          const std::vector<uint64_t>& other_rank_fault = {}) {
+    std::vector<uint64_t> finished_ids, req_ids;
+    std::unordered_set<uint64_t> just_prefilled;
+    auto& slice = engine->slice;
+    const auto reap_ended_request = [&](uint64_t id) { return reap_ended(engine, id, produced, finished_ids); };
+    for (const auto& [id, _] : engine->reqs) req_ids.push_back(id);
+    std::sort(req_ids.begin(), req_ids.end());
+    for (uint64_t id : req_ids) {
+        if (slice.suspended_part(id) == nullptr && reap_ended_request(id) != DS41_OK) return DS41_ERR_INTERNAL;
+    }
+#include "pass_was_suspended.inc"
+#include "chunk_done/complete_chunk.inc"
+    if (slice.active() && ends) {
+        slice.suspended = false;
+        for (const auto& p : slice.parts) {
+            const auto& q = engine->reqs.at(p.request_id);
+            const auto total = static_cast<uint32_t>(q.prompt.size());
+            const bool last = q.prefill_done + p.rows == static_cast<int32_t>(total);
+            const bool bad = last && std::count(other_rank_fault.begin(), other_rank_fault.end(), p.request_id);
+            runtime::ForwardOutput fout;
+            if (last) fout.sampled.assign(static_cast<size_t>(p.rows), {11, bad ? numeric_guard::fault_score() : 1.0});
+            if (complete_chunk(p.request_id, q.prompt.data() + q.prefill_done, p.rows, total, q.prefill_done == 0, fout) != DS41_OK) return DS41_ERR_INTERNAL;
+        }
+    }
+    if (engine->faults_while_writing) engine->reqs.at(engine->faults_while_writing).fault = numeric_guard::Fault::kNonFinite;
+#include "cancelled_pass.inc"
+    for (uint64_t id : finished_ids) {
+        if (finish_request_tp4_locked(engine, id) != DS41_OK) return DS41_ERR_INTERNAL;
+    }
     return DS41_OK;
 }
 
@@ -668,6 +747,105 @@ static void test_fault_ends_at_once_without_end_early() {
     }
 }
 
+// Where a request with this prompt can start.
+static int32_t resend_starts_at(const ds41_engine_t& e, const std::vector<int32_t>& prompt) {
+    const auto m = e.parked_mgr.find_longest_match(prompt.data(), prompt.size());
+    int32_t rows = m.found && m.exact_full_prompt ? m.hit_len : 0;
+    for (const auto& d : e.parked_mgr.lcp_candidates_in_namespace(prompt.data(), prompt.size(), pr::kEncoderCone + pr::kGranule, 0, 0)) {
+        pr::Inputs in{};
+        in.lcp = d.lcp;
+        in.prompt_len = static_cast<int32_t>(prompt.size());
+        in.donor_len = d.kv_tokens;
+        in.chunk = 16384;
+        in.prov = e.slot_resume_prov[static_cast<size_t>(d.slot_id)];
+        in.disp = pr::with_class_min({}, pr::kDefaultClassMinRows);
+        const auto p = pr::plan_best(pr::kLevelCone, in);
+        if (p.found) rows = std::max(rows, p.replay_start);
+    }
+    return rows;
+}
+
+// Esc and resend at once: the server admits the resend behind the step in which the pass of the cancelled prompt ends. What
+// that pass has read must be in the cache by then, with one end message for the old request, whoever listens to it. The
+// prompt is cancelled while its pass is suspended, the pass goes on for a step, and ends in the next one.
+static void test_resend_finds_the_pass_of_a_cancelled_prompt() {
+    enum Case { kPlain, kNotCancelled, kFaulted, kOtherRankFaulted, kNeighbourFaulted, kAwaited, kInternal,
+                kTwoPrompts, kTwoPromptsOneFaulted, kTwoPromptsOneCancelled, kCases };
+    for (const bool end_early : {true, false}) for (const bool whole : {true, false}) for (int c = 0; c < kCases; ++c) {
+        if (!whole && c == kOtherRankFaulted) continue; // rank 0 hears of it with the sample behind the prompt
+        ds41_engine_t e;
+        e.end_early_enabled = end_early;
+        e.run(1, 0, std::vector<int32_t>(3000, 5), 40); // another chat that writes
+        const bool two = c >= kTwoPrompts;
+        // One pass reads both chunks of one prompt, or a chunk of each of two. If not `whole`, more chunks would follow.
+        const int32_t rows = two ? 12288 : 24576;
+        const auto start = [&](uint64_t id, int slot) {
+            ActiveReq& q = e.reqs[id];
+            q.admit_serial = id;
+            q.slot_id = slot;
+            q.prompt = seq(whole ? rows : 40000, 0);
+            q.prompt[0] = static_cast<int32_t>(id);
+            e.slot_history[slot].assign(q.prompt.begin(), q.prompt.begin() + rows);
+            REQUIRE(e.tp4_runtime.pool.append(slot, rows, static_cast<int64_t>(id)));
+            e.slice.parts.push_back({id, two ? rows : 16384});
+            if (!two) e.slice.parts.push_back({id, 8192});
+        };
+        start(2, 1);
+        if (two) start(4, 3);
+        e.slice.suspended = true;
+        const auto prompt2 = e.reqs.at(2).prompt, prompt4 = two ? e.reqs.at(4).prompt : prompt2;
+        std::vector<ds41_step_token_t> produced;
+        REQUIRE(step(&e, produced, /*ends=*/false) == DS41_OK && produced.empty());
+        if (c != kNotCancelled) e.reqs.at(2).cancelled = true;
+        if (two && c != kTwoPromptsOneCancelled) e.reqs.at(4).cancelled = true;
+        if (c == kInternal) e.reqs.at(2).split_key = 77;
+        if (c == kAwaited) {
+            ActiveReq& held = e.reqs[3];
+            held.slot_id = 2;
+            held.prompt = prompt2;
+            held.inflight_hold = {2, 2, 8192, 16384, false};
+        }
+        REQUIRE(step(&e, produced, /*ends=*/false) == DS41_OK && produced.empty() && e.reqs.count(2));
+        REQUIRE(resend_starts_at(e, prompt2) == 0);
+        if (c == kFaulted) e.tp4_runtime.faulted_slot = 1;
+        if (c == kNeighbourFaulted) e.faults_while_writing = 1;
+        const bool bad2 = c == kFaulted || c == kOtherRankFaulted, bad4 = c == kTwoPromptsOneFaulted && whole;
+        std::vector<uint64_t> elsewhere;
+        if (c == kOtherRankFaulted) elsewhere = {2};
+        if (bad4) elsewhere = {4};
+        REQUIRE(step(&e, produced, /*ends=*/true, elsewhere) == DS41_OK);
+        if (c == kNotCancelled) {
+            REQUIRE(e.reqs.count(2) && produced.size() == (whole ? 1u : 0u) && e.first_tokens == (whole ? 1 : 0));
+            // A cancel behind the pass ends the prompt in the next step, once, although the pass is still written down.
+            e.reqs.at(2).cancelled = true;
+            produced.clear();
+            REQUIRE(step(&e, produced) == DS41_OK && produced.size() == 1 && produced[0].finish_reason == 3 && !e.reqs.count(2));
+            continue;
+        }
+        const int32_t parked = whole ? rows : rows - 2560; // the last row of the prompt, or as far as a replay may use it
+        const bool now = c == kPlain || c == kTwoPrompts || (c == kTwoPromptsOneFaulted && !whole);
+        const bool now2 = now || c == kTwoPromptsOneCancelled;
+        REQUIRE(e.reqs.count(2) == !now2 && resend_starts_at(e, prompt2) == (now2 ? parked : 0));
+        if (two) REQUIRE(e.reqs.count(4) == !now && resend_starts_at(e, prompt4) == (now ? parked : 0));
+        if (c == kTwoPromptsOneCancelled) REQUIRE(!e.reqs.at(4).cancelled && !e.reqs.at(4).faulted() && e.tp4_runtime.pool.slot_seq_len(3) == rows);
+        // The next step finds nothing more to do, or does it all as before.
+        e.faults_while_writing = 0;
+        REQUIRE(step(&e, produced) == DS41_OK && !e.reqs.count(2) && e.tp4_runtime.pool.accounting_ok());
+        // Whatever a faulty pass has read is in nobody's reach.
+        REQUIRE(resend_starts_at(e, prompt2) == (bad2 ? 0 : parked));
+        if (two) REQUIRE(resend_starts_at(e, prompt4) == (bad4 || c == kTwoPromptsOneCancelled ? 0 : parked));
+        for (const uint64_t id : {2, 4}) {
+            const auto of = [&](const auto& t) { return t.request_id == id && t.is_finished; };
+            const bool ended = id == 2u ? c != kInternal : two && c != kTwoPromptsOneCancelled;
+            REQUIRE(std::count_if(produced.begin(), produced.end(), of) == (ended ? 1 : 0));
+            if (!ended) continue;
+            const uint32_t why = std::find_if(produced.begin(), produced.end(), of)->finish_reason;
+            REQUIRE(why == ((id == 2u ? bad2 : bad4) ? numeric_guard::kFinishReasonFault : 3u));
+        }
+        REQUIRE(e.first_tokens == (c == kTwoPromptsOneCancelled && whole ? 1 : 0)); // nobody draws for a cancelled one
+    }
+}
+
 // P1: parked tokens after a consuming adoption: the adopted slot leaves and links to it stop
 // discounting.
 static void test_budget_without_adopted_donor() {
@@ -795,6 +973,7 @@ int main() {
     test_fault_beside_a_running_sibling();
     test_fault_before_a_held_request_attaches();
     test_fault_ends_at_once_without_end_early();
+    test_resend_finds_the_pass_of_a_cancelled_prompt();
     test_budget_without_adopted_donor();
     test_share_plan_recomputed_after_abandon();
     test_lineage_lru_and_cap();
