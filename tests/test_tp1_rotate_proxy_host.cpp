@@ -16,6 +16,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <memory>
 #include <random>
 #include <set>
@@ -37,9 +38,45 @@ List named(const std::vector<RegisteredBufDesc>& bufs) {
     return out;
 }
 
+// The simulated rings complete in submission order. A write owns its range until the completion,
+// even though the simulator already filled it. W13 may be read beside a write to W2.
+struct Owners {
+    struct Range {
+        uintptr_t lo, hi;
+        Range(const void* p, size_t n) : lo(reinterpret_cast<uintptr_t>(p)), hi(lo + n) {}
+        bool overlaps(Range r) const { return lo < r.hi && r.lo < hi; }
+    };
+    std::mutex mu;
+    std::deque<Range> pending[2];
+    std::vector<Range> gpu;
+    bool readable(Range r) const {
+        for (const auto& queue : pending) for (Range w : queue) if (w.overlaps(r)) return false;
+        return true;
+    }
+    bool writable(Range r) const {
+        for (Range g : gpu) if (g.overlaps(r)) return false;
+        return readable(r);
+    }
+    void submit(int ring, const UringReadSqe* s, uint32_t n) {
+        std::lock_guard<std::mutex> lk(mu);
+        for (uint32_t i = 0; i < n; ++i) {
+            Range w(s[i].dst, s[i].is_pad ? 0u : s[i].len);
+            CHECK(writable(w));
+            pending[ring].push_back(w);
+        }
+    }
+    void complete(int ring, size_t n) {
+        std::lock_guard<std::mutex> lk(mu);
+        CHECK(n <= pending[ring].size());
+        while (n--) pending[ring].pop_front();
+    }
+};
+
 // A drive whose completions somebody can hold back. The bytes are there, but nobody knows it yet.
 struct LateDrive final : INvmeUringBackend {
     std::unique_ptr<INvmeUringBackend> to;
+    Owners* owners = nullptr;
+    int ring = 0;
     std::atomic<bool>&                 hold;
     std::atomic<uint64_t>*             written; // bytes that are in their slots, optional
     std::atomic<uint32_t>*             waits;   // somebody waits for a completion that is held back, optional
@@ -59,6 +96,7 @@ struct LateDrive final : INvmeUringBackend {
     uint32_t ring_entries() const noexcept override { return to->ring_entries(); }
     bool submit_sqes(const UringReadSqe* s, uint32_t n, NvmeFaultCode& f) override {
         for (uint32_t i = 0u; never && i < n; ++i) CHECK(s[i].is_pad || !never(s[i].dst));
+        if (owners) owners->submit(ring, s, n);
         const bool ok = to->submit_sqes(s, n, f);
         for (uint32_t i = 0u; written != nullptr && ok && i < n; ++i) *written += s[i].is_pad ? 0u : s[i].len;
         return ok;
@@ -67,18 +105,24 @@ struct LateDrive final : INvmeUringBackend {
         if (before_poll) before_poll();
         if (hold && waits != nullptr) ++*waits;
         while (hold) std::this_thread::yield();
-        return to->wait_cqes(n, spin, out, f);
+        const bool ok = to->wait_cqes(n, spin, out, f);
+        if (owners) owners->complete(ring, out.size());
+        return ok;
     }
     bool poll_cqes(uint32_t n, std::vector<UringCqe>& out, NvmeFaultCode& f) override {
         if (before_poll) before_poll();
         out.clear();
         f = NvmeFaultCode::None;
-        return hold || to->poll_cqes(n, out, f);
+        const bool ok = hold || to->poll_cqes(n, out, f);
+        if (owners && !out.empty()) owners->complete(ring, out.size());
+        return ok;
     }
     void cancel_all_inflight() noexcept override { to->cancel_all_inflight(); }
 };
 
 struct Rank {
+    mutable Owners owners;
+    bool keep;
     std::atomic<bool>                  hold{false}; // the completions of the drive
     std::atomic<bool>                  hold_w2{false};
     std::atomic<uint64_t>              written{0u}; // by the drive, whether somebody knows it or not
@@ -113,6 +157,7 @@ struct Rank {
         o.overflow_banks = 2u;
         o.wrap_drive    = [this, refuses](std::unique_ptr<INvmeUringBackend> d) {
             auto drive   = std::make_unique<LateDrive>(std::move(d), hold, &written, &waits);
+            if (keep) drive->owners = &owners;
             drive->tried = &tried[0];
             drive->before_poll = [this] {
                 if (hold_w2 && db.load_w13_done_seq_acquire() > db.load_done_seq_acquire()) {
@@ -154,6 +199,8 @@ struct Rank {
                     prompt_asked += len;
                     return ok;
                 }), prompt_hold);
+                if (keep) drive->owners = &owners;
+                drive->ring = 1;
                 drive->tried = &tried[1];
                 if (refuses == Refuses::Prompts) drive->most = pf_without;
                 drive->never = [this](const void* at) { return !pool.cells.may_swap() && in_slots(at); };
@@ -171,8 +218,9 @@ struct Rank {
         const auto in = [p](const Tp2HostNumaSlab& s) { return s.bytes_ptr() != nullptr && p >= s.bytes_ptr() && p < s.bytes_ptr() + s.requested_bytes(); };
         return in(pool.writable) || in(pool.scrap);
     }
-    explicit Rank(uint32_t writable, uint32_t ring = 4u, uint32_t loan = 0u, uint64_t behind_bytes = 0u, uint32_t overflow = 0u, Refuses refuses = Refuses::None)
-        : pool(true, options(writable, ring, overflow, refuses)) {
+    explicit Rank(uint32_t writable, uint32_t ring = 4u, uint32_t loan = 0u, uint64_t behind_bytes = 0u, uint32_t overflow = 0u, Refuses refuses = Refuses::None,
+                  bool retain = false, bool whole = false)
+        : keep(retain), pool(true, options(writable, ring, overflow, refuses)) {
         if (writable > 0u) {
             open_rings(refuses); // before the first experts are read, as the engine does
             CHECK(pool.cells.may_swap() == (refuses == Refuses::None));
@@ -220,6 +268,9 @@ struct Rank {
         cfg.promo_wait_ms      = 2000u;
         cfg.lookahead_max      = 6u;
         cfg.history_max        = 0u;
+        cfg.keep_guesses       = keep;
+        cfg.lookahead_whole    = whole;
+        cfg.lookahead_tail     = keep && behind_bytes != 0u;
         cfg.movers_behind_bytes = behind_bytes;
         CHECK(proxy.init(cfg, &cache, &pool.engine, &pool.arbiter, &db, nullptr, pool.backing, table.get(), nullptr));
         CHECK(proxy.lookahead_enabled() && proxy.residents_in_place());
@@ -232,6 +283,11 @@ struct Rank {
     bool right(const uint8_t* ref, uint32_t layer, uint16_t eid, uint64_t n) const {
         if (!ref || !slot_ref_is_compact(ref) || n == 0u || n > bytes || (n % 8u) != 0u) return false;
         const uint8_t* const p    = slot_ref_address(ref);
+        std::unique_lock<std::mutex> lk(owners.mu, std::defer_lock);
+        if (keep) {
+            lk.lock();
+            if (!owners.readable({p, n})) return false;
+        }
         const uint64_t       base = (uint64_t{layer} * kNumExperts + eid) * (kLayoutW1.stride_bytes / 8u);
         uint64_t             diff = 0ULL;
         for (uint64_t i = 0u; i < n / 8u; ++i) {
@@ -310,12 +366,20 @@ struct Rank {
             return false;
         }
         const auto reads = [&](uint64_t n) {
+            std::set<const uint8_t*> unique;
             for (uint16_t e : eids) {
                 const uint8_t* const cold_at = table->load_cold_staging_ptr_acquire(layer, e);
                 const uint8_t* const p       = cold_at != nullptr ? cold_at : table->load_hot_ptr_acquire(layer, e);
                 // A request that fails behind its first part takes its pointers back, and the kernels skip an expert without one.
                 if (p == nullptr) CHECK(db.load_fault_acquire() != kTp2FaultNone || took_back(seq));
-                else              CHECK(right(p, layer, e, cold_at != nullptr ? n : bytes));
+                else {
+                    if (keep && cold_at) {
+                        std::lock_guard<std::mutex> lk(owners.mu);
+                        CHECK(unique.insert(slot_ref_address(p)).second);
+                        owners.gpu.emplace_back(slot_ref_address(p), n);
+                    }
+                    CHECK(right(p, layer, e, cold_at != nullptr ? n : bytes));
+                }
             }
         };
         bool copied = false;
@@ -352,6 +416,11 @@ struct Rank {
                 copy(db.out_promotions[i]);
             }
             for (const Tp2PromotionRecord& pr : moved) publish(pr);
+            std::unique_lock<std::mutex> lk(owners.mu, std::defer_lock);
+            if (keep) {
+                lk.lock();
+                owners.gpu.clear();
+            }
             proxy.release_layer_staging(layer, seq);
         };
         if (late_us < 0) finish();
@@ -866,8 +935,8 @@ void test_failed_read(uint32_t rounds, bool first_part) {
                 first_part ? "in the first part" : "behind the first part", rounds, with_move);
 }
 
-void test_takes_over_a_read(bool fails) {
-    Rank on(kWritable);
+void test_takes_over_a_read(bool fails, bool keep = false) {
+    Rank on(kWritable, 4u, 0u, 0u, 0u, Refuses::None, keep);
     for (uint16_t e = 20u; e < 28u; ++e) CHECK(on.serve(kFirst, {e}, true)); // fill the layer
     on.proxy.wait_idle();
     const uint64_t turned = on.proxy.stats().turned_in_place + on.proxy.stats().turned_with_move;
@@ -942,8 +1011,8 @@ struct Prompts {
     }
 };
 
-void test_prompts_between(uint32_t rounds, uint32_t own, Refuses refuses = Refuses::None) {
-    Rank         on(kWritable, 4u, 0u, 0u, own, refuses);
+void test_prompts_between(uint32_t rounds, uint32_t own, Refuses refuses = Refuses::None, bool keep = false) {
+    Rank         on(kWritable, 4u, 0u, keep ? 4ULL << 20 : 0u, own, refuses, keep, keep);
     Prompts      prompts(on);
     std::mt19937 rng(5u);
     Traffic      t(6u, 9u);
@@ -952,7 +1021,28 @@ void test_prompts_between(uint32_t rounds, uint32_t own, Refuses refuses = Refus
     std::vector<const uint8_t*> first; // the cells of the ring at the start
     for (uint32_t i = 0u; i < 4u; ++i) first.push_back(on.pool.cells.ring(DriveCells::Ring::Miss, i).ptr);
     for (uint32_t k = 0u; k < rounds; ++k) {
-        for (uint32_t i = 0u; i < 4u; ++i) CHECK(on.serve(kFirst + i % kLayers, t.next(), i % 2u == 0u));
+        if (keep) {
+            for (uint32_t i = 0, count = 3u + rng() % 6u; i < count; ++i) {
+                const uint32_t l = kFirst + i % kLayers;
+                const uint32_t g[] = {50u + uint32_t(rng() % 25u), 80u + uint32_t(rng() % 12u)};
+                on.proxy.publish_lookahead_hint(l, g, 2u);
+                std::this_thread::sleep_for(std::chrono::microseconds(rng() % 500u));
+                std::vector<uint16_t> req;
+                const size_t n = 1u + rng() % SimPool::kCap;
+                for (size_t j = 0; j < n; ++j) req.push_back(uint16_t(10u + j * 5u + rng() % 5u));
+                if (rng() & 1u) req.back() = uint16_t(g[0]);
+                CHECK(on.serve(l, req, rng() & 1u, int(rng() % 500u), rng() % 4u ? 0u : DOORBELL_FLAG_NO_ADMIT));
+                CHECK(on.pool.cells.is_whole());
+            }
+            on.catch_up();
+            if (rng() & 1u) {
+                prompts.stream.guess(kFirst, {250u, 251u});
+                prompts.stream.pump();
+                CHECK(prompts.stream.reset());
+            }
+        } else {
+            for (uint32_t i = 0u; i < 4u; ++i) CHECK(on.serve(kFirst + i % kLayers, t.next(), i % 2u == 0u));
+        }
         on.catch_up();
         on.proxy.wait_idle();
         const uint64_t before = std::exchange(version, on.pool.cells.version());
@@ -987,9 +1077,77 @@ void test_prompts_between(uint32_t rounds, uint32_t own, Refuses refuses = Refus
         CHECK(on.pool.cells.version() == version);
     }
     CHECK(borrowed >= 4u * rounds);
-    CHECK(refuses == Refuses::None ? changed > rounds / 2u && std::min(others[0], others[1]) > rounds / 2u : changed + others[0] + others[1] == 0u && on.into_cells > 0u);
+    if (keep) {
+        const auto stats = on.proxy.stats();
+        CHECK(stats.probation_hits && stats.turned_with_move && changed && !stats.fault_events);
+        CHECK(on.proxy.residents_in_place());
+    } else CHECK(refuses == Refuses::None ? changed > rounds / 2u && std::min(others[0], others[1]) > rounds / 2u : changed + others[0] + others[1] == 0u && on.into_cells > 0u);
     on.stop();
     std::printf("  %u prompts between requests, %u with other memory than the one before, %u places of their own in a bank, %u experts in borrowed ones, %u and %u of them in cells that had been elsewhere\n", rounds, changed, own, borrowed, others[0], others[1]);
+}
+
+// The oldest guess survives a full trip around the original ring. The next one in a
+// borrowed place must disappear before a prompt overwrites it.
+void test_keep_guesses() {
+    CHECK(!keep_guesses_from_env(1, nullptr) && !keep_guesses_from_env(1, "10"));
+    for (int w = 1; w <= 4; ++w) CHECK(keep_guesses_from_env(w, "1") == (w == 1));
+    for (bool whole : {false, true}) for (bool keep : {false, true}) {
+        Rank r(kWritable, 4u, 0u, 0u, 0u, Refuses::None, keep, whole);
+        const uint64_t prefix = whole ? r.bytes : r.w13;
+        const auto guess = [&](uint32_t e) {
+            const auto target = r.written + prefix;
+            r.proxy.publish_lookahead_hint(kFirst, &e, 1u);
+            for (int i = 0; r.written < target && i < 20000; ++i) std::this_thread::sleep_for(std::chrono::microseconds(100));
+            CHECK(r.written == target);
+        };
+        for (uint32_t i = 0; i <= kProbationSlots; ++i) guess(100u + i);
+        const auto before = r.written.load();
+        CHECK(r.serve(kFirst, {100u}, true));
+        CHECK(r.written - before == r.bytes - (keep ? prefix : 0u));
+        CHECK(r.db.out_probation_hits == uint32_t(keep));
+        if (keep) {
+            auto* p = r.pool.cells.ring(DriveCells::Ring::Miss, 0u).ptr;
+            CHECK(p == r.pool.cells.ring(DriveCells::Ring::Ahead, kProbationSlots).ptr);
+            guess(180u); // refill the consumed position, then hold a chunk in the next shared position
+            r.hold = true;
+            const uint32_t e = 181u;
+            const uint64_t start = r.written;
+            r.proxy.publish_lookahead_hint(kFirst, &e, 1u);
+            for (int i = 0; r.written == start && i < 20000; ++i) std::this_thread::sleep_for(std::chrono::microseconds(100));
+            CHECK(r.written > start);
+            std::thread release([&] {
+                for (int i = 0; !r.waits && i < 20000; ++i) std::this_thread::sleep_for(std::chrono::microseconds(100));
+                r.hold = false;
+            });
+            CHECK(r.proxy.lend_staging(true) && !r.proxy.lend_staging(true));
+            release.join();
+            CHECK(r.waits && r.owners.pending[0].empty());
+            const auto* ref = make_slot_ref(p, true);
+            CHECK(r.right(ref, kFirst, 100u + kProbationSlots, r.w13));
+            r.owners.pending[1].emplace_back(p + r.w13, 1u);
+            CHECK(r.owners.readable({p, r.w13}) && !r.owners.readable({p, r.bytes}));
+            CHECK(!r.owners.writable({p, r.bytes}));
+            r.owners.pending[1].emplace_back(p, 1u);
+            CHECK(!r.right(ref, kFirst, 100u + kProbationSlots, r.w13));
+            r.owners.pending[1].clear();
+            r.owners.gpu.emplace_back(p, r.bytes);
+            CHECK(!r.owners.writable({p, 1u}));
+            r.owners.gpu.clear();
+            std::memset(p, 0xA5, r.bytes);
+            CHECK(r.proxy.lend_staging(false));
+            CHECK(r.serve(kFirst, {uint16_t(100u + kProbationSlots)}, true));
+            CHECK(!r.db.out_probation_hits);
+        }
+        r.stop();
+    }
+    test_takes_over_a_read(false, true);
+    test_takes_over_a_read(true, true);
+    test_prompts_between(24u, 1u, Refuses::None, true);
+    Rank wide(kWritable, 2u, 0u, 0u, 1u, Refuses::None, true);
+    CHECK(wide.serve(kFirst, {100u, 101u, 102u, 103u}, true));
+    CHECK(wide.residents(kFirst).count(102u) == 0u && wide.residents(kFirst).count(103u) == 0u);
+    CHECK(wide.proxy.residents_in_place());
+    wide.stop();
 }
 
 // Decoding goes on without waiting for the prompt. `when`: 0 = its reads are on the drive, 1 = they are there, 2 = the GPU
@@ -1214,6 +1372,11 @@ int main(int argc, char** argv) {
     const uint32_t scale = argc > 1 ? static_cast<uint32_t>(std::atoi(argv[1])) : 1u;
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
     std::printf("DS41_TP1_ROTATE_SLOTS in the drive thread\n");
+    test_keep_guesses();
+    if (argc > 1 && std::strcmp(argv[1], "keep") == 0) {
+        std::printf("PASS kept guesses (%d checks)\n", g_checks);
+        return 0;
+    }
     test_stale_pointer();
     for (const uint32_t flags : {0u, static_cast<uint32_t>(DOORBELL_FLAG_NO_ADMIT)}) {
         test_prompt_inside_decode(flags);
