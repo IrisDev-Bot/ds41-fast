@@ -319,7 +319,7 @@ void test_ring_rows_never_filled() {
             raw[static_cast<size_t>(m) * 6 + static_cast<size_t>(s)] = e;
         }
         std::memcpy(before, w, sizeof(w));
-        ring_row_accept(w, m);
+        CHECK(ring_row_accept(w, m) == healthy, "a refused row is reported");
         CHECK((std::memcmp(before, w, sizeof(w)) == 0) == healthy, "only a row that no router can have written changes");
         for (int s = 0; s < 6; ++s) {
             const int32_t e = static_cast<int32_t>(w[s]);

@@ -1924,10 +1924,9 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                     }
                     sp_moe_ag_done = true;
                 } else {
-                    if (!run_sp_allgather_bytes(eids_dst, d_router_eids_, static_cast<size_t>(M_sp_stride) * kTopK * sizeof(int32_t), stream_, err_out) ||
-                        !run_sp_allgather_bytes(rw_dst, d_router_rw_, static_cast<size_t>(M_sp_stride) * kTopK * sizeof(float), stream_, err_out)) {
-                        return false;
-                    }
+                    // Not reachable: d_q_local_ has 16 KiB or more for a row, a packed row takes 5,376 bytes.
+                    if (err_out) *err_out = "the buffer of the packed MoE exchange is too small";
+                    return false;
                 }
             }
             tp2_trace_stage(PfStage::Unpack, layer_id);

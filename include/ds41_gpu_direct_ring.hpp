@@ -440,6 +440,7 @@ inline constexpr uint32_t kRingStatusInvalidBounds   = 2u;
 inline constexpr uint32_t kRingStatusTransportFailed = 3u;
 inline constexpr uint32_t kRingStatusShutdown        = 4u;
 inline constexpr uint32_t kRingStatusTimeout         = 5u;
+inline constexpr uint32_t kRingStatusBadRow          = 8u; // written by the GPU: expert numbers no router can have sent
 
 // For logs. Some GPU kernels (the timeout of a few waits, the CDFP16 bounds and header checks) still OR their code into
 // the fault word, so two codes can mix: 2|5, 3|5 and 3|4 give 7, and 2|4 gives 6. A mix can also look like a single
@@ -456,7 +457,9 @@ inline constexpr const char* ring_status_name(uint32_t code) noexcept {
             return "mixed: shutdown and invalid bounds";
         case kRingStatusTimeout | kRingStatusTransportFailed:
             return "mixed: timeout and transport failed, or another pair";
-        default:                         return "unknown";
+        case kRingStatusBadRow:          return "damaged expert numbers in a received row";
+        default:                         return code > kRingStatusBadRow && code < 2u * kRingStatusBadRow
+                                             ? "mixed: damaged expert numbers and another fault" : "unknown";
     }
 }
 

@@ -788,6 +788,12 @@ bool Ds41Tp4Runtime::init(
             destroy();
             return false;
         }
+        static_assert(ds41::router_guard::kBadRowFault == ds41::comm::kRingStatusBadRow, "one code for a damaged row");
+        if (!check_cuda(cudaMemcpyToSymbol(ds41::router_guard::g_ring_fault, &comm_.ring_fault_dev, sizeof(comm_.ring_fault_dev)),
+                        "set ring fault word", err_out)) {
+            destroy();
+            return false;
+        }
         std::fprintf(stderr, "[ds41_tp4] fault reporting on rank=%d\n", weights_->rank());
         std::memset(h_tetris_eids_, 0xFF, ds41::moe_tetris::kTetrisBufBytes);
         moe_tetris_capture_enabled_ = ds41::moe_tetris::parse_env_enabled();
@@ -4813,6 +4819,8 @@ void Ds41Tp4Runtime::destroy() {
                 log_new_faults();
                 const ds41::router_guard::FaultSink* none = nullptr;
                 (void)cudaMemcpyToSymbol(ds41::router_guard::g_fault_sink, &none, sizeof(none));
+                const uint32_t* no_word = nullptr;
+                (void)cudaMemcpyToSymbol(ds41::router_guard::g_ring_fault, &no_word, sizeof(no_word));
             }
         }
         freeh(h_fault_sink_);

@@ -832,6 +832,7 @@ __global__ void rt_moe_pack_csr_kernel(
                 const int32_t* const r = eids + row * kTopK;
                 if (!ds41::router_guard::ring_row_ok(r[0], r[1], r[2], r[3], r[4], r[5])) {
                     e = ds41::router_guard::ring_row_stand_in(row, i - row * kTopK);
+                    if (i == row * kTopK) ds41::router_guard::report_ring_row();
                 }
             }
             sm_eids[i] = static_cast<int16_t>(e);
