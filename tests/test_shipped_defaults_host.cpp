@@ -172,6 +172,7 @@ std::vector<Row> table() {
         {"DS41_PREFIX_INFLIGHT_SHARE", "1", kOn, [] { return b(ds41::prefix_resume::inflight_share_enabled_from_env()); }},
         {"DS41_PREFIX_MICRO_CONT", "1", kOn, [] { return b(ds41::prefix_resume::micro_cont_enabled_from_env()); }},
         {"DS41_PREFIX_PASS_COST", "1", kOn, [] { return b(ds41::reuse_cost::enabled_from_env()); }},
+        {"DS41_PREFIX_SCAN_SKIP", "0", kOptIn, [] { return b(ds41::prefix_resume::scan_skip_from_env()); }},
         {"DS41_PRE_THINK_CKPT", "1", kOn, [] {
             using ds41::pre_think_ckpt::enabled_from_env;
             // Not with three nodes.
@@ -202,6 +203,7 @@ std::vector<Row> table() {
         {"DS41_TP1_MHC_SIDE", "0", kOptIn, [] { return b(ds41::mhc_behind_ar::env_tp1_mhc_side()); }},
         {"DS41_KV_WRITE_SIDE_STREAM", "1", kOn, {}, flags, "return env_flag_default_on(\"DS41_KV_WRITE_SIDE_STREAM\")"},
         {"DS41_GRAPH_NODE_PRIO", "0", kOptIn, [] { return b(ds41::mhc_behind_ar::env_graph_node_prio()); }},
+        {"DS41_GRAPH_FOLD_SHORT", "0", kOptIn, {}, "include/ds41_decode_graph.hpp", "const char* v = std::getenv(\"DS41_GRAPH_FOLD_SHORT\");\n    return v && v[0] == '1' && !v[1];"},
         {"DS41_MHC_SHARDED", "1", kOn, [] { return b(ds41::mhc_sharded::env_mhc_sharded()); }},
         {"DS41_L2PF_WINDOWS", "31", kOn, [] { return n(ds41::l2pf_windows::parse(std::getenv("DS41_L2PF_WINDOWS"))); }},
         {"DS41_EARLY_WORK", "15", kOn, [] { return std::to_string(ds41::early_work::mask() & ds41::early_work::kAll); }},
@@ -519,6 +521,7 @@ std::vector<Row> table() {
              const char* const raw = std::getenv("DS41_TP2_PREFILL_PIPE");
              return ds41::tp2_prefill_tma::parse_pipe(raw, 2304) ? std::string("other") : b(ds41::tp2_prefill_tma::parse_pipe(raw, 1152)); }},
         {"DS41_TP2_PREFILL_TMA_ROWS", "768", kValue, [] { return n(ds41::tp2_prefill_tma::parse_min_rows(std::getenv("DS41_TP2_PREFILL_TMA_ROWS"), 1152)); }},
+        {"DS41_TP2_WAVE_RESET", "0", kOptIn, [] { return b(ds41::tp2_prefill_tma::env_wave_reset()); }},
         {"DS41_TP2_WS_LOAN", "1", kOn, [] {
              ds41::tp2_ws::Mode mode{};
              return ds41::tp2_ws::parse_mode(std::getenv("DS41_TP2_WS_LOAN"), mode) ? n(static_cast<int>(mode)) : std::string("refused");

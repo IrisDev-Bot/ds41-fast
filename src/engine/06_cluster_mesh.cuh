@@ -1292,6 +1292,8 @@ public:
         }
         ds41::runtime::Tp4CommHooks hooks =
             ds41::runtime::make_roce_comm_hooks(rank_, world_size_, raw_ptrs);
+        hooks.graph_fold_short = graph_fold_short_;
+        hooks.tp2_wave_reset = tp2_wave_reset_;
         if (!tp_policy_.uses_rdma) return hooks;
 
         if (ds41::tp::ring_world(world_size_)) {
@@ -5790,6 +5792,8 @@ private:
         ds41::comm::ClusterCollectiveCaps local_caps{};
         local_caps.magic = ds41::comm::kClusterCapsMagic;
         local_caps.flags = ds41::comm::kClusterCapNone;
+        if (graph_fold_short_) local_caps.flags |= ds41::comm::kClusterCapGraphFoldShort;
+        if (tp2_wave_reset_) local_caps.flags |= ds41::comm::kClusterCapTp2WaveReset;
         if (ring_direct_active()) {
             local_caps.flags |= ds41::comm::kClusterCapRingDirect;
             local_caps.ring_max_elems = static_cast<uint64_t>(ring_max_elems_);
@@ -5867,6 +5871,8 @@ private:
             any_mismatch = (agreed != local_caps);
         }
 
+        graph_fold_short_ = (agreed.flags & ds41::comm::kClusterCapGraphFoldShort) != 0u;
+        tp2_wave_reset_ = (agreed.flags & ds41::comm::kClusterCapTp2WaveReset) != 0u;
         const bool agreed_ring = (agreed.flags & ds41::comm::kClusterCapRingDirect) != 0u;
 #if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
         if (sparknet_.active()) {
@@ -10791,6 +10797,8 @@ private:
 
     int rank_ = 0;
     int world_size_ = 1;
+    bool graph_fold_short_ = ds41::runtime::env_graph_fold_short();
+    bool tp2_wave_reset_ = ds41::tp2_prefill_tma::env_wave_reset();
     ds41::tp::TpFeaturePolicy tp_policy_{};
     bool connected_ = false;
     std::atomic<bool> poisoned_{false};

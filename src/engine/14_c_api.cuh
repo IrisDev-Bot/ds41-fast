@@ -2864,7 +2864,9 @@ static ds41_status_t ds41_engine_submit_internal(
         if (reuse_ok && engine->use_tp4_runtime && engine->prefix_park_enabled &&
             engine->prefix_resume_level > 0 && engine->batch_invariant_exact && prompt_len > 0 &&
             prompt_len <= static_cast<size_t>(std::numeric_limits<int32_t>::max()) &&
-            !(park_match.found && park_match.exact_full_prompt)) {
+            !(park_match.found && (park_match.exact_full_prompt ||
+              (engine->prefix_scan_skip && ds41::prefix_resume::skip_parked_scan(static_cast<int32_t>(prompt_len), park_match.hit_len,
+                                                     img_marks, engine->slot_images))))) {
             namespace pr = ds41::prefix_resume;
             const auto cands = engine->parked_mgr.lcp_candidates_in_namespace(
                 prompt_tokens, prompt_len, pr::kEncoderCone + pr::kGranule,

@@ -63,6 +63,7 @@ What a server does with none of these set (`0` also stands for unset, except whe
 | `DS41_PREFIX_INFLIGHT_SHARE` | `1` | on | Requests that arrive together prefill a shared prefix once |
 | `DS41_PREFIX_MICRO_CONT` | `1` | on | Continues a cached prompt by up to 1,024 rows without a replay |
 | `DS41_PREFIX_PASS_COST` | `1` | on | One node: a cached part is used only if that is faster than a cold prefill |
+| `DS41_PREFIX_SCAN_SKIP` | `0` | opt-in | A prompt whose checkpoint leaves about 5.1K tokens or fewer to compute does not search the other stored conversations, none of them can save more. Rank 0 only. Same choice, same output bits |
 | `DS41_PRE_THINK_CKPT` | `1` | on | One, two and four nodes, `0` = off: continues a thinking chat without tools right before the last `<think>`. Three nodes: default `0`, not run there |
 | `DS41_L20_CKPT` | `0` | opt-in | Resumes a prompt that leaves a cached one shortly before its end without a replay |
 | `DS41_L20_CKPT_STEP` | `2048` | value | Distance of these checkpoints in tokens |
@@ -86,6 +87,7 @@ What a server does with none of these set (`0` also stands for unset, except whe
 | `DS41_TP1_MHC_SIDE` | `0` | opt-in | One node only: decode mHC projections beside the attention core and the router |
 | `DS41_KV_WRITE_SIDE_STREAM` | `1` | on | Compressed KV source writes on the aux stream (decode) |
 | `DS41_GRAPH_NODE_PRIO` | `0` | opt-in | Decode/draft CUDA graphs use stream node priority (mid-priority main, high side streams) |
+| `DS41_GRAPH_FOLD_SHORT` | `0` | opt-in | Decode steps of up to 128 rows below token position 32 use the recorded CUDA graphs of the later positions, so a short prompt does not record them twice. Only if all nodes ask for it. Same output bits |
 | `DS41_MHC_SHARDED` | `1` | on | Rank-sharded attention mHC projection on the Direct-MR q AllGather (four nodes: 288 B/row/rank, two: 480). Three nodes: only with `DS41_TP3_RANK2_BALANCE=1` |
 | `DS41_L2PF_WINDOWS` | `31` | on | L2 prefetch in all four wait windows, and after the MoE one |
 | `DS41_EARLY_WORK` | `15` | on | Engram, draft-window and prefetch work before a decode step needs it |
@@ -320,6 +322,7 @@ What a server does with none of these set (`0` also stands for unset, except whe
 | `DS41_TP2_PREFILL_TMA` | `1` | on | One and two nodes: tensor-core kernels for the expert waves of a prefill chunk of `DS41_TP2_PREFILL_TMA_ROWS` rows or more, `0` = scalar kernels with the same output bits ([tp2.md](tp2.md#how-tp2-native-lossless-works)) |
 | `DS41_TP2_PREFILL_PIPE` | `1` | on | Two nodes: the first two matrices of the experts run in the pipelined kernel of `DS41_PREFILL_W1W3_PIPE` in prefill chunks of 10,240 rows or more. One node: default `0`, and `1` applies to full chunks of 16,384 rows only. It needs `DS41_PREFILL_W1W3_PIPE=1` and up to 3.9 MiB more RAM. Same output bits |
 | `DS41_TP2_PREFILL_TMA_ROWS` | `768` | value | Two nodes: rows of the smallest prefill chunk that uses these kernels, `129` to `4096`. With `768` instead of `4096` the first token of prompts of 1K to 3K tokens came about 1% earlier. One node: default `4096`, `768` changed the first token by only 0.1% there. Same output |
+| `DS41_TP2_WAVE_RESET` | `0` | opt-in | One and two nodes, with `DS41_TP2_PREFILL_TMA`: a kernel that runs anyway clears the counters of an expert wave, not a call of its own. Same output bits |
 | `DS41_TP2_PREFILL_LAYER_MAJOR` | `0` | opt-in | Two nodes: runs two 16K chunks of a prompt together through the encoder layers, so that both share one NVMe read. Needs `DS41_ENC_CQSP64=1`. Off because it slowed down prompts that use few experts. Same output bits |
 | `DS41_TP1_LAYER_MAJOR` | `1` | on | One node, NVMe expert offload: several chunks of a long cold prompt go through layers 0 to 19 together and share one read of the cold experts per layer. Each chunk keeps its rows and kernels, so the output has the same bits; `0` = chunk by chunk. [More](#ds41_tp1_layer_major) |
 | `DS41_TP2_LAYER_MAJOR` | `0` | opt-in | Two nodes: the same as `DS41_TP1_LAYER_MAJOR`, with the rows of every chunk split between the two Sparks as before. Both borrow the same slots. Needs `DS41_ENC_CQSP64=1`. Same output bits. Leave it off with the prefill stream (`DS41_PREFILL_STREAM=1`): the GPU no longer waits for the drive there, and natural text of 29K to 159K tokens got 1 to 7 % slower. Prompts that `DS41_PREFILL_EVEN_ROWS` cuts evenly form no group |

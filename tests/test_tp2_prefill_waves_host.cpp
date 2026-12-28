@@ -667,6 +667,37 @@ void test_wiring() {
     const std::string pair  = read_text("src/runtime/28b_prefill_paired_32k.cuh");
     const std::string init  = read_text("src/runtime/22_init_lifecycle.cuh");
     const auto has = [](const std::string& s, const char* what) { return s.find(what) != std::string::npos; };
+    unsetenv("DS41_TP2_WAVE_RESET");
+    CHECK(!tma::env_wave_reset());
+    setenv("DS41_TP2_WAVE_RESET", "1", 1);
+    CHECK(tma::env_wave_reset());
+    unsetenv("DS41_TP2_WAVE_RESET");
+    const auto valid_reset = [&](const std::string& code) {
+        return has(code, "const bool reset = scalar || !comm_.tp2_wave_reset;") &&
+               has(code, "reset && !check_cuda(cudaMemsetAsync(ctrs, 0, 4u * sizeof(uint32_t), stream_)") &&
+               has(code, "d_moe_num_tiles_, reset ? nullptr : ctrs);") && has(code, "w.w2_ctr      = ctrs;");
+    };
+    CHECK(valid_reset(waves));
+    const auto inject = [&](const std::string& from, const char* to) {
+        auto bad = waves;
+        bad.replace(bad.find(from, bad.find("const bool reset =")), from.size(), to);
+        CHECK(!valid_reset(bad));
+    };
+    inject("scalar || ", "");
+    // The early launch of DS41_PREFILL_EARLY_W13 runs no tile splitter, so it has to be a scalar one, which clears by itself.
+    CHECK(has(waves, "(tp2_wave_tma_ok(c) ? any_tma : any_scalar) = true;"));
+    CHECK(has(waves, "if (tp2_early_w13_chunk_ && forward_is_prefill_ && n_chunks == 1 && !bind_csr && !any_tma && !one_w2 &&"));
+    CHECK(has(waves, "const bool scalar = !c.joined && !tp2_wave_tma_ok(c);"));
+    inject("reset ? nullptr : ctrs", "nullptr");
+    const auto splitter = read_text("src/runtime/12_moe_router_csr.cuh");
+    const auto split = splitter.find("void rt_moe_split_sparse_dense_w1w3_kernel(");
+    CHECK(splitter.find("work_ctr_to_zero[0] = 0u;", split) < splitter.find("const int n_act", split));
+    const auto kernels = read_text("include/ds41_tp2_prefill_tma.cuh");
+    const auto w13 = kernels.find("inline cudaError_t launch_tp2_wave_w1w3(");
+    CHECK(w13 != std::string::npos && kernels.find("w2_ctr", w13) == std::string::npos);
+    CHECK(has(read_text("include/ds41_prefill_w2_l2reuse.cuh"), "atomicAdd(work_ctr, 1u)"));
+    CHECK(has(read_text("src/runtime/26d_tp2_idle_load.cuh"), "cudaMemsetAsync(ctrs + 1, 0,"));
+    CHECK(has(read_text("include/ds41_tp2_split_moe.cuh"), "cudaMemsetAsync(d_pool_used, 0, sizeof(uint32_t), stream)"));
     CHECK(has(waves, "fill_wave_table(") && has(waves, "launch_tp2_prefill_wave_tma("));
     // The table of a sweep holds the maps of the kernel that reads it, and the memory plan counts them.
     CHECK(has(waves, "tp2_pf_pipe_ ? tp2_pf_pipe_maps_ : tp2_pf_slot_maps_") && has(waves, "w.pipe        = tp2_pf_pipe_;"));
