@@ -2095,6 +2095,7 @@ struct SubmitJob {
     queued_at: Option<Instant>,
     /// When the request came. `None` = never in the waiting list.
     arrived: Option<Instant>,
+    client: waitlist::Client,
 }
 
 type PromptLogprobsResult = Result<ffi::PromptLogprobsOutput, GenerationError>;
@@ -2597,8 +2598,8 @@ impl EngineDriver {
         let faulted_bg = Arc::clone(&faulted);
         let pace = pace::Hub::from_env();
         let ledger = pace::Ledger::new(Arc::clone(&pace));
-        let waitlist = Arc::new(waitlist::Shared::default());
-        let waiting = waitlist::WaitList::new(limits, Arc::clone(&waitlist));
+        let waiting = waitlist::WaitList::new(limits);
+        let waitlist = waiting.shared();
         let handle = std::thread::Builder::new()
             .name("ds41-engine-driver".to_string())
             .spawn(move || {
@@ -2901,6 +2902,7 @@ impl EngineDriver {
             reserve: Arc::clone(&reserve),
             queued_at: self.profile.then(Instant::now),
             arrived,
+            client: waitlist::client(),
         };
         {
             let queue = &self.inbox;
@@ -3191,6 +3193,7 @@ fn driver_loop(
     let mut last_metrics_refresh = Instant::now();
     let encodes = RefCell::new(vision::EncodeQueue::default());
     let waiting = RefCell::new(waiting);
+    let mut room = false; // a place got free since the waiting list was last served
     // Split terminal fault publication from potentially blocking native cleanup so `/health`
     // immediately returns HTTP 503 AND every current, queued, active, and future request
     // receives its error reply BEFORE `engine.cancel()` / `engine.abort_all()` / `metrics()`!
@@ -3550,13 +3553,13 @@ fn driver_loop(
         }
         let mut submit_terminal_cleanup: Option<(Vec<u64>, Vec<u64>)> = None;
         // Those in the waiting list go first, but not before a scoring that waits for the engine to drain.
-        if !waiting.borrow().is_empty() {
-            waiting.borrow_mut().sweep(Instant::now());
-        }
-        let mut serve_list = !scoring_waiting_for_drain;
+        waiting.borrow_mut().sweep();
         loop {
-            serve_list = serve_list && !waiting.borrow().is_empty() && waiting.borrow().place_free(&engine);
-            let waited = if serve_list { waiting.borrow_mut().pop() } else { None };
+            let serve_list = room && !scoring_waiting_for_drain && !waiting.borrow().is_empty();
+            if serve_list {
+                room = waiting.borrow().place_free(&engine.metrics());
+            }
+            let waited = if serve_list && room { waiting.borrow_mut().pop() } else { None };
             let from_list = waited.is_some();
             let Some(mut job) = waited.or_else(|| pending_submits.pop_front()) else { break };
             if !from_list {
@@ -3590,9 +3593,9 @@ fn driver_loop(
                 job.grammar.as_ref(),
             );
             // The engine also says this for a request that does not fit into the memory; that one does not wait.
-            if rc == ffi::DS41_ERR_ADMISSION && waiting.borrow().may_hold(&job) && !waiting.borrow().place_free(&engine) {
+            if rc == ffi::DS41_ERR_ADMISSION && waiting.borrow().may_hold(&job) && !waiting.borrow().place_free(&engine.metrics()) {
                 waiting.borrow_mut().push(job);
-                serve_list = false;
+                room = false;
                 continue;
             }
             let mut prefix = None;
@@ -3622,9 +3625,6 @@ fn driver_loop(
                 trace = timing.map(|(queued, start)| C1Trace::new(req_id, queued, start));
                 active_senders.insert(req_id, job.tok_tx);
                 slot_membership_changed = true;
-                if from_list {
-                    waiting.borrow().started();
-                }
                 prefix = engine
                     .prefix_info(req_id)
                     .or_else(|| ex_cached.map(|c| synthesize_prefix_info(job.prompt_ids.len(), c)));
@@ -3724,6 +3724,7 @@ fn driver_loop(
                 if need_metrics {
                     let m = cached_metrics.refresh(&engine);
                     last_metrics_refresh = Instant::now();
+                    room = waiting.borrow().place_free(&m);
                     if m.active_slots == 0 {
                         draining_cancels.clear();
                     }
@@ -8930,6 +8931,20 @@ fn peer_closed(stream: &TcpStream) -> bool {
     stream.set_nonblocking(false).is_err() || closed
 }
 
+/// The same for a second handle of the socket, whose own thread may look at the same time: it changes no setting.
+fn peer_closed_shared(stream: &TcpStream) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        posix_shutdown::poll_readable(stream.as_raw_fd(), 0) && match stream.peek(&mut [0]) {
+            Ok(n) => n == 0,
+            Err(e) => !matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted),
+        }
+    }
+    #[cfg(not(unix))]
+    false
+}
+
 fn think_ids_match_engine(tokenizer: &tokenizer1214::BpeTokenizer1214) -> bool {
     let (start, end) = THINK_TOKEN_IDS;
     tokenizer.special_token_id(encoding1214::THINK_START) == Some(start)
@@ -9192,6 +9207,9 @@ fn main() {
             match read_full_http_request_tcp(&mut s, &mut head) {
                 Ok(req) => {
                     let disconnected = || peer_closed(&s);
+                    if drv.waitlist.on {
+                        waitlist::set_client(waitlist::Client { bytes: req.len(), socket: s.try_clone().ok() });
+                    }
                     let mut writer = &s;
                     serve_owned_http_request(&drv, &tok, allow_remote_bind, req, &mut writer, &disconnected);
                 }
@@ -12828,6 +12846,48 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     }
 
     #[test]
+    fn waitlist_a_closed_connection_never_starts() {
+        let (engine, driver, running) = full_house(1, |_| ());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (path, body) = WAITING_BODIES[0];
+        std::thread::scope(|s| {
+            let clients: Vec<_> = (1..=4u64).map(|n| {
+                let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+                let (mut server, _) = listener.accept().unwrap();
+                client.write_all(http_post(path, body).as_bytes()).unwrap();
+                let driver = &driver;
+                s.spawn(move || { // like the thread of a connection
+                    let req = read_full_http_request_tcp(&mut server, &mut false).unwrap();
+                    waitlist::set_client(waitlist::Client { bytes: req.len(), socket: server.try_clone().ok() });
+                    serve_owned_http_request(driver, default_fallback_tokenizer(), false, req, &mut &server, &|| peer_closed(&server));
+                });
+                wait_for("it waits", || waitlist_metric(driver, "requests") == n);
+                client
+            }).collect();
+            // Three hang up, and in the same moment the place gets free.
+            let mut stays = None;
+            for (i, client) in clients.into_iter().enumerate() {
+                if i == 2 { stays = Some(client) } else { drop(client) }
+            }
+            engine.mock_steps(u32::MAX);
+            let mut answer = String::new();
+            stays.unwrap().read_to_string(&mut answer).unwrap();
+            assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+        });
+        assert_eq!(read_all(&running[0]).unwrap(), 40);
+        wait_for("all are gone", || waitlist_metric(&driver, "requests") == 0);
+        assert_eq!(["started", "left"].map(|o| waitlist_metric(&driver, &format!("total{{outcome=\"{o}\"}}"))), [1, 3]);
+        assert_eq!(engine.metrics().emitted_tokens_total, 43, "somebody else ran, too");
+    }
+
+    #[test]
+    fn waitlist_off_leaves_the_metrics_as_they_were() {
+        let (_engine, driver, _running) = full_house(1, |l| l.requests = 0);
+        let all = handle_http_with_driver(&driver, default_fallback_tokenizer(), "GET /metrics HTTP/1.1\r\n\r\n");
+        assert!(all.starts_with("HTTP/1.1 200 ") && !all.contains("waitlist"), "{all}");
+    }
+
+    #[test]
     fn waitlist_an_engine_fault_answers_everybody() {
         let (engine, driver, _running) = full_house(2, |_| ());
         std::thread::scope(|s| {
@@ -12880,8 +12940,8 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
                 let all: Vec<_> = (1..=100)
                     .map(|id| { let d = &driver; s.spawn(move || ask(d, id, 3, &|| false).and_then(|rx| read_all(&rx))) })
                     .collect();
-                wait_for("all wait", || waitlist_metric(&driver, "requests") == length as u64);
                 if length > 0 {
+                    wait_for("all wait", || waitlist_metric(&driver, "requests") == length as u64);
                     engine.mock_steps(u32::MAX);
                 }
                 let ends: Vec<_> = all.into_iter().map(|t| t.join().unwrap()).collect();
@@ -15981,6 +16041,7 @@ sys.stdout.buffer.write(out.tobytes())
                 reserve: Arc::default(),
                 queued_at: None,
                 arrived: None,
+                client: Default::default(),
             });
             driver.inbox.pending.store(true, Ordering::Release);
             driver.inbox.wake.notify_one();

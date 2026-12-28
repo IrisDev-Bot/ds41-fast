@@ -413,9 +413,10 @@ pub struct PreparedImage {
 }
 
 impl PreparedImage {
-    /// Bytes that only this request holds. Cached rows belong to the cache.
+    /// Bytes that stay in memory for this request: pixels, file and rows. The cache can let go of its rows meanwhile, so they count.
     pub fn held_bytes(&self) -> usize {
-        std::mem::size_of_val(self.patches_f32.as_slice()) + self.raw.bytes.len()
+        let rows = [self.features.as_deref(), self.features_out.as_ref()].into_iter().flatten().map(|f| f.bytes() as usize);
+        std::mem::size_of_val(self.patches_f32.as_slice()) + self.raw.bytes.len() + rows.sum::<usize>()
     }
 
     fn grid(&self) -> Grid {

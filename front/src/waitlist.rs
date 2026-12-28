@@ -4,7 +4,9 @@
 //! Nothing is sent to the client before the engine has taken the request, so a refusal after the wait is still a plain 503 or 529.
 
 use crate::{env_u32, ffi, max_http_connections, SubmitJob, SubmitReply};
+use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -41,9 +43,45 @@ impl Limits {
     }
 }
 
+/// How often the list looks for clients that left and requests that waited too long. In between only a free place counts.
+const SWEEP: Duration = Duration::from_millis(250);
+
+/// What the list has to know about the HTTP request behind a job.
+#[derive(Default)]
+pub struct Client {
+    /// Its size: the thread that waits still has parts of it, for example the stop strings.
+    pub bytes: usize,
+    pub socket: Option<TcpStream>,
+}
+
+impl Client {
+    fn has_left(&self) -> bool {
+        self.socket.as_ref().is_some_and(crate::peer_closed_shared)
+    }
+}
+
+thread_local! {
+    /// Each HTTP thread serves one request.
+    static CLIENT: RefCell<Client> = RefCell::default();
+}
+
+pub fn set_client(client: Client) {
+    CLIENT.with(|c| *c.borrow_mut() = client);
+}
+
+/// For a job of this thread. A picture can make several jobs of one request, so the thread keeps its own.
+pub fn client() -> Client {
+    CLIENT.with(|c| {
+        let c = c.borrow();
+        Client { bytes: c.bytes, socket: c.socket.as_ref().and_then(|s| s.try_clone().ok()) }
+    })
+}
+
 /// What the HTTP threads see of the list.
 #[derive(Default)]
 pub struct Shared {
+    /// There is a list at all.
+    pub on: bool,
     /// The server stops: nobody waits any more.
     pub closed: AtomicBool,
     requests: AtomicU64,
@@ -56,6 +94,9 @@ pub struct Shared {
 
 impl Shared {
     pub fn prometheus(&self) -> String {
+        if !self.on {
+            return String::new();
+        }
         let n = |v: &AtomicU64| v.load(Ordering::Relaxed);
         format!(
             "# TYPE ds41_waitlist_requests gauge\nds41_waitlist_requests {}\n\
@@ -74,12 +115,18 @@ pub struct WaitList {
     limits: Limits,
     jobs: VecDeque<SubmitJob>, // by arrival
     bytes: usize,
+    next_sweep: Instant,
     shared: Arc<Shared>,
 }
 
 impl WaitList {
-    pub fn new(limits: Limits, shared: Arc<Shared>) -> Self {
-        Self { limits, jobs: VecDeque::new(), bytes: 0, shared }
+    pub fn new(limits: Limits) -> Self {
+        let shared = Arc::new(Shared { on: limits.requests > 0, ..Shared::default() });
+        Self { limits, jobs: VecDeque::new(), bytes: 0, next_sweep: Instant::now(), shared }
+    }
+
+    pub fn shared(&self) -> Arc<Shared> {
+        Arc::clone(&self.shared)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -87,8 +134,8 @@ impl WaitList {
     }
 
     /// Whether a running place is free. Internal requests of the engine count, so only the engine knows.
-    pub fn place_free(&self, engine: &ffi::LoadedEngine) -> bool {
-        engine.metrics().active_slots < self.limits.running
+    pub fn place_free(&self, engine: &ffi::Ds41Metrics) -> bool {
+        engine.active_slots < self.limits.running
     }
 
     /// Whether this request can start at all once a place is free. If not, the engine says at once why.
@@ -100,59 +147,74 @@ impl WaitList {
     }
 
     /// Takes a request in, by arrival: one with a picture comes back here if the engine had to ask for its pixels.
-    /// If that is too much, those who came last are refused.
+    /// One for which there is no room is refused, also if it was here before.
     pub fn push(&mut self, job: SubmitJob) {
-        self.bytes += bytes(&job);
+        let bytes = bytes(&job);
+        if self.jobs.len() >= self.limits.requests || bytes > self.limits.bytes - self.bytes {
+            self.shared.full.fetch_add(1, Ordering::Relaxed);
+            refuse(job);
+            return;
+        }
+        self.bytes += bytes;
         let at = self.jobs.partition_point(|j| j.arrived <= job.arrived);
         self.jobs.insert(at, job);
-        while self.jobs.len() > self.limits.requests || self.bytes > self.limits.bytes {
-            let Some(last) = self.remove(self.jobs.len() - 1) else { break };
-            self.shared.full.fetch_add(1, Ordering::Relaxed);
-            refuse(last);
-        }
         self.publish();
     }
 
+    /// The next one that may start now. Those before it that may not any more are answered.
     pub fn pop(&mut self) -> Option<SubmitJob> {
-        let job = self.remove(0);
-        self.publish();
-        job
-    }
-
-    /// Counts a request that got its place after waiting.
-    pub fn started(&self) {
-        self.shared.started.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Drops those whose client has left and refuses those that waited too long, or all if the server stops.
-    pub fn sweep(&mut self, now: Instant) {
-        let closed = self.shared.closed.load(Ordering::Acquire);
-        let mut i = 0;
-        while let Some(job) = self.jobs.get(i) {
-            let left = job.cancelled.load(Ordering::SeqCst);
-            let expired = job.arrived.is_some_and(|t| now.saturating_duration_since(t) >= self.limits.wait);
-            if !(left || expired || closed) {
-                i += 1;
-                continue;
-            }
-            let Some(job) = self.remove(i) else { break };
-            if left {
-                self.shared.left.fetch_add(1, Ordering::Relaxed);
-            } else {
-                self.shared.expired.fetch_add(u64::from(!closed), Ordering::Relaxed);
-                refuse(job);
+        while !self.jobs.is_empty() {
+            let job = self.remove(0)?;
+            let left = job.cancelled.load(Ordering::SeqCst) || job.client.has_left();
+            if let Some(job) = self.keep(job, left, Instant::now()) {
+                self.shared.started.fetch_add(1, Ordering::Relaxed);
+                self.publish();
+                return Some(job);
             }
         }
         self.publish();
+        None
+    }
+
+    /// Four times a second: drops those whose client has left and refuses those that waited too long, or all if the server stops.
+    pub fn sweep(&mut self) {
+        let now = Instant::now();
+        if self.jobs.is_empty() || now < self.next_sweep {
+            return;
+        }
+        self.next_sweep = now + SWEEP;
+        for job in std::mem::take(&mut self.jobs) {
+            let left = job.cancelled.load(Ordering::SeqCst); // its own thread looks at the connection
+            self.bytes -= bytes(&job);
+            if let Some(job) = self.keep(job, left, now) {
+                self.bytes += bytes(&job);
+                self.jobs.push_back(job);
+            }
+        }
+        self.publish();
+    }
+
+    /// Gives the job back if it may still start. Otherwise it is counted and answered.
+    fn keep(&self, job: SubmitJob, left: bool, now: Instant) -> Option<SubmitJob> {
+        let closed = self.shared.closed.load(Ordering::Acquire);
+        if left {
+            self.shared.left.fetch_add(1, Ordering::Relaxed);
+            fail(job, ffi::DS41_ERR_CANCELLED);
+        } else if closed {
+            refuse(job);
+        } else if job.arrived.is_some_and(|t| now.saturating_duration_since(t) >= self.limits.wait) {
+            self.shared.expired.fetch_add(1, Ordering::Relaxed);
+            refuse(job);
+        } else {
+            return Some(job);
+        }
+        None
     }
 
     /// Answers everybody with an error of the engine.
     pub fn fail_all(&mut self, rc: i32) {
         self.bytes = 0;
-        for mut job in self.jobs.drain(..) {
-            let reply = SubmitReply::failed(rc, &mut job);
-            let _ = job.reply_rc.send(reply);
-        }
+        self.jobs.drain(..).for_each(|job| fail(job, rc));
         self.publish();
     }
 
@@ -176,14 +238,18 @@ impl Drop for WaitList {
     }
 }
 
-/// The same answer as without a list: all places are taken.
-fn refuse(mut job: SubmitJob) {
-    let reply = SubmitReply::failed(ffi::DS41_ERR_ADMISSION, &mut job);
+fn fail(mut job: SubmitJob, rc: i32) {
+    let reply = SubmitReply::failed(rc, &mut job);
     let _ = job.reply_rc.send(reply);
 }
 
+/// The same answer as without a list: all places are taken.
+fn refuse(job: SubmitJob) {
+    fail(job, ffi::DS41_ERR_ADMISSION);
+}
+
 fn bytes(job: &SubmitJob) -> usize {
-    std::mem::size_of_val(job.prompt_ids.as_slice()) + job.images.iter().map(|i| i.held_bytes()).sum::<usize>()
+    job.client.bytes + std::mem::size_of_val(job.prompt_ids.as_slice()) + job.images.iter().map(|i| i.held_bytes()).sum::<usize>()
 }
 
 #[cfg(test)]
@@ -199,32 +265,91 @@ mod tests {
         let job = SubmitJob {
             params, prompt_ids: vec![0; tokens], images: Vec::new(), opts: Default::default(), grammar: None,
             cancelled: Arc::default(), reply_rc, tok_tx: sync_channel(1).0, reserve: Arc::default(), queued_at: None,
-            arrived: Some(arrived),
+            arrived: Some(arrived), client: Client::default(),
         };
         (job, reply)
     }
 
+    fn list(requests: usize, bytes: usize, wait: Duration) -> WaitList {
+        WaitList::new(Limits { requests, bytes, wait, running: 1, tokens: 1000 })
+    }
+
+    const MINUTE: Duration = Duration::from_secs(60);
+
     #[test]
-    fn the_last_to_come_are_refused_and_a_returning_request_keeps_its_turn() {
-        let limits = Limits { requests: 3, bytes: 400, wait: Duration::from_secs(60), running: 1, tokens: 1000 };
-        let mut list = WaitList::new(limits, Arc::default());
-        let t = |s| Instant::now() + Duration::from_secs(s);
-        let (first, second, third) = (t(1), t(2), t(3));
-        let (a, _a) = job(40, second);
-        let (b, b_reply) = job(40, third);
-        let (big, big_reply) = job(30, t(4));
+    fn a_returning_request_keeps_its_turn_but_never_pushes_others_out() {
+        let mut list = list(3, 400, MINUTE);
+        let t = Instant::now();
+        let after = |ms| t + Duration::from_millis(ms);
+        let (a, _a) = job(40, after(2));
+        let (b, b_reply) = job(10, after(3));
         list.push(a);
         list.push(b);
-        list.push(big); // 440 bytes
-        assert_eq!(big_reply.try_recv().unwrap().rc, ffi::DS41_ERR_ADMISSION);
-        assert!(b_reply.try_recv().is_err());
-        let (back, _back) = job(40, first); // asked for its pixels, so it is here for the second time
+        // It was here first, and now its pixels are too much for what is left, or for the whole list.
+        for tokens in [51, 101] {
+            let (back, reply) = job(tokens, after(1));
+            list.push(back);
+            assert_eq!(reply.try_recv().unwrap().rc, ffi::DS41_ERR_ADMISSION);
+        }
+        let (back, _back) = job(50, after(1));
         list.push(back);
-        assert_eq!(b_reply.try_recv().unwrap().prompt_ids.len(), 40);
-        assert_eq!(list.bytes, 320);
-        assert_eq!(list.pop().unwrap().arrived, Some(first));
-        assert_eq!(list.pop().unwrap().arrived, Some(second));
+        assert_eq!((list.jobs.len(), list.bytes), (3, 400));
+        let (more, more_reply) = job(0, after(4));
+        list.push(more);
+        assert_eq!(more_reply.try_recv().unwrap().rc, ffi::DS41_ERR_ADMISSION);
+        assert!(b_reply.try_recv().is_err());
+        for ms in 1..=3 {
+            assert_eq!(list.pop().unwrap().arrived, Some(after(ms)));
+        }
         assert!(list.is_empty() && list.bytes == 0);
+    }
+
+    #[test]
+    fn the_whole_request_counts() {
+        let mut list = list(3, 1000, MINUTE);
+        let (mut long_stop, reply) = job(1, Instant::now());
+        long_stop.client.bytes = 997;
+        list.push(long_stop);
+        assert_eq!(reply.try_recv().unwrap().rc, ffi::DS41_ERR_ADMISSION);
+    }
+
+    #[test]
+    fn nobody_starts_after_hanging_up_or_after_the_time_or_the_stop() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let connect = || {
+            let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            (client, listener.accept().unwrap().0)
+        };
+        let mut list = list(9, 1000, MINUTE);
+        let now = Instant::now();
+        let ((leaves, left), (stays, stayed)) = (connect(), connect());
+        let (mut a, a_reply) = job(1, now);
+        let (mut b, b_reply) = job(1, now);
+        a.client.socket = Some(left);
+        b.client.socket = Some(stayed);
+        list.push(a);
+        list.push(b);
+        // Nobody has looked at the connection since the client closed it.
+        drop(leaves);
+        while !list.jobs[0].client.has_left() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let next = list.pop().unwrap();
+        assert!(next.client.socket.is_some() && list.is_empty());
+        assert_eq!(a_reply.try_recv().unwrap().rc, ffi::DS41_ERR_CANCELLED);
+        list.push(next);
+        // Its time is over between two looks at the list.
+        list.jobs[0].arrived = now.checked_sub(MINUTE);
+        assert!(list.pop().is_none());
+        assert_eq!(b_reply.try_recv().unwrap().rc, ffi::DS41_ERR_ADMISSION);
+        let (c, c_reply) = job(1, now);
+        list.push(c);
+        list.shared.closed.store(true, Ordering::Release);
+        assert!(list.pop().is_none());
+        assert_eq!(c_reply.try_recv().unwrap().rc, ffi::DS41_ERR_ADMISSION);
+        let count = |v: &AtomicU64| v.load(Ordering::Relaxed);
+        assert_eq!([&list.shared.started, &list.shared.left, &list.shared.expired].map(count), [1, 1, 1]);
+        drop(stays);
     }
 
     #[test]
