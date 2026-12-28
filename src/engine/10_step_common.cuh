@@ -2455,18 +2455,26 @@ struct KvVmmRing {
     void set_wait_ms(int64_t ms) noexcept { engine->cluster.set_host_wait_ms(ms); }
 };
 
-// Every rank has a command that always goes over TCP: a picture, the forward behind it, a shared encode or the log
+// Every rank has a command that may go over TCP: a picture, the forward behind it, a shared encode or the log
 // probabilities of a prompt. On a Wi-Fi network TCP can stop for seconds, while the ring gives up after 5 s. So all ranks
 // meet here, over the cables, before anything waits on the ring. `tcp_picture`: rank 0
 // sends the picture itself over TCP, to one worker after another, and the first one waits here for the others.
+// A rank that comes after the limit still finds the votes of the others and goes on alone, one ring operation ahead.
 inline bool late_command_vote_locked(ds41_engine_t* engine, bool tcp_picture = false) noexcept {
     if (!engine->cluster.is_active()) return true;
     bool all = false;
+    const auto t0 = std::chrono::steady_clock::now();
     engine->cluster.set_host_wait_ms(tcp_picture ? ds41::vision_roce::kVisionLegacyStagedForwardDeadlineMs
                                                  : ds41::vision_roce::kVisionStagedForwardDeadlineMs);
     const bool ok = engine->tp4_runtime.vote_all_ranks(true, &all, /*work_queued=*/true) && all;
     engine->cluster.set_host_wait_ms(0);
-    if (!ok) std::fprintf(stderr, "[ds41_engine] rank=%u: not every rank has the command of rank 0\n", engine->cfg.rank);
+    if (!ok) {
+        std::fprintf(stderr, "[ds41_engine] rank=%u: not every rank has the command of rank 0 (waited %lld ms)\n", engine->cfg.rank,
+                     static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::steady_clock::now() - t0).count()));
+    } else if (engine->cfg.rank == 0) {
+        engine->cluster.note_collective_sync(); // all have read it, so the next command need not ask over TCP
+    }
     return ok;
 }
 

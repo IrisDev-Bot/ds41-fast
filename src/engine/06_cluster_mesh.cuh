@@ -2470,6 +2470,20 @@ public:
         return true;
     }
 
+    // An RDMA message would first ask every worker over TCP whether it has read the earlier commands.
+    bool rdma_ctrl_would_wait() const noexcept {
+        return tcp_barrier_needed_ || unacked_rdma_ctrl_ >= ds41::ctrl::kRdmaCtrlCreditWindow;
+    }
+
+    // The command in tx_cmd_buf_: a picture, the forward behind it, a shared encode or the log probabilities of a prompt.
+    // All ranks vote behind it for a limited time, and DS41_PEERS may be a Wi-Fi network. So it takes the cables like every
+    // other command, and TCP only without an RDMA control channel or if it would have to wait there.
+    bool broadcast_late_ctrl_packet(int64_t tcp_limit_ms) {
+        const auto tx_dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(tcp_limit_ms);
+        return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(), /*force_tcp=*/rdma_ctrl_would_wait(), &tx_dl,
+                                     /*allow_burst=*/true);
+    }
+
     // One message in one control slot to every worker. Returns once all sends have completed, so `msg` can be
     // reused. `cmd` is the command it belongs to, for the log: `msg` itself or, in a burst, the whole command.
     bool send_rdma_ctrl_message(
@@ -2709,9 +2723,8 @@ public:
                        (paired_32k ? sizeof(WirePaired32k) : 0u) +
                        (cold_shield ? sizeof(*cold_shield) : 0u) +
                        (layer_major ? sizeof(*layer_major) : 0u);
-        // Vision-bearing forwards MUST travel over the exact same TCP FIFO as
-        // CMD_VISION_CHUNK so RDMA ctrl can NEVER overtake staged state!
-        const bool force_tcp = has_vis_seq;
+        // Behind a picture that went over TCP and that no vote has confirmed yet, this command takes TCP, too.
+        const bool force_tcp = has_vis_seq && rdma_ctrl_would_wait();
         ds41::prefill_run::TxPlan run{};
         if (pair_run) {
             const bool rdma = rdma_ctrl_state() == ds41::ctrl::RdmaCtrlState::ActiveHealthy;
@@ -2812,11 +2825,8 @@ public:
             p += sizeof(*layer_major);
         }
 
-        if (force_tcp) {
-            const auto tx_dl = std::chrono::steady_clock::now() +
-                std::chrono::milliseconds(has_vis_seq ? int64_t{ds41::vision_roce::kVisionStagedForwardDeadlineMs}
-                                                      : ds41::kv_vmm::kDefaultTxTimeoutMs);
-            if (!broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(), /*force_tcp=*/true, &tx_dl)) return false;
+        if (has_vis_seq) {
+            if (!broadcast_late_ctrl_packet(ds41::vision_roce::kVisionStagedForwardDeadlineMs)) return false;
         } else if (!broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(), /*force_tcp=*/false,
                                           /*deadline=*/nullptr, /*allow_burst=*/true)) {
             return false;
@@ -3289,9 +3299,7 @@ public:
         tx_cmd_buf_.resize(sizeof(hdr) + payload_bytes);
         std::memcpy(tx_cmd_buf_.data(), &hdr, sizeof(hdr));
         std::memcpy(tx_cmd_buf_.data() + sizeof(hdr), target_ids, payload_bytes);
-        const auto tx_dl = std::chrono::steady_clock::now() +
-            std::chrono::milliseconds(ds41::kv_vmm::kDefaultTxTimeoutMs);
-        return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(), /*force_tcp=*/true, &tx_dl);
+        return broadcast_late_ctrl_packet(ds41::kv_vmm::kDefaultTxTimeoutMs);
     }
 
     bool broadcast_block_verify(
@@ -3412,9 +3420,7 @@ public:
         std::memcpy(p, &ehdr, sizeof(ehdr));
         p += sizeof(ehdr);
         std::memcpy(p, &whdr, sizeof(whdr));
-        const auto tx_dl = std::chrono::steady_clock::now() +
-            std::chrono::milliseconds(ds41::vision_roce::kVisionStagedForwardDeadlineMs);
-        return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(), /*force_tcp=*/true, &tx_dl);
+        return broadcast_late_ctrl_packet(ds41::vision_roce::kVisionStagedForwardDeadlineMs);
     }
 
     // DS41_VISION_DP: announce the image batch to all workers, then send each worker the BF16 patches of its own
@@ -3576,8 +3582,8 @@ public:
     }
 
     // WH-10: Control-plane metadata + positions packet for RoCE-backed CMD_VISION_CHUNK.
-    // Preserves strict TCP FIFO ordering ahead of CMD_FORWARD while moving the BF16 payload
-    // onto the registered Direct-MR RoCE ring!
+    // The BF16 payload goes over the registered Direct-MR RoCE ring, this command ahead of it over the RDMA
+    // control channel (broadcast_late_ctrl_packet). The CMD_FORWARD behind it never overtakes it.
     bool broadcast_vision_chunk_roce_meta(
         const uint32_t* positions,
         uint32_t num_rows,
@@ -3604,9 +3610,7 @@ public:
         std::memcpy(p, &whdr, sizeof(whdr));
         p += sizeof(whdr);
         std::memcpy(p, positions, pos_bytes);
-        const auto tx_dl = std::chrono::steady_clock::now() +
-            std::chrono::milliseconds(ds41::vision_roce::kVisionStagedForwardDeadlineMs);
-        return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(), /*force_tcp=*/true, &tx_dl);
+        return broadcast_late_ctrl_packet(ds41::vision_roce::kVisionStagedForwardDeadlineMs);
     }
 
 #if defined(DS41_RING_HAS_BCAST_ROOT0_BYTES)
