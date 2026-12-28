@@ -17,6 +17,12 @@
 // write through it. The helpers below run in every selector, between selection and output: an
 // invalid row gets distinct, in-range expert IDs and weight 0, so every consumer of the CSR keeps
 // its invariants. Valid rows are untouched.
+//
+// Rows from the ring. After a ring fault the receive buffer keeps whatever it held before. The second
+// expert step adds the six parts of a row in the order of their slots, and each part waits for the one
+// before it, so a row with a missing or repeated expert would never end. ring_row_* look at the six
+// numbers when they come out of the buffer: a row that no router can have written gets experts of its
+// own and weight 0 (rt_moe_pack_csr_kernel leaves the weight). The pass ends, and the host then fails it with the ring's fault.
 #include "ds41_config.h"
 
 #if defined(__CUDACC__)
@@ -42,6 +48,61 @@ struct FaultSink {
 };
 
 #if defined(__CUDACC__)
+#define DS41_RING_ROW_HD __host__ __device__ __forceinline__
+#else
+#define DS41_RING_ROW_HD inline
+#endif
+
+// Every router writes its six experts in ascending order.
+DS41_RING_ROW_HD bool ring_row_ok(int32_t e0, int32_t e1, int32_t e2, int32_t e3, int32_t e4, int32_t e5) {
+    return e0 >= 0 && e0 < e1 && e1 < e2 && e2 < e3 && e3 < e4 && e4 < e5 && e5 < kNumRoutedExperts;
+}
+// The experts of a refused row: ascending, and other ones for the next rows, so that none gets them all.
+DS41_RING_ROW_HD int32_t ring_row_stand_in(int row, int slot) {
+    static_assert(kNumRoutedExperts == 64 * kTopK, "64 rows cover every expert once");
+    return (row & 63) * kTopK + slot;
+}
+// The tail of a packed row as it is on the wire: six experts, then six weights.
+DS41_RING_ROW_HD void ring_row_accept(uint32_t (&w)[12], int row) {
+    if (ring_row_ok(static_cast<int32_t>(w[0]), static_cast<int32_t>(w[1]), static_cast<int32_t>(w[2]),
+                    static_cast<int32_t>(w[3]), static_cast<int32_t>(w[4]), static_cast<int32_t>(w[5]))) return;
+    for (int s = 0; s < 6; ++s) {
+        w[s]     = static_cast<uint32_t>(ring_row_stand_in(row, s));
+        w[6 + s] = 0u;
+    }
+}
+
+#if defined(__CUDACC__)
+// Expert `slot` of row `row`. `ids` are its six experts in the packed row, 16-byte aligned: 24 bytes of one sector.
+__device__ __forceinline__ int32_t ring_row_expert(const int32_t* ids, int row, int slot, bool& ok) {
+    const uint4 a = __ldg(reinterpret_cast<const uint4*>(ids));
+    const uint2 b = __ldg(reinterpret_cast<const uint2*>(ids + 4));
+    const int32_t e[6] = {static_cast<int32_t>(a.x), static_cast<int32_t>(a.y), static_cast<int32_t>(a.z),
+                          static_cast<int32_t>(a.w), static_cast<int32_t>(b.x), static_cast<int32_t>(b.y)};
+    ok = ring_row_ok(e[0], e[1], e[2], e[3], e[4], e[5]);
+    return ok ? (slot < 3 ? (slot == 0 ? e[0] : slot == 1 ? e[1] : e[2]) : (slot == 3 ? e[3] : slot == 4 ? e[4] : e[5]))
+              : ring_row_stand_in(row, slot);
+}
+// Third `part` (0..2) of the 48-byte tail `tail` of a packed row, into the lists of the experts and weights.
+__device__ __forceinline__ void ring_row_unpack(const uint4* tail, int part, int row, int32_t* eids6, float* rw6) {
+    uint32_t w[12];
+    #pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        const uint4 v = tail[i];
+        w[4 * i] = v.x; w[4 * i + 1] = v.y; w[4 * i + 2] = v.z; w[4 * i + 3] = v.w;
+    }
+    ring_row_accept(w, row);
+    uint32_t* const ep = reinterpret_cast<uint32_t*>(eids6);
+    uint32_t* const rp = reinterpret_cast<uint32_t*>(rw6);
+    if (part == 0) {
+        ep[0] = w[0]; ep[1] = w[1]; ep[2] = w[2]; ep[3] = w[3];
+    } else if (part == 1) {
+        ep[4] = w[4]; ep[5] = w[5]; rp[0] = w[6]; rp[1] = w[7];
+    } else {
+        rp[2] = w[8]; rp[3] = w[9]; rp[4] = w[10]; rp[5] = w[11];
+    }
+}
+
 static __constant__ FaultSink* g_fault_sink = nullptr; // set once by the runtime; null = no report
 
 __device__ inline void report(int m) { if (FaultSink* const s = g_fault_sink) s->router_row = static_cast<uint32_t>(m) + 1u; }

@@ -1688,7 +1688,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             rt_moe_pack_csr_kernel<<<1, kNumRoutedExperts, 0, stream_>>>(
                 routed_eids, routed_rw, M,
                 d_active_exp_, d_expert_offs_, d_expert_rows_, d_pair_rw_, d_tok_to_pairs_, d_pair_slot_, num_active,
-                0, nullptr, nullptr, nullptr, d_moe_work_ctr_);
+                0, nullptr, nullptr, nullptr, d_moe_work_ctr_, nullptr, /*from_ring=*/true);
         }
         if (!check_cuda(cudaGetLastError(), "rank 2 router CSR", err_out)) return false;
     } else if (use_p20d_cosched_sh_router && csr_tile_m == 0) {

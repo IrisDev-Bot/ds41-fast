@@ -800,7 +800,8 @@ __global__ void rt_moe_pack_csr_kernel(
     int32_t* __restrict__ out_tile_moff,      // [2048] (nullable)
     int32_t* __restrict__ out_num_tiles,      // [1]    (nullable)
     uint32_t* __restrict__ out_work_ctr = nullptr, // optional [2] zeroed for dynamic W1W3/W2 work-stealing
-    const uint8_t* __restrict__ row_dead_mask = nullptr // Stage B W3: optional [M] Pre-L0 dead_rows_tau mask
+    const uint8_t* __restrict__ row_dead_mask = nullptr, // Stage B W3: optional [M] Pre-L0 dead_rows_tau mask
+    bool from_ring = false // `eids` is a receive buffer: check its rows (384 threads and M <= 128 only)
 ) {
     if (blockIdx.x != 0) return;
     const int tid = static_cast<int>(threadIdx.x);
@@ -825,7 +826,14 @@ __global__ void rt_moe_pack_csr_kernel(
 
         for (int i = tid; i < n_pairs; i += kNumRoutedExperts) {
             const bool dead = (row_dead_mask != nullptr && row_dead_mask[i / kTopK] != 0u);
-            const int e = dead ? -1 : eids[i];
+            int e = dead ? -1 : eids[i];
+            if (from_ring) {
+                const int row = i / kTopK;
+                const int32_t* const r = eids + row * kTopK;
+                if (!ds41::router_guard::ring_row_ok(r[0], r[1], r[2], r[3], r[4], r[5])) {
+                    e = ds41::router_guard::ring_row_stand_in(row, i - row * kTopK);
+                }
+            }
             sm_eids[i] = static_cast<int16_t>(e);
             if (dead) tok_to_pairs[i] = -1;
             if (e >= 0 && e < kNumRoutedExperts) atomicAdd(&sm_counts[e], 1);

@@ -541,7 +541,7 @@ $(BUILD)/test_prefill_dense_persist_host: tests/test_prefill_dense_persist_host.
 
 test-host: $(BUILD)/test_prefill_dense_persist_host
 
-$(BUILD)/test_prefill_mhc_host: tests/test_prefill_mhc_host.cpp include/ds41_prefill_mhc_direct_ag.cuh include/ds41_scratch_arena.hpp include/ds41_longctx_decode.hpp include/ds41_prefill_moe_tma.cuh include/ds41_prefill_tma.cuh include/ds41_tp_layout.hpp include/ds41_config.h | $(BUILD)
+$(BUILD)/test_prefill_mhc_host: tests/test_prefill_mhc_host.cpp include/ds41_prefill_mhc_direct_ag.cuh include/ds41_router_guard.cuh include/ds41_scratch_arena.hpp include/ds41_longctx_decode.hpp include/ds41_prefill_moe_tma.cuh include/ds41_prefill_tma.cuh include/ds41_tp_layout.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_prefill_mhc_host.cpp -o $@
 
 $(BUILD)/test_l2pf_router_host: tests/test_l2pf_router_host.cpp include/ds41_router_l2_prefetch.hpp include/ds41_cert_head_tc.hpp include/ds41_config.h | $(BUILD)

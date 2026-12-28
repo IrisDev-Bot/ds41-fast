@@ -13,6 +13,8 @@
 //   6. Prints hashes. Built with -DQUARANTINE_BASELINE against the tree without the change, they
 //      must match.
 //   The same for the routers that compute their scores: certified INT8, RIDES, fused GEMV, p17e.
+//   7. A receive buffer that a failed ring never filled: the unpack kernel and the packed CSR kernels of a long prompt
+//      agree, every row has six different experts, refused rows have weight 0, healthy rows keep their bits.
 // `bench` and `bench-gemv` only measure the changed kernels; compare with the baseline build.
 // `gemv` runs only the routers that compute their scores.
 #include "../src/ds41_tp4_runtime.cu"
@@ -283,6 +285,56 @@ void test_router(bool bench) {
     std::printf("clean router hash %016llx\nrouter fault checks passed: %d\n", static_cast<unsigned long long>(hash), checks);
 }
 
+#ifndef QUARANTINE_BASELINE
+void test_ring_rows() {
+    constexpr int M = kRMax, kRow = prefill_p21b::kMoeAgRowBytes, kIds = prefill_p21b::kMoeAgEidsOffset, kRw = prefill_p21b::kMoeAgRwOffset;
+    const int32_t bad[][6] = {{3, 17, 90, 201, 300, 384}, {3, 17, 90, 90, 300, 383}, {0, 0, 0, 0, 0, 0}, {-1, 17, 90, 201, 300, 383},
+                              {17, 3, 90, 201, 300, 383}, {0x3f800000, 0x3f800000, 0x40000000, 0x3f000000, 0x3e800000, 0x3f800000}};
+    Csr c;
+    Guarded<int32_t> blk_b{size_t(kP16aCsrBlocks) * E};
+    Guarded<uint8_t> fp8{size_t(M) * 5120}, sc{size_t(M) * 160};
+    for (const int step : {0, 1, 3, 7}) { // every `step`-th row is bad, 0 = none, 1 = all
+        std::vector<uint8_t> ag(size_t(M) * kRow, 0x11);
+        std::vector<int32_t> want(size_t(M) * 6);
+        std::vector<float> want_w(size_t(M) * 6);
+        for (int m = 0; m < M; ++m) for (int s = 0; s < 6; ++s) {
+            const bool is_bad = step != 0 && m % step == 0;
+            const int32_t e = is_bad ? bad[(m / step) % 6][s] : (m * 5) % 60 + s * 64;
+            const float w = 0.1f * float(s + 1);
+            std::memcpy(&ag[size_t(m) * kRow + kIds + s * 4], &e, 4);
+            std::memcpy(&ag[size_t(m) * kRow + kRw + s * 4], &w, 4);
+            want[size_t(m) * 6 + s] = is_bad ? router_guard::ring_row_stand_in(m, s) : e;
+            want_w[size_t(m) * 6 + s] = is_bad ? 0.0f : w;
+        }
+        c.reset(); blk_b.reset(); fp8.reset(); sc.reset();
+        put(c.packed.p, ag);
+        rt_sp_unpack_moe_ag_kernel<<<96, 256>>>(c.packed.p, fp8.p, sc.p, c.ids.p, c.w.p, M, M, -1, kRow / 16);
+        rt_moe_pack_csr_hist_ab_packed_kernel<<<kP16aCsrBlocks, 256>>>(c.packed.p, M * 6, c.packed.p, 0, kRow, kIds, c.blk.p, blk_b.p);
+        rt_moe_pack_csr_scan_kernel<<<1, E>>>(c.blk.p, c.act.p, c.offs.p, c.n_act.p, 0, nullptr, nullptr, nullptr);
+        rt_moe_pack_csr_scatter_ab_packed_kernel<<<kP16aCsrBlocks, 256>>>(
+            c.packed.p, M * 6, c.packed.p, 0, M, kRow, kIds, kRw, c.blk.p, blk_b.p, c.rows.p, c.rw.p, c.t2p.p, c.slot.p);
+        CU(cudaDeviceSynchronize());
+        const auto o = verify_csr(c, M, 6, E, true); // the lists against what the unpack kernel wrote
+        blk_b.check(); fp8.check(); sc.check();
+        REQUIRE(o.ids == want && std::memcmp(o.w.data(), want_w.data(), want_w.size() * 4) == 0);
+
+        // A decode pass of three nodes, where rank 2 sends the experts: the same check inside the CSR kernel.
+        for (const int rows : {1, 5, 32}) {
+            std::vector<int32_t> raw(size_t(rows) * 6);
+            for (int m = 0; m < rows; ++m) std::memcpy(&raw[size_t(m) * 6], &ag[size_t(m) * kRow + kIds], 24);
+            c.reset();
+            put(c.ids.p, raw); put(c.w.p, std::vector<float>(size_t(rows) * 6, 0.5f));
+            rt_moe_pack_csr_kernel<<<1, 384>>>(c.ids.p, c.w.p, rows, c.act.p, c.offs.p, c.rows.p, c.rw.p, c.t2p.p, c.slot.p,
+                                               c.n_act.p, 0, nullptr, nullptr, nullptr, c.ctr, nullptr, true);
+            CU(cudaDeviceSynchronize());
+            put(c.ids.p, std::vector<int32_t>(want.begin(), want.begin() + rows * 6)); // what the lists must hold
+            verify_csr(c, rows, 6, E, true);
+        }
+    }
+    std::printf("rows of a buffer that the ring never filled: passed\n");
+}
+#endif
+
 // Routers that compute the scores themselves: production decode uses the certified INT8 router,
 // the others are its fallbacks. Faults enter through the hidden state or the gate bias.
 struct GemvRouter { const char* name; std::vector<int> rows; std::function<void(Csr&, int)> run; };
@@ -466,6 +518,7 @@ int run(bool bench) {
     test_router(false);
     test_gemv_routers(false);
 #ifndef QUARANTINE_BASELINE
+    test_ring_rows();
     auto* d_loc = dev<DistributedArgmaxCandidate>(64);
     const float nan = std::numeric_limits<float>::quiet_NaN(), inf = std::numeric_limits<float>::infinity();
     uint32_t* row_fault = pin<uint32_t>(64);
