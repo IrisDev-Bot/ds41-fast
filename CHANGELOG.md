@@ -6,18 +6,19 @@ The generated tokens stay the same. Measured with one chat over 30 prompts, with
 
 **Faster**
 
-- **Follow-up questions in chats with thinking:** the engine goes on from right before the last thinking instead of reading older text again ([`DS41_PRE_THINK_CKPT`](docs/tuning.md#ds41_pre_think_ckpt)). The first token comes 1.3 to 3.7 times sooner on two Sparks and 1.3 to 3.2 times on four. With 300 new tokens behind 16,384 it came after 0.7 instead of 1.9&nbsp;s on two and after 0.28 instead of 0.75&nbsp;s on four. All 60 and 78 answers were the same. It works for chats without tools from 512 tokens on; chats with tools were as fast as before. On by default with one, two and four Sparks, off with three. One is not measured yet. `0` on all Sparks switches it off. The setting must be the same on all Sparks, otherwise the start stops and names it.
+- **Follow-up questions in chats with thinking:** the engine goes on from right before the last thinking instead of reading older text again ([`DS41_PRE_THINK_CKPT`](docs/tuning.md#ds41_pre_think_ckpt)). The first token comes 1.2 to 2.2 times sooner on one Spark, 1.3 to 3.7 times on two and 1.3 to 3.2 times on four. With 300 new tokens behind 16,384 it came after 3.6 instead of 7.5&nbsp;s on one, 0.7 instead of 1.9&nbsp;s on two and 0.28 instead of 0.75&nbsp;s on four. All 72, 60 and 78 answers were the same. It works for chats without tools from 512 tokens on; chats with tools were as fast as before. On by default with one, two and four Sparks, off with three. `0` on all Sparks switches it off. The setting must be the same on all Sparks, otherwise the start stops and names it.
+  - **The price:** the first question of a chat can take slightly longer to its first token. Seen: up to 0.2&nbsp;s of 7&nbsp;s on one Spark and about 50&nbsp;ms on four. Two Sparks: 20 to 80&nbsp;ms expected, not measured yet.
 - **Four Sparks, +1.2%:** more weights are loaded beside the attention ([`DS41_ATTN_L2PF_MB=12`](docs/tuning.md#ds41_attn_l2pf_mb)). Two Sparks have it already.
 - **Four Sparks, +0.5%, prose +1%:** while a text uses Latin letters, the draft model leaves out the tokens of other scripts ([`DS41_DRAFT_VOCAB`](docs/tuning.md#ds41_draft_vocab)). One and two Sparks have it already. With 4 and 8 chats there was no clear difference. It takes about 290&nbsp;MB per Spark. `0` on all four switches it off. The setting must be the same on all Sparks, otherwise the start stops and names it. The start log of each Spark says how many rows its drafts read, or why it is not active.
 - **One Spark, +0.9%:** a new expert stays where it was read, without a copy ([`DS41_TP1_ROTATE_SLOTS`](docs/one-and-two-sparks-details.md#experts-that-stay-where-they-were-read)). `0` switches it off.
 - **One Spark, +0.7%:** guesses of the next experts learn from their last errors ([`DS41_OFFLOAD_ROUTER_PRED_LEARN`](docs/one-and-two-sparks-details.md#read-ahead-for-the-next-layer)). `0` switches it off.
 - **One Spark, both together:** 21.5 → 21.8&nbsp;tok/s (+1.7%, two starts each), all six kinds of text faster.
-- **`top_p`, `top_k` and `min_p`:** less work on the CPU. Two Sparks with `top_p` 0.95: +4.5% with 1 chat, +8.5% with 4, +9.7% with 8 ([`DS41_FILTER_SHORTLIST`](docs/tuning.md#ds41_filter_shortlist)). `0` switches it off.
+- **`top_p`, `top_k` and `min_p`:** less work on the CPU. With `top_p` 0.95 and 1, 4 and 8 chats: +4.5, +8.5 and +9.7% on two Sparks, +1.9, +1.2 and +1.2% on one. Four are not measured yet ([`DS41_FILTER_SHORTLIST`](docs/tuning.md#ds41_filter_shortlist)). `0` switches it off.
 
 **New switches, off by default**
 
 - `DS41_EDIT_COPY_CHATS=8` offers [copied drafts with changes](docs/tuning.md) with 2 to 8 chats at once, too. Not measured on Sparks yet.
-- `DS41_COPY_DRAFT_CHATS=1` keeps the word-for-word lookup for a chat that writes alone.
+- `DS41_COPY_DRAFT_CHATS=1` keeps the word-for-word lookup for a chat that writes alone. A gain is not confirmed yet.
 
 **Fixed**
 
