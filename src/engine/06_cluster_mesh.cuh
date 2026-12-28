@@ -3397,8 +3397,8 @@ public:
         return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(), /*force_tcp=*/true, &tx_dl);
     }
 
-    // Before a command with `bytes` of data that the workers answer: takes the memory for sending it, also for a held-back
-    // truncate in front of it. So std::bad_alloc comes here, where nobody owes an answer yet and the session can go on.
+    // Before a command with `bytes` of data that the workers answer: takes the memory for it and a held-back truncate. So bad_alloc
+    // comes while nobody owes an answer. The session goes on, except with DS41_KV_VMM=0 and a reused prefix: its reset has no vote.
     void reserve_answered_command(size_t bytes) {
         constexpr size_t kHeaders = 4096u;
         tx_cmd_buf_.reserve(kHeaders + bytes);
