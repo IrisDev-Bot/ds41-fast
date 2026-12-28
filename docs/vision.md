@@ -234,11 +234,13 @@ DS41_ENV=(... DS41_VISION_HOST_MIB=512 DS41_HTTP_BODY_MIB=64)   # in cluster.con
 | Setting | Default | Range | What it limits |
 | :--- | ---: | ---: | :--- |
 | `DS41_VISION_HOST_MIB` | `256` | `256` to `1024` | Pixels of new images, all requests together |
-| `DS41_HTTP_BODY_MIB` | `32` | `1` to `256` | One HTTP request. Above it the answer is a `413` with the limit |
+| `DS41_HTTP_BODY_MIB` | `32` | `1` to `128` | One HTTP request. Above it the answer is a `413` with the limit |
 
 - A value outside the range stops the start and names the setting.
-- What goes above the defaults needs free RAM above `DS41_MIN_FREE_MIB`. After loading the model the server checks for it, counting a larger request twice. If there is too little, the defaults stay and the log says so; `ds41-serve limits:` shows what is used. On one Spark the experts fill the RAM, so expect that there.
-- Memory can also get short later. Then a request gets a `503` or `529` and can be sent again. Requests above 32&nbsp;MiB share up to 1&nbsp;GiB while they arrive.
+- What goes above the defaults needs free RAM above `DS41_MIN_FREE_MIB`. After loading the model the server checks for it, counting a larger request twice. If there is too little, or the free RAM is unknown, the defaults stay and the log says so; `ds41-serve limits:` shows what is used. On one Spark the experts fill the RAM, so expect that there.
+- One request above 32&nbsp;MiB is read at a time. The next one gets a `503` with `Retry-After`, also when RAM got short later.
+- **Raise the size only for clients you trust.** Pictures take about twice their size while a request is read. A body of nothing but tiny nested lists takes about 65 times its size (measured with 8&nbsp;MiB), so up to 2&nbsp;GiB with 32&nbsp;MiB, as before, and up to 8&nbsp;GiB with 128&nbsp;MiB. The check does not cover that.
+- A client that is still sending when it gets a `413` or `503` usually sees the answer, but not always: the server reads on for 5&nbsp;seconds, for up to 8 such clients at once.
 - The other limits stay: 128 images and 26,214 image tokens per request.
 
 Requests with images are parked in the prefix cache together with their image spans, and no prefix is reused at or after an image that differs ([details](#prefix-reuse-and-feature-cache)). `DS41_PREFIX_XMODAL=0` keeps them out of the cache.

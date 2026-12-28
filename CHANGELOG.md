@@ -4,7 +4,7 @@
 
 **Added**
 
-- **More new pictures in one request:** the memory for their pixels (256&nbsp;MiB) and the size of a request (32&nbsp;MiB) can be raised with `DS41_VISION_HOST_MIB` and `DS41_HTTP_BODY_MIB` ([how](docs/vision.md#raise-the-two-limits)). The defaults stay, and the error texts name the limits. A client that is still sending now gets the `413`, too; before, the connection was often cut. Asked for by `@Muwahhidun` ([#79](https://github.com/knapcio/ds41-fast/issues/79)).
+- **More new pictures in one request:** the memory for their pixels (256&nbsp;MiB) and the size of a request (32&nbsp;MiB) can be raised with `DS41_VISION_HOST_MIB` and `DS41_HTTP_BODY_MIB` ([how](docs/vision.md#raise-the-two-limits)). The defaults stay, and the error texts name the limits. A client that is still sending now usually gets the `413`, too; before, the connection was often cut. Asked for by `@Muwahhidun` ([#79](https://github.com/knapcio/ds41-fast/issues/79)).
 - **`/v1/models`** also shows `max_output_tokens` and `default_output_tokens` ([#78](https://github.com/knapcio/ds41-fast/issues/78)).
 
 **Fixed**

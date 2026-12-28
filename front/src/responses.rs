@@ -1466,9 +1466,7 @@ pub fn serve<B: EngineBackend>(
     let segments: Vec<&str> = rest.split('/').skip(1).collect();
     let reply = match (method.as_str(), segments.as_slice()) {
         ("POST", []) => {
-            let parsed = parse_json(req.split_once("\r\n\r\n").map_or("", |(_, b)| b));
-            drop(req);
-            match parsed {
+            match crate::parse_body(req) {
                 Ok(root) => create(backend, tokenizer, store, root, writer, disconnected).err(),
                 Err(e) => Some(error("400 Bad Request", "invalid_request_error", None, Some("invalid_json"), &format!("Invalid JSON: {e}"))),
             }

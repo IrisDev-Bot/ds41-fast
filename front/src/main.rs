@@ -7995,6 +7995,14 @@ fn serve_parsed_openai_completions_live<B: EngineBackend>(
     let _ = write_sse_frame(tcp, &tail);
 }
 
+/// The values in the body of a request. The request itself goes, and with it the place for a large one.
+fn parse_body(req: String) -> Result<JsonVal, String> {
+    let parsed = parse_json(req.split_once("\r\n\r\n").map_or("", |(_, b)| b));
+    drop(req);
+    limits::release_large();
+    parsed
+}
+
 fn serve_owned_http_request(
     driver: &EngineDriver,
     tokenizer: &tokenizer1214::BpeTokenizer1214,
@@ -8029,11 +8037,7 @@ fn serve_owned_http_request(
     match route {
         1 => {
             let trace_start = driver.profile.then(Instant::now);
-            let parsed = {
-                let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
-                parse_json(body)
-            };
-            drop(req);
+            let parsed = parse_body(req);
             match parsed {
                 Ok(root) => {
                     serve_parsed_openai_chat_live(driver, tokenizer, root, trace_start, writer, disconnected);
@@ -8048,11 +8052,7 @@ fn serve_owned_http_request(
         }
         2 => {
             let trace_start = driver.profile.then(Instant::now);
-            let parsed = {
-                let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
-                parse_json(body)
-            };
-            drop(req);
+            let parsed = parse_body(req);
             match parsed {
                 Ok(root) => {
                     serve_parsed_anthropic_messages_live(driver, tokenizer, root, trace_start, writer, disconnected);
@@ -8066,11 +8066,7 @@ fn serve_owned_http_request(
             }
         }
         3 => {
-            let parsed = {
-                let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
-                parse_json(body)
-            };
-            drop(req);
+            let parsed = parse_body(req);
             let resp = match parsed {
                 Ok(root) => handle_parsed_anthropic_count_tokens(tokenizer, root, driver.vision_enabled),
                 Err(err) => anthropic_invalid_error(&format!("invalid JSON: {err}")),
@@ -8079,11 +8075,7 @@ fn serve_owned_http_request(
             let _ = writer.flush();
         }
         4 => {
-            let parsed = {
-                let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
-                parse_json(body)
-            };
-            drop(req);
+            let parsed = parse_body(req);
             match parsed {
                 Ok(root) => {
                     serve_parsed_openai_completions_live(driver, tokenizer, root, writer, disconnected);
@@ -8097,11 +8089,7 @@ fn serve_owned_http_request(
             }
         }
         5 => {
-            let parsed = {
-                let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
-                parse_json(body)
-            };
-            drop(req);
+            let parsed = parse_body(req);
             let resp = match parsed {
                 Ok(root) => handle_parsed_tokenize(tokenizer, driver.max_model_len(), root),
                 Err(err) => {
@@ -8113,11 +8101,7 @@ fn serve_owned_http_request(
             let _ = writer.flush();
         }
         6 => {
-            let parsed = {
-                let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
-                parse_json(body)
-            };
-            drop(req);
+            let parsed = parse_body(req);
             let resp = match parsed {
                 Ok(root) => handle_parsed_detokenize(tokenizer, root),
                 Err(err) => {
@@ -8193,7 +8177,7 @@ fn handle_http_with_backend<B: EngineBackend>(
             let catalog = backend.model_catalog();
             let max_len = backend.max_model_len();
             // What a request gets without max_tokens, and the most that it can ask for.
-            let longest = max_len.min(MAX_TOKENS_CAP as usize);
+            let longest = max_len.saturating_sub(1).min(MAX_TOKENS_CAP as usize); // a prompt has at least one token
             let default = longest.min(DEFAULT_MAX_TOKENS as usize);
             let models: Vec<String> = std::iter::once(&catalog.primary_id).chain(&catalog.glp_id).map(|id| format!(
                 r#"{{"id":"{}","object":"model","owned_by":"ds41","max_model_len":{max_len},"max_output_tokens":{longest},"default_output_tokens":{default}}}"#,
@@ -8314,7 +8298,7 @@ enum HttpReadError {
     EofOrIo,
     TimedOut,
     PayloadTooLarge,
-    /// Requests above the default size have no room for one more now.
+    /// Another request above the default size is being read, or there is too little RAM.
     Overloaded,
     BadRequest(&'static str),
 }
@@ -8456,13 +8440,12 @@ fn read_full_http_request_inner<R: Read>(
     let mut decoded_body: Vec<u8> = Vec::new();
     let mut chunk_state = ChunkDecodeState::SizeLine;
     let mut wire_bytes_read: usize = 0;
-    let mut large = None; // room for a request above the default size
+    let mut large = false;
     let mut make_room = |bytes: usize| {
-        if bytes > limits::DEFAULT_BODY_BYTES && large.is_none() {
-            large = Some(limits::reserve_arriving(bytes).ok_or(HttpReadError::Overloaded)?);
-        }
-        Ok(())
+        large = large || (bytes > limits::DEFAULT_BODY_BYTES && limits::reserve_large(bytes));
+        if large || bytes <= limits::DEFAULT_BODY_BYTES { Ok(()) } else { Err(HttpReadError::Overloaded) }
     };
+    let max_header = max_bytes.min(limits::DEFAULT_BODY_BYTES); // a larger body does not make it larger
     let max_chunked_wire = max_bytes.saturating_mul(2).max(max_bytes.saturating_add(4096));
 
     loop {
@@ -8525,7 +8508,7 @@ fn read_full_http_request_inner<R: Read>(
             *head = raw.starts_with(b"HEAD ");
             if let Some(pos) = raw[scan_from..].windows(4).position(|w| w == b"\r\n\r\n") {
                 let hend = scan_from + pos + 4;
-                if hend > max_bytes {
+                if hend > max_header {
                     return Err(HttpReadError::PayloadTooLarge);
                 }
                 header_end = Some(hend);
@@ -8609,7 +8592,7 @@ fn read_full_http_request_inner<R: Read>(
                 if expect_continue && raw.len() - hend < content_len {
                     send_continue(stream).map_err(|_| HttpReadError::EofOrIo)?;
                 }
-            } else if raw.len() > max_bytes {
+            } else if raw.len() > max_header {
                 return Err(HttpReadError::PayloadTooLarge);
             }
         }
@@ -8627,6 +8610,7 @@ fn read_full_http_request_inner<R: Read>(
 }
 
 /// Throws away what a client still sends after its refusal. Closing before that resets the connection, and the answer is lost.
+/// A client that needs longer than `limit` can still lose it.
 fn read_off(stream: &mut TcpStream, limit: Duration) {
     let deadline = Instant::now() + limit;
     let _ = stream.shutdown(std::net::Shutdown::Write);
@@ -9127,6 +9111,7 @@ fn main() {
                     serve_owned_http_request(&drv, &tok, allow_remote_bind, req, &mut writer, &disconnected);
                 }
                 Err(err) => {
+                    limits::release_large();
                     let unread = matches!(err, HttpReadError::PayloadTooLarge | HttpReadError::Overloaded);
                     let resp = match err {
                         HttpReadError::BadRequest(msg) =>
@@ -9137,14 +9122,15 @@ fn main() {
                                 limits::body_bytes() >> 20,
                             )),
                         HttpReadError::Overloaded =>
-                            http_json_error("503 Service Unavailable", r#"{"error":"no free memory for another large request right now, try again later"}"#),
+                            http_json_error("503 Service Unavailable", r#"{"error":"no room for another large request right now, try again later"}"#)
+                                .replacen("\r\n", "\r\nRetry-After: 5\r\n", 1),
                         HttpReadError::TimedOut =>
                             http_json_error("408 Request Timeout", r#"{"error":"request read timeout"}"#),
                         HttpReadError::EofOrIo => return,
                     };
                     let _ = s.write_all(omit_body_for_head(head, resp).as_bytes());
                     let _ = s.flush();
-                    if unread {
+                    if let Some(_place) = unread.then(limits::refused_client).flatten() {
                         read_off(&mut s, Duration::from_secs(5));
                     }
                 }
@@ -11817,31 +11803,35 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     }
 
     #[test]
-    fn requests_above_the_default_size_share_the_free_memory() {
-        // The room that they share belongs to the process. Nothing else in the tests is as large.
+    fn one_request_above_the_default_size_at_a_time() {
         const MIB: usize = 1 << 20;
         let read = |head: &str, body: &[u8]| {
-            let head = format!("POST /v1/tokenize HTTP/1.1\r\nHost: 127.0.0.1\r\n{head}\r\n\r\n");
-            let mut stream = head.as_bytes().chain(body);
-            read_full_http_request_with_limits(&mut stream, Duration::from_secs(60), 48 * MIB).map(|r| r.len())
+            let head = format!("POST /tokenize HTTP/1.1\r\nHost: 127.0.0.1\r\n{head}\r\n\r\n");
+            read_full_http_request_with_limits(&mut head.as_bytes().chain(body), Duration::from_secs(60), 48 * MIB)
         };
+        let elsewhere = |head: &str, body: &[u8]| std::thread::scope(|s| s.spawn(|| read(head, body).map(|r| r.len())).join().unwrap());
         let large = vec![b' '; 40 * MIB];
         let length = format!("Content-Length: {}", large.len());
         let mut chunked = format!("{:x}\r\n", large.len()).into_bytes();
         chunked.extend_from_slice(&large);
         chunked.extend_from_slice(b"\r\n0\r\n\r\n");
-        assert!(read(&length, &large).unwrap() > large.len());
-        assert!(read("Transfer-Encoding: chunked", &chunked).unwrap() > large.len());
-        assert_eq!(read("Content-Length: 60000000", b""), Err(HttpReadError::PayloadTooLarge));
-        // Others are arriving already. The default size needs no room.
-        let others = limits::reserve_arriving(230 * MIB).unwrap();
-        if vision_cache::mem_available().is_none() {
-            assert_eq!(read(&length, &large), Err(HttpReadError::Overloaded));
-            assert_eq!(read("Transfer-Encoding: chunked", &chunked), Err(HttpReadError::Overloaded));
+        for (head, body) in [(length.as_str(), &large), ("Transfer-Encoding: chunked", &chunked)] {
+            let req = read(head, body).unwrap();
+            // It is there, but not parsed yet.
+            assert_eq!(elsewhere(&length, &large), Err(HttpReadError::Overloaded));
+            assert_eq!(elsewhere("Transfer-Encoding: chunked", &chunked), Err(HttpReadError::Overloaded));
+            assert!(elsewhere("Content-Length: 1048576", &large[..MIB]).is_ok());
+            assert!(parse_body(req).is_err());
+            assert!(elsewhere(&length, &large).is_ok(), "the end of a thread gives the place back, too");
         }
-        assert!(read("Content-Length: 1048576", &large[..MIB]).is_ok());
-        drop(others);
-        assert!(read(&length, &large).is_ok());
+        assert_eq!(read("Content-Length: 60000000", b""), Err(HttpReadError::PayloadTooLarge));
+        assert!(!limits::reserve_large(600 * MIB), "no RAM for two copies");
+        assert!(limits::reserve_large(500 * MIB));
+        limits::release_large();
+        // A header has no more room than before.
+        let endless = std::io::repeat(b'a').take(40 << 20);
+        let mut endless = std::io::BufReader::new(b"GET / HTTP/1.1\r\nX: ".chain(endless));
+        assert_eq!(read_full_http_request_with_limits(&mut endless, Duration::from_secs(60), 48 * MIB), Err(HttpReadError::PayloadTooLarge));
     }
 
     #[test]
@@ -11860,6 +11850,10 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         read_off(&mut server, Duration::from_secs(60));
         drop(server);
         assert_eq!(sender.join().unwrap(), "too large");
+        let places: Vec<_> = (0..8).map(|_| limits::refused_client().unwrap()).collect();
+        assert!(limits::refused_client().is_none());
+        drop(places);
+        assert!(limits::refused_client().is_some());
     }
 
     #[test]
