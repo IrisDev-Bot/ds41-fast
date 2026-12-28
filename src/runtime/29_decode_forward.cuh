@@ -791,6 +791,8 @@ bool Ds41Tp4Runtime::forward_tokens(
     if (nvme_offload_active_ && !gin.is_prefill) {
         ++tp2_step_id_;
         tp2_new_chat_.end();
+        if (tp2_engram_in_wait_ && tp_policy_.sharded_engram && !tp2_router_pred_.by_misses && !is_prefill_for_win)
+            tp2_step_decoded_ |= tp2_decode_split_eligible(M);
         if (tp2_router_pred_.by_misses && !is_prefill_for_win) { // the scoring of a long prompt is no decode pass
             const bool router = tp2_guess_switch_.next(tp2_ewma_.missing, tp2_ewma_.named, tp2_ewma_.missing_known);
             const bool split = tp2_decode_split_eligible(M); // else nobody guesses
@@ -1727,6 +1729,8 @@ bool Ds41Tp4Runtime::forward_tokens(
                 // that path never does.
                 const bool l14_early = early_l14_active(M, use_engram_split);
                 const int  in_wait   = l14_early && nvme_offload_takes_decode_split(M, /*sp_active=*/false, force_prefill_class_active_)
+                                       && tp2_engram_in_wait_ && ds41::early_work::wait_for_l14(
+                                           weights_->world_size(), tp2_alone_ && all_same_slot, tp2_ewma_.missing)
                                            ? tp2_engram_in_wait_ : 0;
                 const uint32_t before = in_wait ? static_cast<uint32_t>(tp2_doorbell_host_->load_req_seq_acquire()) : 0u; // the last pass is over
                 // Both layers' rows then come on the side stream, behind all that is queued so far.
@@ -1780,8 +1784,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                     return false;
                 }
                 if (l14_early && (engram_bits & 2u)) {
-                    if (in_wait) wait_for_opened_layer(before, ds41::early_work::l14_starts_in);
-                    if (!run_engram_l14_early(M, err_out)) {
+                    if (!run_engram_l14_early(M, in_wait != 0, before, err_out)) {
                         return false;
                     }
                     engram_bits |= 0x40u;

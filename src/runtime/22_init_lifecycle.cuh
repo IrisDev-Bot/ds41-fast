@@ -2572,9 +2572,12 @@ bool Ds41Tp4Runtime::resolve_tp2_compact_slots(bool is_mode_a, bool& out_compact
         return is_mode_a ? ds41::tp2_ws::count_slots(ds41::tp2_ws::cut_slots(tp2_ws_tails_, stride)) : 0u;
     };
     const bool auto_cap = tp2_stage_a::is_tp2_avg_cap_auto(std::getenv("DS41_TP2_AVG_CAP"));
-    const uint64_t own_vote = ds41::tp2_ws::slot_vote(
+    const int world = weights_->world_size();
+    const int wait = ds41::early_work::engram_in_wait_level(world, ds41::early_work::mask(), std::getenv("DS41_TP2_ENGRAM_IN_WAIT"));
+    uint64_t own_vote = ds41::tp2_ws::slot_vote(
         local_ok != 0ULL, loan_slots(layout.stride_bytes), loan_slots(layout.raw.slot_bytes), auto_cap,
         tp2_stage_a::large_banks_fit(weights_->world_size(), is_mode_a, auto_cap, read_host_mem_available_mib_cqsp64()));
+    if (tp_policy_.sharded_engram && wait) own_vote |= ds41::tp2_ws::kVoteEngramWait;
     std::array<uint64_t, kWorldSize> votes{};
     const bool can_vote = static_cast<bool>(comm_.allgather_host_small);
     if (can_vote && !comm_.allgather_host_small(&own_vote, votes.data(), sizeof(uint64_t), comm_seq_++)) {
@@ -2582,6 +2585,7 @@ bool Ds41Tp4Runtime::resolve_tp2_compact_slots(bool is_mode_a, bool& out_compact
         return false;
     }
     const uint64_t* all = can_vote ? votes.data() : nullptr;
+    tp2_engram_in_wait_ = tp_policy_.sharded_engram ? ds41::tp2_ws::engram_wait_agreed(world, all) : wait;
     if (!ds41::tp2_ws::auto_cap_agreed(own_vote, weights_->world_size(), all)) {
         if (err_out) *err_out = "DS41_TP2_AVG_CAP=auto is set on one rank only";
         return false;
@@ -3117,8 +3121,6 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     tp2_promo_late_  = ds41::tp2_split_moe::promo_stream_on(is_mode_a, weights_->world_size(), std::getenv("DS41_TP2_PROMO_STREAM"));
     tp2_cold_beside_ = ds41::tp2_split_moe::cold_beside_on(is_mode_a, weights_->world_size(), std::getenv("DS41_TP2_COLD_BESIDE"));
     tp2_promo_in_wait_ = 0; // no setting turns the held copies on: this version of them can lose a copy
-    tp2_engram_in_wait_ = ds41::early_work::engram_in_wait_level(weights_->world_size(), ds41::early_work::mask(),
-                                                                 std::getenv("DS41_TP2_ENGRAM_IN_WAIT"));
     if (!alloc_dev_z(&d_tp2_work_ctrs_,     12u * sizeof(uint32_t), "d_tp2_work_ctrs") ||
         !alloc_dev_z(&d_tp2_combine_,       sizeof(ds41::tp2_split_moe::Tp2CombineState), "d_tp2_combine") ||
         (strip_ctr_bytes != 0ULL && !alloc_dev_z(&d_tp2_strip_ctrs_, strip_ctr_bytes, "d_tp2_strip_ctrs")) ||
@@ -3490,6 +3492,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     pcfg.lookahead_tail     = ahead_tail;
     pcfg.keep_guesses = ds41::tp2::keep_guesses_from_env(weights_->world_size(), std::getenv("DS41_OFFLOAD_KEEP_GUESSES"));
     pcfg.count_named        = tp2_router_pred_.mix && ds41::tp2::nvme_profile_env_enabled();
+    pcfg.engram_wait_two    = tp_policy_.sharded_engram && tp2_engram_in_wait_ != 0;
     pcfg.movers_behind_bytes = ds41::tp2::rotate_behind_from_env(std::getenv("DS41_TP1_ROTATE_BEHIND_MIB"));
     pcfg.enable_role_major_pipeline =
         ds41::tp::expert_blob_form(slot_bytes).valid() &&
@@ -3669,6 +3672,12 @@ void Ds41Tp4Runtime::destroy_nvme_offload(bool preserve_gpu_bufs) noexcept {
     release_slab(tp2_probation_slab_);
     for (auto& slab : tp2_writable_slabs_) release_slab(slab);
     release_slab(tp2_pad_slab_);
+    if (tp2_engram_in_wait_ && weights_ && tp_policy_.sharded_engram) {
+        std::fprintf(stderr, "[ds41_tp2] rank=%d L14 miss=%llu deadline=%llu aborted=%llu\n", weights_->rank(),
+                     static_cast<unsigned long long>(early_stats_.l14_miss), static_cast<unsigned long long>(early_stats_.l14_deadline),
+                     static_cast<unsigned long long>(early_stats_.l14_aborted));
+        early_stats_.l14_miss = early_stats_.l14_deadline = early_stats_.l14_aborted = 0;
+    }
     if (tp2_router_pred_.by_misses) {
         const ds41::router_pred::GuessSwitch& g = tp2_guess_switch_;
         std::fprintf(stderr, "[ds41_tp2] rank=%d guesses by the router in %llu of %llu decode passes, %llu changes\n", weights_ ? weights_->rank() : -1,

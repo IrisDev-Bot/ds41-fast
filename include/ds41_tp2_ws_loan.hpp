@@ -109,10 +109,15 @@ inline uint32_t count_slots(const std::vector<Region>& regions) noexcept {
 }
 
 // The start-up vote of a rank on its resident slots. Bit 0: they can be compact here (compact_slots_agreed). Bit 1: it
-// measures its slot budget (DS41_TP2_AVG_CAP=auto). Bit 2: it has room for the large prefill banks (large_banks_fit). Then how
+// measures its slot budget (DS41_TP2_AVG_CAP=auto). Bit 2: it has room for the large prefill banks. Bit 14: delay L14. Then how
 // many loan slots the rank has if they are compact, and if they are raw.
 inline constexpr uint64_t kVoteAutoCap    = 2ULL;
 inline constexpr uint64_t kVoteLargeBanks = 4ULL;
+inline constexpr uint64_t kVoteEngramWait = 1ULL << 14;
+inline bool engram_wait_agreed(int world_size, const uint64_t* votes) noexcept {
+    return world_size == 2 && votes && (votes[0] & votes[1] & kVoteEngramWait) != 0ULL;
+}
+
 inline uint64_t slot_vote(bool compact, uint32_t loan_compact, uint32_t loan_raw, bool auto_cap = false, bool large_banks = false) noexcept {
     return (compact ? 1ULL : 0ULL) | (auto_cap ? kVoteAutoCap : 0ULL) | (large_banks ? kVoteLargeBanks : 0ULL) |
            uint64_t{std::min(loan_compact, 0xFFFFu)} << 16 | uint64_t{std::min(loan_raw, 0xFFFFu)} << 32;

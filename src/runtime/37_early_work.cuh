@@ -430,7 +430,18 @@ bool Ds41Tp4Runtime::early_l14_active(int M, bool split_graph) const noexcept {
 
 // Layer 14 Engram projection beside L1..L13. `d_engram_rows_l14_` was filled on `s_early_`. The result
 // (`d_engram_kv_l14_`) has the bits `run_engram_wkv_proj` would give: same quantiser, GEMV and shard.
-bool Ds41Tp4Runtime::run_engram_l14_early(int M, std::string* err_out) {
+bool Ds41Tp4Runtime::run_engram_l14_early(int M, bool in_wait, uint32_t before, std::string* err_out) {
+    if (in_wait) {
+        const bool two = tp_policy_.sharded_engram;
+        const int start = wait_for_opened_layer(before, [two](uint32_t layer, uint32_t missing) {
+            return two || ew::l14_starts_in(layer, missing); // at two ranks the proxy already selected the layer
+        });
+        if (two) {
+            if (start < 0) ++early_stats_.l14_aborted;
+            else if (start >= 11) ++early_stats_.l14_deadline;
+            else ++early_stats_.l14_miss;
+        }
+    }
     const Fp8WeightView& wkv = weights_->layer(ds41::kEngramLayers[1]).engram.wkv;
     const bool sharded = d_sharded_ag_tx_ != nullptr && d_sharded_ag_buf_ != nullptr && M <= sharded_max_m_ &&
         ds41::sharded::should_shard_engram_wkv(weights_->world_size(), M, kEngramKvOutDim,
@@ -494,13 +505,14 @@ bool Ds41Tp4Runtime::run_engram_l1_early(int M, std::string* err_out) {
 // `starts` accepts. The proxy never waits for this thread. After 200 ms the work starts anyway: so it must be right at any
 // time, beside everything the layers in between use.
 template <class F>
-void Ds41Tp4Runtime::wait_for_opened_layer(uint32_t after_seq, F starts) const noexcept {
+int Ds41Tp4Runtime::wait_for_opened_layer(uint32_t after_seq, F starts) const noexcept {
     const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
     while (!tp2_proxy_.is_faulted() && std::chrono::steady_clock::now() < until) {
         const auto o = tp2_proxy_.opened_layer();
-        if (static_cast<int32_t>(o.seq - after_seq) > 0 && starts(o.layer, o.missing)) return;
+        if (static_cast<int32_t>(o.seq - after_seq) > 0 && starts(o.layer, o.missing)) return static_cast<int>(o.layer);
         for (int i = 0; i < 32; ++i) ds41::tp2::cpu_relax();
     }
+    return -1;
 }
 
 // Window KV of every verify row into `d_seed_stage_`. Reads `d_batch_taps_` and the positions the

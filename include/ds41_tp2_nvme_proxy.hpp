@@ -40,6 +40,7 @@
 //     admissions and evictions are the same with and without it, and the same on both ranks.
 // ============================================================================
 
+#include "ds41_early_work.hpp"
 #include "ds41_tp2_cross_layer_lookahead.hpp"
 #include "ds41_tp2_compact_slot.hpp"
 #include "ds41_tp2_doorbell_abi.hpp"
@@ -372,6 +373,7 @@ struct Tp2NvmeProxyConfig {
     uint32_t idle_sleep_us               = 50u;
     uint32_t promo_wait_ms               = 10000u;  // Bounded wait for GPU promo_done_seq before staging reuse
     uint64_t movers_behind_bytes         = 0ULL;    // DS41_TP1_ROTATE_BEHIND_MIB
+    bool     engram_wait_two             = false;
 };
 
 struct Tp2NvmeProxyStats {
@@ -509,6 +511,7 @@ public:
         ring_faulted_.store(false, std::memory_order_release);
         abort_requested_.store(false, std::memory_order_release);
         opened_.store(0ULL, std::memory_order_release); // the request numbers start again
+        l14_opened_ = false;
         copies_may_wait_ = false;
         audited_seq_     = ~0ULL;
         looked_up_       = LookedUp{};
@@ -665,7 +668,7 @@ public:
     }
 
     // Consolidated sticky fault check (reads ring_faulted_, engine_->is_faulted(), AND doorbell_->fault!).
-    // The newest decode request whose layer the proxy has looked up. For the forward this is a hint about time only.
+    // The newest lookup, or the first eligible one of this pass with engram_wait_two. A hint about time only.
     struct OpenedLayer { uint32_t seq, layer, missing; };
     OpenedLayer opened_layer() const noexcept {
         const uint64_t v = opened_.load(std::memory_order_acquire);
@@ -1767,7 +1770,12 @@ private:
             return;
         }
 
-        opened_.store((req_seq << 32) | (static_cast<uint64_t>(layer) << 16) | res.cold_eids.size(), std::memory_order_release);
+        // Decide before read-ahead credit, in directory order. A later hit must not hide a trigger from a late poller.
+        if (layer <= 1u) l14_opened_ = false;
+        if (!cfg_.engram_wait_two || (!l14_opened_ && early_work::l14_starts_in(layer, res.cold_eids.size(), static_cast<int>(res.hot_eids.size())))) {
+            l14_opened_ = cfg_.engram_wait_two;
+            opened_.store((req_seq << 32) | (static_cast<uint64_t>(layer) << 16) | res.cold_eids.size(), std::memory_order_release);
+        }
         ++stats_.requests_handled;
         stats_.total_lookups     += (res.hot_eids.size() + res.cold_eids.size());
         stats_.total_cold_misses += res.cold_eids.size();
@@ -2361,6 +2369,7 @@ private:
     std::atomic<bool>   abort_requested_{false};
     std::atomic<uint64_t> last_seq_{0ULL};
     std::atomic<uint64_t> opened_{0ULL}; // OpenedLayer
+    bool l14_opened_ = false;
     struct LookedUp { // for fault_report(): the last request, before anything was read for it
         uint64_t seq    = 0ULL;
         uint32_t layer  = 0u;

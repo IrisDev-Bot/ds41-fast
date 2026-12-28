@@ -132,6 +132,11 @@ void test_plan() {
           !ws::large_banks_agreed(2, v, both(v, big).data()) && !ws::large_banks_agreed(2, v, both(v, v).data()) && !ws::large_banks_agreed(2, big, nullptr));
     CHECK(ws::large_banks_agreed(1, big, nullptr) && !ws::large_banks_agreed(1, v, nullptr)); // one node has only its own vote
     CHECK(ws::auto_cap_agreed(big, 2, both(big, v).data()) && ws::loan_slots_agreed(true, big, 2, both(big, v).data()) == 377u && (big & 1ULL) == 1ULL);
+
+    const uint64_t yes = big | ws::kVoteEngramWait;
+    CHECK(ws::engram_wait_agreed(2, both(yes, yes).data()) && !ws::engram_wait_agreed(2, nullptr));
+    CHECK(!ws::engram_wait_agreed(2, both(big, yes).data()) && !ws::engram_wait_agreed(2, both(yes, big).data()));
+    CHECK(ws::loan_slots_agreed(true, yes, 2, both(yes, yes).data()) == 377u && ws::large_banks_agreed(2, yes, both(yes, yes).data()));
 }
 
 void test_arena() {
@@ -333,11 +338,25 @@ void test_proxy(bool compact, bool compact_file) {
     db.reset();
     Tp2NvmeProxyConfig cfg{};
     cfg.pin_cpu = -1;
+    cfg.engram_wait_two = true;
     Tp2NvmeProxy proxy;
     CHECK(proxy.init(cfg, &cache, &pool.engine, &pool.arbiter, &db, nullptr, pool.backing, table.get()));
     CHECK(proxy.start());
 
     uint64_t seq = 0ULL;
+    // Both ranks see the same lookups. One polls only after L13. An old hint, a missed notification or an
+    // all-hot lookup mistaken for a wait would give different starts.
+    for (uint32_t pass = 0; pass < 2; ++pass) {
+        const uint64_t before = seq;
+        const uint32_t start = pass == 0 ? 3u : 11u;
+        for (uint32_t l = 1; l <= 13; ++l) {
+            const uint16_t e = l == 3 ? 100 : 0;
+            CHECK(proxy.submit_and_wait_layer(l, &e, 1, ++seq, DOORBELL_FLAG_ROLE_MAJOR_SPLIT));
+            const auto o = proxy.opened_layer();
+            if (l < start) CHECK(o.seq <= before);
+            else CHECK(o.seq == before + start && o.layer == start && o.missing == 1u - pass);
+        }
+    }
     const auto read = [&](std::vector<uint16_t> eids) {
         ++seq;
         CHECK(proxy.submit_and_wait_layer(L, eids.data(), static_cast<uint32_t>(eids.size()), seq, DOORBELL_FLAG_ROLE_MAJOR_SPLIT));
