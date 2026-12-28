@@ -195,18 +195,18 @@ To check, send four batches of eight images twice in the same order. Change the 
 | Image file | `18 MiB` | Frontend |
 | Input image size | `32 MP`, max side `16,384` | Frontend (`192 MiB` decoder budget) |
 | Tokens per image span | `1,024` | Grid planner + engine |
-| Tokens of its new images | `26,214` to `209,715`, by free RAM | Frontend + engine |
+| Tokens of its new images | `26,214` to `131,072`, by free RAM | Frontend + engine |
 | HTTP request | `128 MiB`, about 96 MiB of image files ([needs free RAM](#the-size-of-a-request)) | Frontend |
 | ViT grid side | `3,072` (max `16,384` patches) | Frontend + engine |
 | Concurrent image decodes | `2` | Frontend, held through decode and resize |
 | Outstanding vision buffers | `256 MiB` to `2 GiB` in total, by free RAM | Frontend + engine |
-| Free RAM needed to admit an image | `min_free_ram_mib + 4 × slab + 64 MiB` | Checked before encoding. If nothing is running, the server first drops stored conversations to make room |
+| Free RAM needed to admit an image | `min_free_ram_mib + 5 × slab + 64 MiB` | Checked before encoding. If nothing is running, the server first drops stored conversations to make room |
 
 **A conversation may hold many more images than one request can bring.** Old images in the [prefix cache](#prefix-reuse-and-feature-cache) need no work and do not count as new. So an agent can go on adding pictures until the context is full, there are 1,024 of them, or the HTTP request is too large: a client sends all old files again each time.
 
 How many tokens the new images of a request may have depends on the RAM that is free once the server has started, because the encoded images wait there for the prefill. `ds41-serve limits:` in the log shows it as `new_vision_tokens`:
 
-| Image size | Tokens | At least (26,214 tokens) | From 16&nbsp;GiB free above the floor (209,715) |
+| Image size | Tokens | At least (26,214 tokens) | With 10&nbsp;GiB free above the floor (131,072) |
 | :--- | ---: | ---: | ---: |
 | 544×544 | 184 | 128 | 128 |
 | 800×600 | 317 | 82 | 128 |
@@ -229,8 +229,8 @@ These requests have a limit of their own: 256 MiB together, and up to 2 GiB if e
 
 An agent sends all files of a chat again in every turn. The server takes requests up to 128&nbsp;MiB, about 96&nbsp;MiB of files or 60 screenshots of 1.5&nbsp;MB (`DS41_HTTP_BODY_MIB`, `1` to `256`).
 
-- **Above 32&nbsp;MiB** a request needs twice its size in free RAM above `DS41_MIN_FREE_MIB`, and 568&nbsp;MiB beside it for two picture decoders. The RAM is taken only when such a request comes. If it is not there, the answer is a `413` with the numbers. Expect that on one Spark, where the experts fill the RAM: send fewer or smaller files there.
-- One such request is read at a time. The next one gets a `503` with `Retry-After`. It has 30&nbsp;seconds to arrive and one more for each MiB, so 8&nbsp;Mbit/s are enough.
+- **Above 32&nbsp;MiB** a request needs twice its size in free RAM above `DS41_MIN_FREE_MIB`, and 568&nbsp;MiB beside it for two picture decoders. The RAM is taken only when such a request comes. If it is not there, the answer is a `413` with the numbers. Expect that on one Spark, where the experts fill the RAM, and on any number of them once stored conversations do: none is dropped for the size of a request. Send fewer or smaller files then.
+- One such request is read at a time. The next one gets a `503` with `Retry-After`. It has 30&nbsp;seconds to arrive and one more for each MiB that is there, so 8&nbsp;Mbit/s are enough.
 - The room is for pictures: at most 32&nbsp;MiB of text (33&nbsp;MiB with what the chat format adds) and 500,000 JSON values, else a `400`. Smaller requests are read as before.
 - A client that is still sending when it gets a `413` or `503` usually sees the answer, but not always: the server reads on for 5&nbsp;seconds, for up to 8 such clients at once.
 

@@ -985,7 +985,10 @@ void test_engine_order() {
     // Parked prompts make room for an image on any number of ranks.
     // The prefix of a request is on the list from the ask to the last submit.
     const char* put = "engine->vision_waiting_prefixes.put(params->request_id, prefix_slot, !images_fit_from(0),";
-    in_order(api, {"if (!have_data) {", put, "return DS41_ERR_IMAGE_DATA;", "engine->vision_refused_need_mib = floor_mib + need_mib;", put, "return DS41_ERR_OOM_FLOOR;"});
+    // Images are asked for after the checks of the rows, so that nothing is encoded for a request that is refused then.
+    in_order(api, {"const auto admitted = [&]() -> ds41_status_t {", "if (have_data) return DS41_OK;", put, "return DS41_ERR_IMAGE_DATA;", "return admitted();",
+                   "outstanding vision slabs", "total_staging_bytes += missing_vis_bytes(start);", "engine->vision_refused_need_mib = floor_mib + need_mib;", put,
+                   "return DS41_ERR_OOM_FLOOR;", "return admitted();"});
     in_order(api, {"submit_images_make_room(", "engine->vision_waiting_prefixes.drop(params->request_id);", "std::exchange(engine->vision_refused_need_mib, 0u);",
                    "make_room_for_vision_locked(engine, need_mib, own_tokens);", "no_longer_waiting();", "ds41_status_t st = submit();", "round < 2;", "st = make_room(round == 0 ? 0u : prompt_len +", "st = submit();", "if (st != DS41_ERR_IMAGE_DATA) no_longer_waiting();"});
     in_order(api, {"ds41_status_t ds41_engine_vision_begin(", "vision_encoder_need_mib(engine, vgrid)", "engine->vision_jobs.begin(", "*out_job, encoder_mib,",

@@ -2626,13 +2626,15 @@ static ds41_status_t ds41_engine_submit_internal(
         // Images that still need rows when prefill starts at `start` (DS41_PREFIX_XMODAL: an image
         // entirely inside the reused prefix is neither encoded nor sent).
         auto image_needed = [&](size_t i, int32_t start) { return img_marks[i].end() > start; };
-        auto needed_vis_bytes = [&](int32_t start) {
+        auto vis_bytes_if = [&](auto&& counts) {
             size_t rows = 0u;
             for (size_t i = 0u; i < num_images; ++i) {
-                if (image_needed(i, start)) rows += static_cast<size_t>(images[i].span_len);
+                if (counts(i)) rows += static_cast<size_t>(images[i].span_len);
             }
             return rows * static_cast<size_t>(ds41::kHiddenSize) * sizeof(uint16_t);
         };
+        auto needed_vis_bytes = [&](int32_t start) { return vis_bytes_if([&](size_t i) { return image_needed(i, start); }); };
+        auto missing_vis_bytes = [&](int32_t start) { return vis_bytes_if([&](size_t i) { return image_needed(i, start) && !images[i].features_bf16; }); };
         // Rows of the images of running requests.
         auto outstanding_vis_bytes = [&]() {
             uint64_t bytes = 0ULL;
@@ -2673,12 +2675,15 @@ static ds41_status_t ds41_engine_submit_internal(
                              ds41::vision::kVisionMaxNewImages, max_new_rows);
                 return DS41_ERR_IMAGE_DATA;
             }
-            if (!have_data) { // an encoder job for an image may have to make room, but not with the prefix of this request
+            // The images are asked for once their rows have room. A refusal after all of them were encoded would waste that time.
+            const auto admitted = [&]() -> ds41_status_t {
+                if (have_data) return DS41_OK;
+                // An encoder job for an image may have to make room, but not with the prefix of this request.
                 engine->vision_waiting_prefixes.put(params->request_id, prefix_slot, !images_fit_from(0), std::chrono::steady_clock::now());
                 return DS41_ERR_IMAGE_DATA;
-            }
+            };
             // DS41_VISION_ASYNC: the encoder workspace holds a half-encoded image that this one would overwrite.
-            if (engine->vision_encoder.open_job() != 0u) {
+            if (have_data && engine->vision_encoder.open_job() != 0u) {
                 for (size_t i = 0u; i < num_images; ++i) {
                     const auto& im = images[i];
                     if (image_needed(i, start) && im.patches_f32 && (!im.features_bf16 || (im.flags & DS41_IMAGE_FLAG_VERIFY))) {
@@ -2690,7 +2695,7 @@ static ds41_status_t ds41_engine_submit_internal(
                 }
             }
             const size_t vis_slab_bytes = needed_vis_bytes(start);
-            if (vis_slab_bytes == 0u || !engine->use_tp4_runtime) return DS41_OK;
+            if (vis_slab_bytes == 0u || !engine->use_tp4_runtime) return admitted();
             const uint64_t outstanding = outstanding_vis_bytes();
             if (outstanding + static_cast<uint64_t>(vis_slab_bytes) >
                 engine->vision_row_limit_bytes) {
@@ -2706,9 +2711,11 @@ static ds41_status_t ds41_engine_submit_internal(
             if (read_proc_memavailable_mib(avail_mib)) {
                 const uint64_t floor_mib = ds41::resolve_min_free_ram_mib(engine->cfg.min_free_ram_mib);
                 // Budget GPU slab + 2x host staging + TCP sync buffer + 64 MiB headroom
-                const size_t total_staging_bytes = vis_slab_bytes * 4u;
+                size_t total_staging_bytes = vis_slab_bytes * 4u;
+                // The server itself will hold the rows that are not encoded yet. Each job checks what the encoder needs.
+                if (!have_data) total_staging_bytes += missing_vis_bytes(start);
                 size_t need_mib = (total_staging_bytes + 1048575u) / 1048576u + 64u;
-                if (engine->vision_offload_lazy) {
+                if (have_data && engine->vision_offload_lazy) {
                     bool needs_encode = false;
                     ds41::vision::VisionGrid1214 max_enc_grid{};
                     uint64_t max_enc_patches = 0u;
@@ -2738,7 +2745,7 @@ static ds41_status_t ds41_engine_submit_internal(
                     return DS41_ERR_OOM_FLOOR;
                 }
             }
-            return DS41_OK;
+            return admitted();
         };
 
         const uint64_t req_salt_id = opts ? opts->cache_salt_hash : 0ULL;

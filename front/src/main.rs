@@ -40,7 +40,7 @@ const DEFAULT_MAX_TOKENS: i32 = 8192;
 const MAX_TOKENS_CAP: i32 = 131_072;
 const PEER_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 const METRICS_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
-/// For a whole request. One above `limits::SMALL_BODY_BYTES` has a second more for each MiB, so 8 Mbit/s are enough for it.
+/// For a whole request. One above `limits::SMALL_BODY_BYTES` gets a second more for each MiB that arrived, so 8 Mbit/s are enough.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const EOS_TOKEN_ID: i32 = 1;
 /// The ids that the engine knows as `<think>` and `</think>` (`include/ds41_config.h`).
@@ -8664,7 +8664,7 @@ fn read_full_http_request_inner<R: Read>(
     head: &mut bool,
 ) -> Result<String, HttpReadError> {
     use std::io::ErrorKind;
-    let deadline = std::cell::Cell::new(Instant::now() + timeout);
+    let start = Instant::now();
     let mut raw: Vec<u8> = Vec::with_capacity(16384);
     let mut chunk = [0u8; 8192];
     let mut header_end: Option<usize> = None;
@@ -8674,12 +8674,11 @@ fn read_full_http_request_inner<R: Read>(
     let mut decoded_body: Vec<u8> = Vec::new();
     let mut chunk_state = ChunkDecodeState::SizeLine;
     let mut wire_bytes_read: usize = 0;
-    let mut large = false;
+    let large = std::cell::Cell::new(false);
     let mut make_room = |bytes: usize| {
-        if !large && bytes > limits::SMALL_BODY_BYTES {
+        if !large.get() && bytes > limits::SMALL_BODY_BYTES {
             limits::reserve_large(bytes).map_err(HttpReadError::NoPlace)?;
-            large = true;
-            deadline.set(deadline.get() + Duration::from_secs(bytes as u64 >> 20));
+            large.set(true);
         }
         Ok(())
     };
@@ -8687,7 +8686,8 @@ fn read_full_http_request_inner<R: Read>(
     let max_chunked_wire = max_bytes.saturating_mul(2).max(max_bytes.saturating_add(4096));
 
     loop {
-        let Some(remaining) = deadline.get().checked_duration_since(Instant::now()) else {
+        let more = Duration::from_millis(if large.get() { wire_bytes_read as u64 >> 10 } else { 0 });
+        let Some(remaining) = (start + timeout + more).checked_duration_since(Instant::now()) else {
             return Err(HttpReadError::TimedOut);
         };
         if remaining.is_zero() {
@@ -9386,7 +9386,7 @@ fn main() {
                         // Trying again rarely helps, so clients should not do it by themselves.
                         HttpReadError::NoPlace(limits::NoPlace::Ram(free)) =>
                             http_json_error("413 Payload Too Large", &format!(
-                                r#"{{"error":"request payload too large: above {} MiB the server needs free RAM of twice its size, and {} MiB are free. Send fewer or smaller images"}}"#,
+                                r#"{{"error":"request payload too large: above {} MiB the server needs free RAM of twice its size, and {} MiB are free. Send fewer or smaller images. Stored conversations also take RAM"}}"#,
                                 limits::SMALL_BODY_BYTES >> 20, free >> 20,
                             )),
                         HttpReadError::TimedOut =>
@@ -12161,6 +12161,23 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
                 limits::release_large();
             }
         }
+        // More time is only for what has arrived: a client that announces much and sends little keeps the place for a moment.
+        struct Stalled<'a>(&'a [u8]);
+        impl Read for Stalled<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.0.is_empty() {
+                    std::thread::sleep(Duration::from_millis(5));
+                    buf[0] = b' ';
+                    return Ok(1);
+                }
+                self.0.read(buf)
+            }
+        }
+        let head = format!("POST /tokenize HTTP/1.1\r\nHost: 127.0.0.1\r\n{length}\r\n\r\n");
+        let begin = Instant::now();
+        assert_eq!(read_full_http_request_with_limits(&mut Stalled(head.as_bytes()), Duration::from_millis(100), 48 * MIB), Err(HttpReadError::TimedOut));
+        assert!(begin.elapsed() < Duration::from_secs(20));
+        limits::release_large();
         // Almost only headers, and the whole body comes in one read with their end.
         for (header_bytes, is_large) in [(32 * MIB - 100, false), (32 * MIB - 50, true)] {
             let start = "POST /tokenize HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nX: ";
