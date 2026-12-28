@@ -86,6 +86,19 @@ impl EngineBackend for Backend {
     fn vision_enabled(&self) -> bool {
         true
     }
+    fn budget_enabled(&self) -> bool {
+        true
+    }
+    /// The script says what comes, whatever would be allowed.
+    fn submit_request_with_grammar<'a>(
+        &'a self,
+        params: &ffi::Ds41ReqParams,
+        prompt: Vec<i32>,
+        _: Vec<vision::PreparedImage>,
+        _: Option<Constraint>,
+    ) -> Result<StepRecv<'a>, i32> {
+        self.submit_request(params, prompt)
+    }
     fn submit_request<'a>(&'a self, _: &ffi::Ds41ReqParams, prompt: Vec<i32>) -> Result<StepRecv<'a>, i32> {
         self.held.lock().unwrap().push(held());
         let batches = self.runs.lock().unwrap().remove(0);
@@ -1004,6 +1017,24 @@ fn a_waiting_request_counts_its_input_for_the_store() {
     };
     // Two fields and their names for each part.
     assert!(held(true) > held(false) + 1000 * 2 * size_of::<(String, JsonVal)>());
+}
+
+/// Half a character, an ignored end token, `</think>`: where the budget ended the thinking, the half is not shown.
+#[test]
+fn half_a_character_before_the_end_by_a_budget() {
+    let half = &tokenizer().encode_literal_bpe("🚀")[..2];
+    // The second </think> ends nothing: the half before it is a part of the answer.
+    let ids = [half, &[crate::EOS_TOKEN_ID], &encode("</think>ok"), half, &encode("</think>")].concat();
+    for (budget, want) in [("null", "\u{FFFD}"), ("4", "\u{FFFD}"), ("3", ""), ("2", "")] {
+        let b = Backend::new(&[("", 1)]);
+        let mut runs = b.runs.lock().unwrap();
+        let steps: Vec<_> = ids.iter().map(|&token_id| ffi::Ds41StepToken { token_id, ..Default::default() }).collect();
+        runs[0].insert(0, Ok(StepBatch::from_slice(&steps)));
+        drop(runs);
+        let ev = events(&b, &new_store(), &format!(r#"{{"input":"x","stream":true,"thinking_token_budget":{budget}}}"#));
+        assert_eq!(joined(&ev, "response.reasoning_text.delta"), want, "{budget}");
+        assert!(joined(&ev, "response.output_text.delta").starts_with("ok\u{FFFD}"), "{budget}");
+    }
 }
 
 #[test]
