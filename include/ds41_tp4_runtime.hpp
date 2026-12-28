@@ -47,6 +47,7 @@
 #include "ds41_tp2_idle_load.hpp"
 #include "ds41_tp2_ws_loan.hpp"
 #include "ds41_shared_prefill.hpp"
+#include "ds41_small_switches.hpp"
 #include "ds41_ced_tail_rows.hpp"
 
 #include <algorithm>
@@ -4043,6 +4044,7 @@ public:
 
     void invalidate_decode_graphs() noexcept;
     bool cuda_graph_enabled() const noexcept { return cuda_graph_enabled_; }
+    std::vector<ds41::SmallSwitch> small_switches() const; // those of the runtime, as the ranks agreed on them
     bool graph_engram_split_enabled() const noexcept { return graph_engram_split_enabled_; }
     void set_graph_engram_split_enabled(bool enabled) noexcept { graph_engram_split_enabled_ = enabled; }
     DecodeGraphCacheStats decode_graph_stats() const noexcept;
@@ -4600,6 +4602,8 @@ private:
     ds41::tp::NvmeOffloadSpec nvme_spec() const noexcept { return ds41::tp::NvmeOffloadSpec::for_world(weights_->world_size()); }
     ForwardConfig           cfg_{};
     Tp4CommHooks            comm_{};
+    uint64_t                graph_folds_ = 0;     // decode steps below position 32 with the graphs of long positions
+    uint64_t                tp2_wave_resets_ = 0; // expert waves whose counters the tile splitter cleared
     EngramRuntimeProvider   engram_{};
     Ds41KvPool              kv_pool_;
     cudaStream_t            stream_ = nullptr;
@@ -6137,6 +6141,7 @@ private:
     void tp2_trace_flush() noexcept;
     void tp2_trace_forget_events() noexcept;
     uint32_t tp2_overflow_staging_slots_ = 0u;
+    uint64_t tp2_early_w13_used_         = 0;    // layers
     int      tp2_early_w13_rows_         = 0;    // DS41_PREFILL_EARLY_W13, scalar waves only
     bool     tp2_early_w13_chunk_        = false;
     int      tp2_few_guesses_rows_       = 0;    // DS41_PREFILL_FEW_GUESSES
@@ -6274,6 +6279,9 @@ private:
 
     // DS41_PREFILL_COPY_COLD: slots borrowed with the layer-major frames, or from scratch for one shared sweep.
     ds41::tp2_ws::Span    tp2_shared_copy_range_{};
+    uint64_t              tp2_shared_copy_slots_ = 0; // 0: DS41_PREFILL_SHARED_COPY has no effect
+    uint64_t              tp2_shared_copies_     = 0; // experts copied there
+    int                   tp2_sp_scratch_        = 0; // DS41_TP2_SP_SCRATCH as agreed; 1 if 2 finds no slot
     int                   tp2_copy_slots_ = 0;
     std::vector<uint8_t*> tp2_copy_refs_;
 };

@@ -282,9 +282,10 @@ bool Ds41Tp4Runtime::tp2_copy_cold(const std::vector<uint16_t>& cold_eids, int b
         }
         cold[eids[i]] = to;
     }
+    const auto at = n > 0 ? reinterpret_cast<uintptr_t>(ds41::tp2::slot_ref_address(tp2_copy_refs_[0])) : uintptr_t{0};
+    const bool scratch = at >= tp2_shared_copy_range_.begin && at < tp2_shared_copy_range_.end;
+    if (scratch) tp2_shared_copies_ += static_cast<uint64_t>(n);
     if (tp2_wave_trace_ && n > 0) {
-        const auto at = reinterpret_cast<uintptr_t>(ds41::tp2::slot_ref_address(tp2_copy_refs_[0]));
-        const bool scratch = at >= tp2_shared_copy_range_.begin && at < tp2_shared_copy_range_.end;
         tp2_wave_trace_->text += "{\"k\":\"Y\",\"b\":" + std::to_string(bank) + ",\"copied\":" + std::to_string(n) +
             ",\"to\":\"" + (scratch ? "scratch" : "slots") + "\"}\n";
     }
@@ -342,6 +343,7 @@ bool Ds41Tp4Runtime::tp2_launch_wave(const Tp2PrefillChunk& c, int s, int ei_beg
     const bool scalar = !c.joined && !tp2_wave_tma_ok(c);
     // TMA W1/W3 uses no counter. The tile splitter can clear the only word W2 reads.
     const bool reset = scalar || !comm_.tp2_wave_reset;
+    if (!reset) ++tp2_wave_resets_;
     if ((reset && !check_cuda(cudaMemsetAsync(ctrs, 0, 4u * sizeof(uint32_t), stream_), "tp2 wave work_ctrs", err_out)) ||
         !check_cuda(cudaMemcpyAsync(d_num, h_num, sizeof(int32_t), cudaMemcpyHostToDevice, stream_),
                     "tp2 wave num_sub", err_out)) {
@@ -975,6 +977,7 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
                     return check_cuda(cudaEventRecord(tp2_pf_bank_ev_[table], stream_), "tp2 stream record early", err_out);
                 })) return false;
             tp2_trace('J', layer, 0, 0, hot, true);
+            ++tp2_early_w13_used_;
             cold_map = d_tp2_pf_ei_map_ + hot;
         }
         const ds41::tp2::StreamWaveRule rule = wl::stream_wave_rule(static_cast<int>(tp2_prefill_bank_slots_), weights_->world_size());

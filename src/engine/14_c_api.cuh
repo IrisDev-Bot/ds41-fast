@@ -2196,6 +2196,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 eng->batch_prefill_enabled ? 1 : 0,
                 eng->pin_cpu_core,
                 static_cast<unsigned long long>(eng->startup_digest));
+            eng->log_small_switches(false);
             if (tp_policy.nvme_offload && eng->tp4_runtime.is_nvme_offload()) {
                 std::fprintf(stderr,
                     "[ds41_engine] rank=%u/%u NVMe offload ACTIVE (avg_cap=%u, min_layer_cap=%u, split_rows=%u, dynamic_k=%d, c1_planner_depth=%d, knapsack_k=%d, dead_rows_tau=%.2f+%.2f*pc, dual_regime=%d, packed_short=%d, suffix_replay=%d, tree_v2_m1=%.1fms, base_k=%d, residency_digest=0x%016llx)\n",
@@ -2296,6 +2297,10 @@ void ds41_engine_destroy(ds41_engine_t* engine) {
     if (engine->redraw_test && engine->cfg.rank == 0) log_redraw_test(engine);
     engine->log_c1_spec_stats("shutdown");
     engine->log_cold_shield_stats();
+    try {
+        if (engine->startup_complete) engine->log_small_switches(true);
+    } catch (...) {
+    }
     // Best-effort atomic SpecMemory persistence on rank 0; exceptions MUST NEVER
     // escape the C ABI or bypass mandatory worker shutdown and GPU quarantine logic!
     if (engine->startup_complete && engine->cfg.rank == 0 && engine->spec_mem_enabled &&
@@ -2866,7 +2871,7 @@ static ds41_status_t ds41_engine_submit_internal(
             prompt_len <= static_cast<size_t>(std::numeric_limits<int32_t>::max()) &&
             !(park_match.found && (park_match.exact_full_prompt ||
               (engine->prefix_scan_skip && ds41::prefix_resume::skip_parked_scan(static_cast<int32_t>(prompt_len), park_match.hit_len,
-                                                     img_marks, engine->slot_images))))) {
+                                                     img_marks, engine->slot_images) && ++engine->prefix_scan_skips != 0u)))) {
             namespace pr = ds41::prefix_resume;
             const auto cands = engine->parked_mgr.lcp_candidates_in_namespace(
                 prompt_tokens, prompt_len, pr::kEncoderCone + pr::kGranule,

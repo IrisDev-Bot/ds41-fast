@@ -1506,6 +1506,7 @@ bool Ds41Tp4Runtime::forward_tokens(
             const bool invariant = env_batch_invariant_exact() > 0;
             gkey_base.short_ctx = decode_graph_short_ctx(max_pos_batch, M, comm_.graph_fold_short, invariant,
                                                          lctx_on, kv_pool_.d_comp_kv_fp4_pool() != nullptr, skip_idx);
+            if (comm_.graph_fold_short && max_pos_batch < 32 && !gkey_base.short_ctx) ++graph_folds_;
             gkey_base.has_spec_snapshot  = kv_pool_.has_active_fork() ? 2u : (kv_pool_.has_any_spec_snapshot() ? 1u : 0u);
             gkey_base.do_head            = do_head ? 1u : 0u;
             gkey_base.engram_mask        = 0u;
@@ -5746,3 +5747,18 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
     return true;
 }
 
+std::vector<ds41::SmallSwitch> Ds41Tp4Runtime::small_switches() const {
+    const bool fold = cuda_graph_enabled_ &&
+        !decode_graph_short_ctx(0, 1, comm_.graph_fold_short, env_batch_invariant_exact() > 0, env_longctx_opt(),
+                                kv_pool_.d_comp_kv_fp4_pool() != nullptr, env_decode_short_idx_skip());
+    const bool waves = nvme_offload_active_;
+    return {
+        {"graph_fold_short", fold ? 1u : 0u, true, graph_folds_},
+        {"wave_reset", waves && tp2_pf_tma_ready_ && comm_.tp2_wave_reset ? 1u : 0u, true, tp2_wave_resets_},
+        {"sp_scratch", waves ? static_cast<uint64_t>(tp2_sp_scratch_) : 0u},
+        {"shared_copy", waves ? tp2_shared_copy_slots_ : 0u, true, tp2_shared_copies_},
+        {"early_w13", waves ? static_cast<uint64_t>(tp2_early_w13_rows_) : 0u, true, tp2_early_w13_used_},
+        // One node waits by default, and two nodes write their own counts at the end.
+        {"engram_in_wait", waves && tp_policy_.sharded_engram ? static_cast<uint64_t>(tp2_engram_in_wait_) : 0u},
+    };
+}

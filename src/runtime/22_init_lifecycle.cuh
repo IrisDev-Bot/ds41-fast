@@ -2625,6 +2625,7 @@ bool Ds41Tp4Runtime::resolve_tp2_compact_slots(bool is_mode_a, bool& out_compact
             *p = nullptr;
         }
         c4_cand_sp_cap_ = 0;
+        tp2_sp_scratch_ = out_loan > before ? 2 : 1;
         std::fprintf(stderr, "[ds41_tp2] rank=%d cyclic scratch released, %u SP loan slots\n", weights_->rank(), out_loan - before);
     }
     if (local_ok != 0ULL && !out_compact) {
@@ -2671,6 +2672,8 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     tp2_step_id_                 = 1ULL;
     tp2_promo_in_wait_           = 0; // both also for a runtime that starts again with more nodes and returns below
     tp2_engram_in_wait_          = 0;
+    tp2_sp_scratch_              = 0;
+    tp2_shared_copy_slots_       = 0;
     tp2_pass_open_               = false;
     tp2_rotate_idle_             = false;
     tp1_lm_subs_                 = 0;
@@ -3602,6 +3605,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
             ds41::tp2_prefill_tma::shared_copy_refs(0, ds41::tp2_prefill_tma::kSharedCopyMinRows, full, tp2_shared_copy_range_, tp2_ws_slots_,
                 tp2_pf_slot_index_, tp2_pool_backing_.resident_slot_stride(), tp2_copy_slots_, refs);
         }
+        tp2_shared_copy_slots_ = refs.size();
         if (refs.empty()) {
             std::fprintf(stderr, "[ds41_tp2] WARNING: DS41_PREFILL_SHARED_COPY has no effect: needs DS41_PREFILL_SHARED, "
                          "DS41_PREFILL_JOIN_CHUNKS, DS41_PREFILL_COPY_COLD, DS41_TP2_WS_LOAN and free scratch memory\n");

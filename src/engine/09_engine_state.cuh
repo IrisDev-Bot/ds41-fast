@@ -227,6 +227,14 @@ struct ds41_engine_t {
         c1_spec_stats.log_summary(tag);
     }
     ds41::cold_shield::Stats cold_shield_stats{};           // DS41_TP2_COLD_SHIELD
+    void log_small_switches(bool at_end) const {
+        if (!use_tp4_runtime) return;
+        auto all = tp4_runtime.small_switches();
+        all.push_back({"prefix_scan_skip", prefix_scan_skip && cfg.rank == 0 ? 1u : 0u, true, prefix_scan_skips});
+        all.push_back({"kv_solo_prep", ds41::multislot_sync::solo_prep(kv_solo_prep, static_cast<int>(cfg.world_size),
+                       tp4_runtime.kv_batch_snapshot_enabled(), 1u, true) ? 1u : 0u, true, kv_solo_preps});
+        std::fputs(ds41::small_switches_line(cfg.rank, all, at_end).c_str(), stderr);
+    }
     void log_cold_shield_stats() const noexcept {
         const auto& s = cold_shield_stats;
         if (s.passes == 0u) return;
@@ -256,6 +264,8 @@ struct ds41_engine_t {
     bool proposal_calibrate_enabled = false; // DS41_PROPOSAL_CALIBRATE (default 0 / OFF unless =1)
     bool spec_fork_enabled = true;           // DS41_SPEC_FORK (default 1, selective 1-row fork-verify for B==1)
     bool kv_solo_prep = ds41::multislot_sync::env_kv_solo_prep();
+    uint64_t kv_solo_preps = 0;      // snapshots made that way
+    uint64_t prefix_scan_skips = 0;  // searches left out by DS41_PREFIX_SCAN_SKIP
     ds41::spec_fork::SelectiveForkConfig spec_fork_cfg{}; // DS41_SPEC_FORK_P1_MAX / P2_MIN
     ds41::ot_fork::SparseOtForkConfig sparse_ot_fork_cfg{}; // DS41_BV_SPARSE_OT_FORK=1, DS41_BV_FORK_MAX_F=1/2
     ds41::c1_dink::C1DinkelbachController c1_dink_ctrl{}; // DS41_C1_DINKELBACH causal C1 Dynamic-K + Joint Fork

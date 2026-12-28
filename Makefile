@@ -855,6 +855,10 @@ $(BUILD)/test_down_line_host: tests/test_down_line_host.cpp include/ds41_down_li
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 test-host: $(BUILD)/test_down_line_host
+$(BUILD)/test_small_switches_host: tests/test_small_switches_host.cpp include/ds41_small_switches.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+test-host: $(BUILD)/test_small_switches_host
 $(BUILD)/test_first_token_host: tests/test_first_token_host.cpp include/ds41_first_token.hpp include/ds41_spec.hpp include/ds41_tp_policy.hpp src/engine/01_request_state.cuh src/engine/12_step_tp4.cuh src/engine/14_c_api.cuh | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
@@ -1538,6 +1542,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_superbatch_host $(BUILD)/test_dspark
 	./$(BUILD)/test_force_prefill_fast_host
 	./$(BUILD)/test_early_publish_host
 	./$(BUILD)/test_down_line_host
+	./$(BUILD)/test_small_switches_host
 	./$(BUILD)/test_first_token_host
 	./$(BUILD)/test_early_work_host
 	./$(BUILD)/test_tree_budget_120_host
