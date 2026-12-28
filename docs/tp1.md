@@ -88,6 +88,8 @@ The server listens on `127.0.0.1:8199` only and has no authentication. To use it
 
 Measured on 2026-12-27 with v0.20.0: default settings, CUDA 13.5.79 build, vision on, GLP off, GPU clock capped at 2,200&nbsp;MHz. After the start, 6.3&nbsp;GiB of memory were free, and RAM held 132 of the 384 experts per layer on average.
 
+All published `speedbench` tables ran with reasoning effort 75: from v0.20.3 on, use `--effort high` to repeat them ([why](benchmarks.md#speedbench-effort)).
+
 | [`speedbench`](https://github.com/knapcio/speedbench) quick, one stream | Decode |
 | :--- | ---: |
 | **All (geomean)** | **21.4&nbsp;tok/s** |
@@ -124,6 +126,17 @@ Prose, temperature 1.0, 400 tokens per answer.
 | Prompt NLL, lower is better | 1.29573 short · 0.55490 at 32K · 0 non-finite |
 
 Low reasoning effort, suite `19827fe1b246`. The SparkIndex was calculated with the script of the board on 2026-12-25. Its scale moves with new entries.
+
+### Long prompts against v0.20.2
+
+v0.20.3 writes faster on one Spark, but reads long prompts about 1% slower. The first token of cold `sparkDash` prompts came after:
+
+| Prompt | 4K | 8K | 16K | 32K | 64K | 128K | 256K |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| v0.20.2, seconds | 2.06 | 2.48 | 3.88 | 6.78 | 12.66 | 24.63 | 50.73 |
+| v0.20.3, seconds | 2.06 | 2.52 | 3.93 | 6.86 | 12.77 | 24.87 | 51.04 |
+
+Means of two starts each at 2,200&nbsp;MHz. From 8K on, both starts of v0.20.3 were slower than both of v0.20.2.
 
 ## Limits
 

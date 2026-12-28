@@ -77,7 +77,7 @@
 
 set -euo pipefail
 
-VERSION="v0.20.2"
+VERSION="v0.20.3"
 SCRIPT_NAME="$(basename "$0")"
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd -P)"
 HTTP_BIND_HOST="127.0.0.1"

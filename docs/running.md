@@ -39,7 +39,7 @@ This guide builds the CUDA library and Rust frontend once, packs the model, and 
 
 **No repacking is needed.** Keep your existing packs and Engram tables. Only `ds41-serve` and `libds41_fast.so` change.
 
-**v0.20.2 has startup protocol revision 27, as v0.20.1; the next version has 28.** Upgrade all ranks together: the launcher checks binary hashes across all nodes.
+**v0.20.3 has startup protocol revision 28; v0.20.1 and v0.20.2 have 27.** Upgrade all ranks together: the launcher checks binary hashes across all nodes.
 
 **Always update both files together, on every node.** Since v0.20.0 the server and the library refuse to run with one of v0.19.0 or older. Two versions with the same number of the C interface, such as v0.18.0 and v0.19.0, can start together, and nothing says that they do not match. The launcher only compares each file across the nodes.
 
@@ -57,6 +57,15 @@ scripts/cluster_start.sh --config cluster.conf
 **Launcher scripts:** update the whole `scripts/` directory. `cluster_4x_start.sh`, `cluster_4x_stop.sh`, `cluster_3x_start.sh` and `cluster_3x_stop.sh` still work and call `cluster_start.sh` and `cluster_stop.sh`. The first start after the update reads both Engram tables of each node once to check them ([`DS41_VERIFY_ENGRAM`](tuning.md#1-operational-settings-scriptsclusterconfexample)).
 
 Native Vision (on by default since v0.10.1) binds the 266 vision tensors zero-copy from the `rank0.ds41` you already have; no repacking is needed. When upgrading from v0.10.0 to v0.10.1, update the launcher and `ds41-serve` together on all nodes (`libds41_fast.so` is unchanged).
+
+### Upgrading to v0.20.3
+
+1. Stop all Sparks: `scripts/cluster_stop.sh --config cluster.conf`
+2. On every Spark, replace the server and the library at the paths that `DS41_SERVE_BIN` and `DS41_LIB` name in your `cluster.conf`, also if that is a library in `build-135/`. Without these two lines they are in `~/ds41-run/`.
+3. Renew the whole `scripts/` directory.
+4. Start: `scripts/cluster_start.sh --config cluster.conf`
+
+The packs stay as they are. On one Spark, `ulimit -l` should say `unlimited` ([why](tp1.md#if-the-start-fails)). With thinking on, a valid `reasoning_effort` in `chat_template_kwargs` counts now, unless the field at the top level sets one: `low` goes from 75 to 50, `high` stays at 75.
 
 ### Upgrading to v0.20.1 and v0.20.2
 
@@ -170,7 +179,7 @@ make -B -j1 lib-cuda \
 
 **Deploy:** either install `build-135/libds41_fast.so` over `~/ds41-run/libds41_fast.so` on all nodes, or point `DS41_LIB` in `cluster.conf` at it.
 
-The `lib-cuda` rule links `libcudart` statically (`--cudart=static`) and emits native `sm_121a` cubins with no embedded PTX so the resulting library runs directly on R595 drivers. At runtime, set `DS41_CUDA_LIB_DIR` in `cluster.conf` to the directory whose `libcublasLt.so.13` you want `dlopen` to resolve. For pictures, put the `libcublas.so.13` of the same version beside it: with two different versions the server can end during a picture or when the picture part is unloaded. One and two Sparks unload it 60&nbsp;s after the last picture by default (`DS41_VISION_IDLE_UNLOAD_SEC`), three and four keep it loaded. The log warns when file names or versions show a difference. For copies without version numbers in their names it cannot tell: in one folder they give no warning, in separate folders they may give one although they fit. These folders hold both: `"$CUDA135/targets/sbsa-linux/lib"` (copied to the same path on all nodes) for `13.11.0.59`, or `/usr/local/cuda-13.0/lib64` for `13.1.1.3`. Ensure neither `libcublasLt.so.13` nor `libcublas.so.13` sits beside `libds41_fast.so`. To roll back to the CUDA 13.0 baseline, rebuild into `BUILD=build-130` with the default `CUDA_HOME=/usr/local/cuda` and redeploy `libds41_fast.so`.
+The `lib-cuda` rule links `libcudart` statically (`--cudart=static`) and emits native `sm_121a` cubins with no embedded PTX so the resulting library runs directly on R595 drivers. At runtime, set `DS41_CUDA_LIB_DIR` in `cluster.conf` to the directory whose `libcublasLt.so.13` you want `dlopen` to resolve. For pictures, put the `libcublas.so.13` of the same version beside it: with two different versions the server can end during a picture or when the picture part is unloaded. One and two Sparks unload it 60&nbsp;s after the last picture by default (`DS41_VISION_IDLE_UNLOAD_SEC`), three and four keep it loaded. The log warns when file names or versions show a difference. A warning does not prevent a crash, so use both files of one version. For copies without version numbers in their names it cannot tell: in one folder they give no warning, in separate folders they may give one although they fit. These folders hold both: `"$CUDA135/targets/sbsa-linux/lib"` (copied to the same path on all nodes) for `13.11.0.59`, or `/usr/local/cuda-13.0/lib64` for `13.1.1.3`. Ensure neither `libcublasLt.so.13` nor `libcublas.so.13` sits beside `libds41_fast.so`. To roll back to the CUDA 13.0 baseline, rebuild into `BUILD=build-130` with the default `CUDA_HOME=/usr/local/cuda` and redeploy `libds41_fast.so`.
 
 <a id="2-pin-the-checkpoint-and-pack-all-four-ranks"></a>
 
@@ -446,7 +455,7 @@ Prompts are byte-identical, control tokens included, to the official DeepSeek-V4
 | `echo: true, logprobs: 1` | Prompt scoring on `/v1/completions`: returns the log probability of every prompt token. Non-streaming, `max_tokens` `0` or `1`. A scoring request waits until running generations finish, and new requests queue behind it until it has run |
 | `logprobs` on `/v1/chat/completions` | Not supported: the field is ignored, and the answer has no log probabilities |
 | Turn thinking off | On `/v1/chat/completions`, any of: `reasoning_effort: "none"`, `enable_thinking: false`, `thinking: false`, `thinking: {"type": "disabled"}`. `chat_template_kwargs` takes the last three too, and `thinking_mode: "chat"` |
-| `reasoning_effort` | `none`, `low`, `medium`, `high`, `max` or a number from 0 to 100. On `/v1/chat/completions` also in `chat_template_kwargs`; the field at the top level wins if both are there |
+| `reasoning_effort` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` or a whole number from 0 to 100. On `/v1/chat/completions` also in `chat_template_kwargs`; the field at the top level wins if both are there. It only counts with thinking on |
 | `temperature` | Zero selects the most likely token. Positive values below 2<sup>−20</sup> are rounded up to 2<sup>−20</sup>. |
 | `top_p`, `top_k`, `min_p` | Served exactly, also together ([order and speed](tuning.md#top_p-top_k-and-min_p)). `/v1/responses` takes only `top_p`. Without `temperature`, it is 1. At `temperature: 0` and for prompt scoring they change nothing. |
 | `frequency_penalty`, `presence_penalty`, `repetition_penalty` on `/v1/chat/completions` | Not supported: the fields are ignored |

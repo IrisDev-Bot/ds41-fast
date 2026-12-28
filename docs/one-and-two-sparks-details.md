@@ -73,7 +73,7 @@ One Spark: `DS41_OFFLOAD_ROUTER_PRED=1` · two Sparks: `DS41_OFFLOAD_ROUTER_PRED
 
 While the GPU computes one layer, the SSD already reads experts that the next layer will probably need. A wrong guess costs a read and nothing else.
 
-- **One Spark** asks the router of the next layer for up to 5 experts and reads all three weight matrices of each (`DS41_OFFLOAD_ROUTER_PRED_W2=1`): the first two of all guesses first, then the third, as soon as the drive is free. Each guess is corrected by how far the last ones for that layer were off in the same request (`DS41_OFFLOAD_ROUTER_PRED_LEARN=1`), except for the last layer. Over 30 prompts one chat went from 21.5 to 21.7&nbsp;tok/s with it (+0.7%, two starts each, same output). A place for a guess takes 35&nbsp;MiB of memory.
+- **One Spark** asks the router of the next layer for up to 5 experts and reads all three weight matrices of each (`DS41_OFFLOAD_ROUTER_PRED_W2=1`): the first two of all guesses first, then the third, as soon as the drive is free. Each guess is corrected by how far the last ones for that layer were off in the same request (`DS41_OFFLOAD_ROUTER_PRED_LEARN=1`), except for the last layer. Tested alone (off against on, two starts each, same output), one chat went from 21.54 to 21.69&nbsp;tok/s over 30 prompts (+0.7%). A place for a guess takes 35&nbsp;MiB of memory.
 - **Two Sparks** guess in two ways and read the first two matrices. A new prompt needs experts that no earlier request has read, and only the router finds those, up to 3 per layer. But it costs a small kernel per layer. So it guesses only while the last steps missed experts (more than 3 per step on average, until 1.5) and past requests had named less than 4% of them (until 8%). Otherwise past requests make the guess, up to 4 per layer, and only while guesses like it have been right often enough: they are free, and with a prompt that came again they named a third of the missing experts. A place for a guess takes 17&nbsp;MiB per Spark, a 4-bit copy of the routers 37&nbsp;MiB.
 
 Two Sparks, one chat, 2,200&nbsp;MHz, temperature 0, the first 160 tokens of new prompts, against past requests alone. Four starts, both ways in turns inside each:
@@ -159,7 +159,7 @@ The kernel that waits for the SSD reads the copy orders once and puts them into 
 
 One Spark · `DS41_TP1_ROTATE_SLOTS=8` · on
 
-Eight places per layer lie in memory that the SSD can write. A new expert stays where it was read, and an older one that is not needed moves out of its way while the GPU waits for the SSD. Over 30 prompts one chat went from 21.6 to 21.8&nbsp;tok/s (+0.9%, two starts each, same output). It needs compact expert files and no limit for locked memory (`ulimit -l`: `unlimited`). If something is missing, the start says so and experts are copied to their places as before. `0` switches it off.
+Eight places per layer lie in memory that the SSD can write. A new expert stays where it was read, and an older one that is not needed moves out of its way while the GPU waits for the SSD. Tested alone (off against on, two starts each, same output), one chat went from 21.62 to 21.80&nbsp;tok/s over 30 prompts (+0.9%). It needs compact expert files and no limit for locked memory (`ulimit -l`: `unlimited`). If something is missing, the start says so and experts are copied to their places as before. `0` switches it off.
 
 ### Early copies
 
