@@ -2142,12 +2142,15 @@ test-offload-router-pred-gpu: $(BUILD)/test_offload_router_pred_gpu
 	./$(BUILD)/test_offload_router_pred_gpu
 
 # DS41_TP2_EARLY_PROMOTE: the two halves of a promotion write the same bytes as one copy. No model needed.
-.PHONY: test-tp2-early-promote-gpu
-$(BUILD)/test_tp2_early_promote_gpu: tests/test_tp2_early_promote_gpu.cu include/ds41_tp2_split_moe.cuh include/ds41_tp2_compact_slot.hpp include/ds41_tp2_doorbell_abi.hpp | $(BUILD)
+.PHONY: test-tp2-early-promote-gpu test-tp2-sp-scratch-gpu
+$(BUILD)/test_tp2_early_promote_gpu: tests/test_tp2_early_promote_gpu.cu include/ds41_tp2_split_moe.cuh include/ds41_tp2_compact_slot.hpp include/ds41_tp2_doorbell_abi.hpp include/ds41_tp2_ws_loan.hpp include/ds41_tp_layout.hpp | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) $< -o $@
 
 test-tp2-early-promote-gpu: $(BUILD)/test_tp2_early_promote_gpu
 	./$(BUILD)/test_tp2_early_promote_gpu
+
+test-tp2-sp-scratch-gpu: $(BUILD)/test_tp2_early_promote_gpu
+	./$(BUILD)/test_tp2_early_promote_gpu --sp-scratch
 
 # DS41_TP2_COMBINE_TX on one GB10: the bytes in the send buffer, the request for the ring, and the time of both paths.
 .PHONY: test-tp2-combine-tx-gpu

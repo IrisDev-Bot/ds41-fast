@@ -2575,9 +2575,17 @@ bool Ds41Tp4Runtime::resolve_tp2_compact_slots(bool is_mode_a, bool& out_compact
         return is_mode_a ? ds41::tp2_ws::count_slots(ds41::tp2_ws::cut_slots(tp2_ws_tails_, stride)) : 0u;
     };
     const bool auto_cap = tp2_stage_a::is_tp2_avg_cap_auto(std::getenv("DS41_TP2_AVG_CAP"));
+    namespace ws = ds41::tp2_ws;
+    const auto output = [&](const __nv_bfloat16* p) {
+        const uintptr_t at = reinterpret_cast<uintptr_t>(p);
+        return ws::Span{at, at + static_cast<size_t>(c4_cand_sp_cap_) * kHiddenSize * sizeof(*p)};
+    };
+    const ws::SpOutputs outputs{output(d_sub_out_bf16_), output(d_sub_out_band_bf16_)};
+    const uint64_t sp = tp_policy_.sp_prefill && !ced_cyclic4_on()
+        ? ws::sp_vote(std::getenv("DS41_TP2_SP_SCRATCH"), is_mode_a && tp2_ws_mode_ != ws::Mode::Off, outputs) : 0ULL;
     const uint64_t own_vote = ds41::tp2_ws::slot_vote(
         local_ok != 0ULL, loan_slots(layout.stride_bytes), loan_slots(layout.raw.slot_bytes), auto_cap,
-        tp2_stage_a::large_banks_fit(weights_->world_size(), is_mode_a, auto_cap, read_host_mem_available_mib_cqsp64()));
+        tp2_stage_a::large_banks_fit(weights_->world_size(), is_mode_a, auto_cap, read_host_mem_available_mib_cqsp64())) | sp;
     std::array<uint64_t, kWorldSize> votes{};
     const bool can_vote = static_cast<bool>(comm_.allgather_host_small);
     if (can_vote && !comm_.allgather_host_small(&own_vote, votes.data(), sizeof(uint64_t), comm_seq_++)) {
@@ -2592,6 +2600,17 @@ bool Ds41Tp4Runtime::resolve_tp2_compact_slots(bool is_mode_a, bool& out_compact
     out_compact = tp2_stage_a::compact_slots_agreed(local_ok != 0ULL, weights_->world_size(), all);
     out_loan    = ds41::tp2_ws::loan_slots_agreed(out_compact, own_vote, weights_->world_size(), all);
     out_large_banks = ds41::tp2_ws::large_banks_agreed(weights_->world_size(), own_vote, all);
+    const uint32_t before = out_loan;
+    if (ws::sp_agreed(weights_->world_size(), all, outputs, out_compact ? layout.stride_bytes : layout.raw.slot_bytes,
+                      tp2_ws_tails_, out_loan)) {
+        // Only the cyclic indexer uses these. Release before measuring MemAvailable for the expert slabs.
+        for (auto** p : {&d_c4_cblk_sp_, &d_c4_ccnt_sp_, &d_c4_local_topk_, &d_c4_local_topk_n_}) {
+            if (*p) cudaFree(*p);
+            *p = nullptr;
+        }
+        c4_cand_sp_cap_ = 0;
+        std::fprintf(stderr, "[ds41_tp2] rank=%d cyclic scratch released, %u SP loan slots\n", weights_->rank(), out_loan - before);
+    }
     if (local_ok != 0ULL && !out_compact) {
         why = can_vote ? "the peer rank needs raw slots" : "no collective to agree with the peer rank";
     }

@@ -521,6 +521,7 @@ std::vector<Row> table() {
              int rows = 0;
              return ds41::tp2_ws::parse_head_rows(std::getenv("DS41_TP2_WS_LOAN_ROWS"), rows) ? n(rows) : std::string("refused");
          }},
+        {"DS41_TP2_SP_SCRATCH", "0", kOptIn, [] { return n(static_cast<int>(ds41::tp2_ws::sp_vote(std::getenv("DS41_TP2_SP_SCRATCH"), false, {}) >> 48)); }},
         {"DS41_TP2_PREFILL_SEED_ROWS", "1", kValue, [] {
              return n(ds41::tp2_wave_lm::parse_tp2_prefill_seed_rows_env(std::getenv("DS41_TP2_PREFILL_SEED_ROWS"), 1)); }},
         {"DS41_TP2_NEW_CHAT", "1", kOn, [] {

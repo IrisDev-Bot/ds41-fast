@@ -134,6 +134,63 @@ void test_plan() {
     CHECK(ws::auto_cap_agreed(big, 2, both(big, v).data()) && ws::loan_slots_agreed(true, big, 2, both(big, v).data()) == 377u && (big & 1ULL) == 1ULL);
 }
 
+void test_sp_scratch() {
+    const auto outputs = [](int rows, uintptr_t offset) {
+        const auto n = ds41::tp::sp_stride(ds41::tp::sp_alloc_rows(rows, 2), 2);
+        const size_t bytes = n * ds41::kHiddenSize * 2u;
+        const uintptr_t a = (1u << 28) + offset, b = 1u << 29;
+        return ws::SpOutputs{{{a, a + bytes}, {b, b + bytes}}};
+    };
+    const auto a = outputs(18432, 0), b = outputs(18432, 256);
+    const uint64_t base = ws::slot_vote(true, 446, 420, true, true);
+    const auto both = base | ws::sp_vote("2", true, a);
+    const auto trim = base | ws::sp_vote("1", true, b);
+    CHECK(trim != base && trim == (base | ws::sp_vote("2", false, a)));
+    CHECK(ws::sp_vote(nullptr, true, a) == 0u);
+    for (const char* v : {"", "0", "3", "21", "on"}) CHECK(!ws::sp_vote(v, true, a));
+    const auto run = [&](int ranks, const uint64_t* votes, const ws::SpOutputs& out, bool compact, int expected) {
+        const auto stride = compact ? kLayoutW2.stride_bytes : kLayoutW2.raw.slot_bytes;
+        std::vector<ws::Span> tails;
+        uint32_t loan = 0u;
+        CHECK(ws::sp_agreed(ranks, votes, out, stride, tails, loan) == (expected >= 0));
+        if (expected <= 0) { CHECK(!loan && tails.empty()); return; }
+        const auto regions = ws::cut_slots(tails, stride);
+        CHECK(loan == uint32_t(expected) && regions.size() == 2 && ws::count_slots(regions) == loan);
+        for (size_t i = 0; i < regions.size(); ++i) {
+            const auto fits = [&](const ws::Region& r) {
+                return r.first >= out[i].begin && r.first % ws::kSlotAlign == 0 &&
+                       r.first + r.slots * stride <= out[i].end;
+            };
+            const auto& r = regions[i];
+            CHECK(fits(r));
+            CHECK(!fits({r.first + 1, r.slots}) && !fits({r.first, r.slots + 1}));
+            CHECK(!fits(regions[1 - i]));
+        }
+    };
+    uint64_t votes[] = {both, base | ws::sp_vote("2", true, b)};
+    for (int w : {1, 3, 4}) run(w, votes, a, true, -1);
+    run(2, nullptr, a, true, -1);
+    for (bool compact : {false, true}) {
+        CHECK(ws::loan_slots_agreed(compact, both, 2, votes) == (compact ? 446u : 420u));
+        run(2, votes, a, compact, 20);
+        run(2, votes, b, compact, 20);
+    }
+    votes[1] = base | ws::sp_vote("2", true, outputs(16384, 0));
+    run(2, votes, a, true, 18);
+    votes[1] = trim;
+    run(2, votes, a, true, 0);
+    votes[1] = base;
+    run(2, votes, a, true, -1);
+    std::swap(votes[0], votes[1]);
+    run(2, votes, b, true, -1);
+
+    ws::Owner owner;
+    CHECK(owner.next(1, false) == ws::Step::Keep && owner.next(1, false) == ws::Step::Lend);
+    auto faulty = owner;
+    CHECK(faulty.next(ws::claim_rows(640, false, false), false) == ws::Step::Keep && faulty.lent);
+    CHECK(owner.next(ws::claim_rows(640, true, false), false) == ws::Step::TakeBack && !owner.lent);
+}
+
 void test_arena() {
     const auto no_alloc = [](auto**, size_t, const char*) { return false; };
     const auto measure = [&](const ar::RuntimeScratchDims& d, std::vector<std::pair<size_t, size_t>>& spans) {
@@ -405,6 +462,7 @@ void test_proxy(bool compact, bool compact_file) {
 
 int main() {
     test_plan();
+    test_sp_scratch();
     test_arena();
     test_directory(0u);
     test_directory(8u);

@@ -24,6 +24,8 @@
 // Exit code: 0 = every byte equal, 1 = a difference or a CUDA error.
 #include "ds41_tp2_compact_slot.hpp"
 #include "ds41_tp2_split_moe.cuh"
+#include "ds41_tp2_ws_loan.hpp"
+#include "ds41_tp_layout.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -420,10 +422,70 @@ void check_movers(Rig& r, int grid) {
     r.moving = 0u;
 }
 
+// Replay into both SP outputs, comparing every byte with ordinary resident slots.
+void check_sp_scratch(Form form) {
+    namespace ws = ds41::tp2_ws;
+    Rig r(1152, form);
+    const size_t rows = ds41::tp::sp_stride(ds41::tp::sp_alloc_rows(18432, 2), 2);
+    const size_t bytes = rows * ds41::kHiddenSize * 2u, guard = 256u;
+    uint8_t* mem = nullptr;
+    const size_t total = 2 * bytes + 3 * guard;
+    CHECK_CUDA(cudaMalloc(&mem, total));
+    const uintptr_t a = reinterpret_cast<uintptr_t>(mem) + guard, b = a + bytes + guard;
+    const ws::SpOutputs out{{{a, a + bytes}, {b, b + bytes}}};
+    const uint64_t vote = ws::sp_vote("2", true, out), votes[] = {vote, vote};
+    std::vector<ws::Span> tails;
+    uint32_t loan = 0;
+    CHECK(ws::sp_agreed(2, votes, out, r.stride, tails, loan) && loan == 20);
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    CHECK_CUDA(cudaStreamSynchronize(r.s));
+    CHECK_CUDA(cudaStreamBeginCapture(r.s, cudaStreamCaptureModeGlobal));
+    r.promote(16, false);
+    CHECK_CUDA(cudaStreamEndCapture(r.s, &graph));
+    CHECK_CUDA(cudaGraphInstantiate(&exec, graph, 0));
+    uint64_t seq = 0;
+    uint8_t* const ordinary = r.resident;
+    const auto run = [&](uint8_t* dst) {
+        r.resident = dst;
+        r.arm(++seq, false);
+        r.land(false); r.land(true); r.w2_done(seq);
+        if (dst == ordinary) r.promote(16, false);
+        else CHECK_CUDA(cudaGraphLaunch(exec, r.s));
+        CHECK_CUDA(cudaStreamSynchronize(r.s));
+        CHECK(r.published(seq) && r.counters_clear());
+        r.resident = ordinary;
+    };
+    std::vector<uint8_t> expected(total, 0xA5), got(total);
+    CHECK_CUDA(cudaMemset(mem, 0xA5, total));
+    for (const auto& region : ws::cut_slots(tails, r.stride)) {
+        CHECK(region.slots == 2 * kExperts);
+        for (int i = 0; i < 2; ++i) {
+            ++r.turn;
+            run(ordinary);
+            const auto ref = r.slots();
+            r.check_slots(ref);
+            auto* p = reinterpret_cast<uint8_t*>(region.first + i * ref.size());
+            run(p);
+            std::memcpy(expected.data() + (p - mem), ref.data(), ref.size());
+        }
+    }
+    CHECK_CUDA(cudaMemcpy(got.data(), mem, total, cudaMemcpyDeviceToHost));
+    CHECK(got == expected);
+    CHECK_CUDA(cudaGraphExecDestroy(exec));
+    CHECK_CUDA(cudaGraphDestroy(graph));
+    CHECK_CUDA(cudaFree(mem));
+}
+
 double ms(cudaEvent_t a, cudaEvent_t b) { float t = 0; CHECK_CUDA(cudaEventElapsedTime(&t, a, b)); return t; }
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--sp-scratch") == 0) {
+        for (const auto form : {Form::kRaw, Form::kCompactFile}) check_sp_scratch(form);
+        std::puts("PASS test-tp2-sp-scratch-gpu\nPASS");
+        return 0;
+    }
     for (const int inter : {1152, 2304}) {
         for (const Form form : {Form::kRaw, Form::kCompactSlots, Form::kCompactFile}) {
             Rig r(inter, form);
@@ -670,6 +732,6 @@ int main() {
             }
         }
     }
-    std::printf("PASS test_tp2_early_promote_gpu\n");
+    std::printf("PASS test_tp2_early_promote_gpu\nPASS\n");
     return 0;
 }
