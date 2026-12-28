@@ -341,13 +341,58 @@ static void test_slots_and_forks(uint32_t seed) {
     }
     CHECK(drafted > 0 && tags > 0 && forks > 0, "%d words and %d special tokens drafted, %d forks", drafted, tags, forks);
 }
+// Special tokens with numbers up to the last one of the model come out as they went in.
+static void test_special_numbers() {
+    Toy toy;
+    toy.tok.resize(static_cast<size_t>(ds41::kVocabSize));
+    for (int32_t id : {4, 63, 64, 127, 128, 4095, 4096, 128127, 128255, 128895, ds41::kVocabSize - 1}) {
+        std::vector<int32_t> line = toy.encode("The sign on the gate says ");
+        const size_t at = line.size();
+        line.push_back(id);
+        for (const int32_t t : toy.encode("and there is nothing else.\n")) line.push_back(t);
+        EditCopy e(tokenizer(toy));
+        for (const int32_t t : line) e.append(t);
+        e.begin_answer();
+        for (size_t i = 0; i < at; ++i) e.append(line[i]);
+        const Draft d = e.propose(Draft::kMax);
+        CHECK(d.n > 1 && d.token[0] == id && d.token[1] == line[at + 1], "special token %d: %d drafts, the first %d", id, d.n, d.n ? d.token[0] : -1);
+    }
+}
+// A word may hold the byte 0xFF, which marks a special token in the text. Here a word and the two bytes behind it spell the
+// mark of a special token with the number of the word. It is none, and nothing behind the end of the text is read.
+static void test_word_like_a_mark() {
+    struct Bytes { // every byte is a token, and one word has two
+        int32_t word; std::string text; std::vector<std::string> byte;
+    };
+    const auto text = [](void* c, int32_t id) -> std::string_view {
+        const auto& v = *static_cast<Bytes*>(c);
+        return id == v.word ? std::string_view(v.text) : id >= 4 && id < 260 ? std::string_view(v.byte[static_cast<size_t>(id - 4)]) : std::string_view();
+    };
+    const auto encode = [](void*, const uint8_t* s, int n, int32_t* out, int cap) { for (int i = 0; i < n && n <= cap; ++i) out[i] = s[i] + 4; return n <= cap ? n : -1; };
+    for (const int bits : {6, 7}) {
+        const int32_t low = (1 << bits) - 1, word = bits == 6 ? 1 << 12 | 1 << 6 | 2 : low << 7 | low; // 7: both bytes behind it are 0xFF
+        const int32_t first = word >> 2 * bits, b1 = 0x80 | (word >> bits & low), b2 = 0x80 | (word & low);
+        Bytes v{word, {static_cast<char>(0xFF), static_cast<char>(0x80 | first)}, {}};
+        for (int i = 0; i < 256; ++i) v.byte.emplace_back(1, static_cast<char>(i));
+        EditCopy e({&v, text, encode, Toy::kEnd, Toy::kUser, Toy::kAssistant});
+        const std::string before = "match_prefix_01 ";
+        for (const char c : before) e.append(static_cast<uint8_t>(c) + 4);
+        for (const int32_t t : {word, b1 + 4, b2 + 4, 'a' + 4}) e.append(t);
+        e.begin_answer();
+        for (const char c : before) e.append(static_cast<uint8_t>(c) + 4);
+        for (int n = 0; n <= 1; ++n) {
+            const Draft d = e.propose(Draft::kMax, &word, n);
+            CHECK(d.n == 0 || d.token[0] == (n ? b1 + 4 : word), "%d bits, %d known: %d comes behind it", bits, n, d.token[0]);
+        }
+    }
+}
 // Broken text that spells special token 257, which only the request beside this one has seen: it must not come out.
 static void test_special_token_of_another() {
     Toy toy;
     toy.tok.resize(300);
     EditCopy other(tokenizer(toy)), e(tokenizer(toy));
     other.append(257);
-    const std::string line = "The sign on the old gate says #\xFF\x80\x82\x81# and nothing else.\n";
+    const std::string line = "The sign on the old gate says #\xFF\x80\x84\x81# and nothing else.\n";
     for (const int32_t t : toy.encode(line)) e.append(t);
     e.begin_answer();
     int drafted = 0;
@@ -671,6 +716,8 @@ int main() {
     test_end_of_message(Toy::kUser);
     test_end_of_message(0);
     test_special_token_of_another();
+    test_special_numbers();
+    test_word_like_a_mark();
     for (uint32_t s = 1; s <= 40; ++s) test_slots_and_forks(s);
     for (uint32_t s = 1; s <= 200; ++s) test_random(s);
     std::printf(g_fail ? "%d checks failed\n" : "edit copy: all checks passed\n", g_fail);

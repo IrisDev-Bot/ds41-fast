@@ -198,7 +198,7 @@ private:
         observe(id);
         const uint32_t from = size();
         const std::string s = bytes_of(id);
-        if (static_cast<uint8_t>(s[0]) == kEsc && std::find(special_.begin(), special_.end(), id) == special_.end()) special_.push_back(id);
+        if (tk_.text(tk_.ctx, id).empty() && std::find(special_.begin(), special_.end(), id) == special_.end()) special_.push_back(id);
         text_.insert(text_.end(), s.begin(), s.end());
         begs_.push_back(from);
         if (answer_ != UINT32_MAX) {
@@ -211,14 +211,15 @@ private:
         index_tail();
     }
 
-    // A token without text (a special token of the chat format) is kEsc and three bytes with its number.
+    // A token without text (a special token of the chat format) is kEsc and three bytes with its number, six bits each: none of
+    // them is kEsc. A word may hold that byte, too, so only an empty text tells a special token.
     static constexpr uint8_t kEsc = 0xFF;
     static constexpr size_t kEscLen = 4;
     std::string bytes_of(int32_t id) const {
         const std::string_view s = tk_.text(tk_.ctx, id);
         if (!s.empty()) return std::string(s);
-        const auto part = [&](int shift) { return static_cast<char>(0x80 | (id >> shift & 0x7F)); };
-        return {static_cast<char>(kEsc), part(14), part(7), part(0)};
+        const auto part = [&](int shift) { return static_cast<char>(0x80 | (id >> shift & 0x3F)); };
+        return {static_cast<char>(kEsc), part(12), part(6), part(0)};
     }
     struct Overlay {
         std::vector<uint8_t> text;
@@ -945,7 +946,7 @@ private:
                 ids.resize(n + static_cast<size_t>(k));
             }
             if (q + kEscLen > s.size()) break;
-            const int32_t id = (s[q + 1] & 0x7F) << 14 | (s[q + 2] & 0x7F) << 7 | (s[q + 3] & 0x7F);
+            const int32_t id = (s[q + 1] & 0x3F) << 12 | (s[q + 2] & 0x3F) << 6 | (s[q + 3] & 0x3F);
             if (std::find(special_.begin(), special_.end(), id) == special_.end()) break; // mixed up by a change
             ids.push_back(id);
             a = q + kEscLen;
@@ -973,9 +974,10 @@ private:
         size_t pos = head + given;
         for (size_t i = skip; i < ids.size() && d.n < cap; ++i) {
             if (ids[i] == tk_.user || ids[i] == tk_.assistant) break; // the next message
-            const bool special = s[pos] == kEsc;
-            const size_t e = pos + (special ? kEscLen : tk_.text(tk_.ctx, ids[i]).size());
-            if (e == pos) break;
+            const std::string_view text = tk_.text(tk_.ctx, ids[i]);
+            const bool special = text.empty();
+            const size_t e = pos + (special ? kEscLen : text.size());
+            if (e > s.size() || special != (s[pos] == kEsc)) break;
             if (!special) { // may change with the text that follows
                 if (e >= s.size() && !(ov.closed && ends_unit(s))) break;
                 if (e + 1 >= s.size() && e < s.size() && !ov.closed && !safe_cut(s[e - 1], s[e])) break;
