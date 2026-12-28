@@ -16,6 +16,7 @@ The generated tokens stay the same. Measured with one chat over 30 prompts, with
 
 **New switches, off by default**
 
+- `DS41_EDIT_COPY_CHATS=8` offers [copied drafts with changes](docs/tuning.md) with 2 to 8 chats at once, too. Not measured on Sparks yet.
 - `DS41_COPY_DRAFT_CHATS=1` keeps the word-for-word lookup for a chat that runs alone.
 
 **Fixed**

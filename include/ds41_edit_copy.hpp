@@ -138,22 +138,25 @@ class EditCopy {
 public:
     explicit EditCopy(Tokenizer tk, Params p = {}) : tk_(tk), par_(p) {}
 
-    // The prompt, then the tokens of the answer. They wait for catch_up(): only a request that runs alone drafts from
-    // here, and a long prompt takes a while.
+    // The prompt, then the tokens of the answer. They wait for catch_up(): not every request drafts from here.
     void store_prompt(const int32_t* ids, size_t n) { toks_.assign(ids, ids + n); prompt_ = n; }
     void store(int32_t id) { toks_.push_back(id); }
     bool has_prompt() const noexcept { return prompt_ != SIZE_MAX; }
-    // Until it has run, propose() gives nothing.
-    void catch_up() {
+    // Until all of them are done, propose() gives nothing. At most `most` tokens of the answer at once: one of them costs
+    // as much as a hundred of the prompt.
+    void catch_up(size_t most = SIZE_MAX) {
         while (true) {
             if (begs_.size() == prompt_ && answer_ == UINT32_MAX) { answer_ = size(); index_words(); }
-            if (begs_.size() == toks_.size()) return;
+            if (begs_.size() == toks_.size() || (answer_ != UINT32_MAX && most-- == 0)) return;
             learn(toks_[begs_.size()]);
         }
     }
     void append(int32_t id) { store(id); catch_up(); }
     // The answer starts here: what stands before may be a source of values.
     void begin_answer() { prompt_ = toks_.size(); catch_up(); }
+
+    // Would the draft have had at least one in `n` tokens of the answer right?
+    bool right_one_in(size_t n) const noexcept { return n * right_ >= begs_.size() - std::min(prompt_, begs_.size()); }
 
     const Cursor& cursor() const noexcept { return cur_; }
     uint32_t size() const noexcept { return static_cast<uint32_t>(text_.size()); }
@@ -755,7 +758,7 @@ private:
     static int8_t why(Why w, int n) noexcept { return static_cast<int8_t>(w + std::clamp(n, 0, 2)); }
     // Long agreement alone does not say that the answer copies. As long as less than a sixteenth of it was copied right,
     // it counts no more than a shorter one: a sentence may only begin like an earlier one.
-    bool copies() const noexcept { return 16u * right_ >= begs_.size() - std::min(prompt_, begs_.size()); }
+    bool copies() const noexcept { return right_one_in(16); }
     int8_t literal(const Cursor& c) const noexcept { return static_cast<int8_t>(kLiteral + (c.agreed < 16 ? 0 : c.agreed < 32 || !copies() ? 1 : c.agreed < 96 ? 2 : 3)); }
     // Rules that have not explained this difference before. In prose they are nearly always wrong, in lists often right:
     // such a rule is only listened to once it would have been right in this answer. observe() asks it all the same.
@@ -1046,6 +1049,46 @@ int best_length(const Draft& d, double rate, double chain, double tokens, double
 // A draft instead of the drafter's has to promise this many tokens more: what it promises is less certain.
 inline constexpr double kFrontMargin = 0.2;
 
+// Several chats at once (DS41_EDIT_COPY_CHATS) share the rows of a pass, and the row budget picks the drafts of all of them
+// by their chance. offer() decides what one chat enters with: the drafter's tokens alone, with a copy behind them, or a
+// copy in their place. The drafter has run by then, so its tokens and their chances are known.
+enum class Offer : uint8_t { kNoCopy, kBehind, kInstead };
+// Only in an answer that copies: below one right token in four, copies earned less than the rows they took from others.
+inline constexpr size_t kChatsRightOneIn = 4;
+inline constexpr float  kRowWorth = 0.5f;      // a draft with a smaller chance seldom gets a row
+inline constexpr size_t kChatsLearnMost = 64;  // tokens per step: all chats wait for one that has a long answer to catch up
+
+// `survival` has the chance of each of the `drafted` tokens to be reached and right, and gets those of the chosen drafts.
+// `copy` gets the copied tokens, at least kMinCopyK. All drafts together are at most `cap`.
+inline Offer offer(std::unique_ptr<EditCopy>& e, int cap, const int32_t* drafted, std::vector<float>& survival,
+                   std::vector<int32_t>& copy) noexcept {
+    if (!e) return Offer::kNoCopy;
+    try {
+        e->catch_up(kChatsLearnMost);
+        if (!e->right_one_in(kChatsRightOneIn)) return Offer::kNoCopy;
+        const int k = static_cast<int>(survival.size());
+        const auto chain = [](std::vector<float> s, const Draft& d) {
+            float all = s.empty() ? 1.f : s.back();
+            for (int j = 0; j < d.n && d.n >= kMinCopyK; ++j) s.push_back(all *= d.p[j]);
+            return s;
+        };
+        const auto worth = [](const std::vector<float>& s) {
+            double sum = 0.0;
+            for (const float p : s) sum += std::max(0.f, p - kRowWorth);
+            return sum;
+        };
+        const Draft alone = e->propose(cap), behind = k > 0 ? e->propose(cap - k, drafted, k) : Draft{};
+        auto a = chain({}, alone), b = chain(survival, behind);
+        const bool instead = worth(a) > worth(b) + kFrontMargin;
+        if (!instead && static_cast<int>(b.size()) == k) return Offer::kNoCopy;
+        const Draft& d = instead ? alone : behind;
+        copy.assign(d.token, d.token + d.n);
+        survival.swap(instead ? a : b);
+        return instead ? Offer::kInstead : Offer::kBehind;
+    } catch (...) { e.reset(); }
+    return Offer::kNoCopy;
+}
+
 // What a step saves when the drafter does not run, measured on one and two Sparks (budget of v0.19.0).
 inline double drafter_ms(int world_size, int k) noexcept {
     return world_size == 1 ? 6.6 : world_size == 2 ? 4.0 : 2.10 + 0.25 * k;
@@ -1053,15 +1096,24 @@ inline double drafter_ms(int world_size, int k) noexcept {
 
 // DS41_EDIT_COPY: 0 = off, 1 = on, 2 to 15 = on with at most this many tokens. Read by rank 0, which drafts for all.
 // On by default. One node has room for 11 tokens (kOneNodePrefillBankSlots).
+// DS41_EDIT_COPY_CHATS: also with 2 to this many chats at once, at most 8. Default 0: only a chat that runs alone.
 struct Config {
+    static constexpr int kMostChats = 8;
     int max_k = 0;
+    int max_chats = 0;
+    bool several(int chats) const noexcept { return max_k > 0 && chats >= 2 && chats <= max_chats; }
     static Config from_env(int /*world_size*/) noexcept {
-        const char* v = std::getenv("DS41_EDIT_COPY");
-        if (!v || !*v) return {kv_layout::kMaxCopyK};
-        char* end = nullptr;
-        const long k = std::strtol(v, &end, 10);
-        if (*end != '\0' || k <= 0) return {};
-        return {k == 1 ? kv_layout::kMaxCopyK : static_cast<int>(std::min<long>(k, kv_layout::kMaxCopyK))};
+        const auto number = [](const char* name, long unset) {
+            const char* v = std::getenv(name);
+            if (!v || !*v) return unset;
+            char* end = nullptr;
+            const long n = std::strtol(v, &end, 10);
+            return *end != '\0' ? 0L : n;
+        };
+        const long k = number("DS41_EDIT_COPY", 1);
+        if (k <= 0) return {};
+        return {k == 1 ? kv_layout::kMaxCopyK : static_cast<int>(std::min<long>(k, kv_layout::kMaxCopyK)),
+                static_cast<int>(std::clamp<long>(number("DS41_EDIT_COPY_CHATS", 0), 0, kMostChats))};
     }
 };
 
