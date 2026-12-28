@@ -445,6 +445,7 @@ public:
             handoff_ready_        = false;
             handoff_has_cells_    = false;
             staging_lent_         = false;
+            guesses_lent_         = false;
             decode_using_staging_ = false;
             handoff_doorbell_     = nullptr;
             handoff_engine_       = nullptr;
@@ -540,6 +541,7 @@ public:
             handoff_ready_        = true;
             handoff_has_cells_    = (backing_.cells != nullptr);
             staging_lent_         = false;
+            guesses_lent_         = false;
             decode_using_staging_ = false;
             handoff_doorbell_     = doorbell_;
             handoff_engine_       = engine_;
@@ -618,6 +620,7 @@ public:
             handoff_ready_        = false;
             handoff_has_cells_    = false;
             staging_lent_         = false;
+            guesses_lent_         = false;
             decode_using_staging_ = false;
             handoff_doorbell_     = nullptr;
             handoff_engine_       = nullptr;
@@ -839,7 +842,24 @@ public:
     // Serialized by dedicated handoff_mu_ (never held across NVMe I/O or waits), so lend_staging() neither
     // races on doorbell_/engine_ teardown nor blocks behind an active decode request.
     bool lend_staging(bool take) noexcept {
-        std::unique_lock<std::mutex> lk(handoff_mu_);
+        if (!cfg_.keep_guesses) return hand_over_staging(take);
+        if (!hand_over_staging(take)) return false;
+        guesses_lent_ = take;
+        if (!take) return true;
+        // Exclude the next pump, join the last one and drain its writes before the loan.
+        std::lock_guard<std::mutex> io(io_mu_);
+        if (!initialized_ || is_faulted() || !guesses_lent_) return false;
+        set_lookahead_plan_locked({});
+        if (reading_ahead_locked() && !collect_lookahead_locked(true)) return false;
+        for (uint32_t s = backing_.cells->ahead(); s < probation_.size(); ++s) {
+            if (!cell_is_free_locked(DriveCells::Ring::Ahead, s)) return false;
+            probation_[s] = {};
+        }
+        return true;
+    }
+
+    bool hand_over_staging(bool take) noexcept {
+        std::lock_guard<std::mutex> lk(handoff_mu_);
         if (!handoff_ready_ || !handoff_has_cells_) return false;
         if (!take) {
             if (!staging_lent_) return false;
@@ -856,18 +876,6 @@ public:
             return false;
         }
         staging_lent_ = true;
-        if (cfg_.keep_guesses) {
-            lk.unlock();
-            // Exclude the next pump, join the last one and drain its writes before the loan.
-            std::lock_guard<std::mutex> io(io_mu_);
-            if (!initialized_ || is_faulted() || !staging_lent_) return false;
-            set_lookahead_plan_locked({});
-            if (reading_ahead_locked() && !collect_lookahead_locked(true)) return false;
-            for (uint32_t s = backing_.cells->ahead(); s < probation_.size(); ++s) {
-                if (!cell_is_free_locked(DriveCells::Ring::Ahead, s)) return false;
-                probation_[s] = {};
-            }
-        }
         return true;
     }
 
@@ -1553,7 +1561,7 @@ private:
     // best guess first. Stops as soon as a request arrives and never waits. Returns true if anything moved.
     // `tail` is the lane of a demand read that is about to end; then `served_seq` is the request of that read.
     bool pump_lookahead_locked(uint64_t served_seq, Tp2NvmeUringEngine::TailLane* tail = nullptr) {
-        if (cfg_.keep_guesses && staging_lent_) return false;
+        if (cfg_.keep_guesses && guesses_lent_) return false;
         if (tail != nullptr) {
             la_results_.clear();
             tail->collect(la_results_);
@@ -1869,17 +1877,24 @@ private:
         // The last promotion is done. Only outstanding chunks can leave too few places for a wide request.
         if (cfg_.keep_guesses) {
             const uint32_t need = std::min(nm, backing_.demand_staging_slots);
-            if (need + kReadAheadLane > probation_.size()) {
+            size_t taken = need; // positions that this request needs or that the drive still writes
+            if (need + kReadAheadLane > probation_.size() || nm > need) {
                 const size_t writing = std::count_if(probation_.begin(), probation_.end(), [](const auto& p) { return p.inflight != 0u; });
-                if (need + writing > probation_.size() && !collect_lookahead_locked(true)) {
+                if (need + writing <= probation_.size()) {
+                    taken += writing;
+                } else if (!collect_lookahead_locked(true)) {
                     reject(NvmeFaultCode::IoError);
                     return;
                 }
             }
             la_first_tick_ = probation_tick_ + 1ULL;
-            for (uint32_t i = 0u; i < need; ++i) {
+            for (uint32_t i = 0u; i < nm; ++i) {
+                // Hits behind the staging ring stay as long as the misses in front of them have places without them.
+                if (i >= need && taken >= probation_.size()) break;
                 pb_slots[i] = find_probation_locked(layer, res.admissions[i].expert_id);
-                if (pb_slots[i] >= 0) probation_[pb_slots[i]].busy_seq = req_seq;
+                if (pb_slots[i] < 0) continue;
+                probation_[pb_slots[i]].busy_seq = req_seq;
+                taken += i >= need;
             }
         }
 
@@ -1959,7 +1974,7 @@ private:
         // Only a role-major read can take over chunks in flight. For the others, and before a copy into a Mode B
         // resident slot, the bytes of a hit have to be there first.
         const auto copies_hit = [&](uint32_t i) noexcept {
-            return !mode_a && pb_slots[i] >= 0 && dst_ptrs[i] != backing_.probation_slot_ptr(static_cast<uint32_t>(pb_slots[i]));
+            return !(cfg_.keep_guesses && mode_a) && pb_slots[i] >= 0 && dst_ptrs[i] != backing_.probation_slot_ptr(static_cast<uint32_t>(pb_slots[i]));
         };
         bool settle_first = false;
         for (uint32_t i = 0u; i < nm; ++i) settle_first |= pb_slots[i] >= 0 && (!role_major_ || copies_hit(i));
@@ -2361,7 +2376,8 @@ private:
     mutable std::mutex          handoff_mu_;
     bool                        handoff_ready_        = false;
     bool                        handoff_has_cells_    = false;
-    std::atomic<bool>           staging_lent_{false};
+    bool                        staging_lent_         = false;
+    std::atomic<bool>           guesses_lent_{false}; // keep_guesses: read by the pump, which holds only io_mu_
     bool                        decode_using_staging_ = false;
     Tp2DoorbellAbi*             handoff_doorbell_     = nullptr;
     Tp2NvmeUringEngine*         handoff_engine_       = nullptr;

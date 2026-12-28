@@ -1148,6 +1148,21 @@ void test_keep_guesses() {
     CHECK(wide.residents(kFirst).count(102u) == 0u && wide.residents(kFirst).count(103u) == 0u);
     CHECK(wide.proxy.residents_in_place());
     wide.stop();
+
+    // Every position holds a guess, and the request needs the oldest one behind its staging ring.
+    Rank full(kWritable, 2u, 0u, 0u, 1u, Refuses::None, true);
+    for (uint32_t i = 0; i < kProbationSlots + 2u; ++i) {
+        const uint32_t e = i == 0u ? 200u : 100u + i;
+        const uint64_t target = full.written + full.w13;
+        full.proxy.publish_lookahead_hint(kFirst, &e, 1u);
+        for (int k = 0; full.written < target && k < 20000; ++k) std::this_thread::sleep_for(std::chrono::microseconds(100));
+        CHECK(full.written == target);
+    }
+    const uint64_t sum = full.written;
+    CHECK(full.serve(kFirst, {150u, 151u, 200u}, true));
+    CHECK(full.db.out_probation_hits == 1u && full.written - sum == 3u * full.bytes - full.w13);
+    CHECK(full.proxy.residents_in_place());
+    full.stop();
 }
 
 // Decoding goes on without waiting for the prompt. `when`: 0 = its reads are on the drive, 1 = they are there, 2 = the GPU
