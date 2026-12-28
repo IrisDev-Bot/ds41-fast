@@ -627,7 +627,7 @@ scripts/cluster_stop.sh --config cluster.conf
 scripts/cluster_start.sh --config cluster.conf
 ```
 
-`cluster_start.sh` alone refuses with `already running`. If the error comes back, check the drive or the cable that the log names before you go on.
+A program that watches the server has to do the same: when `/health` answers 503 with `faulted`, stop all nodes and start them together. Restarting one node does not help. `cluster_start.sh` alone refuses with `already running`. If the error comes back, check the drive or the cable that the log names before you go on.
 
 #### Two to four Sparks: set a longer network limit
 

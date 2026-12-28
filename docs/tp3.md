@@ -100,7 +100,7 @@ This matters most when the management network is Wi-Fi. Up to v0.19.0, new promp
 | v0.19.0 | 7 of 8 | 2.0 / 2.6&nbsp;s | 18.4&nbsp;s |
 | v0.20.0 | 0 of 8 | 1.4 / 1.5&nbsp;s | 17.0&nbsp;s |
 
-What still goes over `DS41_PEERS`: a few KB for each picture and log probabilities of a prompt. The masks of a JSON schema use the cables, and only when the schema refuses a token ([details](tuning.md#ds41_json_schema)). `DS41_VISION_DP=1` adds up to about 20 MiB for each picture. If RDMA for pictures is not available, another 20 MiB go this way.
+Pictures and log probabilities of a prompt use the cables, too, except with `DS41_RDMA_CTRL=0` or `DS41_ROCE_PREFILL_CTRL=0`. The masks of a JSON schema use the cables, and only when the schema refuses a token ([details](tuning.md#ds41_json_schema)). `DS41_VISION_DP=1` adds up to about 20 MiB for each picture. If RDMA for pictures is not available, another 20 MiB go this way.
 
 ### Behind a switch
 
