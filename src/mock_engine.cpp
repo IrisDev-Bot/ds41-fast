@@ -816,21 +816,20 @@ ds41_status_t ds41_engine_step_early(
         bool grammar_complete = false;
         bool grammar_fault = false;
 
-        if (r.grammar.active()) {
-            uint8_t row_active = 0u;
-            if (!r.grammar.build_verify_masks(nullptr, 0u, g_words, g_mask.data(), &row_active)) {
-                grammar_fault = true;
-            } else {
-                const bool active = row_active != 0u;
-                const uint32_t* mask_row = active ? g_mask.data() : nullptr;
-                const auto allowed_id = [&](int32_t id) -> bool {
-                    return !active || ds41::grammar::bit_allowed(mask_row, g_words, id);
-                };
+        uint8_t row_active = 0u;
+        if (r.grammar.active() && !r.grammar.build_verify_masks(nullptr, 0u, g_words, g_mask.data(), &row_active)) {
+            row_active    = 1u;
+            grammar_fault = true;
+        }
+        if (row_active != 0u) { // a row without a mask is drawn like without a grammar
+            if (!grammar_fault) {
+                const uint32_t* mask_row = g_mask.data();
+                const auto allowed_id = [&](int32_t id) -> bool { return ds41::grammar::bit_allowed(mask_row, g_words, id); };
                 const auto& filter = r.filter;
                 // Unarmed reasoning mode (when </think> is allowed): only emit preferred mock
                 // reasoning tokens if they are ACTUALLY allowed by the active mask (P2-01), and without a filter!
                 bool picked = false;
-                if (!filter.on() && (!active || allowed_id(kMockThinkEndId))) {
+                if (!filter.on() && allowed_id(kMockThinkEndId)) {
                     const int32_t pref = (r.generated < 2)
                         ? (static_cast<int32_t>('a') + 10 + r.generated)
                         : kMockThinkEndId;
@@ -844,7 +843,7 @@ ds41_status_t ds41_engine_step_early(
                     // that top_p, top_k and min_p leave
                     g_tokens.clear();
                     for (uint32_t wi = 0u; wi < g_words; ++wi) {
-                        uint32_t w = active ? mask_row[wi] : 0xFFFFFFFFu;
+                        uint32_t w = mask_row[wi];
                         while (w != 0u) {
                             const uint32_t bit = static_cast<uint32_t>(__builtin_ctz(w));
                             w &= (w - 1u);
@@ -877,14 +876,6 @@ ds41_status_t ds41_engine_step_early(
                     }
                 }
             }
-            if (!grammar_fault) {
-                const int32_t g_rc = r.grammar.advance_committed(&tok, 1u);
-                if (g_rc == ds41::grammar::kAdvanceComplete) {
-                    grammar_complete = true;
-                } else if (g_rc != ds41::grammar::kAdvanceContinue) {
-                    grammar_fault = true;
-                }
-            }
         } else {
             const int glp_shift = r.glp_active ? 17 : 0;
             for (int i = 0; i < kMockVocab; ++i) {
@@ -892,6 +883,11 @@ ds41_status_t ds41_engine_step_early(
             }
             ds41::SampleParams sp{r.params.seed, r.params.temperature, r.filter.top_p, r.filter.top_k, r.filter.min_p};
             tok = ds41::sample_token_exact(logits, kMockVocab, pos, sp);
+        }
+        if (r.grammar.active() && !grammar_fault) {
+            const int32_t g_rc = r.grammar.advance_committed(&tok, 1u);
+            grammar_complete = g_rc == ds41::grammar::kAdvanceComplete;
+            grammar_fault    = !grammar_complete && g_rc != ds41::grammar::kAdvanceContinue;
         }
 
         if (grammar_fault) {

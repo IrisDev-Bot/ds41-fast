@@ -7,6 +7,7 @@
 - **More new pictures in one request:** the memory for their pixels (256&nbsp;MiB) and the size of a request (32&nbsp;MiB) can be raised with `DS41_VISION_HOST_MIB` and `DS41_HTTP_BODY_MIB` ([how](docs/vision.md#raise-the-two-limits)). The defaults stay, and the error texts name the limits. A client that is still sending now usually gets the `413`, too; before, the connection was often cut. Asked for by `@Muwahhidun` ([#79](https://github.com/knapcio/ds41-fast/issues/79)).
 - **`/v1/models`** also shows `max_output_tokens` and `default_output_tokens` ([#78](https://github.com/knapcio/ds41-fast/issues/78)).
 - **A waiting list instead of "engine busy", off by default:** with `DS41_WAITLIST=64`, up to 64 requests wait for a free slot instead of getting HTTP 503 or 529 at once ([how it works](docs/running.md#when-all-slots-are-busy)). Tested without hardware only. Thanks to `@trevtravtrev` for the idea ([PR #77](https://github.com/knapcio/ds41-fast/pull/77)).
+- **A budget for the thinking:** `thinking_token_budget` in a chat request ends the thinking after so many tokens, so that `max_tokens` leaves room for the answer or a tool call ([how](docs/running.md#a-budget-for-the-thinking)). `thinking_budget_reached` in the answer says if it happened. Requests without it are as before. Asked for by `@Muwahhidun` ([#78](https://github.com/knapcio/ds41-fast/issues/78)).
 
 **Fixed**
 

@@ -456,6 +456,7 @@ Prompts are byte-identical, control tokens included, to the official DeepSeek-V4
 | `logprobs` on `/v1/chat/completions` | Not supported: the field is ignored, and the answer has no log probabilities |
 | Turn thinking off | On `/v1/chat/completions`, any of: `reasoning_effort: "none"`, `enable_thinking: false`, `thinking: false`, `thinking: {"type": "disabled"}`. `chat_template_kwargs` takes the last three too, and `thinking_mode: "chat"` |
 | `reasoning_effort` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` or a whole number from 0 to 100. On `/v1/chat/completions` also in `chat_template_kwargs`; the field at the top level wins if both are there. It only counts with thinking on |
+| `thinking_token_budget` | At most so many tokens of thinking, then the answer ([more](#a-budget-for-the-thinking)). Not on `/v1/completions` |
 | `temperature` | Zero selects the most likely token. Positive values below 2<sup>−20</sup> are rounded up to 2<sup>−20</sup>. |
 | `top_p`, `top_k`, `min_p` | Served exactly, also together ([order and speed](tuning.md#top_p-top_k-and-min_p)). `/v1/responses` takes only `top_p`. Without `temperature`, it is 1. At `temperature: 0` and for prompt scoring they change nothing. |
 | `frequency_penalty`, `presence_penalty`, `repetition_penalty` on `/v1/chat/completions` | Not supported: the fields are ignored |
@@ -508,6 +509,17 @@ KV state is checked when it is stored, not when it is read. A value that goes ba
 
 One event can be a transient memory error. Repeated events point to a damaged pack or a failing node: stop serving, then compare the pack checksums and run hardware diagnostics.
 
+## A budget for the thinking
+
+`max_tokens` counts the thinking and the answer together, so long thinking can use it up before a tool call starts. `"thinking_token_budget": 6144` ends the thinking after 6,144 tokens at the latest. The model then goes on with the answer or the tool call. It works on `/v1/chat/completions`, `/v1/messages` and `/v1/responses`, also with streams, tools, stop words and a JSON schema.
+
+- **It counts inside `max_tokens`.** Leave room for the answer. A budget as large as `max_tokens` changes nothing. `0` starts the answer at once.
+- **Until the budget is used up the text is the same** as without one. After that only `</think>` is allowed, in the middle of a sentence if need be. `reasoning_tokens` counts that token, too.
+- **The answer says if it happened:** `"thinking_budget_reached": true` or `false`, only for requests with a budget. It is next to `finish_reason`, next to `stop_reason`, or in the `ds41` object of `/v1/responses`. In a stream it comes in the last chunk with a choice, in `message_delta` or in the last event.
+- **The answer can be worse or missing.** The model did not plan to stop there, and it can still run into `max_tokens`.
+- **Speed:** a single chat can be slower with a budget, because some extra drafts are off, as with a JSON schema. Not measured yet.
+- **`thinking.budget_tokens` of `/v1/messages` is something else:** as before, it only picks the reasoning effort.
+
 ## Responses API
 
 | Endpoint | What it does |
@@ -553,7 +565,7 @@ As in the OpenAI API, `instructions`, `tools` and `reasoning` apply to one reque
 | No effect; listed in `ds41.ignored_parameters` | `user`, `safety_identifier`, `prompt_cache_key`, `prompt_cache_retention`, `client_metadata`, `reasoning.summary`, `include: ["reasoning.encrypted_content"]`, a tool's `strict`, image `detail` |
 | Given to the model as an instruction, not enforced; listed in `ds41.advisory_parameters` | `tool_choice` `required` or a named tool, a custom tool's grammar |
 
-The `ds41` object in every response also has the effective `reasoning_effort`. `POST /v1/responses/{id}/cancel` returns an error because there is no background mode; close the connection to cancel.
+The `ds41` object in every response also has the effective `reasoning_effort`, and `thinking_budget_reached` for a request with a [budget](#a-budget-for-the-thinking). `POST /v1/responses/{id}/cancel` returns an error because there is no background mode; close the connection to cancel.
 
 ### Stored history
 

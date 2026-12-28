@@ -14,6 +14,7 @@ use crate::dsml_parser::{MarkedText, PostThinkStopFilter, StreamEvent, Streaming
 use crate::encoding1214::{encode_normalized, image_order, normalize_messages, ChatMessage, ContentBlock, THINK_END};
 use crate::json_schema::{self, CompiledSchema};
 use crate::response_store::{above_free_part, heap_bytes, waiting_bytes, History, ResponseStore, StoreLimits};
+use crate::think_budget::{Budget, Constraint};
 use crate::tokenizer1214::BpeTokenizer1214;
 use crate::{ffi, http_json_error, json_escape, parse_json, vision, EngineBackend, GenerationError, JsonVal};
 use std::collections::HashSet;
@@ -215,6 +216,7 @@ fn parse_request(root: JsonVal, store_enabled: bool) -> Result<Request, String> 
                 chat.push(("max_completion_tokens".to_string(), value));
             }
             "temperature" | "top_p" | "seed" => chat.push((key, value)),
+            crate::think_budget::FIELD => {} // `create` has read it
             // Not a field of this API. The check of its value and the rest are in `parse_chat_req_params`.
             "metadata" => {
                 let JsonVal::Obj(pairs) = &value else {
@@ -702,10 +704,11 @@ struct Envelope {
     reasoning_effort: i32,
     ignored: Vec<String>,
     advisory: Vec<String>,
+    budget: Option<Budget>,
 }
 
 impl Envelope {
-    fn new(r: &Request, params: &ffi::Ds41ReqParams) -> Result<Self, String> {
+    fn new(r: &Request, params: &ffi::Ds41ReqParams, budget: Option<Budget>) -> Result<Self, String> {
         let opt = |v: &Option<String>| v.as_deref().map_or("null".to_string(), js);
         let mut fixed = format!(
             "\"background\":false,\"instructions\":{},\"max_output_tokens\":{},\"max_tool_calls\":null,\"metadata\":{},\
@@ -735,6 +738,7 @@ impl Envelope {
             reasoning_effort: params.reasoning_effort,
             ignored: r.ignored.clone(),
             advisory: r.advisory.clone(),
+            budget,
         })
     }
 
@@ -759,7 +763,7 @@ impl Envelope {
         format!(
             "{{\"id\":\"{}\",\"object\":\"response\",\"created_at\":{},\"completed_at\":{completed_at},\"status\":\"{}\",\
              \"error\":{error},\"incomplete_details\":{incomplete},{},\"store\":{},\"output\":[{}],\"usage\":{},\
-             \"ds41\":{{\"reasoning_effort\":{},\"ignored_parameters\":[{}],\"advisory_parameters\":[{}]}}}}",
+             \"ds41\":{{\"reasoning_effort\":{},\"ignored_parameters\":[{}],\"advisory_parameters\":[{}]{}}}}}",
             self.id,
             self.created_at,
             status.name(),
@@ -770,6 +774,7 @@ impl Envelope {
             self.reasoning_effort,
             list(&self.ignored),
             list(&self.advisory),
+            Budget::json(&self.budget),
         )
     }
 }
@@ -1307,6 +1312,8 @@ fn create<B: EngineBackend>(
     writer: &mut impl Write,
     disconnected: &dyn Fn() -> bool,
 ) -> Result<(), String> {
+    let budget = Budget::from_request(&root, tokenizer, backend.grammar_enabled())
+        .map_err(|e| invalid(crate::think_budget::FIELD, &e))?;
     let p = prepare(root, store, tokenizer, backend.vision_enabled(), backend.token_filters(), backend.max_model_len(), disconnected)?;
     let Prepared { mut request, params, mut history, prompt, images, kept, kept_fields } = p;
     let resolved_model = backend
@@ -1318,7 +1325,7 @@ fn create<B: EngineBackend>(
         flags: resolved_model.glp_flag,
         ..Default::default()
     };
-    let grammar = match request.compiled_schema.take() {
+    let schema = match request.compiled_schema.take() {
         Some(schema) => {
             if !backend.grammar_enabled() {
                 return Err(unsupported(
@@ -1338,7 +1345,8 @@ fn create<B: EngineBackend>(
         }
         None => None,
     };
-    let mut envelope = Envelope::new(&request, &params)?;
+    let grammar = Constraint::new(schema, &budget, params.thinking_mode != 0);
+    let mut envelope = Envelope::new(&request, &params, budget)?;
     let mut out = Output::new(&request)?;
     let mut usage = Usage { input: prompt.len(), ..Usage::default() };
     let has_tools = crate::request_has_tools_enabled(&request.chat);

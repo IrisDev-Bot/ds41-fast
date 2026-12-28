@@ -16,6 +16,7 @@ mod pace;
 mod response_store;
 mod responses;
 mod sha256;
+mod think_budget;
 mod tokenizer1214;
 mod vision;
 mod vision_cache;
@@ -2060,14 +2061,13 @@ fn engine_submit_with_grammar(
     prompt_ids: &[i32],
     images: &mut [vision::PreparedImage],
     opts: &ffi::Ds41SubmitOpts,
-    grammar: Option<&Arc<json_schema::SchemaMask>>,
+    grammar: Option<&think_budget::Constraint>,
 ) -> (i32, Option<u32>, Option<i32>) {
     let (rc, ex_cached) = engine_submit(engine, params, prompt_ids, images, opts);
     if rc != ffi::DS41_OK {
         return (rc, None, None);
     }
-    if let Some(mask) = grammar {
-        let hooks = json_schema::SchemaSession::new(Arc::clone(mask)).into_c_hooks();
+    if let Some(hooks) = grammar.and_then(|g| g.hooks(params.max_tokens)) {
         let grc = engine.set_request_grammar(params.request_id, Some(hooks));
         if grc != ffi::DS41_OK {
             let cancel_rc = engine.cancel(params.request_id);
@@ -2087,7 +2087,7 @@ struct SubmitJob {
     prompt_ids: Vec<i32>,
     images: Vec<vision::PreparedImage>,
     opts: ffi::Ds41SubmitOpts,
-    grammar: Option<Arc<json_schema::SchemaMask>>,
+    grammar: Option<think_budget::Constraint>,
     cancelled: Arc<AtomicBool>,
     reply_rc: SyncSender<SubmitReply>,
     tok_tx: SyncSender<StepResult>,
@@ -2664,7 +2664,7 @@ impl EngineDriver {
         params: &ffi::Ds41ReqParams,
         prompt_ids: Vec<i32>,
         images: Vec<vision::PreparedImage>,
-        grammar: Option<Arc<json_schema::SchemaMask>>,
+        grammar: Option<think_budget::Constraint>,
     ) -> Result<(Receiver<StepResult>, Option<ffi::Ds41PrefixInfo>, pace::Pacer), i32> {
         self.submit_vl_with_prefix_opts(params, prompt_ids, images, ffi::Ds41SubmitOpts::default(), grammar)
     }
@@ -2675,7 +2675,7 @@ impl EngineDriver {
         prompt_ids: Vec<i32>,
         images: Vec<vision::PreparedImage>,
         opts: ffi::Ds41SubmitOpts,
-        grammar: Option<Arc<json_schema::SchemaMask>>,
+        grammar: Option<think_budget::Constraint>,
     ) -> Result<(Receiver<StepResult>, Option<ffi::Ds41PrefixInfo>, pace::Pacer), i32> {
         let mut encode = |input| self.encode_image(input, None);
         let encode: Option<&mut vision::EncodeFn> = if self.vision_async { Some(&mut encode) } else { None };
@@ -2745,7 +2745,7 @@ impl EngineDriver {
         prompt_ids: Vec<i32>,
         images: Vec<vision::PreparedImage>,
         opts: ffi::Ds41SubmitOpts,
-        grammar: Option<Arc<json_schema::SchemaMask>>,
+        grammar: Option<think_budget::Constraint>,
         timeout: Duration,
         disconnected: &dyn Fn() -> bool,
         may_wait: bool,
@@ -2868,7 +2868,7 @@ impl EngineDriver {
         prompt_ids: Vec<i32>,
         images: Vec<vision::PreparedImage>,
         opts: ffi::Ds41SubmitOpts,
-        grammar: Option<Arc<json_schema::SchemaMask>>,
+        grammar: Option<think_budget::Constraint>,
     ) -> (Receiver<StepResult>, Arc<pace::Reserve>, SubmitReply) {
         self.submit_once_wait(params, prompt_ids, images, opts, grammar, None, None)
             .expect("unbounded submit_once cannot time out")
@@ -2881,7 +2881,7 @@ impl EngineDriver {
         prompt_ids: Vec<i32>,
         images: Vec<vision::PreparedImage>,
         opts: ffi::Ds41SubmitOpts,
-        grammar: Option<Arc<json_schema::SchemaMask>>,
+        grammar: Option<think_budget::Constraint>,
         wait_opt: Option<(Instant, &dyn Fn() -> bool)>,
         arrived: Option<Instant>,
     ) -> Result<(Receiver<StepResult>, Arc<pace::Reserve>, SubmitReply), GenerationError> {
@@ -4142,7 +4142,7 @@ trait EngineBackend {
         params: &ffi::Ds41ReqParams,
         prompt_ids: Vec<i32>,
         images: Vec<vision::PreparedImage>,
-        grammar: Option<Arc<json_schema::SchemaMask>>,
+        grammar: Option<think_budget::Constraint>,
     ) -> Result<StepRecv<'a>, i32> {
         if grammar.is_some() {
             return Err(ffi::DS41_ERR_INVALID_ARG);
@@ -4171,7 +4171,7 @@ trait EngineBackend {
         prompt_ids: Vec<i32>,
         images: Vec<vision::PreparedImage>,
         opts: ffi::Ds41SubmitOpts,
-        grammar: Option<Arc<json_schema::SchemaMask>>,
+        grammar: Option<think_budget::Constraint>,
         timeout: Duration,
         disconnected: &dyn Fn() -> bool,
     ) -> Result<StepRecv<'a>, GenerationError> {
@@ -4340,7 +4340,7 @@ impl EngineBackend for EngineDriver {
         params: &ffi::Ds41ReqParams,
         prompt_ids: Vec<i32>,
         images: Vec<vision::PreparedImage>,
-        grammar: Option<Arc<json_schema::SchemaMask>>,
+        grammar: Option<think_budget::Constraint>,
     ) -> Result<StepRecv<'a>, i32> {
         let submitted_at = Instant::now();
         let prompt_len = prompt_ids.len() as u64;
@@ -4372,7 +4372,7 @@ impl EngineBackend for EngineDriver {
         prompt_ids: Vec<i32>,
         images: Vec<vision::PreparedImage>,
         opts: ffi::Ds41SubmitOpts,
-        grammar: Option<Arc<json_schema::SchemaMask>>,
+        grammar: Option<think_budget::Constraint>,
         timeout: Duration,
         disconnected: &dyn Fn() -> bool,
     ) -> Result<StepRecv<'a>, GenerationError> {
@@ -4501,7 +4501,7 @@ impl EngineBackend for ffi::LoadedEngine {
         params: &ffi::Ds41ReqParams,
         prompt_ids: Vec<i32>,
         images: Vec<vision::PreparedImage>,
-        grammar: Option<Arc<json_schema::SchemaMask>>,
+        grammar: Option<think_budget::Constraint>,
     ) -> Result<StepRecv<'a>, i32> {
         let default_opts = ffi::Ds41SubmitOpts::default();
         let prompt_len = prompt_ids.len();
@@ -4532,7 +4532,7 @@ impl EngineBackend for ffi::LoadedEngine {
         prompt_ids: Vec<i32>,
         images: Vec<vision::PreparedImage>,
         opts: ffi::Ds41SubmitOpts,
-        grammar: Option<Arc<json_schema::SchemaMask>>,
+        grammar: Option<think_budget::Constraint>,
         _timeout: Duration,
         disconnected: &dyn Fn() -> bool,
     ) -> Result<StepRecv<'a>, GenerationError> {
@@ -5114,9 +5114,9 @@ fn anthropic_input_usage_fields(prompt_tokens: usize, cached_tokens: usize) -> S
 
 /// The end of a chat stream. `head` is what all its chunks begin with. The usage comes in a chunk without choices, like from
 /// OpenAI: only if the client asks for it, because many programs read `choices[0]` of every chunk.
-fn chat_stream_end(head: &str, finish_reason: &str, usage: Option<String>) -> String {
+fn chat_stream_end(head: &str, finish_reason: &str, budget: &str, usage: Option<String>) -> String {
     let usage = usage.map_or(String::new(), |u| format!("data: {{{head},\"choices\":[],\"usage\":{u}}}\n\n"));
-    format!("data: {{{head},\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{finish_reason}\"}}]}}\n\n{usage}data: [DONE]\n\n")
+    format!("data: {{{head},\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{finish_reason}\"{budget}}}]}}\n\n{usage}data: [DONE]\n\n")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5133,6 +5133,7 @@ fn format_openai_chat_response_with_stop(
     finish_reason_code: u8,
     parsed: &dsml_parser::ParsedCompletion,
     matched_stop: Option<&str>,
+    budget: &str,
 ) -> String {
     let finish_reason = if matched_stop.is_some() {
         "stop"
@@ -5165,6 +5166,7 @@ fn format_openai_chat_response_with_stop(
         sse.push_str(&chat_stream_end(
             &format!("\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_esc}\""),
             finish_reason,
+            budget,
             include_usage.then(|| openai_usage_json(prompt_tokens, completion_tokens, cached_tokens, Some(reasoning_tokens))),
         ));
         format!(
@@ -5183,7 +5185,7 @@ fn format_openai_chat_response_with_stop(
         let resp_body = format!(
             "{{\"id\":\"{cid}\",\"object\":\"chat.completion\",\"created\":{created},\"model\":\"{model_esc}\",\
              \"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\",\"reasoning_content\":\"{}\"{tool_calls_field}}},\
-             \"finish_reason\":\"{finish_reason}\"}}],\
+             \"finish_reason\":\"{finish_reason}\"{budget}}}],\
              \"usage\":{}}}",
             json_escape(&parsed.content),
             json_escape(&parsed.reasoning),
@@ -5219,6 +5221,7 @@ fn format_openai_chat_response(
         finish_reason_code,
         parsed,
         None,
+        "",
     )
 }
 
@@ -5241,6 +5244,7 @@ fn format_anthropic_message_response(
         finish_reason_code,
         parsed,
         None,
+        "",
     )
 }
 
@@ -5255,6 +5259,7 @@ fn format_anthropic_message_response_with_stop(
     finish_reason_code: u8,
     parsed: &dsml_parser::ParsedCompletion,
     matched_stop: Option<&str>,
+    budget: &str,
 ) -> String {
     let (stop_reason, stop_seq_field) = if let Some(seq) = matched_stop {
         ("stop_sequence", format!(",\"stop_sequence\":\"{}\"", json_escape(seq)))
@@ -5352,7 +5357,7 @@ fn format_anthropic_message_response_with_stop(
             );
         }
         sse.push_str(&format!(
-            "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{stop_reason}\"{stop_seq_field}}},\"usage\":{{{input_usage},\"output_tokens\":{completion_tokens}}}}}\n\n"
+            "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{stop_reason}\"{stop_seq_field}{budget}}},\"usage\":{{{input_usage},\"output_tokens\":{completion_tokens}}}}}\n\n"
         ));
         sse.push_str("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
         format!(
@@ -5394,7 +5399,7 @@ fn format_anthropic_message_response_with_stop(
         }
         let resp_body = format!(
             "{{\"id\":\"{msg_id}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"{model_esc}\",\
-              \"content\":[{}],\"stop_reason\":\"{stop_reason}\"{stop_seq_field},\
+              \"content\":[{}],\"stop_reason\":\"{stop_reason}\"{stop_seq_field}{budget},\
               \"usage\":{{{input_usage},\"output_tokens\":{completion_tokens}}}}}",
             content_blocks.join(",")
         );
@@ -5687,7 +5692,7 @@ fn submit_chat_cancellable<'a, B: EngineBackend>(
     prompt_ids: Vec<i32>,
     images: Vec<vision::PreparedImage>,
     opts: ffi::Ds41SubmitOpts,
-    grammar: Option<Arc<json_schema::SchemaMask>>,
+    grammar: Option<think_budget::Constraint>,
     timeout: Duration,
     disconnected: &dyn Fn() -> bool,
 ) -> Result<StepRecv<'a>, Option<String>> {
@@ -5776,6 +5781,10 @@ fn handle_parsed_chat<B: EngineBackend>(
         Err(resp) => return resp,
     };
     opts.flags = resolved_model.glp_flag;
+    let budget = match think_budget::Budget::from_request(&root, tokenizer, backend.grammar_enabled()) {
+        Ok(b) => b,
+        Err(err) => return sampling_error(think_budget::FIELD, &err, "invalid_value"),
+    };
     let (mut params, encoded, mut images, compiled_schema) =
         match prepare_chat_with_vision_and_schema(&root, backend.vision_enabled(), backend.token_filters(), &mut opts, disconnected) {
             Ok(chat) => chat,
@@ -5788,7 +5797,7 @@ fn handle_parsed_chat<B: EngineBackend>(
         backend.grammar_enabled(),
         "response_format",
     ) {
-        Ok(g) => g,
+        Ok(schema) => think_budget::Constraint::new(schema, &budget, params.thinking_mode != 0),
         Err(response) => return response,
     };
 
@@ -5878,6 +5887,7 @@ fn handle_parsed_chat<B: EngineBackend>(
         gen.finish_reason_code,
         &parsed,
         matched_stop.as_deref(),
+        &think_budget::Budget::json(&budget),
     )
 }
 
@@ -5990,6 +6000,10 @@ fn handle_parsed_anthropic_messages<B: EngineBackend>(
         Err(resp) => return resp,
     };
     submit_opts.flags = resolved_model.glp_flag;
+    let budget = match think_budget::Budget::from_request(&root, tokenizer, backend.grammar_enabled()) {
+        Ok(b) => b,
+        Err(err) => return anthropic_invalid_error(&format!("{}: {err}", think_budget::FIELD)),
+    };
     let req_id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
     let mut params = match parse_anthropic_req_params(&root, req_id, backend.token_filters(), &mut submit_opts) {
         Ok(p) => p,
@@ -6038,7 +6052,7 @@ fn handle_parsed_anthropic_messages<B: EngineBackend>(
             prompt_ids,
             images,
             submit_opts,
-            None,
+            think_budget::Constraint::new(None, &budget, thinking_on),
             generation_timeout(stream),
             disconnected,
         );
@@ -6083,6 +6097,7 @@ fn handle_parsed_anthropic_messages<B: EngineBackend>(
         gen.finish_reason_code,
         &parsed,
         matched_stop.as_deref(),
+        &think_budget::Budget::json(&budget),
     )
 }
 
@@ -6420,6 +6435,13 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
         }
     };
     opts.flags = resolved_model.glp_flag;
+    let budget = match think_budget::Budget::from_request(&root, tokenizer, backend.grammar_enabled()) {
+        Ok(b) => b,
+        Err(err) => {
+            let _ = tcp.write_all(sampling_error(think_budget::FIELD, &err, "invalid_value").as_bytes());
+            return;
+        }
+    };
     let model_esc = json_escape(&resolved_model.model_id);
     let (mut params, encoded, mut images, compiled_schema) =
         match prepare_chat_with_vision_and_schema(&root, backend.vision_enabled(), backend.token_filters(), &mut opts, disconnected) {
@@ -6436,7 +6458,7 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
         backend.grammar_enabled(),
         "response_format",
     ) {
-        Ok(g) => g,
+        Ok(schema) => think_budget::Constraint::new(schema, &budget, params.thinking_mode != 0),
         Err(response) => {
             let _ = tcp.write_all(response.as_bytes());
             return;
@@ -6699,6 +6721,7 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
     let tail = chat_stream_end(
         &format!("\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_esc}\""),
         finish_reason,
+        &think_budget::Budget::json(&budget),
         include_usage.then(|| openai_usage_json(prompt_len, completion_tokens, cached_tokens, Some(reasoning.count))),
     );
     let _ = write_sse_frame(tcp, &tail);
@@ -6769,6 +6792,13 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
         }
     };
     submit_opts.flags = resolved_model.glp_flag;
+    let budget = match think_budget::Budget::from_request(&root, tokenizer, backend.grammar_enabled()) {
+        Ok(b) => b,
+        Err(err) => {
+            let _ = tcp.write_all(anthropic_invalid_error(&format!("{}: {err}", think_budget::FIELD)).as_bytes());
+            return;
+        }
+    };
     let req_id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
     let mut params = match parse_anthropic_req_params(&root, req_id, backend.token_filters(), &mut submit_opts) {
         Ok(p) => p,
@@ -6838,7 +6868,7 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
             prompt_ids,
             images,
             submit_opts,
-            None,
+            think_budget::Constraint::new(None, &budget, thinking_on),
             generation_timeout(true),
             disconnected,
         );
@@ -7138,8 +7168,9 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
     } else {
         ("max_tokens", String::new())
     };
+    let budget = think_budget::Budget::json(&budget);
     let tail = format!(
-        "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{stop_reason}\"{stop_seq_field}}},\"usage\":{{{input_usage},\"output_tokens\":{completion_tokens}}}}}\n\n\
+        "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{stop_reason}\"{stop_seq_field}{budget}}},\"usage\":{{{input_usage},\"output_tokens\":{completion_tokens}}}}}\n\n\
          event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
     );
     let _ = write_sse_frame(tcp, &tail);
@@ -7642,6 +7673,11 @@ fn serve_parsed_openai_completions_live<B: EngineBackend>(
     tcp: &mut impl Write,
     disconnected: &dyn Fn() -> bool,
 ) {
+    if !matches!(root.get(think_budget::FIELD), None | Some(JsonVal::Null)) {
+        let resp = sampling_error(think_budget::FIELD, "Only chats have a thinking part: use /v1/chat/completions", "unsupported_parameter");
+        let _ = tcp.write_all(resp.as_bytes());
+        return;
+    }
     let req_id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
     let stream_flag = match root.get("stream") {
         None | Some(JsonVal::Null) => false,
@@ -17778,6 +17814,131 @@ sys.stdout.buffer.write(out.tobytes())
             assert!(raw.contains(r#""code":"grammar_fault""#), "expected grammar_fault code: {raw}");
             assert!(raw.contains("grammar fault"), "expected grammar fault message: {raw}");
             assert!(!raw.contains("numerical_fault"), "must not report numerical_fault: {raw}");
+        }
+    }
+
+    /// One request with `extra` fields in every API, plain and as a stream: the thinking, the answer, the whole reply.
+    fn think_and_answer(driver: &EngineDriver, api: &str, stream: bool, extra: &str) -> (String, String, String) {
+        let (path, start) = match api {
+            "chat" => ("/v1/chat/completions", r#""messages":[{"role":"user","content":"hi"}],"max_tokens":40"#),
+            "messages" => ("/v1/messages", r#""messages":[{"role":"user","content":"hi"}],"max_tokens":40,"thinking":{"type":"enabled","budget_tokens":1024}"#),
+            _ => ("/v1/responses", r#""input":"hi","max_output_tokens":40"#),
+        };
+        let body = format!(r#"{{{start},"temperature":0,"stream":{stream}{extra}}}"#);
+        let mut out = Vec::new();
+        serve_owned_http_request(driver, default_fallback_tokenizer(), false, http_post(path, &body), &mut out, &|| false);
+        let raw = String::from_utf8(out).unwrap();
+        let (mut thinking, mut answer) = (String::new(), String::new());
+        let mut add = |to: u8, v: Option<&JsonVal>| if let Some(t) = v.and_then(JsonVal::as_str) {
+            if to == 0 { thinking.push_str(t) } else { answer.push_str(t) }
+        };
+        let text = raw.split_once("\r\n\r\n").unwrap().1;
+        let events: Vec<_> = if stream {
+            text.lines().filter_map(|l| l.strip_prefix("data: ")).filter_map(|l| parse_json(l).ok()).collect()
+        } else {
+            vec![parse_json(text).unwrap()]
+        };
+        for e in &events {
+            for c in e.get("choices").and_then(JsonVal::as_arr).unwrap_or_default() {
+                let m = c.get("message").or(c.get("delta")).unwrap();
+                add(0, m.get("reasoning_content"));
+                add(1, m.get("content"));
+            }
+            for c in e.get("content").and_then(JsonVal::as_arr).unwrap_or_default() {
+                add(0, c.get("thinking"));
+                add(1, c.get("text"));
+            }
+            match e.get("type").and_then(JsonVal::as_str) {
+                Some("content_block_delta") => {
+                    add(0, e.get("delta").unwrap().get("thinking"));
+                    add(1, e.get("delta").unwrap().get("text"));
+                }
+                Some("response.reasoning_text.delta") => add(0, e.get("delta")),
+                Some("response.output_text.delta") => add(1, e.get("delta")),
+                _ => {}
+            }
+            for item in e.get("output").and_then(JsonVal::as_arr).unwrap_or_default() {
+                let to = u8::from(item.get("type").and_then(JsonVal::as_str) != Some("reasoning"));
+                item.get("content").and_then(JsonVal::as_arr).unwrap_or_default().iter().for_each(|c| add(to, c.get("text")));
+            }
+        }
+        (thinking, answer, raw)
+    }
+
+    #[test]
+    fn thinking_token_budget_ends_the_thinking_in_every_api() {
+        let engine = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 4).unwrap());
+        let driver = EngineDriver::new(Arc::clone(&engine));
+        let flag = |raw: &str| {
+            let last = raw.rfind("thinking_budget_reached\":").map(|i| &raw[i + 25..]);
+            last.map(|v| v.starts_with("true"))
+        };
+        for api in ["chat", "messages", "responses"] {
+            for stream in [false, true] {
+                let ask = |extra: &str| think_and_answer(&driver, api, stream, extra);
+                // The mock never ends the thinking by itself, and each of its tokens is one character.
+                let (free, answer, raw) = ask("");
+                assert_eq!((free.len(), answer.as_str(), flag(&raw)), (40, "", None), "{api} {stream}: {raw}");
+                for budget in [0, 1, 7, 38, 39] {
+                    let (thinking, answer, raw) = ask(&format!(r#","thinking_token_budget":{budget}"#));
+                    assert_eq!(thinking, free[..budget], "{api} {stream} {budget}: {raw}");
+                    assert_eq!(answer, free[budget + 1..], "{api} {stream} {budget}: one token is </think>, the rest is the answer");
+                    assert_eq!(flag(&raw), Some(true), "{raw}");
+                }
+                for extra in [r#","thinking_token_budget":40"#, r#","thinking_token_budget":4000000000"#] {
+                    let (thinking, answer, raw) = ask(extra);
+                    assert_eq!((thinking, answer.as_str(), flag(&raw)), (free.clone(), "", Some(false)), "{raw}");
+                }
+                assert_eq!(flag(&ask(r#","thinking_token_budget":null"#).2), None);
+                // Both ways to stop go on working behind the thinking.
+                if api != "responses" {
+                    let field = if api == "chat" { "stop" } else { "stop_sequences" };
+                    let stop = &free[12..14];
+                    let (thinking, answer, raw) =
+                        ask(&format!(r#","thinking_token_budget":7,"{field}":[{}]"#, JsonVal::Str(stop.to_string()).to_json_string()));
+                    assert_eq!((thinking.as_str(), answer.as_str(), flag(&raw)), (&free[..7], &free[8..12], Some(true)), "{raw}");
+                }
+                for bad in ["-1", "1.5", "\"8\"", "true"] {
+                    let raw = ask(&format!(r#","thinking_token_budget":{bad},"stream":false"#)).2;
+                    assert!(raw.starts_with("HTTP/1.1 400 ") && raw.contains("thinking_token_budget"), "{raw}");
+                }
+            }
+        }
+        // Without thinking there is nothing to end.
+        for extra in [r#","reasoning_effort":"none""#, r#","thinking":false"#] {
+            let (thinking, answer, _) = think_and_answer(&driver, "chat", false, extra);
+            let (t, a, raw) = think_and_answer(&driver, "chat", false, &format!(r#"{extra},"thinking_token_budget":3"#));
+            assert_eq!((t, a, flag(&raw)), (thinking, answer, Some(false)));
+        }
+        let mut out = Vec::new();
+        let body = parse_json(r#"{"prompt":"hi","max_tokens":4,"thinking_token_budget":3}"#).unwrap();
+        serve_parsed_openai_completions_live(&driver, default_fallback_tokenizer(), body, &mut out, &|| false);
+        assert!(out.starts_with(b"HTTP/1.1 400 "));
+        assert_eq!(engine.metrics().active_slots, 0);
+    }
+
+    #[test]
+    fn thinking_token_budget_goes_with_a_schema_and_tools() {
+        let _on_guard = json_schema::TestJsonSchemaGuard::set(true);
+        let driver = EngineDriver::new(Arc::new(ffi::LoadedEngine::load(default_lib_path(), 4).unwrap()));
+        let schema = r#"{"type":"object","properties":{"x":{"type":"integer","enum":[7]}},"required":["x"],"additionalProperties":false}"#;
+        let tools = r#""tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}]"#;
+        for stream in [false, true] {
+            for (api, format) in [
+                ("chat", format!(r#""response_format":{{"type":"json_schema","json_schema":{{"name":"n","schema":{schema}}}}}"#)),
+                ("responses", format!(r#""text":{{"format":{{"type":"json_schema","name":"n","schema":{schema}}}}}"#)),
+            ] {
+                // With a schema the mock thinks for two tokens. A budget of two ends in the same place.
+                for (budget, chars, reached) in [(0, 0, true), (1, 1, true), (2, 2, true), (3, 2, false), (39, 2, false), (99, 2, false)] {
+                    let (thinking, answer, raw) = think_and_answer(&driver, api, stream, &format!(r#",{format},"thinking_token_budget":{budget}"#));
+                    assert_eq!(thinking.len(), chars, "{api} {stream} {budget}: {raw}");
+                    assert_eq!(parse_json(&answer).unwrap().get("x").and_then(JsonVal::as_f64), Some(7.0), "{raw}");
+                    assert!(raw.contains(&format!("\"thinking_budget_reached\":{reached}")), "{raw}");
+                }
+            }
+            let (free, _, _) = think_and_answer(&driver, "chat", stream, &format!(",{tools}"));
+            let (thinking, answer, raw) = think_and_answer(&driver, "chat", stream, &format!(r#",{tools},"thinking_token_budget":5"#));
+            assert_eq!((thinking.as_str(), answer.as_str()), (&free[..5], &free[6..]), "{raw}");
         }
     }
 
