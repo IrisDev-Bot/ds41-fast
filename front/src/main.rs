@@ -9100,7 +9100,6 @@ fn main() {
         max_slots: cli.max_slots,
         min_free_ram_mib: env_u32("DS41_MIN_FREE_MIB", 8192),
         reuse_exact: true,
-        enable_skeleton_sam: true,
         enable_conf_alloc: true,
         enable_prefill_repl: true,
         pack_path: cli.pack_path.clone(),

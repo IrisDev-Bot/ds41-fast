@@ -832,7 +832,6 @@ void test_capability_and_startup_agreement() {
         sa[r].max_model_len      = 8192u;
         sa[r].kv_pool_tokens     = 524288u;
         sa[r].flags              = ds41::STARTUP_FLAG_REUSE_EXACT |
-                                   ds41::STARTUP_FLAG_SKELETON_SAM |
                                    ds41::STARTUP_FLAG_CONF_ALLOC |
                                    ds41::STARTUP_FLAG_PREFILL_REPL |
                                    ds41::STARTUP_FLAG_EMBED_REPLICATED;

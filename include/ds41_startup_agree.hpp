@@ -23,7 +23,7 @@ namespace ds41 {
 enum StartupFlags : uint32_t {
     STARTUP_FLAG_NONE             = 0u,
     STARTUP_FLAG_REUSE_EXACT      = 1u << 0,
-    STARTUP_FLAG_SKELETON_SAM     = 1u << 1,
+    // bit 1: never set since v0.20.4
     STARTUP_FLAG_CONF_ALLOC       = 1u << 2,
     STARTUP_FLAG_PREFILL_REPL     = 1u << 3,
     STARTUP_FLAG_SHARDED_EMBED    = 1u << 4,
@@ -90,7 +90,6 @@ inline std::string format_startup_settings(uint32_t bits) {
 
 inline constexpr uint32_t kStartupFlagsValidMask =
     STARTUP_FLAG_REUSE_EXACT |
-    STARTUP_FLAG_SKELETON_SAM |
     STARTUP_FLAG_CONF_ALLOC |
     STARTUP_FLAG_PREFILL_REPL |
     STARTUP_FLAG_SHARDED_EMBED |
@@ -363,7 +362,6 @@ inline std::string format_startup_flags(uint32_t flags) {
     };
     static constexpr NamedBit kBits[] = {
         {STARTUP_FLAG_REUSE_EXACT,      "reuse_exact"},
-        {STARTUP_FLAG_SKELETON_SAM,     "skeleton_sam"},
         {STARTUP_FLAG_CONF_ALLOC,       "conf_alloc"},
         {STARTUP_FLAG_PREFILL_REPL,     "prefill_repl"},
         {STARTUP_FLAG_SHARDED_EMBED,    "sharded_embed"},

@@ -440,7 +440,6 @@ static void test_mock_engine_dual_glp_end_to_end() {
         cfg.max_slots = 8;
         cfg.min_free_ram_mib = 1024;
         cfg.reuse_exact = 1;
-        cfg.enable_skeleton_sam = 1;
         cfg.enable_conf_alloc = 1;
         cfg.glp_path = glp_file;
         cfg.glp_alpha = alpha;
