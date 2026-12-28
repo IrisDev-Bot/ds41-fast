@@ -226,6 +226,7 @@ std::vector<Row> table() {
         {"DS41_DECODE_M64_FAST", "14", kOn, [] { return n(ds41::m32_fast::mask() >> ds41::m32_fast::kM64Shift); }},
         {"DS41_DECODE_M192_FAST", "94", kOn, [] { return n(static_cast<int>(ds41::m192_fast::mask())); }},
         {"DS41_FORCE_PREFILL_FAST", "15", kOn, [] { return n(static_cast<int>(ds41::force_prefill_fast::mask())); }},
+        {"DS41_PREFILL_MHC_ROWS", "0", kOptIn, [] { return n(ds41::force_prefill_fast::mhc_rows_from_env()); }},
         {"DS41_DECODE_EVICT_FIRST", "0", kOptIn, [] { return n(int(ds41::decode_evict_first::mask())); }},
         {"DS41_ENGRAM_GATE_FAST", "1", kOn, {}, flags, "return env_flag_default_on(\"DS41_ENGRAM_GATE_FAST\")"},
         {"DS41_ENGRAM_KEEPALIVE_ROTATE", "0", kOptIn, {}, "src/engine/07_engram_store.cuh", "explicit_opt_in(\"DS41_ENGRAM_KEEPALIVE_ROTATE\")"},

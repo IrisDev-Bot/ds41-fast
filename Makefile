@@ -2495,6 +2495,10 @@ FPF_SP_ARGS = sp:255,256,257,258,259,270,300,319,320,383,384,385,448,508,509,510
 FPF_TURN_ARGS = micro:300,556 micro:300,570,840,1110 micro:16384,16640 micro:17100,17355,17611 micro:24097,24367,24637,25661 \
 	micro:32500,32868,33138 micro:32500,32820
 test-micro-ttft-fast-gpu: test-micro-ttft-fast-kernels-gpu test-micro-ttft-fast-layers-gpu
+.PHONY: test-prefill-mhc-rows-gpu
+test-prefill-mhc-rows-gpu: $(BUILD)/test_micro_ttft_fast_gpu
+	./$<
+
 test-micro-ttft-fast-kernels-gpu: $(BUILD)/test_csa2_indexer_gpu $(BUILD)/test_micro_ttft_fast_gpu
 	./$(BUILD)/test_csa2_indexer_gpu 5
 	./$(BUILD)/test_micro_ttft_fast_gpu

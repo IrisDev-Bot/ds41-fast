@@ -1246,6 +1246,7 @@ bool Ds41Tp4Runtime::init(
     // (-235.93 MB RAM saved per Spark, -78.64 MB/step DRAM read saved, 0-ULP bit-identical!).
     mhc_onthefly_fp32_ = ds41::mhc_behind_ar::env_mhc_onthefly_fp32();
     mhc_behind_ar_     = ds41::mhc_behind_ar::env_mhc_behind_ar();
+    prefill_mhc_rows_  = tp_policy_.sp_prefill ? 0 : ds41::force_prefill_fast::mhc_rows_from_env();
     // DS41_MHC_SIDE_STREAM (default 1; 0 = off): the deferred projection runs on
     // its own stream, joined by event before the AR epilogue. Nothing is created
     // when off or when DS41_MHC_BEHIND_AR=0.
@@ -3817,13 +3818,20 @@ bool Ds41Tp4Runtime::prewarm_prefill_cluster_agreed(std::string* error) {
         else if ((l < kNumEncoderLayers ? enc : dec) && cqsp64_shard_eligible(lw))
             plan[l] = lw.attn_sink.dtype == pack::DTYPE_F32 ? 4 : 2;
     }
+    const int requested = mhc_behind_ar_ ? ds41::force_prefill_fast::mhc_rows_from_env() : 0;
+    Plan vote = plan;
+    ds41::force_prefill_fast::put_mhc_rows(vote.data(), requested);
     Plan peers[kWorldSize]{}; // the gather fills one entry per rank
     if (!rt.comm_.allgather_host_small ||
-        !rt.comm_.allgather_host_small(plan.data(), peers, sizeof(plan), rt.comm_seq_++))
+        !rt.comm_.allgather_host_small(vote.data(), peers, sizeof(vote), rt.comm_seq_++))
         return fail("CQSP-64 startup agreement failed");
+    const int agreed = ds41::force_prefill_fast::agree_mhc_rows(peers, W);
     for (int r = 0; r < W; ++r) {
         if (peers[r] != plan) return fail("CQSP-64 startup plans differ across ranks");
     }
+    prefill_mhc_rows_ = agreed;
+    if (requested) std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_PREFILL_MHC_ROWS=%d agreed=%d\n",
+                                weights_->rank(), requested, agreed);
     if (!sp) return true;
 
     // A budget rejection or coordinated OOM is a normal fallback.

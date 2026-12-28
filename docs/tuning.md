@@ -106,6 +106,7 @@ What a server does with none of these set (`0` also stands for unset, except whe
 | `DS41_DECODE_M192_FAST` | `94` | on | Fast paths for decode steps of 129 to 192 rows and the 4-bit LM head above 64 rows (`0-ULP` bit-exact); opt-in bit `128` adds planner prices above 64 rows |
 | `DS41_DECODE_EVICT_FIRST` | `0` | opt-in | L2 `evict_first` hint for dense weights of decode steps of up to 64 rows (`0-ULP` bit-exact) |
 | `DS41_FORCE_PREFILL_FAST` | `15` | on | Faster scheduling for text chunks of 1 to 1,024 rows (`0-ULP` bit-exact); bit `16` shards prefill from 256 rows, opt-in on four nodes and on by default on three |
+| `DS41_PREFILL_MHC_ROWS` | `0` | opt-in | With bit `8` of `DS41_FORCE_PREFILL_FAST`: text chunks of up to so many rows (`129` to `500`, not only `128`) compute the mHC projection behind the all-reduce. Needs the same value on every node and `DS41_PREWARM_CQSP64=1`. Same output bits |
 | `DS41_ENGRAM_GATE_FAST` | `1` | on | Shorter Engram gate |
 | `DS41_ENGRAM_KEEPALIVE_ROTATE` | `0` | opt-in | NVMe keepalive reads a different page every time |
 | `DS41_ENGRAM_LOOKAHEAD` | `1` | on | Engram prefetch for the next prefill chunk |

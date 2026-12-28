@@ -4762,6 +4762,7 @@ private:
     uint32_t*      d_mhc_arrive_ctr_ = nullptr; // 128 B cache-line-aligned self-resetting arrive counter
     bool           mhc_onthefly_fp32_ = true; // DS41_MHC_ONTHEFLY_FP32 (default 1)
     bool           mhc_behind_ar_     = true; // DS41_MHC_BEHIND_AR (default 1)
+    int            prefill_mhc_rows_  = 0;    // DS41_PREFILL_MHC_ROWS, agreed at prewarm
     // DS41_MHC_SIDE_STREAM (default 1). `mhc_core_fork_task_` is the attention
     // task waiting for its fork at the attention core (modes 1, 2); it only ever
     // points at a task on the stack of the running `forward_single_layer_impl`.
