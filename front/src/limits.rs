@@ -1,5 +1,5 @@
-//! Two limits of the server that can be raised: the memory for the pixels of new images (`DS41_VISION_HOST_MIB`) and the size of
-//! an HTTP request (`DS41_HTTP_BODY_MIB`). What goes above the defaults also needs free RAM, at the start and for each request.
+//! Two limits of the server: the memory for the pixels of new images (`DS41_VISION_HOST_MIB`) and the size of an HTTP request
+//! (`DS41_HTTP_BODY_MIB`). Above 256 and 32 MiB each request also needs free RAM.
 
 use crate::vision::{VisionHostGuard, VisionHostReservation};
 use std::cell::RefCell;
@@ -8,9 +8,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 const MIB: usize = 1 << 20;
 pub const DEFAULT_HOST_PATCH_BYTES: usize = 256 * MIB;
-pub const DEFAULT_BODY_BYTES: usize = 32 * MIB;
-/// In a request above the default size, with the JSON inside the arguments of its tool calls. An empty list or object takes
-/// 3 bytes there and up to about 250 in memory.
+/// An agent sends all its screenshots again in every turn: 60 of 1.5 MB are 115 MiB.
+const DEFAULT_BODY_BYTES: usize = 128 * MIB;
+/// A request up to this size is read without a look at the free RAM. For a larger one there is one place.
+pub const SMALL_BODY_BYTES: usize = 32 * MIB;
+/// In a large request, with the JSON inside the arguments of its tool calls. An empty list or object takes 3 bytes there and up
+/// to about 250 in memory.
 pub const MAX_VALUES: usize = 500_000;
 
 static HOST_PATCH_BYTES: AtomicUsize = AtomicUsize::new(DEFAULT_HOST_PATCH_BYTES);
@@ -29,6 +32,15 @@ struct LargeRequest {
     _place: VisionHostReservation,
     /// So many values may still come, and one more. 0: there were too many.
     left: usize,
+}
+
+/// Why a large request has no place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoPlace {
+    /// Another one is being read.
+    Busy,
+    /// So much is free, and that is too little for the request as it comes and for the values read from it.
+    Ram(u64),
 }
 
 pub fn host_patch_bytes() -> usize {
@@ -60,25 +72,21 @@ impl Limits {
         };
         Ok(Self {
             host_patch_bytes: mib("DS41_VISION_HOST_MIB", DEFAULT_HOST_PATCH_BYTES, 256, 1024)?,
-            body_bytes: mib("DS41_HTTP_BODY_MIB", DEFAULT_BODY_BYTES, 1, 128)?,
+            body_bytes: mib("DS41_HTTP_BODY_MIB", DEFAULT_BODY_BYTES, 1, 256)?,
         })
     }
 
-    /// `free` is the RAM above the floor of the server once the model is loaded. If the part above the defaults does not fit or
-    /// nobody knows, the defaults stay, and the text says why.
+    /// `free` is the RAM above the floor of the server once the model is loaded. If the pixels above the default do not fit or
+    /// nobody knows, the default stays, and the text says why. A large request is only checked when it comes.
     fn that_fit(self, free: Option<u64>) -> (Self, Option<String>) {
-        // A body is there twice for a moment: as it came, and as the values read from it.
-        let more = self.host_patch_bytes - DEFAULT_HOST_PATCH_BYTES + 2 * self.body_bytes.saturating_sub(DEFAULT_BODY_BYTES);
+        let more = self.host_patch_bytes - DEFAULT_HOST_PATCH_BYTES;
         if more == 0 || free.is_some_and(|free| more as u64 <= free) {
             return (self, None);
         }
         let free = free.map_or("the free RAM is unknown".to_string(), |f| format!("only {} MiB are free above DS41_MIN_FREE_MIB and the work memory of two picture decoders", f >> 20));
         (
-            Self { host_patch_bytes: DEFAULT_HOST_PATCH_BYTES, body_bytes: self.body_bytes.min(DEFAULT_BODY_BYTES) },
-            Some(format!(
-                "DS41_VISION_HOST_MIB and DS41_HTTP_BODY_MIB need {} MiB more than the defaults, but {free}: the defaults stay",
-                more / MIB
-            )),
+            Self { host_patch_bytes: DEFAULT_HOST_PATCH_BYTES, ..self },
+            Some(format!("DS41_VISION_HOST_MIB needs {} MiB more than the default, but {free}: the default stays", more / MIB)),
         )
     }
 
@@ -130,14 +138,14 @@ pub fn check_values() -> Result<(), String> {
 }
 
 pub fn too_many_values() -> String {
-    format!("more than {MAX_VALUES} values in a request above {} MiB", DEFAULT_BODY_BYTES / MIB)
+    format!("more than {MAX_VALUES} values in a request above {} MiB", SMALL_BODY_BYTES / MIB)
 }
 
-/// The room above the default size is for pictures. Text takes many times its size when it becomes tokens. In a smaller request
+/// The room of a large request is for pictures. Text takes many times its size when it becomes tokens. In a smaller request
 /// there is nothing to check.
 pub fn check_text(bytes: usize) -> Result<(), String> {
-    if bytes > DEFAULT_BODY_BYTES && LARGE_REQUEST.with(|r| r.borrow().is_some()) {
-        return Err(format!("more than {} MiB of text", DEFAULT_BODY_BYTES / MIB));
+    if bytes > SMALL_BODY_BYTES && LARGE_REQUEST.with(|r| r.borrow().is_some()) {
+        return Err(format!("more than {} MiB of text", SMALL_BODY_BYTES / MIB));
     }
     Ok(())
 }
@@ -147,15 +155,15 @@ pub fn check_prompt(bytes: usize) -> Result<(), String> {
     check_text(bytes.saturating_sub(MIB))
 }
 
-/// The place for a request above the default size. There is one, and this thread keeps it until `release_large` or its end.
-/// False: another request has it, or there is no RAM for the request as it comes and for the values read from it.
-pub fn reserve_large(bytes: usize) -> bool {
-    let place = VisionHostGuard::try_reserve_in(&LARGE_REQUESTS, 1, 1).ok();
-    let fits = place.is_some() && free_ram().is_some_and(|free| 2 * bytes as u64 <= free);
-    if fits {
-        LARGE_REQUEST.with(|r| *r.borrow_mut() = place.map(|place| LargeRequest { _place: place, left: MAX_VALUES + 1 }));
+/// The place for a request above `SMALL_BODY_BYTES`. There is one, and this thread keeps it until `release_large` or its end.
+pub fn reserve_large(bytes: usize) -> Result<(), NoPlace> {
+    let place = VisionHostGuard::try_reserve_in(&LARGE_REQUESTS, 1, 1).map_err(|_| NoPlace::Busy)?;
+    let free = free_ram().unwrap_or(0);
+    if 2 * bytes as u64 > free {
+        return Err(NoPlace::Ram(free));
     }
-    fits
+    LARGE_REQUEST.with(|r| *r.borrow_mut() = Some(LargeRequest { _place: place, left: MAX_VALUES + 1 }));
+    Ok(())
 }
 
 /// The prompt is ready, with the arguments of all tool calls, or the request ended before.
@@ -196,25 +204,24 @@ mod tests {
 
     #[test]
     fn limits_have_a_range_and_need_free_ram() {
-        let default = Limits { host_patch_bytes: 256 * MIB, body_bytes: 32 * MIB };
+        let default = Limits { host_patch_bytes: 256 * MIB, body_bytes: 128 * MIB };
         assert_eq!(Limits::parse(|_| None), Ok(default));
         assert_eq!(parse("", " "), Ok(default));
         let raised = parse("512", "64").unwrap();
         assert_eq!(raised, Limits { host_patch_bytes: 512 * MIB, body_bytes: 64 * MIB });
         for (patches, body, name) in [("255", "32", "VISION_HOST"), ("1025", "32", "VISION_HOST"), ("256", "0", "HTTP_BODY"),
-                                      ("256", "129", "HTTP_BODY"), ("1g", "32", "VISION_HOST"), ("-1", "32", "VISION_HOST")] {
+                                      ("256", "257", "HTTP_BODY"), ("1g", "32", "VISION_HOST"), ("-1", "32", "VISION_HOST")] {
             let err = parse(patches, body).unwrap_err();
             assert!(err.contains(name) && err.contains("MiB from"), "{err}");
         }
-        assert_eq!(raised.that_fit(None).0, default);
+        // The size of a request stays as it is: its RAM is only needed when it comes.
+        let fallback = Limits { body_bytes: 64 * MIB, ..default };
+        assert_eq!(raised.that_fit(None).0, fallback);
         assert!(raised.that_fit(None).1.unwrap().contains("the free RAM is unknown"));
         assert_eq!(default.that_fit(None), (default, None));
-        assert_eq!(raised.that_fit(Some(320 << 20)), (raised, None));
-        let (fit, why) = raised.that_fit(Some(319 << 20));
-        assert_eq!(fit, default);
-        assert!(why.unwrap().contains("need 320 MiB more than the defaults, but only 319 MiB are free"));
-        // The defaults and less never need a check.
-        let small = parse("256", "1").unwrap();
-        assert_eq!(small.that_fit(Some(0)), (small, None));
+        assert_eq!(raised.that_fit(Some(256 << 20)), (raised, None));
+        let (fit, why) = raised.that_fit(Some(255 << 20));
+        assert_eq!(fit, fallback);
+        assert!(why.unwrap().contains("needs 256 MiB more than the default, but only 255 MiB are free"));
     }
 }

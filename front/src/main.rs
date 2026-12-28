@@ -40,6 +40,7 @@ const DEFAULT_MAX_TOKENS: i32 = 8192;
 const MAX_TOKENS_CAP: i32 = 131_072;
 const PEER_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 const METRICS_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
+/// For a whole request. One above `limits::SMALL_BODY_BYTES` has a second more for each MiB, so 8 Mbit/s are enough for it.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const EOS_TOKEN_ID: i32 = 1;
 /// The ids that the engine knows as `<think>` and `</think>` (`include/ds41_config.h`).
@@ -8325,6 +8326,7 @@ fn serve_owned_http_request(
                     http_json_error("400 Bad Request", &msg)
                 }
             };
+            limits::release_large(); // a client can read slowly
             let _ = writer.write_all(resp.as_bytes());
             let _ = writer.flush();
         }
@@ -8337,6 +8339,7 @@ fn serve_owned_http_request(
                     http_json_error("400 Bad Request", &msg)
                 }
             };
+            limits::release_large(); // a client can read slowly
             let _ = writer.write_all(resp.as_bytes());
             let _ = writer.flush();
         }
@@ -8527,8 +8530,8 @@ enum HttpReadError {
     EofOrIo,
     TimedOut,
     PayloadTooLarge,
-    /// Another request above the default size is being read, or there is too little RAM.
-    Overloaded,
+    /// For a request above `SMALL_BODY_BYTES`.
+    NoPlace(limits::NoPlace),
     BadRequest(&'static str),
 }
 
@@ -8594,7 +8597,7 @@ fn step_chunked_decoder(
                         break Err(HttpReadError::PayloadTooLarge);
                     }
                     // Nobody knows how much still comes behind this chunk.
-                    if let Err(e) = make_room(if total > limits::DEFAULT_BODY_BYTES { max_bytes } else { total }) {
+                    if let Err(e) = make_room(if total > limits::SMALL_BODY_BYTES { max_bytes } else { total }) {
                         break Err(e);
                     }
                     *state = ChunkDecodeState::Data {
@@ -8661,7 +8664,7 @@ fn read_full_http_request_inner<R: Read>(
     head: &mut bool,
 ) -> Result<String, HttpReadError> {
     use std::io::ErrorKind;
-    let deadline = Instant::now() + timeout;
+    let deadline = std::cell::Cell::new(Instant::now() + timeout);
     let mut raw: Vec<u8> = Vec::with_capacity(16384);
     let mut chunk = [0u8; 8192];
     let mut header_end: Option<usize> = None;
@@ -8673,14 +8676,18 @@ fn read_full_http_request_inner<R: Read>(
     let mut wire_bytes_read: usize = 0;
     let mut large = false;
     let mut make_room = |bytes: usize| {
-        large = large || (bytes > limits::DEFAULT_BODY_BYTES && limits::reserve_large(bytes));
-        if large || bytes <= limits::DEFAULT_BODY_BYTES { Ok(()) } else { Err(HttpReadError::Overloaded) }
+        if !large && bytes > limits::SMALL_BODY_BYTES {
+            limits::reserve_large(bytes).map_err(HttpReadError::NoPlace)?;
+            large = true;
+            deadline.set(deadline.get() + Duration::from_secs(bytes as u64 >> 20));
+        }
+        Ok(())
     };
-    let max_header = max_bytes.min(limits::DEFAULT_BODY_BYTES); // a larger body does not make it larger
+    let max_header = max_bytes.min(limits::SMALL_BODY_BYTES); // a larger body does not make it larger
     let max_chunked_wire = max_bytes.saturating_mul(2).max(max_bytes.saturating_add(4096));
 
     loop {
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+        let Some(remaining) = deadline.get().checked_duration_since(Instant::now()) else {
             return Err(HttpReadError::TimedOut);
         };
         if remaining.is_zero() {
@@ -8888,7 +8895,7 @@ fn read_full_http_request_rw<S: Read + Write>(
 
 #[cfg(test)]
 fn read_full_http_request(stream: &mut impl Read) -> Result<String, HttpReadError> {
-    read_full_http_request_inner(stream, |_| Ok(()), |_, _| {}, READ_TIMEOUT, limits::DEFAULT_BODY_BYTES, &mut false)
+    read_full_http_request_inner(stream, |_| Ok(()), |_, _| {}, READ_TIMEOUT, limits::SMALL_BODY_BYTES, &mut false)
 }
 
 #[cfg(test)]
@@ -9364,7 +9371,7 @@ fn main() {
                 }
                 Err(err) => {
                     limits::release_large();
-                    let unread = matches!(err, HttpReadError::PayloadTooLarge | HttpReadError::Overloaded);
+                    let unread = matches!(err, HttpReadError::PayloadTooLarge | HttpReadError::NoPlace(_));
                     let resp = match err {
                         HttpReadError::BadRequest(msg) =>
                             http_json_error("400 Bad Request", &format!(r#"{{"error":"{}"}}"#, json_escape(msg))),
@@ -9373,8 +9380,14 @@ fn main() {
                                 r#"{{"error":"request payload too large: the server takes {} MiB, DS41_HTTP_BODY_MIB on the server sets it"}}"#,
                                 limits::body_bytes() >> 20,
                             )),
-                        HttpReadError::Overloaded =>
-                            try_again("503 Service Unavailable", r#"{"error":"no room for another large request right now, try again later"}"#),
+                        HttpReadError::NoPlace(limits::NoPlace::Busy) =>
+                            try_again("503 Service Unavailable", r#"{"error":"another large request is being read, try again later"}"#),
+                        // Trying again rarely helps, so clients should not do it by themselves.
+                        HttpReadError::NoPlace(limits::NoPlace::Ram(free)) =>
+                            http_json_error("413 Payload Too Large", &format!(
+                                r#"{{"error":"request payload too large: above {} MiB the server needs free RAM of twice its size, and {} MiB are free. Send fewer or smaller images"}}"#,
+                                limits::SMALL_BODY_BYTES >> 20, free >> 20,
+                            )),
                         HttpReadError::TimedOut =>
                             http_json_error("408 Request Timeout", r#"{"error":"request read timeout"}"#),
                         HttpReadError::EofOrIo => return,
@@ -9734,7 +9747,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         }
         let mut bad = &b"HEAD / HTTP/1.1\r\nContent-Length: bad\r\n\r\n"[..];
         let mut head = false;
-        let err = read_full_http_request_inner(&mut bad, |_| Ok(()), |_, _| {}, READ_TIMEOUT, limits::DEFAULT_BODY_BYTES, &mut head);
+        let err = read_full_http_request_inner(&mut bad, |_| Ok(()), |_, _| {}, READ_TIMEOUT, limits::SMALL_BODY_BYTES, &mut head);
         assert!(head && matches!(err, Err(HttpReadError::BadRequest(_))));
     }
 
@@ -12118,6 +12131,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             let head = format!("POST /tokenize HTTP/1.1\r\nHost: 127.0.0.1\r\n{head}\r\n\r\n");
             read_full_http_request_with_limits(&mut head.as_bytes().chain(body), Duration::from_secs(60), 48 * MIB)
         };
+        const BUSY: HttpReadError = HttpReadError::NoPlace(limits::NoPlace::Busy);
         let elsewhere = |head: &str, body: &[u8]| std::thread::scope(|s| s.spawn(|| read(head, body).map(|r| r.len())).join().unwrap());
         let large = vec![b' '; 40 * MIB];
         let length = format!("Content-Length: {}", large.len());
@@ -12127,12 +12141,12 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         for (head, body) in [(length.as_str(), &large), ("Transfer-Encoding: chunked", &chunked)] {
             let req = read(head, body).unwrap();
             // It is there, but not parsed yet.
-            assert_eq!(elsewhere(&length, &large), Err(HttpReadError::Overloaded));
-            assert_eq!(elsewhere("Transfer-Encoding: chunked", &chunked), Err(HttpReadError::Overloaded));
+            assert_eq!(elsewhere(&length, &large), Err(BUSY));
+            assert_eq!(elsewhere("Transfer-Encoding: chunked", &chunked), Err(BUSY));
             assert!(elsewhere("Content-Length: 1048576", &large[..MIB]).is_ok());
             assert!(parse_body(req).is_err());
             // Its tool calls are not parsed yet.
-            assert_eq!(elsewhere(&length, &large), Err(HttpReadError::Overloaded));
+            assert_eq!(elsewhere(&length, &large), Err(BUSY));
             limits::release_large();
             assert!(elsewhere(&length, &large).is_ok(), "the end of a thread gives the place back, too");
         }
@@ -12155,17 +12169,32 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             limits::release_large();
         }
         assert_eq!(read("Content-Length: 60000000", b""), Err(HttpReadError::PayloadTooLarge));
+        // It has more time than a smaller one.
+        struct Late<'a>(&'a [u8]);
+        impl Read for Late<'_> {
+            fn read(&mut self, to: &mut [u8]) -> std::io::Result<usize> {
+                std::thread::sleep(Duration::from_millis(if self.0.is_empty() { 0 } else { 300 }));
+                std::mem::take(&mut self.0).read(to)
+            }
+        }
+        for (bytes, fine) in [(MIB, false), (40 * MIB, true)] {
+            let head = format!("POST /tokenize HTTP/1.1\r\nContent-Length: {}\r\n\r\n", bytes + 1);
+            let mut late = head.as_bytes().chain(Late(b"{")).chain(&large[..bytes]);
+            let got = read_full_http_request_with_limits(&mut late, Duration::from_millis(200), 48 * MIB).map(|r| r.len());
+            assert_eq!(got, if fine { Ok(head.len() + 1 + bytes) } else { Err(HttpReadError::TimedOut) });
+            limits::release_large();
+        }
         // Its values are counted, whatever their kind. Those of a smaller one are not.
         for value in ["0,", "[],", "{\"\":0},"] {
             let list = |bytes: usize| parse_json(&format!("[{}\"{}\"]", value.repeat(limits::MAX_VALUES), "x".repeat(bytes)));
             let small = MIB; // and at most 9 MB of values
             assert!(list(small).is_ok(), "{value}");
-            assert!(limits::reserve_large(33 * MIB));
+            assert!(limits::reserve_large(33 * MIB).is_ok());
             assert!(list(33 * MIB).err().unwrap().contains("more than 500000 values"), "{value}");
             assert!(limits::check_values().is_err());
             limits::release_large();
         }
-        assert!(limits::reserve_large(33 * MIB));
+        assert!(limits::reserve_large(33 * MIB).is_ok());
         let two = format!("\"{}\",", "x,:[{".repeat(4 * MIB));
         assert!(parse_json(&format!("[{}{two}{two}0]", "0,".repeat(limits::MAX_VALUES - 4))).is_ok(), "what is in a text does not count");
         assert!(limits::check_values().is_ok() && parse_json("0").is_err(), "that was the last one");
@@ -12177,7 +12206,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         let calls = |n| parse_json(&format!(r#"{{"tool_calls":[{},{}]}}"#, call(n), call(n))).unwrap();
         for (n, fine) in [(200_000, true), (300_000, false)] {
             assert_eq!(parse_assistant_tool_calls(&calls(n)).unwrap().0.len(), 2);
-            assert!(limits::reserve_large(33 * MIB));
+            assert!(limits::reserve_large(33 * MIB).is_ok());
             assert_eq!(parse_assistant_tool_calls(&calls(n)).err().is_none_or(|e| !e.contains("more than 500000 values")), fine);
             limits::release_large();
         }
@@ -12186,7 +12215,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         impl Write for Client {
             fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
                 self.1 += bytes.len();
-                self.0 = std::thread::scope(|s| s.spawn(|| limits::reserve_large(33 << 20)).join().unwrap());
+                self.0 = std::thread::scope(|s| s.spawn(|| limits::reserve_large(33 << 20).is_ok()).join().unwrap());
                 Ok(bytes.len())
             }
             fn flush(&mut self) -> std::io::Result<()> {
@@ -12200,15 +12229,15 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         for (path, body) in [("tokenize", r#"{"content":"hi"}"#), ("detokenize", r#"{"tokens":[114]}"#), ("tokenize", "["),
                              ("v1/chat/completions", &role), ("v1/messages", &role), ("v1/messages/count_tokens", &role),
                              ("v1/responses", &input), ("v1/chat/completions", &format), ("v1/completions", "{}"), ("v1/x", "")] {
-            assert!(limits::reserve_large(33 * MIB));
+            assert!(limits::reserve_large(33 * MIB).is_ok());
             let mut client = Client(false, 0);
             let req = format!("POST /{path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{body}", body.len());
             serve_owned_http_request(&driver, default_fallback_tokenizer(), false, req, &mut client, &|| false);
             assert!(client.0, "/{path} {:.99}", body);
             assert!((1..16_384).contains(&client.1), "/{path} {:.99}: {} bytes", body, client.1);
         }
-        assert!(!limits::reserve_large(600 * MIB), "no RAM for two copies");
-        assert!(limits::reserve_large(500 * MIB));
+        assert_eq!(limits::reserve_large(600 * MIB), Err(limits::NoPlace::Ram(1 << 30)), "no RAM for two copies");
+        assert!(limits::reserve_large(500 * MIB).is_ok());
         limits::release_large();
         // A header has no more room than before.
         let endless = std::io::repeat(b'a').take(40 << 20);
@@ -12258,7 +12287,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         let prompt = |body: &str| encoding1214::encode_normalized(&parse_chat_messages(&parse_json(body)?)?, false, 0);
         assert!(prompt(&body).unwrap().text.len() > 34 << 20);
         // Pictures may fill a larger one, text may not: it takes many times its size when it becomes tokens.
-        assert!(limits::reserve_large(33 << 20));
+        limits::reserve_large(33 << 20).unwrap();
         let one_text = |bytes: usize| parse_json(&format!("[\"{}\"]", "x".repeat(bytes)));
         assert!(one_text(32 << 20).is_ok());
         assert!(one_text((32 << 20) + 1).err().unwrap().contains("more than 32 MiB of text"));
@@ -13835,7 +13864,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         assert!(vision::never_fit_text(rc).unwrap().contains("need 260 MiB"));
         drop(images);
         // 129 of them never fit, whatever the server takes: the first one has no pixels then.
-        limits::Limits { host_patch_bytes: 512 << 20, body_bytes: limits::DEFAULT_BODY_BYTES }.set();
+        limits::Limits { host_patch_bytes: 512 << 20, body_bytes: limits::body_bytes() }.set();
         let urls: Vec<_> = (0..129).map(|i| tagged_png_url(&format!("many-{i}"))).collect();
         let files: Vec<_> = urls.iter().map(|u| vision::data_url_payload(u).unwrap()).collect();
         let mut images = vision::prepare_images(&files, &bare, &vision::Preparing::new(&|| false, 0)).unwrap();
@@ -13843,7 +13872,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         let (rc, _) = engine_submit(&old, &short_req(1, 1), &ids, &mut images, &ffi::Ds41SubmitOpts::default());
         assert!(vision::never_fit_text(rc).is_some_and(|text| text.contains("too many new images")), "{rc}");
         drop(images);
-        limits::Limits { host_patch_bytes: limits::DEFAULT_HOST_PATCH_BYTES, body_bytes: limits::DEFAULT_BODY_BYTES }.set();
+        limits::Limits { host_patch_bytes: limits::DEFAULT_HOST_PATCH_BYTES, body_bytes: limits::body_bytes() }.set();
 
         // DS41_VISION_CACHE_VERIFY=1: cached images bring their pixels, 75 of them at most. Without the ones in the prefix.
         let verify = vision_cache::FeatureCache::new(1 << 30, 0, true, Box::new(|| None));
