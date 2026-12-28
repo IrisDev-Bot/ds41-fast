@@ -3036,7 +3036,8 @@ inline bool kv_vmm_shrink_tick_locked(ds41_engine_t* engine, bool force_now = fa
 // Rank 0, after an image was refused for lack of RAM: on an idle server parked prompts must not keep out images, nor on
 // one and two ranks the vision weights. Every rank drops the same prompts and unmaps the same slabs, and confirms it.
 // kEnough: the same request can be tried again. The prefixes of waiting requests go last, and those they need never.
-inline ds41::kv_vmm::MakeRoom make_room_for_vision_locked(ds41_engine_t* engine, uint64_t need_avail_mib) {
+// `own_tokens`: context that the request maps itself.
+inline ds41::kv_vmm::MakeRoom make_room_for_vision_locked(ds41_engine_t* engine, uint64_t need_avail_mib, uint64_t own_tokens) {
     using ds41::kv_vmm::MakeRoom;
     if (!engine->kv_vmm_enabled || engine->cfg.rank != 0 || !engine->use_tp4_runtime ||
         !engine->tp4_runtime.is_initialized() || !engine->reqs.empty() || engine->slice.active()) {
@@ -3047,7 +3048,8 @@ inline ds41::kv_vmm::MakeRoom make_room_for_vision_locked(ds41_engine_t* engine,
     if (!pool.vmm_enabled() || pool.has_active_fork() || vmm.mapped_slabs() <= 1) return MakeRoom::kShort;
     // One slab always stays mapped. The request itself may map one more and the headroom.
     const uint64_t slab_mib = (vmm.physical_mapped_bytes() / static_cast<size_t>(vmm.mapped_slabs())) >> 20;
-    const uint64_t spare_mib = slab_mib * static_cast<uint64_t>(pool.vmm_config().headroom_slabs + 1) + 32u;
+    const int own_pages = ds41::kv_growth_pages(pool, -1, static_cast<int>(std::min<uint64_t>(own_tokens, ds41::kMaxCtx)));
+    const uint64_t spare_mib = slab_mib * ds41::kv_vmm::spare_slabs(pool.vmm_config().headroom_slabs, own_pages, vmm.slab_pages()) + 32u;
     int dropped = 0;
     const MakeRoom r = ds41::vision_job::make_room_beside(
         engine->vision_waiting_prefixes, std::chrono::steady_clock::now(), need_avail_mib, spare_mib,

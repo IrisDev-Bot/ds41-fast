@@ -4685,7 +4685,8 @@ ds41_status_t ds41_engine_submit_images(
 }
 
 // If an image (on one and two ranks with the vision encoder, which is loaded on demand) did not fit next to parked prompts
-// and nothing is running, drop as many of them as it takes and try once more.
+// and nothing is running, drop as many of them as it takes and try again. A long request maps so much context memory itself
+// that the image does not fit after that. Then room for both is made.
 static ds41_status_t submit_images_make_room(
     ds41_engine_t* engine,
     const ds41_req_params_t* params,
@@ -4705,12 +4706,13 @@ static ds41_status_t submit_images_make_room(
     const auto no_longer_waiting = [&] {
         std::lock_guard<std::mutex> lk(engine->mu);
         engine->vision_waiting_prefixes.drop(params->request_id);
+        engine->vision_refused_need_mib = 0u;
     };
-    const auto make_room = [&] {
+    const auto make_room = [&](uint64_t own_tokens) {
         std::lock_guard<std::mutex> lk(engine->mu);
         const uint64_t need_mib = std::exchange(engine->vision_refused_need_mib, 0u);
         if (need_mib == 0u || engine_has_terminal_fault(engine)) return DS41_ERR_OOM_FLOOR;
-        const auto room = make_room_for_vision_locked(engine, need_mib);
+        const auto room = make_room_for_vision_locked(engine, need_mib, own_tokens);
         if (room == ds41::kv_vmm::MakeRoom::kFatal) {
             if (engine->cluster.is_active()) abort_cluster_fatal_locked(engine);
             return DS41_ERR_INTERNAL;
@@ -4719,9 +4721,11 @@ static ds41_status_t submit_images_make_room(
     };
     no_longer_waiting();
     ds41_status_t st = submit();
-    if (st == DS41_ERR_OOM_FLOOR) st = make_room();
-    else return st;
-    if (st == DS41_OK) st = submit();
+    for (int round = 0; st == DS41_ERR_OOM_FLOOR && round < 2; ++round) {
+        st = make_room(round == 0 ? 0u : prompt_len + static_cast<uint64_t>(std::max(params->max_tokens, 0)));
+        if (st != DS41_OK) break;
+        st = submit();
+    }
     if (st != DS41_ERR_IMAGE_DATA) no_longer_waiting();
     return st;
 }
@@ -4779,7 +4783,7 @@ ds41_status_t ds41_engine_vision_begin(ds41_engine_t* engine, const ds41_vision_
             },
             *out_job, encoder_mib,
             [&](uint64_t need_mib) { // drops parked prompts, as submit_images_make_room does
-                room = make_room_for_vision_locked(engine, need_mib);
+                room = make_room_for_vision_locked(engine, need_mib, 0u);
                 if (room == ds41::kv_vmm::MakeRoom::kFatal) return ds41::vision_job::MemoryView{}; // no job on a lost engine
                 return mem = vision_memory_view(engine);
             });
