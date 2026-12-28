@@ -326,6 +326,7 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
     if (!rejoin_aux_stream("run_decode_graph_segment aux join")) {
         return false;
     }
+    if (run_epilogue && tp2_rotate_idle_ && M <= 5 && !tp2_drain_idle(err_out)) return false;
     return check_cuda(cudaGetLastError(), "run_decode_graph_segment", err_out);
 }
 
@@ -1719,7 +1720,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                 l14_lid);
 
             uint8_t engram_bits = 0u;
-            tp2_pass_open_ = tp2_promo_in_wait_ != 0; // closed behind the last segment, a return before that leaves it open
+            tp2_pass_open_ = tp2_promo_in_wait_ != 0 || (tp2_rotate_idle_ && M <= 5); // closed behind the last segment, a return before that leaves it open
             if (use_engram_split) {
                 prestaged_engram_mask_ = 0x80u;
                 stop_early_prefetch(); // draft -> verify seam: layer 0 starts now

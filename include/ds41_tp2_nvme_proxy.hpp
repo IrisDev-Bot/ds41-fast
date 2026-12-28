@@ -398,6 +398,7 @@ struct Tp2NvmeProxyStats {
     uint64_t promotions_emitted     = 0ULL;
     uint64_t turned_in_place        = 0ULL; // DS41_TP1_ROTATE_SLOTS: misses that stayed where they were read, without a copy
     uint64_t turned_with_move       = 0ULL; // ... and those for which another expert moved to the slot of the victim
+    uint64_t parked                 = 0ULL;
     uint64_t moved_behind           = 0ULL; // ... and how many of these DS41_TP1_ROTATE_BEHIND_MIB left for behind the first part of the read
     uint64_t prefill_seeded         = 0ULL; // experts made resident by DS41_TP2_PREFILL_SEED
     uint64_t fault_events           = 0ULL;
@@ -846,7 +847,8 @@ public:
             (handoff_doorbell_ && handoff_doorbell_->load_fault_acquire() != kTp2FaultNone);
         if (staging_lent_ || decode_using_staging_ || faulted ||
             handoff_doorbell_->load_req_seq_acquire() > handoff_doorbell_->load_done_seq_acquire() ||
-            handoff_doorbell_->load_promo_done_seq_acquire() < handoff_promo_seq_) {
+            handoff_doorbell_->load_promo_done_seq_acquire() < handoff_promo_seq_ ||
+            abi_host_load_acquire_u64(&handoff_doorbell_->idle_pending) != 0ULL) {
             return false;
         }
         staging_lent_ = true;
@@ -1248,15 +1250,20 @@ private:
         DriveCells::Ring ring;
         uint32_t         position; // in that ring
         uint16_t         mover;    // the expert in `home` that moves to the victim's slot, kInvalidExpert if that is `home`
+        uint32_t         park = DriveCells::kNone;
     };
+
+    bool cell_held_locked(DriveCells::Ring ring, uint32_t position) const noexcept {
+        const auto left = backing_.cells->left_in(ring, position);
+        return left.eid != kInvalidExpert &&
+            slot_ref_address(split_table_->load_hot_ptr_acquire(left.layer, left.eid)) == backing_.cells->ring(ring, position).ptr;
+    }
 
     // The drive is about to write the cell of this position. If the pointer of the expert that left it still names it, the copy of
     // that expert never arrived, and somebody may read it here.
     bool cell_is_free_locked(DriveCells::Ring ring, uint32_t position) noexcept {
         if (backing_.cells == nullptr || !split_table_) return true;
-        const DriveCells::Left left = backing_.cells->left_in(ring, position);
-        if (left.eid != kInvalidExpert &&
-            slot_ref_address(split_table_->load_hot_ptr_acquire(left.layer, left.eid)) == backing_.cells->ring(ring, position).ptr) {
+        if (cell_held_locked(ring, position)) {
             latch_proxy_fault_locked(NvmeFaultCode::Aborted);
             return false;
         }
@@ -1308,7 +1315,11 @@ private:
         for (const CellTurn& t : turns) {
             PendingAdmission& adm = res.admissions[t.miss];
             if (t.mover != kInvalidExpert) cache_->layer_mut(layer).exchange_slots(static_cast<uint32_t>(adm.ram_slot), t.home);
-            backing_.cells->swap(layer, t.home, t.ring, t.position, t.mover);
+            if (t.park != DriveCells::kNone) {
+                backing_.cells->swap(layer, t.home, DriveCells::Ring::Miss, t.park, t.mover);
+                ++stats_.parked;
+            }
+            backing_.cells->swap(layer, t.home, t.ring, t.position, t.park == DriveCells::kNone ? t.mover : kInvalidExpert);
             adm.ram_slot = static_cast<int32_t>(t.home);
             if (split_table_) {
                 split_table_->publish_hot(layer, adm.expert_id, backing_.resident_slot_ptr(layer, t.home), adm.ram_slot);
@@ -1806,8 +1817,8 @@ private:
         // Before overwriting `doorbell_->out_promotions[]`, ensure the GPU has finished
         // reading the previous cold request's promotion records! With DS41_TP2_PROMO_IN_WAIT it has, but it still needs the
         // buffers: the waits below cover each one that is used again.
-        // With DS41_TP1_ROTATE_SLOTS this wait has no exception: then all copies are done, and no kernel reads a cell that a slot has
-        // given back.
+        // With DS41_TP1_ROTATE_SLOTS this wait has no exception: the GPU has given back all but parked cells.
+        // A parked cell stays out of the cursor and keeps its Left until the hot pointer changes.
         const bool records_free = (req_slot.flags & DOORBELL_FLAG_RECORDS_TAKEN) != 0u && backing_.cells == nullptr;
         if (mode_a && last_promo_seq_ != 0ULL && !records_free && !wait_promo_done_locked(last_promo_seq_)) {
             reject(NvmeFaultCode::Aborted);
@@ -1833,6 +1844,12 @@ private:
         std::array<int32_t, kNumExperts>  pb_slots;
         std::fill_n(st_slots.begin(), nm, int16_t{-1});
         std::fill_n(dst_buf_idxs.begin(), nm, backing_.demand_staging_buf_idx);
+        const bool early_promote = mode_a && role_major_ && (req_slot.flags & DOORBELL_FLAG_EARLY_PROMOTE) != 0u;
+        const uint32_t rows = (req_slot.flags >> kTp2IdleRowsShift) & 7u;
+        const uint32_t slots = backing_.demand_staging_slots;
+        const uint32_t reserve = early_promote && backing_.cells && backing_.cells->may_swap() && split_table_ &&
+            !cfg_.movers_behind_bytes && rows && nm <= rows * kTopK && slots > rows * kTopK
+            ? std::min(kTp2IdleSlots, slots - rows * kTopK) : 0u;
         uint32_t              tmp_cursor    = staging_cursor_;
         uint32_t              n_staged      = 0u;
         bool                  used_overflow = false;
@@ -1878,7 +1895,7 @@ private:
                     return;
                 }
                 ++n_staged;
-                const uint32_t st = tmp_cursor % backing_.demand_staging_slots;
+                const uint32_t st = tmp_cursor % (slots - reserve);
                 if (st < staging_slot_seq_.size() && staging_slot_seq_[st] != 0ULL &&
                     !wait_promo_done_locked(staging_slot_seq_[st])) {
                     reject(NvmeFaultCode::Aborted);
@@ -1887,7 +1904,7 @@ private:
                 st_slots[i]     = static_cast<int16_t>(st);
                 dst_ptrs[i]     = backing_.demand_staging_ptr(st);
                 dst_buf_idxs[i] = backing_.demand_staging_buf(st);
-                tmp_cursor      = (st + 1u) % backing_.demand_staging_slots;
+                tmp_cursor      = (st + 1u) % (slots - reserve);
             }
         }
         staging_cursor_ = tmp_cursor;
@@ -1967,9 +1984,10 @@ private:
         // The promotion records of this request. The GPU is done with those of the last one (see the wait above).
         uint32_t n_promos = 0u;
         auto     turn     = turns.begin();
+        uint32_t spare = slots;
         for (uint32_t i = 0u; mode_a && i < nm; ++i) {
             const auto& adm = res.admissions[i];
-            const CellTurn* const t = turn != turns.end() && turn->miss == i ? &*turn++ : nullptr;
+            CellTurn* const t = turn != turns.end() && turn->miss == i ? &*turn++ : nullptr;
             if (adm.ram_slot == kNotResident) continue;
             if (t != nullptr && t->mover == kInvalidExpert) continue; // nothing to copy
             Tp2PromotionRecord pr{};
@@ -1984,12 +2002,19 @@ private:
                 pr.expert_id       = t->mover;
                 pr.staging_slot    = kTp2PromotionOfResident;
                 pr.src_staging_ptr = backing_.resident_slot_ptr(layer, t->home);
+                if (!backing_.loan_count[layer] || static_cast<uint32_t>(adm.ram_slot) < backing_.loan_begin[layer]) {
+                    while (spare > slots - reserve) {
+                        if (cell_held_locked(DriveCells::Ring::Miss, --spare)) continue;
+                        t->park = spare;
+                        pr.staging_slot = kTp2ParkedResident;
+                        break;
+                    }
+                }
             }
             doorbell_->out_promotions[n_promos++] = pr;
         }
         // DS41_TP2_EARLY_PROMOTE: from the moment W13 is published, the GPU writes the W13 half of these resident slots.
         // It reads the records only behind `w13_done_seq`, whose release makes them visible.
-        const bool early_promote = mode_a && role_major_ && (req_slot.flags & DOORBELL_FLAG_EARLY_PROMOTE) != 0u;
         doorbell_->out_num_promotions = n_promos;
         uint32_t movers = 0u;
         bool behind = false;
@@ -2245,6 +2270,12 @@ private:
             std::fprintf(out, "[ds41_tp2] rank=%u rotating slots: %llu experts stayed where they were read, for %llu of them another one moved, %llu of these were left for behind the read\n",
                          cfg_.rank, static_cast<unsigned long long>(stats_.turned_in_place + stats_.turned_with_move),
                          static_cast<unsigned long long>(stats_.turned_with_move), static_cast<unsigned long long>(stats_.moved_behind));
+        }
+        if (doorbell_ && stats_.parked) {
+            std::fprintf(out, "[ds41_tp2] parked=%llu carried=%llu drained=%llu\n",
+                         static_cast<unsigned long long>(stats_.parked),
+                         static_cast<unsigned long long>(abi_host_load_acquire_u64(&doorbell_->idle_carried)),
+                         static_cast<unsigned long long>(abi_host_load_acquire_u64(&doorbell_->idle_drained)));
         }
         std::fprintf(out, "[ds41_tp2_nvme_reads] rank=%u by 16 MiB, count/ms/ms until W13:", cfg_.rank);
         for (size_t i = 0u; i < read_bins_.size(); ++i) {

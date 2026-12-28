@@ -52,6 +52,29 @@ static std::string read_file_text(const char* path) {
     return out;
 }
 
+static void test_idle_release() {
+    namespace sp = ds41::tp2_split_moe;
+    constexpr uint32_t bytes = 18100224u;
+    sp::IdleMoves q{};
+    CHECK(sp::plan_tp2_promote_launch(true, true, true).grid_ctas == int(q.kBlocks));
+    for (uint32_t late = 0; late < q.kBlocks; ++late) {
+        q.n = ds41::tp2::kTp2IdleSlots;
+        for (uint32_t i = 0; i < q.n; ++i) q.jobs[i].expert_id = uint16_t(i);
+        for (auto& at : q.progress) at = q.n * bytes;
+        q.progress[late] -= bytes + 1; // a single missing byte must keep two sources
+        CHECK(q.complete(bytes) == q.n - 2);
+        q.retire(q.complete(bytes), bytes);
+        CHECK(q.n == 2 && q.jobs[0].expert_id == 6 && q.jobs[1].expert_id == 7);
+        CHECK(q.complete(bytes) == 0 && ++q.progress[late] == bytes && q.complete(bytes) == 1);
+        q.retire(1, bytes);
+        CHECK(q.n == 1 && q.progress[late] == 0 && q.jobs[0].expert_id == 7);
+        q.progress[late] = bytes;
+        q.retire(q.complete(bytes), bytes);
+        CHECK(!q.n && !q.old);
+        for (auto at : q.progress) CHECK(at == 0);
+    }
+}
+
 static void test_prefill_hot_slice_partitioning() {
     namespace sp = ds41::tp2_split_moe;
 
@@ -713,8 +736,8 @@ static void test_wave_b2_source_wiring_invariants() {
     CHECK(copy_fn_pos < slot_fn_pos && slot_fn_pos < promo_k_pos && promo_k_pos < seed_k_pos);
     const size_t early_k_pos = sp_src.find("void rt_tp2_promote_w13_early_kernel(");
     CHECK(promo_k_pos < early_k_pos && early_k_pos < seed_k_pos);
-    CHECK(sp_src.find("detail::write_promotions_strided(", promo_k_pos) < early_k_pos);
-    CHECK(sp_src.find("detail::write_promotions_strided(", early_k_pos) < seed_k_pos);
+    CHECK(sp_src.find("detail::write_promotions_strided<IDLE>(", promo_k_pos) < early_k_pos);
+    CHECK(sp_src.find("detail::write_promotions_strided<IDLE>(", early_k_pos) < seed_k_pos);
     // The wait kernels read the words of the proxy for the copies, which take them from device memory.
     CHECK(sp_src.find("detail::put_promo_orders(doorbell, &doorbell->out_promo_seq") < promo_k_pos);
     CHECK(sp_src.find("detail::put_promo_orders(doorbell, &doorbell->early_promo_seq") < promo_k_pos);
@@ -740,7 +763,7 @@ static void test_wave_b2_source_wiring_invariants() {
     CHECK(!sp::parse_tp2_decode_stream_env("0") && sp::parse_tp2_decode_stream_env("1"));
     CHECK(sp::parse_tp2_stream_l2pf_env(nullptr) == sp::kTp2StreamL2pfDefault && sp::parse_tp2_stream_l2pf_env("") == sp::kTp2StreamL2pfDefault);
     CHECK(!sp::parse_tp2_stream_l2pf_env("0") && sp::parse_tp2_stream_l2pf_env("1"));
-    CHECK(s26_src.find("cold_shield_cfg_.tau_at(layer_id), d_tp2_strip_ctrs_)") != std::string::npos); // the CSR step clears the words
+    CHECK(s26_src.find("cold_shield_cfg_.tau_at(layer_id), d_tp2_strip_ctrs_, idle ? d_slot_ids_ : nullptr)") != std::string::npos); // the CSR step clears the words
     CHECK(s26_src.find("env_tp2_decode_stream(), d_tp2_strip_ctrs_)") != std::string::npos);
     CHECK(sp_src.find("ds41::split_strips::supports(inter_rank, M, H)", pa_pos) < pb_pos);
     CHECK(sp_src.find("ds41::split_strips::supports(inter_rank, M, H)", pbp_pos) != std::string::npos);
@@ -775,16 +798,16 @@ static void test_wave_b2_source_wiring_invariants() {
     CHECK(s26_src.find("shared_due = true;", fin_beg) < s26_src.find("if (!doorbell_first && !start_shared()) return false;", fin_beg));
     // DS41_TP2_EARLY_PROMOTE: behind the cold W13 compute, ahead of the wait for W2, and told to the promotion.
     const size_t pos_w13 = sp_src.find("rt_tp2_split_w1w3_m32_kernel<true, true, true>", pbp_pos);
-    const size_t pos_ep  = sp_src.find("rt_tp2_promote_w13_early_kernel<<<", pbp_pos);
+    const size_t pos_ep  = sp_src.find("rt_tp2_promote_w13_early_kernel<decltype(on)::value>", pbp_pos);
     const size_t pos_w2  = sp_src.find("err = launch_tp2_wait_cold(", pbp_pos);
     CHECK(pos_ep != std::string::npos && pos_w2 != std::string::npos && pos_w13 < pos_ep && pos_ep < pos_w2);
     CHECK(dec_block.find("early_promote ? promo_cfg.grid_ctas : 0, d_tp2_promo_orders_") < pos_fin_sh);
     // DS41_TP1_ROTATE_SLOTS: the movers in front of the wait for W13, their copy behind the kernel that fetches the orders.
-    const size_t pos_mw = sp_src.find("rt_tp2_wait_movers_kernel<<<", pbp_pos);
-    const size_t pos_mc = sp_src.find("rt_tp2_copy_movers_kernel<<<", pbp_pos);
+    const size_t pos_mw = sp_src.find("rt_tp2_wait_movers_kernel<decltype(on)::value>", pbp_pos);
+    const size_t pos_mc = sp_src.find("rt_tp2_copy_movers_kernel<decltype(on)::value>", pbp_pos);
     CHECK(pos_mw != std::string::npos && pos_mw < pos_mc && pos_mc < sp_src.find("err = launch_tp2_wait_cold_w13(", pbp_pos));
-    CHECK(dec_block.find("tp2_drive_cells_ && tp2_drive_cells_.may_swap()}") < pos_fin_sh);
-    CHECK(dec_block.find("d_moe_act_sc_, dead_sc_bytes, early_promote, d_tp2_promo_orders_, hold)") != std::string::npos);
+    CHECK(dec_block.find("tp2_drive_cells_ && tp2_drive_cells_.may_swap(), idle}") < pos_fin_sh);
+    CHECK(dec_block.find("d_moe_act_sc_, dead_sc_bytes, early_promote, d_tp2_promo_orders_, hold, idle)") != std::string::npos);
 
     // Separate L2 discard launches eliminated from decode branch (-2 launches/layer = -80/step)
     CHECK(dec_block.find("launch_discard_dead_scratch_l2") == std::string::npos);
@@ -885,7 +908,9 @@ void test_promotion_stream_joins() {
     const size_t paired = fwd.find("bool Ds41Tp4Runtime::forward_tokens_paired_32k(");
     const size_t seed_chunk = fwd.find("tp2_begin_seed_chunk(slot_ids, positions, M_pair);", paired);
     CHECK(seed_chunk != std::string::npos && fwd.find("if (!tp2_quiesce_decode(err_out)) return fail_tp2_lm();", paired) < seed_chunk);
-    const size_t opened = fwd.find("tp2_pass_open_ = tp2_promo_in_wait_ != 0;", tokens), closed = fwd.find("tp2_pass_open_ = false;", opened);
+    const size_t opened = fwd.find("tp2_pass_open_ = tp2_promo_in_wait_ != 0 || (tp2_rotate_idle_ && M <= 5);", tokens), closed = fwd.find("tp2_pass_open_ = false;", opened);
+    CHECK(fwd.find("run_epilogue && tp2_rotate_idle_ && M <= 5 && !tp2_drain_idle(err_out)") < tokens);
+    CHECK(moe.find("if (tp2_rotate_idle_ && !tp2_drain_idle(err_out))", broken) < moe.find("tp2_pass_open_ =", broken));
     CHECK(opened < fwd.find("exec_decode_segment(kDecodeGraphSegmentA", tokens) && closed > fwd.find("exec_decode_segment(kDecodeGraphSegmentC", tokens));
     CHECK(closed > fwd.find("exec_decode_segment(kDecodeGraphSegmentFull", tokens) && count_of(fwd, "tp2_pass_open_ = false;") == 1u);
     // DS41_TP2_ENGRAM_IN_WAIT=2: the early projection of layer 1 runs beside layer 0 and may start at any time, so its output
@@ -951,6 +976,7 @@ void test_promotion_stream_joins() {
 } // namespace
 
 int main() {
+    test_idle_release();
     test_promotion_stream_joins();
     test_prefill_hot_slice_partitioning();
     test_prefill_hot_bank_interleaving_0ulp_parity();

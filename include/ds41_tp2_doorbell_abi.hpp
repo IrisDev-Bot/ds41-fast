@@ -286,6 +286,9 @@ __device__ __forceinline__ uint32_t abi_dev_atomic_or_sys_u32(uint32_t* addr, ui
 // `staging_slot` of a record that moves an expert which was resident already (DS41_TP1_ROTATE_SLOTS). All of its bytes are there
 // when the record is written, so its copy need not wait for the drive.
 inline constexpr int16_t kTp2PromotionOfResident = -2;
+inline constexpr int16_t kTp2ParkedResident = -3; // source held separately in the tail of the miss ring
+inline constexpr uint32_t kTp2IdleSlots = 8u;
+inline constexpr uint32_t kTp2IdleRowsShift = 8u; // flags bits 8..10, zero outside solo decode
 
 struct alignas(8) Tp2PromotionRecord {
     uint32_t       layer;            // offset  0: MoE layer index [0..39]
@@ -352,7 +355,10 @@ struct alignas(kTp2DoorbellCacheLine) Tp2DoorbellAbi {
     // Cache Line 0 (bytes 0..127): GPU -> CPU sequence triggers
     uint64_t req_seq;            // offset   0: GPU publishes request `seq` in `slots[seq & 3]`
     uint64_t promo_done_seq;     // offset   8: GPU releases staging slots & out_promotions[] up to `seq`
-    uint8_t  pad_cl0[128 - 16];
+    uint64_t idle_pending;       // parked copies still holding the miss ring after promo_done_seq
+    uint64_t idle_carried;       // cumulative copies left unfinished in their own layer
+    uint64_t idle_drained;       // ... finished at a segment boundary
+    uint8_t  pad_cl0[128 - 40];
 
     // Cache Line 1 (bytes 128..255): CPU -> GPU completion & sticky fault status
     // Note: Raw 64-bit fields accessed atomically via `__atomic_load_n`/`__atomic_store_n`

@@ -280,11 +280,20 @@ bool Ds41Tp4Runtime::tp2_promote_held(bool pass_ends, std::string* err_out) {
                       "tp2 promote held", err_out);
 }
 
+bool Ds41Tp4Runtime::tp2_drain_idle(std::string* err_out) {
+    using namespace ds41::tp2_split_moe;
+    rt_tp2_drain_idle_kernel<<<IdleMoves::kBlocks, 256, 0, stream_>>>(
+        tp2_doorbell_dev_, tp2_gpu_fault_dev_, d_tp2_promo_orders_, tp2_pool_backing_.slot_bytes,
+        &tp2_slot_table_dev_->hot_slot_ptrs[0][0], &tp2_slot_table_dev_->hot_slot_ids[0][0]);
+    return check_cuda(cudaPeekAtLastError(), "tp2 drain idle movers", err_out);
+}
+
 // Copies are only held back inside a decode pass, whose last layer finishes them. If the pass broke off before that, whatever
 // runs next does it first, and the main stream waits for it, so that no graph can overtake it. Outside of graphs only.
 bool Ds41Tp4Runtime::tp2_finish_broken_pass(std::string* err_out) {
     if (!tp2_pass_open_) return true;
     if (!tp2_promote_held(/*pass_ends=*/true, err_out) || !join_tp2_promo(err_out)) return false;
+    if (tp2_rotate_idle_ && !tp2_drain_idle(err_out)) return false;
     tp2_pass_open_ = mhc_side_decode_scope_; // a wide batch asks for this in the middle of its pass
     return true;
 }
@@ -327,6 +336,8 @@ bool Ds41Tp4Runtime::tp2_quiesce_decode(std::string* err_out) {
         }
         ds41::tp2::cpu_relax();
     }
+    if (tp2_rotate_idle_ && ds41::tp2::abi_host_load_acquire_u64(&tp2_doorbell_host_->idle_pending) &&
+        !check_cuda(cudaStreamSynchronize(stream_), "tp2 idle movers before loan", err_out)) return false;
     if (!tp2_proxy_.residents_in_place()) {
         poison_nvme_offload();
         if (err_out) *err_out = "NVMe offload: an expert is not in its slot (DS41_TP1_ROTATE_SLOTS)";
@@ -407,6 +418,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
         //     in Mode A with GPU D2D promotion + fused dead-scratch L2 discard (`d_moe_act_fp8_`/`sc_`)
         //     + `hot_slot_ptrs`/`hot_slot_ids` publish + sparse cold staging clear + `promo_done_seq` release!
         const uint32_t doorbell_flags = tp2_decode_doorbell_flags_;
+        const bool idle = tp2_rotate_idle_ && mhc_side_decode_scope_ && M <= 5;
         // DS41_TP2_PROMO_IN_WAIT, in a decode pass only: that always runs to the last layer. A small prefill chunk takes this
         // path too, but can end at layer 20, and nobody would finish what it had held back.
         const bool may_hold = tp2_promo_in_wait_ != 0 && mhc_side_decode_scope_;
@@ -422,7 +434,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
                 /*always_notify_lru=*/true, stream_, tp2_gpu_fault_dev_,
                 doorbell_flags, 200000000u,
                 d_tp2_hot_active_ptrs_, d_tp2_step_id_dev_,
-                d_cold_shield_, cold_shield_cfg_.tau_at(layer_id), d_tp2_strip_ctrs_),
+                d_cold_shield_, cold_shield_cfg_.tau_at(layer_id), d_tp2_strip_ctrs_, idle ? d_slot_ids_ : nullptr),
                 "tp2 split_hot_cold_csr", err_out)) {
             return false;
         }
@@ -476,7 +488,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
                     d_tp2_cold_eids_, d_tp2_cold_active_ptrs_,
                     {d_tp2_promo_barrier_, static_cast<uint32_t>(layer_id), static_cast<size_t>(tp2_pool_backing_.slot_bytes),
                      early_promote ? promo_cfg.grid_ctas : 0, d_tp2_promo_orders_, hold && !last_layer && tp2_promo_in_wait_ > 1,
-                     tp2_drive_cells_ && tp2_drive_cells_.may_swap()}),
+                     tp2_drive_cells_ && tp2_drive_cells_.may_swap(), idle}),
                     "tp2 decode_phase_b_cold_pipelined", err_out)) {
                 return false;
             }
@@ -520,7 +532,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
                     d_cold_slots_mut,
                     d_tp2_cold_eids_, d_tp2_num_cold_,
                     d_moe_act_fp8_, dead_act_bytes,
-                    d_moe_act_sc_, dead_sc_bytes, early_promote, d_tp2_promo_orders_, hold),
+                    d_moe_act_sc_, dead_sc_bytes, early_promote, d_tp2_promo_orders_, hold, idle),
                     "tp2 release_cold_staging_and_discard_l2", err_out);
         };
 

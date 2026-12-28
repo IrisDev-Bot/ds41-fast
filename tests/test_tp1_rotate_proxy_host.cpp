@@ -94,6 +94,7 @@ struct Rank {
     int                                forget = -1; // this many copies of resident experts from now, one does not happen
     bool                               forgot = false;
     uint32_t                           into_cells = 0u; // copies
+    std::vector<Tp2PromotionRecord>    parked;
     std::vector<Tp2PromotionRecord>    moved;     // of the last request: the experts that were copied while the drive read
     std::thread                        behind; // copies that end while the next request is there already
     Tp2HostNumaSlab                    lent;
@@ -348,6 +349,11 @@ struct Rank {
             CHECK(db.out_promo_seq == seq);
             for (uint32_t i = 0u; i < db.out_num_promotions; ++i) {
                 CHECK(db.out_promotions[i].layer == layer);
+                if (db.out_promotions[i].staging_slot == kTp2ParkedResident) {
+                    parked.push_back(db.out_promotions[i]);
+                    abi_host_store_release_u64(&db.idle_pending, parked.size());
+                    continue;
+                }
                 if (is_mover(db.out_promotions[i]) && (copied || forgets(db.out_promotions[i]))) continue;
                 copy(db.out_promotions[i]);
             }
@@ -1174,6 +1180,57 @@ void test_stream_and_switch() {
 }
 
 // Every resident with a pointer to another place than its slot stands for one whose copy has not ended.
+void test_idle_moves() {
+    using Ring = DriveCells::Ring;
+    for (uint32_t slots : {7u, 32u}) {
+        Rank r(kWritable, slots);
+        for (uint32_t l = kFirst; l < kFirst + kLayers; ++l) {
+            for (uint16_t e = 20; e < 25; ++e) CHECK(r.serve(l, {e}, true));
+        }
+        const uint32_t rows = slots == 7u ? 1u : 5u;
+        uint32_t full = 0;
+        for (uint16_t e = 30; e < 44; ++e) {
+            for (uint32_t l = kFirst; l < kFirst + kLayers; ++l) {
+                CHECK(r.serve(l, {e}, true, -1, rows << kTp2IdleRowsShift));
+                CHECK(r.pool.cells.is_whole() && r.parked.size() <= slots - rows * kTopK);
+                full += r.parked.size() == slots - rows * kTopK;
+                for (const auto& pr : r.parked) {
+                    CHECK(r.table->load_hot_ptr_acquire(pr.layer, pr.expert_id) == pr.src_staging_ptr);
+                    CHECK(r.right(pr.src_staging_ptr, pr.layer, pr.expert_id, r.bytes));
+                    uint32_t found = 0;
+                    for (uint32_t s = rows * kTopK; s < slots; ++s) {
+                        if (r.pool.cells.ring(Ring::Miss, s).ptr != slot_ref_address(pr.src_staging_ptr)) continue;
+                        const auto left = r.pool.cells.left_in(Ring::Miss, s);
+                        CHECK(left.layer == pr.layer && left.eid == pr.expert_id);
+                        ++found;
+                    }
+                    CHECK(found == 1u && !r.proxy.lend_staging(true));
+                }
+            }
+            for (const auto& pr : r.parked) {
+                r.copy_bytes(pr);
+                auto* last = slot_ref_address(pr.dst_resident_ptr) + r.bytes - 1;
+                *last ^= 1;
+                CHECK(!r.right(pr.dst_resident_ptr, pr.layer, pr.expert_id, r.bytes));
+                *last ^= 1;
+                r.publish(pr);
+            }
+            r.parked.clear();
+            abi_host_store_release_u64(&r.db.idle_pending, 0);
+            CHECK(r.proxy.lend_staging(true) && r.proxy.lend_staging(false) && r.proxy.residents_in_place());
+        }
+        CHECK(full && r.proxy.stats().parked > 1u);
+        CHECK(r.serve(kFirst, {45u}, true, -1, 6u << kTp2IdleRowsShift));
+        CHECK(r.serve(kFirst, {46u}, false, -1, rows << kTp2IdleRowsShift));
+        CHECK(r.parked.empty());
+        for (uint16_t e = 50; e < 60 && r.parked.empty(); ++e) CHECK(r.serve(kFirst, {e}, true, -1, rows << kTp2IdleRowsShift));
+        CHECK(!r.parked.empty());
+        abi_host_store_release_u64(&r.db.idle_pending, 0); // lost publication
+        CHECK(!r.proxy.residents_in_place() && r.proxy.is_faulted());
+        r.stop();
+    }
+}
+
 void test_open_copies() {
     Rank on(kWritable);
     for (uint16_t e = 20u; e < 28u; ++e) CHECK(on.serve(kFirst, {e}, true));
@@ -1214,6 +1271,15 @@ int main(int argc, char** argv) {
     const uint32_t scale = argc > 1 ? static_cast<uint32_t>(std::atoi(argv[1])) : 1u;
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
     std::printf("DS41_TP1_ROTATE_SLOTS in the drive thread\n");
+    test_idle_moves();
+    if (argc > 1 && std::strcmp(argv[1], "idle") == 0) {
+        test_stale_pointer();
+        test_prompt_inside_decode(0u);
+        test_failed_read(12u, true);
+        test_failed_read(12u, false);
+        std::printf("idle moves PASS (%d checks)\n", g_checks);
+        return 0;
+    }
     test_stale_pointer();
     for (const uint32_t flags : {0u, static_cast<uint32_t>(DOORBELL_FLAG_NO_ADMIT)}) {
         test_prompt_inside_decode(flags);
