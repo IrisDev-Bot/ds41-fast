@@ -358,6 +358,30 @@ $(BUILD)/test_edit_copy_host: tests/test_edit_copy_host.cpp tests/edit_copy_toy.
 	$(CXX) $(CXXFLAGS) tests/test_edit_copy_host.cpp -o $@
 test-host: $(BUILD)/test_edit_copy_host
 
+# The lines of the step that give several chats copied drafts, one file each.
+COPY_STEP_GEN := $(BUILD)/gen/copy_step
+$(COPY_STEP_GEN)/read.inc: src/engine/12_step_tp4.cuh src/engine/14_c_api.cuh tests/extract_methods.py | $(BUILD)
+	@mkdir -p $(@D)
+	python3 -B tests/extract_methods.py --each src/engine/12_step_tp4.cuh $(@D) \
+		slot 'struct SpecDecodeSlot {' \
+		chats 'const bool edit_copy_chats_step =' \
+		may 'sds.offer_copy =' \
+		rule 'const bool lookup_step =' \
+		lookup 'if (!pld_c1_attempted && !sds.used_copy_draft &&' \
+		offer 'if (sds.offer_copy && ' \
+		plan 'const auto plan_rows =' \
+		probe 'if (is_tp2_probe(dec_slots[i])) pruned_ks[i] =' \
+		cut 'if (dec_slots[i].k_slot > 0 &&' \
+		dead 'if (tp2_gov_step && engine->tp2_dynamic_k.dead_rows_cfg().enabled &&' \
+		split 'sds.k_neural =' \
+		trace 'q.neural   ='
+	python3 -B tests/extract_methods.py --each src/engine/14_c_api.cuh $(@D) read 'eng->copy_draft_max_chats ='
+
+COPY_STEP_DEPS := tests/test_copy_step_host.cpp tests/edit_copy_toy.hpp $(COPY_STEP_GEN)/read.inc include/ds41_edit_copy.hpp include/ds41_prompt_lookup.hpp include/ds41_profiled_budget.hpp include/ds41_dspark_adapt_blk.hpp include/ds41_c1_adaptive_depth.hpp include/ds41_request_spec_state.hpp include/ds41_spec.hpp include/ds41_spec_memory.hpp include/ds41_spec_trace.hpp include/ds41_stochastic_sam.hpp include/ds41_tp2_dynamic_k.hpp include/ds41_tp2_knapsack_k.hpp include/ds41_kv_layout.hpp
+$(BUILD)/test_copy_step_host: $(COPY_STEP_DEPS) | $(BUILD)
+	$(CXX) $(CXXFLAGS) -I$(COPY_STEP_GEN) $< -o $@
+test-host: $(BUILD)/test_copy_step_host
+
 $(BUILD)/test_draft_end_host: tests/test_draft_end_host.cpp src/engine/12_step_tp4.cuh include/ds41_draft_end.hpp include/ds41_tp2_cold_shield.hpp include/ds41_profiled_budget.hpp include/ds41_tp_layout.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_draft_end_host.cpp -o $@
 test-host: $(BUILD)/test_draft_end_host
@@ -1337,6 +1361,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_superbatch_host $(BUILD)/test_dspark
 	./$(BUILD)/test_c1_tree_cost_v2_host
 	./$(BUILD)/test_prompt_lookup_host
 	./$(BUILD)/test_edit_copy_host
+	./$(BUILD)/test_copy_step_host
 	./$(BUILD)/test_draft_end_host
 	./$(BUILD)/test_spec_trace_host
 	./$(BUILD)/test_c1_adaptive_depth_host
@@ -1692,6 +1717,9 @@ $(ASAN_BUILD)/test_prompt_lookup_host: tests/test_prompt_lookup_host.cpp include
 $(ASAN_BUILD)/test_edit_copy_host: tests/test_edit_copy_host.cpp tests/edit_copy_toy.hpp src/engine/14_c_api.cuh include/ds41_edit_copy.hpp include/ds41_kv_layout.hpp include/ds41_fast.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_edit_copy_host.cpp -o $@
 
+$(ASAN_BUILD)/test_copy_step_host: $(COPY_STEP_DEPS) | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) -I$(COPY_STEP_GEN) $< -o $@
+
 $(ASAN_BUILD)/test_c1_adaptive_depth_host: tests/test_c1_adaptive_depth_host.cpp include/ds41_c1_adaptive_depth.hpp include/ds41_c1_opt_tree.hpp include/ds41_c1_decode.hpp include/ds41_tp3_cost_scale.hpp include/ds41_prompt_lookup.hpp include/ds41_c1_tree_cost_v2.hpp include/ds41_block_verify.hpp include/ds41_startup_agree.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_c1_adaptive_depth_host.cpp -o $@
 
@@ -1924,6 +1952,7 @@ ASAN_BINS := \
 	$(ASAN_BUILD)/test_c1_tree_cost_v2_host \
 	$(ASAN_BUILD)/test_prompt_lookup_host \
 	$(ASAN_BUILD)/test_edit_copy_host \
+	$(ASAN_BUILD)/test_copy_step_host \
 	$(ASAN_BUILD)/test_dspark_adapt_blk_host \
 	$(ASAN_BUILD)/test_c1_adaptive_depth_host \
 	$(ASAN_BUILD)/test_w4_wpr_dualconf_host \
