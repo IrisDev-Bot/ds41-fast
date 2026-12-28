@@ -16,6 +16,11 @@ pub const SMALL_BODY_BYTES: usize = 32 * MIB;
 /// to about 250 in memory.
 pub const MAX_VALUES: usize = 500_000;
 
+/// Larger requests have not run on three Sparks. The engine has its part of this in `TpFeaturePolicy::picture_defaults`.
+fn default_body_bytes(world_size: u32) -> usize {
+    if world_size == 3 { SMALL_BODY_BYTES } else { DEFAULT_BODY_BYTES }
+}
+
 static HOST_PATCH_BYTES: AtomicUsize = AtomicUsize::new(DEFAULT_HOST_PATCH_BYTES);
 /// The rows of 256 MiB. The engine takes more if the RAM allows it.
 const MIN_NEW_VISION_TOKENS: u32 = 26_214;
@@ -71,11 +76,11 @@ pub struct Limits {
 }
 
 impl Limits {
-    pub fn from_env() -> Result<Self, String> {
-        Self::parse(|name| std::env::var_os(name).map(|v| v.to_string_lossy().into_owned()))
+    pub fn from_env(world_size: u32) -> Result<Self, String> {
+        Self::parse(world_size, |name| std::env::var_os(name).map(|v| v.to_string_lossy().into_owned()))
     }
 
-    fn parse(get: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+    fn parse(world_size: u32, get: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         let mib = |name: &str, default: usize, min: usize, max: usize| match get(name) {
             Some(v) if !v.trim().is_empty() => match v.trim().parse::<usize>() {
                 Ok(n) if (min..=max).contains(&n) => Ok(n * MIB),
@@ -85,7 +90,7 @@ impl Limits {
         };
         Ok(Self {
             host_patch_bytes: mib("DS41_VISION_HOST_MIB", DEFAULT_HOST_PATCH_BYTES, 256, 1024)?,
-            body_bytes: mib("DS41_HTTP_BODY_MIB", DEFAULT_BODY_BYTES, 1, 256)?,
+            body_bytes: mib("DS41_HTTP_BODY_MIB", default_body_bytes(world_size), 1, 256)?,
         })
     }
 
@@ -213,7 +218,7 @@ mod tests {
     use super::*;
 
     fn parse(patches: &str, body: &str) -> Result<Limits, String> {
-        Limits::parse(|name| Some(if name == "DS41_VISION_HOST_MIB" { patches } else { body }.to_string()))
+        Limits::parse(4, |name| Some(if name == "DS41_VISION_HOST_MIB" { patches } else { body }.to_string()))
     }
 
     #[test]
@@ -225,7 +230,11 @@ mod tests {
     #[test]
     fn limits_have_a_range_and_need_free_ram() {
         let default = Limits { host_patch_bytes: 256 * MIB, body_bytes: 128 * MIB };
-        assert_eq!(Limits::parse(|_| None), Ok(default));
+        for world_size in 1..=4 {
+            let body_bytes = if world_size == 3 { 32 * MIB } else { 128 * MIB };
+            assert_eq!(Limits::parse(world_size, |_| None), Ok(Limits { body_bytes, ..default }));
+            assert_eq!(Limits::parse(world_size, |_| Some("256".to_string())).unwrap().body_bytes, 256 * MIB);
+        }
         assert_eq!(parse("", " "), Ok(default));
         let raised = parse("512", "64").unwrap();
         assert_eq!(raised, Limits { host_patch_bytes: 512 * MIB, body_bytes: 64 * MIB });

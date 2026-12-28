@@ -9142,7 +9142,7 @@ fn main() {
             std::process::exit(2);
         }
     }
-    let limits = limits::Limits::from_env().unwrap_or_else(|err| {
+    let limits = limits::Limits::from_env(cli.world_size).unwrap_or_else(|err| {
         eprintln!("ds41-serve: {err}");
         std::process::exit(2);
     });
@@ -12297,7 +12297,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
             return;
         }
-        limits::Limits::from_env().unwrap().set();
+        limits::Limits::from_env(4).unwrap().set();
         assert_eq!((limits::host_patch_bytes(), limits::body_bytes()), (512 << 20, 64 << 20));
         // A smaller request is read as before, also if the prompt adds much to it: here the tags of 60,000 parameters.
         let params: Vec<_> = (0..60_000).map(|i| format!("\"k{i:05}\":{i}")).collect();

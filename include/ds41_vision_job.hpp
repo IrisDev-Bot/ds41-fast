@@ -55,8 +55,8 @@ inline constexpr int kQuantumDefaultMs = 40;
 inline constexpr int kQuantumMinMs     = 8;   // one unit
 inline constexpr int kQuantumMaxMs     = 100; // hard cap of what one step may add to a token gap
 
-// Auto (unset or empty): on, unless something else encodes the images: DS41_VISION_TP, a --shard-vision pack or
-// DS41_VISION_DP. "1" also takes them away from DS41_VISION_DP. Anything else: off.
+// Auto (unset or empty): on where TpFeaturePolicy::picture_defaults says so, unless something else encodes the images:
+// DS41_VISION_TP, a --shard-vision pack or DS41_VISION_DP. "1" also takes them away from DS41_VISION_DP. Anything else: off.
 enum class Setting : uint8_t { Auto, Off, On };
 inline Setting setting_from_str(const char* v) noexcept {
     if (v == nullptr || v[0] == '\0') return Setting::Auto;
@@ -86,8 +86,9 @@ inline constexpr bool conflicts_with_tp(Setting s, bool vision_tp_active) noexce
     return s == Setting::On && vision_tp_active;
 }
 // Every rank gets the same answer: the arguments are part of the startup agreement.
-inline constexpr bool effective(Setting s, bool vision_enabled, bool vision_tp_active, bool vision_dp_active) noexcept {
-    return vision_enabled && !vision_tp_active && (s == Setting::On || (s == Setting::Auto && !vision_dp_active));
+inline constexpr bool effective(Setting s, bool on_by_default, bool vision_enabled, bool vision_tp_active,
+                                bool vision_dp_active) noexcept {
+    return vision_enabled && !vision_tp_active && (s == Setting::On || (s == Setting::Auto && on_by_default && !vision_dp_active));
 }
 
 // Startup agreement: unchanged while off.

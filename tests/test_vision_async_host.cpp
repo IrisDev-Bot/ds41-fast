@@ -24,6 +24,7 @@
 #include "ds41_sched.hpp"
 #include "ds41_spec.hpp"
 #include "ds41_startup_agree.hpp"
+#include "ds41_tp_policy.hpp"
 #include "ds41_vision_job.hpp"
 #include "ds41_vision_tp.hpp"
 #include "../vision/ds41_vision.hpp"
@@ -89,14 +90,18 @@ void test_switches() {
 
     for (const bool vision : {false, true}) for (const bool tp : {false, true}) for (const bool dp : {false, true}) {
         const bool alone = vision && !tp;
-        assert(vj::effective(Setting::Auto, vision, tp, dp) == (alone && !dp));
-        assert(vj::effective(Setting::On, vision, tp, dp) == alone);
-        assert(!vj::effective(Setting::Off, vision, tp, dp));
+        for (const int world : {1, 2, 3, 4}) {
+            const bool def = ds41::tp::tp_feature_policy(world).picture_defaults;
+            assert(def == (world != 3)); // three Sparks have not run it
+            assert(vj::effective(Setting::Auto, def, vision, tp, dp) == (def && alone && !dp));
+            assert(vj::effective(Setting::On, def, vision, tp, dp) == alone);
+            assert(!vj::effective(Setting::Off, def, vision, tp, dp));
+        }
     }
     // DS41_VISION_TP=1 and --shard-vision packs start as before: only a "1" of its own is refused beside them.
     assert(vj::conflicts_with_tp(Setting::On, true) && !vj::conflicts_with_tp(Setting::On, false));
     assert(!vj::conflicts_with_tp(Setting::Auto, true) && !vj::conflicts_with_tp(Setting::Off, true));
-    std::printf("[PASS] switches (on by default, not beside TP or DP; quantum clamped to 8..100 ms, TP conflict)\n");
+    std::printf("[PASS] switches (on by default except with three Sparks, not beside TP or DP; quantum clamped to 8..100 ms, TP conflict)\n");
 }
 
 void test_startup_agreement() {
@@ -982,6 +987,9 @@ void test_engine_order() {
     in_order(api, {"conflicts_with_tp(ds41::vision_job::env_setting(), ds41::vision_tp::env_vision_tp())", "DS41_ERR_INVALID_ARG"});
     in_order(api, {"conflicts_with_tp(vis_async_req, eng->vision_tp_enabled)", "--shard-vision", "fold_startup_agreement"});
     in_order(api, {"engine->vision_jobs.clear();", "engine->vision_encoder.release();"});
+    // Both defaults follow the number of Sparks.
+    in_order(api, {"ds41::vision_job::effective(", ".picture_defaults,", "eng->vision_enabled, eng->vision_tp_enabled, eng->vision_dp_enabled);", ".picture_defaults) {",
+                   "eng->vision_row_limit_bytes = ds41::vision::vision_row_limit("});
     // Parked prompts make room for an image on any number of ranks.
     // What a refused image needed belongs to its request: a later one that fails for another reason must not use it.
     in_order(api, {"static ds41_status_t ds41_engine_submit_internal(", "std::lock_guard<std::mutex> lk(engine->mu);", "engine->vision_refused_need_mib = 0u;",

@@ -902,7 +902,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     return DS41_ERR_INVALID_ARG;
                 }
                 eng->vision_async_enabled = ds41::vision_job::effective(
-                    vis_async_req, eng->vision_enabled, eng->vision_tp_enabled, eng->vision_dp_enabled);
+                    vis_async_req, ds41::tp::tp_feature_policy(static_cast<int>(cfg->world_size)).picture_defaults,
+                    eng->vision_enabled, eng->vision_tp_enabled, eng->vision_dp_enabled);
                 eng->vision_async_quantum_ms = ds41::vision_job::env_quantum_ms();
                 if (cfg->rank == 0 && !ds41::vision_job::recognised(std::getenv(ds41::vision_job::kEnv))) {
                     std::fprintf(stderr, "[ds41_engine] rank=0 WARNING: %s='%s' not recognised (expected 0 or 1), off\n",
@@ -2129,7 +2130,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     return DS41_ERR_OOM_FLOOR;
                 }
                 // The headers of DS41_VISION_DP know the smallest limit only.
-                if (cfg->rank == 0 && eng->vision_enabled && !eng->vision_dp_enabled) {
+                if (cfg->rank == 0 && eng->vision_enabled && !eng->vision_dp_enabled &&
+                    ds41::tp::tp_feature_policy(static_cast<int>(cfg->world_size)).picture_defaults) {
                     eng->vision_row_limit_bytes = ds41::vision::vision_row_limit(ready_avail_mib - eff_min_free_mib);
                 }
             }

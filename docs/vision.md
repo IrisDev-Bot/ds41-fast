@@ -115,7 +115,7 @@ make bench-vision-vit-mma-gpu VIT_MMA_ARGS="--pack <pack_dir>/vision_1214.ds41" 
 
 ### Images without a decode pause (`DS41_VISION_ASYNC`)
 
-On by default, the same on one to four nodes. Rank 0 encodes the new images of a request one after another, in slices between decode steps, so running streams go on. With `0` it encodes all of them inside the submit, and every running stream waits (3.9 s for 20 of 1024×1024 on three Sparks):
+On by default with one, two and four Sparks. On three it is off, because it has not run there yet; `1` turns it on. Rank 0 encodes the new images of a request one after another, in slices between decode steps, so running streams go on. With `0` it encodes all of them inside the submit, and every running stream waits (3.9 s for 20 of 1024×1024 on three Sparks):
 
 ```bash
 DS41_ENV=(DS41_VISION_ASYNC=0)
@@ -204,7 +204,7 @@ To check, send four batches of eight images twice in the same order. Change the 
 
 **A conversation may hold many more images than one request can bring.** Old images in the [prefix cache](#prefix-reuse-and-feature-cache) need no work and do not count as new. So an agent can go on adding pictures until the context is full, there are 1,024 of them, or the HTTP request is too large: a client sends all old files again each time.
 
-How many tokens the new images of a request may have depends on the RAM that is free once the server has started, because the encoded images wait there for the prefill. `ds41-serve limits:` in the log shows it as `new_vision_tokens`:
+How many tokens the new images of a request may have depends on the RAM that is free once the server has started, because the encoded images wait there for the prefill. With three Sparks it is always 26,214. `ds41-serve limits:` in the log shows it as `new_vision_tokens`:
 
 | Image size | Tokens | At least (26,214 tokens) | With 10&nbsp;GiB free above the floor (131,072) |
 | :--- | ---: | ---: | ---: |
@@ -227,7 +227,7 @@ These requests have a limit of their own: 256 MiB together, and up to 2 GiB if e
 
 ### The size of a request
 
-An agent sends all files of a chat again in every turn. The server takes requests up to 128&nbsp;MiB, about 96&nbsp;MiB of files or 60 screenshots of 1.5&nbsp;MB (`DS41_HTTP_BODY_MIB`, `1` to `256`).
+An agent sends all files of a chat again in every turn. The server takes requests up to 128&nbsp;MiB, about 96&nbsp;MiB of files or 60 screenshots of 1.5&nbsp;MB (`DS41_HTTP_BODY_MIB`, `1` to `256`). With three Sparks the default is 32&nbsp;MiB.
 
 - **Above 32&nbsp;MiB** a request needs twice its size in free RAM above `DS41_MIN_FREE_MIB`, and 568&nbsp;MiB beside it for two picture decoders. The RAM is taken only when such a request comes. If it is not there, the answer is a `413` with the numbers. Expect that on one Spark, where the experts fill the RAM, and on any number of them once stored conversations do: none is dropped for the size of a request. Send fewer or smaller files then.
 - One such request is read at a time. The next one gets a `503` with `Retry-After`. It has 30&nbsp;seconds to arrive and one more for each MiB that is there, so 8&nbsp;Mbit/s are enough.
