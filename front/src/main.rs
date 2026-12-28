@@ -3561,7 +3561,7 @@ fn driver_loop(
             }
             let waited = if serve_list && room { waiting.borrow_mut().pop() } else { None };
             let from_list = waited.is_some();
-            let Some(mut job) = waited.or_else(|| pending_submits.pop_front()) else { break };
+            let Some(job) = waited.or_else(|| pending_submits.pop_front()) else { break };
             if !from_list {
                 if faulted_rc.is_none() { // a terminal fault already cleared the count
                     queued_submits.fetch_sub(1, Ordering::Relaxed);
@@ -3572,6 +3572,7 @@ fn driver_loop(
                     continue;
                 }
             }
+            let Some(mut job) = waiting.borrow().may_start(job) else { continue };
             if job.cancelled.load(Ordering::SeqCst) {
                 let reply = SubmitReply::failed(ffi::DS41_ERR_CANCELLED, &mut job);
                 let _ = job.reply_rc.send(reply);
@@ -3601,6 +3602,7 @@ fn driver_loop(
             let mut prefix = None;
             let mut fatal_rc: Option<i32> = (rc == ffi::DS41_ERR_INTERNAL).then_some(rc);
             if rc == ffi::DS41_OK {
+                waiting.borrow().started(&job);
                 if job.cancelled.load(Ordering::SeqCst) {
                     let crc = engine.cancel(req_id);
                     if crc == ffi::DS41_OK {
@@ -7846,6 +7848,7 @@ fn serve_parsed_openai_completions_live<B: EngineBackend>(
 
     let mut echo_pending_bytes: Vec<u8> = Vec::with_capacity(16);
     let echo_prefix = if echo {
+        waitlist::never_wait(); // the text of the prompt can be much larger than the request
         match prompt_text {
             Some(s) => Some(s),
             None => {
@@ -9208,7 +9211,7 @@ fn main() {
                 Ok(req) => {
                     let disconnected = || peer_closed(&s);
                     if drv.waitlist.on {
-                        waitlist::set_client(waitlist::Client { bytes: req.len(), socket: s.try_clone().ok() });
+                        waitlist::set_client(waitlist::Client::new(req.len(), &s));
                     }
                     let mut writer = &s;
                     serve_owned_http_request(&drv, &tok, allow_remote_bind, req, &mut writer, &disconnected);
@@ -12723,7 +12726,19 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         (engine, Arc::new(driver), running)
     }
 
+    /// The thread of a request whose client stays connected: only such a request waits.
+    fn with_client<T>(work: impl FnOnce() -> T) -> T {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        waitlist::set_client(waitlist::Client::new(0, &listener.accept().unwrap().0));
+        work()
+    }
+
     fn ask(driver: &EngineDriver, id: u64, tokens: i32, gone: &dyn Fn() -> bool) -> Result<Receiver<StepResult>, GenerationError> {
+        with_client(|| ask_as_it_is(driver, id, tokens, gone))
+    }
+
+    fn ask_as_it_is(driver: &EngineDriver, id: u64, tokens: i32, gone: &dyn Fn() -> bool) -> Result<Receiver<StepResult>, GenerationError> {
         let opts = ffi::Ds41SubmitOpts::default();
         driver.submit_vl_with_prefix_opts_wait(&short_req(id, tokens), vec![0, 42], Vec::new(), opts, None, LONG, gone, true).map(|r| r.0)
     }
@@ -12737,7 +12752,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     /// The whole answer to a request, as its client gets it.
     fn http_answer(driver: &EngineDriver, path: &str, body: &str, gone: &dyn Fn() -> bool) -> String {
         let mut out = Vec::new();
-        serve_owned_http_request(driver, default_fallback_tokenizer(), false, http_post(path, body), &mut out, gone);
+        with_client(|| serve_owned_http_request(driver, default_fallback_tokenizer(), false, http_post(path, body), &mut out, gone));
         String::from_utf8(out).unwrap()
     }
 
@@ -12811,6 +12826,23 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     }
 
     #[test]
+    fn waitlist_does_not_hold_what_it_cannot_count_or_see() {
+        let _on_guard = json_schema::TestJsonSchemaGuard::set(true);
+        let (_engine, driver, _running) = full_house(1, |_| ());
+        waitlist::set_client(waitlist::Client::default());
+        assert_eq!(ask_as_it_is(&driver, 1, 3, &|| false).err(), Some(BUSY), "no socket");
+        for (path, body) in [
+            ("/v1/completions", r#"{"max_tokens":3,"prompt":"Hi","echo":true}"#),
+            ("/v1/completions", r#"{"max_tokens":3,"prompt":"Hi","echo":true,"stream":true}"#),
+            ("/v1/chat/completions", r#"{"max_tokens":3,"messages":[{"role":"user","content":"Hi"}],"response_format":{"type":"json_object"}}"#),
+        ] {
+            let answer = http_answer(&driver, path, body, &|| false);
+            assert!(answer.starts_with("HTTP/1.1 503 "), "{body}: {answer}");
+        }
+        assert_eq!(["requests", "total{outcome=\"full\"}"].map(|n| waitlist_metric(&driver, n)), [0, 0]);
+    }
+
+    #[test]
     fn waitlist_a_late_refusal_is_the_same_answer_as_without_a_list() {
         let (_e1, with, _r1) = full_house(1, |l| l.wait = Duration::from_millis(300));
         let (_e2, without, _r2) = full_house(1, |l| l.requests = 0);
@@ -12858,7 +12890,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
                 let driver = &driver;
                 s.spawn(move || { // like the thread of a connection
                     let req = read_full_http_request_tcp(&mut server, &mut false).unwrap();
-                    waitlist::set_client(waitlist::Client { bytes: req.len(), socket: server.try_clone().ok() });
+                    waitlist::set_client(waitlist::Client::new(req.len(), &server));
                     serve_owned_http_request(driver, default_fallback_tokenizer(), false, req, &mut &server, &|| peer_closed(&server));
                 });
                 wait_for("it waits", || waitlist_metric(driver, "requests") == n);

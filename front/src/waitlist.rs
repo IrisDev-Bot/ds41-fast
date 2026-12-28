@@ -51,10 +51,18 @@ const SWEEP: Duration = Duration::from_millis(250);
 pub struct Client {
     /// Its size: the thread that waits still has parts of it, for example the stop strings.
     pub bytes: usize,
+    /// To see whether the client is still there. Without it the request does not wait.
     pub socket: Option<TcpStream>,
+    /// The request has been in the list and has not started yet.
+    waited: Arc<AtomicBool>,
 }
 
 impl Client {
+    pub fn new(bytes: usize, socket: &TcpStream) -> Self {
+        Self { bytes, socket: socket.try_clone().ok(), waited: Arc::default() }
+    }
+
+
     fn has_left(&self) -> bool {
         self.socket.as_ref().is_some_and(crate::peer_closed_shared)
     }
@@ -73,8 +81,13 @@ pub fn set_client(client: Client) {
 pub fn client() -> Client {
     CLIENT.with(|c| {
         let c = c.borrow();
-        Client { bytes: c.bytes, socket: c.socket.as_ref().and_then(|s| s.try_clone().ok()) }
+        Client { bytes: c.bytes, socket: c.socket.as_ref().and_then(|s| s.try_clone().ok()), waited: Arc::clone(&c.waited) }
     })
+}
+
+/// The request of this thread keeps more in memory than the list can count.
+pub fn never_wait() {
+    CLIENT.with(|c| c.borrow_mut().socket = None);
 }
 
 /// What the HTTP threads see of the list.
@@ -143,6 +156,8 @@ impl WaitList {
         self.limits.requests > 0
             && !self.shared.closed.load(Ordering::Acquire)
             && job.arrived.is_some()
+            && job.client.socket.is_some()
+            && job.grammar.is_none() // nobody counts the memory of a compiled schema
             && job.prompt_ids.len().saturating_add(job.params.max_tokens.max(0) as usize) <= self.limits.tokens
     }
 
@@ -155,25 +170,35 @@ impl WaitList {
             refuse(job);
             return;
         }
+        job.client.waited.store(true, Ordering::Relaxed);
         self.bytes += bytes;
         let at = self.jobs.partition_point(|j| j.arrived <= job.arrived);
         self.jobs.insert(at, job);
         self.publish();
     }
 
-    /// The next one that may start now. Those before it that may not any more are answered.
     pub fn pop(&mut self) -> Option<SubmitJob> {
-        while !self.jobs.is_empty() {
-            let job = self.remove(0)?;
-            let left = job.cancelled.load(Ordering::SeqCst) || job.client.has_left();
-            if let Some(job) = self.keep(job, left, Instant::now()) {
-                self.shared.started.fetch_add(1, Ordering::Relaxed);
-                self.publish();
-                return Some(job);
-            }
-        }
+        let job = self.jobs.pop_front()?;
+        self.bytes -= bytes(&job);
         self.publish();
-        None
+        Some(job)
+    }
+
+    /// Every request passes here right before the engine gets it. One that waited may be too late, also if it left the list in
+    /// time and then had to read its picture again. Such a one is answered.
+    pub fn may_start(&self, job: SubmitJob) -> Option<SubmitJob> {
+        if !job.client.waited.load(Ordering::Relaxed) {
+            return Some(job);
+        }
+        let left = job.cancelled.load(Ordering::SeqCst) || job.client.has_left();
+        self.keep(job, left, Instant::now())
+    }
+
+    /// The engine has taken the request.
+    pub fn started(&self, job: &SubmitJob) {
+        if job.client.waited.swap(false, Ordering::Relaxed) {
+            self.shared.started.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Four times a second: drops those whose client has left and refuses those that waited too long, or all if the server stops.
@@ -216,12 +241,6 @@ impl WaitList {
         self.bytes = 0;
         self.jobs.drain(..).for_each(|job| fail(job, rc));
         self.publish();
-    }
-
-    fn remove(&mut self, at: usize) -> Option<SubmitJob> {
-        let job = self.jobs.remove(at)?;
-        self.bytes -= bytes(&job);
-        Some(job)
     }
 
     fn publish(&self) {
@@ -334,18 +353,31 @@ mod tests {
         while !list.jobs[0].client.has_left() {
             std::thread::sleep(Duration::from_millis(1));
         }
-        let next = list.pop().unwrap();
+        let mut next = || {
+            let job = list.pop()?;
+            list.may_start(job)
+        };
+        assert!(next().is_none());
+        let next = next().unwrap();
         assert!(next.client.socket.is_some() && list.is_empty());
         assert_eq!(a_reply.try_recv().unwrap().rc, ffi::DS41_ERR_CANCELLED);
-        list.push(next);
-        // Its time is over between two looks at the list.
-        list.jobs[0].arrived = now.checked_sub(MINUTE);
-        assert!(list.pop().is_none());
+        // It left the list in time, reads its picture again and is too late then.
+        let late = SubmitJob { arrived: now.checked_sub(MINUTE), ..next };
+        assert!(list.may_start(late).is_none());
         assert_eq!(b_reply.try_recv().unwrap().rc, ffi::DS41_ERR_ADMISSION);
+        // Only what the engine takes counts as started.
+        let (taken, _taken) = job(1, now);
+        list.push(taken);
+        let taken = list.pop().and_then(|j| list.may_start(j)).unwrap();
+        assert_eq!(list.shared.started.load(Ordering::Relaxed), 0);
+        list.started(&taken);
+        list.started(&taken);
         let (c, c_reply) = job(1, now);
         list.push(c);
         list.shared.closed.store(true, Ordering::Release);
-        assert!(list.pop().is_none());
+        assert!(list.pop().and_then(|j| list.may_start(j)).is_none());
+        // One that never waited has no time limit of the list.
+        assert!(list.may_start(job(1, now).0).is_some());
         assert_eq!(c_reply.try_recv().unwrap().rc, ffi::DS41_ERR_ADMISSION);
         let count = |v: &AtomicU64| v.load(Ordering::Relaxed);
         assert_eq!([&list.shared.started, &list.shared.left, &list.shared.expired].map(count), [1, 1, 1]);

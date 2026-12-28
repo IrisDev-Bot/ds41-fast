@@ -483,13 +483,14 @@ DS41_ENV=(... DS41_WAITLIST=64)   # in cluster.conf; only the first Spark uses i
 - First come, first served. When the list is full or the wait is over, the client gets the same 503 or 529 as without a list.
 - Only a missing slot makes a request wait. A wrong request, one that is longer than the context memory, a stopped engine or a server that is shutting down is answered at once. Too little memory gives the usual error when the turn comes.
 - Until a request starts, the server sends nothing, not even the header of a stream. So a refusal is always a real error, never a broken stream. The client must allow that much silence.
-- A client that hangs up leaves the list within about a quarter of a second and never starts.
+- A client that hangs up leaves the list within about a quarter of a second and never starts. Only if it had sent more on the same connection behind its request, the server cannot see that, as without a list.
+- Requests with `echo` or an enforced JSON schema never wait and get the 503 at once, because the list cannot count their memory.
 - `/metrics` shows `ds41_waitlist_requests`, `ds41_waitlist_bytes` and `ds41_waitlist_total` with `started`, `full`, `expired` and `left`. The time to the first token includes the wait.
 
 What the list does not do:
 
 - **Protect a stored chat.** When all slots are busy, a waiting follow-up may have to read its text again.
-- **Hold the place of a picture that must be read again.** Such a request can go back to the list when its turn comes, and is refused if there is no room for it. It counts as `started` each time.
+- **Hold the place of a picture that must be read again.** Such a request can go back to the list when its turn comes, and is refused if there is no room for it or its time is over.
 - **Interrupt a prompt scoring** (`echo` with `logprobs`). It runs alone. While one runs, nobody starts and a refusal can come later than `DS41_WAITLIST_SECS`. Requests that arrive while a scoring waits for its turn are not in the list yet.
 - **Reserve a connection for `/health`.** The server takes 256 connections at once (four per slot above 64 slots). When waiting, running and unfinished requests use them all, `/health` gets a 503, too.
 
