@@ -8717,7 +8717,7 @@ fn read_full_http_request_inner<R: Read>(
             let hend = header_end.unwrap();
             chunk_buf.extend_from_slice(&chunk[..n]);
             let done = step_chunked_decoder(&mut chunk_buf, &mut decoded_body, &mut chunk_state, hend, max_bytes)?;
-            if decoded_body.len() > limits::DEFAULT_BODY_BYTES {
+            if hend + decoded_body.len() > limits::DEFAULT_BODY_BYTES {
                 make_room(max_bytes)?; // it does not say how much comes
             }
             // Bytes behind the end of the request don't count.
@@ -12139,6 +12139,16 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             assert_eq!(elsewhere(&length, &large), Err(HttpReadError::Overloaded));
             limits::release_large();
             assert!(elsewhere(&length, &large).is_ok(), "the end of a thread gives the place back, too");
+        }
+        // The headers count in both kinds, so both begin to be large at the same size.
+        for (bytes, is_large) in [(32 * MIB - 200, false), (32 * MIB - 10, true)] {
+            let body = &large[..bytes];
+            let chunked = [format!("{bytes:x}\r\n").as_bytes(), body, b"\r\n0\r\n\r\n"].concat();
+            for (head, body) in [(format!("Content-Length: {bytes}"), body), ("Transfer-Encoding: chunked".to_string(), &chunked)] {
+                read(&head, body).unwrap();
+                assert_eq!(elsewhere(&length, &large).is_err(), is_large, "{head} {bytes}");
+                limits::release_large();
+            }
         }
         assert_eq!(read("Content-Length: 60000000", b""), Err(HttpReadError::PayloadTooLarge));
         // Its values are counted, whatever their kind. Those of a smaller one are not.
