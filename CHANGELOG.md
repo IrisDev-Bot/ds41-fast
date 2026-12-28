@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Fixed: on some systems (reported with kernel 7.0 and driver 580) `DS41_PAGE_KINDS` gave up with "not sorted … too few pages are certain", and the start went on without sorted memory. The answers were right, only the speedup was missing. A page that was read a moment ago is faster there, and the sorting checked itself with such pages.
+
 ## v0.20.2 — 2026-12-27
 
 Faster answers on four Sparks. One, two and three Sparks run as with v0.20.1. The generated tokens are the same.
