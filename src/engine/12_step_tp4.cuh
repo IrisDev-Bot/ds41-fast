@@ -3126,9 +3126,13 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             }
             int draft_limit = verify_limit;
             if (!binv_exact_bv_step && !smdp_rls_multi_pre && engine->b18_policy > 0) {
-                const int b18_rows = ds41::conc_unify::resolve_conc_b18_row_cap(
-                    active_decode, engine->conc_unify_cfg.conc_unify,
-                    RowBudget::row_budget(active_decode, engine->b18_policy));
+                // C1Block can switch random streams when the batch drains.
+                const bool wide = binv_exact && adapt_wide_step && !tp2_gov_step && !knapsack_applied &&
+                    engine->spec_verify_policy == ds41::bverify::SpecVerifyPolicy::Gumbel;
+                const int b18_rows = engine->draft_policy.predraft_b18_rows(
+                    active_decode, adapt_cfg.conc_unify, RowBudget::row_budget(active_decode, engine->b18_policy),
+                    engine->cfg.world_size, wide, step_c16_blk,
+                    std::min({verify_limit, engine->profiled_budget_cfg.max_rows, engine->tp4_runtime.logits_buf_rows()}));
                 draft_limit = std::min(draft_limit, b18_rows);
             }
             max_spec_k_cap = 0;

@@ -1078,7 +1078,7 @@ $(BUILD)/test_dspark_k7_protect_host: tests/test_dspark_k7_protect_host.cpp $(P4
 
 test-host: $(BUILD)/test_dspark_k7_protect_host
 
-$(BUILD)/test_conc_unify_host: tests/test_conc_unify_host.cpp include/ds41_conc_unify.hpp include/ds41_prompt_lookup.hpp include/ds41_profiled_budget.hpp include/ds41_dspark_moe_m3_pdl.hpp include/ds41_predraft_compact.hpp include/ds41_decode_graph.hpp include/ds41_tp_layout.hpp include/ds41_spec.hpp include/ds41_startup_agree.hpp include/ds41_config.h | $(BUILD)
+$(BUILD)/test_conc_unify_host: tests/test_conc_unify_host.cpp include/ds41_conc_unify.hpp include/ds41_prompt_lookup.hpp include/ds41_profiled_budget.hpp include/ds41_dspark_moe_m3_pdl.hpp include/ds41_predraft_compact.hpp include/ds41_dspark_adapt_blk.hpp include/ds41_decode_graph.hpp include/ds41_tp_layout.hpp include/ds41_spec.hpp include/ds41_startup_agree.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 TP1_HOST_BINS := $(BUILD)/test_tp1_kernels_and_pack_host $(BUILD)/test_waveD_embed_offload_host $(BUILD)/test_dspark_expert_store_host
@@ -2762,6 +2762,10 @@ $(BUILD)/test_m192_fast_gpu: tests/test_m192_fast_gpu.cu $(QUARANTINE_GPU_OBJS) 
 
 test-m192-fast-gpu: $(BUILD)/test_m192_fast_gpu
 	./$< $(M192_FAST_ARGS)
+
+.PHONY: test-mid-conc-gpu
+test-mid-conc-gpu: $(BUILD)/test_m192_fast_gpu
+	./$< mid
 
 # Single-GPU GB10 (sm_121a) 0-ULP verification for TP=2 (I_rank=1152, W=2) decode/prefill MoE,
 # Split-Dispatch Hybrid RAM + Cold Zero-Copy MoE, W=2 wo_b TMA kernels, and DSpark MoE.
