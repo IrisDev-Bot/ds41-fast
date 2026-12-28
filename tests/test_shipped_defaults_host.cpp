@@ -337,6 +337,9 @@ std::vector<Row> table() {
             // On at one and two nodes.
             const auto on = [](int w) { return ds41::dense_one::decide(w, true, std::getenv("DS41_DENSE_ONE_COPY")).on; };
             return on(3) || on(4) || on(1) != on(2) ? "other" : b(on(1)); }},
+        {"DS41_PAGE_KINDS_POSTLOAD", "0", kOptIn, [] { return n(ds41::page_kinds::postload_mode(std::getenv("DS41_PAGE_KINDS_POSTLOAD"))); }},
+        {"DS41_PACK_AHEAD", "0", kOptIn, {}, "src/engine/14_c_api.cuh", "load_opts.read_ahead = pack_ahead && std::strcmp(pack_ahead, \"1\") == 0;"},
+        {"DS41_LINK_GUARD", "0", kOptIn, {}, "src/engine/14_c_api.cuh", "const bool want_guard = guard_env && std::strcmp(guard_env, \"1\") == 0;"},
         {"DS41_PAGE_KINDS", "1", kOn, [] {
             const auto value = [](int w) { return ds41::page_kinds::switch_from_env(w).value; };
             return value(1) != value(2) || value(3) != value(2) || value(4) != value(2) ? "other" : n(value(2)); }},
@@ -577,6 +580,7 @@ std::vector<Row> table() {
              return slots(2) != 0u || slots(4) != 0u ? std::string("other") : n(slots(1));
          }},
         {"DS41_TP1_ROTATE_BEHIND_MIB", "0", kOptIn, [] { return n(ds41::tp2::rotate_behind_from_env(std::getenv("DS41_TP1_ROTATE_BEHIND_MIB")) >> 20); }},
+        {"DS41_TP1_ROTATE_IDLE", "0", kOptIn, {}, "src/runtime/22_init_lifecycle.cuh", "idle && std::strcmp(idle, \"1\") == 0 &&"},
         {"DS41_TP2_ENGRAM_IN_WAIT", "2", kOn, [] {
              // On at one node only.
              const auto level = [](int w) { return ds41::early_work::engram_in_wait_level(w, ds41::early_work::kAll, std::getenv("DS41_TP2_ENGRAM_IN_WAIT")); };

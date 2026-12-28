@@ -1169,6 +1169,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                 fout.keep_full_logits = (fwd_flags & 8u) != 0u;
                 fout.skip_target_sample = (fwd_flags & 16u) != 0u;
                 fout.disable_pb_cert = (fwd_flags & kFwdFlagDisablePbCert) != 0u;
+                fout.lone_request = !is_prefill && (fwd_flags & kFwdFlagLoneRequest) != 0u;
                 fout.cold_shield = engine->cluster.last_worker_cold_shield();
                 if ((fwd_flags & kFwdFlagPrefillSlice) != 0u) {
                     // DS41_PREFILL_SLICE: rank 0 chose the cuts. Stop exactly there and go back to

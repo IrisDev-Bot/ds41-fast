@@ -175,6 +175,12 @@ static_assert((kFwdFlagLayerMajor & (kFwdFlagSharedPrefill | kFwdFlagColdShield 
                                      kFwdFlagForcePrefillClass | kFwdForcePrefillExcludes | kFwdFlagDisablePbCert |
                                      kFwdFlagInlineEngramLookahead | kFwdFlagInlineTruncate |
                                      ds41::c1_pipe::kCommandMask | 31u)) == 0u);
+// DS41_TP2_ENGRAM_IN_WAIT on two nodes: this decode step belongs to the only request, which only rank 0 knows
+// (Ds41Tp4Runtime::tp2_set_lone_request). No trailer.
+constexpr uint32_t kFwdFlagLoneRequest = 1u << 31;
+static_assert((kFwdFlagLoneRequest & (kFwdLayerMajorAllows | kFwdFlagSharedPrefill | kFwdFlagColdShield | kFwdFlagPairRun |
+                                      kFwdFlagForcePrefillClass | kFwdForcePrefillExcludes | kFwdFlagDisablePbCert |
+                                      kFwdFlagInlineEngramLookahead | ds41::c1_pipe::kCommandMask | 31u)) == 0u);
 constexpr uint32_t kDraftFlagSlotDepth = 0x40000000u;
 constexpr uint32_t kDraftFlagInlineTruncate      = 0x20000000u;
 // DS41_DSPARK_BLK_BY_CHATS: the step has 8 chats or more, so the drafter may run its short block (predraft_p27d::wide_step_mark).

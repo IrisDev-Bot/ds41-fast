@@ -1139,9 +1139,10 @@ $(BUILD)/test_tp2_layout_host: tests/test_tp2_layout_host.cpp include/ds41_inlin
 $(BUILD)/test_dense_one_copy_host: tests/test_dense_one_copy_host.cpp include/ds41_dense_one_copy.hpp include/ds41_attn_shard_load.hpp include/ds41_vmm_loader.hpp include/ds41_pack.h include/ds41_tp_layout.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
-# Writes packs of 250 MB to $TMPDIR and removes them.
 $(BUILD)/test_pack_ahead_host: tests/test_pack_ahead_host.cpp tests/pack_ahead.hpp $(BUILD)/host/src/pack_vmm_loader.o | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread $< $(BUILD)/host/src/pack_vmm_loader.o -o $@
+
+test-host: $(BUILD)/test_pack_ahead_host
 
 $(BUILD)/test_attn_shard_load_host: tests/test_attn_shard_load_host.cpp $(BUILD)/host/src/pack_vmm_loader.o include/ds41_attn_shard_load.hpp include/ds41_vmm_loader.hpp include/ds41_page_kinds.hpp include/ds41_pack.h include/ds41_tp_layout.hpp include/ds41_tp_weight_check.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< $(BUILD)/host/src/pack_vmm_loader.o -o $@
@@ -1529,6 +1530,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_superbatch_host $(BUILD)/test_dspark
 	./$(BUILD)/test_ring_wait_host
 	./$(BUILD)/test_l2pf_windows_host
 	./$(BUILD)/test_page_kinds_host
+	./$(BUILD)/test_pack_ahead_host
 	./$(BUILD)/test_page_sort_host
 	./$(BUILD)/test_m32_fast_host
 	./$(BUILD)/test_m192_fast_host
@@ -2290,6 +2292,11 @@ test-early-publish-gpu: $(BUILD)/test_early_publish_gpu lib-cuda
 
 $(BUILD)/test_pack_ahead_gpu: tests/test_pack_ahead_gpu.cu tests/pack_ahead.hpp $(BUILD)/pack_vmm_loader.o $(LIB_CUDA_HDRS) | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) $< $(BUILD)/pack_vmm_loader.o -lpthread -ldl -o $@
+
+# DS41_PACK_AHEAD
+.PHONY: test-pack-ahead-gpu
+test-pack-ahead-gpu: $(BUILD)/test_pack_ahead_gpu
+	./$<
 
 $(BUILD)/test_vision_gpu: tests/test_vision_gpu.cu vision/ds41_vision_loader.cpp vision/ds41_vision_kernels.cu src/pack_vmm_loader.cpp src/vision_nvme_offload.cpp $(LIB_CUDA_HDRS) | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) tests/test_vision_gpu.cu vision/ds41_vision_loader.cpp vision/ds41_vision_kernels.cu src/pack_vmm_loader.cpp src/vision_nvme_offload.cpp -lpthread -ldl -o $@

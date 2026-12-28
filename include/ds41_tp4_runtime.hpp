@@ -2642,6 +2642,8 @@ struct ForwardOutput {
     // If true, bypasses PB-Cert-BV Stage 1 and runs full BF16 LM head directly
     // (used for SAM bypass, Fork-Verify, or TokenVerify steps where full BF16 logits are needed).
     bool disable_pb_cert = false;
+    // A decode step of the only request, the same on every rank (kFwdFlagLoneRequest). DS41_TP2_ENGRAM_IN_WAIT on two nodes.
+    bool lone_request = false;
     // DS41_TP2_COLD_SHIELD, in and out: survival of the rows of a one-stream verify pass (`cold_shield::arm`). After the
     // forward `live` tells how many of them this rank kept valid. Samples and KV of the other rows are garbage.
     ds41::cold_shield::Rows cold_shield{};
@@ -2900,6 +2902,8 @@ public:
     }
     // After the step: passes outside of one, such as the replay of a cached prompt, start no new conversation.
     void tp2_clear_lone_request() noexcept { tp2_alone_ = false; }
+    // Whether the other rank has to hear with a decode step that its request is the only one.
+    bool tp2_lone_decode() const noexcept { return tp2_alone_ && tp2_engram_in_wait_ != 0 && tp_policy_.sharded_engram; }
     void tp2_end_new_chat() noexcept { tp2_new_chat_.end(); }
     void tp2_set_decode_active(bool active) noexcept {
         if (!nvme_offload_active_ || active == tp2_decode_active_flag_) return;

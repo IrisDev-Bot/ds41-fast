@@ -6156,12 +6156,14 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             }
             produced.reserve(produced.size() + static_cast<size_t>(total_verify_rows) + dec_slots.size());
             finished_ids.reserve(finished_ids.size() + dec_slots.size());
+            const bool lone_decode = engine->tp4_runtime.tp2_lone_decode();
             if (engine->cluster.is_active()) {
                 auto tb = dp ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 const uint32_t fwd_extra_flags =
                     (keep_logits_eff ? 8u : 0u) |
                     (all_block_verify_exec ? 16u : 0u) |
                     (disable_pb_cert_step ? kFwdFlagDisablePbCert : 0u) |
+                    (lone_decode ? kFwdFlagLoneRequest : 0u) |
                     decode_glp_fwd_flag | pipe_cmd;
                 if (!engine->cluster.broadcast_forward(
                         v_slots.data(), v_tokens.data(), v_positions.data(), v_sps.data(),
@@ -6220,6 +6222,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             fout.keep_full_logits = keep_logits_eff;
             fout.skip_target_sample = all_block_verify_exec;
             fout.disable_pb_cert = disable_pb_cert_step;
+            fout.lone_request = lone_decode;
             fout.cold_shield = shield;
             // forward_tokens invalidates the draft posterior and may queue the next draft.
             if (use_spec_dspark && !use_spec_eagle3 && use_gumbel_top8_step) {

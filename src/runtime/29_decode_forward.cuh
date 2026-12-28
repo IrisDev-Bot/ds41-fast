@@ -1731,7 +1731,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                 const bool l14_early = early_l14_active(M, use_engram_split);
                 const int  in_wait   = l14_early && nvme_offload_takes_decode_split(M, /*sp_active=*/false, force_prefill_class_active_)
                                        && tp2_engram_in_wait_ && ds41::early_work::wait_for_l14(
-                                           weights_->world_size(), tp2_alone_ && all_same_slot, tp2_ewma_.missing)
+                                           weights_->world_size(), out != nullptr && out->lone_request && all_same_slot, tp2_ewma_.missing)
                                            ? tp2_engram_in_wait_ : 0;
                 const uint32_t before = in_wait ? static_cast<uint32_t>(tp2_doorbell_host_->load_req_seq_acquire()) : 0u; // the last pass is over
                 // Both layers' rows then come on the side stream, behind all that is queued so far.

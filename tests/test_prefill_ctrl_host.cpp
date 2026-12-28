@@ -70,6 +70,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -964,6 +966,41 @@ void test_decode_batches_stay_long() {
     f.positions[5] = f.positions[4];
     expect_long(f);
     std::printf("[PASS] %d decode batches keep the long form\n", n);
+}
+
+// The worker knows from the command alone that a decode step belongs to the only request (DS41_TP2_ENGRAM_IN_WAIT).
+void test_lone_request_flag() {
+    for (const uint32_t others : {0u, 8u, 16u, kFwdFlagDisablePbCert, kFwdFlagGlpDisable, ds41::c1_pipe::kCommandMask}) {
+        for (const uint32_t lone : {0u, kFwdFlagLoneRequest}) {
+            Fwd f = prefill(5, true, 7u);
+            f.prompt_total_len = 0u;
+            f.extra_flags = others | lone;
+            CHECK(same_vec(engine_bytes(f, false), v016_bytes(f)));
+            for (const bool burst : {false, true}) {
+                Mesh w(1, 2, burst);
+                Got got;
+                CHECK(parse(w, engine_bytes(f, burst), got) && !w.poisoned_);
+                CHECK((got.flags & ~1u) == (others | lone) && got.tokens == f.tokens);
+            }
+        }
+    }
+    const auto text = [](const char* path) {
+        std::ifstream in(path);
+        CHECK(in.good());
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    // Rank 0 sends what its own pass goes by, the worker takes it from the command, and the pass knows nothing else.
+    const std::string s12 = text("src/engine/12_step_tp4.cuh"), s11 = text("src/engine/11_worker_step.cuh"),
+                      s29 = text("src/runtime/29_decode_forward.cuh");
+    const size_t now = s12.find("const bool lone_decode = engine->tp4_runtime.tp2_lone_decode();");
+    const size_t sent = s12.find("(lone_decode ? kFwdFlagLoneRequest : 0u) |", now);
+    const size_t own = s12.find("fout.lone_request = lone_decode;", sent);
+    CHECK(now != std::string::npos && sent != std::string::npos && own != std::string::npos);
+    CHECK(s12.find("note_lone_request()", now) == std::string::npos);
+    CHECK(s11.find("fout.lone_request = !is_prefill && (fwd_flags & kFwdFlagLoneRequest) != 0u;") != std::string::npos);
+    CHECK(s29.find("out != nullptr && out->lone_request && all_same_slot, tp2_ewma_.missing)") != std::string::npos);
+    CHECK(s29.find("tp2_alone_") == std::string::npos);
+    std::printf("[PASS] the mark of the only request reaches the worker\n");
 }
 
 // A cold shield that is not one of this pass must neither be sent nor be taken.
@@ -2494,6 +2531,7 @@ int main() {
     test_rows_uniform();
     test_command_matrix();
     test_decode_batches_stay_long();
+    test_lone_request_flag();
     test_broken_cold_shield();
     test_broken_layer_major();
     test_broken_compact_commands();
