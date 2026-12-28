@@ -1,11 +1,11 @@
 #pragma once
 // ============================================================================
-// include/ds41_vision_job.hpp: sliced Vision on rank 0 (DS41_VISION_ASYNC=1).
+// include/ds41_vision_job.hpp: sliced Vision on rank 0 (DS41_VISION_ASYNC, on by default).
 //
 // Zero-CUDA header (host-testable on macOS and Linux), the same for 1 to 4 ranks.
 //
-// Without the switch rank 0 runs the whole ViT inside a submit, and every decode
-// stream waits for it. With it the image becomes a job. Rank 0 runs the job in
+// With DS41_VISION_ASYNC=0 rank 0 runs the whole ViT inside a submit, and every decode
+// stream waits for it. Otherwise the image becomes a job. Rank 0 runs the job in
 // units of a few milliseconds, up to DS41_VISION_ASYNC_QUANTUM_MS per engine step,
 // between two decode steps:
 //
@@ -55,12 +55,15 @@ inline constexpr int kQuantumDefaultMs = 40;
 inline constexpr int kQuantumMinMs     = 8;   // one unit
 inline constexpr int kQuantumMaxMs     = 100; // hard cap of what one step may add to a token gap
 
-// Strict opt-in, as DS41_VISION_DP: only the literal "1" enables.
-inline bool enabled_from_str(const char* v) noexcept { return v != nullptr && std::strcmp(v, "1") == 0; }
-inline bool recognised(const char* v) noexcept {
-    return v == nullptr || v[0] == '\0' || std::strcmp(v, "0") == 0 || enabled_from_str(v);
+// Auto (unset or empty): on, unless something else encodes the images: DS41_VISION_TP, a --shard-vision pack or
+// DS41_VISION_DP. "1" also takes them away from DS41_VISION_DP. Anything else: off.
+enum class Setting : uint8_t { Auto, Off, On };
+inline Setting setting_from_str(const char* v) noexcept {
+    if (v == nullptr || v[0] == '\0') return Setting::Auto;
+    return std::strcmp(v, "1") == 0 ? Setting::On : Setting::Off;
 }
-inline bool env_enabled() noexcept { return enabled_from_str(std::getenv(kEnv)); }
+inline bool recognised(const char* v) noexcept { return setting_from_str(v) != Setting::Off || std::strcmp(v, "0") == 0; }
+inline Setting env_setting() noexcept { return setting_from_str(std::getenv(kEnv)); }
 
 // A value that is not a whole number gives the default; any other is clamped to the range above.
 inline int quantum_ms_from_str(const char* v, bool* changed = nullptr) noexcept {
@@ -79,14 +82,15 @@ inline int quantum_ms_from_str(const char* v, bool* changed = nullptr) noexcept 
 inline int env_quantum_ms() noexcept { return quantum_ms_from_str(std::getenv(kQuantumEnv)); }
 
 // The job runs on the full weights of rank 0, which a TP4 slice (DS41_VISION_TP=1, --shard-vision) does not have.
-inline constexpr bool conflicts_with_tp(bool requested, bool vision_tp_active) noexcept {
-    return requested && vision_tp_active;
+inline constexpr bool conflicts_with_tp(Setting s, bool vision_tp_active) noexcept {
+    return s == Setting::On && vision_tp_active;
 }
-inline constexpr bool effective(bool requested, bool vision_enabled, bool vision_tp_active) noexcept {
-    return requested && vision_enabled && !vision_tp_active;
+// Every rank gets the same answer: the arguments are part of the startup agreement.
+inline constexpr bool effective(Setting s, bool vision_enabled, bool vision_tp_active, bool vision_dp_active) noexcept {
+    return vision_enabled && !vision_tp_active && (s == Setting::On || (s == Setting::Auto && !vision_dp_active));
 }
 
-// Startup agreement: unchanged while off, so the default digest is the one of a build without this feature.
+// Startup agreement: unchanged while off.
 // The tag digit is the revision of the scheduler. All ranks need the same quantum too: one configuration
 // for the cluster.
 inline uint64_t fold_startup_agreement(uint64_t digest, bool active, int quantum_ms) noexcept {

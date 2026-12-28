@@ -49,7 +49,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
         return DS41_ERR_INVALID_ARG;
     }
     if (cfg->enable_vision != 0u &&
-        ds41::vision_job::conflicts_with_tp(ds41::vision_job::env_enabled(), ds41::vision_tp::env_vision_tp())) {
+        ds41::vision_job::conflicts_with_tp(ds41::vision_job::env_setting(), ds41::vision_tp::env_vision_tp())) {
         std::fprintf(stderr,
                      "[ds41_engine] rank=%u FATAL: DS41_VISION_ASYNC=1 slices the encoder of rank 0 and cannot be combined "
                      "with DS41_VISION_TP=1, which needs every rank for each image. Use one of the two\n",
@@ -893,7 +893,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 if (eng->vision_vit_mma && cfg->rank == 0) {
                     std::fprintf(stderr, "[ds41_engine] rank=0 tensor-core ViT attention ON (DS41_VISION_VIT_MMA=1)\n");
                 }
-                const bool vis_async_req = ds41::vision_job::env_enabled();
+                const auto vis_async_req = ds41::vision_job::env_setting();
                 if (ds41::vision_job::conflicts_with_tp(vis_async_req, eng->vision_tp_enabled)) {
                     std::fprintf(stderr,
                         "[ds41_engine] rank=%u FATAL: DS41_VISION_ASYNC=1 needs the full vision weights on rank 0, but %s "
@@ -901,8 +901,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                         cfg->rank, pack_is_sharded ? "a --shard-vision pack" : "DS41_VISION_TP=1");
                     return DS41_ERR_INVALID_ARG;
                 }
-                eng->vision_async_enabled =
-                    ds41::vision_job::effective(vis_async_req, eng->vision_enabled, eng->vision_tp_enabled);
+                eng->vision_async_enabled = ds41::vision_job::effective(
+                    vis_async_req, eng->vision_enabled, eng->vision_tp_enabled, eng->vision_dp_enabled);
                 eng->vision_async_quantum_ms = ds41::vision_job::env_quantum_ms();
                 if (cfg->rank == 0 && !ds41::vision_job::recognised(std::getenv(ds41::vision_job::kEnv))) {
                     std::fprintf(stderr, "[ds41_engine] rank=0 WARNING: %s='%s' not recognised (expected 0 or 1), off\n",
@@ -2128,6 +2128,10 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                         static_cast<unsigned long long>(eff_min_free_mib));
                     return DS41_ERR_OOM_FLOOR;
                 }
+                // The headers of DS41_VISION_DP know the smallest limit only.
+                if (cfg->rank == 0 && eng->vision_enabled && !eng->vision_dp_enabled) {
+                    eng->vision_row_limit_bytes = ds41::vision::vision_row_limit(ready_avail_mib - eff_min_free_mib);
+                }
             }
 
             const char* spec_mode_str = "target-only";
@@ -2449,6 +2453,8 @@ ds41_status_t ds41_engine_info(const ds41_engine_t* engine, ds41_engine_info_t* 
          engine->vision_encoder.weights().zero_copy)
             ? 1u
             : 0u;
+    out_info->vision_row_limit_units = vis_cap
+        ? static_cast<uint8_t>(engine->vision_row_limit_bytes / ds41::vision::kVisionRowLimitUnitBytes) : 0u;
     std::snprintf(out_info->engine_name, sizeof(out_info->engine_name), "%s", engine->engine_name.c_str());
     return DS41_OK;
 }
@@ -2646,7 +2652,8 @@ static ds41_status_t ds41_engine_submit_internal(
             }
             return n;
         };
-        const auto images_fit_from = [&](int32_t start) { return new_images(start).fit_at_once(opts ? opts->vision_host_mib : 0u); };
+        const uint32_t max_new_rows = ds41::vision::vision_tokens_in(engine->vision_row_limit_bytes);
+        const auto images_fit_from = [&](int32_t start) { return new_images(start).fit_at_once(opts ? opts->vision_host_mib : 0u, max_new_rows); };
         // Watchdog-safe aggregate vision slab & live MemAvailable admission plus a check that every
         // needed image has pixel data. Runs before any slot mutation or ViT encoding, and again if
         // a planned reuse fell back to an earlier start.
@@ -2659,11 +2666,11 @@ static ds41_status_t ds41_engine_submit_internal(
                     have_data = false;
                 }
             }
-            if (const auto n = new_images(start); !n.allowed()) {
+            if (const auto n = new_images(start); !n.allowed(max_new_rows)) {
                 std::fprintf(stderr, "[ds41_engine] submit_vl rejected req=%llu: %llu images with %llu tokens behind the reused %d tokens, "
                              "at most %u with %u\n", static_cast<unsigned long long>(params->request_id),
                              static_cast<unsigned long long>(n.images), static_cast<unsigned long long>(n.rows), start,
-                             ds41::vision::kVisionMaxNewImages, ds41::vision::kVisionMaxTokensPerReq);
+                             ds41::vision::kVisionMaxNewImages, max_new_rows);
                 return DS41_ERR_IMAGE_DATA;
             }
             if (!have_data) { // an encoder job for an image may have to make room, but not with the prefix of this request
@@ -2686,13 +2693,13 @@ static ds41_status_t ds41_engine_submit_internal(
             if (vis_slab_bytes == 0u || !engine->use_tp4_runtime) return DS41_OK;
             const uint64_t outstanding = outstanding_vis_bytes();
             if (outstanding + static_cast<uint64_t>(vis_slab_bytes) >
-                ds41::vision::kVisionMaxOutstandingSlabBytes) {
+                engine->vision_row_limit_bytes) {
                 std::fprintf(stderr,
                     "[ds41_engine] submit_vl rejected req=%llu: outstanding vision slabs %llu + %zu > %llu cap\n",
                     static_cast<unsigned long long>(params->request_id),
                     static_cast<unsigned long long>(outstanding),
                     vis_slab_bytes,
-                    static_cast<unsigned long long>(ds41::vision::kVisionMaxOutstandingSlabBytes));
+                    static_cast<unsigned long long>(engine->vision_row_limit_bytes));
                 return DS41_ERR_OOM_FLOOR;
             }
             size_t avail_mib = 0u;
@@ -2941,7 +2948,7 @@ static ds41_status_t ds41_engine_submit_internal(
             // A request that waits for another one brings all its images, in case the other one fails. If they do not fit, it
             // starts now from what is cached.
             rq.may_hold = !has_vision || (images_fit_from(0) &&
-                outstanding_vis_bytes() + needed_vis_bytes(0) <= ds41::vision::kVisionMaxOutstandingSlabBytes);
+                outstanding_vis_bytes() + needed_vis_bytes(0) <= engine->vision_row_limit_bytes);
             inflight = pr::choose_live_donor(rq, live_prefix_donors_locked(engine, internal),
                 [&](const pr::LiveDonor& d, int32_t common) { return image_reuse_cap(d.slot_id, common).cap; });
             if (inflight.action == pr::InflightAction::kAttach &&

@@ -4,7 +4,7 @@
 use crate::vision::{VisionHostGuard, VisionHostReservation};
 use std::cell::RefCell;
 use std::io::Write;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 const MIB: usize = 1 << 20;
 pub const DEFAULT_HOST_PATCH_BYTES: usize = 256 * MIB;
@@ -17,6 +17,9 @@ pub const SMALL_BODY_BYTES: usize = 32 * MIB;
 pub const MAX_VALUES: usize = 500_000;
 
 static HOST_PATCH_BYTES: AtomicUsize = AtomicUsize::new(DEFAULT_HOST_PATCH_BYTES);
+/// The rows of 256 MiB. The engine takes more if the RAM allows it.
+const MIN_NEW_VISION_TOKENS: u32 = 26_214;
+static NEW_VISION_TOKENS: AtomicU32 = AtomicU32::new(MIN_NEW_VISION_TOKENS);
 static BODY_BYTES: AtomicUsize = AtomicUsize::new(DEFAULT_BODY_BYTES);
 static LARGE_REQUESTS: AtomicUsize = AtomicUsize::new(0);
 static REFUSED_CLIENTS: AtomicUsize = AtomicUsize::new(0);
@@ -45,6 +48,16 @@ pub enum NoPlace {
 
 pub fn host_patch_bytes() -> usize {
     HOST_PATCH_BYTES.load(Ordering::Relaxed)
+}
+
+/// So many tokens of images can one request bring behind the prefix that the server reuses.
+pub fn new_vision_tokens() -> u32 {
+    NEW_VISION_TOKENS.load(Ordering::Relaxed)
+}
+
+/// `units`: `Ds41EngineInfo::vision_row_limit_units`. A token has 10 KiB. 0 is an older library.
+pub fn set_row_limit(units: u8) {
+    NEW_VISION_TOKENS.store((u32::from(units) * (64 << 20) / 10_240).max(MIN_NEW_VISION_TOKENS), Ordering::Relaxed);
 }
 
 pub fn body_bytes() -> usize {
@@ -97,7 +110,7 @@ impl Limits {
             eprintln!("ds41-serve: {why}");
         }
         fit.set();
-        eprintln!("ds41-serve limits: vision_host_mib={} http_body_mib={}", fit.host_patch_bytes / MIB, fit.body_bytes / MIB);
+        eprintln!("ds41-serve limits: vision_host_mib={} http_body_mib={} new_vision_tokens={}", fit.host_patch_bytes / MIB, fit.body_bytes / MIB, new_vision_tokens());
     }
 
     pub fn set(self) {
@@ -200,6 +213,12 @@ mod tests {
 
     fn parse(patches: &str, body: &str) -> Result<Limits, String> {
         Limits::parse(|name| Some(if name == "DS41_VISION_HOST_MIB" { patches } else { body }.to_string()))
+    }
+
+    #[test]
+    fn tokens_of_the_row_limit() {
+        // 32 units of 64 MiB: 216 full HD images. More would not fit in 32 bits of bytes.
+        assert_eq!([0u8, 4, 8, 32].map(|u| (u32::from(u) * (64 << 20) / 10_240).max(MIN_NEW_VISION_TOKENS)), [26_214, 26_214, 52_428, 209_715]);
     }
 
     #[test]

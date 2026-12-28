@@ -95,7 +95,7 @@ pub struct Ds41EngineInfo {
     pub glp_hook_point: u8,
     pub vision_active: u8,
     pub vision_weights_zero_copy: u8,
-    pub info_reserved: u8,
+    pub vision_row_limit_units: u8,
     pub engine_name: [c_char; 64],
 }
 
@@ -140,7 +140,7 @@ const _: () = {
     assert!(std::mem::offset_of!(Ds41EngineInfo, glp_hook_point) == 52);
     assert!(std::mem::offset_of!(Ds41EngineInfo, vision_active) == 53);
     assert!(std::mem::offset_of!(Ds41EngineInfo, vision_weights_zero_copy) == 54);
-    assert!(std::mem::offset_of!(Ds41EngineInfo, info_reserved) == 55);
+    assert!(std::mem::offset_of!(Ds41EngineInfo, vision_row_limit_units) == 55);
     assert!(std::mem::offset_of!(Ds41EngineInfo, engine_name) == 56);
 };
 

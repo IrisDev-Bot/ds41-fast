@@ -2535,7 +2535,7 @@ struct EngineDriver {
     max_model_len: usize,
     model_catalog: ModelCatalog,
     vision_enabled: bool,
-    // DS41_VISION_ASYNC=1: images are encoded by jobs between steps, never inside a submit.
+    // Images are encoded by jobs between steps, never inside a submit (DS41_VISION_ASYNC, on by default).
     vision_async: bool,
     grammar_enabled: bool,
     budget_enabled: bool,
@@ -9274,6 +9274,7 @@ fn main() {
         std::process::exit(2);
     }
 
+    limits::set_row_limit(info.vision_row_limit_units);
     limits.install();
     let listener = TcpListener::bind(&cli.bind_addr).expect("bind TCP listener");
     let _ = listener.set_nonblocking(true);
@@ -13037,6 +13038,42 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     }
 
     #[test]
+    fn vision_async_reads_many_new_images_of_one_request() {
+        if std::env::var_os("OWN_TEST_PROCESS").is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::vision_async_reads_many_new_images_of_one_request"]).env("OWN_TEST_PROCESS", "1").output().unwrap();
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let (_engine, driver) = vision_async_driver(ffi::MockVision::default());
+        // Tall images: more tokens than 26,214 and more pixels than 256 MiB, both limits of a request that brings all of them at once.
+        let png = vision::decode_base64(&png_base64(1, 255, &[0; 255 * 4])).unwrap();
+        let ask = |id: u64, count: u32| {
+            let raw = |i: u32| [&png[..], &i.to_be_bytes()].concat();
+            let files: Vec<_> = (0..count).map(|i| to_base64(&raw(i))).collect();
+            let files: Vec<_> = files.iter().map(String::as_str).collect();
+            let mut images = vision::prepare_images(&files, vision_cache::global(), &vision::Preparing::new(&|| false, 0)).unwrap();
+            let mut prompt = vec![0, 10];
+            for img in &mut images {
+                img.span_start = prompt.len() as u32;
+                prompt.extend(std::iter::repeat_n(encoding1214::IMAGE_TOKEN_ID, img.span_tokens as usize));
+                prompt.push(20);
+            }
+            let tokens: u32 = images.iter().map(|i| i.span_tokens).sum();
+            let bytes: usize = images.iter().map(|i| (i.n_vit_h * i.n_vit_w) as usize * 588 * 4).sum();
+            let r = driver.submit_vl_with_prefix_opts_wait(&short_req(id, 3), prompt, images, ffi::Ds41SubmitOpts::default(), None, LONG, &|| false, false);
+            (tokens, bytes, r.and_then(|(rx, _, _)| read_all(&rx)))
+        };
+        let (tokens, bytes, r) = ask(1, 70);
+        assert!(tokens > 26_214 && bytes > 256 << 20, "{tokens} {bytes}");
+        assert!(matches!(r, Err(GenerationError::EngineError(rc)) if vision::never_fit_text(rc).unwrap().contains("with 26214 tokens together")), "{r:?}");
+        limits::set_row_limit(32);
+        assert_eq!(ask(2, 70).2, Ok(3));
+        assert_eq!(vision::outstanding_vision_host_bytes(), 0);
+        driver.shutdown();
+    }
+
+    #[test]
     fn vision_async_more_images_than_engine_jobs_wait_in_line() {
         let (engine, driver) = vision_async_driver(ffi::MockVision { sleep_us: 100, ..Default::default() });
         std::thread::scope(|s| {
@@ -13710,7 +13747,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         let bare = vision_cache::FeatureCache::new(0, 0, false, Box::new(|| None));
         // With them the prefix is not needed: the default of DS41_VISION_CACHE_MIB holds as many as a request may bring.
         let kept = vision_cache::FeatureCache::new(256 << 20, 0, false, Box::new(|| None));
-        assert!(u64::from(vision::MAX_NEW_VISION_TOKENS) * 10_240 <= 256 << 20);
+        assert!(u64::from(limits::new_vision_tokens()) * 10_240 <= 256 << 20);
         for cache in [&bare, &kept] {
             cache.activate(b"w");
             let engine = load();

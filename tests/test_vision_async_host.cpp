@@ -1,10 +1,10 @@
 // ============================================================================
-// tests/test_vision_async_host.cpp: DS41_VISION_ASYNC=1, image encodes in slices between decode steps.
+// tests/test_vision_async_host.cpp: DS41_VISION_ASYNC, image encodes in slices between decode steps.
 //
 // Runs the shipped scheduler (include/ds41_vision_job.hpp) without CUDA: with a recording stand-in for the GPU,
 // with a small ViT on the CPU, and inside the mock engine through the C API. The invariants of the design:
 //
-//   1. off = today: same startup digest, no capability, no job API
+//   1. on by default, unless something else encodes the images. Off: same startup digest, no capability, no job API
 //   2. ranks with different settings do not start
 //   3. only rank 0 picks the units, and it says so in every ticket
 //   4. a ticket that is not exactly the next unit of the open job never runs
@@ -68,8 +68,10 @@ uint64_t begin(vj::JobTable& t, uint32_t h, uint32_t w, vj::Clock::time_point no
 // ---- 1, 2: switches and startup agreement ---------------------------------------------------------------------
 
 void test_switches() {
-    for (const char* v : {static_cast<const char*>(nullptr), "", "0", "true", "on", "2", " 1", "01"}) assert(!vj::enabled_from_str(v));
-    assert(vj::enabled_from_str("1"));
+    using vj::Setting;
+    for (const char* v : {"0", "true", "on", "2", " 1", "01"}) assert(vj::setting_from_str(v) == Setting::Off);
+    assert(vj::setting_from_str(nullptr) == Setting::Auto && vj::setting_from_str("") == Setting::Auto);
+    assert(vj::setting_from_str("1") == Setting::On);
     assert(vj::recognised(nullptr) && vj::recognised("") && vj::recognised("0") && vj::recognised("1") && !vj::recognised("on"));
 
     bool changed = false;
@@ -85,10 +87,16 @@ void test_switches() {
     assert(quantum("40ms") == 40 && changed);
     assert(quantum("fast") == 40 && changed);
 
-    assert(vj::effective(true, true, false));
-    assert(!vj::effective(false, true, false) && !vj::effective(true, false, false) && !vj::effective(true, true, true));
-    assert(vj::conflicts_with_tp(true, true) && !vj::conflicts_with_tp(true, false) && !vj::conflicts_with_tp(false, true));
-    std::printf("[PASS] switches (strict opt-in, quantum clamped to 8..100 ms, TP conflict)\n");
+    for (const bool vision : {false, true}) for (const bool tp : {false, true}) for (const bool dp : {false, true}) {
+        const bool alone = vision && !tp;
+        assert(vj::effective(Setting::Auto, vision, tp, dp) == (alone && !dp));
+        assert(vj::effective(Setting::On, vision, tp, dp) == alone);
+        assert(!vj::effective(Setting::Off, vision, tp, dp));
+    }
+    // DS41_VISION_TP=1 and --shard-vision packs start as before: only a "1" of its own is refused beside them.
+    assert(vj::conflicts_with_tp(Setting::On, true) && !vj::conflicts_with_tp(Setting::On, false));
+    assert(!vj::conflicts_with_tp(Setting::Auto, true) && !vj::conflicts_with_tp(Setting::Off, true));
+    std::printf("[PASS] switches (on by default, not beside TP or DP; quantum clamped to 8..100 ms, TP conflict)\n");
 }
 
 void test_startup_agreement() {
@@ -971,7 +979,7 @@ void test_engine_order() {
              {"if (vision_step) {", "hold_prefill = true;", "pf_order.no_turn = true;", "publish_early_locked(engine", "run_vision_quantum_locked(engine)",
               "ds41::plan_interleaved_prefill(", "&engine->prefill_fairness,", "pf_order);"});
     const std::string api = source("src/engine/14_c_api.cuh");
-    in_order(api, {"conflicts_with_tp(ds41::vision_job::env_enabled(), ds41::vision_tp::env_vision_tp())", "DS41_ERR_INVALID_ARG"});
+    in_order(api, {"conflicts_with_tp(ds41::vision_job::env_setting(), ds41::vision_tp::env_vision_tp())", "DS41_ERR_INVALID_ARG"});
     in_order(api, {"conflicts_with_tp(vis_async_req, eng->vision_tp_enabled)", "--shard-vision", "fold_startup_agreement"});
     in_order(api, {"engine->vision_jobs.clear();", "engine->vision_encoder.release();"});
     // Parked prompts make room for an image on any number of ranks.

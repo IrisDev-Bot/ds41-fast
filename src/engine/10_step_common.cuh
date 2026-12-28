@@ -3068,6 +3068,7 @@ inline ds41::kv_vmm::MakeRoom make_room_for_vision_locked(ds41_engine_t* engine,
         },
         [&] { return kv_vmm_shrink_tick_locked(engine, /*force_now=*/true, need_avail_mib + spare_mib); },
         [&](const std::vector<int32_t>& keep) -> int {
+            if (vmm.mapped_slabs() <= 1) return 0; // nothing left to unmap: dropping more prompts frees no RAM
             const int32_t victim = engine->parked_mgr.select_lru_evict_slot_if(
                 [&](int32_t slot) { return std::find(keep.begin(), keep.end(), slot) == keep.end(); });
             if (victim < 0) return 0;
