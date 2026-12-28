@@ -3702,7 +3702,14 @@ fn driver_loop(
         }
 
         // 2b. Collect finished image encodes and start new ones; the step below runs the next slice.
-        encodes.borrow_mut().service(&engine);
+        let lost = encodes.borrow_mut().service(&engine);
+        if let Some(rc) = lost {
+            latch_terminal_fault(
+                rc, &mut active_senders, &mut draining_cancels,
+                &mut faulted_rc, &mut idle_tick, &mut zero_drain_streak,
+            );
+            continue;
+        }
 
         // 3. Execute ONE lockstep engine.step() if any request, cancel-reap or image encode is active. If somebody still
         // waits for a place, the engine has requests of its own in all of them, and steps free them.
@@ -12991,6 +12998,12 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         wait_for("fault latched", || !driver.is_healthy());
         assert_eq!(lost("async-lost-b"), ffi::DS41_ERR_INTERNAL);
         assert!(cached_rows("async-lost-a").is_none());
+        driver.shutdown();
+
+        // So is an engine that is lost while it makes room for a job, also if nothing else runs.
+        let (_engine, driver) = vision_async_driver(ffi::MockVision { lost_begin: 1, ..Default::default() });
+        assert_eq!(rc(image_request(&driver, 5, "async-lost-c", LONG, &|| false)), ffi::DS41_ERR_INTERNAL);
+        wait_for("fault latched", || !driver.is_healthy());
         driver.shutdown();
     }
 

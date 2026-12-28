@@ -2666,7 +2666,10 @@ static ds41_status_t ds41_engine_submit_internal(
                              ds41::vision::kVisionMaxNewImages, ds41::vision::kVisionMaxTokensPerReq);
                 return DS41_ERR_IMAGE_DATA;
             }
-            if (!have_data) return DS41_ERR_IMAGE_DATA;
+            if (!have_data) { // an encoder job for an image may have to make room, but not with the prefix of this request
+                engine->vision_waiting_prefixes.put(params->request_id, prefix_slot, !images_fit_from(0), std::chrono::steady_clock::now());
+                return DS41_ERR_IMAGE_DATA;
+            }
             // DS41_VISION_ASYNC: the encoder workspace holds a half-encoded image that this one would overwrite.
             if (engine->vision_encoder.open_job() != 0u) {
                 for (size_t i = 0u; i < num_images; ++i) {
@@ -2720,7 +2723,7 @@ static ds41_status_t ds41_engine_submit_internal(
                 }
                 if (avail_mib < floor_mib + need_mib) {
                     engine->vision_refused_need_mib = floor_mib + need_mib;
-                    engine->vision_refused_keep_slot = images_fit_from(0) ? -1 : prefix_slot;
+                    engine->vision_waiting_prefixes.put(params->request_id, prefix_slot, !images_fit_from(0), std::chrono::steady_clock::now());
                     std::fprintf(stderr,
                         "[ds41_engine] submit_vl rejected req=%llu: MemAvailable=%zu MiB < floor(%llu)+need(%zu) MiB\n",
                         static_cast<unsigned long long>(params->request_id),
@@ -4697,21 +4700,30 @@ static ds41_status_t submit_images_make_room(
         return ds41_engine_submit_internal(
             engine, params, prompt_tokens, prompt_len, images, num_images, opts, out_cached_tokens);
     };
-    const ds41_status_t st = submit();
-    if (st != DS41_ERR_OOM_FLOOR) return st;
-    {
+    if (!engine || !params) return submit();
+    // A submit that asks for images puts its prefix on the list.
+    const auto no_longer_waiting = [&] {
         std::lock_guard<std::mutex> lk(engine->mu);
-        const uint64_t need_mib = engine->vision_refused_need_mib;
-        engine->vision_refused_need_mib = 0u;
-        if (need_mib == 0u || engine_has_terminal_fault(engine)) return st;
-        const auto room = make_room_for_vision_locked(engine, need_mib, engine->vision_refused_keep_slot);
+        engine->vision_waiting_prefixes.drop(params->request_id);
+    };
+    const auto make_room = [&] {
+        std::lock_guard<std::mutex> lk(engine->mu);
+        const uint64_t need_mib = std::exchange(engine->vision_refused_need_mib, 0u);
+        if (need_mib == 0u || engine_has_terminal_fault(engine)) return DS41_ERR_OOM_FLOOR;
+        const auto room = make_room_for_vision_locked(engine, need_mib);
         if (room == ds41::kv_vmm::MakeRoom::kFatal) {
             if (engine->cluster.is_active()) abort_cluster_fatal_locked(engine);
             return DS41_ERR_INTERNAL;
         }
-        if (room != ds41::kv_vmm::MakeRoom::kEnough) return st;
-    }
-    return submit();
+        return room == ds41::kv_vmm::MakeRoom::kEnough ? DS41_OK : DS41_ERR_OOM_FLOOR;
+    };
+    no_longer_waiting();
+    ds41_status_t st = submit();
+    if (st == DS41_ERR_OOM_FLOOR) st = make_room();
+    else return st;
+    if (st == DS41_OK) st = submit();
+    if (st != DS41_ERR_IMAGE_DATA) no_longer_waiting();
+    return st;
 }
 
 ds41_status_t ds41_engine_submit_images_ex(
@@ -4756,29 +4768,29 @@ ds41_status_t ds41_engine_vision_begin(ds41_engine_t* engine, const ds41_vision_
         q.n_vit_h = req->n_vit_h;
         q.n_vit_w = req->n_vit_w;
         q.deadline_ms = req->deadline_ms;
-        const ds41::vision_job::MemoryView mem = vision_memory_view(engine);
+        ds41::vision_job::MemoryView mem = vision_memory_view(engine);
         const ds41::vision::VisionGrid1214 vgrid{q.n_vit_h, q.n_vit_w};
-        const size_t encoder_mib = vgrid.valid() && engine->vision_jobs.same_picture(q) == nullptr
-                                       ? vision_encoder_need_mib(engine, vgrid) : 0u;
-        if (encoder_mib > 0u && mem.known) {
-            const size_t job_mib = (ds41::vision_job::job_bytes(q.n_vit_h, q.n_vit_w) + 1048575u) / 1048576u;
-            if (mem.avail_mib < mem.floor_mib + job_mib + encoder_mib) {
-                std::fprintf(stderr,
-                    "[ds41_engine] vision job rejected: grid=%ux%u needs %zu MiB and %zu MiB for the encoder, MemAvailable=%llu MiB, floor=%llu MiB\n",
-                    q.n_vit_h, q.n_vit_w, job_mib, encoder_mib,
-                    static_cast<unsigned long long>(mem.avail_mib), static_cast<unsigned long long>(mem.floor_mib));
-                return DS41_ERR_OOM_FLOOR;
-            }
-        }
+        const size_t encoder_mib = vgrid.valid() ? vision_encoder_need_mib(engine, vgrid) : 0u;
+        auto room = ds41::kv_vmm::MakeRoom::kShort;
         const ds41_status_t st = engine->vision_jobs.begin(
             q, mem, ds41::vision_job::Clock::now(),
             [&](uint16_t* dst, size_t n) { // as the first step of the encoder, see DS41_VISION_DP
                 for (size_t i = 0u; i < n; ++i) dst[i] = ds41::vision::cpu_ref::f32_to_bf16_rn(req->patches_f32[i]);
             },
-            *out_job);
+            *out_job, encoder_mib,
+            [&](uint64_t need_mib) { // drops parked prompts, as submit_images_make_room does
+                room = make_room_for_vision_locked(engine, need_mib);
+                if (room == ds41::kv_vmm::MakeRoom::kFatal) return ds41::vision_job::MemoryView{}; // no job on a lost engine
+                return mem = vision_memory_view(engine);
+            });
+        if (room == ds41::kv_vmm::MakeRoom::kFatal) {
+            if (engine->cluster.is_active()) abort_cluster_fatal_locked(engine);
+            return DS41_ERR_INTERNAL;
+        }
         if (st == DS41_ERR_OOM_FLOOR) {
-            std::fprintf(stderr, "[ds41_engine] vision job rejected: grid=%ux%u needs %zu MiB, MemAvailable=%llu MiB, floor=%llu MiB\n",
-                         q.n_vit_h, q.n_vit_w, ds41::vision_job::job_bytes(q.n_vit_h, q.n_vit_w) >> 20,
+            std::fprintf(stderr, "[ds41_engine] vision job rejected: grid=%ux%u needs %zu MiB and %zu MiB for the encoder, "
+                         "MemAvailable=%llu MiB, floor=%llu MiB\n",
+                         q.n_vit_h, q.n_vit_w, (ds41::vision_job::job_bytes(q.n_vit_h, q.n_vit_w) + 1048575u) >> 20, encoder_mib,
                          static_cast<unsigned long long>(mem.avail_mib), static_cast<unsigned long long>(mem.floor_mib));
         }
         return st;

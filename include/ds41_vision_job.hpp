@@ -23,6 +23,7 @@
 // ============================================================================
 
 #include "ds41_fast.h"
+#include "ds41_kv_make_room.hpp"
 #include "ds41_vision_inject.hpp"
 
 #include <algorithm>
@@ -39,6 +40,7 @@
 #include <new>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace ds41::vision_job {
 
@@ -339,13 +341,64 @@ struct Request {
     uint32_t deadline_ms = 0u; // 0 = kDefaultDeadlineMs
 };
 
+// The parked prefixes that image requests continue, from the moment they are asked for new images until their last submit.
+// Meanwhile an image of any request may need room, and its prefix may be all that keeps such a request within the limits.
+class WaitingPrefixes {
+public:
+    static constexpr size_t kMax = 64u;
+    static constexpr std::chrono::minutes kLongest{10}; // for a request that never comes back
+    // `needed`: without this prefix the request has too many new images.
+    void put(uint64_t request, int32_t slot, bool needed, Clock::time_point now) {
+        drop(request);
+        if (slot < 0) return;
+        if (all_.size() == kMax) all_.erase(all_.begin());
+        all_.push_back({request, slot, needed, now + kLongest});
+    }
+    void drop(uint64_t request) {
+        all_.erase(std::remove_if(all_.begin(), all_.end(), [&](const Entry& e) { return e.request == request; }), all_.end());
+    }
+    // The prefixes to keep: all of them, or if that leaves too little room, only the needed ones.
+    std::vector<int32_t> slots(bool only_needed, Clock::time_point now) const {
+        std::vector<int32_t> out;
+        for (const Entry& e : all_) {
+            if (now < e.until && (e.needed || !only_needed)) out.push_back(e.slot);
+        }
+        return out;
+    }
+
+private:
+    struct Entry { uint64_t request; int32_t slot; bool needed; Clock::time_point until; };
+    std::vector<Entry> all_; // oldest first
+};
+
+// make_room_idle() beside waiting requests. Their prefixes go last, and those that they need never.
+//   reclaimable(keep) -> uint64_t   the KV in MiB that can be unmapped without these prefixes
+//   evict_lru(keep) -> int          as there, but none of these
+template <typename ReclaimableFn, typename AvailFn, typename ShrinkFn, typename EvictFn>
+kv_vmm::MakeRoom make_room_beside(const WaitingPrefixes& waiting, Clock::time_point now, uint64_t need_mib, uint64_t spare_mib,
+                                  ReclaimableFn&& reclaimable, AvailFn&& avail, ShrinkFn&& shrink, EvictFn&& evict_lru) {
+    for (bool only_needed = false;; only_needed = true) {
+        const std::vector<int32_t> keep = waiting.slots(only_needed, now);
+        const auto r = kv_vmm::make_room_idle(need_mib, spare_mib, reclaimable(keep), avail, shrink, [&] { return evict_lru(keep); });
+        if (r != kv_vmm::MakeRoom::kShort || only_needed || keep.empty()) return r;
+    }
+}
+
+// begin() without a way to free memory.
+struct NoRoom {
+    MemoryView operator()(uint64_t /*need_mib*/) const noexcept { return {}; }
+};
+
 // The jobs of rank 0, oldest first. Not thread-safe: the engine calls it under its mutex.
 class JobTable {
 public:
     // Queues a job, or joins the one that already encodes the same picture. `fill(dst, n)` writes the BF16
     // patches. Order of the checks: arguments, sharing, queue length, memory; only then an allocation.
-    template <typename Fill>
-    ds41_status_t begin(const Request& q, const MemoryView& mem, Clock::time_point now, Fill&& fill, uint64_t& id) {
+    // `encoder_mib`: what the encoder still has to load or to grow for this picture. If the memory is short,
+    // `make_room(need_mib)` may free some and returns what is there then.
+    template <typename Fill, typename MakeRoom = NoRoom>
+    ds41_status_t begin(const Request& q, const MemoryView& mem, Clock::time_point now, Fill&& fill, uint64_t& id,
+                        size_t encoder_mib = 0u, MakeRoom&& make_room = {}) {
         id = 0u;
         if (!valid_grid(q.n_vit_h, q.n_vit_w)) return DS41_ERR_INVALID_ARG;
         const uint32_t ms = q.deadline_ms == 0u ? kDefaultDeadlineMs : std::min(q.deadline_ms, kMaxDeadlineMs);
@@ -357,7 +410,10 @@ public:
             return DS41_OK;
         }
         if (jobs_.size() >= kMaxJobs) return DS41_ERR_ADMISSION;
-        if (!memory_fits(mem, job_bytes(q.n_vit_h, q.n_vit_w) + pending_row_bytes())) return DS41_ERR_OOM_FLOOR;
+        const size_t bytes = job_bytes(q.n_vit_h, q.n_vit_w) + pending_row_bytes();
+        const uint64_t need_mib = mem.floor_mib + std::max<uint64_t>(encoder_mib, kHeadroomMib) + (bytes + 1048575u) / 1048576u;
+        const auto fits = [&](const MemoryView& m) { return m.known && m.avail_mib >= need_mib; };
+        if (!fits(mem) && !(mem.known && fits(make_room(need_mib)))) return DS41_ERR_OOM_FLOOR;
         const size_t n = patch_elems(q.n_vit_h, q.n_vit_w);
         std::unique_ptr<uint16_t[]> patches(new (std::nothrow) uint16_t[n]);
         if (!patches) return DS41_ERR_OOM_FLOOR;

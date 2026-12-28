@@ -10,7 +10,8 @@
 //   4. a ticket that is not exactly the next unit of the open job never runs
 //   5. a slice starts only after the early work of the decode step has been joined, and leaves nothing queued
 //   6. rows become visible only after every unit ran and the stream was synced
-//   7. memory is checked before anything is allocated; too little fails the job alone
+//   7. memory is checked before anything is allocated; too little fails the job alone, but on an idle server parked
+//      prompts go first
 //   8. one running job, at most four in total
 //   9. a job that goes away while the GPU may still use its buffers leaks them; otherwise all memory comes back
 //  10. every job has a deadline, and a failed job is never retried
@@ -19,7 +20,9 @@
 // ============================================================================
 
 #include "ds41_fast.h"
+#include "ds41_kv_make_room.hpp"
 #include "ds41_sched.hpp"
+#include "ds41_spec.hpp"
 #include "ds41_startup_agree.hpp"
 #include "ds41_vision_job.hpp"
 #include "ds41_vision_tp.hpp"
@@ -340,6 +343,114 @@ void test_job_table() {
     assert(t.peek(now + milliseconds(vj::kDefaultDeadlineMs)) == nullptr);
     assert(t.next(kPlenty, cost, now + milliseconds(vj::kDefaultDeadlineMs)) == nullptr);
     std::printf("[PASS] job table (memory first, four jobs, sharing, deadlines, no retry)\n");
+}
+
+// Parked prompts may hold all the memory above the floor, and one and two ranks load the encoder on demand. As a submit
+// with images does, a job drops as many of them as it takes, if nothing runs. ds41_engine_vision_begin does the same.
+void test_begin_drops_parked_prompts() {
+    using ds41::kv_vmm::MakeRoom;
+    constexpr uint64_t kFloor = 3584u, kEncoder = 1205u; // the weights, buffers and the headroom for a picture of 1,024 x 1,024
+    const uint64_t job = (vj::job_bytes(74u, 74u) + 1048575u) / 1048576u;
+    struct Box { uint64_t free; std::vector<uint64_t> parked; bool idle = true; uint64_t empty = 0u; };
+    const auto run = [&](vj::JobTable& t, Box& b, uint8_t source, size_t encoder_mib) {
+        const auto view = [&] { return vj::MemoryView{true, b.free, kFloor}; };
+        vj::Request q{};
+        q.source[0] = source;
+        q.n_vit_h = q.n_vit_w = 74u;
+        uint64_t id = 0u;
+        const ds41_status_t st = t.begin(q, view(), vj::Clock::now(), no_patches, id, encoder_mib, [&](uint64_t need_mib) {
+            uint64_t all = b.empty;
+            for (const uint64_t p : b.parked) all += p;
+            if (b.idle) {
+                (void)ds41::kv_vmm::make_room_idle(
+                    need_mib, 100u, all, [&](uint64_t& m) { m = b.free; return true; },
+                    [&] { b.free += b.empty; b.empty = 0u; return true; },
+                    [&] {
+                        if (b.parked.empty()) return 0;
+                        b.empty += b.parked.front();
+                        b.parked.erase(b.parked.begin());
+                        return 1;
+                    });
+            }
+            return view();
+        });
+        assert((st == DS41_OK) == (id != 0u));
+        return st;
+    };
+    vj::JobTable t;
+    Box full{kFloor + 40u, {300u, 300u, 300u, 300u, 300u, 300u}};
+    assert(run(t, full, 1u, kEncoder) == DS41_OK && full.parked.size() == 1u); // not more than it needs with the spare
+    // The same picture again needs nothing, and a queue that is full costs no parked prompt.
+    full.free = kFloor;
+    assert(run(t, full, 1u, kEncoder) == DS41_OK && full.parked.size() == 1u);
+    for (const uint8_t s : {2, 3, 4}) (void)begin(t, 74u, 74u, vj::Clock::now(), s);
+    assert(run(t, full, 5u, kEncoder) == DS41_ERR_ADMISSION && full.parked.size() == 1u);
+    // The encoder is loaded: only the job and the headroom are missing.
+    t.clear();
+    Box loaded{kFloor + 10u, {300u, 300u}};
+    assert(run(t, loaded, 1u, 0u) == DS41_OK && loaded.parked.size() == 1u && loaded.free >= kFloor + job + vj::kHeadroomMib);
+    // Nothing is dropped if it would not be enough, or while a request runs.
+    t.clear();
+    Box small{kFloor + 40u, {300u, 300u}}, busy{kFloor + 40u, {900u, 900u}, false};
+    assert(run(t, small, 1u, kEncoder) == DS41_ERR_OOM_FLOOR && small.parked.size() == 2u);
+    assert(run(t, busy, 1u, kEncoder) == DS41_ERR_OOM_FLOOR && busy.parked.size() == 2u && t.size() == 0u);
+    std::printf("[PASS] a job on an idle server drops parked prompts, and only as many as it needs\n");
+}
+
+// Two chats bring a new image at nearly the same time. Room for one of them must not cost the prefix of the other.
+void test_waiting_prefixes_stay() {
+    using ds41::kv_vmm::MakeRoom;
+    ds41::ParkedSlotPrefixManager parked;
+    uint64_t free = 0u, empty = 0u;
+    const auto setup = [&](int chats) {
+        while (parked.parked_count() > 0u) parked.evict_slot(parked.select_lru_evict_slot());
+        for (int32_t slot = 0; slot < chats; ++slot) {
+            assert(parked.park_slot(slot, std::vector<int32_t>(200u, 1000 + slot), {}, true));
+        }
+        free = 100u;
+        empty = 0u;
+    };
+    // Each chat holds 300 MiB.
+    const auto room = [&](const vj::WaitingPrefixes& w, vj::Clock::time_point now, uint64_t need) {
+        return vj::make_room_beside(
+            w, now, need, 0u,
+            [&](const std::vector<int32_t>& keep) { return empty + 300u * (parked.parked_count() - std::min<size_t>(keep.size(), 1u)); },
+            [&](uint64_t& m) { m = free; return true; }, [&] { free += std::exchange(empty, 0u); return true; },
+            [&](const std::vector<int32_t>& keep) {
+                const int32_t v = parked.select_lru_evict_slot_if([&](int32_t s) { return std::find(keep.begin(), keep.end(), s) == keep.end(); });
+                if (v < 0) return 0;
+                assert(parked.evict_slot(v));
+                empty += 300u;
+                return 1;
+            });
+    };
+    const auto now = vj::Clock::now();
+    // A (oldest chat, needs its prefix) is asked first, then B. The job of A comes after that.
+    vj::WaitingPrefixes w;
+    setup(4);
+    w.put(1u, 0, true, now);
+    w.put(2u, 1, false, now);
+    assert(room(w, now, 700u) == MakeRoom::kEnough && parked.is_parked(0) && parked.is_parked(1) && parked.parked_count() == 2u);
+    // More is needed: the prefix of B goes, that of A never does.
+    assert(room(w, now, 1000u) == MakeRoom::kEnough && parked.is_parked(0) && parked.parked_count() == 1u);
+    assert(room(w, now, 1300u) == MakeRoom::kShort && parked.is_parked(0));
+    // Nothing is dropped in vain when the prefix that stays is what is missing.
+    setup(3);
+    assert(room(w, now, 1000u) == MakeRoom::kShort && parked.parked_count() == 3u);
+    // The last submit of A, or ten minutes without one, and its prefix is like any other.
+    assert(room(w, now + vj::WaitingPrefixes::kLongest, 1000u) == MakeRoom::kEnough && parked.parked_count() == 0u);
+    setup(3);
+    w.drop(1u);
+    assert(room(w, now, 1000u) == MakeRoom::kEnough && parked.parked_count() == 0u);
+    // A request without a prefix, asked twice, more than the list holds.
+    w.put(2u, -1, true, now);
+    assert(w.slots(false, now).empty());
+    w.put(3u, 5, true, now);
+    w.put(3u, 6, false, now);
+    assert(w.slots(false, now) == std::vector<int32_t>{6} && w.slots(true, now).empty());
+    for (uint64_t r = 0u; r < vj::WaitingPrefixes::kMax; ++r) w.put(100u + r, static_cast<int32_t>(r), true, now);
+    assert(w.slots(false, now).size() == vj::WaitingPrefixes::kMax && w.slots(false, now).front() == 0);
+    std::printf("[PASS] the prefixes of waiting requests stay parked\n");
 }
 
 // ---- 5, 6, 9: one step, with a GPU that records what happens --------------------------------------------------
@@ -864,7 +975,15 @@ void test_engine_order() {
     in_order(api, {"conflicts_with_tp(vis_async_req, eng->vision_tp_enabled)", "--shard-vision", "fold_startup_agreement"});
     in_order(api, {"engine->vision_jobs.clear();", "engine->vision_encoder.release();"});
     // Parked prompts make room for an image on any number of ranks.
-    in_order(api, {"submit_images_make_room(", "if (st != DS41_ERR_OOM_FLOOR) return st;", "vision_refused_need_mib = 0u;", "make_room_for_vision_locked(engine, need_mib, engine->vision_refused_keep_slot)"});
+    // The prefix of a request is on the list from the ask to the last submit.
+    const char* put = "engine->vision_waiting_prefixes.put(params->request_id, prefix_slot, !images_fit_from(0),";
+    in_order(api, {"if (!have_data) {", put, "return DS41_ERR_IMAGE_DATA;", "engine->vision_refused_need_mib = floor_mib + need_mib;", put, "return DS41_ERR_OOM_FLOOR;"});
+    in_order(api, {"submit_images_make_room(", "engine->vision_waiting_prefixes.drop(params->request_id);", "std::exchange(engine->vision_refused_need_mib, 0u);",
+                   "make_room_for_vision_locked(engine, need_mib);", "no_longer_waiting();", "ds41_status_t st = submit();", "st = make_room();",
+                   "if (st == DS41_OK) st = submit();", "if (st != DS41_ERR_IMAGE_DATA) no_longer_waiting();"});
+    in_order(api, {"ds41_status_t ds41_engine_vision_begin(", "vision_encoder_need_mib(engine, vgrid)", "engine->vision_jobs.begin(", "*out_job, encoder_mib,",
+                   "room = make_room_for_vision_locked(engine, need_mib);", "MakeRoom::kFatal) return ds41::vision_job::MemoryView{};",
+                   "MakeRoom::kFatal", "abort_cluster_fatal_locked(engine)", "return DS41_ERR_INTERNAL;"});
     std::printf("[PASS] engine order (join, publish, slice; conflicts; jobs before the encoder goes away)\n");
 }
 
@@ -878,6 +997,8 @@ int main() {
     test_quantum_turn_cost();
     test_images_keep_the_turn_of_a_long_prompt();
     test_job_table();
+    test_begin_drops_parked_prompts();
+    test_waiting_prefixes_stay();
     test_quanta();
     test_interrupted_jobs();
     test_slices_give_the_same_bytes();
