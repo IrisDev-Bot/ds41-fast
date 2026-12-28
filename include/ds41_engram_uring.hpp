@@ -1014,6 +1014,15 @@ public:
 #endif
     }
 
+    // After open(): room for the lists of every batch that submit_async() takes, so that it and poll_async() need no heap.
+    // read_batch() still may.
+    void reserve_async() {
+        std::lock_guard<std::mutex> lk(io_mu_);
+        const uint32_t n = std::max(sq_entries_, kDefaultRingDepth);
+        segments_scratch_.reserve(n);
+        for (AsyncBatch& b : async_) if (b.state == AsyncState::Idle) b.tracker.reset(0u, n);
+    }
+
     // False: nothing was submitted and the destinations are untouched.
     bool submit_async(uint32_t slot, const ReadRequest* reqs, uint32_t count) {
         std::lock_guard<std::mutex> lk(io_mu_);

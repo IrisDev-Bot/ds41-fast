@@ -7,8 +7,9 @@
 //   4. A short read, a changed byte, a stop during a wait, a stop during a read, a GPU that gave up, a request that makes no
 //      sense: the waiter always comes back, with a fault, and no credit of the arbiter is lost.
 //   5. Reads of the main model go first, and one that never ends gives a fault instead of an endless wait.
-//   6. The thread that serves asks the heap for nothing: a refusal there would end the whole server. It picks the same slots
-//      and sends the same reads in the same order as sorted lists do.
+//   6. The thread that serves asks the heap for nothing, neither with the reader of the engine nor for the message of a
+//      fault. If something throws all the same, that is a fault and not the end of the server. It picks the same slots and
+//      sends the same reads in the same order as sorted lists do.
 //   7. A drive that does not answer: the request, stop() and the store end in time, and the late bytes land in memory that
 //      still exists. After any fault the experts of all later calls are zeros.
 
@@ -168,6 +169,7 @@ public:
         int  hold_after = 1 << 30; // reads from this number on stay on their way until release()
         int  submitted = 0;
         bool refuse = false;       // submit() fails
+        int  throw_at = -1;        // the submit() with this number throws
         std::vector<std::function<void()>> late;
         bool log = false;
         std::vector<std::pair<uint64_t, const void*>> reads; // with `log`: offset in the file and address, in order
@@ -193,6 +195,7 @@ public:
         CHECK(offset % 4096u == 0u && reinterpret_cast<uintptr_t>(dst) % 4096u == 0u && bytes % 4096u == 0u);
         std::lock_guard<std::mutex> lk(d_->mu);
         if (d_->refuse) return false;
+        if (d_->submitted == d_->throw_at) throw std::bad_alloc();
         if (d_->log) d_->reads.emplace_back(offset, dst);
         auto st = std::make_shared<std::atomic<State>>(State::Pending);
         state_[slot] = st;
@@ -644,6 +647,36 @@ void test_faults() {
         r.drive->refuse = true;
         CHECK(r.store.start(&arb) && g.use(0, {100}) == dx::kFaultRead);
     });
+    { // The reader throws while another read is on its way: a fault, and that read still lands in memory that exists.
+        TempFile f;
+        write_pack(f.path, {});
+        auto r = std::make_unique<Rig>();
+        const auto drive = r->drive;
+        CHECK(r->load(f.path, 192, false) && r->store.open());
+        Gpu g(r->store);
+        drive->hold_after = 0;
+        drive->throw_at   = 1;
+        CHECK(r->store.start(nullptr) && g.use(0, {100}) == dx::kFaultRead && drive->late.size() == 1u);
+        r.reset();
+        drive->release();
+    }
+    // The message of a fault needs no heap: a refused read, a changed tensor, a drive that does not answer, no such request.
+    for (int kind : {0, 1, 2, 3}) {
+        run([kind](Rig& r, Gpu& g, const std::string& path, auto& arb) {
+            const NotCounted this_thread;
+            r.drive->refuse = kind == 0;
+            if (kind == 1) patch(path, r.ldr.find("mtp.0.ffn.experts.100.w1.weight")->data_offset, 1u);
+            if (kind == 2) r.drive->hold_after = 0;
+            CHECK(r.store.start(&arb));
+            g_heap_asked = 0;
+            g_count_heap = true;
+            if (kind == 3) g.weight[0][0][0] = nullptr; // asks for an expert that is there
+            const uint32_t fault = g.use(0, {kind == 3 ? 0 : 100});
+            r.store.stop();
+            g_count_heap = false;
+            CHECK(fault == dx::kFaultRead && g_heap_asked.load() == 0);
+        }, 60u);
+    }
     // Never started, never opened, never filled.
     run([](Rig&, Gpu&, const std::string&, auto&) {});
     dx::DsparkExpertStore bare;
@@ -667,15 +700,44 @@ void test_uring(const std::string& path) {
     o.external_sink = &store;
     ds41::tp2::NvmeArbiter arb;
     CHECK(store.configure(path, dx::kMinSlots, 3000u) && ldr.load_file(path, o) && store.open() && store.start(&arb));
+    const NotCounted this_thread;
     Gpu g(store);
     std::mt19937 rng(7);
+    g_heap_asked = 0;
+    g_count_heap = true; // also for the first reads
     for (int i = 0; i < 600; ++i) {
         const auto a = pick(rng, 1 + static_cast<int>(rng() % 60u));
         CHECK(g.use(i % 3, a) == dx::kFaultNone);
         for (int x : a) CHECK(g.right(i % 3, x));
     }
     store.stop();
+    g_count_heap = false;
+    CHECK(g_heap_asked.load() == 0);
     CHECK(store.fault() == dx::kFaultStopped && arb.total_inflight_bytes() == 0u);
+}
+
+// The reader alone, on any machine: tensors of the real size, four on their way, then a file that ends too early.
+void test_reader_needs_no_heap(const std::string& path) {
+    constexpr uint32_t kBytes = static_cast<uint32_t>(dx::Geometry{}.part_room());
+    using Reader = ds41::engram::RawUringEngramReader;
+    Reader reader;
+    ds41::engram::ReaderOptions opts{};
+    opts.slab_bytes    = 0u;
+    opts.pad_mod8_mode = ds41::engram::UringPadMode::Off;
+    std::vector<uint8_t> room(kBytes + 4096u);
+    void* const to = room.data() + (4096u - reinterpret_cast<uintptr_t>(room.data()) % 4096u);
+    CHECK(reader.open(path, opts) && reader.file_size() > kBytes);
+    reader.reserve_async();
+    g_heap_asked = 0;
+    g_count_heap = true;
+    for (const uint64_t from : {uint64_t{0}, reader.file_size() / 4096u * 4096u}) {
+        const ds41::engram::ReadRequest req{from, to, kBytes};
+        for (uint32_t s = 0; s < Reader::kMaxAsyncBatches; ++s) CHECK(reader.submit_async(s, &req, 1u));
+        for (uint32_t s = 0; s < Reader::kMaxAsyncBatches; ++s)
+            CHECK(reader.wait_async(s) == (from == 0u ? Reader::AsyncState::Done : Reader::AsyncState::Failed));
+    }
+    g_count_heap = false;
+    CHECK(g_heap_asked.load() == 0);
 }
 
 } // namespace
@@ -688,6 +750,7 @@ int main() {
     test_eviction(f.path);
     test_no_heap_and_same_reads(f.path);
     test_uring(f.path);
+    test_reader_needs_no_heap(f.path);
     test_faults();
     std::printf("PASS test_dspark_expert_store_host (%d checks)\n", g_checks.load());
     return 0;

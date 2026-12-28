@@ -11,8 +11,9 @@
 //   end      Every request has one time limit for all it does, so stop() returns soon even if the drive never answers.
 //            The memory of a read that is still on its way then stays until the process ends.
 //
-// The thread needs neither the engine's lock nor a CUDA call. Its lists have a fixed size, because a refused heap request
-// in a thread ends the process. Reads of the main model that the GPU waits for go first.
+// The thread needs neither the engine's lock nor a CUDA call. Its lists and its messages have a fixed size, because a
+// refused heap request would cost the answer. An exception ends the thread with a fault, not the process. Reads of the
+// main model that the GPU waits for go first.
 
 #include "ds41_dspark_expert_cache.hpp"
 #include "ds41_embed_nvme_cache.hpp"
@@ -95,7 +96,9 @@ public:
         opts.pad_mod8_mode   = ds41::engram::UringPadMode::Off;
         opts.submit_retry_ms = 1000u;
         opts.enforce_o_direct_alignment = true;
-        return reader_.open(path, opts) && reader_.supports_async();
+        if (!reader_.open(path, opts) || !reader_.supports_async()) return false;
+        reader_.reserve_async();
+        return true;
     }
     uint64_t file_size() const override { return reader_.file_size(); }
     bool submit(int slot, uint64_t offset, void* dst, uint32_t bytes) override {
@@ -230,7 +233,14 @@ public:
         if (!ready_ || started_) return false;
         started_ = true;
         arbiter_ = arbiter;
-        thread_ = std::thread([this] { run(); });
+        thread_ = std::thread([this] {
+            try {
+                run();
+            } catch (...) {
+                reads_lost_ = true; // some may still be on their way
+                fail("the thread that reads them has failed");
+            }
+        });
         return true;
     }
 
@@ -318,14 +328,17 @@ private:
     }
 
     void latch(uint32_t f) noexcept { __atomic_fetch_or(&page_->fault, f, __ATOMIC_RELEASE); }
-    void fail(const std::string& why) noexcept {
-        std::fprintf(stderr, "[ds41_dspark] FATAL: %s ('%s')\n", why.c_str(), path_.c_str());
+    void fail(const char* why, const char* what = "", const char* then = "") noexcept {
+        std::fprintf(stderr, "[ds41_dspark] FATAL: %s%s%s ('%s')\n", why, what, then, path_.c_str());
         latch(kFaultRead);
     }
-    static std::string name(int id) {
+    struct Name { char text[64]; };
+    static Name name(int id) noexcept {
         static constexpr const char* kPart[kParts] = {"w1", "w3", "w2"};
-        return "mtp." + std::to_string(id / kParts / kExperts) + ".ffn.experts." + std::to_string(id / kParts % kExperts) +
-               "." + kPart[id % kParts] + ".weight";
+        Name n;
+        std::snprintf(n.text, sizeof(n.text), "mtp.%d.ffn.experts.%d.%s.weight", id / kParts / kExperts, id / kParts % kExperts,
+                      kPart[id % kParts]);
+        return n;
     }
 
     void run() {
@@ -382,7 +395,7 @@ private:
         bool known = n > 0;
         for (int i = 0; i < n; ++i) known = known && slot_of_[static_cast<size_t>(want[static_cast<size_t>(i)])] < 0;
         if (!known || !pick_slots(static_cast<int>(layer), call, n, slot.data())) {
-            fail("request " + std::to_string(seq) + " of the GPU makes no sense");
+            fail("a request of the GPU makes no sense");
             return false;
         }
         std::array<Job, kExperts * kParts> jobs;
@@ -420,15 +433,16 @@ private:
         const uint64_t room  = g_.part_room();
         int  sent = 0, done = 0;
         bool ok = true;
-        const auto give_up = [&](const std::string& why) {
-            if (ok) fail(why);
+        const auto give_up = [&](const char* why, const char* what, const char* then = "") {
+            if (ok) fail(why, what, then);
             ok = false;
         };
         const auto nap = [] { std::this_thread::sleep_for(std::chrono::microseconds(10)); };
         while (done < sent || (ok && sent < n)) {
             if (Clock::now() > limit) {
-                const std::string what = name(jobs[done].id);
-                give_up(sent > done ? "the drive did not deliver " + what + " in time" : "other reads left no room for " + what);
+                const Name what = name(jobs[done].id);
+                if (sent > done) give_up("the drive did not deliver ", what.text, " in time");
+                else give_up("other reads left no room for ", what.text);
                 if (sent > done) reads_lost_ = true;
                 break;
             }
@@ -442,7 +456,7 @@ private:
                         ++sent;
                     } else {
                         if (arbiter_) arbiter_->release_bytes(kPrio, room);
-                        give_up("cannot read " + name(j.id));
+                        give_up("cannot read ", name(j.id).text);
                     }
                     continue;
                 }
@@ -464,10 +478,10 @@ private:
             if (arbiter_) arbiter_->release_bytes(kPrio, room);
             ++done;
             if (st == ExpertReads::State::Failed) {
-                give_up("cannot read " + name(j.id));
+                give_up("cannot read ", name(j.id).text);
             } else if (ok && embed_offload::row_checksum(address(j.slot, j.id), static_cast<size_t>(g_.part_bytes())) !=
                                  parts_[static_cast<size_t>(j.id)].sum) {
-                give_up(name(j.id) + " changed since the start");
+                give_up("", name(j.id).text, " changed since the start");
             }
         }
         for (; done < sent; ++done) if (arbiter_) arbiter_->release_bytes(kPrio, room);
