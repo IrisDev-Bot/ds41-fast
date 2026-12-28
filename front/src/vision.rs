@@ -32,12 +32,6 @@ pub const MAX_RAW_IMAGE_BYTES: usize = 18 * 1024 * 1024;
 pub const MAX_IMAGE_DIM: u32 = 16_384;
 pub const MAX_IMAGE_PIXELS: u64 = 32_000_000;
 const DECODE_MEM_BUDGET: usize = 192 * 1024 * 1024;
-/// WebP needs the RGBA canvas plus libwebp's internal planes: measured ≈4.2
-/// bytes per pixel on a 512×512 lossless file, so 8 B/px at the
-/// `MAX_IMAGE_PIXELS` cap is 256 MiB and 384 MiB bounds a maximum-size image
-/// with margin. A decode above the budget fails cleanly inside libwebp
-/// (`NULL` from the interposed allocator) instead of exhausting host RAM.
-const WEBP_DECODE_MEM_BUDGET: usize = 384 * 1024 * 1024;
 
 extern "C" {
     fn ds41_img_info(
@@ -1152,7 +1146,7 @@ pub fn decode_image_rgb(raw: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
                 rgb.as_mut_ptr(),
                 w,
                 h,
-                WEBP_DECODE_MEM_BUDGET,
+                DECODE_MEM_BUDGET,
             )
         } else {
             ds41_img_decode_rgb(
@@ -1618,6 +1612,29 @@ mod tests {
     }
 
     #[test]
+    fn webp_first_frame_in_its_place_and_largest_picture() {
+        // 4x4 pixels, two frames. The first is 2x2 at (2, 2) with alpha 255, 128, 0 and 255, the file names a background color.
+        let raw = decode_base64("UklGRp4AAABXRUJQVlA4WAoAAAASAAAAAwAAAwAAQU5JTQYAAAAA/wD/AABBTk1GQgAAAAEAAAEAAAEAAAEAACgAAABWUDhMKgAAAC8BQAAQHyAWTEMS3YNNLJj8QQw28nsICgiK6ywvCow+kA1QpgqziP7HDkFOTUYoAAAAAAAAAAAAAwAAAwAAKAAAAFZQOEwPAAAALwPAAAAHEP2P/gciov8BAA==").unwrap();
+        let mut want = vec![0u8; 48]; // what Pillow gives for it
+        want[30..36].copy_from_slice(&[10, 20, 30, 40, 50, 60]);
+        want[42..].copy_from_slice(&[70, 80, 90, 200, 210, 220]);
+        assert_eq!(decode_image_rgb(&raw).unwrap(), (4, 4, want));
+        // 32 bytes with 8000x4000 lossless pixels of one color: 123 MiB for the pixels. The code tables of a file come on top, up to
+        // about 50 MiB more with those that libwebp's own encoder writes.
+        let (w, h, rgb) = decode_image_rgb(&decode_base64("UklGRhgAAABXRUJQVlA4TAwAAAAvP9/nA6hIGYrT/wA=").unwrap()).unwrap();
+        assert!((w, h) == (8000, 4000) && rgb.chunks_exact(3).all(|p| p == [12, 34, 56]));
+        // One column more is refused before anything is decoded.
+        let wider = decode_base64("UklGRhgAAABXRUJQVlA4TAwAAAAvQN/nA6hIGYrT/wA=").unwrap();
+        assert!(decode_image_rgb(&wider).unwrap_err().contains("pixel count 32004000 exceeds"));
+        // Alpha is not even read, because decoding it could take more memory than the picture.
+        let mut alpha = crate::tests::webp_alpha_bytes();
+        let want = decode_image_rgb(&alpha).unwrap();
+        let at = alpha.windows(4).position(|w| w == b"ALPH").unwrap();
+        alpha[at + 8] = 0xff; // a compression that does not exist
+        assert_eq!(decode_image_rgb(&alpha).unwrap(), want);
+    }
+
+    #[test]
     fn webp_magic_truncation_and_content_dispatch() {
         let good = crate::tests::webp_lossless_bytes();
         assert!(is_webp_magic(&good));
@@ -1632,8 +1649,7 @@ mod tests {
         for cut in [56usize, 227] {
             assert!(decode_image_rgb(&good[..cut]).is_err(), "truncated at {cut}");
         }
-        // The decoder dispatches on the actual bytes, not the declared media type,
-        // the same rule as the official API: a PNG-labelled data URL carrying WebP
+        // The decoder dispatches on the actual bytes, not the declared media type: a PNG-labelled data URL carrying WebP
         // bytes decodes as WebP, and a WebP-labelled one carrying PNG bytes as PNG.
         let b64 = crate::tests::webp_lossless_base64();
         for mt in ["image/png", "image/jpeg", "image/webp"] {
