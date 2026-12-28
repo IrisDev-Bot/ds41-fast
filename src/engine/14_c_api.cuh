@@ -3480,18 +3480,19 @@ static ds41_status_t ds41_engine_submit_internal(
                         }
                     }
                 } vs_guard{vs, false, &quarantine_vis_sync_loss};
-                // Set while workers still owe features. Leaving then must close the control sockets before any
-                // rollback command goes out, also when an exception unwinds.
-                struct VisDpPending {
+                // Set while workers still owe features or, with DS41_VISION_TP, their word on a shared encode. Leaving then
+                // must close the control sockets before any rollback command goes out, also when an exception unwinds: the
+                // vote behind a rollback would count as an answer to everything sent, and the next image read an old reply.
+                struct VisRepliesPending {
                     ClusterMesh* mesh = nullptr;
                     void abort() noexcept {
                         if (mesh) mesh->abort_after_vision_fault();
                         mesh = nullptr;
                     }
-                    ~VisDpPending() noexcept { abort(); }
-                } dp_pending;
+                    ~VisRepliesPending() noexcept { abort(); }
+                } replies_pending;
                 auto sync_vis_before_fail = [&](ds41_status_t st) noexcept -> ds41_status_t {
-                    dp_pending.abort();
+                    replies_pending.abort();
                     if (vs_guard.armed) {
                         vs_guard.armed = false;
                         if (cudaStreamSynchronize(vs) != cudaSuccess) {
@@ -3508,7 +3509,7 @@ static ds41_status_t ds41_engine_submit_internal(
                         dp_batch.push_back(ds41::vision_dp::make_header(
                             images[i].n_vit_h, images[i].n_vit_w, engine->alloc_vision_chunk_seq()));
                     }
-                    dp_pending.mesh = &engine->cluster;
+                    replies_pending.mesh = &engine->cluster;
                     if (!engine->cluster.scatter_vision_dp(dp_batch, [&](uint32_t k) -> const void* {
                             auto& host = engine->rank0_vis_patch_bf16_host;
                             const float* src = images[dp_images[k]].patches_f32;
@@ -3589,6 +3590,7 @@ static ds41_status_t ds41_engine_submit_internal(
                             return sync_vis_before_fail(DS41_ERR_INTERNAL);
                         }
                         const uint32_t enc_seq = engine->alloc_vision_chunk_seq();
+                        replies_pending.mesh = &engine->cluster;
                         bool tx_ok = false;
                         if (vplan.use_roce()) {
                             tx_ok = engine->cluster.broadcast_vision_encode_roce_meta(
@@ -3644,6 +3646,7 @@ static ds41_status_t ds41_engine_submit_internal(
                             engine->cluster.abort_after_vision_fault();
                             return sync_vis_before_fail(DS41_ERR_INTERNAL);
                         }
+                        replies_pending.mesh = nullptr;
                         engine->cluster.note_collective_sync();
                     } else {
                         ds41_status_t vst = DS41_OK;
@@ -3707,7 +3710,7 @@ static ds41_status_t ds41_engine_submit_internal(
                         if (im.features_out) std::memcpy(im.features_out, span.data(), nbytes);
                         if (im.features_bf16) log_vis_verify(i, std::memcmp(span.data(), im.features_bf16, nbytes) == 0);
                     }
-                    dp_pending.mesh = nullptr;
+                    replies_pending.mesh = nullptr;
                     if (dp_plan.all_workers_report()) engine->cluster.note_collective_sync();
                     std::fprintf(stderr, "[ds41_engine] data-parallel vision req=%llu: %u images on %u ranks in %.1f ms\n",
                                  static_cast<unsigned long long>(params->request_id), dp_plan.count,
