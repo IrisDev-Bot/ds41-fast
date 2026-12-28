@@ -72,6 +72,7 @@ struct ds41_engine_t {
     uint32_t steps = UINT32_MAX; // ds41_mock_steps
     uint32_t scorings = 0; // ds41_mock_scorings
     uint32_t drafts = 0;   // ds41_mock_drafts
+    uint32_t draft_seed = 0; // added to the seed of the target for them
     std::unordered_map<uint64_t, MockReq> reqs;
     ds41_metrics_t metrics{};
     // Mock prefix cache: per-namespace recent prompts stand in for parked slots (LCP reuse).
@@ -177,11 +178,13 @@ ds41_status_t ds41_mock_steps(ds41_engine_t* engine, uint32_t steps) {
     return DS41_OK;
 }
 
-// Nor this: from now on every request drafts `drafts` tokens in each step. They are what it would draw without a grammar.
-ds41_status_t ds41_mock_drafts(ds41_engine_t* engine, uint32_t drafts) {
+// Nor this: from now on every request drafts `drafts` tokens in each step. They are what it would draw without a grammar, or
+// with `own_draw` a draw of their own from the same logits, of which the target refuses some.
+ds41_status_t ds41_mock_drafts(ds41_engine_t* engine, uint32_t drafts, uint32_t own_draw) {
     if (!engine) return DS41_ERR_INVALID_ARG;
     std::lock_guard<std::mutex> lk(engine->mu);
     engine->drafts = drafts;
+    engine->draft_seed = own_draw ? 1u : 0u;
     return DS41_OK;
 }
 
@@ -706,21 +709,22 @@ ds41_status_t ds41_engine_set_request_grammar(
     uint64_t request_id,
     const ds41_grammar_hooks_t* hooks
 ) {
-    return ds41_engine_set_request_grammar_from(engine, request_id, hooks, 0u);
+    return ds41_engine_set_request_grammar_from(engine, request_id, hooks, 0u, -1);
 }
 
 ds41_status_t ds41_engine_set_request_grammar_from(
     ds41_engine_t* engine,
     uint64_t request_id,
     const ds41_grammar_hooks_t* hooks,
-    uint32_t first_checked
+    uint32_t first_checked,
+    int32_t last_token
 ) {
     if (!engine) return DS41_ERR_INVALID_ARG;
     std::lock_guard<std::mutex> lk(engine->mu);
     auto it = engine->reqs.find(request_id);
     if (it == engine->reqs.end()) return DS41_ERR_NOT_FOUND;
     if (it->second.stepped || it->second.cancelled) return DS41_ERR_INVALID_ARG;
-    if (!it->second.grammar.install(hooks, first_checked)) return DS41_ERR_INVALID_ARG;
+    if (!it->second.grammar.install(hooks, first_checked, last_token)) return DS41_ERR_INVALID_ARG;
     return DS41_OK;
 }
 
@@ -827,12 +831,12 @@ ds41_status_t ds41_engine_step_early(
     std::vector<uint8_t>  g_active(draft_rows + 1u);
     std::vector<int32_t>  drafts(draft_rows);
     std::vector<ds41::RankedToken> g_tokens;
-    const auto draw_plain = [&](const MockReq& r, uint64_t pos) {
+    const auto draw_plain = [&](const MockReq& r, uint64_t pos, uint64_t seed) {
         const int glp_shift = r.glp_active ? 17 : 0;
         for (int i = 0; i < kMockVocab; ++i) {
             logits[i] = -2.0f + ((i == (((static_cast<int>(pos) + glp_shift) % 90) + 32)) ? 6.0f : 0.0f);
         }
-        ds41::SampleParams sp{r.params.seed, r.params.temperature, r.filter.top_p, r.filter.top_k, r.filter.min_p};
+        ds41::SampleParams sp{seed, r.params.temperature, r.filter.top_p, r.filter.top_k, r.filter.min_p};
         return ds41::sample_token_exact(logits, kMockVocab, pos, sp);
     };
     int32_t room = 0; // of the step of a request
@@ -847,7 +851,7 @@ ds41_status_t ds41_engine_step_early(
         bool grammar_fault = false;
 
         if (row == 0u) {
-            for (size_t j = 0; j < draft_rows; ++j) drafts[j] = draw_plain(r, pos + j);
+            for (size_t j = 0; j < draft_rows; ++j) drafts[j] = draw_plain(r, pos + j, r.params.seed + engine->draft_seed);
             std::fill(g_active.begin(), g_active.end(), uint8_t{0});
             room = r.grammar.room(r.generated);
             grammar_fault = r.grammar.checks(r.generated) &&
@@ -909,13 +913,13 @@ ds41_status_t ds41_engine_step_early(
                 }
             }
         } else {
-            tok = draw_plain(r, pos);
+            tok = draw_plain(r, pos, r.params.seed);
         }
         if (r.grammar.active() && !grammar_fault) {
-            const int32_t g_rc = r.grammar.advance_committed(&tok, 1u);
+            const int32_t g_rc = r.grammar.commit(tok);
             grammar_complete = g_rc == ds41::grammar::kAdvanceComplete;
-            grammar_fault    = !grammar_complete && g_rc != ds41::grammar::kAdvanceContinue && g_rc != ds41::grammar::kAdvanceFree;
-            if (g_rc == ds41::grammar::kAdvanceFree) r.grammar.reset();
+            grammar_fault    = !grammar_complete && g_rc != ds41::grammar::kAdvanceContinue;
+            if (!r.grammar.active()) room = std::numeric_limits<int32_t>::max(); // its last token was among them
         }
 
         if (grammar_fault) {

@@ -336,6 +336,7 @@ pub fn encode_normalized(
     let mut open = false; // the prompt ends where the model continues
 
     for (idx, m) in messages.iter().enumerate() {
+        crate::limits::check_text(p.text.len())?;
         let role = m.role.as_str();
         if idx == 0 && (thinking_mode || role == "system") {
             p.push_special(SYSTEM_TOKEN);

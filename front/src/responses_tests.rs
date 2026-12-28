@@ -976,3 +976,29 @@ fn a_waiting_request_holds_its_tools_once() {
         }
     }
 }
+
+#[test]
+fn a_waiting_request_counts_its_input_for_the_store() {
+    let parts = vec![r#"{"type":"input_text","text":"ab"}"#; 1000].join(",");
+    let held = |store: bool| {
+        crate::waitlist::set_client(Default::default());
+        let b = Backend::new(&[("a", 1)]);
+        post(&b, &new_store(), &format!(r#"{{"store":{store},"input":[{{"role":"user","content":[{parts}]}}]}}"#));
+        crate::waitlist::client().bytes
+    };
+    // Two fields and their names for each part.
+    assert!(held(true) > held(false) + 1000 * 2 * size_of::<(String, JsonVal)>());
+}
+
+#[test]
+fn json_in_the_arguments_of_a_large_request_is_counted() {
+    let call = format!(r#"{{"type":"function_call","call_id":"c","name":"f","arguments":"{{\"a\":[{}0]}}"}},{{"type":"function_call_output","call_id":"c","output":"x"}}"#, "0,".repeat(300_000));
+    let body = format!(r#"{{"input":[{call},{}]}}"#, call.replace(r#""c""#, r#""d""#));
+    let _alone = crate::limits::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for large in [false, true] {
+        assert!(!large || crate::limits::reserve_large(33 << 20));
+        let answer = http(&Backend::new(&[("a", 1)]), &new_store(), "POST", ROUTE, &body);
+        crate::limits::release_large();
+        assert_eq!(large, answer.contains(" 400 ") && answer.contains("more than 500000 values"), "{}", &answer[..answer.len().min(300)]);
+    }
+}

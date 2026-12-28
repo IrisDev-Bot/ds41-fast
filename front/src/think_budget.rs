@@ -1,8 +1,8 @@
 //! `thinking_token_budget` of a request: at most so many tokens of thinking, then `</think>`, then the answer.
 //!
 //! It uses the grammar hooks of the engine. The engine checks no token before the budget is used up, unless there is a schema, too.
-//! The one row behind it allows only `</think>`, and then the hooks go. If the budget ends inside a character, the character is
-//! finished first.
+//! The row behind it allows only `</think>`, and then the hooks go. If the budget ends inside a character, it also allows the
+//! tokens that finish this character and begin no other one.
 
 use crate::json_schema::{AdvanceStatus, GrammarSession, SchemaMask, SchemaSession};
 use crate::{encoding1214, ffi, tokenizer1214::BpeTokenizer1214, JsonVal};
@@ -10,9 +10,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 pub const FIELD: &str = "thinking_token_budget";
-
-/// A character has at most 4 bytes, so after its first token at most 3 more finish it.
-const MORE_FOR_A_CHARACTER: usize = 3;
 
 #[derive(Clone)]
 pub struct Budget {
@@ -59,7 +56,7 @@ impl Constraint {
     ) -> Result<Option<Self>, &'static str> {
         let budget = budget.clone().filter(|b| params.thinking_mode != 0 && b.ends_before(params.max_tokens));
         if budget.as_ref().is_some_and(|b| b.think_end.is_none() || !engine_can) {
-            return Err("This engine cannot end the thinking of a request (DS41_CAP_GRAMMAR_MASK or </think> is missing)");
+            return Err("This engine cannot end the thinking of a request: it is too old for that, or the tokenizer has no </think>");
         }
         Ok((schema.is_some() || budget.is_some()).then_some(Self { schema, budget }))
     }
@@ -68,16 +65,17 @@ impl Constraint {
         self.schema.is_some()
     }
 
-    /// With the number of tokens that nobody has to check.
-    pub fn hooks(&self, max_tokens: i32) -> Option<(ffi::OwnedGrammarHooks, u32)> {
+    /// With the tokens that nobody has to check.
+    pub fn hooks(&self, max_tokens: i32) -> Option<(ffi::OwnedGrammarHooks, Option<ffi::FreeTokens>)> {
         let schema = self.schema.as_ref().map(|mask| SchemaSession::new(Arc::clone(mask)));
         let budget = self.budget.as_ref().filter(|b| b.ends_before(max_tokens));
         match budget.and_then(|b| b.think_end.map(|end| Thinking::new(b, end))) {
             Some(thinking) => {
-                let free = if schema.is_none() { budget.map_or(0, |b| b.tokens) } else { 0 };
+                let first_checked = budget.map_or(0, |b| b.tokens);
+                let free = schema.is_none().then_some(ffi::FreeTokens { first_checked, last: thinking.think_end });
                 Some((BudgetSession { thinking, schema }.into_c_hooks(), free))
             }
-            None => schema.map(|s| (s.into_c_hooks(), 0)),
+            None => schema.map(|s| (s.into_c_hooks(), None)),
         }
     }
 }
@@ -95,8 +93,6 @@ struct Thinking {
     char_parts: Arc<HashMap<i32, Vec<u8>>>,
     /// Tokens that may still come. None after `</think>`.
     left: Option<usize>,
-    /// Tokens behind the budget.
-    more: usize,
     /// The bytes of a character that is not complete yet.
     open_char: Vec<u8>,
 }
@@ -104,11 +100,25 @@ struct Thinking {
 impl Thinking {
     fn new(budget: &Budget, think_end: i32) -> Self {
         let char_parts = Arc::clone(&budget.char_parts);
-        Self { think_end, char_parts, left: Some(budget.tokens as usize), more: 0, open_char: Vec::new() }
+        Self { think_end, char_parts, left: Some(budget.tokens as usize), open_char: Vec::new() }
     }
 
-    fn must_end(&self) -> bool {
-        self.left == Some(0) && (self.open_char.is_empty() || self.more == MORE_FOR_A_CHARACTER)
+    /// The budget is used up: from here on only what `allows` says.
+    fn at_the_end(&self) -> bool {
+        self.left == Some(0)
+    }
+
+    fn allows(&self, token: i32) -> bool {
+        token == self.think_end || !self.open_char.is_empty() && self.char_parts.get(&token).is_some_and(|b| self.finishes(b))
+    }
+
+    /// Whether `bytes` go on with the open character. If they complete it, they do not begin another one. A character has at most
+    /// four bytes, so after at most three such tokens only `</think>` is left.
+    fn finishes(&self, bytes: &[u8]) -> bool {
+        match std::str::from_utf8(&[&self.open_char, bytes].concat()) {
+            Ok(_) => true,
+            Err(e) => e.valid_up_to() == 0 && e.error_len().is_none(),
+        }
     }
 
     fn push(&mut self, token: i32) {
@@ -117,7 +127,7 @@ impl Thinking {
             self.left = None;
             return;
         }
-        if *left == 0 { self.more += 1 } else { *left -= 1 }
+        *left = left.saturating_sub(1);
         let Some(bytes) = self.char_parts.get(&token) else { return self.open_char.clear() };
         self.open_char.extend_from_slice(bytes);
         while let Err(e) = std::str::from_utf8(&self.open_char) {
@@ -146,17 +156,24 @@ impl GrammarSession for BudgetSession {
             Some(schema) => schema.build_verify_masks_into(drafts, words, masks, active)?,
             None => active[..rows].fill(0),
         }
-        // The first row that must be `</think>`, if the drafts get there without one of their own.
+        // The rows behind the budget, if the drafts get there without a `</think>` of their own.
         let mut thinking = self.thinking.clone();
         for row in 0..rows {
-            if thinking.must_end() {
+            let draft = drafts.get(row);
+            if thinking.at_the_end() {
                 let mask = &mut masks[row * words..(row + 1) * words];
                 mask.fill(0);
-                mask[end / 32] = 1 << (end % 32);
+                let mut allow = |t: usize| if let Some(word) = mask.get_mut(t / 32) { *word |= 1 << (t % 32) };
+                allow(end);
+                if !thinking.open_char.is_empty() {
+                    thinking.char_parts.iter().filter(|(_, b)| thinking.finishes(b)).for_each(|(&t, _)| allow(t as usize));
+                }
                 active[row] = 1;
-                break;
+                if !draft.is_some_and(|&d| thinking.allows(d)) {
+                    break;
+                }
             }
-            if let Some(&draft) = drafts.get(row) {
+            if let Some(&draft) = draft {
                 thinking.push(draft);
             }
         }
@@ -165,7 +182,7 @@ impl GrammarSession for BudgetSession {
 
     fn advance_committed(&mut self, tokens: &[i32]) -> AdvanceStatus {
         for token in tokens {
-            if self.thinking.must_end() && *token != self.thinking.think_end {
+            if self.thinking.at_the_end() && !self.thinking.allows(*token) {
                 return AdvanceStatus::DeadEnd;
             }
             self.thinking.push(*token);
@@ -176,7 +193,7 @@ impl GrammarSession for BudgetSession {
                 }
             }
         }
-        if self.thinking.left.is_none() && self.schema.is_none() { AdvanceStatus::Free } else { AdvanceStatus::Continue }
+        AdvanceStatus::Continue
     }
 }
 
@@ -194,6 +211,12 @@ mod tests {
 
     fn session(tokens: u32) -> BudgetSession {
         BudgetSession { thinking: Thinking::new(&budget(tokens), END), schema: None }
+    }
+
+    impl BudgetSession {
+        fn clone_with(&self, tokens: &[i32]) -> AdvanceStatus {
+            BudgetSession { thinking: self.thinking.clone(), schema: None }.advance_committed(tokens)
+        }
     }
 
     /// For each row: None = everything is allowed.
@@ -218,7 +241,7 @@ mod tests {
         assert_eq!(rows(&s, &[3, 4]), [None, only_end(), None]);
         assert_eq!(s.advance_committed(&[3]), AdvanceStatus::Continue);
         assert_eq!(rows(&s, &[4]), [only_end(), None]);
-        assert_eq!(s.advance_committed(&[END, 1, 2, 3, 4]), AdvanceStatus::Free);
+        assert_eq!(s.advance_committed(&[END, 1, 2, 3, 4]), AdvanceStatus::Continue);
         assert_eq!(rows(&s, &[1, 2, 3, 4]), vec![None; 5], "the answer is free");
     }
 
@@ -229,7 +252,8 @@ mod tests {
         assert_eq!(s.advance_committed(&[1]), AdvanceStatus::DeadEnd);
         let mut s = session(2);
         assert_eq!(s.advance_committed(&[1]), AdvanceStatus::Continue);
-        assert_eq!(s.advance_committed(&[END]), AdvanceStatus::Free);
+        assert_eq!(s.advance_committed(&[END]), AdvanceStatus::Continue);
+        assert_eq!(rows(&s, &[1, 2]), vec![None; 3]);
         // A vocabulary without the token cannot be masked.
         assert!(s.build_verify_masks_into(&[], 1, &mut [0], &mut [0]).is_err());
     }
@@ -237,18 +261,21 @@ mod tests {
     #[test]
     fn a_character_is_finished_first() {
         let only_end = || Some(vec![END]);
+        let go_on = || Some(vec![END, 51, 52]); // not 53, which begins another character
         let mut s = session(2);
-        assert_eq!(rows(&s, &[1, 50, 51, 52, 1]), [None, None, None, None, only_end(), None]);
-        assert_eq!(rows(&s, &[50, 51, 52, 1]), [None, None, None, only_end(), None]);
-        assert_eq!(rows(&s, &[1, 50, 1, 1]), [None, None, None, only_end(), None], "the character stays broken");
-        assert_eq!(rows(&s, &[1, 50, END, 1]), vec![None; 5]);
+        assert_eq!(rows(&s, &[1, 50, 51, 52, 1]), [None, None, go_on(), go_on(), only_end(), None]);
+        assert_eq!(rows(&s, &[50, 51, 52, 1]), [None, None, go_on(), only_end(), None]);
+        assert_eq!(rows(&s, &[1, 50, 1, 1]), [None, None, go_on(), None, None], "the draft is refused");
+        assert_eq!(rows(&s, &[1, 50, 51, 53, 51]), [None, None, go_on(), go_on(), None, None]);
+        assert_eq!(rows(&s, &[1, 50, END, 1]), [None, None, go_on(), None, None], "the model may still end it by itself");
         assert_eq!(rows(&s, &[51, 52, 1]), [None, None, only_end(), None], "bytes without a beginning do not wait");
         assert_eq!(s.advance_committed(&[1, 50, 51]), AdvanceStatus::Continue);
-        assert_eq!(rows(&s, &[52]), [None, only_end()]);
+        assert_eq!(rows(&s, &[52]), [go_on(), only_end()]);
+        assert_eq!(s.clone_with(&[53]), AdvanceStatus::DeadEnd);
         assert_eq!(s.advance_committed(&[52]), AdvanceStatus::Continue);
         assert_eq!(s.advance_committed(&[1]), AdvanceStatus::DeadEnd);
-        // Characters that go on and on: not more than three tokens.
-        assert_eq!(rows(&session(1), &[50, 51, 53, 51, 53, 51]), [None, None, None, None, only_end(), None, None]);
+        // E2 82 AC E2 | 82: the budget ends inside the second one, begun by the token that finished the first one.
+        assert_eq!(rows(&session(3), &[50, 51, 53, 51, 52, 1]), [None, None, None, go_on(), go_on(), only_end(), None]);
     }
 
     #[test]
@@ -277,6 +304,6 @@ mod tests {
         assert!(new(&Some(Budget { think_end: None, ..budget(8) }), 1, 9, true).is_err());
         let c = Constraint { schema: None, budget: b };
         assert!(c.hooks(8).is_none());
-        assert_eq!(c.hooks(9).unwrap().1, 8, "the first eight tokens are free");
+        assert_eq!(c.hooks(9).unwrap().1, Some(ffi::FreeTokens { first_checked: 8, last: END }));
     }
 }

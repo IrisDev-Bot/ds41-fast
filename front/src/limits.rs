@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 const MIB: usize = 1 << 20;
 pub const DEFAULT_HOST_PATCH_BYTES: usize = 256 * MIB;
 pub const DEFAULT_BODY_BYTES: usize = 32 * MIB;
-/// In a request above the default size. An empty list or object takes 3 bytes there and up to about 250 in memory.
+/// In a request above the default size, with the JSON inside the arguments of its tool calls. An empty list or object takes
+/// 3 bytes there and up to about 250 in memory.
 pub const MAX_VALUES: usize = 500_000;
 
 static HOST_PATCH_BYTES: AtomicUsize = AtomicUsize::new(DEFAULT_HOST_PATCH_BYTES);
@@ -20,7 +21,13 @@ const MAX_REFUSED_CLIENTS: usize = 8;
 
 thread_local! {
     /// Each HTTP thread reads one request.
-    static LARGE_REQUEST: RefCell<Option<VisionHostReservation>> = const { RefCell::new(None) };
+    static LARGE_REQUEST: RefCell<Option<LargeRequest>> = const { RefCell::new(None) };
+}
+
+struct LargeRequest {
+    _place: VisionHostReservation,
+    /// So many values may still come, and one more. 0: there were too many.
+    left: usize,
 }
 
 pub fn host_patch_bytes() -> usize {
@@ -98,9 +105,18 @@ fn free_ram() -> Option<u64> {
     crate::vision_cache::mem_available().map(|a| a.saturating_sub(crate::vision_cache::min_free_bytes() + crate::vision::DECODING_BYTES as u64))
 }
 
-/// How many JSON values a text of this size may hold.
-pub fn json_values(bytes: usize) -> usize {
-    if bytes > DEFAULT_BODY_BYTES { MAX_VALUES } else { usize::MAX }
+/// The parser counts down from here and gives back what is left (`set_values_left`). At 0 it stops.
+pub fn values_left() -> usize {
+    LARGE_REQUEST.with(|r| r.borrow().as_ref().map_or(usize::MAX, |l| l.left))
+}
+
+pub fn set_values_left(left: usize) {
+    LARGE_REQUEST.with(|r| if let Some(l) = r.borrow_mut().as_mut() { l.left = left });
+}
+
+/// For JSON inside a text, where an error of the parser otherwise means that it is only a text.
+pub fn check_values() -> Result<(), String> {
+    if values_left() == 0 { Err(too_many_values()) } else { Ok(()) }
 }
 
 pub fn too_many_values() -> String {
@@ -116,18 +132,18 @@ pub fn check_text(bytes: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// The place for a request above the default size. There is one, and this thread keeps it until `release_large`.
+/// The place for a request above the default size. There is one, and this thread keeps it until `release_large` or its end.
 /// False: another request has it, or there is no RAM for the request as it comes and for the values read from it.
 pub fn reserve_large(bytes: usize) -> bool {
     let place = VisionHostGuard::try_reserve_in(&LARGE_REQUESTS, 1, 1).ok();
     let fits = place.is_some() && free_ram().is_some_and(|free| 2 * bytes as u64 <= free);
     if fits {
-        LARGE_REQUEST.with(|r| *r.borrow_mut() = place);
+        LARGE_REQUEST.with(|r| *r.borrow_mut() = place.map(|place| LargeRequest { _place: place, left: MAX_VALUES + 1 }));
     }
     fits
 }
 
-/// The request is parsed, or it ended before.
+/// The prompt is ready, with the arguments of all tool calls, or the request ended before.
 pub fn release_large() {
     LARGE_REQUEST.with(|r| r.borrow_mut().take());
 }
@@ -136,6 +152,10 @@ pub fn release_large() {
 pub fn refused_client() -> Option<VisionHostReservation> {
     VisionHostGuard::try_reserve_in(&REFUSED_CLIENTS, 1, MAX_REFUSED_CLIENTS).ok()
 }
+
+/// For tests that take the place: they run at the same time.
+#[cfg(test)]
+pub static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests {

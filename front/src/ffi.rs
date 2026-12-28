@@ -390,8 +390,15 @@ type FnBuildVerifyMasks = unsafe extern "C" fn(
 ) -> i32;
 type FnAdvanceCommitted = unsafe extern "C" fn(*mut c_void, *const i32, usize) -> i32;
 type FnDestroyGrammar = unsafe extern "C" fn(*mut c_void);
-type FnSetRequestGrammar =
-    unsafe extern "C" fn(*mut c_void, u64, *const Ds41GrammarHooks, u32) -> i32;
+type FnSetRequestGrammar = unsafe extern "C" fn(*mut c_void, u64, *const Ds41GrammarHooks) -> i32;
+type FnSetRequestGrammarFrom = unsafe extern "C" fn(*mut c_void, u64, *const Ds41GrammarHooks, u32, i32) -> i32;
+
+/// For hooks that do not check every token: the first `first_checked` ones are free, and so are all behind `last`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FreeTokens {
+    pub first_checked: u32,
+    pub last: i32,
+}
 
 /// `ds41_tokenizer_t` (optional symbol `ds41_engine_set_tokenizer`).
 #[repr(C)]
@@ -433,7 +440,7 @@ unsafe extern "C" fn tokenizer_encode(ctx: *const c_void, text: *const u8, len: 
     ids.len() as i32
 }
 
-/// `ds41_grammar_hooks_t` (optional symbol `ds41_engine_set_request_grammar_from`).
+/// `ds41_grammar_hooks_t` (optional symbols `ds41_engine_set_request_grammar` and `ds41_engine_set_request_grammar_from`).
 /// Raw C descriptor; do not copy/clone because `user_ctx` has single-owner lifetime semantics.
 #[repr(C)]
 pub struct Ds41GrammarHooks {
@@ -617,6 +624,7 @@ pub struct LoadedEngine {
     fn_idle_tick: Option<FnIdleTick>,
     fn_set_stream_slack: Option<FnSetStreamSlack>,
     fn_set_request_grammar: Option<FnSetRequestGrammar>,
+    fn_set_request_grammar_from: Option<FnSetRequestGrammarFrom>,
     fn_set_tokenizer: Option<FnSetTokenizer>,
     // The engine keeps a pointer to it.
     tokenizer: OnceLock<Box<TokenizerCtx>>,
@@ -751,7 +759,9 @@ impl LoadedEngine {
             let fn_set_stream_slack: Option<FnSetStreamSlack> =
                 sym("ds41_engine_set_stream_slack").ok().map(|p| std::mem::transmute::<*mut c_void, FnSetStreamSlack>(p));
             let fn_set_request_grammar: Option<FnSetRequestGrammar> =
-                sym("ds41_engine_set_request_grammar_from").ok().map(|p| std::mem::transmute::<*mut c_void, FnSetRequestGrammar>(p));
+                sym("ds41_engine_set_request_grammar").ok().map(|p| std::mem::transmute::<*mut c_void, FnSetRequestGrammar>(p));
+            let fn_set_request_grammar_from: Option<FnSetRequestGrammarFrom> =
+                sym("ds41_engine_set_request_grammar_from").ok().map(|p| std::mem::transmute::<*mut c_void, FnSetRequestGrammarFrom>(p));
             let fn_set_tokenizer: Option<FnSetTokenizer> =
                 sym("ds41_engine_set_tokenizer").ok().map(|p| std::mem::transmute::<*mut c_void, FnSetTokenizer>(p));
 
@@ -844,6 +854,7 @@ impl LoadedEngine {
                 fn_idle_tick,
                 fn_set_stream_slack,
                 fn_set_request_grammar,
+                fn_set_request_grammar_from,
                 fn_set_tokenizer,
                 tokenizer: OnceLock::new(),
                 _pack_path: c_pack,
@@ -1164,14 +1175,15 @@ impl LoadedEngine {
         }
     }
 
-    /// Hook of the mock library: every request drafts `drafts` tokens in each step.
+    /// Hook of the mock library: every request drafts `drafts` tokens in each step, the ones that the target will draw or
+    /// (`own_draw`) others now and then.
     #[cfg(test)]
-    pub fn mock_drafts(&self, drafts: u32) {
-        type FnMock = unsafe extern "C" fn(*mut c_void, u32) -> i32;
+    pub fn mock_drafts(&self, drafts: u32, own_draw: bool) {
+        type FnMock = unsafe extern "C" fn(*mut c_void, u32, u32) -> i32;
         unsafe {
             let p = dlsym(self.lib, c"ds41_mock_drafts".as_ptr());
             assert!(!p.is_null(), "not the mock library");
-            assert_eq!(std::mem::transmute::<*mut c_void, FnMock>(p)(self.eng, drafts), DS41_OK);
+            assert_eq!(std::mem::transmute::<*mut c_void, FnMock>(p)(self.eng, drafts, u32::from(own_draw)), DS41_OK);
         }
     }
 
@@ -1305,23 +1317,25 @@ impl LoadedEngine {
             && (self.info().capabilities & DS41_CAP_GRAMMAR_MASK) != 0
     }
 
-    /// Attach or clear per-request constrained grammar callbacks. They allow everything for the first `first_checked` tokens.
+    /// False if the library is older than `FreeTokens`. JSON schemas work without them.
+    pub fn supports_free_tokens(&self) -> bool {
+        self.fn_set_request_grammar_from.is_some() && self.supports_grammar_mask()
+    }
+
+    /// Attach per-request constrained grammar callbacks.
     /// Ownership of `hooks` transfers to the engine only when this returns `DS41_OK`; on any
     /// error `hooks` is dropped automatically and releases its context exactly once.
-    pub fn set_request_grammar(&self, req_id: u64, hooks: Option<OwnedGrammarHooks>, first_checked: u32) -> i32 {
-        let Some(f) = self.fn_set_request_grammar else {
-            return DS41_ERR_INVALID_ARG;
+    pub fn set_request_grammar(&self, req_id: u64, hooks: OwnedGrammarHooks, free: Option<FreeTokens>) -> i32 {
+        let raw = &hooks.0 as *const Ds41GrammarHooks;
+        let rc = match (free, self.fn_set_request_grammar, self.fn_set_request_grammar_from) {
+            (None, Some(f), _) => unsafe { f(self.eng, req_id, raw) },
+            (Some(free), _, Some(f)) => unsafe { f(self.eng, req_id, raw, free.first_checked, free.last) },
+            _ => DS41_ERR_INVALID_ARG,
         };
-        match hooks {
-            Some(owned) => {
-                let rc = unsafe { f(self.eng, req_id, &owned.0 as *const Ds41GrammarHooks, first_checked) };
-                if rc == DS41_OK {
-                    std::mem::forget(owned);
-                }
-                rc
-            }
-            None => unsafe { f(self.eng, req_id, std::ptr::null(), 0) },
+        if rc == DS41_OK {
+            std::mem::forget(hooks);
         }
+        rc
     }
 
     pub fn metrics(&self) -> Ds41Metrics {

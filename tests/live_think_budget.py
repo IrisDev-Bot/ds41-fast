@@ -55,7 +55,9 @@ def same_until_budget(job):
     if used <= budget:  # the model ended the thinking itself
         return cut == free and choice.get("thinking_budget_reached") is False, name + " (not reached)"
     text = cut.get("reasoning_content") or ""
-    prefix = (free.get("reasoning_content") or "").startswith(text) and bool(text) == (budget > 0)
+    # A character that the budget cuts is finished by tokens that begin no other one, so it alone can differ.
+    whole = text[:-1] if n > budget + 1 or text.endswith("\ufffd") else text
+    prefix = (free.get("reasoning_content") or "").startswith(whole) and bool(text) == (budget > 0)
     # `</think>` counts, too, and up to three tokens finish a character.
     return prefix and budget < n <= budget + 4 and choice.get("thinking_budget_reached") is True and bool(cut["content"]), name
 

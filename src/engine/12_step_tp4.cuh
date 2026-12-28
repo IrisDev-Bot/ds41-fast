@@ -398,7 +398,7 @@ inline void add_checked_path(ds41_engine_t* engine, uint64_t id, const ActiveReq
     if (!r.checks_tokens() || r.faulted()) return;
     auto& p    = (r.filter.on() ? dsc.filter_paths : dsc.grammar_paths).emplace_back();
     p.request  = id;
-    p.grammar  = &r.grammar;
+    p.grammar  = r.grammar.at(r.generated);
     p.filter   = &r.filter;
     p.rows     = rows;
     p.drafts   = drafts;
@@ -430,16 +430,12 @@ inline bool advance_req_grammar_locked(
 ) {
     out_complete = false;
     if (!r.grammar.active()) return true;
-    const int32_t rc = r.grammar.advance_committed(&tok, 1u);
+    const int32_t rc = r.grammar.commit(tok);
     if (rc == ds41::grammar::kAdvanceContinue) {
         return true;
     }
     if (rc == ds41::grammar::kAdvanceComplete) {
         out_complete = true;
-        return true;
-    }
-    if (rc == ds41::grammar::kAdvanceFree) {
-        r.grammar.reset();
         return true;
     }
     r.fault = ds41::numeric_guard::Fault::kGrammar;
@@ -6480,9 +6476,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         }
                     }
                 }
-                if (!packet && !r.checks_tokens()) { // hooks with free first tokens: stop where the next one needs a mask
+                if (!packet) { // hooks with free first tokens: stop where the next one needs a mask
                     ds41::grammar::AcceptedStep step{step_emit_n, accepted_primary, took_sibling, hit_fork_idx, cut_hit, end_hit};
-                    step.cut(r.grammar.room(r.generated));
+                    step.cut(r.grammar.room(r.generated, step_emit_toks, step_emit_n));
                     step_emit_n      = step.tokens;
                     accepted_primary = step.drafts;
                     took_sibling     = step.sibling;
@@ -6568,7 +6564,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 // step's tokens stay internal (they only keep the KV bookkeeping consistent) and the
                 // request ends in the next step.
                 const bool grammar_inc_check =
-                    r.grammar.active() && r.checks_tokens() && !used_bv && !used_fork_exact_fp64 && !packet;
+                    r.grammar.checks(r.generated) && !used_bv && !used_fork_exact_fp64 && !packet;
                 auto compute_eff_end = [&]() -> int {
                     if (packet) return packet->emitted;
                     int end_n = 0;

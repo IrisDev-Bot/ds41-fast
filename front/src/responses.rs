@@ -578,8 +578,9 @@ impl Conversation<'_> {
                     let input = str_field(item, "input").ok_or_else(|| invalid(&format!("{path}.input"), "Expected a string"))?;
                     vec![ToolParam { name: "input".to_string(), is_string: true, value: input.to_string() }]
                 } else {
-                    function_params(str_field(item, "arguments"))
-                        .ok_or_else(|| invalid(&format!("{path}.arguments"), "Expected a string holding a JSON object"))?
+                    let params = function_params(str_field(item, "arguments"));
+                    crate::limits::check_values().map_err(|e| invalid(&format!("{path}.arguments"), &e))?;
+                    params.ok_or_else(|| invalid(&format!("{path}.arguments"), "Expected a string holding a JSON object"))?
                 };
                 let id = str_field(item, "call_id").unwrap_or("").to_string();
                 let turn = self.turn();
@@ -1347,7 +1348,7 @@ fn create<B: EngineBackend>(
         }
         None => None,
     };
-    let grammar = Constraint::new(schema, &budget, &params, backend.grammar_enabled())
+    let grammar = Constraint::new(schema, &budget, &params, backend.budget_enabled())
         .map_err(|e| unsupported(crate::think_budget::FIELD, e))?;
     let mut envelope = Envelope::new(&request, &params, budget)?;
     let mut out = Output::new(&request)?;
@@ -1361,6 +1362,9 @@ fn create<B: EngineBackend>(
         items = Vec::new();
         history = History::default();
     }
+    // Half as much more: small strings take more than their size.
+    let input = items.capacity() * size_of::<JsonVal>() + items.iter().map(heap_bytes).sum::<usize>();
+    crate::waitlist::also_holds(input + input / 2 + envelope.kept_bytes(&out.custom_tools));
     // Held until the end: the last event has the envelope, too.
     let _kept_envelope = kept_fields.resize_kept(above_free_part(envelope.kept_bytes(&out.custom_tools)))
         .map_err(|e| error("503 Service Unavailable", "server_error", None, None, &e))?;

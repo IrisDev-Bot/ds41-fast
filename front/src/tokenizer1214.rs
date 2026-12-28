@@ -1650,9 +1650,6 @@ impl BpeTokenizer1214 {
         texts
     }
 
-    /// Lazily build and cache the byte-level vocabulary trie for constrained JSON-schema decoding.
-    /// Excludes all special tokens (BOS/EOS/DSML/think/image/grounding) from regular byte matches
-    /// and passes the EOS token ID separately so documents terminate cleanly.
     /// The bytes of the tokens that begin or end inside a character.
     pub fn char_parts(&self) -> Arc<HashMap<i32, Vec<u8>>> {
         Arc::clone(self.char_parts.get_or_init(|| {
@@ -1661,6 +1658,9 @@ impl BpeTokenizer1214 {
         }))
     }
 
+    /// Lazily build and cache the byte-level vocabulary trie for constrained JSON-schema decoding.
+    /// Excludes all special tokens (BOS/EOS/DSML/think/image/grounding) from regular byte matches
+    /// and passes the EOS token ID separately so documents terminate cleanly.
     pub fn grammar_vocab(&self) -> Arc<crate::json_schema::VocabTrie> {
         Arc::clone(self.grammar_vocab.get_or_init(|| {
             let mut entries: Vec<(u32, Vec<u8>)> = Vec::with_capacity(self.vocab.len());

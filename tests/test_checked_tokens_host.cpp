@@ -457,7 +457,7 @@ void test_redraw_witness() {
 
 void test_steps(int rounds) {
     std::mt19937_64 rng(20261226u);
-    long tokens = 0, faults = 0, plain_steps = 0, filtered_rows = 0, changed = 0, first_tokens = 0, went_on = 0, failed_steps = 0, ring_faults = 0, apart_rows = 0, draw_faults = 0, short_rows = 0;
+    long tokens = 0, faults = 0, plain_steps = 0, filtered_rows = 0, changed = 0, first_tokens = 0, went_on = 0, failed_steps = 0, ring_faults = 0, apart_rows = 0, draw_faults = 0, short_rows = 0, begin_later = 0;
     Counts seen;
     int worker_faults = 0;
     for (int round = 0; round < rounds; ++round) {
@@ -580,6 +580,11 @@ void test_steps(int rounds) {
                 lane.reference = std::make_unique<Grammar>(g);
                 const ds41_grammar_hooks_t hooks{new Grammar(g), &Grammar::build, &Grammar::advance, &Grammar::destroy};
                 REQUIRE(r.grammar.install(&hooks));
+            } else if (!plain && rng() % 3u == 0u) { // hooks that begin later: a filter alone must not ask them for masks
+                const ds41_grammar_hooks_t hooks{nullptr, [](void*, const int32_t*, size_t, uint32_t, uint32_t*, uint8_t*) -> int32_t { REQUIRE(false); return -1; },
+                                                 [](void*, const int32_t*, size_t) -> int32_t { return 0; }, nullptr};
+                REQUIRE(r.grammar.install(&hooks, static_cast<uint32_t>(r.generated) + 1u));
+                ++begin_later;
             }
             // Drafts: mostly what comes out in the end, sometimes what the pass draws, sometimes anything.
             const int k = first ? 0 : static_cast<int>(rng() % 7u);
@@ -672,7 +677,7 @@ void test_steps(int rounds) {
             auto& r = engine.reqs.at(lane.id);
             const Expected want = one_at_a_time(r, lane.reference.get(), lane.seq, text, lane.drafts);
             std::vector<int32_t> got;
-            const bool filtered = r.filter.on(), inc_check = r.grammar.active();
+            const bool filtered = r.filter.on(), inc_check = r.grammar.checks(r.generated);
             // As in the step: with a schema a row is looked at when its token goes out, else all of them come first, and with a
             // fault none goes out.
             for (size_t j = 0; !inc_check && !r.faulted(); ++j) {
@@ -712,7 +717,7 @@ void test_steps(int rounds) {
     std::printf("[PASS] %ld steps without a filter or schema: 0 commands, 0 launches, 0 copies, 0 bytes sent (all other steps, payloads of the model without headers: %ld commands with %ld rows, "
                 "%ld launches, %ld copies, %ld bytes)\n", plain_steps, seen.commands, seen.command_rows, seen.launches, seen.copies, seen.wire_bytes);
     REQUIRE(worker_faults > 0);
-    REQUIRE(seen.most_rows == ds41::grammar::kMaxMaskedRows && plain_steps > rounds / 10 && changed > rounds / 10 && went_on > 50 && faults > 50 && failed_steps > 5 && ring_faults > 5 && apart_rows > 50 && draw_faults > 20 && short_rows > rounds / 4);
+    REQUIRE(seen.most_rows == ds41::grammar::kMaxMaskedRows && plain_steps > rounds / 10 && changed > rounds / 10 && went_on > 50 && faults > 50 && failed_steps > 5 && ring_faults > 5 && apart_rows > 50 && draw_faults > 20 && short_rows > rounds / 4 && begin_later > rounds / 2);
 }
 
 // Where the ranks meet. An exchange takes place only if all of them come with the same kind and number.

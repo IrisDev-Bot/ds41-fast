@@ -703,13 +703,13 @@ struct JsonParser<'a> {
     s: &'a str,
     b: &'a [u8],
     pos: usize,
-    /// So many values may still come (`limits::json_values`).
+    /// `limits::values_left`
     left: usize,
 }
 
 impl<'a> JsonParser<'a> {
     fn new(s: &'a str) -> Self {
-        Self { s, b: s.as_bytes(), pos: 0, left: limits::json_values(s.len()) }
+        Self { s, b: s.as_bytes(), pos: 0, left: limits::values_left() }
     }
     fn skip_ws(&mut self) {
         while self.pos < self.b.len() && matches!(self.b[self.pos], b' ' | b'\n' | b'\r' | b'\t') {
@@ -720,7 +720,10 @@ impl<'a> JsonParser<'a> {
         if depth > 64 {
             return Err("JSON nesting depth exceeded".to_string());
         }
-        self.left = self.left.checked_sub(1).ok_or_else(limits::too_many_values)?;
+        self.left = self.left.saturating_sub(1);
+        if self.left == 0 {
+            return Err(limits::too_many_values());
+        }
         self.skip_ws();
         let ch = *self.b.get(self.pos).ok_or_else(|| "unexpected EOF in JSON".to_string())?;
         match ch {
@@ -929,7 +932,9 @@ impl<'a> JsonParser<'a> {
 
 fn parse_json(body: &str) -> Result<JsonVal, String> {
     let mut p = JsonParser::new(body);
-    let value = p.parse_val(0)?;
+    let value = p.parse_val(0);
+    limits::set_values_left(p.left);
+    let value = value?;
     p.skip_ws();
     if p.pos != p.b.len() {
         return Err("trailing data after JSON value".to_string());
@@ -1190,6 +1195,7 @@ fn parse_assistant_tool_calls(msg_obj: &JsonVal) -> Result<(Vec<dsml_parser::Too
             name: qualified_tool_name(name, namespace)?,
             params: tool_arguments_to_params(func.get("arguments").or_else(|| func.get("input"))),
         });
+        limits::check_values()?;
         let id = tc.get("id").and_then(JsonVal::as_str).filter(|s| !s.is_empty())
             .or_else(|| func.get("id").and_then(JsonVal::as_str));
         ids.push(id.unwrap_or("").to_string());
@@ -2067,8 +2073,8 @@ fn engine_submit_with_grammar(
     if rc != ffi::DS41_OK {
         return (rc, None, None);
     }
-    if let Some((hooks, first_checked)) = grammar.and_then(|g| g.hooks(params.max_tokens)) {
-        let grc = engine.set_request_grammar(params.request_id, Some(hooks), first_checked);
+    if let Some((hooks, free)) = grammar.and_then(|g| g.hooks(params.max_tokens)) {
+        let grc = engine.set_request_grammar(params.request_id, hooks, free);
         if grc != ffi::DS41_OK {
             let cancel_rc = engine.cancel(params.request_id);
             let out_rc = if cancel_rc == ffi::DS41_ERR_INTERNAL {
@@ -2530,6 +2536,7 @@ struct EngineDriver {
     // DS41_VISION_ASYNC=1: images are encoded by jobs between steps, never inside a submit.
     vision_async: bool,
     grammar_enabled: bool,
+    budget_enabled: bool,
     token_filters: bool,
     max_slots: u32,
     kv_pool_tokens: u32,
@@ -2582,6 +2589,7 @@ impl EngineDriver {
         let vision_enabled = (info.capabilities & ffi::DS41_CAP_VISION_PACK_1214) != 0;
         let vision_async = engine.supports_vision_async();
         let grammar_enabled = engine.supports_grammar_mask();
+        let budget_enabled = engine.supports_free_tokens();
         let token_filters = engine.supports_token_filters();
         let initial_metrics = engine.metrics();
         let inbox = Arc::new(DriverQueue::default());
@@ -2623,6 +2631,7 @@ impl EngineDriver {
             vision_enabled,
             vision_async,
             grammar_enabled,
+            budget_enabled,
             token_filters,
             max_slots: info.max_slots,
             kv_pool_tokens: info.kv_pool_tokens,
@@ -2750,6 +2759,7 @@ impl EngineDriver {
         disconnected: &dyn Fn() -> bool,
         may_wait: bool,
     ) -> Result<(Receiver<StepResult>, Option<ffi::Ds41PrefixInfo>, pace::Pacer), GenerationError> {
+        limits::release_large();
         let now = Instant::now();
         let arrived = may_wait.then_some(now);
         let deadline = now + timeout;
@@ -2966,6 +2976,7 @@ impl EngineDriver {
         timeout: Duration,
         disconnected: &dyn Fn() -> bool,
     ) -> PromptLogprobsResult {
+        limits::release_large();
         let submitted_at = Instant::now();
         let prompt_len = prompt_ids.len() as u64;
         let record_err = |err: GenerationError| -> PromptLogprobsResult {
@@ -4069,6 +4080,9 @@ trait EngineBackend {
     fn grammar_enabled(&self) -> bool {
         false
     }
+    fn budget_enabled(&self) -> bool {
+        false
+    }
     fn token_filters(&self) -> bool {
         false
     }
@@ -4232,6 +4246,10 @@ impl EngineBackend for EngineDriver {
 
     fn grammar_enabled(&self) -> bool {
         self.grammar_enabled
+    }
+
+    fn budget_enabled(&self) -> bool {
+        self.budget_enabled
     }
 
     fn token_filters(&self) -> bool {
@@ -4425,6 +4443,10 @@ impl EngineBackend for ffi::LoadedEngine {
 
     fn grammar_enabled(&self) -> bool {
         self.supports_grammar_mask()
+    }
+
+    fn budget_enabled(&self) -> bool {
+        self.supports_free_tokens()
     }
 
     fn token_filters(&self) -> bool {
@@ -5712,7 +5734,8 @@ fn submit_chat_cancellable<'a, B: EngineBackend>(
     prompt_ids: Vec<i32>,
     images: Vec<vision::PreparedImage>,
     opts: ffi::Ds41SubmitOpts,
-    grammar: Option<think_budget::Constraint>,
+    schema: Option<Arc<json_schema::SchemaMask>>,
+    budget: &Option<think_budget::Budget>,
     timeout: Duration,
     disconnected: &dyn Fn() -> bool,
 ) -> Result<StepRecv<'a>, Option<String>> {
@@ -5739,6 +5762,9 @@ fn submit_chat_cancellable<'a, B: EngineBackend>(
     } else if (params.max_tokens as usize) > remaining {
         params.max_tokens = remaining.min(MAX_TOKENS_CAP as usize) as i32;
     }
+    // Only now: a budget that `max_tokens` does not reach needs nothing from the engine.
+    let grammar = think_budget::Constraint::new(schema, budget, params, backend.budget_enabled())
+        .map_err(|err| Some(sampling_error(think_budget::FIELD, err, "unsupported_parameter")))?;
     drop(root); // it holds the images as base64, and the request may wait for minutes
     backend
         .submit_request_full_cancellable(params, prompt_ids, images, opts, grammar, timeout, disconnected)
@@ -5773,6 +5799,7 @@ fn submit_chat<'a, B: EngineBackend>(
         images,
         opts,
         None,
+        &None,
         generation_timeout(false),
         &|| false,
     )
@@ -5810,18 +5837,14 @@ fn handle_parsed_chat<B: EngineBackend>(
             Ok(chat) => chat,
             Err(response) => return response,
         };
-    let grammar = match build_grammar_mask(
+    let schema = match build_grammar_mask(
         compiled_schema,
         tokenizer,
         params.thinking_mode,
         backend.grammar_enabled(),
         "response_format",
-    )
-    .and_then(|schema| {
-        think_budget::Constraint::new(schema, &budget, &params, backend.grammar_enabled())
-            .map_err(|err| sampling_error(think_budget::FIELD, err, "unsupported_parameter"))
-    }) {
-        Ok(g) => g,
+    ) {
+        Ok(s) => s,
         Err(response) => return response,
     };
 
@@ -5854,7 +5877,8 @@ fn handle_parsed_chat<B: EngineBackend>(
         prompt_ids,
         images,
         opts,
-        grammar,
+        schema,
+        &budget,
         generation_timeout(stream),
         disconnected,
     ) {
@@ -6071,7 +6095,7 @@ fn handle_parsed_anthropic_messages<B: EngineBackend>(
         params.max_tokens = remaining.min(MAX_TOKENS_CAP as usize) as i32;
     }
     params.thinking_mode = u8::from(thinking_on);
-    let limit = match think_budget::Constraint::new(None, &budget, &params, backend.grammar_enabled()) {
+    let limit = match think_budget::Constraint::new(None, &budget, &params, backend.budget_enabled()) {
         Ok(l) => l,
         Err(err) => return anthropic_invalid_error(&format!("{}: {err}", think_budget::FIELD)),
     };
@@ -6481,18 +6505,14 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
                 return;
             }
         };
-    let grammar = match build_grammar_mask(
+    let schema = match build_grammar_mask(
         compiled_schema,
         tokenizer,
         params.thinking_mode,
         backend.grammar_enabled(),
         "response_format",
-    )
-    .and_then(|schema| {
-        think_budget::Constraint::new(schema, &budget, &params, backend.grammar_enabled())
-            .map_err(|err| sampling_error(think_budget::FIELD, err, "unsupported_parameter"))
-    }) {
-        Ok(g) => g,
+    ) {
+        Ok(s) => s,
         Err(response) => {
             let _ = tcp.write_all(response.as_bytes());
             return;
@@ -6531,7 +6551,8 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
         prompt_ids,
         images,
         opts,
-        grammar,
+        schema,
+        &budget,
         generation_timeout(true),
         disconnected,
     ) {
@@ -6894,7 +6915,7 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
         params.max_tokens = remaining.min(MAX_TOKENS_CAP as usize) as i32;
     }
     params.thinking_mode = u8::from(thinking_on);
-    let limit = match think_budget::Constraint::new(None, &budget, &params, backend.grammar_enabled()) {
+    let limit = match think_budget::Constraint::new(None, &budget, &params, backend.budget_enabled()) {
         Ok(l) => l,
         Err(err) => {
             let _ = tcp.write_all(anthropic_invalid_error(&format!("{}: {err}", think_budget::FIELD)).as_bytes());
@@ -8157,12 +8178,9 @@ fn serve_parsed_openai_completions_live<B: EngineBackend>(
     let _ = write_sse_frame(tcp, &tail);
 }
 
-/// The values in the body of a request. The request itself goes, and with it the place for a large one.
+/// The values in the body of a request. The request itself goes. The place for a large one stays: its tool calls have JSON, too.
 fn parse_body(req: String) -> Result<JsonVal, String> {
-    let parsed = parse_json(req.split_once("\r\n\r\n").map_or("", |(_, b)| b));
-    drop(req);
-    limits::release_large();
-    parsed
+    parse_json(req.split_once("\r\n\r\n").map_or("", |(_, b)| b))
 }
 
 fn serve_owned_http_request(
@@ -10822,6 +10840,27 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         }
     }
 
+    /// This engine has no budgets. A request may still name one that the context ends before.
+    #[test]
+    fn a_thinking_budget_behind_the_end_of_the_context_needs_no_engine() {
+        for path in ["/v1/chat/completions", "/v1/messages"] {
+            for stream in [false, true] {
+                for (budget, fine) in [(4095, true), (100_000, true), (3000, false), (0, false)] {
+                    let b = NarrowBackend { served: true, seen: Mutex::default() };
+                    let body = format!(r#"{{"messages":[{{"role":"user","content":"Hi"}}],"max_tokens":200000,"stream":{stream},
+                        "thinking":{{"type":"enabled","budget_tokens":1024}},"thinking_token_budget":{budget}}}"#);
+                    let (tok, req, mut out) = (default_fallback_tokenizer(), http_post(path, &body), Vec::new());
+                    let live = stream && (try_serve_openai_chat_live(&b, tok, &req, &mut out, &|| false)
+                        || try_serve_anthropic_messages_live(&b, tok, &req, &mut out, &|| false));
+                    let text = if live { String::from_utf8(out).unwrap() } else { handle_http_with_backend(&b, tok, false, &req, &|| false) };
+                    assert_eq!(text.starts_with("HTTP/1.1 200 OK"), fine, "{path} {stream} {budget}: {text}");
+                    assert_eq!(b.seen.lock().unwrap().len(), usize::from(fine));
+                    assert!(fine || text.contains("thinking_token_budget"), "{text}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn top_p_top_k_and_min_p_reach_the_engine_or_are_refused_by_name() {
         let tok = default_fallback_tokenizer();
@@ -11992,6 +12031,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
 
     #[test]
     fn one_request_above_the_default_size_at_a_time() {
+        let _alone = limits::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         const MIB: usize = 1 << 20;
         let read = |head: &str, body: &[u8]| {
             let head = format!("POST /tokenize HTTP/1.1\r\nHost: 127.0.0.1\r\n{head}\r\n\r\n");
@@ -12010,6 +12050,9 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             assert_eq!(elsewhere("Transfer-Encoding: chunked", &chunked), Err(HttpReadError::Overloaded));
             assert!(elsewhere("Content-Length: 1048576", &large[..MIB]).is_ok());
             assert!(parse_body(req).is_err());
+            // Its tool calls are not parsed yet.
+            assert_eq!(elsewhere(&length, &large), Err(HttpReadError::Overloaded));
+            limits::release_large();
             assert!(elsewhere(&length, &large).is_ok(), "the end of a thread gives the place back, too");
         }
         assert_eq!(read("Content-Length: 60000000", b""), Err(HttpReadError::PayloadTooLarge));
@@ -12018,10 +12061,25 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             let list = |bytes: usize| parse_json(&format!("[{}\"{}\"]", value.repeat(limits::MAX_VALUES), "x".repeat(bytes)));
             let small = MIB; // and at most 9 MB of values
             assert!(list(small).is_ok(), "{value}");
+            assert!(limits::reserve_large(33 * MIB));
             assert!(list(33 * MIB).err().unwrap().contains("more than 500000 values"), "{value}");
+            assert!(limits::check_values().is_err());
+            limits::release_large();
         }
+        assert!(limits::reserve_large(33 * MIB));
         let two = format!("\"{}\",", "x,:[{".repeat(4 * MIB));
         assert!(parse_json(&format!("[{}{two}{two}0]", "0,".repeat(limits::MAX_VALUES - 4))).is_ok(), "what is in a text does not count");
+        assert!(limits::check_values().is_ok() && parse_json("0").is_err(), "that was the last one");
+        limits::release_large();
+        // All tool calls of a request count together. A smaller request may have as many as it likes.
+        let call = |n: usize| format!(r#"{{"function":{{"name":"f","arguments":"{{\"a\":[{}0]}}"}}}}"#, "0,".repeat(n));
+        let calls = |n| parse_json(&format!(r#"{{"tool_calls":[{},{}]}}"#, call(n), call(n))).unwrap();
+        for (n, fine) in [(200_000, true), (300_000, false)] {
+            assert_eq!(parse_assistant_tool_calls(&calls(n)).unwrap().0.len(), 2);
+            assert!(limits::reserve_large(33 * MIB));
+            assert_eq!(parse_assistant_tool_calls(&calls(n)).err().is_none_or(|e| !e.contains("more than 500000 values")), fine);
+            limits::release_large();
+        }
         assert!(!limits::reserve_large(600 * MIB), "no RAM for two copies");
         assert!(limits::reserve_large(500 * MIB));
         limits::release_large();
@@ -18082,35 +18140,39 @@ sys.stdout.buffer.write(out.tobytes())
         assert_eq!(engine.metrics().active_slots, 0);
     }
 
-    /// The mock drafts what it would draw without a budget, so every draft up to the budget is right and the next one is wrong.
+    /// The mock drafts what it will draw without a budget, so the drafts are right up to the budget and then wrong, or it draws
+    /// them apart from the target, which refuses some of them. What only a Spark can show: the verifiers that take the seeded
+    /// token from the draft (DS41_SPEC_VERIFY_MODE=token, block), and what a refused draft leaves in the KV cache.
     #[test]
     fn thinking_token_budget_cuts_drafts_that_go_on() {
         let engine = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 4).unwrap());
         let driver = EngineDriver::new(Arc::clone(&engine));
-        for sampling in ["", r#","temperature":1,"seed":7"#] {
-            engine.mock_drafts(0);
+        for sampling in ["", r#","temperature":1,"seed":7"#, r#","temperature":1,"seed":7,"top_p":0.99"#] {
+            engine.mock_drafts(0, false);
             let (free, ..) = think_and_answer(&driver, "chat", true, sampling);
             assert_eq!(free.chars().count(), 40, "a character for each token: {free:?}");
             let mut more = 0;
-            for drafts in [1, 3, 7] {
-                engine.mock_drafts(drafts);
+            for (drafts, own_draw) in [(1, false), (3, false), (7, false), (3, true), (7, true)] {
+                engine.mock_drafts(drafts, own_draw);
                 for api in ["chat", "messages", "responses"] {
                     if api == "chat" || sampling.is_empty() {
                         assert_eq!(think_and_answer(&driver, api, true, sampling).0, free, "{api} {drafts}");
                     }
                 }
-                for budget in 0..39 {
+                for budget in 0..38 {
                     let (thinking, answer, raw) =
                         think_and_answer(&driver, "chat", true, &format!(r#"{sampling},"thinking_token_budget":{budget}"#));
-                    let used = thinking.chars().count();
-                    more += used - budget;
-                    // At temperature 1 some tokens are the first byte of a character that never comes.
-                    assert!((budget..budget + 4).contains(&used) && free.starts_with(&thinking), "{drafts} {budget}: {raw}");
-                    assert!(answer.chars().eq(free.chars().skip(used + 1)), "{drafts} {budget}: {raw}");
+                    // At temperature 1 some tokens are the first byte of a character that never comes. The budget lets it be finished.
+                    let same = thinking.chars().zip(free.chars()).take_while(|(a, b)| a == b).count();
+                    assert!(same >= budget || (same + 1 == budget && thinking.chars().count() == budget), "{drafts} {budget}: {raw}");
+                    more += usize::from(same < budget);
+                    let left = answer.chars().count();
+                    assert!((36..40).contains(&(budget + left)), "{drafts} {budget}: {raw}");
+                    assert!(answer.chars().eq(free.chars().skip(40 - left)), "{drafts} {budget}: {raw}");
                     assert!(raw.contains("\"thinking_budget_reached\":true"), "{raw}");
                 }
             }
-            assert_eq!(more > 0, !sampling.is_empty(), "{more} {free:?}");
+            assert_eq!(more > 0, sampling.contains("top_p"), "{more} {free:?}"); // else the mock takes `</think>` as soon as it may
         }
     }
 

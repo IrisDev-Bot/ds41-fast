@@ -15,7 +15,7 @@
 #include <utility>
 #include <vector>
 
-extern "C" ds41_status_t ds41_mock_drafts(ds41_engine_t* engine, uint32_t drafts); // src/mock_engine.cpp
+extern "C" ds41_status_t ds41_mock_drafts(ds41_engine_t* engine, uint32_t drafts, uint32_t own_draw); // src/mock_engine.cpp
 
 namespace {
 
@@ -681,7 +681,7 @@ struct EndAfter {
             [](void* ctx, const int32_t* tokens, size_t n) -> int32_t {
                 auto& s = *static_cast<EndAfter*>(ctx);
                 s.seen.insert(s.seen.end(), tokens, tokens + n);
-                return s.seen.back() == kEnd ? ds41::grammar::kAdvanceFree : ds41::grammar::kAdvanceContinue;
+                return ds41::grammar::kAdvanceContinue;
             },
             [](void* ctx) { ++*static_cast<EndAfter*>(ctx)->gone; }};
     }
@@ -710,18 +710,34 @@ void test_step_cut_before_a_mask() {
     assert(!g.checks(0) && g.room(0) == std::numeric_limits<int32_t>::max());
     assert(g.install(&h, 5u));
     assert(!g.checks(0) && !g.checks(4) && g.checks(5) && g.room(0) == 5 && g.room(4) == 1);
-    assert(g.room(5) == std::numeric_limits<int32_t>::max()); // the masks take over
+    constexpr int32_t kAll = std::numeric_limits<int32_t>::max();
+    assert(g.room(5) == kAll); // the masks take over
+    assert(!g.at(4) && g.at(5) == &g);
+    const int32_t kEnd = EndAfter::kEnd;
+    const int32_t early[6] = {1, 2, kEnd, 4, 5, 6}, late[6] = {1, 2, 3, kEnd, 5, 6};
+    assert(g.room(2, early, 6) == 3); // these hooks have no last token
     ds41::grammar::GrammarController moved(std::move(g));
     assert(moved.room(3) == 2 && !g.checks(9));
     moved.reset();
     assert(gone == 1 && !moved.checks(9));
+    // With a last token among the ones that still need no mask there is nothing to cut.
+    assert(moved.install(&h, 5u, kEnd));
+    assert(moved.room(2) == 3 && moved.room(2, early, 6) == kAll && moved.room(2, early, 2) == 3 && moved.room(2, late, 6) == 3);
+    ds41::grammar::GrammarController again;
+    again = std::move(moved);
+    assert(again.commit(1) == ds41::grammar::kAdvanceContinue && again.active() && gone == 1);
+    assert(again.commit(kEnd) == ds41::grammar::kAdvanceContinue && !again.active() && gone == 2);
 }
 
 // On an engine that drafts: the free tokens are the ones of a request without hooks, no mask is asked for before they are used
 // up, and the hooks are gone behind the forced token. A request in the same batch does not change.
+// The drafts are right up to there, or (`own_draw`) drawn apart from the target, so that it refuses some. Not here, only on a
+// Spark: the verifiers that take the seeded token from the draft (DS41_SPEC_VERIFY_MODE=token, block), and what a refused draft
+// leaves in the KV cache.
 void test_free_first_tokens(ds41_engine_t* eng) {
-    const auto run = [&](float temperature, int32_t first, uint32_t drafts, int* masks) {
-        assert(ds41_mock_drafts(eng, drafts) == DS41_OK);
+    size_t steps[2] = {0, 0}; // with drafts of the target, with drafts of their own
+    const auto run = [&](float temperature, int32_t first, uint32_t drafts, uint32_t own_draw, int32_t last, int* masks) {
+        assert(ds41_mock_drafts(eng, drafts, own_draw) == DS41_OK);
         int gone = 0;
         EndAfter ctx{first, {}, 0, &gone};
         const int32_t prompt[2] = {0, 10};
@@ -736,7 +752,7 @@ void test_free_first_tokens(ds41_engine_t* eng) {
         }
         if (first >= 0) {
             const auto h = EndAfter::hooks(&ctx);
-            assert(ds41_engine_set_request_grammar_from(eng, 70, &h, static_cast<uint32_t>(first)) == DS41_OK);
+            assert(ds41_engine_set_request_grammar_from(eng, 70, &h, static_cast<uint32_t>(first), last) == DS41_OK);
         }
         std::vector<int32_t> got[2];
         for (int step = 0; step < 64; ++step) {
@@ -744,26 +760,33 @@ void test_free_first_tokens(ds41_engine_t* eng) {
             size_t n = 0;
             assert(ds41_engine_step(eng, out, 64, &n) == DS41_OK);
             for (size_t i = 0; i < n; ++i) got[out[i].request_id - 70].push_back(out[i].token_id);
-            assert(gone == (first >= 0 && static_cast<int32_t>(got[0].size()) > first ? 1 : 0));
+            steps[own_draw] += n > 0;
+            const bool ended = std::find(got[0].begin(), got[0].end(), last) != got[0].end();
+            assert(gone == (first >= 0 && (ended || got[0].size() == 24u) ? 1 : 0));
         }
-        assert(ds41_mock_drafts(eng, 0) == DS41_OK);
+        assert(ds41_mock_drafts(eng, 0, 0) == DS41_OK);
         if (masks) *masks = ctx.masks;
-        if (first >= 0) assert(static_cast<int32_t>(ctx.seen.size()) == first + 1);
         return std::pair{got[0], got[1]};
     };
-    for (float temperature : {0.0f, 1.0f}) {
-        const auto [free, neighbour] = run(temperature, -1, 0, nullptr);
-        assert(free.size() > 12u);
-        for (uint32_t drafts : {0u, 1u, 3u, 7u}) {
+    for (float temperature : {0.0f, 1.0f, 2.0f}) {
+        const auto [free, neighbour] = run(temperature, -1, 0, 0, -1, nullptr);
+        assert(free.size() == 24u);
+        for (uint32_t own_draw : {0u, 1u}) for (uint32_t drafts : {0u, 1u, 3u, 7u}) {
+            assert(run(temperature, -1, drafts, own_draw, -1, nullptr) == std::pair(free, neighbour));
             for (int32_t first = 0; first < 12; ++first) {
                 int masks = 0;
-                const auto [cut, same] = run(temperature, first, drafts, &masks);
+                const auto [cut, same] = run(temperature, first, drafts, own_draw, EndAfter::kEnd, &masks);
                 assert(same == neighbour && masks == 1 && cut[static_cast<size_t>(first)] == EndAfter::kEnd);
                 assert(std::equal(free.begin(), free.begin() + first, cut.begin()));
                 assert(std::equal(free.begin() + first + 1, free.end(), cut.begin() + first + 1, cut.end())); // drawn by position
+                // The request comes to the last token by itself: nothing changes, and no mask is asked for.
+                const auto at = std::find(free.begin(), free.end(), free[static_cast<size_t>(first)]) - free.begin();
+                assert(run(temperature, static_cast<int32_t>(at) + 1 + first % 3, drafts, own_draw, free[static_cast<size_t>(first)], &masks) == std::pair(free, neighbour));
+                assert(masks == 0);
             }
         }
     }
+    assert(steps[1] > steps[0]);
 }
 
 void test_mock_engine_c_api_grammar_lifecycle() {
@@ -894,7 +917,7 @@ void test_mock_engine_c_api_grammar_lifecycle() {
             return -2;
         };
         static auto pos_rc_adv = [](void*, const int32_t*, size_t) -> int32_t {
-            return 7;
+            return 2;
         };
         static auto throw_dest = [](void* ctx) {
             delete static_cast<int*>(ctx);

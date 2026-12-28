@@ -479,7 +479,7 @@ DS41_ENV=(... DS41_WAITLIST=64)   # in cluster.conf; only the first Spark uses i
 | :--- | :--- | :--- |
 | `DS41_WAITLIST` | `0` (off) | How many requests may wait. `64` is a good start. At most 128 up to 64 slots |
 | `DS41_WAITLIST_SECS` | `45` | Longest wait. Many proxies give up after 60&nbsp;s of silence |
-| `DS41_WAITLIST_MIB` | `128` | Memory for all that wait: the request as it came, its tokens and its pictures. 64 prompts of 262,144 tokens need about 128&nbsp;MiB |
+| `DS41_WAITLIST_MIB` | `128` | Memory for all that wait: the request as it came, its tokens, its pictures and, for `/v1/responses`, its input as it is kept for the store. 64 prompts of 262,144 tokens need about 128&nbsp;MiB |
 
 - First come, first served. When the list is full or the wait is over, the client gets the same 503 or 529 as without a list.
 - Only a missing slot makes a request wait. A wrong request, one that is longer than the context memory, a stopped engine or a server that is shutting down is answered at once. Too little memory gives the usual error when the turn comes.
@@ -514,8 +514,8 @@ One event can be a transient memory error. Repeated events point to a damaged pa
 `max_tokens` counts the thinking and the answer together, so long thinking can use it up before a tool call starts. `"thinking_token_budget": 6144` ends the thinking after 6,144 tokens at the latest. The model then goes on with the answer or the tool call. It works on `/v1/chat/completions`, `/v1/messages` and `/v1/responses`, also with streams, tools, stop words and a JSON schema.
 
 - **It counts inside `max_tokens`.** Leave room for the answer. A budget as large as `max_tokens` changes nothing. `0` starts the answer at once.
-- **Until the budget is used up the text is the same** as without one, also with a seed and a higher temperature. The one exception is a request with an enforced JSON schema and a `DS41_SPEC_VERIFY_MODE` other than the default `gumbel`: a schema alone already changes the seeded text there.
-- **Then only `</think>` is allowed,** in the middle of a sentence if need be, but not inside a character: up to three more tokens finish it. `reasoning_tokens` counts all of these tokens, `</think>` included.
+- **Until the budget is used up the text is the same** as without one, always at temperature 0, and with a seed and a higher temperature in the default verify mode. With `DS41_SPEC_VERIFY_MODE` set to `token`, `block` or `c1_block`, seeded text can differ near the cut, and a chat next to it can change its verify mode and with it its text.
+- **Then only `</think>` is allowed,** in the middle of a sentence if need be, but not inside a character: up to three more tokens finish it, and only that character can differ from the text without a budget. `reasoning_tokens` counts all of these tokens, `</think>` included.
 - **The answer says if it happened:** `"thinking_budget_reached": true` or `false`, only for requests with a budget. It is also true if the model ended its thinking by itself exactly there. It is next to `finish_reason`, next to `stop_reason`, or in the `ds41` object of `/v1/responses`. In a stream it comes in the last chunk with a choice, in `message_delta` or in the last event.
 - **The answer can be worse or missing.** The model did not plan to stop there, and it can still run into `max_tokens`.
 - **Speed:** as without a budget, up to the last few tokens before it and again behind `</think>`. Other chats are not slowed down. Not measured yet.

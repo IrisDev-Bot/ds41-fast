@@ -230,7 +230,8 @@ An old image needs this memory again only if it is neither in the prefix cache n
 One request with many new pictures, for example 43 of 1280×720, needs 462&nbsp;MiB for their pixels and gets a `400` with the defaults. The first Spark can take more:
 
 ```bash
-DS41_ENV=(... DS41_VISION_HOST_MIB=512 DS41_HTTP_BODY_MIB=64)   # in cluster.conf
+# cluster.conf, next to what DS41_ENV already has
+DS41_ENV=(DS41_VISION_HOST_MIB=512 DS41_HTTP_BODY_MIB=64)
 ```
 
 | Setting | Default | Range | What it limits |
@@ -240,8 +241,8 @@ DS41_ENV=(... DS41_VISION_HOST_MIB=512 DS41_HTTP_BODY_MIB=64)   # in cluster.con
 
 - A value outside the range stops the start and names the setting.
 - What goes above the defaults needs free RAM above `DS41_MIN_FREE_MIB`. After loading the model the server checks for it, counting a larger request twice and leaving 568&nbsp;MiB for the two pictures that can be decoded at the same time. If there is too little, or the free RAM is unknown, the defaults stay and the log says so; `ds41-serve limits:` shows what is used. On one Spark the experts fill the RAM, so expect that there.
-- One request above 32&nbsp;MiB is read at a time. The next one gets a `503` with `Retry-After`, also when RAM got short later.
-- **The room above 32&nbsp;MiB is for pictures.** A larger request may hold 32&nbsp;MiB of text and 500,000 JSON values; with more it gets a `400`. So reading one takes about 520&nbsp;MiB at most (measured with 128&nbsp;MiB of text, numbers, nested lists and pictures). Without that limit 128&nbsp;MiB of tiny lists would take 8&nbsp;GiB. Requests up to 32&nbsp;MiB are read as before.
+- One request above 32&nbsp;MiB is read and prepared at a time. The next one gets a `503` with `Retry-After`, also when RAM got short later. So one slow upload can keep the others out for up to 30&nbsp;seconds.
+- **The room above 32&nbsp;MiB is for pictures.** A larger request may hold 32&nbsp;MiB of text and 500,000 JSON values, the ones in the `arguments` of its tool calls included; with more it gets a `400`. So reading one takes about 520&nbsp;MiB at most (measured with 128&nbsp;MiB of text, numbers, nested lists, tool calls and pictures). Without that limit 128&nbsp;MiB of tiny lists would take 8&nbsp;GiB. Requests up to 32&nbsp;MiB are read as before.
 - A client that is still sending when it gets a `413` or `503` usually sees the answer, but not always: the server reads on for 5&nbsp;seconds, for up to 8 such clients at once.
 - The other limits stay: 128 images and 26,214 image tokens per request. All limits are the same for PNG, JPEG and WebP.
 

@@ -49,7 +49,7 @@ const SWEEP: Duration = Duration::from_millis(250);
 /// What the list has to know about the HTTP request behind a job.
 #[derive(Default)]
 pub struct Client {
-    /// Its size: the thread that waits still has parts of it, for example the stop strings.
+    /// Its size: the thread that waits still has parts of it, for example the stop strings. And `also_holds`.
     pub bytes: usize,
     /// To see whether the client is still there. Without it the request does not wait.
     pub socket: Option<TcpStream>,
@@ -83,6 +83,11 @@ pub fn client() -> Client {
         let c = c.borrow();
         Client { bytes: c.bytes, socket: c.socket.as_ref().and_then(|s| s.try_clone().ok()), waited: Arc::clone(&c.waited) }
     })
+}
+
+/// The request of this thread keeps `bytes` more, for example its input for the store.
+pub fn also_holds(bytes: usize) {
+    CLIENT.with(|c| c.borrow_mut().bytes += bytes);
 }
 
 /// The request of this thread keeps more in memory than the list can count.

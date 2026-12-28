@@ -30,7 +30,6 @@ namespace ds41::grammar {
 inline constexpr int32_t kAdvanceContinue = 0;
 inline constexpr int32_t kAdvanceComplete = 1;
 inline constexpr int32_t kAdvanceDeadEnd  = -1;
-inline constexpr int32_t kAdvanceFree     = 2; // all later tokens are free: the hooks go
 
 inline bool env_redraw_test() noexcept { const char* v = std::getenv("DS41_REDRAW_TEST"); return v && std::strcmp(v, "1") == 0; }
 inline constexpr TokenFilter kRedrawTestFilters[] = {{0.95f, 0, 0.0f}, {0.9f, 0, 0.0f}, {1.0f, 20, 0.0f}, {1.0f, 0, 0.05f}, {0.8f, 40, 0.01f}};
@@ -119,7 +118,8 @@ public:
     GrammarController(const GrammarController&) = delete;
     GrammarController& operator=(const GrammarController&) = delete;
 
-    GrammarController(GrammarController&& other) noexcept : hooks_(other.hooks_), first_checked_(other.first_checked_) {
+    GrammarController(GrammarController&& other) noexcept
+        : hooks_(other.hooks_), first_checked_(other.first_checked_), last_token_(other.last_token_) {
         other.hooks_ = ds41_grammar_hooks_t{};
     }
 
@@ -128,6 +128,7 @@ public:
             reset();
             hooks_ = other.hooks_;
             first_checked_ = other.first_checked_;
+            last_token_    = other.last_token_;
             other.hooks_ = ds41_grammar_hooks_t{};
         }
         return *this;
@@ -140,15 +141,26 @@ public:
     // Whether a step of a request that has `generated` tokens needs the masks.
     bool checks(int32_t generated) const noexcept { return active() && generated >= first_checked_; }
 
-    // How many tokens a step that does not check may still commit. The next one needs a mask.
-    int32_t room(int32_t generated) const noexcept {
-        return active() && generated < first_checked_ ? first_checked_ - generated : std::numeric_limits<int32_t>::max();
+    // This one if such a step needs the masks, else none.
+    const GrammarController* at(int32_t generated) const noexcept { return checks(generated) ? this : nullptr; }
+
+    // How many tokens a step that does not check may still commit. The next one needs a mask, except if `tokens`, the ones that
+    // the step has accepted, end the hooks before.
+    int32_t room(int32_t generated, const int32_t* tokens = nullptr, int32_t n = 0) const noexcept {
+        constexpr int32_t kAll = std::numeric_limits<int32_t>::max();
+        if (!active() || generated >= first_checked_) return kAll;
+        const int32_t left = first_checked_ - generated;
+        for (int32_t j = 0; last_token_ >= 0 && j < std::min(n, left); ++j) {
+            if (tokens[j] == last_token_) return kAll;
+        }
+        return left;
     }
 
     void reset() noexcept {
         const ds41_grammar_hooks_t old = hooks_;
         hooks_ = ds41_grammar_hooks_t{};
         first_checked_ = 0;
+        last_token_    = -1;
         if (old.destroy != nullptr) {
             try {
                 old.destroy(old.user_ctx);
@@ -160,8 +172,9 @@ public:
 
     // Takes ownership of `hooks`. Validates operational callbacks, requires `destroy != nullptr`
     // whenever `user_ctx != nullptr`, and rejects self-reinstallation of an already-owned context.
-    // The first `first_checked` tokens are free: the engine draws them as without hooks and only reports them.
-    bool install(const ds41_grammar_hooks_t* hooks, uint32_t first_checked = 0u) noexcept {
+    // The first `first_checked` tokens are free: the engine draws them as without hooks and only reports them. The hooks go
+    // once `last_token` is committed (-1: they stay).
+    bool install(const ds41_grammar_hooks_t* hooks, uint32_t first_checked = 0u, int32_t last_token = -1) noexcept {
         if (hooks == nullptr) {
             reset();
             return true;
@@ -178,6 +191,7 @@ public:
         reset();
         hooks_ = *hooks;
         first_checked_ = static_cast<int32_t>(std::min<uint32_t>(first_checked, std::numeric_limits<int32_t>::max()));
+        last_token_    = last_token;
         return true;
     }
 
@@ -204,16 +218,24 @@ public:
         if (!tokens) return kAdvanceDeadEnd;
         try {
             const int32_t rc = hooks_.advance_committed(hooks_.user_ctx, tokens, num_tokens);
-            // Accept ONLY continue (0), complete (1) and free (2); any other code fails closed!
-            return (rc == kAdvanceContinue || rc == kAdvanceComplete || rc == kAdvanceFree) ? rc : kAdvanceDeadEnd;
+            // Accept ONLY continue (0) and complete (1); any other code fails closed!
+            return (rc == kAdvanceContinue || rc == kAdvanceComplete) ? rc : kAdvanceDeadEnd;
         } catch (...) {
             return kAdvanceDeadEnd;
         }
     }
 
+    // The same for one token of a request. Behind the last token of the hooks they are gone.
+    int32_t commit(int32_t token) noexcept {
+        const int32_t rc = advance_committed(&token, 1u);
+        if (rc == kAdvanceContinue && last_token_ >= 0 && token == last_token_) reset();
+        return rc;
+    }
+
 private:
     ds41_grammar_hooks_t hooks_{};
     int32_t first_checked_ = 0;
+    int32_t last_token_    = -1;
 };
 
 // What a step without masks has accepted, cut to `room` tokens. If the last one left is a draft, the step ends as if the target
@@ -263,7 +285,7 @@ constexpr size_t masked_rows_bytes(uint32_t rows, uint32_t words) noexcept {
 template <typename Sample>
 struct SampledPath {
     uint64_t                 request  = 0;
-    const GrammarController* grammar  = nullptr;
+    const GrammarController* grammar  = nullptr; // with a filter also none
     const TokenFilter*       filter   = nullptr; // only for FilteredRedraw
     Sample*                  rows     = nullptr;
     const int32_t*           drafts   = nullptr; // num_rows - 1
@@ -458,8 +480,9 @@ private:
             return;
         }
         active.assign(n, 0u);
-        path_masks.resize(path.grammar->active() ? n * words : 0u);
-        if (path.grammar->active() &&
+        const bool masked = path.grammar && path.grammar->active();
+        path_masks.resize(masked ? n * words : 0u);
+        if (masked &&
             !path.grammar->build_verify_masks(tokens.data(), n - 1u, words, path_masks.data(), active.data())) {
             path.failed = true;
             return;
