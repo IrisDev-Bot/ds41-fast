@@ -27,8 +27,6 @@
 
 **New switch, off by default**
 
-- **`DS41_COPY_BEHIND_CUT=0`:** with two chats, no word-for-word copy goes on behind a draft that the engine has shortened to save time. Calculated from recorded answers: +0.1 to +0.2% on mixed texts, about +2% on tables and JSON with a temperature. Not measured on Sparks yet.
-
 ## v0.20.3 — 2026-12-28
 
 All 30 answers matched those of v0.20.2 on one, two and four Sparks. Clients that send `reasoning_effort` in `chat_template_kwargs` can get other answers now (see Fixed). Unless a line says otherwise, speed is one chat over 30 prompts, with the GPU clock capped at 2,200&nbsp;MHz.

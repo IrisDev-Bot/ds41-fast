@@ -401,7 +401,6 @@ std::vector<Row> table() {
                       Config::from_env(3).max_k == k && Config::from_env(4).max_k == k); }},
         {"DS41_EDIT_COPY_CHATS", "0", kOptIn, [] { return n(ds41::edit_copy::Config::from_env(4).max_chats); }},
         {"DS41_COPY_DRAFT_CHATS", "0", kOptIn, {}, "src/engine/09_engine_state.cuh", "int copy_draft_max_chats = 0;"},
-        {"DS41_COPY_BEHIND_CUT", "1", kOn, {}, "src/engine/09_engine_state.cuh", "bool copy_behind_cut = true;"},
         {"DS41_C1_PLD_MAX_K", "8", kValue, [] {
              using ds41::c1::C1AdaptConfig; // at two nodes only; one, three and four keep the depth of the drafter
              return C1AdaptConfig::from_env(1).pld_max_k == 0 && C1AdaptConfig::from_env(3).pld_max_k == 0 &&

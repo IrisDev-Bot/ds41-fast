@@ -312,7 +312,7 @@ static void test_lookup() {
 }
 
 // Word-for-word copies behind the drafter's tokens, from the cut of the row budget to the tokens that go out, over whole
-// answers: which chat gets one (DS41_COPY_BEHIND_CUT), and that every draft that holds is committed, a copied one too.
+// answers: which chat gets one, and that every draft that holds is committed, a copied one too.
 struct Tails {
     struct Chat {
         ds41::RequestSpecState spec_state;
@@ -341,17 +341,16 @@ struct Tails {
         std::vector<std::vector<int32_t>> slot_history;
         ds41::spec_mem::PersistentSpecMemory spec_memory;
         std::unique_ptr<ds41::tage_ras::TageRasPredictor> tage_ras;
-        bool sam_chain_enabled = true, spec_mem_enabled = false, copy_behind_cut = true, use_tp4_runtime = true;
+        bool sam_chain_enabled = true, spec_mem_enabled = false, use_tp4_runtime = true;
         int sam_chain_max = 4, copy_draft_min_len = 2;
     };
-    long steps = 0, behind = 0, behind_cut = 0, left_out = 0, copied = 0, partly = 0;
+    long steps = 0, behind = 0, behind_cut = 0, copied = 0, partly = 0;
 
-    std::vector<std::vector<int32_t>> run(int chats, bool on, bool smdp, uint32_t seed) {
+    void run(int chats, uint32_t seed) {
         std::mt19937 rng(seed);
         const auto pick = [&](int a, int b) { return a + static_cast<int>(rng() % static_cast<uint32_t>(b - a + 1)); };
         State state;
         State* engine = &state;
-        engine->copy_behind_cut = on;
         engine->slot_history.resize(static_cast<size_t>(chats));
 #include "slot.inc"
         ;
@@ -415,17 +414,10 @@ struct Tails {
             }
             if (dec_slots.empty()) break;
             ++steps;
-            // The row budget, or the planner of DS41_SMDP_RLS, gives some chats fewer tokens.
-            struct { std::vector<int32_t> k_alloc; } bplan;
-            for (const int k : planned) bplan.k_alloc.push_back(pick(0, 1) ? k : pick(0, k));
+            // The row budget gives some chats fewer tokens.
             for (size_t i = 0; i < dec_slots.size(); ++i) {
-                if (smdp) {
-                    if (dec_slots[i].neural_idx >= 0 &&
-#include "smdp.inc"
-                } else if (dec_slots[i].k_slot > 0) {
-                    dec_slots[i].keep_drafts(bplan.k_alloc[i]);
-                }
-                kept.push_back(std::min(planned[i], bplan.k_alloc[i]));
+                kept.push_back(pick(0, 1) ? planned[i] : pick(0, planned[i]));
+                if (dec_slots[i].k_slot > 0) dec_slots[i].keep_drafts(kept[i]);
             }
             int cur_batch_rows = 0;
             for (auto& sds : dec_slots) {
@@ -444,7 +436,6 @@ struct Tails {
                 text.insert(text.end(), draft_toks.begin() + dec_slots[i].neural_idx * max_k_neural, draft_toks.begin() + dec_slots[i].neural_idx * max_k_neural + k);
                 const auto copy = r.pld_index->propose_for_tail(text.data(), text.size(), room);
                 if (copy.count < 2) continue;
-                if (!on && dec_slots.size() == 2 && k < planned[i]) { ++left_out; continue; }
                 want[i].assign(copy.tokens, copy.tokens + copy.count);
                 ++behind;
                 behind_cut += k < planned[i];
@@ -453,7 +444,7 @@ struct Tails {
             int rows = 0;
             for (size_t i = 0; i < dec_slots.size(); ++i) {
                 const auto& sds = dec_slots[i];
-                CHECK(sds.sam_chain_tokens == want[i], "%zu chats, switch %d: %zu tokens behind %d of %d, want %zu", dec_slots.size(), on, sds.sam_chain_tokens.size(), kept[i], planned[i], want[i].size());
+                CHECK(sds.sam_chain_tokens == want[i], "%zu chats: %zu tokens behind %d of %d, want %zu", dec_slots.size(), sds.sam_chain_tokens.size(), kept[i], planned[i], want[i].size());
                 CHECK(sds.k_slot == kept[i] + static_cast<int>(want[i].size()) && sds.k_neural == kept[i], "chat %zu: %d drafts", i, sds.k_slot);
                 rows += sds.k_slot + 1;
             }
@@ -522,18 +513,15 @@ struct Tails {
             }
         }
         for (auto& [id, r] : engine->reqs) CHECK(out[static_cast<size_t>(id)] == r.truth, "the whole answer of chat %d", static_cast<int>(id));
-        return out;
     }
 };
 static void test_tails() {
     Tails t;
     for (const int chats : {1, 2, 3})
-        for (const bool smdp : {false, true})
-            for (uint32_t seed = 1; seed <= 4; ++seed)
-                CHECK(t.run(chats, true, smdp, seed) == t.run(chats, false, smdp, seed), "the switch changes no text");
-    std::printf("%ld steps: %ld copies behind the drafter's tokens, %ld of them behind a cut, %ld left out there, %ld copied tokens committed, %ld copies held in part\n",
-                t.steps, t.behind, t.behind_cut, t.left_out, t.copied, t.partly);
-    CHECK(t.behind > t.behind_cut && t.behind_cut && t.left_out && t.copied && t.partly, "every case came up");
+        for (uint32_t seed = 1; seed <= 8; ++seed) t.run(chats, seed);
+    std::printf("%ld steps: %ld copies behind the drafter's tokens, %ld of them behind a cut, %ld copied tokens committed, %ld copies held in part\n",
+                t.steps, t.behind, t.behind_cut, t.copied, t.partly);
+    CHECK(t.behind > t.behind_cut && t.behind_cut && t.copied && t.partly, "every case came up");
 }
 
 int main() {

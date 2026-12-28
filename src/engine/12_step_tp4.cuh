@@ -2853,9 +2853,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             }
 
             // The pass checks at most the first `k` drafts.
-            bool cut = false; // that was less than the drafter had planned
             void keep_drafts(int32_t k) {
-                cut = cut || k < neural_drafts();
                 k_slot   = std::min(k_slot, k);
                 k_neural = std::min(k_neural, k_slot);
                 if (static_cast<int32_t>(sam_chain_tokens.size()) > k_slot - k_neural) {
@@ -4414,7 +4412,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 for (int32_t i = 0; i < B_smdp; ++i) {
                     if (dec_slots[static_cast<size_t>(i)].neural_idx >= 0 &&
                         dec_slots[static_cast<size_t>(i)].k_slot > 0) {
-                        dec_slots[static_cast<size_t>(i)].keep_drafts(bplan.k_alloc[i]);
+                        dec_slots[static_cast<size_t>(i)].k_slot =
+                            std::min(dec_slots[static_cast<size_t>(i)].k_slot, bplan.k_alloc[i]);
                     }
                 }
             } else if (c1_bayes_tree_active && fork_top2_ready && fork_is_gumbel_posterior &&
@@ -5511,8 +5510,6 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     // (2) Post-DSpark SAM Chaining (j = k_neural .. K-1): greedy (T<=0) AND exact PointMass (T>0)!
                     // Keep calibration sweep verify M exact by skipping post-budget SAM expansion during sweep.
                     if (profiled_budget_step && engine->profiled_budget_cfg.sweep) continue;
-                    // DS41_COPY_BEHIND_CUT=0: the rows behind a shortened draft were not worth their time, a copy there is not either.
-                    if (!engine->copy_behind_cut && dec_slots.size() == 2 && sds.cut) continue;
                     const bool conc_ok_slot = (is_stoch_sam && binv_exact) ? true : sam_chain_conc_ok;
                     if (!engine->sam_chain_enabled || engine->sam_chain_max <= 0 || !conc_ok_slot) continue;
                     const int max_k_pos = std::max(0, (max_model_len - 1) - r.next_pos);

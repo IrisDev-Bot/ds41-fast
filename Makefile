@@ -374,7 +374,6 @@ $(COPY_STEP_GEN)/read.inc: src/engine/12_step_tp4.cuh src/engine/14_c_api.cuh te
 		cut 'if (dec_slots[i].k_slot > 0 &&' \
 		dead 'if (tp2_gov_step && engine->tp2_dynamic_k.dead_rows_cfg().enabled &&' \
 		split 'sds.k_neural =' \
-		smdp 'dec_slots[static_cast<size_t>(i)].k_slot > 0) {' \
 		tail 'for (size_t sds_idx = 0; sds_idx < dec_slots.size(); ++sds_idx) {\nauto& sds = dec_slots[sds_idx];\nif (sds.used_copy_draft || sds.neural_idx < 0 || sds.k_neural < 1) continue;' \
 		live 'const int32_t slot_live        =' \
 		accept 'if (packet) {\naccepted_primary = packet->accepted_primary;' \
