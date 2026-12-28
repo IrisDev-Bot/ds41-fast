@@ -5024,12 +5024,12 @@ fn chat_stream_end(head: &str, finish_reason: &str, usage: Option<String>) -> St
     format!("data: {{{head},\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{finish_reason}\"}}]}}\n\n{usage}data: [DONE]\n\n")
 }
 
-/// Anthropic output usage fields. Anthropic has no field for reasoning, so the count of
-/// `/v1/chat/completions` and `/v1/responses` is added as `output_tokens_details.reasoning_tokens`,
-/// as in the responses API; `output_tokens` includes them. Clients ignore fields they do not know.
+/// Anthropic output usage fields. `output_tokens` includes the thinking; its part is in
+/// `output_tokens_details.thinking_tokens`, counted like `reasoning_tokens` of the OpenAI routes.
+/// A stream has the details only in its last `message_delta`, as in Anthropic's API.
 fn anthropic_output_usage_fields(completion_tokens: usize, reasoning_tokens: usize) -> String {
     format!(
-        "\"output_tokens\":{completion_tokens},\"output_tokens_details\":{{\"reasoning_tokens\":{}}}",
+        "\"output_tokens\":{completion_tokens},\"output_tokens_details\":{{\"thinking_tokens\":{}}}",
         reasoning_tokens.min(completion_tokens)
     )
 }
@@ -15365,6 +15365,10 @@ sys.stdout.buffer.write(out.tobytes())
             assert!(served);
             let raw = String::from_utf8(out).unwrap();
             assert_eq!(raw.contains("text/event-stream"), stream, "{raw}");
+            if path == "messages" {
+                // Not in `message_start`, where nothing has been counted yet.
+                assert_eq!(raw.matches("output_tokens_details").count(), 1, "{raw}");
+            }
             let json = if stream {
                 sse_payloads(&raw).into_iter().map(|(_, data)| data).rfind(|d| d.contains("\"usage\"")).unwrap()
             } else {
@@ -15415,7 +15419,7 @@ sys.stdout.buffer.write(out.tobytes())
                     assert_eq!(usage_num(&usage, &["completion_tokens"]), *completion, "{name}, {step} per step");
                 }
                 for usage in messages_usage(ids, step, *finish, anth_extra) {
-                    let got = usage_num(&usage, &["output_tokens_details", "reasoning_tokens"]);
+                    let got = usage_num(&usage, &["output_tokens_details", "thinking_tokens"]);
                     assert_eq!(got, *reasoning, "messages: {name}, {step} per step: {}", usage.to_json_string());
                     assert_eq!(usage_num(&usage, &["output_tokens"]), *completion, "messages: {name}, {step} per step");
                 }
