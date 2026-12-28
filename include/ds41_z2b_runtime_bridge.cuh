@@ -58,6 +58,7 @@
 #include <cstring>
 
 #if defined(__CUDACC__)
+#include "ds41_page_kinds.hpp"
 #include "ds41_z2b_mxfp8.cuh"
 #include <algorithm>
 #include <chrono>
@@ -920,6 +921,26 @@ struct RuntimeBridge {
         if (host && !main_ok) return false; // the packed matrices are freed and there are no others, also if the draft model packs
         if (zcfg.dspark_enabled && weights.has_dspark()) {
             (void)init_dspark_from_runtime_weights(weights, H, q_lora_rank, stream, zcfg);
+        }
+        if (W > 2 && page_kinds::postload_mode(std::getenv("DS41_PAGE_KINDS_POSTLOAD"))) {
+            using Kind = Z2bMatrixKind;
+            const auto log = [&](const std::vector<LayerSlots>& layers, bool draft) {
+                const auto bytes = [&](Kind kind, MatrixSlot LayerSlots::*field) {
+                    size_t n = 0u;
+                    for (const auto& layer : layers) {
+                        const auto& d = (layer.*field).dev;
+                        if (!d.valid() || !should_dispatch_decode(kind, 1, d.hdr.N, d.hdr.K, draft || all_dense_active_, !draft && selective_active_)) continue;
+                        const bool wide = kind == Kind::SharedW2 && use_p37d_shared_w2(!draft && p37d_shared_w2_, 1, d.hdr.N, d.hdr.K, false);
+                        if (takes(kind, d.view, 1) || (wide && d.view.max_rowtile_words <= kBulkRowTileLargeWords)) n += d.bytes;
+                    }
+                    return n;
+                };
+                std::fprintf(stderr, "[ds41_memory] rank=%d %s Z2B bytes eligible at M=1: wo_b=%zu shared_w2=%zu idx_wq_b=%zu wq_b=%zu wo_a=%zu\n",
+                             R, draft ? "draft" : "target", bytes(Kind::WoB, &LayerSlots::wo_b), bytes(Kind::SharedW2, &LayerSlots::shared_w2),
+                             bytes(Kind::IdxWqB, &LayerSlots::idx_wq_b), bytes(Kind::WqB, &LayerSlots::wq_b), bytes(Kind::WoA, &LayerSlots::wo_a));
+            };
+            log(layers_, false);
+            log(dspark_layers_, true);
         }
         return main_ok || dspark_active_;
     } catch (...) {

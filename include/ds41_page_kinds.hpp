@@ -143,6 +143,16 @@ struct Piles {
     }
 };
 
+// Experts in the slab: the next cudaMalloc calls tend to get the last pages back first.
+// Put the draft kind there if it does not shorten the run. 2 logs the old order.
+inline int postload_mode(const char* v) noexcept {
+    return v && *v && !v[1] && (*v == '1' || *v == '2') ? *v - '0' : 0;
+}
+inline std::array<size_t, 3> return_order(const Piles& p, int mode) noexcept {
+    if (mode == 1 && p.draft == 1u && !p.page[2].empty() && p.page[1].size() >= p.page[2].size()) return {0, 2, 1};
+    return {0, 1, 2};
+}
+
 // ---- src/ds41_page_kinds.cu ----
 
 struct Slab {

@@ -47,6 +47,7 @@
 #include "ds41_tp2_idle_load.hpp"
 #include "ds41_tp2_ws_loan.hpp"
 #include "ds41_shared_prefill.hpp"
+#include "ds41_small_switches.hpp"
 #include "ds41_ced_tail_rows.hpp"
 
 #include <algorithm>
@@ -1734,7 +1735,7 @@ public:
     static constexpr int kMaxForkBranches = kv_layout::kMaxForkBranches;
     bool prepare_fork_slot(int src_slot, int fork_slot, int base_pos, int j_star, cudaStream_t stream);
     bool finish_fork_slot(int src_slot, int fork_slot, bool took_sibling, int base_pos, int j_star, cudaStream_t stream);
-    bool prepare_fork_slots(int src_slot, int num_forks, const int* fork_slots, int base_pos, const int* j_stars, cudaStream_t stream, const int* fork_lens = nullptr);
+    bool prepare_fork_slots(int src_slot, int num_forks, const int* fork_slots, int base_pos, const int* j_stars, cudaStream_t stream, const int* fork_lens = nullptr, bool solo_prep = false);
     bool finish_fork_slots(int src_slot, int winner_idx, cudaStream_t stream, int win_fork_kv_len = 1, bool device_committed = false);
     bool has_active_fork() const noexcept { return num_active_forks_ > 0; }
     // Rows from `pos` on are drafts that may be taken back.
@@ -2357,6 +2358,8 @@ struct Tp4CommHooks {
     // Inspect the mapped fault word after a system-release publication without
     // draining later work already queued on the decode stream.
     std::function<bool()> check_queued_fault;
+    bool graph_fold_short = false;
+    bool tp2_wave_reset = false;
 };
 
 // Header-only helper to bind `DualRailRoceLink` peers into `Tp4CommHooks`
@@ -2642,6 +2645,8 @@ struct ForwardOutput {
     // If true, bypasses PB-Cert-BV Stage 1 and runs full BF16 LM head directly
     // (used for SAM bypass, Fork-Verify, or TokenVerify steps where full BF16 logits are needed).
     bool disable_pb_cert = false;
+    // A decode step of the only request, the same on every rank (kFwdFlagLoneRequest). DS41_TP2_ENGRAM_IN_WAIT on two nodes.
+    bool lone_request = false;
     // DS41_TP2_COLD_SHIELD, in and out: survival of the rows of a one-stream verify pass (`cold_shield::arm`). After the
     // forward `live` tells how many of them this rank kept valid. Samples and KV of the other rows are garbage.
     ds41::cold_shield::Rows cold_shield{};
@@ -2678,6 +2683,8 @@ struct PrefillDiag {
     int cublaslt_gemms = 0;         // Projections that ran in cuBLASLt (0 for chunks of <= 2,048 rows, BINV=1)
     int sp_layers = 0;              // Single-batch layers that ran sequence-parallel, Cyclic-4 included
     int c4_layers = 0;              // Of these, layers in Cyclic-4 SP (CED trapezoid)
+    int block_decoder = 0, block_local_idx = 0;
+    int block_p24b = 0, block_p24d = 0;
 
     void reset() noexcept { *this = PrefillDiag{}; }
 };
@@ -2888,6 +2895,7 @@ public:
     // DS41_TP2_IDLE_LOAD: call it while no request runs. `idle_ns`: when the last work ended, on the clock of
     // tp2::steady_now_ns(), nothing if there was none. `next_ms`: when to call it again, 0 if it is off. False is fatal.
     bool tp2_idle_load(std::optional<uint64_t> idle_ns, uint32_t* next_ms, std::string* err_out);
+    void set_link_guard(bool enabled) noexcept { link_guard_ = enabled; }
     uint32_t tp2_resolved_avg_cap() const noexcept {
         return nvme_offload_active_ ? tp2_cache_dir_.residency_agreement().avg_cap : 0u;
     }
@@ -2899,7 +2907,11 @@ public:
     }
     // After the step: passes outside of one, such as the replay of a cached prompt, start no new conversation.
     void tp2_clear_lone_request() noexcept { tp2_alone_ = false; }
+    // Whether the other rank has to hear with a decode step that its request is the only one.
+    bool tp2_lone_decode() const noexcept { return tp2_alone_ && tp2_engram_in_wait_ != 0 && tp_policy_.sharded_engram; }
     void tp2_end_new_chat() noexcept { tp2_new_chat_.end(); }
+    // The other rank has to know that this prompt runs alone.
+    bool tp2_tell_lone_request() const noexcept { return tp2_alone_ && (tp2_early_w13_rows_ > 0 || tp2_few_guesses_rows_ > 0 || tp2_seed_beside_rows_ > 0); }
     void tp2_set_decode_active(bool active) noexcept {
         if (!nvme_offload_active_ || active == tp2_decode_active_flag_) return;
         tp2_decode_active_flag_ = active;
@@ -2920,6 +2932,10 @@ public:
     }
 #ifdef DS41_TEST_HOOKS
     void set_swa_boundary_ag_enabled(bool en) noexcept { swa_boundary_ag_enabled_ = en; }
+    // Last 128 rows of the last prefill for the draft model: [128, taps, 5120].
+    const __nv_bfloat16* dspark_seed_rows() const noexcept { return d_dspark_seed_taps_; }
+    const uint8_t* l20_ckpt_data() const noexcept { return d_l20_ckpt_; }
+    ds41::l20_ckpt::Store& l20_ckpt_store() noexcept { return l20_store_; }
 #endif
     const ds41::paired_32k::Paired32kDiag& paired_32k_diag() const noexcept { return paired_32k_diag_; }
     void reset_paired_32k_diag() noexcept { paired_32k_diag_.reset(); }
@@ -3795,6 +3811,8 @@ public:
     // `child_slot` was given the first hit_len tokens of `donor_slot` by other means.
     void l20_ckpt_inherit(int child_slot, int donor_slot, int hit_len);
     bool l20_ckpt_active() const noexcept { return l20_store_.ready(); }
+    // Parts of DS41_SHORT_PREFILL that all ranks agreed on.
+    int short_prefill_parts() const noexcept { return short_prefill_mask_; }
     uint64_t l20_ckpt_startup_tag() const noexcept;
     const ds41::l20_ckpt::Store& l20_ckpt_store() const noexcept { return l20_store_; }
     // One host collective: every rank contributes local_ok. Returns false only if the transport
@@ -4034,6 +4052,7 @@ public:
 
     void invalidate_decode_graphs() noexcept;
     bool cuda_graph_enabled() const noexcept { return cuda_graph_enabled_; }
+    std::vector<ds41::SmallSwitch> small_switches() const; // those of the runtime, as the ranks agreed on them
     bool graph_engram_split_enabled() const noexcept { return graph_engram_split_enabled_; }
     void set_graph_engram_split_enabled(bool enabled) noexcept { graph_engram_split_enabled_ = enabled; }
     DecodeGraphCacheStats decode_graph_stats() const noexcept;
@@ -4477,9 +4496,9 @@ private:
     bool start_l1_gap_prefetch(std::string* err_out);
     bool start_seam_prefetch(std::string* err_out);
     bool early_l14_active(int M, bool split_graph) const noexcept;
-    bool run_engram_l14_early(int M, std::string* err_out);
+    bool run_engram_l14_early(int M, bool in_wait, uint32_t before, std::string* err_out);
     bool run_engram_l1_early(int M, std::string* err_out);
-    template <class F> void wait_for_opened_layer(uint32_t after_seq, F starts) const noexcept;
+    template <class F> int wait_for_opened_layer(uint32_t after_seq, F starts) const noexcept;
     bool run_seed_stage_body(int M, std::string* err_out);
     bool stage_dspark_seed(const int32_t* positions, int M, std::string* err_out);
     bool commit_staged_seed(const int32_t* slots, const int32_t* rows, const int32_t* positions, int count,
@@ -4591,6 +4610,8 @@ private:
     ds41::tp::NvmeOffloadSpec nvme_spec() const noexcept { return ds41::tp::NvmeOffloadSpec::for_world(weights_->world_size()); }
     ForwardConfig           cfg_{};
     Tp4CommHooks            comm_{};
+    uint64_t                graph_folds_ = 0;     // decode steps below position 32 with the graphs of long positions
+    uint64_t                tp2_wave_resets_ = 0; // expert waves whose counters the tile splitter cleared
     EngramRuntimeProvider   engram_{};
     Ds41KvPool              kv_pool_;
     cudaStream_t            stream_ = nullptr;
@@ -4762,6 +4783,7 @@ private:
     uint32_t*      d_mhc_arrive_ctr_ = nullptr; // 128 B cache-line-aligned self-resetting arrive counter
     bool           mhc_onthefly_fp32_ = true; // DS41_MHC_ONTHEFLY_FP32 (default 1)
     bool           mhc_behind_ar_     = true; // DS41_MHC_BEHIND_AR (default 1)
+    int            prefill_mhc_rows_  = 0;    // DS41_PREFILL_MHC_ROWS, agreed at prewarm
     // DS41_MHC_SIDE_STREAM (default 1). `mhc_core_fork_task_` is the attention
     // task waiting for its fork at the attention core (modes 1, 2); it only ever
     // points at a task on the stack of the running `forward_single_layer_impl`.
@@ -5742,6 +5764,9 @@ private:
     // True inside such a forward and inside a BINV=1 prefill chunk of up to 2,048 rows
     // (forward_tokens: `class_chunk`).
     bool                           force_prefill_class_active_  = false;
+    int                            short_prefill_mask_          = 0;
+    int                            short_prefill_               = 0;
+    int                            short_prefill_said_          = 0;
     uint32_t* d_vis_chunk_rows_ = nullptr;
     uint32_t* d_vis_embed_idx_  = nullptr;
     uint8_t*  d_vis_row_mask_   = nullptr;
@@ -5882,9 +5907,12 @@ private:
     void poison_nvme_offload() noexcept;
     // DS41_TP2_PREFILL_SEED, see src/runtime/26b_tp2_prefill_waves.cuh.
     bool tp2_seeds_from(int rows) const noexcept;
-    void tp2_begin_seed_chunk(const int32_t* slot_ids, const int32_t* positions, int rows) noexcept;
-    bool tp2_admit_seed(const ds41::tp2::PrefillAdmitEntry& seed, const uint8_t* src, int bank,
+    void tp2_begin_seed_chunk(const int32_t* slot_ids, const int32_t* positions, int rows, bool final_chunk = false) noexcept;
+    bool tp2_admit_seed(const ds41::tp2::PrefillAdmitEntry& seed, const uint8_t* src, uint32_t* d_pool_used, cudaStream_t to,
                          std::string* err_out);
+    struct GuessInput { const __nv_bfloat16 *first, *second; };
+    bool guesses_layer(int target, int M, const __nv_bfloat16* x) const;
+    bool fork_guess(cudaStream_t& on, std::string* err_out);
     bool run_nvme_offload_moe_routed(
         int layer_id,
         int M,
@@ -5901,17 +5929,17 @@ private:
         const std::function<bool()>& start_shared,  // DS41_OFFLOAD_DOORBELL_FIRST, else it does nothing
         const std::function<bool()>& finish_shared, // starts it as well if nobody has
         bool shared_beside,                         // it runs on s_aux_, not on stream_ in finish_shared()
-        const __nv_bfloat16* d_x_norm,
+        GuessInput input,
         float* d_moe_out,
         const ds41::tp2_split_moe::Tp2CombineTx& moe_tx, // on(): the decode split sends its sum itself, d_moe_out stays as it is
         bool one_w2,
         std::string* err_out
     );
     // Launches the guess of the cold experts of `layer_id + 1` on `s_aux_`, behind the request that `stream_` has just
-    // posted. `launched` = false when this layer or pass does not predict. The caller joins `s_aux_` before `d_x_norm`
+    // posted. `launched` = false when this layer or pass does not predict. The caller joins `s_aux_` before the inputs
     // or the request number change.
     bool launch_offload_router_pred(
-        int layer_id, int M, const __nv_bfloat16* d_x_norm, bool& launched, std::string* err_out);
+        int layer_id, int M, GuessInput input, bool& launched, std::string* err_out);
 
     // One prefill chunk of a layer for the TP=2 wave sweep (src/runtime/26b_tp2_prefill_waves.cuh).
     struct Tp2PrefillChunk {
@@ -5967,7 +5995,8 @@ private:
     bool tp2_copy_cold(const std::vector<uint16_t>& cold_eids, int bank, std::array<const uint8_t*, kNumRoutedExperts>& cold,
                        std::string* err_out);
     bool tp2_launch_wave(const Tp2PrefillChunk& chunk, int s, int ei_begin, int ei_count, int bank,
-                         bool cold, bool only, bool with_w2, std::string* err_out);
+                         bool cold, bool only, bool with_w2, std::string* err_out,
+                         const int32_t* w13_map = nullptr, int w13_count = 0);
     // `one_w2`: the waves run W1/W3 only and leave the weights of W2 in d_tp2_pf_slot_ptrs_, for one chunk.
     bool run_tp2_prefill_wave_sweep(int layer, int prestream_layer, bool bulk_cold,
                                     Tp2PrefillChunk* chunks, int n_chunks,
@@ -6010,6 +6039,7 @@ private:
     }
 
     // Waits until the proxy has answered the last decode step, so that the banks and slots are free for a prefill.
+    bool tp2_drain_idle(std::string* err_out);
     bool tp2_finish_broken_pass(std::string* err_out);
     bool tp2_quiesce_decode(std::string* err_out);
     // Launches the promotions that an earlier layer has held back. `pass_ends`: whatever the layer at hand misses.
@@ -6122,6 +6152,13 @@ private:
     void tp2_trace_flush() noexcept;
     void tp2_trace_forget_events() noexcept;
     uint32_t tp2_overflow_staging_slots_ = 0u;
+    uint64_t tp2_early_w13_used_         = 0;    // layers
+    int      tp2_early_w13_rows_         = 0;    // DS41_PREFILL_EARLY_W13, scalar waves only
+    bool     tp2_early_w13_chunk_        = false;
+    int      tp2_few_guesses_rows_       = 0;    // DS41_PREFILL_FEW_GUESSES
+    bool     tp2_few_guesses_chunk_      = false;
+    int      tp2_seed_beside_rows_       = 0;    // DS41_PREFILL_SEED_BESIDE
+    bool     tp2_seed_beside_chunk_      = false;
     uint32_t tp2_prefill_seed_max_       = 0u;   // experts per layer and sweep, 0 = off
     int      tp2_prefill_seed_rows_      = 128;  // from this many prompt rows on, set with the line above
     ds41::tp2_idle::IdleLoad tp2_idle_{};        // DS41_TP2_IDLE_LOAD, src/runtime/26d_tp2_idle_load.cuh
@@ -6222,7 +6259,9 @@ private:
     bool           tp2_cold_beside_     = false;   // DS41_TP2_COLD_BESIDE: s_promo_ has the cold experts of a layer, up to its combine
     bool           tp2_promo_open_      = false;   // stream_ has not waited for the last work on s_promo_ yet
     int            tp2_promo_in_wait_   = 0;       // DS41_TP2_PROMO_IN_WAIT
+    bool           tp2_rotate_idle_     = false;
     bool           tp2_pass_open_       = false;   // ... and a decode pass has begun and not reached its end
+    bool           link_guard_          = false;
     int            tp2_engram_in_wait_  = 0;       // DS41_TP2_ENGRAM_IN_WAIT
     bool           tp2_combine_tx_      = false;   // DS41_TP2_COMBINE_TX
 
@@ -6240,6 +6279,7 @@ private:
 
     // DS41_PREFILL_JOIN_CHUNKS: one CSR over all chunks of a sweep
     bool             tp2_join_on_       = false;
+    bool             tp1_block_w2_      = false;
     Tp2PrefillChunk  tp2_join_{};                 // its tables
     ds41::tp2_prefill_tma::JoinedRows tp2_join_rows_{};
     int32_t*         h_tp2_join_tab_    = nullptr; // pinned: active experts, offsets, then JoinFirst
@@ -6248,8 +6288,11 @@ private:
     float*           d_tp2_join_pair_rw_     = nullptr;
     uint8_t*         d_tp2_join_pair_slot_   = nullptr;
 
-    // DS41_PREFILL_COPY_COLD: slots in device memory for the cold experts of a joined wave. The layer-major pass borrows
-    // them with its frames (Tp1LmOps::borrow) and gives them back with them, so the list is empty outside of that pass.
+    // DS41_PREFILL_COPY_COLD: slots borrowed with the layer-major frames, or from scratch for one shared sweep.
+    ds41::tp2_ws::Span    tp2_shared_copy_range_{};
+    uint64_t              tp2_shared_copy_slots_ = 0; // 0: DS41_PREFILL_SHARED_COPY has no effect
+    uint64_t              tp2_shared_copies_     = 0; // experts copied there
+    int                   tp2_sp_scratch_        = 0; // DS41_TP2_SP_SCRATCH as agreed; 1 if 2 finds no slot
     int                   tp2_copy_slots_ = 0;
     std::vector<uint8_t*> tp2_copy_refs_;
 };

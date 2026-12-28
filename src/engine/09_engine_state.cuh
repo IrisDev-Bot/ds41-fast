@@ -143,6 +143,7 @@ struct ds41_engine_t {
     ds41::PrefillOrder prefill_order = ds41::PrefillOrder::from_env(); // DS41_PREFILL_SRTF (default 1), agreed at startup
     bool engram_queue_lookahead = false; // DS41_ENGRAM_QUEUE_LOOKAHEAD: rank 0 decides, the header tells the workers
     int c64_k0_min_slots = ds41::GlobalScoredPrefixBudget::c64_k0_min_slots();
+    ds41::conc_unify::DraftPolicy draft_policy{};
     bool c64_copy_only = ds41::conc_unify::parse_c64_copy_only_env(std::getenv("DS41_C64_COPY_ONLY")); // default 1, agreed at startup
     int spec_k = 0;            // Controlled by DS41_SPEC_K=0|3|5|6|8 (default 0 => target-only)
     bool draft_dyn_enabled = true; // DS41_DRAFT_DYN (default 1 when spec_k>=5 && has_dspark())
@@ -226,6 +227,15 @@ struct ds41_engine_t {
         c1_spec_stats.log_summary(tag);
     }
     ds41::cold_shield::Stats cold_shield_stats{};           // DS41_TP2_COLD_SHIELD
+    void log_small_switches(bool at_end) const {
+        if (!use_tp4_runtime) return;
+        auto all = tp4_runtime.small_switches();
+        all.push_back({"prefix_scan_skip", prefix_scan_skip && cfg.rank == 0 ? 1u : 0u, true, prefix_scan_skips});
+        // Each node's own setting, never agreed on: look at the line of every node.
+        all.push_back({"kv_solo_prep", ds41::multislot_sync::solo_prep(kv_solo_prep, static_cast<int>(cfg.world_size),
+                       tp4_runtime.kv_batch_snapshot_enabled(), 1u, true) ? 1u : 0u, true, kv_solo_preps});
+        std::fputs(ds41::small_switches_line(cfg.rank, all, at_end).c_str(), stderr);
+    }
     void log_cold_shield_stats() const noexcept {
         const auto& s = cold_shield_stats;
         if (s.passes == 0u) return;
@@ -254,6 +264,9 @@ struct ds41_engine_t {
     uint64_t proposal_step_id = 0u;
     bool proposal_calibrate_enabled = false; // DS41_PROPOSAL_CALIBRATE (default 0 / OFF unless =1)
     bool spec_fork_enabled = true;           // DS41_SPEC_FORK (default 1, selective 1-row fork-verify for B==1)
+    bool kv_solo_prep = ds41::multislot_sync::env_kv_solo_prep();
+    uint64_t kv_solo_preps = 0;      // snapshots made that way
+    uint64_t prefix_scan_skips = 0;  // searches left out by DS41_PREFIX_SCAN_SKIP
     ds41::spec_fork::SelectiveForkConfig spec_fork_cfg{}; // DS41_SPEC_FORK_P1_MAX / P2_MIN
     ds41::ot_fork::SparseOtForkConfig sparse_ot_fork_cfg{}; // DS41_BV_SPARSE_OT_FORK=1, DS41_BV_FORK_MAX_F=1/2
     ds41::c1_dink::C1DinkelbachController c1_dink_ctrl{}; // DS41_C1_DINKELBACH causal C1 Dynamic-K + Joint Fork
@@ -329,6 +342,8 @@ struct ds41_engine_t {
     // DS41_PREFIX_MICRO_CONT (default 1): checkpoint continuations of <= 1024 rows.
     // ds41_engine_create clears it if this configuration cannot run them exactly.
     bool prefix_micro_cont_enabled = ds41::prefix_resume::micro_cont_enabled_from_env();
+    // DS41_PREFIX_SCAN_SKIP (default 0, rank 0): see prefix_resume::skip_parked_scan.
+    bool prefix_scan_skip = ds41::prefix_resume::scan_skip_from_env();
     // DS41_PREFIX_PASS_COST (default 1, rank 0): no reuse that takes longer than a cold prefill
     // (include/ds41_reuse_cost.hpp).
     bool prefix_pass_cost_enabled = ds41::reuse_cost::enabled_from_env();

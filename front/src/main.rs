@@ -2539,7 +2539,7 @@ struct EngineDriver {
     max_model_len: usize,
     model_catalog: ModelCatalog,
     vision_enabled: bool,
-    // Images are encoded by jobs between steps, never inside a submit (DS41_VISION_ASYNC, on by default).
+    // The driver can run encoder jobs between steps (DS41_VISION_ASYNC, on by default).
     vision_async: bool,
     grammar_enabled: bool,
     budget_enabled: bool,
@@ -3228,6 +3228,10 @@ fn driver_loop(
     let mut trace: Option<C1Trace> = None;
     let mut last_metrics_refresh = Instant::now();
     let encodes = RefCell::new(vision::EncodeQueue::default());
+    // Only with weights that stay in memory: a submit that cannot read them again would stop the engine, a job fails alone.
+    let vision_step = std::env::var("DS41_VISION_STEP").as_deref() == Ok("1")
+        && engine.supports_vision_async() && engine.info().vision_weights_zero_copy == 1
+        && !vision_cache::global().verify();
     let waiting = RefCell::new(waiting);
     let mut room = false; // a place got free since the waiting list was last served
     // Split terminal fault publication from potentially blocking native cleanup so `/health`
@@ -3581,6 +3585,12 @@ fn driver_loop(
         let mut again = 0; // so many of these submits go back to the front of the inbox
         // Those in the waiting list go first, but not before a scoring that waits for the engine to drain.
         waiting.borrow_mut().sweep();
+        // A request that is alone, with one new picture or with all of them ready, can skip the round trip
+        // through the job queue. A paused job owns the encoder until service releases it.
+        let direct = vision_step && solo && encodes.borrow().is_empty() && waiting.borrow().is_empty() && {
+            let mut fresh = pending_submits.iter().flat_map(|j| &j.images).filter(|i| i.features.is_none());
+            fresh.clone().nth(1).is_none() || fresh.all(|i| !i.patches_f32.is_empty())
+        };
         loop {
             let serve_list = room && !scoring_waiting_for_drain && !waiting.borrow().is_empty();
             if serve_list {
@@ -3611,6 +3621,12 @@ fn driver_loop(
                 continue;
             }
             let req_id = job.params.request_id;
+            if vision_step && !job.images.is_empty() {
+                // Recheck on every admission attempt, including a retry from the waiting list.
+                for img in &mut job.images {
+                    img.prepare_submit(vision_cache::global(), !direct || from_list);
+                }
+            }
             let timing = job.queued_at.filter(|_| solo).map(|queued| (queued, Instant::now()));
             let (rc, ex_cached, cancel_after_admit_rc) = engine_submit_with_grammar(
                 &engine,
@@ -12971,6 +12987,96 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     }
 
     const LONG: Duration = Duration::from_secs(240);
+
+    #[test]
+    fn vision_step_keeps_one_picture_direct_and_slices_a_burst() {
+        if std::env::var_os("OWN_TEST_PROCESS").is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::vision_step_keeps_one_picture_direct_and_slices_a_burst"])
+                .envs([("OWN_TEST_PROCESS", "1"), ("DS41_VISION_STEP", "1"), ("DS41_VISION_CACHE_VERIFY", "0"),
+                       ("DS41_VISION_CACHE_MIB", "256"), ("DS41_VISION_CACHE_RESERVE_MIB", "0")])
+                .output().unwrap();
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let (engine, driver) = vision_async_driver(ffi::MockVision { fail_unit: 0, ..Default::default() });
+        let cache = vision_cache::global();
+        let pictures = |id, tags: &[&str]| {
+            let mut prompt = vec![0, id as i32];
+            let images = tags.iter().map(|tag| {
+                let raw = vision::parse_data_image_url(&tagged_png_url(tag)).unwrap();
+                let mut img = vision::resolve_image(raw, cache).unwrap();
+                img.span_start = prompt.len() as u32;
+                prompt.extend(std::iter::repeat_n(encoding1214::IMAGE_TOKEN_ID, img.span_tokens as usize));
+                prompt.push(20);
+                img
+            }).collect();
+            driver.submit_vl(&short_req(id, 3), prompt, images)
+        };
+        // Only a job can hit the planted failure. Keep the direct rows as the oracle.
+        let pair = ["step-a", "step-b"];
+        assert_eq!(read_all(&pictures(10, &pair).unwrap()).unwrap(), 3);
+        let expected = pair.map(|tag| cached_rows(tag).unwrap());
+        assert!(expected[0] != expected[1]);
+        cache.forget_all();
+        let raw = vision::parse_data_image_url(&tagged_png_url(pair[0])).unwrap();
+        let grid = vision_cache::Grid { n_vit_h: 39, n_vit_w: 39, n_llm_h: 13, n_llm_w: 13, span_tokens: 184 };
+        cache.admit(cache.source_id(&raw), grid, None);
+        assert_eq!(read_all(&pictures(16, &pair[..1]).unwrap()).unwrap(), 3);
+        assert!(cached_rows(pair[0]).as_ref() == Some(&expected[0]));
+        cache.forget_all();
+        engine.mock_steps(1);
+        let text = driver.submit(&short_req(11, 10), vec![0, 11]).unwrap();
+        assert_eq!(text.recv_timeout(LONG).unwrap().unwrap().len(), 1);
+        std::thread::scope(|s| {
+            // Beside a running answer even one picture is a job, so it meets the planted failure.
+            let single = s.spawn(|| pictures(12, &["step-one"]));
+            wait_for("job of the single picture queued", || engine.vision_poll(1, &mut []).is_ok());
+            engine.mock_steps(1);
+            assert_eq!(single.join().unwrap().unwrap_err(), ffi::DS41_ERR_INTERNAL);
+            assert!(cached_rows("step-one").is_none());
+            let failed = s.spawn(|| pictures(13, &pair));
+            wait_for("first job queued", || engine.vision_poll(2, &mut []).is_ok());
+            engine.mock_steps(1);
+            assert_eq!(failed.join().unwrap().unwrap_err(), ffi::DS41_ERR_INTERNAL);
+            assert!(pair.iter().all(|tag| cached_rows(tag).is_none()));
+            engine.mock_vision_async(&ffi::MockVision { unit_us: 200_000, ..Default::default() });
+            let burst = s.spawn(|| pictures(14, &pair));
+            let units = || engine.vision_poll(3, &mut []).map(|st| st.units_done);
+            wait_for("second job queued", || units() == Ok(0));
+            engine.mock_steps(1);
+            wait_for("paused job", || units() == Ok(1));
+            let beside = s.spawn(|| pictures(15, &["step-c"]));
+            wait_for("single waits for the workspace", || engine.vision_poll(4, &mut []).is_ok());
+            engine.mock_steps(6);
+            assert_eq!(read_all(&text).unwrap(), 9);
+            assert_eq!(units(), Ok(7));
+            assert!(cached_rows(pair[0]).is_none());
+            engine.mock_steps(u32::MAX);
+            for rx in [burst.join().unwrap().unwrap(), beside.join().unwrap().unwrap()] {
+                assert_eq!(read_all(&rx).unwrap(), 3);
+            }
+        });
+        assert!(pair.map(|tag| cached_rows(tag).unwrap()) == expected);
+
+        // A job arrived while the lone file was being decoded. Withhold on the second attempt.
+        cache.forget_all();
+        cache.admit(cache.source_id(&raw), grid, None);
+        let img = vision::resolve_image(raw, cache).unwrap();
+        let mut tries = 0;
+        let mut encode = |input| driver.encode_image(input, None);
+        vision::submit_resolving_with(cache, vec![], vec![img], None, &|| false, Some(&mut encode), |p, mut imgs| {
+            tries += 1;
+            imgs[0].prepare_submit(cache, tries != 1);
+            assert!(imgs[0].ffi_ref(false).patches_f32.is_null());
+            let ready = imgs[0].features.is_some();
+            imgs[0].result = if ready { ffi::DS41_IMAGE_CACHED } else { ffi::DS41_IMAGE_NEEDED };
+            (if ready { ffi::DS41_OK } else { ffi::DS41_ERR_IMAGE_DATA }, (), p, imgs)
+        }).unwrap();
+        assert_eq!(tries, 3);
+        assert!(cached_rows(pair[0]).as_ref() == Some(&expected[0]));
+        driver.shutdown();
+    }
 
     #[test]
     fn vision_async_decode_goes_on_during_an_encode_and_rows_are_exact() {

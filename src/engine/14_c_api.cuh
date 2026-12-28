@@ -380,6 +380,11 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
 
             // Fail-closed: load O_DIRECT VMM pack & validate rank/world_size
             ds41::pack::PackLoadOptions load_opts{};
+            // DS41_PACK_AHEAD=1 reads the next part of the pack while this one is checked. 0 only prints the times.
+            const char* const pack_ahead = std::getenv("DS41_PACK_AHEAD");
+            ds41::pack::PackLoadTimes pack_times{};
+            load_opts.read_ahead = pack_ahead && std::strcmp(pack_ahead, "1") == 0;
+            if (load_opts.read_ahead || (pack_ahead && std::strcmp(pack_ahead, "0") == 0)) load_opts.times = &pack_times;
             ds41::pack::ExternalTensorSinks sinks;
             if (embed_plan.offload) sinks.add(&eng->embed_cache);
             const bool draft_cache = draft_plan.slots > 0 && eng->draft_experts.configure(cfg->pack_path, draft_plan.slots);
@@ -413,10 +418,17 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 load_opts.slab_memory = {&ds41::page_kinds::alloc, &ds41::page_kinds::release, ds41::resolve_min_free_ram_mib(cfg->min_free_ram_mib) + draft_mib,
                                          page_kinds.experts() && cfg->world_size > 2}; // else they are slots
             }
+            const auto pack_start = std::chrono::steady_clock::now();
             if (!eng->vmm_loader.load_file(cfg->pack_path, load_opts)) {
                 std::fprintf(stderr, "[ds41_engine] rank=%u failed to load pack '%s'\n",
                              cfg->rank, cfg->pack_path);
                 return DS41_ERR_INVALID_ARG;
+            }
+            if (load_opts.times) {
+                std::fprintf(stderr, "[ds41_engine] rank=%u pack loaded in %.3f s: setup=%.3f read=%.3f wait=%.3f verify=%.3f "
+                             "ahead=%zu fallback=%zu\n", cfg->rank,
+                             std::chrono::duration<double>(std::chrono::steady_clock::now() - pack_start).count(),
+                             pack_times.setup, pack_times.read, pack_times.wait, pack_times.verify, pack_times.ahead, pack_times.fallback);
             }
             eng->dense_store.loaded();
 #if defined(DS41_CUDA_MALLOC_SLAB)
@@ -745,7 +757,9 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             // Each rank looked at its own memory. A chunk needs the same rows on every rank.
             int32_t agreed_chunk = std::max(env_chunk, long_rows);
             int chunk_rank = 0;
-            if (!eng->cluster.agree_on_smallest(agreed_chunk, chunk_rank, "prefill chunk")) {
+            const char* guard_env = std::getenv("DS41_LINK_GUARD");
+            const bool want_guard = guard_env && std::strcmp(guard_env, "1") == 0;
+            if (!eng->cluster.agree_on_smallest(agreed_chunk, chunk_rank, "prefill chunk", want_guard)) {
                 return DS41_ERR_INTERNAL;
             }
             long_rows = agreed_chunk > ds41::runtime::kMaxPrefillChunk ? agreed_chunk : 0;
@@ -1573,7 +1587,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 if (const uint64_t pt_tag = eng->tp4_runtime.pre_think_ckpt_startup_tag(); pt_tag != 0ULL) {
                     local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64, &pt_tag, sizeof(pt_tag));
                 }
-                // DS41_TP2_PREFILL_SEED: both ranks must keep the same experts after a prefill.
+                // DS41_TP2_PREFILL_SEED: both ranks must keep the same experts after a prefill. DS41_PREFILL_FEW_GUESSES and
+                // DS41_PREFILL_SEED_BESIDE are in it too.
                 if (const uint64_t seed_tag = eng->tp4_runtime.tp2_prefill_seed_startup_tag(); seed_tag != 0ULL) {
                     local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64, &seed_tag, sizeof(seed_tag));
                 }
@@ -1909,6 +1924,11 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                                  cfg->rank, agree_err.c_str());
                     return DS41_ERR_INTERNAL;
                 }
+                const bool guarded = eng->cluster.enable_link_guard();
+                eng->tp4_runtime.set_link_guard(guarded);
+                if (want_guard) {
+                    std::fprintf(stderr, "[ds41_engine] rank=%u DS41_LINK_GUARD=%d (all ranks)\n", cfg->rank, int(guarded));
+                }
                 const uint64_t agree_digest = ds41::startup_agreement_digest_u64(local_agree);
                 eng->startup_digest = fnv1a_update(eng->startup_digest, &agree_digest, sizeof(agree_digest));
                 if (eng->tp4_runtime.paired_32k_enabled() &&
@@ -2054,6 +2074,13 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     return DS41_ERR_INTERNAL;
                 }
             }
+            // On every rank, also when the ranks never agreed on the parts: a measurement must not compare off with off.
+            if (const char* v = std::getenv("DS41_SHORT_PREFILL"); v && *v) {
+                std::fprintf(stderr, "[ds41_tp4] rank=%u DS41_SHORT_PREFILL=%s: parts in use %d (1 split from %d rows, "
+                             "2 decoder attention, 4 experts)%s\n", cfg->rank, v, eng->tp4_runtime.short_prefill_parts(),
+                             ds41::force_prefill_fast::kSp256MinRows,
+                             prewarm_cqsp64 ? "" : ", none without DS41_PREWARM_CQSP64=1");
+            }
 
             // Open optional NVMe KV tier BEFORE final VMM boot floor verification and READY log
             // so NVMe reader/writer staging buffers and index allocations are included in the floor check!
@@ -2182,6 +2209,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 eng->batch_prefill_enabled ? 1 : 0,
                 eng->pin_cpu_core,
                 static_cast<unsigned long long>(eng->startup_digest));
+            eng->log_small_switches(false);
             if (tp_policy.nvme_offload && eng->tp4_runtime.is_nvme_offload()) {
                 std::fprintf(stderr,
                     "[ds41_engine] rank=%u/%u NVMe offload ACTIVE (avg_cap=%u, min_layer_cap=%u, split_rows=%u, dynamic_k=%d, c1_planner_depth=%d, knapsack_k=%d, dead_rows_tau=%.2f+%.2f*pc, dual_regime=%d, packed_short=%d, suffix_replay=%d, tree_v2_m1=%.1fms, base_k=%d, residency_digest=0x%016llx)\n",
@@ -2282,6 +2310,10 @@ void ds41_engine_destroy(ds41_engine_t* engine) {
     if (engine->redraw_test && engine->cfg.rank == 0) log_redraw_test(engine);
     engine->log_c1_spec_stats("shutdown");
     engine->log_cold_shield_stats();
+    try {
+        if (engine->startup_complete) engine->log_small_switches(true);
+    } catch (...) {
+    }
     // Best-effort atomic SpecMemory persistence on rank 0; exceptions MUST NEVER
     // escape the C ABI or bypass mandatory worker shutdown and GPU quarantine logic!
     if (engine->startup_complete && engine->cfg.rank == 0 && engine->spec_mem_enabled &&
@@ -2864,7 +2896,9 @@ static ds41_status_t ds41_engine_submit_internal(
         if (reuse_ok && engine->use_tp4_runtime && engine->prefix_park_enabled &&
             engine->prefix_resume_level > 0 && engine->batch_invariant_exact && prompt_len > 0 &&
             prompt_len <= static_cast<size_t>(std::numeric_limits<int32_t>::max()) &&
-            !(park_match.found && park_match.exact_full_prompt)) {
+            !(park_match.found && (park_match.exact_full_prompt ||
+              (engine->prefix_scan_skip && ds41::prefix_resume::skip_parked_scan(static_cast<int32_t>(prompt_len), park_match.hit_len,
+                                                     img_marks, engine->slot_images) && ++engine->prefix_scan_skips != 0u)))) {
             namespace pr = ds41::prefix_resume;
             const auto cands = engine->parked_mgr.lcp_candidates_in_namespace(
                 prompt_tokens, prompt_len, pr::kEncoderCone + pr::kGranule,
@@ -5364,6 +5398,10 @@ ds41_status_t ds41_engine_idle_tick(ds41_engine_t* engine, uint32_t* next_ms) {
             return DS41_OK;
         }
         engine->idle_upkeep_due = now + std::chrono::milliseconds(500);
+        if (!engine->cluster.idle_control_ok(next_ms)) {
+            latch_kv_vmm_fatal_locked(engine, "idle control connection lost");
+            return DS41_ERR_INTERNAL;
+        }
         engine->maint_deferred_since = {};
         bool ok = true;
         if (engine->nvme_kv) {

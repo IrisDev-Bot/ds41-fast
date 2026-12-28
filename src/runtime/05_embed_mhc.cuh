@@ -1814,6 +1814,20 @@ __global__ void rt_mhc_split_sinkhorn_kernel(
     out_comb[static_cast<size_t>(m) * 16 + tid] = v;
 }
 
+// Consume the partials on the projection stream before the next window reuses scratch.
+template <class Project>
+inline void launch_prefill_mhc_windows(const __nv_bfloat16* h4, const float* rsqrt, int rows, cudaStream_t s,
+                                       const void* scale, uint32_t scale_type, const void* base, uint32_t base_type,
+                                       float* pre, float* post, float* comb, float* scratch, Project&& project) {
+    static_assert(force_prefill_fast::kMhcMaxRows == mhc_behind_ar::kMhcSplitScratchMaxM);
+    force_prefill_fast::for_each_mhc_window(rows, [&](int first, int n) {
+        const int split_k = project(h4 + first * kHcMult * kHiddenSize, n);
+        rt_mhc_split_sinkhorn_kernel<<<n, 16, 0, s>>>(
+            scratch, scale, scale_type, base, base_type, pre + first * kHcMult, post + first * kHcMult,
+            comb + first * 16, n, scratch, rsqrt + first, split_k);
+    });
+}
+
 // Collapse 4 streams via `pre_mix` -> BF16 -> RMSNorm -> BF16 (vectorized uint4!)
 // Optionally fuses exact block-32 MXFP8 activation quantization directly into `act_fp8_out`/`act_sc_out`!
 template <bool USE_PDL = false>

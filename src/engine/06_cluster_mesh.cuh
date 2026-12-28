@@ -1103,6 +1103,8 @@ public:
                ring_proxy_.direct_mr_active() &&
                (M >= 1 && M <= ds41::engram_dpf::kCompactRoceMaxM) &&
                (M <= 96 || ring_decode_ag_enabled_) &&
+               // DS41_SHORT_PREFILL splits chunks of this size. With one of these off the split uses the links of the Engram thread.
+               (M <= 96 || (ring_prefill_ag_enabled_ && ring_prefill_rs_enabled_)) &&
                (static_cast<size_t>(M) * ds41::kHiddenSize <= ring_max_elems_);
     }
     // True iff ALL prefill GPU collectives (AG/A2A/RS/Direct-MR) run on GPU-Direct Ring QPs,
@@ -1122,14 +1124,17 @@ public:
 
     // All ranks take the smallest value that one of them has. For sizes that each rank derives from its own free
     // memory: ranks that differ would not start. `smallest_rank` gets the first rank with that value.
-    bool agree_on_smallest(int32_t& value, int& smallest_rank, const char* what) const {
+    bool agree_on_smallest(int32_t& value, int& smallest_rank, const char* what, bool guard = false) {
         struct Msg { uint32_t magic; int32_t value; int32_t rank; };
         constexpr uint32_t kMagic = 0x4D494E31u; // "MIN1"
+        // Old roots ignore the incoming rank and old workers send a plain rank. Either keeps the guard off.
+        constexpr int32_t kGuard = 1 << 16;
+        link_guard_ = guard;
         smallest_rank = rank_;
         if (world_size_ <= 1) return true;
         if (!connected_ || poisoned_) return false;
-        const Msg mine{kMagic, value, rank_};
-        Msg agreed = mine;
+        const Msg mine{kMagic, value, rank_ | (guard ? kGuard : 0)};
+        Msg agreed{kMagic, value, rank_};
         const auto recv = [&](int peer, Msg& m, int limit_sec) {
             const int fd = rank_ == 0 ? worker_ctrl_fds_[static_cast<size_t>(peer)] : rank0_ctrl_fd_;
             if (!recv_startup(rank_, peer, fd, &m, sizeof(m),
@@ -1145,8 +1150,10 @@ public:
             for (int r = 1; r < world_size_; ++r) {
                 Msg m{};
                 if (!recv(r, m, kStartupAgreementSec)) return false;
+                if ((m.rank & kGuard) == 0) link_guard_ = false;
                 if (m.value < agreed.value) agreed = Msg{kMagic, m.value, r};
             }
+            if (link_guard_) agreed.rank |= kGuard;
             for (int r = 1; r < world_size_; ++r) {
                 if (!startup_send(r, agreed, what)) return false;
             }
@@ -1154,7 +1161,8 @@ public:
             return false;
         }
         value = agreed.value;
-        smallest_rank = agreed.rank;
+        smallest_rank = agreed.rank & ~kGuard;
+        link_guard_ = (agreed.rank & kGuard) != 0;
         return true;
     }
 
@@ -1218,6 +1226,31 @@ public:
         }
         return true;
     }
+    bool enable_link_guard() const noexcept {
+        if (!link_guard_) return false;
+        for (int r = 0; r < world_size_; ++r) {
+            if (r == rank_ || (rank_ && r)) continue;
+            if (!control_keepalive(rank_ ? rank0_ctrl_fd_ : worker_ctrl_fds_[r])) {
+                std::fprintf(stderr, "[ds41_engine] rank=%d control keepalive unavailable for rank %d\n", rank_, r);
+            }
+        }
+        return true;
+    }
+
+    bool idle_control_ok(uint32_t* next_ms) const noexcept {
+        if (!link_guard_ || world_size_ <= 1 || rank_ != 0) return true;
+        for (int r = 1; r < world_size_; ++r) {
+#ifdef POLLRDHUP
+            pollfd p{worker_ctrl_fds_[r], POLLRDHUP, 0};
+            if (p.fd < 0 || (::poll(&p, 1, 0) > 0 && (p.revents & (POLLERR | POLLHUP | POLLRDHUP | POLLNVAL)))) return false;
+#else
+            if (closed_by_peer(worker_ctrl_fds_[r])) return false;
+#endif
+        }
+        if (*next_ms == 0u || *next_ms > 1000u) *next_ms = 1000u;
+        return true;
+    }
+
     bool is_clean_worker_shutdown() const noexcept {
         return worker_clean_shutdown_;
     }
@@ -1261,6 +1294,8 @@ public:
         }
         ds41::runtime::Tp4CommHooks hooks =
             ds41::runtime::make_roce_comm_hooks(rank_, world_size_, raw_ptrs);
+        hooks.graph_fold_short = graph_fold_short_;
+        hooks.tp2_wave_reset = tp2_wave_reset_;
         if (!tp_policy_.uses_rdma) return hooks;
 
         if (ds41::tp::ring_world(world_size_)) {
@@ -5776,6 +5811,8 @@ private:
         ds41::comm::ClusterCollectiveCaps local_caps{};
         local_caps.magic = ds41::comm::kClusterCapsMagic;
         local_caps.flags = ds41::comm::kClusterCapNone;
+        if (graph_fold_short_) local_caps.flags |= ds41::comm::kClusterCapGraphFoldShort;
+        if (tp2_wave_reset_) local_caps.flags |= ds41::comm::kClusterCapTp2WaveReset;
         if (ring_direct_active()) {
             local_caps.flags |= ds41::comm::kClusterCapRingDirect;
             local_caps.ring_max_elems = static_cast<uint64_t>(ring_max_elems_);
@@ -5853,6 +5890,8 @@ private:
             any_mismatch = (agreed != local_caps);
         }
 
+        graph_fold_short_ = (agreed.flags & ds41::comm::kClusterCapGraphFoldShort) != 0u;
+        tp2_wave_reset_ = (agreed.flags & ds41::comm::kClusterCapTp2WaveReset) != 0u;
         const bool agreed_ring = (agreed.flags & ds41::comm::kClusterCapRingDirect) != 0u;
 #if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
         if (sparknet_.active()) {
@@ -10777,6 +10816,8 @@ private:
 
     int rank_ = 0;
     int world_size_ = 1;
+    bool graph_fold_short_ = ds41::runtime::env_graph_fold_short();
+    bool tp2_wave_reset_ = ds41::tp2_prefill_tma::env_wave_reset();
     ds41::tp::TpFeaturePolicy tp_policy_{};
     bool connected_ = false;
     std::atomic<bool> poisoned_{false};
@@ -10789,6 +10830,7 @@ private:
     std::atomic<bool> prof_active_{false};
 
     std::array<int, ds41::kWorldSize> worker_ctrl_fds_{{-1, -1, -1, -1}};
+    bool link_guard_ = false;
     int rank0_ctrl_fd_ = -1;
     std::array<std::unique_ptr<ds41::comm::DualRailRoceLink>, ds41::kWorldSize> peer_links_{};
     std::unique_ptr<ds41::comm::DualRailRoceLink> aux_peer_link_{};

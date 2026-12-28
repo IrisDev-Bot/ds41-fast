@@ -820,6 +820,21 @@ inline CkptGateResult checkpoint_gate(int32_t ckpt_id, int32_t hit, int32_t prom
     return r;
 }
 
+// DS41_PREFIX_SCAN_SKIP (rank 0): no search through the parked prompts if none can beat the checkpoint.
+inline bool scan_skip_from_env() noexcept {
+    const char* e = std::getenv("DS41_PREFIX_SCAN_SKIP");
+    return e && std::strcmp(e, "1") == 0;
+}
+
+// Both planners replay at least kMinReplay rows. Ties keep the checkpoint.
+// Keep image diagnostics even when no donor can win.
+template<class Marks>
+inline bool skip_parked_scan(int32_t prompt, int32_t hit, const Marks& images,
+                             const std::vector<Marks>& slots) noexcept {
+    return hit > 0 && hit <= prompt && prompt - hit <= kMinReplay && images.empty() &&
+           std::all_of(slots.begin(), slots.end(), [](const auto& m) { return m.empty(); });
+}
+
 // Should a resume plan replace the checkpoint match (hit_len, exact)? Never against an
 // exact full-prompt hit; otherwise only if the replay is strictly cheaper. Resume never
 // consumes the donor, so nothing else is lost.

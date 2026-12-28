@@ -890,6 +890,7 @@ public:
     int               tp1_lm_layer_ = 0;
     int               tp1_lm_subs_;
     uint64_t          tp1_lm_fallbacks_ = 0;
+    bool              tp2_alone_ = false;
     bool                  tp2_join_on_ = true; // DS41_PREFILL_JOIN_CHUNKS
     int                   tp2_copy_slots_ = 0; // DS41_PREFILL_COPY_COLD
     std::vector<uint8_t*> tp2_copy_refs_;
@@ -1359,6 +1360,7 @@ struct Result {
     std::vector<uint32_t>  sampled;
     std::array<int, ds41::kNumLayers> sweeps{}, cold_reads{};
     uint64_t fallbacks = 0;
+    bool     alone = false;
     int      loans = 0, wasted = 0, one_passes = 0, directs = 0, copy_writes = 0;
 };
 
@@ -1443,6 +1445,7 @@ Result run(int from, int total, int subs, const std::function<void(Runtime&)>& c
     r.sweeps    = rt.sweeps;
     r.cold_reads = rt.cold_reads;
     r.fallbacks = rt.tp1_lm_fallbacks_;
+    r.alone     = rt.tp2_alone_;
     r.loans     = rt.tp2_proxy_.loans;
     r.wasted    = rt.wasted_prestreams;
     r.copy_writes = rt.copy_writes;
@@ -1552,11 +1555,18 @@ void test_two_ranks_agree() {
     for (const auto& [name, change] : cases) {
         for (int who = 0; who < 2; ++who) {
             if (who == 0 && std::string(name) == "switch") continue; // then nobody asks
-            const Result r = run2(0, total, 4, [&, &fn = change](Runtime& rt, int rank) { if (rank == who) fn(rt); });
+            const Result r = run2(0, total, 4, [&, &fn = change](Runtime& rt, int rank) {
+                rt.tp2_alone_ = rank == 0; // the command of a group does not tell the other rank
+                if (rank == who) fn(rt);
+            });
+            CHECK(!r.alone);
             if (r.fallbacks != 1u || r.loans != 0) std::fprintf(stderr, "case %s\n", name);
             CHECK(r.fallbacks == 1u && r.loans == 0 && r.kv == off.kv && r.sampled == off.sampled);
         }
     }
+    CHECK(run2(0, total, 4, [](Runtime& rt, int) { rt.tp2_alone_ = true; }).alone); // no fallback, nothing to change
+    const Result one = run(0, total, 4, [](Runtime& rt) { rt.tp2_alone_ = true; rt.glp_layer = 12; });
+    CHECK(one.fallbacks == 1u && one.alone); // one rank has nobody to tell
     // Each rank with its own half of the shared expert.
     const auto halves = [](Runtime& rt, int) { for (auto& w : rt.layers_) w.shared_replicated = false; };
     const Result a = run2(0, total, 0, halves), b = run2(0, total, 4, halves);

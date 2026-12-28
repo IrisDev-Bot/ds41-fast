@@ -2005,7 +2005,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             engine->tp4_runtime.set_next_vision_class(force_vis_class);
             if (force_vis_class) vis_tx_guard.local_inject_armed = true;
             const uint32_t class_flags = (force_vis_class ? kFwdFlagVisionClass : 0u) |
-                                         (force_prefill_class ? kFwdFlagForcePrefillClass : 0u);
+                                         (force_prefill_class ? kFwdFlagForcePrefillClass : 0u) |
+                                         (engine->tp4_runtime.tp2_tell_lone_request() ? kFwdFlagLoneRequest : 0u);
 
             // DS41_PREFILL_SLICE: no resident stream means no cuts, and then nothing below changes.
             r.stepped = true;
@@ -3126,9 +3127,13 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             }
             int draft_limit = verify_limit;
             if (!binv_exact_bv_step && !smdp_rls_multi_pre && engine->b18_policy > 0) {
-                const int b18_rows = ds41::conc_unify::resolve_conc_b18_row_cap(
-                    active_decode, engine->conc_unify_cfg.conc_unify,
-                    RowBudget::row_budget(active_decode, engine->b18_policy));
+                // C1Block can switch random streams when the batch drains.
+                const bool wide = binv_exact && adapt_wide_step && !tp2_gov_step && !knapsack_applied &&
+                    engine->spec_verify_policy == ds41::bverify::SpecVerifyPolicy::Gumbel;
+                const int b18_rows = engine->draft_policy.predraft_b18_rows(
+                    active_decode, adapt_cfg.conc_unify, RowBudget::row_budget(active_decode, engine->b18_policy),
+                    engine->cfg.world_size, wide, step_c16_blk,
+                    std::min({verify_limit, engine->profiled_budget_cfg.max_rows, engine->tp4_runtime.logits_buf_rows()}));
                 draft_limit = std::min(draft_limit, b18_rows);
             }
             max_spec_k_cap = 0;
@@ -5051,6 +5056,10 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 const bool profiled_budget_multi =
                     profiled_budget_step && use_b18_multi && !any_block_verify_draft &&
                     engine->profiled_budget_cfg.applies(static_cast<int>(dec_slots.size()));
+                const bool tail_price = profiled_budget_multi && tp2_gov_step && binv_exact &&
+                    engine->tp2_dynamic_k.tail_price(live_request_count, static_cast<int>(dec_slots.size())) &&
+                    engine->spec_verify_policy == ds41::bverify::SpecVerifyPolicy::Gumbel &&
+                    !engine->profiled_budget_cfg.sweep && !edit_copy_chats_step;
                 const char* irls_env = std::getenv("DS41_MARGIN_IRLS");
                 const bool irls_opt_in = (irls_env && irls_env[0] != '\0' && std::atoi(irls_env) != 0);
                 std::vector<ds41::BlockVerifySurvivalEstimator> cg_estimators;
@@ -5213,6 +5222,19 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         engine->budget_sweep.next(static_cast<int>(dec_slots.size()), budget.rows, drafting, mean_ctx);
                     }
                     pruned_ks = std::move(budget.drafts);
+                    if (tail_price) {
+                        for (size_t i = 0; i < dec_slots.size(); ++i) {
+                            const auto& sds = dec_slots[i];
+                            const bool copy = sds.draft_source == ds41::c1::DraftSource::PLD;
+                            if (!copy && sds.neural_idx < 0) continue;
+                            pruned_ks[i] = ds41::offload_price::tail_depth(
+                                pruned_ks[i], engine->tp2_dynamic_k.p_cold_ewma(), copy, [&](int d) {
+                                    if (!copy) return cg_surv_probs[i][d - 1];
+                                    const auto& h = engine->reqs.at(sds.req_id).wide_copy_policy;
+                                    return adapt::copy_survival(d, sds.copy_match_len, h.km_survival(d), h.history_size());
+                                });
+                        }
+                    }
                 } else if (use_b18_multi) {
                     const float thr = engine->conf_sched.threshold_for(static_cast<int>(dec_slots.size()));
                     ds41::moe_tetris::BatchTetrisContext b18_tetris_ctx{};
@@ -5745,6 +5767,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             bool    fork_is_wpr_promo[kMaxWireForkBranches]   = {false, false, false, false};
             int32_t fork_cont_toks[ds41::ytree_p28a::kMaxContSteps] = {-1, -1};
             bool    fork_stochastic_w1 = false;
+            const bool solo_prep = ds41::multislot_sync::solo_prep(
+                engine->kv_solo_prep, static_cast<int>(engine->cfg.world_size),
+                engine->tp4_runtime.kv_batch_snapshot_enabled(), snap_slot_ids.size(), dec_slots.size() == 1u);
             WireForkCmd pending_prepare_fork_cmd{};
             const bool sam_fork_compatible =
                 dec_slots.empty() ? false :
@@ -5954,7 +5979,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     const bool fork_pages_ok = (growth + private_pages >= 0) &&
                         (growth + private_pages <= pool.free_mapped_pages());
                     if (fork_pages_ok &&
-                        exec_prepare_fork_locked(engine, fc)) {
+                        exec_prepare_fork_locked(engine, fc, solo_prep)) {
                         engine->step_committed_mutation = true;
                         pending_prepare_fork_cmd = fc;
                         fork_active_count = fc.num_forks;
@@ -6135,12 +6160,14 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             }
             produced.reserve(produced.size() + static_cast<size_t>(total_verify_rows) + dec_slots.size());
             finished_ids.reserve(finished_ids.size() + dec_slots.size());
+            const bool lone_decode = engine->tp4_runtime.tp2_lone_decode();
             if (engine->cluster.is_active()) {
                 auto tb = dp ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 const uint32_t fwd_extra_flags =
                     (keep_logits_eff ? 8u : 0u) |
                     (all_block_verify_exec ? 16u : 0u) |
                     (disable_pb_cert_step ? kFwdFlagDisablePbCert : 0u) |
+                    (lone_decode ? kFwdFlagLoneRequest : 0u) |
                     decode_glp_fwd_flag | pipe_cmd;
                 if (!engine->cluster.broadcast_forward(
                         v_slots.data(), v_tokens.data(), v_positions.data(), v_sps.data(),
@@ -6161,7 +6188,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             engine->step_committed_mutation = true;
             if (B_snap > 0) {
                 auto tsnap = dp ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                if (engine->tp4_runtime.kv_batch_snapshot_enabled() && B_snap > 1) {
+                if (solo_prep) ++engine->kv_solo_preps;
+                if (solo_prep || (engine->tp4_runtime.kv_batch_snapshot_enabled() && B_snap > 1)) {
                     if (!engine->tp4_runtime.kv_pool().snapshot_slots_for_spec_batch(
                             snap_slot_ids.data(), snap_ks.data(), B_snap, engine->tp4_runtime.stream())) {
                         std::fprintf(stderr, "[ds41_engine] rank=0 batch spec snapshot failed: tearing down mesh\n");
@@ -6199,6 +6227,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             fout.keep_full_logits = keep_logits_eff;
             fout.skip_target_sample = all_block_verify_exec;
             fout.disable_pb_cert = disable_pb_cert_step;
+            fout.lone_request = lone_decode;
             fout.cold_shield = shield;
             // forward_tokens invalidates the draft posterior and may queue the next draft.
             if (use_spec_dspark && !use_spec_eagle3 && use_gumbel_top8_step) {

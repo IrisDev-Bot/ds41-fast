@@ -501,6 +501,7 @@ bool Ds41Tp4Runtime::forward_tokens_tp1_layer_major(
         return false;
     };
     const auto one_by_one = [&](const char* reason) {
+        if (weights_->world_size() > 1) tp2_alone_ = false; // the command of a group does not tell the other rank
         const uint64_t n = ++tp1_lm_fallbacks_;
         if (n <= 3ULL || (n & (n - 1ULL)) == 0ULL) {
             std::fprintf(stderr, "[ds41_tp1_lm] %d chunks of %d rows run one by one: %s (count=%llu)\n",

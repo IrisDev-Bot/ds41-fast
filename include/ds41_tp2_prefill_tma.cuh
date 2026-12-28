@@ -13,6 +13,8 @@ struct P24aJoinedRows : P24aJoinedTag, ds41::tp2_prefill_tma::JoinedRows {
     }
 };
 
+struct P24aBlockedRows : P24aJoinedRows {};
+
 struct Tp2WaveLaunch {
     // The chunk. `shared` is the output of the shared expert and may alias `out`.
     const uint8_t* act_fp8;
@@ -51,6 +53,7 @@ struct Tp2WaveLaunch {
     // Not null: the CSR joins the rows of several chunks. Then act_fp8, act_scale, out and ticket are not read, shared
     // only as a flag, and M is no more than an estimate of the rows.
     const ds41::tp2_prefill_tma::JoinedRows* joined = nullptr;
+    bool block_w2 = false;
 };
 
 template <bool FRESH, bool DISCARD, bool ONE_FENCE, int I>
@@ -64,11 +67,13 @@ void launch_tp2_wave_w2(const Tp2WaveLaunch& w, float* acc, int group, cudaStrea
             nullptr, 0u, /*q_rows=*/w.M, 0, 0, 0, nullptr, 0, /*m_est_override=*/w.M);
 }
 
-template <bool ONE_FENCE, int I>
+template <bool ONE_FENCE, int I, class Tx = P24aJoinedRows>
 void launch_tp2_wave_w2_joined(const Tp2WaveLaunch& w, cudaStream_t stream) {
     namespace tma = ds41::tp2_prefill_tma;
-    const P24aJoinedRows rows{{}, *w.joined};
-    rt_prefill_moe_w2_p24a_kernel<false, false, false, false, P24aJoinedRows, true, ONE_FENCE, false, I>
+    static_assert(tma::kW2Bands == 20 && tma::kTileRows == 128);
+    Tx rows{};
+    static_cast<tma::JoinedRows&>(rows) = *w.joined;
+    rt_prefill_moe_w2_p24a_kernel<false, false, false, false, Tx, true, ONE_FENCE, false, I>
         <<<w.sm_count, 512, 65536, stream>>>(
             w.inter_fp8, w.inter_scale, w.expert_rows, w.pair_slot, w.expert_offs, w.active_exp,
             w.tile_ei, w.tile_moff, w.num_tiles, w.table->w2, w.table->s2, nullptr,
@@ -109,6 +114,12 @@ inline constexpr bool tp2_w2_hints_v = DISCARD && FUSED && !FRESH && I == ds41::
 inline cudaError_t init_tp2_w2_hints() {
     return cudaFuncSetAttribute(
         rt_prefill_moe_w2_p24a_kernel<true, true, false, false, P24aRawTx, false, true, false, ds41::tp2_prefill_tma::kInter, true>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+}
+
+inline cudaError_t init_tp1_block_w2() {
+    return cudaFuncSetAttribute(
+        rt_prefill_moe_w2_p24a_kernel<false, false, false, false, P24aBlockedRows, true, true, false, ds41::tp2_prefill_tma::kInterTp1>,
         cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
 }
 
@@ -175,16 +186,16 @@ inline cudaError_t launch_tp2_wave_w1w3(const Tp2WaveLaunch& w, cudaStream_t str
     return cudaGetLastError();
 }
 
-// W1/W3, then W2 into the output.
-inline cudaError_t launch_tp2_prefill_wave_tma(const Tp2WaveLaunch& w, cudaStream_t stream) {
+inline cudaError_t launch_tp2_wave_output(const Tp2WaveLaunch& w, cudaStream_t stream) {
     namespace tma = ds41::tp2_prefill_tma;
-    const cudaError_t err = launch_tp2_wave_w1w3(w, stream);
-    if (err != cudaSuccess) return err;
     return with_tp2_wave_width(w.inter, [&](auto width) {
         constexpr int I = decltype(width)::value;
         const auto w2 = [&](auto one_fence) {
             constexpr bool kOne = decltype(one_fence)::value;
             if (w.joined) {
+                if constexpr (kOne && I == tma::kInterTp1) {
+                    if (w.block_w2) return launch_tp2_wave_w2_joined<kOne, I, P24aBlockedRows>(w, stream);
+                }
                 launch_tp2_wave_w2_joined<kOne, I>(w, stream);
             } else if (w.only) {
                 // Every slot of a row is here: accumulate a few bands at a time in the L2-resident band buffer.
@@ -196,6 +207,12 @@ inline cudaError_t launch_tp2_prefill_wave_tma(const Tp2WaveLaunch& w, cudaStrea
         if (w.one_fence) w2(std::true_type{}); else w2(std::false_type{});
         return cudaGetLastError();
     });
+}
+
+// W1/W3, then W2 into the output.
+inline cudaError_t launch_tp2_prefill_wave_tma(const Tp2WaveLaunch& w, cudaStream_t stream) {
+    const cudaError_t err = launch_tp2_wave_w1w3(w, stream);
+    return err == cudaSuccess ? launch_tp2_wave_output(w, stream) : err;
 }
 
 // DS41_TP2_PREFILL_ONE_W2: copies of the W2 half of cold experts, so that their slots are free before W2 runs.

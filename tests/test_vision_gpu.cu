@@ -350,7 +350,7 @@ static void test_engram_mask_and_bias_vl_gpu() {
     std::printf("[PASS] test_engram_mask_and_bias_vl_gpu (Engram gate=0 + 4K CED/Cyclic-4 bias_vl exact on GPU)\n");
 }
 
-static void test_full_encoder_with_pack(const char* pack_path) {
+static void test_full_encoder_with_pack(const char* pack_path, bool step = false) {
     std::string err;
     VisionPackSummary sum{};
     assert(verify_vision_pack_host(pack_path, &sum, &err));
@@ -371,6 +371,7 @@ static void test_full_encoder_with_pack(const char* pack_path) {
 
     VisionEncoder1214 enc;
     assert(enc.init_from_pack(vmm, &err));
+    if (step) enc.set_vit_mma(ds41::vision_vit_mma::env_enabled());
     assert(enc.is_ready());
     assert(enc.weights().zero_copy && enc.weights().d_slab == nullptr && enc.weights().slab_bytes == 0u);
     assert(enc.reserve_max_workspace(&err));
@@ -410,7 +411,7 @@ static void test_full_encoder_with_pack(const char* pack_path) {
     // 4. TP4 sharded encoder parity vs TP1 (4 zero-copy ranks bound from the same pack!)
     {
         VisionEncoder1214 enc_tp[4];
-        for (uint32_t r = 0u; r < 4u; ++r) {
+        for (uint32_t r = 0u; !step && r < 4u; ++r) {
             assert(enc_tp[r].init_from_pack(vmm, &err, r, 4u));
             assert(enc_tp[r].is_ready() && enc_tp[r].is_tp_sharded());
             assert(enc_tp[r].weights().zero_copy && !enc_tp[r].weights().pack_sharded);
@@ -419,7 +420,7 @@ static void test_full_encoder_with_pack(const char* pack_path) {
         }
 
         // Sliced weights must not run through the single-rank path: it would return wrong features without an error.
-        {
+        if (!step) {
             const VisionGrid1214 grid{6u, 6u};
             std::vector<float> patches(size_t(grid.num_patches()) * VisionConfig1214::kPatchDim, 0.25f);
             __nv_bfloat16* d_out = alloc_bf16(size_t(grid.num_span_tokens()) * VisionConfig1214::kTextHidden);
@@ -436,7 +437,8 @@ static void test_full_encoder_with_pack(const char* pack_path) {
 
         // Small, typical, large, and the widest strip the workspace is sized for.
         const VisionGrid1214 tp_grids[] = {{6u, 6u}, {28u, 38u}, {54u, 54u}, {3u, 3063u}};
-        for (const auto& grid : tp_grids) {
+        const VisionGrid1214 step_grids[] = {{39u, 39u}, {74u, 74u}, {93u, 93u}, {3u, 3063u}};
+        for (const auto& grid : (step ? step_grids : tp_grids)) {
             assert(grid.valid());
             const size_t patch_elems = size_t(grid.num_patches()) * VisionConfig1214::kPatchDim;
             std::vector<float> h_patches_f32(patch_elems);
@@ -468,17 +470,18 @@ static void test_full_encoder_with_pack(const char* pack_path) {
                 assert(enc.reserved_workspace_bytes() == reserved);
             }
             // DS41_VISION_ASYNC: the same bytes in resumable units, with a sync after each, in the reserved memory.
-            for (const bool mma : {false, true}) for (const uint32_t rows : {64u, 1024u}) { // mma: DS41_VISION_VIT_MMA, on by default
+            namespace vj = ds41::vision_job;
+            const auto cold = vj::sliced_plan(grid.n_vit_h, grid.n_vit_w, vj::CostModel{}.attn_ns_per_pair());
+            const bool mma_before = enc.vit_mma();
+            // mma: DS41_VISION_VIT_MMA, on by default
+            for (const bool mma : {false, true}) for (const uint32_t rows : {step ? cold.attn_rows : 64u, step ? 128u : 1024u}) {
                 enc.set_vit_mma(mma);
-                __nv_bfloat16* d_whole = alloc_bf16(span_elems);
-                assert(enc.encode_span_from_host_patches(h_patches_f32.data(), grid, d_whole, nullptr, VisionConfig1214{}, &err));
-                const auto whole = download_bf16(d_whole, span_elems);
-                cudaFree(d_whole);
-                namespace vj = ds41::vision_job;
+                const auto whole = encode_tp1(h_patches_f32);
                 const size_t reserved = enc.reserved_workspace_bytes();
                 const vj::UnitPlan plan{grid.n_vit_h, grid.n_vit_w, rows};
                 std::vector<uint16_t> span(span_elems, 0xFFFFu);
                 __nv_bfloat16* d_other = alloc_bf16(span_elems);
+                if (step) assert(cudaMemset(d_other, 0, span_elems * 2u) == cudaSuccess);
                 assert(enc.begin_units(11u, plan, &err) && enc.open_job() == 11u);
                 assert(!enc.begin_units(12u, plan, &err));
                 for (uint32_t i = 0u; i < plan.count(); ++i) {
@@ -491,6 +494,11 @@ static void test_full_encoder_with_pack(const char* pack_path) {
                     assert(!enc.finish_units(11u, span.data(), nullptr, &err)); // not complete yet
                     assert(enc.run_unit(next, h_patches_bf16.data(), nullptr, VisionConfig1214{}, &err));
                     assert(cudaDeviceSynchronize() == cudaSuccess);
+                    if (step && plan.at(i).kind == vj::UnitKind::AttnRows) {
+                        kernels::launch_add_bias_bf16(d_other, enc.weights().aligner_w2_b,
+                                                      grid.num_span_tokens(), VisionConfig1214::kTextHidden, nullptr);
+                        assert(cudaDeviceSynchronize() == cudaSuccess);
+                    }
                     assert(!enc.run_unit(next, h_patches_bf16.data(), nullptr, VisionConfig1214{}, &err)); // repeat
                     if (i == plan.count() / 2u) { // another encode must not touch the paused one
                         assert(!enc.encode_span_from_host_patches(
@@ -502,9 +510,17 @@ static void test_full_encoder_with_pack(const char* pack_path) {
                 enc.drop_units();
                 assert(enc.open_job() == 0u && enc.reserved_workspace_bytes() == reserved);
                 assert(whole.size() == span_elems && std::memcmp(span.data(), whole.data(), span_elems * 2u) == 0);
+                if (step) {
+                    span.back() ^= 1u;
+                    assert(std::memcmp(span.data(), whole.data(), span_elems * 2u) != 0);
+                    assert(std::memcmp(encode_tp1(h_patches_f32).data(), whole.data(), span_elems * 2u) == 0);
+                    std::printf("[PASS] direct/sliced/direct grid=%ux%u rows=%u mma=%d\n",
+                                grid.n_vit_h, grid.n_vit_w, rows, int(enc.vit_mma()));
+                }
                 cudaFree(d_other);
             }
-            enc.set_vit_mma(false);
+            enc.set_vit_mma(mma_before);
+            if (step) continue;
             // Noise floor: what TP1 itself does when one input value per patch moves by one BF16 ULP. TP4 sums
             // in another order, so 32 BF16 layers amplify its rounding differences in the same way.
             auto h_patches_ulp = h_patches_f32;
@@ -854,6 +870,10 @@ static void test_tp4_sharded_kernels_gpu() {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 3 && std::strcmp(argv[1], "--step") == 0) {
+        test_full_encoder_with_pack(argv[2], true);
+        return 0;
+    }
     test_isolated_kernels_gpu_vs_cpu();
     test_tp4_sharded_kernels_gpu();
     test_tp4_sharded_attention_and_mlp_gpu();

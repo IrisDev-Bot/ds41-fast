@@ -24,6 +24,9 @@
 // Exit code: 0 = every byte equal, 1 = a difference or a CUDA error.
 #include "ds41_tp2_compact_slot.hpp"
 #include "ds41_tp2_split_moe.cuh"
+#include "tp2_quiesce.hpp"
+#include "ds41_tp2_ws_loan.hpp"
+#include "ds41_tp_layout.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -195,14 +198,14 @@ struct Rig {
         for (int i = 0; i < in_use; ++i) if (moves(i)) { hot[miss(i)] = src(from(i)); ids[miss(i)] = home(i); }
         db->out_promo_seq = db->done_seq = seq;
     }
-    void early(int grid, bool wait = true, bool skip_if_complete = false) {
+    void early(int grid, bool wait = true, bool skip_if_complete = false, bool idle = false) {
         if (wait) CHECK_CUDA(sp::launch_tp2_wait_cold_w13(db, d_req, d_wait, d_nc, d_fault, s, 1000u, nullptr, nullptr, nullptr, nullptr, d_orders, skip_if_complete));
-        sp::rt_tp2_promote_w13_early_kernel<<<grid, 256, 0, s>>>(db, d_req, d_wait, d_orders, d_ctr, kLayer, slot);
+        (idle ? sp::rt_tp2_promote_w13_early_kernel<true> : sp::rt_tp2_promote_w13_early_kernel<false>)<<<grid, 256, 0, s>>>(db, d_req, d_wait, d_orders, d_ctr, kLayer, slot);
         CHECK_CUDA(cudaGetLastError());
     }
-    void movers(int grid, uint32_t max_spins = 1000u) {
-        sp::rt_tp2_wait_movers_kernel<<<1, 32, 0, s>>>(db, d_req, d_wait, d_fault, max_spins, d_orders);
-        sp::rt_tp2_copy_movers_kernel<<<grid, 256, 0, s>>>(db, d_req, d_wait, d_orders, kLayer, slot);
+    void movers(int grid, uint32_t max_spins = 1000u, bool idle = false) {
+        (idle ? sp::rt_tp2_wait_movers_kernel<true> : sp::rt_tp2_wait_movers_kernel<false>)<<<1, 32, 0, s>>>(db, d_req, d_wait, d_fault, max_spins, d_orders);
+        (idle ? sp::rt_tp2_copy_movers_kernel<true> : sp::rt_tp2_copy_movers_kernel<false>)<<<grid, 256, 0, s>>>(db, d_req, d_wait, d_orders, kLayer, slot);
         CHECK_CUDA(cudaGetLastError());
     }
     bool movers_done(uint64_t seq) {
@@ -238,10 +241,10 @@ struct Rig {
     void wait_w2() {
         CHECK_CUDA(sp::launch_tp2_wait_cold(db, d_req, d_wait, d_nc, d_fault, s, 1000u, nullptr, nullptr, nullptr, nullptr, d_orders));
     }
-    void promote(int grid, bool early_w13, uint32_t* fault = nullptr, bool wait = true, bool hold = false) {
+    void promote(int grid, bool early_w13, uint32_t* fault = nullptr, bool wait = true, bool hold = false, bool idle = false) {
         if (wait) wait_w2();
         CHECK_CUDA(sp::launch_tp2_promote_staging_to_resident(db, d_req, d_wait, fault ? fault : d_fault, hot, cold, d_ctr, kLayer, s, slot,
-                                                              grid, ids, cold_ids, d_eids, d_nc, nullptr, 0, nullptr, 0, early_w13, d_orders, hold));
+                                                              grid, ids, cold_ids, d_eids, d_nc, nullptr, 0, nullptr, 0, early_w13, d_orders, hold, idle));
     }
     // What a layer holds back. `only_if`: at the start of a layer that misses experts if *d_wait says so, else at the end of a pass.
     void held(int grid, bool only_if) {
@@ -322,6 +325,108 @@ struct Rig {
         }
     }
 };
+
+void check_idle_moves() {
+    Rig r(2304, Form::kCompactFile);
+    constexpr int grid = sp::IdleMoves::kBlocks;
+    r.moving = 7u;
+    auto prepare = [&](uint64_t seq, bool idle) {
+        r.arm(seq, true);
+        r.land(false);
+        r.land(true);
+        r.w2_done(seq);
+        if (idle) for (int i : {0, 2}) r.db->out_promotions[i].staging_slot = kTp2ParkedResident;
+    };
+    prepare(1, false);
+    r.movers(grid);
+    r.early(grid);
+    r.promote(grid, true);
+    CHECK_CUDA(cudaStreamSynchronize(r.s));
+    CHECK(r.published(1));
+    const auto want = r.slots();
+
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    CHECK_CUDA(cudaStreamBeginCapture(r.s, cudaStreamCaptureModeGlobal));
+    r.movers(grid, 1000u, true);
+    r.early(grid, true, false, true);
+    r.promote(grid, true, nullptr, true, false, true);
+    CHECK_CUDA(cudaStreamEndCapture(r.s, &graph));
+    CHECK_CUDA(cudaGraphInstantiate(&exec, graph, 0));
+    const auto drain = [&] {
+        sp::rt_tp2_drain_idle_kernel<<<grid, 256, 0, r.s>>>(r.db, r.d_fault, r.d_orders, r.slot, r.tables, r.id_tables);
+        CHECK_CUDA(cudaStreamSynchronize(r.s));
+    };
+    for (uint64_t seq : {2u, 4u, 6u}) {
+        prepare(seq, true);
+        CHECK_CUDA(cudaGraphLaunch(exec, r.s));
+        CHECK_CUDA(cudaStreamSynchronize(r.s));
+        CHECK(r.db->promo_done_seq == seq && r.db->idle_pending == 2);
+        r.check_some(0b11010u);
+        for (int i : {0, 2}) CHECK(r.hot[r.eid(i)] == r.cell(r.from(i)) && r.ids[r.eid(i)] == r.home(i));
+        if (seq == 6) {
+            *r.d_fault = kTp2FaultIoError;
+            drain();
+            CHECK(r.db->idle_pending == 2 && r.hot[r.eid(0)] == r.cell(0));
+            break;
+        }
+        // Plant a partial first copy. Poison the finished prefix so a restart at zero fails.
+        constexpr uint32_t prefix = 3u << 20;
+        CHECK_CUDA(cudaMemcpy(r.resident, r.cells, prefix, cudaMemcpyHostToDevice));
+        std::memset(r.cells, 0x55, prefix);
+        uint32_t progress[grid];
+        std::fill_n(progress, grid, prefix);
+        CHECK_CUDA(cudaMemcpy(r.d_orders->idle.progress, progress, sizeof(progress), cudaMemcpyHostToDevice));
+        if (seq == 2) {
+            drain(); // all remaining layers hot
+            CHECK(r.db->idle_drained == 2);
+        } else {
+            // Next request has a wait but no new records. Reuse the doorbell before the copies finish.
+            r.db->out_num_promotions = 0;
+            r.db->early_promo_seq = seq + 1;
+            const uint64_t next = seq + 1;
+            CHECK_CUDA(cudaMemcpy(r.d_req, &next, sizeof(next), cudaMemcpyHostToDevice));
+            r.movers(grid, 1000u, true);
+            CHECK_CUDA(cudaStreamSynchronize(r.s));
+            CHECK(r.db->idle_pending == 2);
+            r.db->w13_done_seq = r.db->done_seq = r.db->out_promo_seq = next;
+            r.promote(grid, false, nullptr, true, false, true);
+            CHECK_CUDA(cudaStreamSynchronize(r.s));
+            CHECK(r.db->promo_done_seq == next);
+        }
+        CHECK(r.db->idle_pending == 0 && !r.db->fault && r.slots() == want);
+        for (int i : {0, 2}) CHECK(r.hot[r.eid(i)] == r.ref(r.to(i)) && r.ids[r.eid(i)] == r.to(i));
+    }
+    CHECK_CUDA(cudaGraphExecDestroy(exec));
+    CHECK_CUDA(cudaGraphDestroy(graph));
+
+    // Same two movers. Time only the release behind W2, excluding copies and the pass drain.
+    CHECK_CUDA(cudaMemset(r.d_orders, 0, sizeof(*r.d_orders)));
+    cudaEvent_t a, b;
+    CHECK_CUDA(cudaEventCreate(&a));
+    CHECK_CUDA(cudaEventCreate(&b));
+    double us[2]{};
+    for (uint64_t seq = 8; seq < 52; ++seq) {
+        const bool idle = seq % 4 == 1 || seq % 4 == 2;
+        r.arm(seq, true, 2);
+        r.w2_done(seq);
+        if (idle) for (int i : {0, 1}) r.db->out_promotions[i].staging_slot = kTp2ParkedResident;
+        r.movers(grid, 1000u, idle);
+        r.wait_w2();
+        CHECK_CUDA(cudaEventRecord(a, r.s));
+        r.promote(grid, false, nullptr, false, false, idle);
+        CHECK_CUDA(cudaEventRecord(b, r.s));
+        CHECK_CUDA(cudaEventSynchronize(b));
+        CHECK(!r.db->fault && r.db->promo_done_seq == seq && r.db->idle_pending == (idle ? 2u : 0u));
+        float ms = 0;
+        CHECK_CUDA(cudaEventElapsedTime(&ms, a, b));
+        if (seq >= 12) us[idle] += ms * 1000.0 / 20;
+        if (idle) drain();
+    }
+    CHECK_CUDA(cudaEventDestroy(a));
+    CHECK_CUDA(cudaEventDestroy(b));
+    std::printf("idle movers PASS, release pair us: stock %.3f parked %.3f delta %+.3f\n", us[0], us[1], us[1] - us[0]);
+}
 
 void check_movers(Rig& r, int grid) {
     CHECK_CUDA(cudaMemset(r.d_orders, 0, sizeof(*r.d_orders)));
@@ -420,15 +525,92 @@ void check_movers(Rig& r, int grid) {
     r.moving = 0u;
 }
 
+// Replay into both SP outputs, comparing every byte with ordinary resident slots.
+void check_sp_scratch(Form form) {
+    namespace ws = ds41::tp2_ws;
+    Rig r(1152, form);
+    const size_t rows = ds41::tp::sp_stride(ds41::tp::sp_alloc_rows(18432, 2), 2);
+    const size_t bytes = rows * ds41::kHiddenSize * 2u, guard = 256u;
+    uint8_t* mem = nullptr;
+    const size_t total = 2 * bytes + 3 * guard;
+    CHECK_CUDA(cudaMalloc(&mem, total));
+    const uintptr_t a = reinterpret_cast<uintptr_t>(mem) + guard, b = a + bytes + guard;
+    const ws::SpOutputs out{{{a, a + bytes}, {b, b + bytes}}};
+    const uint64_t vote = ws::sp_vote("2", true, out), votes[] = {vote, vote};
+    std::vector<ws::Span> tails;
+    uint32_t loan = 0;
+    CHECK(ws::sp_agreed(2, votes, out, r.stride, tails, loan) && loan == 20);
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    CHECK_CUDA(cudaStreamSynchronize(r.s));
+    CHECK_CUDA(cudaStreamBeginCapture(r.s, cudaStreamCaptureModeGlobal));
+    r.promote(16, false);
+    CHECK_CUDA(cudaStreamEndCapture(r.s, &graph));
+    CHECK_CUDA(cudaGraphInstantiate(&exec, graph, 0));
+    uint64_t seq = 0;
+    uint8_t* const ordinary = r.resident;
+    const auto run = [&](uint8_t* dst) {
+        r.resident = dst;
+        r.arm(++seq, false);
+        r.land(false); r.land(true); r.w2_done(seq);
+        if (dst == ordinary) r.promote(16, false);
+        else CHECK_CUDA(cudaGraphLaunch(exec, r.s));
+        CHECK_CUDA(cudaStreamSynchronize(r.s));
+        CHECK(r.published(seq) && r.counters_clear());
+        r.resident = ordinary;
+    };
+    std::vector<uint8_t> expected(total, 0xA5), got(total);
+    CHECK_CUDA(cudaMemset(mem, 0xA5, total));
+    for (const auto& region : ws::cut_slots(tails, r.stride)) {
+        CHECK(region.slots == 2 * kExperts);
+        for (int i = 0; i < 2; ++i) {
+            ++r.turn;
+            run(ordinary);
+            const auto ref = r.slots();
+            r.check_slots(ref);
+            auto* p = reinterpret_cast<uint8_t*>(region.first + i * ref.size());
+            run(p);
+            std::memcpy(expected.data() + (p - mem), ref.data(), ref.size());
+        }
+    }
+    CHECK_CUDA(cudaMemcpy(got.data(), mem, total, cudaMemcpyDeviceToHost));
+    CHECK(got == expected);
+    CHECK_CUDA(cudaGraphExecDestroy(exec));
+    CHECK_CUDA(cudaGraphDestroy(graph));
+    CHECK_CUDA(cudaFree(mem));
+}
+
 double ms(cudaEvent_t a, cudaEvent_t b) { float t = 0; CHECK_CUDA(cudaEventElapsedTime(&t, a, b)); return t; }
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--sp-scratch") == 0) {
+        for (const auto form : {Form::kRaw, Form::kCompactFile}) check_sp_scratch(form);
+        std::puts("PASS test-tp2-sp-scratch-gpu\nPASS");
+        return 0;
+    }
+    check_idle_moves();
+    if (argc > 1 && std::strcmp(argv[1], "idle") == 0) return 0;
     for (const int inter : {1152, 2304}) {
         for (const Form form : {Form::kRaw, Form::kCompactSlots, Form::kCompactFile}) {
             Rig r(inter, form);
             CHECK_CUDA(cudaStreamSynchronize(r.s));
             r.check_launcher_refuses();
+            std::vector<uint8_t> reference;
+            for (bool guard : {false, true}) {
+                r.arm(4, false); r.land(false); r.land(true); r.w2_done(4);
+                r.db->store_req_seq_release(4);
+                r.promote(16, false);
+                quiesce::Ds41Tp4Runtime rt{r.db, r.d_fault, guard};
+                CHECK(rt.tp2_quiesce_decode(nullptr) && r.db->load_promo_done_seq_acquire() == 4);
+                std::memset(r.staging, 0x5A, kExperts * r.slot);
+                CHECK_CUDA(cudaStreamSynchronize(r.s));
+                CHECK(r.published(4) && r.counters_clear());
+                auto got = r.slots();
+                r.check_slots(got); // wide scale rows can take different places in compact slots
+                if (!guard) reference.swap(got);
+                else if (form != Form::kCompactSlots) CHECK(got == reference);
+            }
             for (const int grid : {1, 16, 32, 48}) {
                 // The whole slot in one go.
                 r.arm(5, false); r.land(false); r.land(true); r.w2_done(5);
@@ -670,6 +852,6 @@ int main() {
             }
         }
     }
-    std::printf("PASS test_tp2_early_promote_gpu\n");
+    std::printf("PASS test_tp2_early_promote_gpu\nPASS\n");
     return 0;
 }

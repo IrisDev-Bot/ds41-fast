@@ -74,7 +74,7 @@ inline constexpr int prev_or_eq_canonical_decode_bucket(int M) noexcept {
 // (+ optional LM head) graph.
 // Every single host-branch inside `forward_tokens` for `M <= 192` is captured in this key:
 //   - `M`: exact batch token count (`1..192`)
-//   - `short_ctx`: `(max_pos_batch < 32)` -> controls `flash_splits` (1 vs 16/8/4/2) in attention
+//   - `short_ctx`: position below 32 unless decode_graph_short_ctx proves the split invariant
 //   - `all_same_slot`: `DecodeSlotLayout::one_slot` -> `q4_tc` vs `tc` indexer, contiguous KV writers
 //   - `mixed_slots`: `DecodeSlotLayout::mixed_slots` -> long-context tiles without shared page reads
 //   - `has_spec_snapshot`: `kv_pool_.has_any_spec_snapshot()` -> controls `rt_csa2_record_spec_even_kernel`
@@ -95,6 +95,20 @@ inline constexpr uint8_t kDecodeGraphSegmentFull = 0u;
 inline constexpr uint8_t kDecodeGraphSegmentA    = 1u;
 inline constexpr uint8_t kDecodeGraphSegmentB    = 2u;
 inline constexpr uint8_t kDecodeGraphSegmentC    = 3u;
+
+inline bool env_graph_fold_short() noexcept {
+    const char* v = std::getenv("DS41_GRAPH_FOLD_SHORT");
+    return v && v[0] == '1' && !v[1];
+}
+
+// Graph segments run without SP or forced prefill, M_q == M. Invariant flash
+// uses the same hint and split count across 32. Above 128 the contiguous
+// KV writer can bake a page prefix into the graph.
+inline constexpr bool decode_graph_short_ctx(int pos, int M, bool fold, bool invariant,
+                                             bool longctx, bool fp4, bool skip_idx) noexcept {
+    static_assert(tp::kHeadsPerGroup % 8 == 0);
+    return pos < 32 && !(fold && invariant && longctx && fp4 && skip_idx && M > 0 && M <= 128);
+}
 
 inline constexpr uint8_t decode_short_idx_skip_mask(int max_pos_batch, bool enabled) noexcept {
     if (!enabled) return 0u;

@@ -326,6 +326,7 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
     if (!rejoin_aux_stream("run_decode_graph_segment aux join")) {
         return false;
     }
+    if (run_epilogue && tp2_rotate_idle_ && M <= 5 && !tp2_drain_idle(err_out)) return false;
     return check_cuda(cudaGetLastError(), "run_decode_graph_segment", err_out);
 }
 
@@ -791,6 +792,8 @@ bool Ds41Tp4Runtime::forward_tokens(
     if (nvme_offload_active_ && !gin.is_prefill) {
         ++tp2_step_id_;
         tp2_new_chat_.end();
+        if (tp2_engram_in_wait_ && tp_policy_.sharded_engram && !tp2_router_pred_.by_misses && !is_prefill_for_win)
+            tp2_step_decoded_ |= tp2_decode_split_eligible(M);
         if (tp2_router_pred_.by_misses && !is_prefill_for_win) { // the scoring of a long prompt is no decode pass
             const bool router = tp2_guess_switch_.next(tp2_ewma_.missing, tp2_ewma_.named, tp2_ewma_.missing_known);
             const bool split = tp2_decode_split_eligible(M); // else nobody guesses
@@ -802,7 +805,12 @@ bool Ds41Tp4Runtime::forward_tokens(
         }
     }
     // The second half of a 32K pair was counted with the pair.
-    if (!tp2_lm_l20_handoff) tp2_begin_seed_chunk(slot_ids, positions, M);
+    if (!tp2_lm_l20_handoff) {
+        const bool last = (tp2_early_w13_rows_ || tp2_few_guesses_rows_ || tp2_seed_beside_rows_) && contiguous_single_slot &&
+                          !from_l20 && !vis_chunk_active_ && !share_part_ && !prefill_slice_cuts_ && forward_is_prefill_ &&
+                          static_cast<uint32_t>(positions[M - 1]) + 1u == prompt_total_len;
+        tp2_begin_seed_chunk(slot_ids, positions, M, last);
+    } else tp2_early_w13_chunk_ = tp2_few_guesses_chunk_ = tp2_seed_beside_chunk_ = false;
     gin.world_size            = weights_->world_size();
     gin.ring_direct_active    = comm_.is_graph_capturable;
     gin.ring_max_elems        = comm_.graph_max_allreduce_elems;
@@ -1494,7 +1502,11 @@ bool Ds41Tp4Runtime::forward_tokens(
             const bool lctx_on = env_longctx_opt();
             DecodeGraphKey gkey_base{};
             gkey_base.M                  = M;
-            gkey_base.short_ctx          = (max_pos_batch < 32) ? 1u : 0u;
+            const bool skip_idx = env_decode_short_idx_skip();
+            const bool invariant = env_batch_invariant_exact() > 0;
+            gkey_base.short_ctx = decode_graph_short_ctx(max_pos_batch, M, comm_.graph_fold_short, invariant,
+                                                         lctx_on, kv_pool_.d_comp_kv_fp4_pool() != nullptr, skip_idx);
+            if (comm_.graph_fold_short && max_pos_batch < 32 && !gkey_base.short_ctx) ++graph_folds_;
             gkey_base.has_spec_snapshot  = kv_pool_.has_active_fork() ? 2u : (kv_pool_.has_any_spec_snapshot() ? 1u : 0u);
             gkey_base.do_head            = do_head ? 1u : 0u;
             gkey_base.engram_mask        = 0u;
@@ -1504,7 +1516,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                 (env_l2pf() ? 4u : 0u) |
                 (env_decode_fused() ? 8u : 0u) |
                 (lctx_on ? 16u : 0u) |
-                ((env_batch_invariant_exact() > 0) ? 32u : 0u) |
+                (invariant ? 32u : 0u) |
                 ((max_pos_batch >= 16384) ? 64u : 0u) |
                 ((lctx_on && min_pos_batch >= 16384) ? 128u : 0u));
             gkey_base.keep_full_logits   = keep_full_logits_graph_ok ? 1u : 0u;
@@ -1518,7 +1530,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                 (d_lm_arg_local_ != nullptr) && (d_lm_arg_gather_ != nullptr) &&
                 graph_ring_argmax_;
             gkey_base.short_idx_skip     = static_cast<uint8_t>(
-                decode_short_idx_skip_mask(max_pos_batch, env_decode_short_idx_skip()) |
+                decode_short_idx_skip_mask(max_pos_batch, skip_idx) |
                 (use_pb_cert_stage1_graph ? 0x04u : 0x00u) |
                 (use_graph_ring_argmax ? 0x08u : 0x00u) |
                 (static_cast<uint8_t>(ds41::p17g::parse_head_split_env()) << 4) |
@@ -1719,7 +1731,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                 l14_lid);
 
             uint8_t engram_bits = 0u;
-            tp2_pass_open_ = tp2_promo_in_wait_ != 0; // closed behind the last segment, a return before that leaves it open
+            tp2_pass_open_ = tp2_promo_in_wait_ != 0 || (tp2_rotate_idle_ && M <= 5); // closed behind the last segment, a return before that leaves it open
             if (use_engram_split) {
                 prestaged_engram_mask_ = 0x80u;
                 stop_early_prefetch(); // draft -> verify seam: layer 0 starts now
@@ -1727,6 +1739,8 @@ bool Ds41Tp4Runtime::forward_tokens(
                 // that path never does.
                 const bool l14_early = early_l14_active(M, use_engram_split);
                 const int  in_wait   = l14_early && nvme_offload_takes_decode_split(M, /*sp_active=*/false, force_prefill_class_active_)
+                                       && tp2_engram_in_wait_ && ds41::early_work::wait_for_l14(
+                                           weights_->world_size(), out != nullptr && out->lone_request && all_same_slot, tp2_ewma_.missing)
                                            ? tp2_engram_in_wait_ : 0;
                 const uint32_t before = in_wait ? static_cast<uint32_t>(tp2_doorbell_host_->load_req_seq_acquire()) : 0u; // the last pass is over
                 // Both layers' rows then come on the side stream, behind all that is queued so far.
@@ -1780,8 +1794,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                     return false;
                 }
                 if (l14_early && (engram_bits & 2u)) {
-                    if (in_wait) wait_for_opened_layer(before, ds41::early_work::l14_starts_in);
-                    if (!run_engram_l14_early(M, err_out)) {
+                    if (!run_engram_l14_early(M, in_wait != 0, before, err_out)) {
                         return false;
                     }
                     engram_bits |= 0x40u;
@@ -2012,7 +2025,16 @@ bool Ds41Tp4Runtime::forward_tokens(
     }();
     // Under BINV=1, chunks too small for SP run the same prefill kernels on every rank
     // (force_prefill_class), so one prompt (M=60) and a batch (M=420 or M=1,800) get equal bits.
-    const int sp_min_m = ds41::prefix_resume::sp_min_rows_from_env(env_batch_invariant_exact() > 0, sp_ranks());
+    namespace c4 = ds41::cyclic4_ced;
+    // DS41_SHORT_PREFILL: every term is the same on all ranks.
+    const int short_mask = short_prefill_mask_ ? c4::short_pass(
+        short_prefill_mask_, M, binv_prefill && !vis_chunk_active_ && !d_init_streams4,
+        ced_active && ced_exact_trim && positions[M - 1] + 1 == static_cast<int>(prompt_total_len),
+        !from_l20 && !share_part_ && !prefill_slice_cuts_ && !kv_pool_.has_active_fork()) : 0;
+    // Below this limit the Engram store gives every rank all rows, also to a chunk that is split.
+    const int store_min = ds41::prefix_resume::sp_min_rows_from_env(env_batch_invariant_exact() > 0, sp_ranks());
+    const int sp_min_m = (short_mask & c4::kSplit256) && store_min == ds41::prefix_resume::kSpMinRows
+                             ? ds41::force_prefill_fast::kSp256MinRows : store_min;
     // Three ranks take the cyclic tail only where their block tail runs the same attention: split up to L35, with
     // the forced prefill kernels, and without a fork, whose rows cannot use CQSP-64 there. Every other chunk
     // keeps the block tail, so the switch changes no bit.
@@ -2415,6 +2437,12 @@ bool Ds41Tp4Runtime::forward_tokens(
         }
     }
     last_prefill_diag_.reset();
+    struct ShortScope {
+        int& mask;
+        int saved;
+        ~ShortScope() { mask = saved; }
+    } short_scope{short_prefill_, short_prefill_};
+    short_prefill_ = sp_active && !pp_will_run ? short_mask : 0;
     PrefillCublasLtCountScope cublaslt_count_scope(last_prefill_diag_.cublaslt_gemms);
     if (!pp_will_run) {
         last_prefill_diag_.pp_mode  = 0;
@@ -2482,7 +2510,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                 weights_->has_layer(ds41::kEngramLayers[1]) &&
                 weights_->layer(ds41::kEngramLayers[1]).engram.valid();
             const bool allow_bg_roce =
-                sp_active && !enc_cqsp64_needs_lazy_gather_ && (l1_needed || l14_needed);
+                sp_active && M >= store_min && !enc_cqsp64_needs_lazy_gather_ && (l1_needed || l14_needed);
             engram_.arm_async_prefill_roce(allow_bg_roce, l1_needed, l14_needed);
         }
     }
@@ -3862,6 +3890,15 @@ bool Ds41Tp4Runtime::forward_tokens(
     // Also when the layers ended early: a read ahead that failed fails this forward. A shared pass ends its reads itself,
     // the other prompts still use them.
     if (share_part_ == nullptr && !finish_tp2_prefill_reads(err_out)) return false;
+    // Each combination of parts says once on rank 0 what its chunk did, every chunk with DS41_PP_PROFILE=2.
+    const bool short_first = short_prefill_ && weights_->rank() == 0 && !(short_prefill_said_ >> short_prefill_ & 1);
+    if (short_first) short_prefill_said_ |= 1 << short_prefill_;
+    if (short_first || (short_prefill_ && ds41::pp_prof::env_pp_profile_level() >= 2)) {
+        const auto& d = last_prefill_diag_;
+        std::fprintf(stderr, "[ds41_pp_xray] rank=%d M=%d short=%d sp=%d cyclic=%d block_dec=%d local_idx=%d p24b=%d p24d=%d\n",
+                     weights_->rank(), M, short_prefill_, d.sp_layers, d.c4_layers,
+                     d.block_decoder, d.block_local_idx, d.block_p24b, d.block_p24d);
+    }
 
     const int final_off = ced_view.cur_off;
     const int final_M   = ced_stopped_early ? 0 : (M - final_off);
@@ -5734,3 +5771,18 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
     return true;
 }
 
+std::vector<ds41::SmallSwitch> Ds41Tp4Runtime::small_switches() const {
+    const bool fold = cuda_graph_enabled_ &&
+        !decode_graph_short_ctx(0, 1, comm_.graph_fold_short, env_batch_invariant_exact() > 0, env_longctx_opt(),
+                                kv_pool_.d_comp_kv_fp4_pool() != nullptr, env_decode_short_idx_skip());
+    const bool waves = nvme_offload_active_;
+    return {
+        {"graph_fold_short", fold ? 1u : 0u, true, graph_folds_},
+        {"wave_reset", waves && tp2_pf_tma_ready_ && comm_.tp2_wave_reset ? 1u : 0u, true, tp2_wave_resets_},
+        {"sp_scratch", waves ? static_cast<uint64_t>(tp2_sp_scratch_) : 0u},
+        {"shared_copy", waves ? tp2_shared_copy_slots_ : 0u, true, tp2_shared_copies_},
+        {"early_w13", waves ? static_cast<uint64_t>(tp2_early_w13_rows_) : 0u, true, tp2_early_w13_used_},
+        // One node waits by default, and two nodes write their own counts at the end.
+        {"engram_in_wait", waves && tp_policy_.sharded_engram ? static_cast<uint64_t>(tp2_engram_in_wait_) : 0u},
+    };
+}

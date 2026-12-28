@@ -557,6 +557,32 @@ static void test_pass25a_decode_engram_helpers() {
     std::printf("[PASS] test_pass25a_decode_engram_helpers (compact 268B wire M<=1024 + K-cap + env gates)\n");
 }
 
+// ClusterMesh::can_async_engram_roce() as it ships, cut out of the engine. The Engram thread uses the host links behind the
+// back of the main thread, so no transfer of the same chunk may use them. With DS41_SHORT_PREFILL bit 1 a chunk of 256 to
+// 639 rows is split, and its transfers leave the host links only if both prefill exchanges run on the ring.
+struct AsyncEngramMesh {
+    struct { bool compact_engram = true; } tp_policy_;
+    struct { bool direct_mr_active() const noexcept { return true; } } ring_proxy_;
+    bool connected_ = true, poisoned_ = false, ring_direct_enabled_ = true, ring_decode_ag_enabled_ = true;
+    bool ring_prefill_ag_enabled_ = true, ring_prefill_rs_enabled_ = true;
+    size_t ring_max_elems_ = size_t(1024) * ds41::kHiddenSize;
+    bool ring_direct_active() const noexcept { return true; }
+#include "prefill_ctrl_async.inc"
+};
+
+void test_async_engram_links() {
+    AsyncEngramMesh m;
+    for (int rows : {1, 96, 97, 256, 400, 639, 1024}) assert(m.can_async_engram_roce(rows));
+    assert(!m.can_async_engram_roce(0) && !m.can_async_engram_roce(1025));
+    for (int off : {1, 2, 3}) {
+        m.ring_prefill_ag_enabled_ = !(off & 1);
+        m.ring_prefill_rs_enabled_ = !(off & 2);
+        for (int rows : {256, 400, 639}) assert(!m.can_async_engram_roce(rows));
+        assert(m.can_async_engram_roce(96)); // a decode step has no prefill exchange
+    }
+    std::printf("[PASS] test_async_engram_links (no Engram thread beside a split chunk on the host links)\n");
+}
+
 } // namespace
 
 int main() {
@@ -566,6 +592,7 @@ int main() {
     test_engram_hot_cache_parallel_resolve();
     test_coalesce_scatter_ptrs();
     test_pass25a_decode_engram_helpers();
+    test_async_engram_links();
     std::printf("ALL Pass 18E + Pass 25A host unit tests PASSED (0 diffs)!\n");
     return 0;
 }
