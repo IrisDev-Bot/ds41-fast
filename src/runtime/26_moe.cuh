@@ -248,6 +248,7 @@ bool Ds41Tp4Runtime::launch_offload_router_pred(
         extras.correction  = d_tp2_pred_correction_;
         extras.real_scores = d_router_raw_;
         extras.run_key     = d_run_key_;
+        extras.tile        = tp2_router_pred_.tile;
         return check_cuda(ds41::router_pred::launch_nvme_predict_next_layer_cold(
                               d_x_norm, static_cast<const __nv_bfloat16*>(w.ffn_gate_weight.data),
                               w.ffn_gate_bias.data, w.ffn_gate_bias.dtype,

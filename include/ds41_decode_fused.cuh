@@ -4473,6 +4473,7 @@ inline cudaError_t launch_rides_shared_w1w3_plus_router_p15s(
 //     Every output is one MMA chain over K in the same order, so the bits do not depend on either.
 //   - LAST: empty, or one object that the last router CTA to arrive calls once all scores are written:
 //     `last(scores, M, tid, smem)`, with its arrival counter in `last.arrive`. Not with FUSE_TOPK_CSR.
+//     With LAST::tiled each CTA first corrects its eight columns in the old MMA space.
 // ============================================================================
 template <int M_SMEM, int K_STEP = 16, int STAGES = 2, bool USE_PDL = true, bool FUSE_TOPK_CSR = true,
           int SM_CTAS = (M_SMEM <= 32 ? 4 : 3), int SH_COLS = 8, class... LAST>
@@ -4527,6 +4528,7 @@ void rt_binv_cosched_shared_w1w3_plus_router_p17e_kernel(
     union SharedBuf {
         MainSmem    main;
         TopkCsrSmem topk;
+        float       tile[2][16 * 8];
     };
     __shared__ SharedBuf sm;
     __shared__ int       sm_is_last;
@@ -4651,27 +4653,35 @@ void rt_binv_cosched_shared_w1w3_plus_router_p17e_kernel(
             if (step + 1 < n_steps) __syncthreads();
         }
 
+        constexpr bool tiled = (LAST::tiled || ...);
+        static_assert(!tiled || M_SMEM <= 16);
+        if constexpr (tiled) __syncthreads();
         if (warp_id < T_M) {
             const int m_base = warp_id * 16;
-            auto apply_router_epilogue = [](float v) -> float {
+            auto store = [&](int row, int col, float v) {
                 const float sp = (v > 20.0f) ? v : log1pf(expf(v));
-                return sqrtf(sp);
+                if constexpr (tiled) sm.tile[0][row * 8 + col] = sqrtf(sp);
+                else router_raw_out[static_cast<size_t>(row) * kNumRoutedExperts + n_cta + col] = sqrtf(sp);
             };
-            const int c0 = n_cta + t * 2;
+            const int c0 = t * 2;
             if (m_base + r0 < M) {
-                router_raw_out[static_cast<size_t>(m_base + r0) * kNumRoutedExperts + c0]     = apply_router_epilogue(d0);
-                router_raw_out[static_cast<size_t>(m_base + r0) * kNumRoutedExperts + c0 + 1] = apply_router_epilogue(d1);
+                store(m_base + r0, c0, d0);
+                store(m_base + r0, c0 + 1, d1);
             }
             if constexpr (M_SMEM > 8) {
                 if (m_base + r1 < M) {
-                    router_raw_out[static_cast<size_t>(m_base + r1) * kNumRoutedExperts + c0]     = apply_router_epilogue(d2);
-                    router_raw_out[static_cast<size_t>(m_base + r1) * kNumRoutedExperts + c0 + 1] = apply_router_epilogue(d3);
+                    store(m_base + r1, c0, d2);
+                    store(m_base + r1, c0 + 1, d3);
                 }
             }
         }
 
         if constexpr (!FUSE_TOPK_CSR) {
             if constexpr (sizeof...(LAST) > 0) {
+                if constexpr (tiled) {
+                    __syncthreads();
+                    (last.correct_tile(router_raw_out, M, n_cta, tid, sm.tile[0], sm.tile[1]), ...);
+                }
                 __threadfence();
                 __syncthreads();
                 if (tid == 0) sm_is_last = (detail::last_arrival(last.arrive, static_cast<uint32_t>(kRouterCtas)) || ...) ? 1 : 0;
