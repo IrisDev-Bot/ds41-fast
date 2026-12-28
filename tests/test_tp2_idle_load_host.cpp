@@ -14,6 +14,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <new>
 #include <random>
@@ -341,10 +343,22 @@ void test_proxy(bool compact, bool compact_file) {
     proxy.stop();
 }
 
+// A caller that polls with step() while nothing runs must not move the end of the last work, or a load that was interrupted would
+// never go on. Only tokens that were still waiting, or a picture, count then.
+void test_empty_step() {
+    std::ifstream f("src/engine/14_c_api.cuh");
+    const std::string api((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    const size_t drain = api.find("drain_pending_locked(engine, out_tokens, max_out_tokens, out_count);");
+    const std::string idle = "if (engine->reqs.empty()) {\n            work_ended.work = *out_count > 0u || engine->vision_jobs.waits();\n";
+    CHECK(drain != std::string::npos && api.find(idle, drain) != std::string::npos);
+    CHECK(api.find("~WorkEnded() { if (work) engine->work_ended_ns = ") != std::string::npos);
+}
+
 } // namespace
 
 int main() {
     test_state();
+    test_empty_step();
     test_directory();
     test_proxy(false, false);
     test_proxy(true, false);

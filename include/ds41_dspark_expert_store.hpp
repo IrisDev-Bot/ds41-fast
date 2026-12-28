@@ -93,7 +93,7 @@ public:
     bool open(const std::string& path) override {
         ds41::engram::ReaderOptions opts{};
         opts.slab_bytes      = 0u; // reads go straight into the slots
-        opts.pad_mod8_mode   = ds41::engram::UringPadMode::Off;
+        opts.never_pad       = true; // a padding read that never ends could lose its buffer
         opts.submit_retry_ms = 1000u;
         opts.enforce_o_direct_alignment = true;
         if (!reader_.open(path, opts) || !reader_.supports_async()) return false;
@@ -111,6 +111,7 @@ public:
         return st == S::Pending ? State::Pending : st == S::Done ? State::Done : State::Failed;
     }
     bool settled() const override { return !reader_.is_ring_poisoned(); }
+    bool pads() const noexcept { return reader_.pad_mod8_active(); }
 
 private:
     ds41::engram::RawUringEngramReader reader_;
@@ -425,12 +426,29 @@ private:
         return true;
     }
 
+    // What the reads on their way have taken from the arbiter. All of it goes back at the end, also after an exception.
+    struct Credits {
+        ds41::tp2::NvmeArbiter* arbiter;
+        uint64_t                room;
+        int                     held = 0;
+        static constexpr auto   kPrio = ds41::tp2::NvmePriority::P1_W2_L1Engram;
+        ~Credits() { while (held > 0) give(); }
+        bool take() noexcept {
+            if (arbiter && !arbiter->try_acquire_bytes(kPrio, room)) return false;
+            ++held;
+            return true;
+        }
+        void give() noexcept {
+            if (arbiter) arbiter->release_bytes(kPrio, room);
+            --held;
+        }
+    };
+
     // Reads and checks `n` jobs. The next tensors are on their way while one is checked. On false a fault is set. A read
     // that is still on its way at the time limit is left alone, and its memory is never used again.
     bool read(const Job* jobs, int n) {
-        constexpr auto kPrio = ds41::tp2::NvmePriority::P1_W2_L1Engram;
-        const auto     limit = Clock::now() + std::chrono::milliseconds(limit_ms_);
-        const uint64_t room  = g_.part_room();
+        const auto limit = Clock::now() + std::chrono::milliseconds(limit_ms_);
+        Credits    credits{arbiter_, g_.part_room()};
         int  sent = 0, done = 0;
         bool ok = true;
         const auto give_up = [&](const char* why, const char* what, const char* then = "") {
@@ -447,7 +465,7 @@ private:
                 break;
             }
             if (ok && sent < n && sent - done < ExpertReads::kSlots) {
-                if (!arbiter_ || arbiter_->try_acquire_bytes(kPrio, room)) {
+                if (credits.take()) {
                     const Job&  j = jobs[sent];
                     const Part& p = parts_[static_cast<size_t>(j.id)];
                     const uint64_t first = p.offset / Geometry::kPage * Geometry::kPage;
@@ -455,7 +473,7 @@ private:
                                        static_cast<uint32_t>(last_page(p) - first))) {
                         ++sent;
                     } else {
-                        if (arbiter_) arbiter_->release_bytes(kPrio, room);
+                        credits.give();
                         give_up("cannot read ", name(j.id).text);
                     }
                     continue;
@@ -475,7 +493,7 @@ private:
                 nap();
                 continue;
             }
-            if (arbiter_) arbiter_->release_bytes(kPrio, room);
+            credits.give();
             ++done;
             if (st == ExpertReads::State::Failed) {
                 give_up("cannot read ", name(j.id).text);
@@ -484,7 +502,6 @@ private:
                 give_up("", name(j.id).text, " changed since the start");
             }
         }
-        for (; done < sent; ++done) if (arbiter_) arbiter_->release_bytes(kPrio, room);
         if (!reads_->settled()) reads_lost_ = true;
         return ok;
     }

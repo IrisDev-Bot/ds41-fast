@@ -707,13 +707,16 @@ void test_c1_block_policy_and_telemetry() {
             c = s;
             c.copy_draft_chats = 1;
             CHECK((refused_verify_settings(p, c) != nullptr) == (p == P::Token || p == P::Block), "copies by the number of chats");
+            c.copy_draft = false;
+            CHECK(!refused_verify_settings(p, c), "nothing is copied in front of the draft model");
+            c.copy_draft = true;
             c.batch_invariant = false;
             CHECK(!refused_verify_settings(p, c), "no promise about other chats");
         }
     }
     // The start with what the user has set: only an explicit 1 is refused, and only in the block modes on several Sparks.
     using ds41::propcal_p19c::PropCalP19cConfig;
-    for (const char* set : {static_cast<const char*>(nullptr), "", "x", "0", "off", "1", "on"}) {
+    for (const char* set : {static_cast<const char*>(nullptr), "", "x", "auto", "AUTO", "0", "off", "1", "on"}) {
         set ? setenv("DS41_PROPCAL_ONLINE", set, 1) : unsetenv("DS41_PROPCAL_ONLINE");
         const std::string v = set ? set : "";
         const bool asked = v == "1" || v == "on", off = v == "0" || v == "off";

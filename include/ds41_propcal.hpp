@@ -162,7 +162,9 @@ struct PropCalP19cConfig {
     // then refuses (refused_verify_settings). Mode and world size are the same on all ranks, so this is, too.
     // True: it was on by default and is off now.
     bool settle_online(ds41::bverify::SpecVerifyPolicy policy, int world_size) noexcept {
-        if (!online_enabled || world_size < 2 || parse_bool_env("DS41_PROPCAL_ONLINE", false)) return false;
+        const char* v = std::getenv("DS41_PROPCAL_ONLINE");
+        const bool automatic = v && (v[0] == 'a' || v[0] == 'A'); // auto: the same as not set
+        if (!online_enabled || world_size < 2 || (!automatic && parse_bool_env("DS41_PROPCAL_ONLINE", false))) return false;
         if (policy != ds41::bverify::SpecVerifyPolicy::Block && policy != ds41::bverify::SpecVerifyPolicy::C1Block) return false;
         online_enabled = false;
         return true;

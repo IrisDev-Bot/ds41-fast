@@ -240,7 +240,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
         if (const char* why = ds41::bverify::refused_verify_settings(verify_policy,
                 {static_cast<int>(cfg->world_size), eng->batch_invariant_exact, eng->propcal_p19c_cfg.enabled_5x4,
                  eng->propcal_p19c_cfg.online_enabled, eng->propcal_p19c_cfg.qmix_all_depths, eng->prop_cal_cfg.enable_online,
-                 eng->copy_draft_max_chats})) {
+                 eng->copy_draft_max_chats, eng->copy_draft_enabled})) {
             std::fprintf(stderr, "[ds41_engine] rank=%u FATAL: %s\n", cfg->rank, why);
             return DS41_ERR_INVALID_ARG;
         }
@@ -4201,10 +4201,11 @@ ds41_status_t ds41_engine_submit_ex(
 // peers observe immediate EOF/reset and the caller (e.g. ds41-serve) can publish `/health -> 503`
 // and wake all queued waiters BEFORE potentially blocking Engram thread joins or CUDA stream syncs
 // run inside ds41_engine_abort_all() / ds41_engine_destroy()!
-// Notes when the engine had nothing more to do. Made and destroyed under engine->mu.
+// Notes when the engine had nothing more to do. Made and destroyed under engine->mu. A call without `work` changes nothing.
 struct WorkEnded {
     ds41_engine_t* engine;
-    ~WorkEnded() { engine->work_ended_ns = ds41::tp2::steady_now_ns(); }
+    bool           work = true;
+    ~WorkEnded() { if (work) engine->work_ended_ns = ds41::tp2::steady_now_ns(); }
 };
 
 static void abort_cluster_transport_locked(ds41_engine_t* engine) noexcept {
@@ -4997,7 +4998,7 @@ ds41_status_t ds41_engine_step_early(
             return DS41_ERR_INTERNAL;
         }
         UnwindClusterAbortGuard unwind_abort_guard(engine);
-        const WorkEnded work_ended{engine};
+        WorkEnded work_ended{engine};
 
         // Workers (Ranks 1..3) execute lockstep commands received from Rank 0.
         // Centralize terminal VMM fault latching across every worker dispatch error or exception!
@@ -5075,6 +5076,7 @@ ds41_status_t ds41_engine_step_early(
             invocation_committed = true;
         }
         if (engine->reqs.empty()) {
+            work_ended.work = *out_count > 0u || engine->vision_jobs.waits();
             if (nvme_offload_active_locked(engine)) {
                 engine->tp2_decode_active = false;
                 engine->tp4_runtime.tp2_set_decode_active(false);

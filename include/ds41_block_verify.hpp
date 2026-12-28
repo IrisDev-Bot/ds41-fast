@@ -187,6 +187,7 @@ struct VerifySettings {
     bool qmix_all_depths   = true;  // DS41_QMIX_ALL_DEPTHS
     bool calibrate         = false; // DS41_PROPOSAL_CALIBRATE
     int  copy_draft_chats  = 0;     // DS41_COPY_DRAFT_CHATS
+    bool copy_draft        = true;  // DS41_COPY_DRAFT
 };
 inline const char* refused_verify_settings(SpecVerifyPolicy policy, const VerifySettings& s) noexcept {
     if (policy == SpecVerifyPolicy::Gumbel) return nullptr;
@@ -201,7 +202,7 @@ inline const char* refused_verify_settings(SpecVerifyPolicy policy, const Verify
                "tokens would come with wrong probabilities. Leave out one of the two";
     }
     // c1_block uses its own check only for a chat that writes alone, and the number of chats is then always one.
-    if (policy != SpecVerifyPolicy::C1Block && s.batch_invariant && s.copy_draft_chats > 0) {
+    if (policy != SpecVerifyPolicy::C1Block && s.batch_invariant && s.copy_draft && s.copy_draft_chats > 0) {
         return "DS41_SPEC_VERIFY_MODE=token and block do not work with DS41_COPY_DRAFT_CHATS: the text of a seed would depend on the "
                "number of chats. Leave it out, or set DS41_BATCH_INVARIANT_EXACT=0";
     }

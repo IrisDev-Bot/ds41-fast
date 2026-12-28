@@ -647,16 +647,20 @@ void test_faults() {
         r.drive->refuse = true;
         CHECK(r.store.start(&arb) && g.use(0, {100}) == dx::kFaultRead);
     });
-    { // The reader throws while another read is on its way: a fault, and that read still lands in memory that exists.
+    { // The reader throws while another read is on its way: a fault, the arbiter gets its room back, and that read still
+      // lands in memory that exists.
         TempFile f;
         write_pack(f.path, {});
+        ds41::tp2::NvmeArbiter arb;
         auto r = std::make_unique<Rig>();
         const auto drive = r->drive;
         CHECK(r->load(f.path, 192, false) && r->store.open());
         Gpu g(r->store);
         drive->hold_after = 0;
         drive->throw_at   = 1;
-        CHECK(r->store.start(nullptr) && g.use(0, {100}) == dx::kFaultRead && drive->late.size() == 1u);
+        CHECK(r->store.start(&arb) && g.use(0, {100}) == dx::kFaultRead && drive->late.size() == 1u);
+        r->store.stop();
+        CHECK(arb.total_inflight_bytes() == 0u);
         r.reset();
         drive->release();
     }
@@ -694,6 +698,12 @@ void test_uring(const std::string& path) {
         CHECK(probe.slots() == 0 && !probe.open());
         return;
     }
+    for (const char* pad : {"1", "auto"}) { // for the Engram reader only
+        setenv("DS41_ENGRAM_URING_PAD", pad, 1);
+        dx::UringExpertReads reads;
+        CHECK(reads.open(path) && !reads.pads());
+    }
+    unsetenv("DS41_ENGRAM_URING_PAD");
     dx::DsparkExpertStore store{kSmall};
     PackVmmLoader ldr;
     PackLoadOptions o{};
