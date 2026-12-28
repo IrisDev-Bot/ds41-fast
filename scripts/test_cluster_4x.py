@@ -149,7 +149,7 @@ class EngramShaTests(unittest.TestCase):
         """Three and four nodes load the whole pack. A node without room for it says so before anything starts."""
         (self.work / "proc").mkdir()
         (self.work / "proc/meminfo").write_text(f"MemAvailable: {102400 * 1024} kB\n")
-        for world, rest in ((3, 6512), (4, 3000)):  # three: 512 MiB more, the floor of the engine
+        for world, rest in ((3, 6512), (4, 3512)):  # with 512 MiB more, the floor of the engine
             with self.subTest(world=world):
                 self.make_pack(world)
                 fits = 102400 - rest - 3072
@@ -874,15 +874,16 @@ case "$script" in
         self.assertIn('>>"$LOG"\n      kill -TERM "$PID"', start_src)
 
     def test_engine_floor_above_watchdog_floor(self):
-        """One to three nodes: the engine stops growing 512 MiB above the floor of the watchdog. Four: same floor."""
-        for hosts, engine in (("spark-01", 3584), ("spark-01 spark-02", 3584), ("a b c", 3584), ("a b c d", 3072)):
+        """The engine stops growing 512 MiB above the floor of the watchdog, with any number of nodes."""
+        for hosts in ("spark-01", "spark-01 spark-02", "a b c", "a b c d"):
             out = self.invoke(config=f"DS41_HOSTS=({hosts})\n")
-            self.assertEqual(out.count(f"DS41_MIN_FREE_MIB={engine} "), len(hosts.split()))
+            self.assertEqual(out.count("DS41_MIN_FREE_MIB=3584 "), len(hosts.split()))
             self.assertIn("MemAvailable>=3072 MiB", out)
         out = self.invoke(config="DS41_HOSTS=(spark-01 spark-02)\nDS41_MIN_FREE_MIB=4096\n")
         self.assertEqual(out.count("DS41_MIN_FREE_MIB=4608 "), 2)
         start_src = START.read_text()
         self.assertIn('"DS41_MIN_FREE_MIB=${ENGINE_FLOOR_MIB}"', start_src)
+        self.assertIn('KEEP_MIB=$((MIN_FREE_MIB + 512))\n', start_src)
         self.assertIn('"$WD_TAG" "$PID" "$START" "$FLOOR_MIB" "$LOG"', start_src)
 
     def test_vision_default_on_and_flags(self):
