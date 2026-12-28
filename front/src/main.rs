@@ -2732,6 +2732,7 @@ impl EngineDriver {
         loop {
             let slice = wait.next_slice().map_err(|e| {
                 cancelled.store(true, Ordering::Release);
+                self.withdraw(&cancelled);
                 if matches!(e, GenerationError::TimedOut) { TimedOut } else { Disconnected }
             })?;
             match done.recv_timeout(slice) {
@@ -2941,6 +2942,7 @@ impl EngineDriver {
                 Ok(d) => d,
                 Err(err) => {
                     cancelled.store(true, Ordering::SeqCst);
+                    self.withdraw(&cancelled);
                     if let Ok(reply) = reply_rx.try_recv() {
                         if reply.rc == ffi::DS41_OK {
                             self.cancel(params.request_id);
@@ -3021,8 +3023,7 @@ impl EngineDriver {
                 Ok(d) => d,
                 Err(err) => {
                     cancelled.store(true, Ordering::Release);
-                    self.inbox.inbox.lock().unwrap_or_else(|e| e.into_inner())
-                        .prompt_logprobs.retain(|job| !Arc::ptr_eq(&job.cancelled, &cancelled));
+                    self.withdraw(&cancelled);
                     return record_err(err);
                 }
             };
@@ -3045,6 +3046,22 @@ impl EngineDriver {
                 }
             }
         }
+    }
+
+    /// Whoever gives up takes his job out of the inbox: the driver may not look there before a long scoring has ended.
+    fn withdraw(&self, cancelled: &Arc<AtomicBool>) {
+        fn take<T>(jobs: &mut VecDeque<T>, mine: impl FnMut(&T) -> bool) -> Option<T> {
+            jobs.iter().position(mine).and_then(|i| jobs.remove(i))
+        }
+        let mut guard = self.inbox.inbox.lock().unwrap_or_else(|e| e.into_inner());
+        let submit = take(&mut guard.submits, |job| Arc::ptr_eq(&job.cancelled, cancelled));
+        if submit.is_some() {
+            self.queued_submits.fetch_sub(1, Ordering::Relaxed);
+        }
+        let score = take(&mut guard.prompt_logprobs, |job| Arc::ptr_eq(&job.cancelled, cancelled));
+        let encode = take(&mut guard.encodes, |job| Arc::ptr_eq(&job.cancelled, cancelled));
+        drop(guard); // their memory goes without the lock
+        drop((submit, score, encode));
     }
 
     fn cancel(&self, req_id: u64) {
@@ -3466,6 +3483,7 @@ fn driver_loop(
         let mut lp_terminal_cleanup: Option<(Vec<u64>, Vec<u64>)> = None;
         let mut scoring_waiting_for_drain = false;
         let mut scored = false;
+        let mut returned: Vec<Arc<AtomicBool>> = Vec::new(); // the submits that wait in the inbox meanwhile
         while let Some(lp_job) = pending_prompt_logprobs.pop_front() {
             if lp_job.cancelled.load(Ordering::Acquire) {
                 continue;
@@ -3485,10 +3503,12 @@ fn driver_loop(
                     lp_job.cancelled.store(true, Ordering::Release); // the engine returns at once
                 }
                 // Let callers remove their prompts even during a long scoring.
-                if !pending_prompt_logprobs.is_empty() {
-                    guard.return_scores(&mut pending_prompt_logprobs);
-                    queue.pending.store(true, Ordering::Release);
+                guard.return_scores(&mut pending_prompt_logprobs);
+                while let Some(job) = pending_submits.pop_back() {
+                    returned.push(Arc::clone(&job.cancelled));
+                    guard.submits.push_front(job);
                 }
+                queue.pending.store(true, Ordering::Release);
                 guard.scoring = Some(Arc::clone(&lp_job.cancelled));
             }
             let res = engine.prompt_logprobs_ex_cancellable(
@@ -3508,10 +3528,6 @@ fn driver_loop(
                     &mut faulted_rc, &mut idle_tick, &mut zero_drain_streak,
                 ));
                 let _ = lp_job.reply.send(res);
-                for mut rem_sub in pending_submits.drain(..) {
-                    let reply = SubmitReply::failed(rc, &mut rem_sub);
-                    let _ = rem_sub.reply_rc.send(reply);
-                }
                 break;
             }
             let _ = lp_job.reply.send(res);
@@ -3539,12 +3555,12 @@ fn driver_loop(
         if scored {
             let mut guard = queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
             if guard.shutdown {
-                while let Some(job) = pending_submits.pop_back() {
-                    guard.submits.push_front(job);
-                }
-                queued_submits.store(guard.submits.len() as u64, Ordering::Relaxed);
-                queue.pending.store(true, Ordering::Release);
                 continue;
+            }
+            // Otherwise the submits that came with this scoring start now, those that came later after the next one.
+            let came_with_it = |job: &SubmitJob| returned.iter().any(|c| Arc::ptr_eq(c, &job.cancelled));
+            while guard.submits.front().is_some_and(came_with_it) {
+                pending_submits.extend(guard.submits.pop_front());
             }
         }
 
@@ -13294,12 +13310,12 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             let metrics = || handle_http_with_driver(&driver, default_fallback_tokenizer(), "GET /metrics HTTP/1.1\r\n\r\n");
             let held = metrics();
             let later = s.spawn(|| driver.submit_once(&short_req(3, 3), vec![0, 43], Vec::new(), ffi::Ds41SubmitOpts::default(), None).2);
-            wait_for("another submit waits", || driver.inbox.inbox.lock().unwrap().submits.len() == 1);
+            wait_for("another submit waits", || driver.inbox.inbox.lock().unwrap().submits.len() == 2);
             let both = metrics();
             assert!(stops_at_once(&driver, &engine), "the stop waited for the whole prompt");
             assert_eq!(first.join().unwrap().err(), Some(GenerationError::Disconnected));
             assert_eq!(second.join().unwrap().err(), Some(GenerationError::EngineError(ffi::DS41_ERR_CANCELLED)));
-            assert!(held.contains("ds41_queue_depth 1\n"), "missed the submit held by the driver");
+            assert!(held.contains("ds41_queue_depth 1\n"), "missed the submit that came with the scoring");
             assert!(both.contains("ds41_queue_depth 2\n"), "lost a submit on the next arrival");
             assert_eq!(later.join().unwrap().rc, ffi::DS41_ERR_INTERNAL);
             assert_eq!(driver.queue_depth(), 0);
@@ -13337,6 +13353,45 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             assert_eq!(read_all(&other.0), Ok(40));
         });
         assert_eq!(driver.queue_depth(), 0);
+    }
+
+    /// A client that has left leaves nothing behind, also while the driver scores a long prompt and looks at nothing else.
+    #[test]
+    fn who_gives_up_leaves_the_inbox_during_a_scoring() {
+        let engine = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 4).unwrap());
+        let driver = EngineDriver::with_coalesce_us(Arc::clone(&engine), 0);
+        engine.mock_steps(0);
+        let gone = [(); 3].map(|()| AtomicBool::new(false));
+        let left = |i: usize| gone[i].load(Ordering::Acquire);
+        let ask = |id, i: usize, may_stay: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + LONG;
+            driver.submit_once_wait(&short_req(id, 3), vec![0, 42, i as i32], Vec::new(), ffi::Ds41SubmitOpts::default(), None, Some((deadline, may_stay)), None)
+                .map(|r| r.2.rc)
+        };
+        let waiting = |n| driver.inbox.inbox.lock().unwrap().submits.len() == n && driver.queue_depth() == n as u64;
+        std::thread::scope(|s| {
+            let first = s.spawn(|| driver.eval_prompt_logprobs(vec![10, 20], false, LONG, &|| left(0)));
+            wait_for("the first scoring runs", || engine.mock_scorings() == 1);
+            s.spawn(|| driver.eval_prompt_logprobs(vec![10, 20], false, LONG, &|| left(1)));
+            wait_for("the second scoring waits", || driver.inbox.inbox.lock().unwrap().prompt_logprobs.len() == 1);
+            // The driver takes these two together with the second scoring, the others come while it runs.
+            let mut all = vec![s.spawn(|| ask(2, 2, &|| left(2))), s.spawn(|| ask(3, 3, &|| false))];
+            wait_for("two wait", || waiting(2));
+            gone[0].store(true, Ordering::Release);
+            wait_for("the second scoring runs", || engine.mock_scorings() == 2);
+            all.push(s.spawn(|| ask(4, 2, &|| left(2))));
+            wait_for("all wait", || waiting(3));
+            gone[2].store(true, Ordering::Release);
+            let freed = (0..2000).any(|_| waiting(1) || { std::thread::sleep(Duration::from_millis(5)); false });
+            gone[1].store(true, Ordering::Release);
+            engine.mock_steps(u32::MAX);
+            assert!(freed, "their prompts stay until the scoring ends");
+            let ends: Vec<_> = all.into_iter().map(|t| t.join().unwrap()).collect();
+            assert_eq!(ends, [Err(GenerationError::Disconnected), Ok(ffi::DS41_OK), Err(GenerationError::Disconnected)]);
+            assert!(first.join().unwrap().is_err());
+        });
+        assert_eq!(driver.queue_depth(), 0);
+        assert!(driver.is_healthy());
     }
 
     #[test]
