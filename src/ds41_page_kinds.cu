@@ -161,11 +161,9 @@ size_t room(size_t later, uint64_t keep_free_mib) {
     return free_mib <= taken ? 0u : static_cast<size_t>(((free_mib - taken) << 20) / (kPageBytes + kHandleBytes));
 }
 
-constexpr const char* kUnclear = "more than 2 % of the pages are unclear";
-bool too_many_unclear(const page_sort::Report& r, size_t n) noexcept { return static_cast<size_t>(r.pages[0]) * 50u > n; }
-
-// Takes n pages with a handle each and finds their kinds. `later`: pages that the caller takes afterwards.
-std::vector<uint8_t> sorted_pages(Pages& mem, size_t n, size_t later, uint64_t keep_free_mib, page_sort::Report& r) {
+// Takes n pages with a handle each and finds their kinds. `places`: how many of them get used. `later`: pages that the caller
+// takes afterwards.
+std::vector<uint8_t> sorted_pages(Pages& mem, size_t n, size_t places, size_t later, uint64_t keep_free_mib, page_sort::Report& r) {
     need(n >= static_cast<size_t>(page_sort::kMinPages), "too few pages to sort", true);
     for (size_t i = 0; i < n; ++i) {
         if (i % 256u == 0u) room_for(n - i + later, n - i, keep_free_mib);
@@ -179,7 +177,7 @@ std::vector<uint8_t> sorted_pages(Pages& mem, size_t n, size_t later, uint64_t k
     if (r.broken) mem.abandon(); // the GPU may still read
     need(mem.unmap(), "no way back");
     need(ok, r.why && *r.why ? r.why : "two kinds could not be shown", !r.call_failed);
-    need(!too_many_unclear(r, n), kUnclear, true);
+    need(enough_known(n, static_cast<size_t>(r.pages[0]), places), "too few pages of a known kind", true);
     return kind;
 }
 
@@ -234,7 +232,7 @@ void build(Pages& slab, const std::vector<int>& layer, const LayerBytes& later, 
     s.stock.reset();
     auto pool = std::make_unique<Pages>(on_this_gpu());
     page_sort::Report          r;
-    const std::vector<uint8_t> kind = sorted_pages(*pool, n, rest, keep_free_mib, r);
+    const std::vector<uint8_t> kind = sorted_pages(*pool, n, std::min(n, least + blocks), rest, keep_free_mib, r);
     Piles                      piles(kind, wanted);
 
     std::vector<size_t>               at;
@@ -364,12 +362,11 @@ bool hold_free(uint64_t keep_free_mib, int rank) noexcept {
     if (!s.held) return true;
     using sort_memory::State;
     const sort_memory::Result r = s.held->take(static_cast<size_t>(keep_free_mib) << 20, kSortMs);
-    const char* why = r.state == State::kSorted && too_many_unclear(r.sort, r.pages) ? kUnclear : r.why;
-    if (r.state == State::kSorted && *why) (void)s.held->end();
+    const char* why = r.why; // the sorting knows at least half of the pages or says no. The slots take the unclear ones last
     s.one_kind = r.state == State::kNotNeeded;
     s.declined = *why && r.state != State::kBroken && !r.call_failed;
     std::fprintf(stderr, "[ds41_memory] rank=%d expert slots: %zu MiB of pages %s%s\n", rank, r.pages * kPageBytes >> 20,
-                 r.state == State::kNotNeeded ? "are of one kind" : r.state == State::kSorted && !*why ? "sorted by kind" : "not sorted by kind: ", why);
+                 r.state == State::kNotNeeded ? "are of one kind" : r.state == State::kSorted ? "sorted by kind" : "not sorted by kind: ", why);
     return held_well(s);
 }
 

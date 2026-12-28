@@ -102,9 +102,59 @@ void test_border() {
     CHECK(border_of(same, 1050u, 1000u) == 10); // too little of both: what kind 1 can fill
 }
 
+// A machine with kernel 7.0 and driver 580 leaves 1 to 5 % of the pages unclear.
+void test_unclear() {
+    std::mt19937 rng(11);
+    struct Took { bool enough; size_t unclear, other; long mixed; }; // places on an unclear page, on the wrong kind, layers with both
+    const auto run = [&](size_t kind1, size_t kind2, size_t unclear, size_t places) {
+        std::vector<uint8_t> kind(kind1, uint8_t{1});
+        kind.insert(kind.end(), kind2, uint8_t{2});
+        kind.insert(kind.end(), unclear, uint8_t{0});
+        std::shuffle(kind.begin(), kind.end(), rng);
+        LayerBytes wanted{};
+        for (size_t i = 0; i < places; ++i) wanted[i % kLayers] += P;
+        Piles piles(kind, wanted);
+        Took  t{enough_known(kind.size(), unclear, places), 0u, 0u, 0};
+        for (int l = 0; l < kLayers; ++l) {
+            unsigned seen = 0u;
+            for (size_t i = wanted[static_cast<size_t>(l)] / P; i-- > 0u;) {
+                const bool left = !piles.page[piles.kind_for(l)].empty();
+                uint32_t   page = 0u;
+                CHECK(piles.pick(l, page) && (kind[page] == piles.kind_for(l) || !left)); // nothing else while its kind is left
+                seen |= kind[page];
+                t.unclear += kind[page] == 0u;
+                t.other += kind[page] != 0u && kind[page] != piles.kind_for(l);
+            }
+            t.mixed += seen == 3u;
+        }
+        return t;
+    };
+    // Four nodes: 54,760 pages for 37,041 places. Enough in each case, and no place gets an unclear page.
+    for (const size_t percent : {0u, 2u, 5u, 10u, 30u}) {
+        const size_t unclear = 54760u * percent / 100u, kind1 = (54760u - unclear) / 2u;
+        const Took   t = run(kind1, 54760u - unclear - kind1, unclear, 37041u);
+        CHECK(t.enough && t.unclear == 0u && t.other == 0u && t.mixed == 0);
+    }
+    for (const auto& r : {std::array<size_t, 3>{26705u, 25304u, 2751u}, {28001u, 25240u, 1426u}, {28218u, 25019u, 1604u}, {27842u, 26393u, 608u}}) {
+        const Took t = run(r[0], r[1], r[2], 37041u); // as reported
+        CHECK(t.enough && t.unclear == 0u && t.other == 0u && t.mixed == 0);
+    }
+    // Unequal halves: the border moves. With hardly more pages than places one layer cannot have one kind.
+    { const Took t = run(15260u, 8755u, 1585u, 3401u); CHECK(t.enough && t.unclear == 0u && t.other == 0u && t.mixed == 0); }
+    { const Took t = run(15260u, 8755u, 1585u, 20480u); CHECK(t.enough && t.unclear == 0u && t.other == 0u && t.mixed == 0); }
+    { const Took t = run(15260u, 8755u, 1585u, 24000u); CHECK(t.enough && t.unclear + t.other <= 600u && t.mixed <= 1); }
+    { const Took t = run(36000u, 300u, 2000u, 33000u); CHECK(t.enough && t.unclear == 0u && t.other == 0u && t.mixed == 0); } // too few of one kind: all get the other
+    // As many places as pages: 2 % may be unclear, as before.
+    CHECK(run(4900u, 4900u, 200u, 10000u).enough && !run(4899u, 4900u, 201u, 10000u).enough);
+    CHECK(!run(3500u, 3500u, 3000u, 10000u).enough && !run(3500u, 3500u, 3000u, 7200u).enough && run(3500u, 3500u, 3000u, 7000u).enough);
+    // Never stricter than the old rule, 2 % of all pages.
+    for (size_t pages = 1u; pages < 400u; ++pages) for (size_t unclear = 0u; unclear * 50u <= pages; ++unclear) for (size_t places = 0u; places <= pages; ++places) CHECK(enough_known(pages, unclear, places));
+}
+
 } // namespace
 
 int main() {
+    test_unclear();
     test_switch();
     test_layers_of();
     test_piles();

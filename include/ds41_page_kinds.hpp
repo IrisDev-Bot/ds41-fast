@@ -101,6 +101,13 @@ inline int border_of(const LayerBytes& wanted, size_t kind1, size_t kind2) noexc
     return l;
 }
 
+// Is that enough to sort? At most 2 % of the `places` may be left without a page of a known kind. How many other pages are
+// unclear does not matter: they are used last and go back. On some machines 5 % are.
+inline bool enough_known(size_t pages, size_t unclear, size_t places) noexcept {
+    const size_t known = pages - unclear;
+    return places <= known || (places - known) * 50u <= places;
+}
+
 // Sorted pages and who gets them: the layers below `border` kind 1, the others kind 2, the draft model what has more left.
 struct Piles {
     std::array<std::vector<uint32_t>, 3> page; // numbers of the pages, by kind, 0: unclear
