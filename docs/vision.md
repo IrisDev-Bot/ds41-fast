@@ -239,7 +239,7 @@ DS41_ENV=(... DS41_VISION_HOST_MIB=512 DS41_HTTP_BODY_MIB=64)   # in cluster.con
 - A value outside the range stops the start and names the setting.
 - What goes above the defaults needs free RAM above `DS41_MIN_FREE_MIB`. After loading the model the server checks for it, counting a larger request twice. If there is too little, or the free RAM is unknown, the defaults stay and the log says so; `ds41-serve limits:` shows what is used. On one Spark the experts fill the RAM, so expect that there.
 - One request above 32&nbsp;MiB is read at a time. The next one gets a `503` with `Retry-After`, also when RAM got short later.
-- **Raise the size only for clients you trust.** Pictures take about twice their size while a request is read. A body of nothing but tiny nested lists takes about 65 times its size (measured with 8&nbsp;MiB), so up to 2&nbsp;GiB with 32&nbsp;MiB, as before, and up to 8&nbsp;GiB with 128&nbsp;MiB. The check does not cover that.
+- **The room above 32&nbsp;MiB is for pictures.** A larger request may hold 32&nbsp;MiB of text and 500,000 JSON values; with more it gets a `400`. So reading one takes about 520&nbsp;MiB at most (measured with 128&nbsp;MiB of text, numbers, nested lists and pictures). Without that limit 128&nbsp;MiB of tiny lists would take 8&nbsp;GiB. Requests up to 32&nbsp;MiB are read as before.
 - A client that is still sending when it gets a `413` or `503` usually sees the answer, but not always: the server reads on for 5&nbsp;seconds, for up to 8 such clients at once.
 - The other limits stay: 128 images and 26,214 image tokens per request.
 

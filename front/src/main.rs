@@ -701,11 +701,13 @@ struct JsonParser<'a> {
     s: &'a str,
     b: &'a [u8],
     pos: usize,
+    /// So many values may still come (`limits::json_values`).
+    left: usize,
 }
 
 impl<'a> JsonParser<'a> {
     fn new(s: &'a str) -> Self {
-        Self { s, b: s.as_bytes(), pos: 0 }
+        Self { s, b: s.as_bytes(), pos: 0, left: limits::json_values(s.len()) }
     }
     fn skip_ws(&mut self) {
         while self.pos < self.b.len() && matches!(self.b[self.pos], b' ' | b'\n' | b'\r' | b'\t') {
@@ -716,10 +718,15 @@ impl<'a> JsonParser<'a> {
         if depth > 64 {
             return Err("JSON nesting depth exceeded".to_string());
         }
+        self.left = self.left.checked_sub(1).ok_or_else(limits::too_many_values)?;
         self.skip_ws();
         let ch = *self.b.get(self.pos).ok_or_else(|| "unexpected EOF in JSON".to_string())?;
         match ch {
-            b'"' => self.parse_str().map(JsonVal::Str),
+            b'"' => {
+                let text = self.parse_str()?;
+                limits::check_text(text.len())?;
+                Ok(JsonVal::Str(text))
+            }
             b'{' => self.parse_obj(depth + 1),
             b'[' => self.parse_arr(depth + 1),
             b't' => {
@@ -11825,6 +11832,15 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             assert!(elsewhere(&length, &large).is_ok(), "the end of a thread gives the place back, too");
         }
         assert_eq!(read("Content-Length: 60000000", b""), Err(HttpReadError::PayloadTooLarge));
+        // Its values are counted, whatever their kind. Those of a smaller one are not.
+        for value in ["0,", "[],", "{\"\":0},"] {
+            let list = |bytes: usize| parse_json(&format!("[{}\"{}\"]", value.repeat(limits::MAX_VALUES), "x".repeat(bytes)));
+            let small = MIB; // and at most 9 MB of values
+            assert!(list(small).is_ok(), "{value}");
+            assert!(list(33 * MIB).err().unwrap().contains("more than 500000 values"), "{value}");
+        }
+        let two = format!("\"{}\",", "x,:[{".repeat(4 * MIB));
+        assert!(parse_json(&format!("[{}{two}{two}0]", "0,".repeat(limits::MAX_VALUES - 4))).is_ok(), "what is in a text does not count");
         assert!(!limits::reserve_large(600 * MIB), "no RAM for two copies");
         assert!(limits::reserve_large(500 * MIB));
         limits::release_large();
@@ -11868,6 +11884,16 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         }
         limits::Limits::from_env().unwrap().set();
         assert_eq!((limits::host_patch_bytes(), limits::body_bytes()), (512 << 20, 64 << 20));
+        // Pictures may fill it, text may not: it takes many times its size when it becomes tokens.
+        assert!(parse_json(&format!("[\"{}\"]", "x".repeat(34 << 20))).err().unwrap().contains("more than 32 MiB of text"));
+        let chat = |mib: usize| {
+            let text = "x".repeat(mib << 20);
+            let body = format!(r#"{{"messages":[{{"role":"user","content":"{text}"}},{{"role":"user","content":"{text}"}}]}}"#);
+            let messages = parse_chat_messages(&parse_json(&body)?)?;
+            encoding1214::encode_normalized(&messages, false, 0)
+        };
+        assert!(chat(15).is_ok());
+        assert!(chat(17).err().unwrap().contains("more than 32 MiB of text"));
         let small = |patches: usize| {
             let img = vision_cache::Grid { n_vit_h: 39, n_vit_w: 39, n_llm_h: 13, n_llm_w: 13, span_tokens: 184 };
             let bare = vision_cache::FeatureCache::new(0, 0, false, Box::new(|| None));

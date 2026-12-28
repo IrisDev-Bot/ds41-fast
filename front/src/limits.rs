@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 const MIB: usize = 1 << 20;
 pub const DEFAULT_HOST_PATCH_BYTES: usize = 256 * MIB;
 pub const DEFAULT_BODY_BYTES: usize = 32 * MIB;
+/// In a request above the default size. An empty list or object takes 3 bytes there and up to about 250 in memory.
+pub const MAX_VALUES: usize = 500_000;
 
 static HOST_PATCH_BYTES: AtomicUsize = AtomicUsize::new(DEFAULT_HOST_PATCH_BYTES);
 static BODY_BYTES: AtomicUsize = AtomicUsize::new(DEFAULT_BODY_BYTES);
@@ -94,6 +96,24 @@ fn free_ram() -> Option<u64> {
         return Some(1 << 30);
     }
     crate::vision_cache::mem_available().map(|a| a.saturating_sub(crate::vision_cache::min_free_bytes()))
+}
+
+/// How many JSON values a text of this size may hold.
+pub fn json_values(bytes: usize) -> usize {
+    if bytes > DEFAULT_BODY_BYTES { MAX_VALUES } else { usize::MAX }
+}
+
+pub fn too_many_values() -> String {
+    format!("more than {MAX_VALUES} values in a request above {} MiB", DEFAULT_BODY_BYTES / MIB)
+}
+
+/// The room above the default size is for pictures. Text takes many times its size when it becomes tokens. With the default size
+/// there is nothing to check. 1 MiB more for what the prompt adds to the text of a smaller request.
+pub fn check_text(bytes: usize) -> Result<(), String> {
+    if bytes > DEFAULT_BODY_BYTES + MIB && body_bytes() > DEFAULT_BODY_BYTES {
+        return Err(format!("more than {} MiB of text", DEFAULT_BODY_BYTES / MIB));
+    }
+    Ok(())
 }
 
 /// The place for a request above the default size. There is one, and this thread keeps it until `release_large`.

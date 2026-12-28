@@ -413,6 +413,7 @@ pub fn encode_normalized(
         p.push_special(ASSISTANT_TOKEN);
         p.push_special(if thinking_mode { THINK_START } else { THINK_END });
     }
+    crate::limits::check_text(p.text.len())?;
     Ok(p)
 }
 
