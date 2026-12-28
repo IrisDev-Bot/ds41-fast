@@ -22,8 +22,9 @@ pub const VISION_MAX_PATCHES: u64 = 16_384;
 pub const VISION_MIN_PIXELS: u32 = 295_936; // 544 * 544
 
 pub const MAX_IMAGES_PER_REQUEST: usize = 1024;
-/// Tokens of the images behind the reused prefix: rows of 10 KiB in the 256 MiB that the engine has for them, and as many as the
-/// feature cache holds.
+/// Of them so many can lie behind the reused prefix, with so many tokens together: rows of 10 KiB in the 256 MiB that the engine
+/// has for them, and as many as the feature cache holds.
+pub const MAX_NEW_IMAGES: usize = 128;
 pub const MAX_NEW_VISION_TOKENS: u32 = 26_214;
 pub const MAX_CONCURRENT_IMAGE_DECODES: usize = 2;
 pub const MAX_BASE64_BYTES: usize = 24 * 1024 * 1024; // 24 MiB base64 (~18 MiB raw)
@@ -74,13 +75,29 @@ struct DecodePermit(&'static DecodeSemaphore);
 
 /// Front end only: the images of one request alone need more than the budget. This number minus the MiB is the error code.
 const IMAGES_NEVER_FIT: i32 = -1_000_000;
-/// The same for their rows in the engine. This number minus the tokens is the error code.
-const ROWS_NEVER_FIT: i32 = -10_000_000;
+/// The same: more images behind the reused prefix than the engine takes.
+const TOO_MANY_NEW: i32 = -10_000_000;
 
-/// Can the engine take the rows of these images, those behind the reused prefix, at all? If not, the code for `never_fit_text`.
-fn rows_can_fit<'a>(images: impl Iterator<Item = &'a PreparedImage>) -> Result<(), i32> {
-    let tokens: u32 = images.map(|i| i.span_tokens).sum();
-    if tokens > MAX_NEW_VISION_TOKENS { Err(ROWS_NEVER_FIT - tokens as i32) } else { Ok(()) }
+/// Can the engine take these images, those behind the reused prefix, at all? If not, the code for `never_fit_text`.
+fn new_can_fit<'a>(images: impl Iterator<Item = &'a PreparedImage>) -> Result<(), i32> {
+    let (count, tokens) = images.fold((0, 0), |(n, t), i| (n + 1, t + i.span_tokens));
+    if count > MAX_NEW_IMAGES || tokens > MAX_NEW_VISION_TOKENS { Err(TOO_MANY_NEW) } else { Ok(()) }
+}
+
+/// To be called after every image that a request gets, so that it never holds more than a request with MAX_NEW_IMAGES images.
+/// Images that no request had before are new for sure: too many of them are refused before more are decoded. And only the last
+/// images can be new if the request is to go through, so the ones before them need nothing.
+pub fn keep_what_can_be_new(images: &mut [PreparedImage]) -> Result<(), String> {
+    new_can_fit(images.iter().filter(|i| i.unseen)).map_err(|rc| never_fit_text(rc).unwrap_or_default())?;
+    let (mut count, mut tokens) = (0, 0);
+    for img in images.iter_mut().rev() {
+        (count, tokens) = (count + 1, tokens + img.span_tokens);
+        if count > MAX_NEW_IMAGES || tokens > MAX_NEW_VISION_TOKENS {
+            img.release_pixels();
+            (img.features, img.raw) = (None, KeptFile::none());
+        }
+    }
+    Ok(())
 }
 
 /// Do the pixels of these images fit into the budget at all? If not, the code for `never_fit_text`.
@@ -91,9 +108,8 @@ pub fn pixels_can_fit<'a>(images: impl Iterator<Item = &'a PreparedImage>) -> Re
 
 pub fn never_fit_text(rc: i32) -> Option<String> {
     let old = "Old images of the conversation count again if it is no longer cached, for example after a restart of the server: remove some of them or start a new conversation";
-    if rc < ROWS_NEVER_FIT {
-        let need = ROWS_NEVER_FIT - rc;
-        return Some(format!("the images that the server has to read for this request have {need} tokens, and it takes {MAX_NEW_VISION_TOKENS} at a time: send new images over several turns. {old}"));
+    if rc == TOO_MANY_NEW {
+        return Some(format!("too many new images for one request: the server reads up to {MAX_NEW_IMAGES} at a time, with {MAX_NEW_VISION_TOKENS} tokens together. Send new images over several turns. {old}"));
     }
     let (need, cap) = (IMAGES_NEVER_FIT.saturating_sub(rc), crate::limits::host_patch_bytes() >> 20);
     (need > 0).then(|| format!("the pixels of the images in this request need {need} MiB, the server takes {cap} MiB at a time: send fewer or smaller ones, or raise DS41_VISION_HOST_MIB on the server. {old}"))
@@ -423,6 +439,8 @@ pub struct PreparedImage {
     withhold_patches: bool,
     /// `features` come from an encoder job of this request, not from the cache.
     encoded: bool,
+    /// The feature cache does not know it, so no request with it was admitted.
+    unseen: bool,
     /// DS41_IMAGE_* from the last submit.
     pub result: u32,
     _host_reservation: VisionHostReservation,
@@ -454,6 +472,7 @@ impl PreparedImage {
             raw: KeptFile::new(raw)?,
             withhold_patches: false,
             encoded: false,
+            unseen: false,
             result: 0,
             _host_reservation: VisionHostReservation::try_reserve(0)?,
         })
@@ -592,7 +611,9 @@ impl<'a> Preparing<'a> {
 pub fn resolve_image_until(base64: &str, cache: &FeatureCache, request: &Preparing) -> Result<PreparedImage, String> {
     if !cache.is_active() {
         let decoder = request.place(&DECODERS)?;
-        return prepare_image_from_bytes_with_permit(decoder.file(base64)?, decoder);
+        let mut img = prepare_image_from_bytes_with_permit(decoder.file(base64)?, decoder)?;
+        img.unseen = true;
+        return Ok(img);
     }
     let look = request.place(&LOOKS)?;
     let raw = look.file(base64)?;
@@ -618,7 +639,7 @@ pub fn resolve_image_until(base64: &str, cache: &FeatureCache, request: &Prepari
                 }
             };
             let mut img = prepare_image_from_bytes_with_permit(raw, decoder)?;
-            img.source_id = id;
+            (img.source_id, img.unseen) = (id, true);
             Ok(img)
         }
     }
@@ -827,7 +848,7 @@ pub fn submit_resolving_with<T>(
             return Err(SubmitResolveError::Engine(rc));
         }
         // Nothing to decode if the images behind the reused prefix are too many.
-        rows_can_fit(images.iter().filter(|i| i.result != ffi::DS41_IMAGE_SKIPPED)).map_err(SubmitResolveError::Engine)?;
+        new_can_fit(images.iter().filter(|i| i.result != ffi::DS41_IMAGE_SKIPPED)).map_err(SubmitResolveError::Engine)?;
         // The pixels that the next submit needs: with encoder jobs only those of cached images to compare. Never those of
         // images in the reused prefix.
         let carried = images.iter().filter(|i| i.result != ffi::DS41_IMAGE_SKIPPED).filter(|i| {
@@ -1425,6 +1446,7 @@ fn prepare_image_from_bytes_until(
         raw: KeptFile::none(),
         withhold_patches: false,
         encoded: false,
+        unseen: false,
         result: 0,
         _host_reservation: host_reservation,
     })
@@ -1462,6 +1484,7 @@ fn prepare_image_from_bytes_with_permit(raw: Vec<u8>, decode_permit: DecodePermi
         raw: KeptFile::none(),
         withhold_patches: false,
         encoded: false,
+        unseen: false,
         result: 0,
         _host_reservation: host_reservation,
     })
@@ -1630,6 +1653,40 @@ mod tests {
         assert_eq!(*sem3.active.lock().unwrap(), 0);
     }
 
+    /// However many images a request has, it holds what one with 128 images and 26,214 tokens may hold: rows, pixels and files.
+    #[test]
+    fn a_long_conversation_holds_no_more_than_a_request_could_before() {
+        let image = |h: u32, w: u32, id: u8, kind: u32| {
+            let grid = Grid { n_vit_h: h * 3, n_vit_w: w * 3, n_llm_h: h, n_llm_w: w, span_tokens: num_image_tokens(h, w) };
+            let rows = (kind == 0).then(|| Arc::new(FeatureBuf::zeroed(8).unwrap()));
+            let mut img = PreparedImage::from_grid(grid, [id; 32], rows, if kind == 1 { vec![1; 100] } else { Vec::new() }).unwrap();
+            if kind == 2 { img.patches_f32 = vec![0.0; 4]; }
+            img
+        };
+        let holds = |i: &PreparedImage| i.features.is_some() || !i.raw.bytes.is_empty() || !i.patches_f32.is_empty();
+        // 1,024 small images, 60 of full HD, and both kinds in turns.
+        for (n, shapes, last) in [(1024, [(13, 13); 2], 128), (60, [(23, 41); 2], 27), (300, [(13, 13), (23, 41)], 44)] {
+            for kinds in [[0, 0], [1, 1], [0, 2]] {
+                let mut images = Vec::new();
+                for i in 0..n {
+                    let (h, w) = shapes[i % 2];
+                    images.push(image(h, w, 1, kinds[usize::from(i >= n / 2)]));
+                    keep_what_can_be_new(&mut images).unwrap();
+                    let held: Vec<_> = images.iter().filter(|i| holds(i)).collect();
+                    assert!(held.len() <= 128 && held.iter().map(|i| i.span_tokens).sum::<u32>() <= 26_214);
+                }
+                let first = images.iter().position(holds).unwrap();
+                assert!(images[first..].iter().all(holds) && n - first == last, "{n}: from {first}");
+                assert!(new_can_fit(images[first..].iter()).is_ok() && new_can_fit(images[first - 1..].iter()).is_err());
+            }
+        }
+        // Images that no request had before count from the start.
+        let mut images: Vec<_> = (0..200).map(|i| PreparedImage { unseen: i % 2 == 0, ..image(13, 13, 1, 1) }).collect();
+        keep_what_can_be_new(&mut images).unwrap();
+        images.extend((0..29).map(|_| PreparedImage { unseen: true, ..image(13, 13, 1, 1) }));
+        assert!(keep_what_can_be_new(&mut images).unwrap_err().contains("too many new images"));
+    }
+
     #[test]
     fn submit_resolving_until_aborts_before_deferred_decode_on_timeout_or_disconnect() {
         let cache = FeatureCache::new(0, 0, false, Box::new(|| None));
@@ -1647,6 +1704,7 @@ mod tests {
             raw: KeptFile::new(vec![0u8; 16]).unwrap(), // intentionally invalid image bytes: must NOT be decoded once expired/disconnected!
             withhold_patches: false,
             encoded: false,
+            unseen: false,
             result: ffi::DS41_IMAGE_NEEDED,
             _host_reservation: VisionHostReservation::try_reserve(0).unwrap(),
         };

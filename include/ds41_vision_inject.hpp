@@ -43,8 +43,9 @@ inline constexpr uint32_t kVisionMaxVitDim       = kVisionMaxTokens * kVisionDow
 inline constexpr uint32_t kVisionMaxPatches      = 16384u; // actual max over all span<=1024 grids is 9189 (3x3063)
 inline constexpr uint32_t kVisionMaxImagesPerReq = 1024u;
 inline constexpr uint64_t kVisionMaxOutstandingSlabBytes = 256ULL * 1024ULL * 1024ULL; // 256 MiB aggregate VL slab cap
-// 26,214: the rows of the images behind the reused prefix of a request fit in the slab cap. Images inside it need no rows and
-// do not count. A chunk never sends more than kVisionRoceMaxRows of them to the other ranks.
+// Of them so many can lie behind the reused prefix, with 26,214 tokens together: their rows fit in the slab cap. Images inside
+// the prefix need no rows and do not count. A chunk never sends more than kVisionRoceMaxRows of them to the other ranks.
+inline constexpr uint32_t kVisionMaxNewImages    = 128u;
 inline constexpr uint32_t kVisionMaxTokensPerReq =
     static_cast<uint32_t>(kVisionMaxOutstandingSlabBytes / (static_cast<uint64_t>(ds41::kHiddenSize) * 2u));
 inline constexpr uint32_t kVisionMinPixels       = 295936u; // 544 * 544
@@ -170,12 +171,16 @@ struct ImageSpanMeta {
     uint32_t span_len   = 0u;
 };
 
-// Can a request bring all its images at once, as it must without a cached prefix? `missing_patches`: of the images that came
-// with neither pixels nor rows. The HTTP server decodes 256 MiB of pixels for a request, more only if it was told to.
-inline constexpr bool images_fit_at_once(uint64_t rows, uint64_t missing_patches) noexcept {
-    return rows <= kVisionMaxTokensPerReq &&
-           missing_patches * kVisionPatchDim * sizeof(float) <= 256ULL * 1024ULL * 1024ULL;
-}
+// The images of a request behind some position of its prompt. `patches`: of those that need pixels.
+struct NewImages {
+    uint64_t images = 0u, rows = 0u, patches = 0u;
+    // Otherwise only a longer cached prefix helps.
+    constexpr bool allowed() const noexcept { return images <= kVisionMaxNewImages && rows <= kVisionMaxTokensPerReq; }
+    // Can the request bring them at once? The HTTP server decodes 256 MiB of pixels for it, more only if it was told to.
+    constexpr bool fit_at_once() const noexcept {
+        return allowed() && patches * kVisionPatchDim * sizeof(float) <= 256ULL * 1024ULL * 1024ULL;
+    }
+};
 
 // Fail-closed validation of all image spans against prompt_tokens. How many rows of them are needed is not known here.
 inline bool validate_vl_image_spans(

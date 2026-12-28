@@ -419,7 +419,8 @@ static void test_narrow_grids_caps_checkpoint_and_agreement() {
     }
 
     // 2. Limits of a request: 1,024 images. Their tokens do not count here, because most of them may lie in the reused prefix.
-    //    What a request brings itself: 26,214 image tokens, whose rows fill the slab cap (28 x 968 is above), and 256 MiB of pixels.
+    //    What a request brings itself: 128 images with 26,214 tokens, whose rows fill the slab cap (28 x 968 is above), and
+    //    256 MiB of pixels.
     {
         ImageGridPlan plan{};
         assert(plan_image_grid_1214(3840u, 2160u, plan));
@@ -427,9 +428,11 @@ static void test_narrow_grids_caps_checkpoint_and_agreement() {
         const size_t n_imgs = (kVisionMaxTokensPerReq / s) + 1u;
         assert(kVisionMaxTokensPerReq == 26214u && n_imgs == 28u && n_imgs <= kVisionMaxImagesPerReq);
         const uint64_t patches = uint64_t(plan.n_vit_h) * plan.n_vit_w;
-        assert(images_fit_at_once(27u * s, 0u) && !images_fit_at_once(28u * s, 0u));
-        assert(images_fit_at_once(26214u, 0u) && !images_fit_at_once(26215u, 0u));
-        assert(images_fit_at_once(27u * s, 13u * patches) && !images_fit_at_once(27u * s, 14u * patches));
+        const auto fit = [](uint64_t images, uint64_t rows, uint64_t pixels) { return NewImages{images, rows, pixels}.fit_at_once(); };
+        assert(fit(27u, 27u * s, 0u) && !fit(28u, 28u * s, 0u));
+        assert(fit(26u, 26214u, 0u) && !fit(26u, 26215u, 0u) && fit(128u, 128u * 184u, 0u) && !fit(129u, 129u * 184u, 0u));
+        assert(fit(27u, 27u * s, 13u * patches) && !fit(27u, 27u * s, 14u * patches));
+        assert((NewImages{27u, 27u * s, 14u * patches}.allowed()));
         std::vector<int32_t> prompt(n_imgs * s + 16u, ds41::kImageTokenId);
         std::vector<ImageSpanMeta> spans;
         for (size_t i = 0u; i < n_imgs; ++i) {

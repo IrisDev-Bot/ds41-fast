@@ -1003,6 +1003,7 @@ fn add_image(
     }
     request.check()?;
     images.push(prepare()?);
+    vision::keep_what_can_be_new(images)?;
     Ok(encoding1214::ContentBlock::Image(images.len() - 1))
 }
 
@@ -1551,7 +1552,7 @@ fn image_error_anthropic(err: &str) -> String {
         return anthropic_invalid_error(err);
     }
     let msg = format!(r#"{{"type":"error","error":{{"type":"overloaded_error","message":"{}"}}}}"#, json_escape(err));
-    http_json_error("529 Overloaded", &msg)
+    try_again("529 Overloaded", &msg)
 }
 
 // Preserve the distinction between greedy and sampled requests across the C float ABI.
@@ -5393,6 +5394,11 @@ fn http_json_error(status: &str, body: &str) -> String {
     )
 }
 
+/// The answer to a request that the server cannot take right now. Many clients wait as long as this says and try again.
+fn try_again(status: &str, body: &str) -> String {
+    http_json_error(status, body).replacen("\r\n", "\r\nRetry-After: 5\r\n", 1)
+}
+
 fn submit_error_openai(rc: i32, params: &ffi::Ds41ReqParams, prompt_len: usize) -> String {
     eprintln!(
         "ds41-serve submit failed: rc={rc} req={} prompt_len={prompt_len} max_tokens={} temp={} top_p={} top_k={}",
@@ -5415,7 +5421,7 @@ fn submit_error_openai(rc: i32, params: &ffi::Ds41ReqParams, prompt_len: usize) 
     }
     if rc == ffi::DS41_ERR_ADMISSION || rc == ffi::DS41_ERR_OOM_FLOOR {
         let msg = format!(r#"{{"error":"{}"}}"#, refused_text(rc, "engine busy or admission rejected"));
-        return http_json_error("503 Service Unavailable", &msg);
+        return try_again("503 Service Unavailable", &msg);
     }
     let msg = format!("{{\"error\":\"engine submit failed (rc={rc})\"}}");
     http_json_error("500 Internal Server Error", &msg)
@@ -5519,13 +5525,8 @@ fn prepare_chat_with_vision_and_schema(
         }
     }
     let (mut msgs, images) = parse_chat_messages_until(root, vision_enabled, disconnected).map_err(|err| {
-        let status = if vision::is_overload(&err) {
-            "503 Service Unavailable"
-        } else {
-            "400 Bad Request"
-        };
         let msg = format!("{{\"error\":\"{}\"}}", json_escape(&err));
-        http_json_error(status, &msg)
+        if vision::is_overload(&err) { try_again("503 Service Unavailable", &msg) } else { http_json_error("400 Bad Request", &msg) }
     })?;
     if let Some(schema) = &compiled_schema {
         for m in &mut msgs {
@@ -5805,7 +5806,7 @@ fn submit_error_anthropic(submit_rc: i32) -> String {
             r#"{{"type":"error","error":{{"type":"overloaded_error","message":"{}"}}}}"#,
             refused_text(submit_rc, "engine busy")
         );
-        return http_json_error("529 Overloaded", &msg);
+        return try_again("529 Overloaded", &msg);
     }
     let detail = if submit_rc == ffi::DS41_ERR_INTERNAL {
         "internal engine error".to_string()
@@ -7403,7 +7404,7 @@ fn handle_completion_prompt_logprobs<B: EngineBackend>(
         }
         Err(GenerationError::EngineError(rc @ (ffi::DS41_ERR_ADMISSION | ffi::DS41_ERR_OOM_FLOOR))) => {
             let msg = format!(r#"{{"error":"{}"}}"#, refused_text(rc, "engine busy"));
-            return Some(http_json_error("503 Service Unavailable", &msg));
+            return Some(try_again("503 Service Unavailable", &msg));
         }
         Err(GenerationError::EngineError(ffi::DS41_ERR_INVALID_ARG)) => {
             return Some(sampling_error("prompt", "Invalid prompt tokens or length", "invalid_parameter"));
@@ -12740,7 +12741,9 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
                 prompt.extend(std::iter::repeat_n(encoding1214::IMAGE_TOKEN_ID, img.span_tokens as usize));
                 prompt.push(20);
                 img
-            }).collect();
+            });
+            let mut images: Vec<_> = images.collect();
+            vision::keep_what_can_be_new(&mut images).unwrap();
             let mut decoded = 0;
             let rc = vision::submit_resolving(cache, prompt, images, |p, mut imgs| {
                 decoded = decoded.max(imgs.iter().filter(|i| !i.patches_f32.is_empty()).count());
@@ -12769,7 +12772,6 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             assert_eq!([30, 60, 90, 120, 127, 128].map(|n| ask(&engine, cache, n)), [30, 30, 30, 30, 7, 1]);
         }
         assert_eq!(ask(&load(), &kept, 128), 0, "without the prefix");
-        // 184 tokens each: 142 images have 26,128 tokens, 143 have 26,312.
         let engine = load();
         assert_eq!([60, 120, 142, 143, 200].map(|n| ask(&engine, &bare, n)), [60, 60, 22, 1, 57]);
         // Nobody has the conversation any more. Nothing is decoded for a request that cannot fit, and it says what to do.
@@ -12779,17 +12781,17 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         };
         let (decoded, text) = lost(200);
         assert_eq!(decoded, 0);
-        assert!(text.contains("have 36800 tokens, and it takes 26214 at a time") && text.contains("start a new conversation"), "{text}");
-        assert!(lost(143).1.contains("have 26312 tokens"));
-        assert!(lost(142).1.contains("need 485 MiB, the server takes 256 MiB at a time"));
+        assert!(text.contains("too many new images") && text.contains("start a new conversation"), "{text}");
+        assert!(lost(129).1.contains("too many new images"));
+        assert!(lost(128).1.contains("need 437 MiB, the server takes 256 MiB at a time"));
         // The same with all rows at hand, as with a larger DS41_VISION_CACHE_MIB.
         let large = vision_cache::FeatureCache::new(1 << 30, 0, false, Box::new(|| None));
         large.activate(b"w");
         let other = load();
-        assert_eq!([60, 120, 142, 143].map(|n| ask(&other, &large, n)), [60, 60, 22, 1]);
-        assert_eq!(ask(&load(), &large, 142), 0);
-        let (decoded, rc) = submit(&load(), &large, 143);
-        assert!(decoded == 0 && vision::never_fit_text(rc.unwrap_err()).unwrap().contains("have 26312 tokens"));
+        assert_eq!([60, 120, 128, 129].map(|n| ask(&other, &large, n)), [60, 60, 8, 1]);
+        assert_eq!(ask(&load(), &large, 128), 0);
+        let (decoded, rc) = submit(&load(), &large, 129);
+        assert!(decoded == 0 && vision::never_fit_text(rc.unwrap_err()).unwrap().contains("too many new images"));
         // The conversation is still cached: the next message goes through.
         assert_eq!(ask(&engine, &bare, 201), 1);
     }
@@ -12825,11 +12827,18 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         assert_eq!(vision::outstanding_vision_host_bytes(), 0);
         let others = vision::VisionHostReservation::try_reserve(limits::DEFAULT_HOST_PATCH_BYTES).unwrap();
         let r = chat(&one);
-        assert!(r.starts_with("HTTP/1.1 503 ") && r.contains("try again"), "{r}");
+        assert!(r.starts_with("HTTP/1.1 503 ") && r.contains("try again") && r.contains("\r\nRetry-After: 5\r\n"), "{r}");
+        let r = handle_anthropic_messages(&engine, tok, &one, &|| false);
+        assert!(r.starts_with("HTTP/1.1 529 ") && r.contains("\r\nRetry-After: 5\r\n"), "{r}");
         drop(others);
         assert!(chat(&one).starts_with("HTTP/1.1 200 "));
         assert!(chat(&body("never", 75)).starts_with("HTTP/1.1 200 "));
-        // More tokens than the engine takes, all three APIs. The images are known, so nothing is decoded.
+        // Too many images that nobody has seen: refused at the 129th, not after all of them.
+        let r = chat(&body("unseen", 129).replacen(&tagged_png_url("unseen-128"), "data:image/png;base64,AAAA", 1));
+        assert!(r.starts_with("HTTP/1.1 400 ") && !r.contains("too many new images"), "the 129th is read: {r}");
+        let r = chat(&body("unseen", 130).replacen(&tagged_png_url("unseen-129"), "data:image/png;base64,AAAA", 1));
+        assert!(r.starts_with("HTTP/1.1 400 ") && r.contains("too many new images"), "the 130th is not: {r}");
+        // More images than the engine takes, all three APIs. They are known, so nothing is decoded.
         let known = vision_cache::global();
         for i in 0..143 {
             let raw = vision::parse_data_image_url(&tagged_png_url(&format!("rows-{i}"))).unwrap();
@@ -12843,7 +12852,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         let mut out = Vec::new();
         assert!(responses::serve(&engine, tok, responses::store(), false, request, &mut out, &|| false).is_none());
         for r in [chat(&many), handle_anthropic_messages(&engine, tok, &many, &|| false), String::from_utf8(out).unwrap()] {
-            assert!(r.starts_with("HTTP/1.1 400 ") && r.contains("have 26312 tokens, and it takes 26214 at a time"), "{r}");
+            assert!(r.starts_with("HTTP/1.1 400 ") && r.contains("up to 128 at a time, with 26214 tokens together") && !r.contains("Retry-After"), "{r}");
         }
         // Images of the conversation that nobody holds any more count as well: 74 known ones and two new ones.
         let bare = vision_cache::FeatureCache::new(0, 0, false, Box::new(|| None));

@@ -477,7 +477,7 @@ static ds41_status_t mock_submit(ds41_engine_t* engine, const ds41_req_params_t*
             }
         }
         bool have_data = true;
-        uint64_t rows = 0u;
+        ds41::vision::NewImages fresh{};
         for (size_t i = 0u; i < num_images; ++i) {
             auto& im = images[i];
             const size_t elems = mock_feature_elems(im);
@@ -486,7 +486,8 @@ static ds41_status_t mock_submit(ds41_engine_t* engine, const ds41_req_params_t*
                 im.result = DS41_IMAGE_SKIPPED;
                 continue;
             }
-            rows += im.span_len;
+            ++fresh.images;
+            fresh.rows += im.span_len;
             if (im.features_bf16) {
                 for (size_t k = 0u; k < elems; ++k) {
                     if (im.features_bf16[k] != mock_feature(marks[i].id, k)) return DS41_ERR_INVALID_ARG;
@@ -500,7 +501,7 @@ static ds41_status_t mock_submit(ds41_engine_t* engine, const ds41_req_params_t*
                 have_data = false;
             }
         }
-        if (!have_data || rows > ds41::vision::kVisionMaxTokensPerReq) return DS41_ERR_IMAGE_DATA;
+        if (!have_data || !fresh.allowed()) return DS41_ERR_IMAGE_DATA;
         for (size_t i = 0u; engine->vision_units.active() && i < num_images; ++i) {
             if (images[i].result == DS41_IMAGE_ENCODED) return DS41_ERR_ADMISSION; // the encoder holds a paused job
         }

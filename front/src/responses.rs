@@ -43,7 +43,7 @@ fn error(status: &str, kind: &str, param: Option<&str>, code: Option<&str>, mess
         quoted(param),
         quoted(code)
     );
-    http_json_error(status, &body)
+    if status.starts_with("503") { crate::try_again(status, &body) } else { http_json_error(status, &body) }
 }
 
 fn invalid(param: &str, message: &str) -> String {

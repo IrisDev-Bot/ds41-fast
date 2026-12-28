@@ -746,7 +746,7 @@ static void test_dp_gate_and_plan() {
     assert(dp::conflicts_with_tp(true, true) && !dp::conflicts_with_tp(true, false) && !dp::conflicts_with_tp(false, true));
 
     for (uint32_t world = 1u; world <= 4u; ++world) {
-        for (uint32_t count = 0u; count <= kVisionMaxImagesPerReq; ++count) {
+        for (uint32_t count = 0u; count <= kVisionMaxNewImages; ++count) {
             const dp::Plan plan{world, count};
             assert(plan.active() == (world > 1u && count > 1u));
             uint32_t seen[4] = {};
@@ -808,7 +808,7 @@ static void test_dp_batch_validation() {
     rejects([](DpBatch& b) { b[1].flags = kVisionEncodeFlagRoce; }, "flags");
     rejects([](DpBatch& b) { b[0].n_vit_h = 0u; }, "grid");
     rejects([](DpBatch& b) { b[2].patch_bytes += 2u; }, "patch_bytes");
-    rejects([](DpBatch& b) { while (b.size() <= kVisionMaxImagesPerReq) b.push_back(dp::make_header(6u, 6u, 100u + uint32_t(b.size()))); }, "image count");
+    rejects([](DpBatch& b) { while (b.size() <= kVisionMaxNewImages) b.push_back(dp::make_header(6u, 6u, 100u + uint32_t(b.size()))); }, "image count");
     rejects([](DpBatch& b) { // images of 932 tokens, one more than fit: each valid, together over the request limit
         b.clear();
         for (uint32_t k = 0u; k <= kVisionMaxTokensPerReq / 932u; ++k) b.push_back(dp::make_header(90u, 90u, k + 1u));
