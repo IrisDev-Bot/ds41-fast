@@ -232,7 +232,12 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             tp_policy.c1_t1 && eng->tree_policy.prose);
         eng->stoch_sam_cfg = ds41::stoch_sam::StochasticSamConfig::from_env();
         eng->propcal_p19c_cfg = ds41::propcal_p19c::PropCalP19cConfig::from_env();
-        if (const char* why = ds41::bverify::refused_verify_settings(ds41::bverify::parse_spec_verify_policy_env(),
+        const auto verify_policy = ds41::bverify::parse_spec_verify_policy_env();
+        if (eng->propcal_p19c_cfg.settle_online(verify_policy, static_cast<int>(cfg->world_size)) && cfg->rank == 0u) {
+            std::fprintf(stderr, "[ds41_engine] DS41_SPEC_VERIFY_MODE=%s on %u Sparks: DS41_PROPCAL_ONLINE is off\n",
+                         ds41::bverify::spec_verify_policy_name(verify_policy), cfg->world_size);
+        }
+        if (const char* why = ds41::bverify::refused_verify_settings(verify_policy,
                 {static_cast<int>(cfg->world_size), eng->batch_invariant_exact, eng->propcal_p19c_cfg.enabled_5x4,
                  eng->propcal_p19c_cfg.online_enabled, eng->propcal_p19c_cfg.qmix_all_depths, eng->prop_cal_cfg.enable_online,
                  eng->copy_draft_max_chats})) {

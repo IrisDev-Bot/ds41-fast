@@ -183,7 +183,7 @@ struct VerifySettings {
     int  world_size        = 1;
     bool batch_invariant   = true;  // DS41_BATCH_INVARIANT_EXACT
     bool propcal_5x4       = true;  // DS41_PROPCAL_5X4
-    bool propcal_online    = true;  // DS41_PROPCAL_ONLINE
+    bool propcal_online    = true;  // DS41_PROPCAL_ONLINE, after settle_online()
     bool qmix_all_depths   = true;  // DS41_QMIX_ALL_DEPTHS
     bool calibrate         = false; // DS41_PROPOSAL_CALIBRATE
     int  copy_draft_chats  = 0;     // DS41_COPY_DRAFT_CHATS
@@ -192,8 +192,8 @@ inline const char* refused_verify_settings(SpecVerifyPolicy policy, const Verify
     if (policy == SpecVerifyPolicy::Gumbel) return nullptr;
     // What a rank sends depends on memory that only this rank may be short of, and what it learns on the number of chats.
     if (policy != SpecVerifyPolicy::Token && s.world_size > 1 && s.propcal_5x4 && s.propcal_online) {
-        return "DS41_SPEC_VERIFY_MODE=block and c1_block on several Sparks need DS41_PROPCAL_ONLINE=0: without it the Sparks can "
-               "wait for each other for good, and the text of a seed can depend on other chats";
+        return "DS41_SPEC_VERIFY_MODE=block and c1_block on several Sparks do not work with DS41_PROPCAL_ONLINE=1: the Sparks could "
+               "wait for each other for good, and the text of a seed could depend on other chats. Leave out DS41_PROPCAL_ONLINE";
     }
     // The check would use draft probabilities of an earlier step.
     if (s.calibrate && !s.propcal_5x4 && s.qmix_all_depths) {

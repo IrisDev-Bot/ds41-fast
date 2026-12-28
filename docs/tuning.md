@@ -496,7 +496,7 @@ What a server does with none of these set (`0` also stands for unset, except whe
 
 | Variable | Built-in Default | Override / Notes |
 | :--- | :--- | :--- |
-| `DS41_SPEC_VERIFY_MODE` | `gumbel` | Choose `gumbel` (default), `token`, `block` or `c1_block`. If the target or draft temperature is below 2<sup>−10</sup>, the target draws its own token. `block` and `c1_block` on two or more Sparks need `DS41_PROPCAL_ONLINE=0`; without it the server does not start and says why. Only with `gumbel` does a seed always give the same text. With `c1_block` the text can change when a second chat writes, and with `token` and `block` if `DS41_SPEC_FORK_IN_BINV`, `DS41_DSPARK_INT4_HEAD` or `DS41_PB_CERT_BV` is on. |
+| `DS41_SPEC_VERIFY_MODE` | `gumbel` | Choose `gumbel` (default), `token`, `block` or `c1_block`. If the target or draft temperature is below 2<sup>−10</sup>, the target draws its own token. `block` and `c1_block` on two or more Sparks switch `DS41_PROPCAL_ONLINE` off; if you set it to `1` yourself, the server does not start and says why. Only with `gumbel` does a seed always give the same text. With `c1_block` the text can change when a second chat writes, and with `token` and `block` if `DS41_SPEC_FORK_IN_BINV`, `DS41_DSPARK_INT4_HEAD` or `DS41_PB_CERT_BV` is on. |
 | `DS41_PB_CERT_BV` | `0` | Progressive-bitplane certified BlockVerify LM head (default OFF; Shared-Gumbel uses `gsample_top8` + `bayes_top16`). |
 | `DS41_GSAMPLE_TOP8` | `1` | Shared-Gumbel Top-16+LSE candidate path. Set `0` to disable. |
 | `DS41_BAYES_TOP16` | `1` | `< 4 KB` Bayes-optimal Exact-Gumbel Top-16 scorer. Set `0` for analytical fallback. |

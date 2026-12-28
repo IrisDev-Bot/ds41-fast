@@ -11,6 +11,7 @@
 
 #include "ds41_block_verify.hpp"
 #include "ds41_pb_cert_bv.hpp"
+#include "ds41_propcal.hpp"
 #include "ds41_request_spec_state.hpp"
 #include "ds41_stochastic_sam.hpp"
 
@@ -22,6 +23,7 @@
 #include <cstdlib>
 #include <limits>
 #include <random>
+#include <string>
 #include <vector>
 
 namespace {
@@ -686,7 +688,7 @@ void test_c1_block_policy_and_telemetry() {
         for (const P p : {P::Block, P::C1Block}) {
             VerifySettings b = s;
             const char* why = refused_verify_settings(p, b);
-            CHECK((why != nullptr) == (w > 1) && (!why || std::strstr(why, "DS41_PROPCAL_ONLINE=0")), "block on several Sparks, and how it starts");
+            CHECK((why != nullptr) == (w > 1) && (!why || std::strstr(why, "DS41_PROPCAL_ONLINE=1")), "block on several Sparks with the online part");
             b.propcal_online = false;
             CHECK(!refused_verify_settings(p, b), "block without the online part");
             b = s;
@@ -709,6 +711,26 @@ void test_c1_block_policy_and_telemetry() {
             CHECK(!refused_verify_settings(p, c), "no promise about other chats");
         }
     }
+    // The start with what the user has set: only an explicit 1 is refused, and only in the block modes on several Sparks.
+    using ds41::propcal_p19c::PropCalP19cConfig;
+    for (const char* set : {static_cast<const char*>(nullptr), "", "x", "0", "off", "1", "on"}) {
+        set ? setenv("DS41_PROPCAL_ONLINE", set, 1) : unsetenv("DS41_PROPCAL_ONLINE");
+        const std::string v = set ? set : "";
+        const bool asked = v == "1" || v == "on", off = v == "0" || v == "off";
+        for (const int w : {1, 2, 3, 4}) {
+            for (const P p : {P::Gumbel, P::Token, P::Block, P::C1Block}) {
+                const bool concerned = w > 1 && (p == P::Block || p == P::C1Block);
+                PropCalP19cConfig cfg = PropCalP19cConfig::from_env();
+                CHECK(cfg.settle_online(p, w) == (concerned && !asked && !off), "says so only when it changes something");
+                CHECK(cfg.online_enabled == (concerned ? asked : !off), "off by itself, or as the user has set it");
+                VerifySettings s;
+                s.world_size = w;
+                s.propcal_online = cfg.online_enabled;
+                CHECK((refused_verify_settings(p, s) != nullptr) == (concerned && asked), "only an explicit 1 is refused");
+            }
+        }
+    }
+    unsetenv("DS41_PROPCAL_ONLINE");
 
     CHECK(std::strcmp(ds41::pb_cert::pb_cert_skip_reason_name(
               static_cast<uint32_t>(ds41::pb_cert::PbCertSkipReason::None)), "none") == 0,
