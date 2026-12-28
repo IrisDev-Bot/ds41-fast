@@ -42,7 +42,7 @@ Repairs, above all for long chats with pictures. Nothing in this version is mean
 **Pictures**
 
 - **Long chats with many pictures go on** (issue&nbsp;[#87](https://github.com/knapcio/ds41-fast/issues/87) by `@trevtravtrev`): the limits of 128 pictures and 26,214 image tokens now count only new pictures. Old ones in the prefix cache are free, up to 1,024 in a chat. After a restart of the server they count again, and the error says what to do ([limits](docs/vision.md#guardrails--limits)).
-- **More new pictures in one request:** the memory for their pixels (256&nbsp;MiB) can be raised with `DS41_VISION_HOST_MIB` ([how](docs/vision.md#more-new-images-at-one-moment)). Asked for by `@Muwahhidun` ([#79](https://github.com/knapcio/ds41-fast/issues/79)).
+- **More new pictures in one request:** the memory for their pixels (256&nbsp;MiB) can be raised with `DS41_VISION_HOST_MIB` ([how](docs/vision.md#the-memory-for-pixels)). Asked for by `@Muwahhidun` ([#79](https://github.com/knapcio/ds41-fast/issues/79)).
 
 **Fixed**
 
