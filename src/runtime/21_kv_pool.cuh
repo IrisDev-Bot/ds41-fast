@@ -1193,7 +1193,8 @@ bool Ds41KvPool::prepare_fork_slots(
     int base_pos,
     const int* j_stars,
     cudaStream_t stream,
-    const int* fork_lens
+    const int* fork_lens,
+    bool solo_prep
 ) {
     if (gpu_sync_lost_ || (vmm_enabled_ && vmm_faulted_)) return false;
     if (num_active_forks_ > 0 || num_forks < 1 || num_forks > kMaxForkBranches ||
@@ -1313,25 +1314,23 @@ bool Ds41KvPool::prepare_fork_slots(
         // while `rt_kv_win_ring_commit_kernel` writes ONLY the sibling's new token(s) to
         // `fork_slot`'s ring (and `finish_fork_slots` copies the winning entries!).
 
-        // 1. Copy 2:1 odd-token carry state (sources 0, 1, 2)
-            if (cudaMemcpyAsync(
-                    d_carry_ckv_ + static_cast<size_t>(fork_slot) * carry_slot_elems,
-                    d_carry_ckv_ + static_cast<size_t>(src_slot)  * carry_slot_elems,
-                    carry_slot_elems * sizeof(float), cudaMemcpyDeviceToDevice, stream) != cudaSuccess ||
-                cudaMemcpyAsync(
-                    d_carry_cscore_ + static_cast<size_t>(fork_slot) * carry_slot_elems,
-                    d_carry_cscore_ + static_cast<size_t>(src_slot)  * carry_slot_elems,
-                    carry_slot_elems * sizeof(float), cudaMemcpyDeviceToDevice, stream) != cudaSuccess ||
-                cudaMemcpyAsync(
-                    d_carry_pos_ + fork_slot * 3,
-                    d_carry_pos_ + src_slot  * 3,
-                    3 * sizeof(int32_t), cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
-                return fail_cuda_fork();
-            }
+        const bool fuse = solo_prep && num_forks == 1;
+        multislot_sync::ForkCopies copies;
+        auto copy = [&](void* dst, const void* src, size_t bytes) {
+            if (fuse) return copies.add(dst, src, bytes);
+            return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, stream) == cudaSuccess;
+        };
+        const size_t dst_off = static_cast<size_t>(fork_slot) * carry_slot_elems;
+        const size_t src_off = static_cast<size_t>(src_slot) * carry_slot_elems;
+        if (!copy(d_carry_ckv_ + dst_off, d_carry_ckv_ + src_off, carry_slot_elems * sizeof(float)) ||
+            !copy(d_carry_cscore_ + dst_off, d_carry_cscore_ + src_off, carry_slot_elems * sizeof(float)) ||
+            !copy(d_carry_pos_ + fork_slot * 3, d_carry_pos_ + src_slot * 3, 3 * sizeof(int32_t))) {
+            return fail_cuda_fork();
+        }
             // When evaluating multi-token continuation (`flen > 1`), arm `d_slot_snap_base_[fork_slot]`
             // so the already-running `rt_csa2_record_spec_even_kernel` captures every even position in
             // `[pos_s .. pos_s + flen - 1]` for exact 0-ULP partial-continuation 2:1 carry commit!
-            if (flen > 1 && d_slot_snap_base_ != nullptr && d_spec_even_pos_ != nullptr) {
+            if (!fuse && flen > 1 && d_slot_snap_base_ != nullptr && d_spec_even_pos_ != nullptr) {
                 const int32_t ps_i32 = static_cast<int32_t>(pos_s);
                 if (cudaMemcpyAsync(d_slot_snap_base_ + fork_slot, &ps_i32, sizeof(int32_t),
                                     cudaMemcpyHostToDevice, stream) != cudaSuccess ||
@@ -1369,9 +1368,6 @@ bool Ds41KvPool::prepare_fork_slots(
                     const int32_t s_pg = src_tbl[static_cast<size_t>(sh)];
                     const int32_t d_pg = dst_tbl[static_cast<size_t>(sh)];
                     if (s_pg >= 0 && d_pg >= 0 && s_pg != d_pg) {
-                        auto copy = [stream](void* dst, const void* src_ptr, size_t bytes) {
-                            return cudaMemcpyAsync(dst, src_ptr, bytes, cudaMemcpyDeviceToDevice, stream) == cudaSuccess;
-                        };
                         if (!kv_layout::kv_copy_page(d_comp_kv_pool_, d_comp_kv_fp4_pool_, d_idx_k_pool_,
                                                      d_idx_k_packed_pool_, d_pg, s_pg, copy)) {
                             return fail_cuda_fork();
@@ -1400,6 +1396,12 @@ bool Ds41KvPool::prepare_fork_slots(
                     }
                 }
                 slot_comp_len_[fork_slot][src] = base_pos / kKvCompressRatios[src];
+            }
+            if (fuse) {
+                const bool arm = flen > 1 && d_slot_snap_base_ != nullptr && d_spec_even_pos_ != nullptr;
+                rt_kv_fork_copy_kernel<<<dim3(4, copies.count), 256, 0, stream>>>(
+                    copies, d_slot_snap_base_, d_spec_even_pos_, fork_slot, arm ? pos_s : -1);
+                if (cudaGetLastError() != cudaSuccess) return fail_cuda_fork();
             }
             slot_seq_len_[fork_slot] = pos_s;
         }

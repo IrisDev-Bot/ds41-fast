@@ -66,6 +66,36 @@ inline bool env_kv_batch_snapshot() noexcept {
     return parse_env_bool_default_on(std::getenv("DS41_KV_BATCH_SNAPSHOT"));
 }
 
+inline bool env_kv_solo_prep() noexcept {
+    const char* v = std::getenv("DS41_KV_SOLO_PREP");
+    return v && std::strcmp(v, "1") == 0;
+}
+
+// DS41_KV_SOLO_PREP: the snapshot of a single slot, and the copies of a fork beside it, take one launch each. The memory is
+// the same afterwards, so the ranks do not have to agree.
+constexpr bool solo_prep(bool enabled, bool batch_snapshot, size_t snapshots) noexcept {
+    return enabled && batch_snapshot && snapshots == 1u;
+}
+
+// Three carry arrays and at most one partial page per source, including both optional shadows.
+struct ForkCopies {
+    struct Span {
+        uint32_t* dst;
+        const uint32_t* src;
+        int words;
+    };
+    static constexpr int capacity = 3 + 4 * kNumKvSources;
+    Span spans[capacity]; // only the first `count` are set
+    int count = 0;
+
+    bool add(void* dst, const void* src, size_t bytes) noexcept {
+        if (count == capacity || !bytes || bytes % 4 || bytes / 4 > INT32_MAX) return false;
+        spans[count++] = {static_cast<uint32_t*>(dst), static_cast<const uint32_t*>(src), int(bytes / 4)};
+        return true;
+    }
+};
+static_assert(std::is_trivially_copyable_v<ForkCopies> && sizeof(ForkCopies) <= 512);
+
 inline bool env_multislot_sync_stats() noexcept {
     return parse_env_bool_default_off(std::getenv("DS41_MULTISLOT_SYNC_STATS"));
 }

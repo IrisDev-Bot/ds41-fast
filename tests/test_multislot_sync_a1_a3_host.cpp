@@ -993,6 +993,69 @@ struct SimKvSnapshotBuffers {
     }
 };
 
+void test_solo_prep() {
+    unsetenv("DS41_KV_SOLO_PREP");
+    assert(!env_kv_solo_prep());
+    for (const char* v : {"", "0", "1", "2", "1x"}) {
+        setenv("DS41_KV_SOLO_PREP", v, 1);
+        for (size_t n : {0u, 1u, 2u}) for (bool batch : {false, true}) {
+            assert(solo_prep(env_kv_solo_prep(), batch, n) == (std::strcmp(v, "1") == 0 && batch && n == 1u));
+        }
+    }
+    unsetenv("DS41_KV_SOLO_PREP");
+
+    const int32_t slot = 1;
+    for (int32_t k = 1; k <= kv_layout::kMaxCopyK; ++k) {
+        SimKvSnapshotBuffers ref{};
+        ref.init(3, 2);
+        ref.slot_seq_len[slot] = 262143;
+        auto got = ref;
+        assert(ref.run_legacy_loop(&slot, &k, 1));
+        assert(got.run_batched_a3(&slot, &k, 1));
+        assert(ref.equals(got));
+        auto& last = got.snap_ring[((slot + 1) * 2 * kv_layout::kMaxSpecSnapRing -
+                                   kv_layout::kMaxSpecSnapRing + k + 1) * kHeadDim - 1];
+        last ^= 1;
+        assert(!ref.equals(got));
+        last ^= 1;
+        got.spec_even_pos[(slot + 1) * 3 * kv_layout::kMaxSpecEvenSlots - 1] = 0;
+        assert(!ref.equals(got));
+    }
+
+    int pages = 0;
+    for (int ratio : kKvCompressRatios) {
+        const auto p = kv_layout::kv_fork_pages(127, 135, ratio, kv_layout::kv_pages_for_entries(127 / ratio));
+        assert(p.copy_tail);
+        pages += p.needed - p.shared;
+    }
+    assert(pages == 8);
+    for (bool packed : {false, true}) {
+        constexpr int n = 2 * kNumKvSources;
+        std::vector<uint16_t> kv(n * 64 * kHeadDim), idx(n * 64 * kIndexHeadDim);
+        std::vector<uint8_t> fp4(n * 64 * kKvEntryBytes);
+        std::vector<longctx::PackedIndexPage> keys(n);
+        uint32_t carry[6]{};
+        ForkCopies plan;
+        auto add = [&](void* dst, const void* src, size_t bytes) { return plan.add(dst, src, bytes); };
+        assert(!add(carry, carry + 3, 3));
+        for (int i = 0; i < 3; ++i) assert(add(carry + i, carry + 3 + i, 4));
+        for (int s = 0; s < kNumKvSources; ++s) {
+            assert(kv_layout::kv_copy_page(packed ? nullptr : kv.data(), fp4.data(),
+                packed ? nullptr : idx.data(), keys.data(), s + kNumKvSources, s, add));
+        }
+        assert(plan.count == (packed ? 11 : 19));
+        if (!packed) assert(!add(carry, carry + 3, 4));
+        auto valid = [&]() {
+            size_t bytes = 0;
+            for (int i = 3; i < plan.count; ++i) bytes += 4 * plan.spans[i].words;
+            return bytes == kNumKvSources * 64u * (288 + 68 + (packed ? 0 : 2 * (512 + 128)));
+        };
+        assert(valid());
+        --plan.spans[plan.count - 1].words;
+        assert(!valid());
+    }
+}
+
 void test_a3_bit_exact_equivalence_and_edge_cases() {
     // 1. Test C = 1, 2, 4, 8, 16, 32, 64 against legacy per-slot loop.
     const int batches[] = {1, 2, 4, 8, 16, 32, 64};
@@ -1106,6 +1169,7 @@ int main() {
     test_a1_lifecycle_and_conservation();
     test_a1_startup_agreement_digest();
     test_p1_graph_key_prologue_shard_main();
+    test_solo_prep();
     test_a3_bit_exact_equivalence_and_edge_cases();
     std::printf("PASS: test_multislot_sync_a1_a3_host (A1 flags/lifecycle/startup-agree + A3 batch-snapshot 0-ULP)\n");
     return 0;

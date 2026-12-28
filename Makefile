@@ -2325,6 +2325,15 @@ $(BUILD)/test_drive_over_gpu_write_gpu: tests/test_drive_over_gpu_write_gpu.cu t
 test-drive-over-gpu-write-gpu: $(BUILD)/test_drive_over_gpu_write_gpu
 	./$(BUILD)/test_drive_over_gpu_write_gpu $(DRIVE_OVER_GPU_ARGS)
 
+.PHONY: test-kv-solo-prep-gpu
+# Compiles the runtime itself, so it can run beside a build of the library in the same folder.
+KV_SOLO_PREP_SRCS := src/ds41_tp4_runtime.cu src/ds41_page_kinds.cu src/tp2_expert_offload.cpp src/gb10_display_carveout.cpp src/pack_vmm_loader.cpp src/ds41_glp.cpp
+$(BUILD)/test_kv_solo_prep_gpu: tests/test_kv_solo_prep_gpu.cu $(KV_SOLO_PREP_SRCS) $(wildcard src/runtime/*.cuh) $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) $< $(KV_SOLO_PREP_SRCS) -lcuda -lpthread -ldl -o $@
+
+test-kv-solo-prep-gpu: $(BUILD)/test_kv_solo_prep_gpu
+	./$<
+
 .PHONY: test-early-work-gpu
 $(BUILD)/test_early_work_gpu: tests/test_early_work_gpu.cu $(BUILD)/ds41_tp4_runtime.o $(BUILD)/ds41_page_kinds.o $(BUILD)/tp2_expert_offload.o $(BUILD)/gb10_display_carveout.o $(LIB_CUDA_HDRS) | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) tests/test_early_work_gpu.cu $(BUILD)/ds41_tp4_runtime.o $(BUILD)/ds41_page_kinds.o $(BUILD)/tp2_expert_offload.o $(BUILD)/gb10_display_carveout.o src/pack_vmm_loader.cpp src/ds41_glp.cpp -lcuda -lpthread -ldl -o $@

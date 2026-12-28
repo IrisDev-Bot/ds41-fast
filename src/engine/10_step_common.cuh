@@ -312,7 +312,7 @@ inline void record_slot_history_locked(
 }
 
 // Shared lockstep prepare/finish fork helpers executed identically on Rank 0 & Ranks 1..3!
-inline bool exec_prepare_fork_locked(ds41_engine_t* engine, const WireForkCmd& fc) {
+inline bool exec_prepare_fork_locked(ds41_engine_t* engine, const WireForkCmd& fc, bool solo_prep = false) {
     if (!engine || fc.num_forks < 1 || fc.num_forks > kMaxWireForkBranches) return false;
     int32_t fork_lens[kMaxWireForkBranches] = {1, 1, 1, 1};
     for (int f = 0; f < fc.num_forks; ++f) {
@@ -339,7 +339,7 @@ inline bool exec_prepare_fork_locked(ds41_engine_t* engine, const WireForkCmd& f
     }
     if (!engine->tp4_runtime.kv_pool().prepare_fork_slots(
             fc.src_slot, fc.num_forks, fc.fork_slot, fc.base_pos, fc.j_star,
-            engine->tp4_runtime.stream(), fork_lens)) {
+            engine->tp4_runtime.stream(), fork_lens, solo_prep)) {
         for (int f = 0; f < fc.num_forks; ++f) {
             if (fc.fork_slot[f] >= 0 && static_cast<size_t>(fc.fork_slot[f]) < engine->slot_history.size()) {
                 engine->slot_history[static_cast<size_t>(fc.fork_slot[f])].clear();

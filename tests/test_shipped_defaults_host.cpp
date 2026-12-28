@@ -386,6 +386,7 @@ std::vector<Row> table() {
         {"DS41_DSPARK_HEAD_G16", "0", kOptIn, [] { return b(ds41::dspark_g16::env_enabled(ds41::kWorldSize)); }},
         {"DS41_HFD_FASTWEIGHTS", "1", kOn, [] { return b(ds41::hfd::env_hfd_fastweights_enabled(ds41::kWorldSize)); }},
         {"DS41_KV_BATCH_SNAPSHOT", "1", kOn, [] { return b(ds41::multislot_sync::env_kv_batch_snapshot()); }},
+        {"DS41_KV_SOLO_PREP", "0", kOptIn, [] { return b(ds41::multislot_sync::env_kv_solo_prep()); }},
         {"DS41_MULTISLOT_SYNC_OPT", "0", kOptIn, [] { return b(ds41::multislot_sync::env_multislot_sync_opt()); }},
         {"DS41_DSPARK_PROLOGUE_COMMIT_FIX", "0", kOptIn, [] { return b(ds41::multislot_sync::env_dspark_prologue_commit_fix()); }},
         {"DS41_DSPARK_C8_ADAPT_BLK", "1", kOn, [] { return b(ds41::conc_unify::EffectiveConfig::from_env().dspark_c8_adapt_blk); }},

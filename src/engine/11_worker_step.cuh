@@ -935,8 +935,10 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
             auto t0 = active_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
             // Handle fused inline prepare_fork_slots (`kFwdFlagInlinePrepareFork`) before history & prefetch!
+            const bool solo_prep = ds41::multislot_sync::solo_prep(
+                engine->kv_solo_prep, engine->tp4_runtime.kv_batch_snapshot_enabled(), inline_snap_slots.size());
             if ((fwd_flags & kFwdFlagInlinePrepareFork) != 0u && engine->use_tp4_runtime) {
-                if (!exec_prepare_fork_locked(engine, fork_cmd)) {
+                if (!exec_prepare_fork_locked(engine, fork_cmd, solo_prep)) {
                     std::fprintf(stderr, "[ds41_engine] worker rank=%u inline prepare_fork_slots failed\n", engine->cfg.rank);
                     return DS41_ERR_INTERNAL;
                 }
@@ -1115,7 +1117,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                 if (!inline_snap_slots.empty() && inline_snap_slots.size() == inline_snap_ks.size()) {
                     auto tsnap = active_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                     const int B_snap = static_cast<int>(inline_snap_slots.size());
-                    if (engine->tp4_runtime.kv_batch_snapshot_enabled() && B_snap > 1) {
+                    if (solo_prep || (engine->tp4_runtime.kv_batch_snapshot_enabled() && B_snap > 1)) {
                         if (!engine->tp4_runtime.kv_pool().snapshot_slots_for_spec_batch(
                                 inline_snap_slots.data(), inline_snap_ks.data(), B_snap, engine->tp4_runtime.stream())) {
                             std::fprintf(stderr, "[ds41_engine] worker rank=%u inline batch spec snapshot failed: tearing down mesh\n",

@@ -226,6 +226,7 @@ What a server does with none of these set (`0` also stands for unset, except whe
 | `DS41_DRAFT_VOCAB` | `1` | on | One, two and four nodes, `0` = off: while a text uses Latin or Greek letters, the draft model leaves out the tokens of other scripts, 38.5% of the vocabulary. The output stays bit-identical, because drafts only guess. Costs about 20 MiB on one node, 11 MiB per node on two and 290 MB per node on four. Three nodes: default `0`, not measured there. [More](#ds41_draft_vocab) |
 | `DS41_HFD_FASTWEIGHTS` | `1` | on | `0` by default on one and two nodes. Shifts DSpark's drafts towards tokens of the prompt. Only active [up to a number of slots](#ds41_hfd_fastweights) |
 | `DS41_KV_BATCH_SNAPSHOT` | `1` | on | Batched speculative KV snapshot kernel for multi-slot decode (`0-ULP` bit-exact) |
+| `DS41_KV_SOLO_PREP` | `0` | opt-in | One chat: the snapshot before a check of drafts takes one GPU launch in place of seven, and the copies of a second branch take one more. Needs `DS41_KV_BATCH_SNAPSHOT`. Every node decides for itself. Same output bits |
 | `DS41_MULTISLOT_SYNC_OPT` | `0` | opt-in | Master switch enabling A1 prologue commit folding alongside default-on A3 batched KV snapshot |
 | `DS41_DSPARK_PROLOGUE_COMMIT_FIX` | `0` | opt-in | Folds deferred DSpark window commits into the captured draft prologue instead of a separate flush |
 | `DS41_DSPARK_C8_ADAPT_BLK` | `1` | on | Draft block of 3, 5 or 7 tokens from recent acceptance at 8 to 16 streams (enabled by `DS41_CONC_UNIFY=1`) |

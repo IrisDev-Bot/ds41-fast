@@ -257,6 +257,22 @@ __global__ void rt_kv_spec_snapshot_batch_kernel(
     }
 }
 
+// All destinations are private until the next kernel on the same stream.
+__global__ void rt_kv_fork_copy_kernel(
+    const __grid_constant__ ds41::multislot_sync::ForkCopies copies, int32_t* snap_base, int32_t* even_pos,
+    int slot, int pos
+) {
+    const auto span = copies.spans[blockIdx.y];
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    for (int i = tid; i < span.words; i += gridDim.x * blockDim.x) {
+        memcpy(span.dst + i, span.src + i, sizeof(uint32_t));
+    }
+    if (pos >= 0 && blockIdx.y == 0) {
+        if (tid == 0) snap_base[slot] = pos;
+        if (tid < 3 * kMaxSpecEvenSlots) even_pos[slot * 3 * kMaxSpecEvenSlots + tid] = -1;
+    }
+}
+
 // Restore SWA ring slots `(new_len + j) & 127` for rejected positions `[new_len .. new_len + restore_cnt - 1]`
 __global__ void rt_kv_win_ring_restore_kernel(
     const __nv_bfloat16* __restrict__ snap_ring, // [max_slots, num_layers, kMaxSpecSnapRing, 512]
