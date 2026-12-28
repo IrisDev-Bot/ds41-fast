@@ -2749,6 +2749,12 @@ public:
         return ds41::tp::head_shard_is_complete(weights_->head_weight().rows, weights_->head_vocab_offset(), weights_->rank(), W) &&
                (W == 1 || (comm_.allgather_bytes && comm_.allgather_bytes_behind));
     }
+    // The best tokens of row `batch_row` of the last pass, if it was asked for them (ds41::token_list::kWanted). Rank 0 only.
+    ds41::token_list::View token_lists(int batch_row) const noexcept {
+        if (batch_row < 0 || batch_row >= std::min(dspark_last_batch_m_, ds41::token_list::kMaxRows) || !(lists_wanted_ >> batch_row & 1u)) return {};
+        const int n = __builtin_popcountll(lists_wanted_), at = __builtin_popcountll(lists_wanted_ & ((uint64_t{1} << batch_row) - 1u));
+        return {h_masked_->lists + at, n, weights_->world_size()};
+    }
     bool hfd_enabled() const noexcept { return hfd_bank_ != nullptr && hfd_cfg_.enabled; }
     bool pb_cert_ready() const noexcept { return pb_cert_ready_; }
     bool pf_scratch_enabled() const noexcept { return pf_scratch_enabled_; }
@@ -3694,6 +3700,8 @@ public:
     // d_x_norm_[0..M) -> d_arg_scores_ / d_arg_ids_, in parts above DS41_LMHEAD_G16_MAX_M rows. exchange:
     // thresholds of all four ranks, once per part, only where the ranks run the ring argmax for the same rows.
     bool run_lmhead_g16(int M, bool exchange, std::string* err_out);
+    template <class Pass> void bind_lmhead_g16(Pass& p, int m0, int rows) const;
+    bool queue_token_lists(const ds41::SampleParams* sample_params, int M, std::string* err_out);
     const CertInt8HeadView* active_dspark_int8_head() const noexcept;
     // Build per-group-32 symmetric INT4 DSpark proposal head (~88 MB) from INT8 head (all M >= 1!).
     bool ensure_dspark_int4_head(std::string* err_out = nullptr);
@@ -5843,11 +5851,14 @@ private:
         alignas(256) __nv_bfloat16 x_norm[MaskedDrawInput::kRows][kHiddenSize];
         double  scores[MaskedDrawInput::kRows];
         int32_t ids[MaskedDrawInput::kRows];
+        alignas(256) ds41::token_list::List lists[(1 + kWorldSize) * ds41::token_list::kMaxRows]; // own ones, then those of all ranks
     };
     struct MaskedDrawHost {
         MaskedDrawInput            in;
         DistributedArgmaxCandidate best[MaskedDrawInput::kRows];
+        ds41::token_list::List     lists[kWorldSize * ds41::token_list::kMaxRows]; // rank 0 only
     };
+    uint64_t lists_wanted_ = 0u; // rows of the last pass that have lists, one bit each
     MaskedDrawDevice* d_masked_        = nullptr;
     float*            d_masked_logits_ = nullptr; // [kRows, head_rows], or that for every rank
     MaskedDrawHost*   h_masked_        = nullptr; // pinned

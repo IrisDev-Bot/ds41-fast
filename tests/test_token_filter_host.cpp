@@ -670,7 +670,8 @@ void memory(int kPaths, int kEach) {
                                      d.v_tokens.data() + off + 1, kEach, {5u, off, p, 100, 1.0f}, 0, false});
         }
         int gathered = 0;
-        REQUIRE(d.filter_redraw.run(d.filter_paths, V, [&](const grammar::MaskedRow*, int) { return logits.data(); }, &gathered));
+        REQUIRE(d.filter_redraw.run(d.filter_paths, V, [&](const grammar::MaskedRow*, int) { return logits.data(); },
+                                    [](const grammar::MaskedRow&) { return token_list::View{}; }, &gathered));
         REQUIRE(d.filter_redraw.settled == (quick ? kRows : 0));
         REQUIRE(gathered == kRows && std::all_of(rows.begin(), rows.end(), [](const Sample& r) { return r.token_id == 777; }));
         // A second pass with schemas alone. Each refuses the first token.

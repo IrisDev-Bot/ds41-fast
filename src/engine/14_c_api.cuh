@@ -1222,6 +1222,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             // Opened BEFORE StartupAgreement so optional trace I/O never runs between collective startup phases.
             if (cfg->rank == 0u) eng->spec_trace.open_from_env();
             eng->redraw_test = cfg->rank == 0u && ds41::grammar::env_redraw_test();
+            eng->pass_lists  = cfg->rank == 0u && ds41::token_list::env_enabled();
             if (ds41::grammar::env_redraw_test() && !eng->tp4_runtime.row_logits_ready()) {
                 std::fprintf(stderr, "[ds41_engine] rank=%u DS41_REDRAW_TEST=1 does not go with DS41_RING_DIRECT=0, DS41_RING_PREFILL_AG=0 or "
                                      "DS41_SP_PREFILL=0, nor with both DS41_BATCH_INVARIANT_EXACT=0 and DS41_TC_DECODE_GEMV=0\n", cfg->rank);
@@ -1463,8 +1464,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                         eng->tp4_runtime.dspark_moe_m3_pdl_layer_geometry_digest()),
                     // CMD_GRAMMAR_MASK = 24 + BlockVerifySlotReq layout check (independent FNV field).
                     static_cast<uint64_t>(sizeof(ds41::runtime::Ds41Tp4Runtime::BlockVerifySlotReq)),
-                    // Every rank takes part when rows are drawn again or their logits go to rank 0.
-                    (eng->tp4_runtime.masked_draws_ready() ? 1ULL : 0ULL) | (eng->tp4_runtime.row_logits_ready() ? 2ULL : 0ULL),
+                    // Every rank takes part when rows are drawn again or their logits go to rank 0. 4: it also knows the token lists.
+                    (eng->tp4_runtime.masked_draws_ready() ? 1ULL : 0ULL) | (eng->tp4_runtime.row_logits_ready() ? 2ULL : 0ULL) | 4ULL,
                 };
                 if (eng->tp4_runtime.dspark_moe_m3_pdl_requested() && cfg->rank == 0u) {
                     const uint32_t elig_mask = eng->tp4_runtime.dspark_moe_m3_pdl_eligible_layer_mask();

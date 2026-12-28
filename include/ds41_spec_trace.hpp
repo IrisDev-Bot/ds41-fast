@@ -43,7 +43,8 @@ struct Redraw {
     int    rows       = 0;   // drawn again (schemas), or gathered (the filters)
     double ms         = 0.0; // the whole time: masks, draws, gathers
     double filter_ms  = 0.0; // of that the filters on the CPU
-    int    short_rows = 0;   // rows that DS41_FILTER_SHORTLIST settled without the full filter
+    int    short_rows = 0;   // of `rows`: settled by DS41_FILTER_SHORTLIST without the full filter
+    int    pass_rows  = 0;   // not in `rows`: settled by the lists of the pass, without a gather (DS41_FILTER_PASS_LIST)
 };
 
 struct Step {
@@ -198,7 +199,7 @@ private:
         if (seen_ == 0u || last_req_ != req) { last_req_ = req; ++seen_; }
     }
     void end_line(const Redraw& r) {
-        std::fprintf(f_, ",\"rd\":[%d,%.3f,%.3f,%d]}\n", r.rows, r.ms, r.filter_ms, r.short_rows);
+        std::fprintf(f_, ",\"rd\":[%d,%.3f,%.3f,%d,%d]}\n", r.rows, r.ms, r.filter_ms, r.short_rows, r.pass_rows);
     }
     void put(int32_t v) { std::fprintf(f_, "%d", v); }
     void put(float v)   { std::fprintf(f_, "%.5g", static_cast<double>(v)); }

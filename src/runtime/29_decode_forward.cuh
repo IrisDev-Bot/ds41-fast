@@ -349,8 +349,9 @@ l2pf_windows::Span Ds41Tp4Runtime::lm_head_first_span(int M, bool needs_all_logi
     }
 }
 
-bool Ds41Tp4Runtime::run_lmhead_g16(int M, bool exchange, std::string* err_out) {
-    g16rt::Pass p;
+// The pass of the 4-bit head for the rows m0 to m0 + rows - 1.
+template <class Pass>
+void Ds41Tp4Runtime::bind_lmhead_g16(Pass& p, int m0, int rows) const {
     p.head       = static_cast<const __nv_bfloat16*>(weights_->head_weight().data);
     p.planes     = weights_->lmhead_g16();
     p.ranks      = weights_->world_size(); // the exchange fills one row of thresholds per rank, the merge reads as many
@@ -363,18 +364,23 @@ bool Ds41Tp4Runtime::run_lmhead_g16(int M, bool exchange, std::string* err_out) 
     p.wire       = d_g16_thresholds_;
     p.gathered   = d_g16_thresholds_ + lmhead_g16_max_rows_;
     p.stream     = stream_;
+    p.x          = d_x_norm_ + static_cast<size_t>(m0) * kHiddenSize;
+    p.seeds      = d_sample_seeds_ + m0;
+    p.pos        = d_sample_pos_ + m0;
+    p.temps      = d_sample_temps_ + m0;
+    p.out_s      = d_arg_scores_ + m0;
+    p.out_id     = d_arg_ids_ + m0;
+    p.bind_scratch(d_cert_coarse_, d_cert_surv_ids_, rows);
+}
+
+bool Ds41Tp4Runtime::run_lmhead_g16(int M, bool exchange, std::string* err_out) {
     // One part up to DS41_LMHEAD_G16_MAX_M rows. More only with DS41_DECODE_M192_FAST bit 64: the parts run
     // one after another in the stream and share the scratch, and every rank exchanges once per part.
     const int part = ds41::m192_fast::head_part_rows(M, lmhead_g16_max_rows_);
     for (int m0 = 0; m0 < M; m0 += part) {
         const int rows = std::min(part, M - m0);
-        p.x      = d_x_norm_ + static_cast<size_t>(m0) * kHiddenSize;
-        p.seeds  = d_sample_seeds_ + m0;
-        p.pos    = d_sample_pos_ + m0;
-        p.temps  = d_sample_temps_ + m0;
-        p.out_s  = d_arg_scores_ + m0;
-        p.out_id = d_arg_ids_ + m0;
-        p.bind_scratch(d_cert_coarse_, d_cert_surv_ids_, rows);
+        g16rt::Pass p;
+        bind_lmhead_g16(p, m0, rows);
         bool ring_ok = true;
         const cudaError_t st = exchange
             ? g16rt::launch(p, rows, 1, [&](const float* own, float* gathered, size_t bytes) {
@@ -388,6 +394,30 @@ bool Ds41Tp4Runtime::run_lmhead_g16(int M, bool exchange, std::string* err_out) 
         }
         if (!check_cuda(st, "g16 LM head", err_out)) return false;
     }
+    return true;
+}
+
+// Behind the pass, outside of its graph: the best tokens of the rows that rank 0 asked for (DS41_FILTER_PASS_LIST), on rank 0. The
+// question travels with the rows and the head path is the same everywhere, so every rank takes part or none.
+bool Ds41Tp4Runtime::queue_token_lists(const ds41::SampleParams* sample_params, int M, std::string* err_out) {
+    using namespace ds41::token_list;
+    static_assert(kMaxRows == ds41::lmhead_g16::kMaxWideRows && sizeof(uint64_t) * 8u == kMaxRows);
+    uint64_t wanted_rows = 0u;
+    for (int m = 0; m < std::min(M, kMaxRows); ++m) wanted_rows |= static_cast<uint64_t>(wanted(sample_params[m])) << m;
+    if (wanted_rows == 0u) return true;
+    const int W = weights_->world_size(), n = __builtin_popcountll(wanted_rows);
+    const size_t bytes = static_cast<size_t>(n) * sizeof(List);
+    g16rt::Pass p;
+    bind_lmhead_g16(p, 0, M);
+    List* own = d_masked_->lists, *all = W > 1 ? own + kMaxRows : own;
+    if (!check_cuda(g16rt::launch_lists(p, wanted_rows, d_lm_arg_local_, own), "token lists", err_out)) return false;
+    if (W > 1 && !comm_.allgather_decode_bytes(own, all, bytes, stream_)) {
+        if (err_out) *err_out = "allgather_decode_bytes failed for the token lists";
+        return false;
+    }
+    if (weights_->rank() == 0 && !check_cuda(cudaMemcpyAsync(h_masked_->lists, all, static_cast<size_t>(W) * bytes,
+                                                             cudaMemcpyDeviceToHost, stream_), "D2H token lists", err_out)) return false;
+    lists_wanted_ = wanted_rows;
     return true;
 }
 
@@ -482,6 +512,7 @@ bool Ds41Tp4Runtime::forward_tokens(
     // DS41_PREFIX_MICRO_CONT one-shot, consumed before any early error return so that it never reaches the next pass.
     const bool micro_forced_class = pending_force_prefill_class_;
     pending_force_prefill_class_ = false;
+    lists_wanted_ = 0u; // those of the last pass
     struct ForcePrefillClassScope {
         bool& active;
         ~ForcePrefillClassScope() noexcept { active = false; }
@@ -1788,6 +1819,10 @@ bool Ds41Tp4Runtime::forward_tokens(
             // A batch with more rows than the split path takes ran as a prefill sweep, so its reads end here as they do in the
             // forward below. No read is open after any other batch.
             if (!finish_tp2_prefill_reads(err_out)) return false;
+            if (do_head && !skip_target_sample_eff && sample_params && M <= lmhead_g16_max_rows_ &&
+                (weights_->world_size() == 1 || use_graph_ring_argmax) && // then the winners on the GPU are those of all ranks
+                lm_head_path(M, keep_full_logits_graph_ok) == ds41::lmhead_g16::HeadPath::kG16 &&
+                !queue_token_lists(sample_params, M, err_out)) return false;
 
             dspark_last_batch_m_ = M;
             for (int m = 0; m < M; ++m) {
@@ -1855,7 +1890,8 @@ bool Ds41Tp4Runtime::forward_tokens(
                 // (including CUDA Graph replay!) BEFORE issuing host argmax or accepting outputs!
                 // Decode of the NVMe offload that runs without a captured graph records its ring operations every
                 // step, so check_fault would wait here for the seed behind the outputs. The next forward drains it.
-                const bool seed_behind = stage_seed && nvme_offload_active_ && static_cast<bool>(comm_.check_queued_fault);
+                // The exchange of the token lists behind a graph is recorded, too.
+                const bool seed_behind = stage_seed && (nvme_offload_active_ || lists_wanted_ != 0u) && static_cast<bool>(comm_.check_queued_fault);
                 const auto& check = (queue_c1 || overlap_auto_seed || seed_behind) ? comm_.check_queued_fault : comm_.check_fault;
                 if (check && !check()) {
                     if (err_out) *err_out = "TP4 comm/ring fault detected after forward_tokens graph sync";

@@ -763,7 +763,7 @@ $(BUILD)/test_draft_vocab_host: tests/test_draft_vocab_host.cpp $(DRAFT_VOCAB_HE
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 test-host: $(BUILD)/test_draft_vocab_host
-TOKEN_FILTER_HEADERS := include/ds41_sampler.hpp include/ds41_grammar_mask.hpp include/ds41_tp_layout.hpp include/ds41_config.h
+TOKEN_FILTER_HEADERS := include/ds41_sampler.hpp include/ds41_grammar_mask.hpp include/ds41_token_list.hpp include/ds41_numeric_guard.hpp include/ds41_tp_layout.hpp include/ds41_config.h
 $(BUILD)/gen/decode_scratch.inc: src/engine/09_engine_state.cuh tests/extract_methods.py | $(BUILD)
 	@mkdir -p $(@D)
 	python3 -B tests/extract_methods.py $< $@ 'struct DecodeHostScratch {'
@@ -773,12 +773,17 @@ $(BUILD)/test_token_filter_host: $(TOKEN_FILTER_DEPS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) -I$(BUILD)/gen $< -o $@
 
 test-host: $(BUILD)/test_token_filter_host
+TOKEN_LIST_DEPS := tests/test_token_list_host.cpp tests/token_list_model.hpp $(TOKEN_FILTER_HEADERS)
+$(BUILD)/test_token_list_host: $(TOKEN_LIST_DEPS) | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+test-host: $(BUILD)/test_token_list_host
 # The engine and runtime functions that check the tokens of a pass, cut out of the CUDA unit, with a vocabulary of 608 tokens.
 CHECKED_TOKENS_GEN := $(BUILD)/gen/checked_tokens
 $(CHECKED_TOKENS_GEN)/checked_tokens_engine.inc: src/engine/12_step_tp4.cuh src/engine/01_request_state.cuh src/engine/06_cluster_mesh.cuh src/runtime/35_slot_state.cuh src/runtime/01_device_primitives.cuh tests/extract_methods.py | $(BUILD)
 	@mkdir -p $(@D)
 	python3 -B tests/extract_methods.py $< $@.tmp 'inline bool check_sampled_row(' 'inline bool draw_masked_locked(' 'inline const float* gather_logits_locked(' \
-		'inline void log_redraw_test(' 'inline bool filter_test_locked(' 'inline bool redraw_test_locked(' 'inline bool check_tokens_locked(' 'inline void clear_checked_paths(' 'inline void add_checked_path(' \
+		'inline void log_redraw_test(' 'inline bool list_test_locked(' 'inline bool filter_test_locked(' 'inline bool redraw_test_locked(' 'inline bool check_tokens_locked(' 'inline void clear_checked_paths(' 'inline void add_checked_path(' \
 		'inline bool check_first_token_locked('
 	python3 -B tests/extract_methods.py src/engine/01_request_state.cuh $(@D)/checked_tokens_request.inc 'bool checks_tokens() const'
 	python3 -B tests/extract_methods.py src/runtime/01_device_primitives.cuh $(@D)/checked_tokens_cuda.inc \
@@ -788,9 +793,9 @@ $(CHECKED_TOKENS_GEN)/checked_tokens_engine.inc: src/engine/12_step_tp4.cuh src/
 		'bool Ds41Tp4Runtime::gather_row_logits(' 'bool Ds41Tp4Runtime::vote_all_ranks('
 	python3 -B tests/extract_methods.py src/engine/06_cluster_mesh.cuh $(@D)/checked_tokens_mesh.inc 'bool vote_bool_all_ranks('
 	sed 's/ds41::tp::vocab_range/small_range/g' $(@D)/runtime.tmp > $(@D)/checked_tokens_runtime.inc
-	sed 's/ds41::kVocabSize/kVocabSize/g' $@.tmp > $@
+	sed -e 's/ds41::kVocabSize/kVocabSize/g' -e 's/ds41::tp::vocab_range/small_range/g' $@.tmp > $@
 
-CHECKED_TOKENS_DEPS := tests/test_checked_tokens_host.cpp $(CHECKED_TOKENS_GEN)/checked_tokens_engine.inc $(TOKEN_FILTER_HEADERS) include/ds41_numeric_guard.hpp include/ds41_sync_opt.hpp include/ds41_fast.h
+CHECKED_TOKENS_DEPS := tests/test_checked_tokens_host.cpp tests/token_list_model.hpp $(CHECKED_TOKENS_GEN)/checked_tokens_engine.inc $(TOKEN_FILTER_HEADERS) include/ds41_numeric_guard.hpp include/ds41_sync_opt.hpp include/ds41_fast.h
 $(BUILD)/test_checked_tokens_host: $(CHECKED_TOKENS_DEPS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread -I$(CHECKED_TOKENS_GEN) $< -o $@
 
@@ -1483,6 +1488,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_superbatch_host $(BUILD)/test_dspark
 	./$(BUILD)/test_dspark_head_g16_host
 	./$(BUILD)/test_draft_vocab_host
 	./$(BUILD)/test_token_filter_host
+	./$(BUILD)/test_token_list_host
 	./$(BUILD)/test_checked_tokens_host
 	./$(BUILD)/test_attn_router_host
 	./$(BUILD)/test_ring_wait_host

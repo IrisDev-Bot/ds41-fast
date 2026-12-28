@@ -6,6 +6,7 @@
 #include "ds41_sampler.hpp"
 #include "ds41_spec_oracle.hpp"
 #include "ds41_startup_agree.hpp"
+#include "ds41_token_list.hpp"
 #include "ds41_tp_layout.hpp"
 
 #include <algorithm>
@@ -391,12 +392,14 @@ private:
 };
 
 // Requests with top_p, top_k or min_p, with or without a grammar. The pass has drawn without the filters, and its token is the
-// answer if they keep it (ds41_sampler.hpp). To know that, rank 0 needs the whole row. So it gets all logits of every row that
-// counts, kMaxMaskedRows rows at a time, and settles them in the order of the path.
+// answer if they keep it (ds41_sampler.hpp). To know that, rank 0 looks at the lists that the pass left (ds41_token_list.hpp). For
+// a row that they do not settle, or without lists, it needs the whole row. So it gets all logits of these rows, kMaxMaskedRows
+// rows at a time. The rows of a path become final in their order.
 template <typename Sample>
 struct FilteredRedraw {
     bool   short_list = false; // DS41_FILTER_SHORTLIST
-    int    settled    = 0;     // rows of the last run() that needed the list only
+    int    settled    = 0;     // rows of the last run() that needed the eight best logits only
+    int    from_pass  = 0;     // and those that needed the lists of the pass only, no gather
     double cpu_ms     = 0.0;   // and the time of all its rows on the CPU
 
     // The memory for a pass of `max_rows` rows, written once so that it is there before the first request needs it.
@@ -414,48 +417,66 @@ struct FilteredRedraw {
     }
 
     // `gather(rows, n)` gives the logits of n <= kMaxMaskedRows rows, `vocab` floats each, or nullptr if that failed; then this
-    // returns false. `total` counts the rows gathered. A new token that equals its draft makes more rows count, so this repeats.
-    template <typename Gather>
-    bool run(std::vector<SampledPath<Sample>>& paths, int32_t vocab, Gather&& gather, int* total = nullptr) {
+    // returns false. `lists(row)` gives the lists of the pass for a row. `total` counts the rows gathered. A new token that equals
+    // its draft makes more rows count, so this repeats.
+    template <typename Gather, typename Lists>
+    bool run(std::vector<SampledPath<Sample>>& paths, int32_t vocab, Gather&& gather, Lists&& lists, int* total = nullptr) {
         const uint32_t words = vocab_words(vocab);
-        settled = 0;
-        cpu_ms  = 0.0;
+        settled   = 0;
+        from_pass = 0;
+        cpu_ms    = 0.0;
         for (;;) {
             todo.clear();
             masks.clear();
             for (size_t p = 0; p < paths.size(); ++p) collect(paths[p], static_cast<int32_t>(p), words);
             if (todo.empty()) return true;
+            auto t0 = std::chrono::steady_clock::now();
+            const auto stop = [&] { cpu_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); };
+            for (Todo& t : todo) {
+                const auto& path = paths[static_cast<size_t>(t.path)];
+                const MaskedRow row = path.at(t.row);
+                const Sample& s = path.rows[t.row];
+                t.drawn = token_list::settle(lists(row), mask_of(t), race_of(row), *path.filter, {s.token_id, s.best_score, false}, kept);
+            }
             for (size_t next = 0; next < todo.size();) {
                 MaskedRow rows[kMaxMaskedRows];
-                Todo      group[kMaxMaskedRows];
                 int n = 0;
-                for (; next < todo.size() && n < kMaxMaskedRows; ++next) {
-                    const auto& path = paths[static_cast<size_t>(todo[next].path)];
-                    if (path.num_rows == 0) continue; // an earlier group ended it
-                    group[n]  = todo[next];
-                    rows[n++] = path.at(todo[next].row);
+                const size_t first = next;
+                for (; next < todo.size(); ++next) {
+                    Todo& t = todo[next];
+                    auto& path = paths[static_cast<size_t>(t.path)];
+                    if (path.num_rows == 0) continue; // an earlier row ended it
+                    if (t.drawn.token >= 0) {
+                        if (path.checked == t.row) apply(path, t, true); // else it waits for the row ahead of it
+                        continue;
+                    }
+                    if (n == kMaxMaskedRows) break;
+                    t.at      = n;
+                    rows[n++] = path.at(t.row);
                 }
                 if (n == 0) break;
+                stop();
                 const float* logits = gather(rows, n);
                 if (!logits) return false;
                 if (total) *total += n;
-                const auto t0 = std::chrono::steady_clock::now();
-                for (int i = 0; i < n; ++i) {
-                    auto& path = paths[static_cast<size_t>(group[i].path)];
-                    if (path.num_rows == 0) continue;
-                    Sample& s = path.rows[group[i].row];
-                    const TokenRace race{rows[i].seed, static_cast<uint64_t>(rows[i].position), 1.0 / static_cast<double>(rows[i].temperature)};
-                    const float*       row     = logits + static_cast<size_t>(i) * static_cast<size_t>(vocab);
-                    const uint32_t*    allowed = group[i].mask < 0 ? nullptr : masks.data() + group[i].mask;
-                    const FilteredDraw drawn{s.token_id, s.best_score, false};
-                    const FilteredDraw d = short_list ? draw_filtered_short(row, vocab, allowed, race, *path.filter, drawn, kept, settled)
-                                                      : draw_filtered(row, vocab, allowed, race, *path.filter, drawn, kept);
-                    s.token_id   = std::max(0, d.token);
-                    s.best_score = d.bad ? numeric_guard::fault_score() : d.score; // -1e300: the grammar allows no token
-                    path.settled(group[i].row);
+                t0 = std::chrono::steady_clock::now();
+                for (size_t k = first; k < next; ++k) {
+                    Todo& t = todo[k];
+                    auto& path = paths[static_cast<size_t>(t.path)];
+                    if (path.num_rows == 0 || t.row < path.checked) continue;
+                    const bool listed = t.drawn.token >= 0;
+                    if (!listed) {
+                        const Sample& s = path.rows[t.row];
+                        const float* row = logits + static_cast<size_t>(t.at) * static_cast<size_t>(vocab);
+                        const FilteredDraw drawn{s.token_id, s.best_score, false};
+                        const TokenRace race = race_of(rows[t.at]);
+                        t.drawn = short_list ? draw_filtered_short(row, vocab, mask_of(t), race, *path.filter, drawn, kept, settled)
+                                             : draw_filtered(row, vocab, mask_of(t), race, *path.filter, drawn, kept);
+                    }
+                    apply(path, t, listed);
                 }
-                cpu_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             }
+            stop();
         }
     }
 
@@ -464,12 +485,26 @@ private:
         int32_t   path = 0;
         int32_t   row  = 0;
         ptrdiff_t mask = -1; // place in `masks`, -1: every token is allowed
+        int       at   = -1; // row of the gather
+        FilteredDraw drawn{}; // token -1: not settled yet
     };
     std::vector<Todo>        todo;
     std::vector<int32_t>     tokens;
     std::vector<uint32_t>    path_masks, masks;
     std::vector<uint8_t>     active;
     std::vector<RankedToken> kept;
+
+    const uint32_t* mask_of(const Todo& t) const noexcept { return t.mask < 0 ? nullptr : masks.data() + t.mask; }
+    static TokenRace race_of(const MaskedRow& r) noexcept {
+        return {r.seed, static_cast<uint64_t>(r.position), 1.0 / static_cast<double>(r.temperature)};
+    }
+    void apply(SampledPath<Sample>& path, const Todo& t, bool listed) {
+        Sample& s = path.rows[t.row];
+        s.token_id   = std::max(0, t.drawn.token);
+        s.best_score = t.drawn.bad ? numeric_guard::fault_score() : t.drawn.score; // -1e300: the grammar allows no token
+        path.settled(t.row);
+        from_pass += listed;
+    }
 
     void collect(SampledPath<Sample>& path, int32_t index, uint32_t words) {
         if (path.failed || path.num_rows <= 0) return;

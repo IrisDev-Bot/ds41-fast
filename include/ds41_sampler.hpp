@@ -183,24 +183,31 @@ struct TokenRace { // the draw of one row
 // The cheap way. `top`: the n best allowed tokens of the row, in order; `all`: there are no others. `unfiltered`: token and score
 // of the race without filters, or none if a grammar refused it. Settles the row if that token is certainly kept, or if every
 // token that is kept is in the list. `kept`: room for n tokens.
+// `sure` >= 0: only the first `sure` tokens are the best ones without a hole. Behind them tokens of the row can be missing, so
+// these only count for the total, which then is a bound from below, as it is with a list that is not `all`.
 inline FilteredDraw settle_from_top(const RankedToken* top, int n, bool all, const TokenRace& race, const TokenFilter& f,
-                                    const FilteredDraw& unfiltered, std::vector<RankedToken>& kept) {
+                                    const FilteredDraw& unfiltered, std::vector<RankedToken>& kept, int sure = -1) {
     kept.clear();
     if (unfiltered.bad) return unfiltered;
-    if (f.top_k > 0 && n >= f.top_k) {
-        n = f.top_k;
+    if (sure < 0) sure = n;
+    if (sure == 0 && !all) return {};
+    if (f.top_k > 0 && sure >= f.top_k) {
+        sure = f.top_k;
         all = true;
     }
+    if (f.top_k > 0) n = std::min(n, f.top_k);
     const double floor = f.floor();
     uint64_t total = 0;
     for (int i = 0; i < n; ++i) {
         const double ln_ratio = race.ln_ratio(top[i].logit, top[0].logit);
         if (ln_ratio < floor) {
-            all = true;
+            if (i < sure) all = true;
             break;
         }
-        kept.push_back({top[i].logit, top[i].id, token_mass(ln_ratio)});
-        total += kept.back().mass;
+        const uint64_t mass = token_mass(ln_ratio);
+        if (i < sure) kept.push_back({top[i].logit, top[i].id, mass});
+        // With top_k the token in this place may be another one. Its logit is not smaller, but exp() need not follow the last digit.
+        total += i >= sure && f.top_k > 0 && mass > 0u ? mass - 1u : mass;
     }
     const uint64_t border = f.border(total); // not above the one of the whole row
     uint64_t ahead = 0;

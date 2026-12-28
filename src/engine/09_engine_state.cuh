@@ -219,6 +219,7 @@ struct ds41_engine_t {
     ds41_tokenizer_t        tokenizer{};     // set by the server
     ds41::spec_trace::Tracer spec_trace; // DS41_SPEC_TRACE, rank 0, test only
     bool redraw_test = false;            // DS41_REDRAW_TEST, rank 0, test only
+    bool pass_lists  = false;            // DS41_FILTER_PASS_LIST, rank 0: it asks for the lists of a row, the others follow
     void log_c1_spec_stats(const char* tag) const noexcept {
         if (!c1_adapt_cfg.spec_stats || cfg.rank != 0) return;
         c1_spec_stats.log_summary(tag);
@@ -428,6 +429,7 @@ struct ds41_engine_t {
         std::vector<ds41::grammar::MaskedRow> test_rows; // DS41_REDRAW_TEST: rows of the pass
         std::vector<const ds41::runtime::TokenSampleOutput*> test_want; // and what it drew, nullptr where another way verifies
         uint64_t test_equal = 0u, test_apart = 0u; // rows equal to those of the pass, and rows for which the pass draws no token (every request in exact block verify)
+        uint64_t test_lists = 0u, test_pass[std::size(ds41::grammar::kRedrawTestFilters)]{}; // rows with lists of the pass, and those that they settle
         uint64_t test_filtered = 0u, test_short[std::size(ds41::grammar::kRedrawTestFilters)]{}; // rows at T > 0, and those of them that the short list settles, for each filter of the test
 
         void reserve_for(const ds41_engine_t& engine) {

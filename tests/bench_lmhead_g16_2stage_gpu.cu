@@ -19,7 +19,8 @@
 // The shards run one after another on this GPU. A small kernel fills in what the ring would gather, so the
 // NETWORK part of the threshold exchange is NOT in the time: the report prints what is left for it. With three
 // ranks it also writes a huge threshold where a fourth rank would be: a merge that reads it loses every row.
-// With --wide the g16 head must beat the INT8 head at every M.
+// With --wide the g16 head must beat the INT8 head at every M. The lists for top_p, top_k and min_p that a pass leaves behind
+// (DS41_FILTER_PASS_LIST) are compared with all logits of the dense head; their time is printed only.
 // Exit code: 0 pass, 1 inexact or error, 3 exact but too slow.
 #include "ds41_tp4_runtime.hpp"
 #include "ds41_cert_head_tc_cuda.cuh"
@@ -382,6 +383,7 @@ struct Bench {
     void reference();
     void thresholds();
     void screen_exactness(const std::vector<int>& Ms);
+    void lists(const std::vector<int>& Ms);
     void audit(int M);
     void poison(int M);
     void pick_variant();
@@ -475,6 +477,98 @@ void Bench::screen_exactness(const std::vector<int>& Ms) {
         if (main_m) std::printf("   %2d  %8.0f -> %6.1f   %8.0f -> %6.1f   %8.0f -> %6.1f\n", M, n1[0], n2[0], n1[1], n2[1], n1[2], n2[2]);
     }
     std::printf("exactness: PASS, %ld row results bit-identical to the dense BF16 head (scores and ids), M = %d..%d\n", checked, Ms.front(), Ms.back());
+}
+
+// The best tokens that a pass leaves behind (DS41_FILTER_PASS_LIST), as every rank of a cluster does it, against all logits of the
+// dense head: the bits, the order, no token ahead of the winner missing, and what the lists settle.
+void Bench::lists(const std::vector<int>& Ms) {
+    const int rows = std::min(n_rows, 256);
+    std::vector<float> full(static_cast<size_t>(rows) * kVocab);
+    for (const Shard& s : shards) for (int first = 0; first < rows; first += 16) {
+        dense_kernel<<<(s.V / 8 + 7) / 8, 256, 0, S>>>(reinterpret_cast<const __nv_bfloat16*>(hidden + static_cast<size_t>(first) * kXRow), s.head, w.logits, s.V);
+        sync();
+        CUDA(cudaMemcpy2D(full.data() + static_cast<size_t>(first) * kVocab + s.off, kVocab * sizeof(float), w.logits, s.V * sizeof(float),
+                          s.V * sizeof(float), 16, cudaMemcpyDeviceToHost));
+    }
+    const auto seed = download(seeds, rows), at = download(pos, rows);
+    long checked = 0, usable = 0, listed = 0, draws = 0, settled = 0;
+    std::vector<double> ms_one, ms_all;
+    std::vector<ds41::RankedToken> kept, want;
+    auto* winners = dev<DistributedArgmaxCandidate>(kCap);
+    auto* out     = dev<token_list::List>(kCap);
+    for (const int M : Ms) for (const int cfg : {1, 2}) for (int first = 0; first + 64 <= rows; first += 64) {
+        const auto temp = download(temps[cfg] + first, M);
+        std::vector<DistributedArgmaxCandidate> best(kCap);
+        for (int m = 0; m < M; ++m) {
+            const Cand c = merge(ref[cfg][first + m].data()).c[0];
+            best[m].score = c.s;
+            best[m].token_id = c.id;
+        }
+        CUDA(cudaMemcpy(winners, best.data(), kCap * sizeof(best[0]), cudaMemcpyHostToDevice));
+        // One row, all rows, and two of three.
+        for (int kind = 0; kind < 3; ++kind) {
+            uint64_t wanted = 0u;
+            for (int m = 0; m < M; ++m) wanted |= static_cast<uint64_t>(kind == 0 ? m == M / 2 : kind == 1 || (m + first / 64) % 3 != 0) << m;
+            const int n = __builtin_popcountll(wanted);
+            if (n == 0) continue;
+            std::vector<token_list::List> all;
+            for (int r = 0; r < g_ranks; ++r) {
+                load_batch(first, M, cfg, remote[cfg][0]);
+                launch_g16(w, shards[r], M, 1);
+                CUDA(cudaEventRecord(ev[0], S));
+                CUDA(g16rt::launch_lists(w.pass(shards[r], M), wanted, winners, out));
+                CUDA(cudaEventRecord(ev[1], S));
+                sync();
+                float ms = 0.0f;
+                CUDA(cudaEventElapsedTime(&ms, ev[0], ev[1]));
+                if (cfg == 1 && kind < 2) (kind ? ms_all : ms_one).push_back(ms);
+                const auto part = download(out, n);
+                all.insert(all.end(), part.begin(), part.end());
+            }
+            for (int m = 0, k = 0; m < M; ++m) {
+                if (!(wanted >> m & 1u)) continue;
+                const token_list::View view{all.data() + k++, n, g_ranks};
+                const std::string where = "lists: M=" + std::to_string(M) + " " + kTempNames[cfg] + " row " + std::to_string(first + m) + ": ";
+                const float* z = full.data() + static_cast<size_t>(first + m) * kVocab;
+                const ds41::RankedToken winner{z[best[m].token_id], best[m].token_id, 0u};
+                ++checked;
+                for (int r = 0; r < g_ranks; ++r) {
+                    const token_list::List& l = view.first[r * view.stride];
+                    if (temp[m] == 0.0f && (l.ok || l.n)) fail(where + "a list at T=0");
+                    if (!l.ok) continue;
+                    want.clear();
+                    for (int v = shards[r].off; v < shards[r].off + shards[r].V; ++v)
+                        if (!ds41::ranks_ahead(winner, {z[v], v, 0u})) want.push_back({z[v], v, 0u}); // the winner and all ahead of it
+                    std::sort(want.begin(), want.end(), ds41::ranks_ahead);
+                    if (l.n < std::min<int>(want.size(), token_list::kSize) || l.n > token_list::kSize) fail(where + "tokens are missing");
+                    for (int i = 0; i < l.n; ++i) {
+                        const int id = l.id[i];
+                        if (id < shards[r].off || id >= shards[r].off + shards[r].V || std::memcmp(&l.logit[i], &z[id], sizeof(float)) != 0) fail(where + "wrong logit");
+                        if (i < static_cast<int>(want.size()) ? id != want[i].id : i > 0 && !ds41::ranks_ahead({l.logit[i - 1], l.id[i - 1], 0u}, {z[id], id, 0u})) fail(where + "wrong order");
+                    }
+                    listed += l.n;
+                }
+                if (temp[m] == 0.0f) continue;
+                const ds41::TokenRace race{seed[first + m], at[first + m], 1.0 / static_cast<double>(temp[m])};
+                const ds41::FilteredDraw drawn{best[m].token_id, best[m].score, false};
+                usable += token_list::Merged(view, nullptr, race, drawn).n > 0;
+                if (m >= 8) continue;
+                for (const auto& f : ds41::grammar::kRedrawTestFilters) {
+                    const auto quick = token_list::settle(view, nullptr, race, f, drawn, kept);
+                    ++draws;
+                    if (quick.token < 0) continue;
+                    ++settled;
+                    const auto slow = ds41::draw_filtered(z, kVocab, nullptr, race, f, drawn, kept);
+                    if (quick.token != slow.token || !same_bits(quick.score, slow.score)) fail(where + "another draw than the full filter");
+                }
+            }
+        }
+    }
+    std::printf("lists: PASS, %ld rows, %ld of them with usable lists, %.1f tokens per row and rank, %ld of %ld draws settled, all as from the dense logits. "
+                "Time behind a pass, median and worst: one row %.3f, %.3f ms; all rows %.3f, %.3f ms\n", checked, usable,
+                static_cast<double>(listed) / static_cast<double>(checked * g_ranks), settled, draws,
+                quantile(ms_one, 0.5), quantile(ms_one, 1.0), quantile(ms_all, 0.5), quantile(ms_all, 1.0));
+    if (usable == 0) fail("lists: none was usable");
 }
 
 // Open threshold: every row passes both stages. Checks both bounds and all exact products.
@@ -779,6 +873,7 @@ int bench_main(int argc, char** argv) {
     std::vector<int> Ms(kWideM, kWideM + sizeof(kWideM) / sizeof(kWideM[0]));
     if (!wide) { Ms.resize(16); for (int i = 0; i < 16; ++i) Ms[i] = i + 1; }
     b.screen_exactness(Ms);
+    b.lists(wide ? Ms : std::vector<int>{1, 4, 8, 13, 16});
     for (int M : wide ? std::vector<int>{17, 32, 48, 64} : std::vector<int>{16}) b.audit(M); // every tile count
     b.poison(Ms.back());
     if (wide) {

@@ -263,6 +263,14 @@ inline const float* gather_logits_locked(ds41_engine_t* engine, const ds41::gram
     return logits;
 }
 
+// The sampling inputs of a row of `r` in the target pass. With DS41_FILTER_PASS_LIST a request with filters also asks for the best
+// tokens of the row.
+inline ds41::SampleParams row_params(const ds41_engine_t* engine, const ActiveReq& r, uint64_t seed) {
+    ds41::SampleParams sp{seed, r.params.temperature, r.params.top_p, r.params.top_k};
+    if (engine->pass_lists && (r.filter.on() || engine->redraw_test)) sp.top_k = ds41::token_list::kWanted;
+    return sp;
+}
+
 inline void log_redraw_test(const ds41_engine_t* engine) {
     const auto& dsc = engine->decode_scratch;
     std::fprintf(stderr, "[ds41_engine] redraw test: %llu rows the same as in the pass, %llu more the same on GPU and CPU\n",
@@ -272,7 +280,58 @@ inline void log_redraw_test(const ds41_engine_t* engine) {
         std::fprintf(stderr, "[ds41_engine] redraw test: top_p %g top_k %d min_p %g: both ways of the filter the same, the short list settled %llu of %llu rows\n",
                      static_cast<double>(f.top_p), f.top_k, static_cast<double>(f.min_p), static_cast<unsigned long long>(dsc.test_short[k]),
                      static_cast<unsigned long long>(dsc.test_filtered));
+        if (dsc.test_lists == 0u) continue;
+        std::fprintf(stderr, "[ds41_engine] redraw test: top_p %g top_k %d min_p %g: the lists of the pass the same, they settled %llu of %llu rows\n",
+                     static_cast<double>(f.top_p), f.top_k, static_cast<double>(f.min_p), static_cast<unsigned long long>(dsc.test_pass[k]),
+                     static_cast<unsigned long long>(dsc.test_lists));
     }
+}
+
+// The lists that the pass left for the row, against all of its logits: each token has the bits of its logit and its place in the
+// order, no token ahead of the winner is missing, and what they settle is what the full filter draws.
+inline bool list_test_locked(ds41_engine_t* engine, const float* logits, const ds41::grammar::MaskedRow& row, const ds41::FilteredDraw& drawn) {
+    static const std::vector<uint32_t> half(ds41::grammar::vocab_words(ds41::kVocabSize), 0x55555555u);
+    auto& dsc = engine->decode_scratch;
+    const auto view = engine->tp4_runtime.token_lists(row.batch_row);
+    if (view.first == nullptr) return true;
+    const auto bad = [&](const char* what, int rank, int token) {
+        std::fprintf(stderr, "[ds41_engine] FATAL redraw test: slot=%d pos=%d row=%d T=%g, lists of the pass: %s (rank %d, token %d)\n",
+                     row.slot, row.position, row.batch_row, row.temperature, what, rank, token);
+        return false;
+    };
+    const ds41::TokenRace race{row.seed, static_cast<uint64_t>(row.position), 1.0 / static_cast<double>(row.temperature)};
+    for (int k = 0; k < view.ranks; ++k) {
+        const auto& l = view.first[k * view.stride];
+        const auto cut = ds41::tp::vocab_range(k, view.ranks);
+        if (l.ok != 1) continue;
+        if (l.n < 0 || l.n > ds41::token_list::kSize) return bad("wrong length", k, l.n);
+        for (int i = 0; i < l.n; ++i) {
+            if (l.id[i] < cut.first || l.id[i] >= cut.first + cut.size()) return bad("a token of another rank", k, l.id[i]);
+            if (std::memcmp(&l.logit[i], &logits[l.id[i]], sizeof(float)) != 0) return bad("another logit", k, l.id[i]);
+            if (i > 0 && !ds41::ranks_ahead({l.logit[i - 1], l.id[i - 1], 0u}, {l.logit[i], l.id[i], 0u})) return bad("wrong order", k, l.id[i]);
+        }
+    }
+    const ds41::token_list::Merged lists(view, nullptr, race, drawn);
+    if (lists.n > 0) {
+        int ahead = 0;
+        const ds41::RankedToken winner{logits[drawn.token], drawn.token, 0u};
+        for (int v = 0; v < ds41::kVocabSize; ++v) ahead += ds41::ranks_ahead({logits[v], v, 0u}, winner);
+        if (lists.sure != ahead + 1 || lists.top[ahead].id != drawn.token) return bad("tokens ahead of the winner are missing", lists.sure, drawn.token);
+    }
+    ++dsc.test_lists;
+    std::vector<ds41::RankedToken> kept;
+    for (size_t k = 0; k < std::size(ds41::grammar::kRedrawTestFilters); ++k) {
+        const auto& f = ds41::grammar::kRedrawTestFilters[k];
+        for (const uint32_t* allowed : {half.data(), static_cast<const uint32_t*>(nullptr)}) {
+            const auto quick = ds41::token_list::settle(view, allowed, race, f, drawn, kept);
+            if (quick.token < 0) continue;
+            const auto full = ds41::draw_filtered(logits, ds41::kVocabSize, allowed, race, f, drawn, kept);
+            if (quick.token != full.token || quick.bad != full.bad || std::memcmp(&quick.score, &full.score, sizeof(double)) != 0)
+                return bad(allowed ? "another draw, half of the tokens" : "another draw", static_cast<int>(k), quick.token);
+            if (!allowed) ++dsc.test_pass[k];
+        }
+    }
+    return true;
 }
 
 // The full filter and the one with the short list in front give the same token and score, for the filters of the test and with
@@ -342,6 +401,8 @@ inline bool redraw_test_locked(ds41_engine_t* engine) {
             }
             if (row.temperature > 0.0f && !filter_test_locked(engine, logits + static_cast<size_t>(i) * ds41::kVocabSize, row,
                                                               {want->token_id, want->best_score, false})) return false;
+            if (row.temperature > 0.0f && !list_test_locked(engine, logits + static_cast<size_t>(i) * ds41::kVocabSize, row,
+                                                            {want->token_id, want->best_score, false})) return false;
             if (++(pass ? dsc.test_equal : dsc.test_apart) % 1000u == 0u) log_redraw_test(engine);
         }
     }
@@ -365,7 +426,7 @@ inline bool check_tokens_locked(ds41_engine_t* engine) {
         return draw_masked_locked(engine, rows, n, masks, out);
     }, &dsc.redrawn) && dsc.filter_redraw.run(dsc.filter_paths, ds41::kVocabSize, [&](const ds41::grammar::MaskedRow* rows, int n) {
         return gather_logits_locked(engine, rows, n);
-    }, &dsc.redrawn);
+    }, [&](const ds41::grammar::MaskedRow& row) { return engine->tp4_runtime.token_lists(row.batch_row); }, &dsc.redrawn);
     dsc.redraw_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     for (const auto* paths : {&dsc.grammar_paths, &dsc.filter_paths}) for (const auto& p : *paths) {
         if (!p.failed) continue;
@@ -379,7 +440,7 @@ inline bool check_tokens_locked(ds41_engine_t* engine) {
 
 inline ds41::spec_trace::Redraw last_redraw(const ds41_engine_t* engine) { // of the last check_tokens_locked(), for DS41_SPEC_TRACE
     const auto& dsc = engine->decode_scratch;
-    return {dsc.redrawn, dsc.redraw_ms, dsc.filter_redraw.cpu_ms, dsc.filter_redraw.settled};
+    return {dsc.redrawn, dsc.redraw_ms, dsc.filter_redraw.cpu_ms, dsc.filter_redraw.settled, dsc.filter_redraw.from_pass};
 }
 
 inline void clear_checked_paths(ds41_engine_t* engine) {
@@ -2578,7 +2639,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             d_slots.push_back(r.slot_id);
             d_tokens.push_back(r.last_token);
             d_positions.push_back(r.next_pos);
-            d_sps.push_back({r.params.seed, r.params.temperature, r.params.top_p, r.params.top_k});
+            d_sps.push_back(row_params(engine, r, r.params.seed));
         }
 
         if (!decode_ids.empty()) {
@@ -5919,7 +5980,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             for (const auto& sds : dec_slots) {
                 const auto& r = engine->reqs.at(sds.req_id);
                 const uint64_t eff_seed = sds.use_block_verify ? sds.verify_seed : r.params.seed;
-                const ds41::SampleParams sp{eff_seed, r.params.temperature, r.params.top_p, r.params.top_k};
+                const ds41::SampleParams sp = row_params(engine, r, eff_seed);
                 v_slots.push_back(sds.slot_id);
                 v_tokens.push_back(r.last_token);
                 v_positions.push_back(sds.base_pos);
