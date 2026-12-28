@@ -2246,8 +2246,8 @@ test-drive-over-gpu-write-gpu: $(BUILD)/test_drive_over_gpu_write_gpu
 	./$(BUILD)/test_drive_over_gpu_write_gpu $(DRIVE_OVER_GPU_ARGS)
 
 .PHONY: test-early-work-gpu
-$(BUILD)/test_early_work_gpu: tests/test_early_work_gpu.cu $(BUILD)/ds41_tp4_runtime.o $(BUILD)/ds41_page_kinds.o $(BUILD)/tp2_expert_offload.o $(LIB_CUDA_HDRS) | $(BUILD)
-	$(NVCC) $(NVCC_FLAGS) tests/test_early_work_gpu.cu $(BUILD)/ds41_tp4_runtime.o $(BUILD)/ds41_page_kinds.o $(BUILD)/tp2_expert_offload.o src/pack_vmm_loader.cpp src/ds41_glp.cpp -lcuda -lpthread -ldl -o $@
+$(BUILD)/test_early_work_gpu: tests/test_early_work_gpu.cu $(BUILD)/ds41_tp4_runtime.o $(BUILD)/ds41_page_kinds.o $(BUILD)/tp2_expert_offload.o $(BUILD)/gb10_display_carveout.o $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) tests/test_early_work_gpu.cu $(BUILD)/ds41_tp4_runtime.o $(BUILD)/ds41_page_kinds.o $(BUILD)/tp2_expert_offload.o $(BUILD)/gb10_display_carveout.o src/pack_vmm_loader.cpp src/ds41_glp.cpp -lcuda -lpthread -ldl -o $@
 
 # EARLY_WORK_PACK: a rank 0 pack with DSpark weights.
 test-early-work-gpu: $(BUILD)/test_early_work_gpu
