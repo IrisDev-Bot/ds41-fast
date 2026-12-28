@@ -2567,6 +2567,8 @@ static ds41_status_t ds41_engine_submit_internal(
         const bool prefix_ok = !has_vision || engine->prefix_xmodal_enabled;
 
         std::lock_guard<std::mutex> lk(engine->mu);
+        engine->vision_refused_need_mib = 0u; // of an earlier request that was refused twice
+        engine->vision_refused_keep_slot = -1;
         const bool reuse_ok = prefix_ok && !fault_cleanup_pending_locked(engine);
         const uint64_t bcast_epoch_start = engine->cluster.ctrl_broadcast_epoch();
         bool vis_sync_lost = false;

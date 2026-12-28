@@ -1,4 +1,4 @@
-//! The memory for the pixels of new images (`DS41_VISION_HOST_MIB`). What goes above the default also needs free RAM, at the
+//! The memory for the pixels of new images (`DS41_VISION_HOST_MIB`). More than the default also needs free RAM, at the
 //! start and for each request.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -33,17 +33,17 @@ impl Limits {
         Ok(Self { host_patch_bytes: mib("DS41_VISION_HOST_MIB", DEFAULT_HOST_PATCH_BYTES, 256, 1024)? })
     }
 
-    /// `free` is the RAM above the floor of the server once the model is loaded. If the part above the default does not fit or
-    /// nobody knows, the default stays, and the text says why.
+    /// `free` is the RAM above the floor of the server once the model is loaded. More than the default must fit there as a
+    /// whole, as for each request (`vision::kept_file_limit`). If not, or if nobody knows, the default stays, and the text says why.
     fn that_fit(self, free: Option<u64>) -> (Self, Option<String>) {
-        let more = self.host_patch_bytes - DEFAULT_HOST_PATCH_BYTES;
-        if more == 0 || free.is_some_and(|free| more as u64 <= free) {
+        let want = self.host_patch_bytes;
+        if want <= DEFAULT_HOST_PATCH_BYTES || free.is_some_and(|free| want as u64 <= free) {
             return (self, None);
         }
         let free = free.map_or("the free RAM is unknown".to_string(), |f| format!("only {} MiB are free above DS41_MIN_FREE_MIB and the work memory of two picture decoders", f >> 20));
         (
             Self { host_patch_bytes: DEFAULT_HOST_PATCH_BYTES },
-            Some(format!("DS41_VISION_HOST_MIB needs {} MiB more than the default, but {free}: the default stays", more / MIB)),
+            Some(format!("DS41_VISION_HOST_MIB={0} needs {0} MiB, but {free}: the default stays", want / MIB)),
         )
     }
 
@@ -89,9 +89,17 @@ mod tests {
         assert_eq!(raised.that_fit(None).0, default);
         assert!(raised.that_fit(None).1.unwrap().contains("the free RAM is unknown"));
         assert_eq!(default.that_fit(None), (default, None));
-        assert_eq!(raised.that_fit(Some(256 << 20)), (raised, None));
-        let (fit, why) = raised.that_fit(Some(255 << 20));
+        assert_eq!(raised.that_fit(Some(512 << 20)), (raised, None));
+        let (fit, why) = raised.that_fit(Some(511 << 20));
         assert_eq!(fit, default);
-        assert!(why.unwrap().contains("needs 256 MiB more than the default, but only 255 MiB are free"));
+        assert!(why.unwrap().contains("DS41_VISION_HOST_MIB=512 needs 512 MiB, but only 511 MiB are free"));
+        // What the start accepts, an idle server also gives to one request. Otherwise that request gets a 503 for ever.
+        let floor = 4_000u64 << 20;
+        for free in (0..1200u64).step_by(16).map(|mib| mib << 20) {
+            for want in [256, 257, 512, 1024] {
+                let kept = Limits { host_patch_bytes: want * MIB }.that_fit(Some(free)).0.host_patch_bytes;
+                assert_eq!(crate::vision::kept_file_limit(0, Some(floor + free), floor, kept), kept, "free {free}, want {want}");
+            }
+        }
     }
 }

@@ -468,8 +468,8 @@ Prompts are byte-identical, control tokens included, to the official DeepSeek-V4
 | `stream_options: {"include_usage": true}` | On `/v1/chat/completions` and `/v1/completions`: a stream ends with one more chunk that has the token usage and an empty `choices` list, as in the OpenAI API. Without it a stream has no usage |
 | `POST /tokenize` | `{"prompt": "...", "add_special_tokens": false}` returns `tokens`, `count` and `max_model_len` |
 | `POST /detokenize` | `{"tokens": [...]}` returns the text as `prompt` |
-| `cache_salt` | String up to 4,096 bytes. Requests with different salts never share a cached prefix. OpenAI endpoints only |
-| `ignore_eos` | `true` keeps generating after the end-of-sequence token until `max_tokens` or a stop sequence. OpenAI endpoints only |
+| `cache_salt` | String up to 4,096 bytes. Requests with different salts never share a cached prefix. Only for `/v1/chat/completions` and `/v1/completions` without images; HTTP `400` elsewhere |
+| `ignore_eos` | `true` keeps generating after the end-of-sequence token until `max_tokens` or a stop sequence. Only for `/v1/chat/completions` and `/v1/completions` without images; HTTP `400` elsewhere |
 
 ## Numerical faults
 

@@ -115,7 +115,7 @@ make bench-vision-vit-mma-gpu VIT_MMA_ARGS="--pack <pack_dir>/vision_1214.ds41" 
 
 ### Images without a decode pause (`DS41_VISION_ASYNC=1`)
 
-Opt-in, default `0`, the same on one to four nodes. Without it rank 0 encodes an image inside the submit, and every running stream waits until the whole ViT is done: about 0.2 s at 544×544 pixels and about 8.4 s at 1400×1400. With it the image becomes a job that runs in slices between decode steps:
+Opt-in, default `0`, the same on one to four nodes. Without it rank 0 encodes an image inside the submit, and every running stream waits until the whole ViT is done: about 0.2 s at 544×544 pixels and, with `DS41_VISION_VIT_MMA=0`, about 8.4 s at 1400×1400. The default kernel takes about 8 s less there. With `DS41_VISION_ASYNC=1` the image becomes a job that runs in slices between decode steps:
 
 ```bash
 DS41_ENV=(DS41_VISION_ASYNC=1)
@@ -198,8 +198,8 @@ To check, send four batches of eight images twice in the same order. Change the 
 | HTTP request | `32 MiB`, about 24 MiB of image files | Frontend |
 | ViT grid side | `3,072` (max `16,384` patches) | Frontend + engine |
 | Concurrent image decodes | `2` | Frontend, held through decode and resize |
-| Outstanding vision buffers | `256 MiB` total | Frontend + engine |
-| Free RAM needed to admit an image | `min_free_ram_mib + 4 × slab + 64 MiB` | Checked before encoding. If nothing is running, the server first drops stored conversations to make room, except with `DS41_VISION_ASYNC=1` |
+| Outstanding vision buffers | `256 MiB` of features in the engine; `256` to `1,024 MiB` of pixels in the frontend (`DS41_VISION_HOST_MIB`) | Frontend + engine |
+| Free RAM needed to admit an image | `min_free_ram_mib + 4 × slab + 64 MiB`; with one and two nodes about 1.0 to 1.2 GiB more while the vision encoder is not loaded | Checked before encoding. If nothing is running, the server first drops stored conversations to make room, except with `DS41_VISION_ASYNC=1` |
 
 **A conversation may hold many more images than one request can bring.** Old images in the [prefix cache](#prefix-reuse-and-feature-cache) need no work and do not count as new. So an agent can go on adding pictures until the context is full, there are 1,024 of them, or the HTTP request is too large: a client sends all old files again each time.
 
@@ -228,15 +228,12 @@ With `DS41_VISION_ASYNC=1` the images are encoded one after another and give the
 
 ### More new images at one moment
 
-The 256&nbsp;MiB for the pixels can be raised on the first Spark, up to 1,024:
+The 256&nbsp;MiB for the pixels can be raised on the first Spark, up to 1,024.
 
-```bash
-# cluster.conf, next to what DS41_ENV already has
-DS41_ENV=(DS41_VISION_HOST_MIB=512)
-```
+Add `DS41_VISION_HOST_MIB=512` **inside** the parentheses of your `DS41_ENV=( ... )` in `cluster.conf`. A second `DS41_ENV=` line would replace all your other settings.
 
 - A value outside the range stops the start and names the setting.
-- What goes above 256&nbsp;MiB needs free RAM above `DS41_MIN_FREE_MIB` + 512. After loading the model the server checks for it and leaves 568&nbsp;MiB for the two pictures that can be decoded at the same time. If there is too little, or the free RAM is unknown, 256&nbsp;MiB stay and the log says so; `ds41-serve limits:` shows what is used. On one Spark the experts fill the RAM, so expect that there.
+- A value above 256 needs free RAM: the whole value, 568&nbsp;MiB for the two pictures that can be decoded at the same time, and `DS41_MIN_FREE_MIB` + 512. For `512` with the default floor that is 4,664&nbsp;MiB. The server checks it after loading the model. If there is too little, or the free RAM is unknown, 256&nbsp;MiB stay and the log says so; `ds41-serve limits:` shows what is used. On one Spark the experts fill the RAM, so expect that there.
 - The free RAM is checked again for each request. If stored conversations have filled it meanwhile, the limit falls back to as little as 256&nbsp;MiB, and a request that needs more gets the `503` until RAM is free again: send fewer new images at once.
 
 Requests with images are parked in the prefix cache together with their image spans, and no prefix is reused at or after an image that differs ([details](#prefix-reuse-and-feature-cache)). `DS41_PREFIX_XMODAL=0` keeps them out of the cache.

@@ -863,6 +863,9 @@ void test_engine_order() {
     in_order(api, {"conflicts_with_tp(ds41::vision_job::env_enabled(), ds41::vision_tp::env_vision_tp())", "DS41_ERR_INVALID_ARG"});
     in_order(api, {"conflicts_with_tp(vis_async_req, eng->vision_tp_enabled)", "--shard-vision", "fold_startup_agreement"});
     in_order(api, {"engine->vision_jobs.clear();", "engine->vision_encoder.release();"});
+    // What a refused image needed belongs to its request: a later one that fails for another reason must not use it.
+    in_order(api, {"static ds41_status_t ds41_engine_submit_internal(", "std::lock_guard<std::mutex> lk(engine->mu);", "engine->vision_refused_need_mib = 0u;",
+                   "engine->vision_refused_keep_slot = -1;", "engine->vision_refused_need_mib = floor_mib + need_mib;", "submit_images_make_room("});
     // Parked prompts make room for an image on any number of ranks.
     in_order(api, {"submit_images_make_room(", "if (st != DS41_ERR_OOM_FLOOR) return st;", "vision_refused_need_mib = 0u;", "make_room_for_vision_locked(engine, need_mib, engine->vision_refused_keep_slot)"});
     std::printf("[PASS] engine order (join, publish, slice; conflicts; jobs before the encoder goes away)\n");

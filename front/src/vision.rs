@@ -311,7 +311,7 @@ const MAX_PREPARING_BYTES: usize = 2 << 30;
 static PREPARING_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 /// The limit while `held` bytes are kept: with them MemAvailable stays above `floor`.
-fn kept_file_limit(held: usize, available: Option<u64>, floor: u64, max: usize) -> usize {
+pub(crate) fn kept_file_limit(held: usize, available: Option<u64>, floor: u64, max: usize) -> usize {
     let bytes = available.map_or(0, |a| (held as u64).saturating_add(a).saturating_sub(floor));
     (bytes as usize).clamp(MIN_KEPT_FILE_BYTES, max)
 }
