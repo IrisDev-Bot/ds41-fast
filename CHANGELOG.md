@@ -9,7 +9,8 @@ The generated tokens stay the same. Measured with one chat over 30 prompts, with
 - **Four Sparks, +1.2%:** more weights are loaded beside the attention ([`DS41_ATTN_L2PF_MB=12`](docs/tuning.md#ds41_attn_l2pf_mb)). Two Sparks have it already.
 - **Four Sparks, +0.5%, prose +1%:** while a text uses Latin letters, the draft model leaves out the tokens of other scripts ([`DS41_DRAFT_VOCAB`](docs/tuning.md#ds41_draft_vocab)). One and two Sparks have it already. With 4 and 8 chats there was no clear difference. It takes about 290&nbsp;MB per Spark. `0` on all four switches it off. The setting must be the same on all Sparks, otherwise the start stops and names it. The start log of each Spark says how many rows its drafts read, or why it is not active.
 - **One Spark, +0.9%:** a new expert stays where it was read, without a copy ([`DS41_TP1_ROTATE_SLOTS`](docs/one-and-two-sparks-details.md#experts-that-stay-where-they-were-read)). `0` switches it off.
-- **One Spark, +0.7%:** guesses of the next experts learn from their last errors ([`DS41_OFFLOAD_ROUTER_PRED_LEARN`](docs/one-and-two-sparks-details.md#read-ahead-for-the-next-layer)). `0` switches it off. I measured the two for one Spark one at a time, not yet together.
+- **One Spark, +0.7%:** guesses of the next experts learn from their last errors ([`DS41_OFFLOAD_ROUTER_PRED_LEARN`](docs/one-and-two-sparks-details.md#read-ahead-for-the-next-layer)). `0` switches it off.
+- **One Spark, both together:** 21.5 → 21.8&nbsp;tok/s (+1.7%, two starts each), all six kinds of text faster.
 
 **Fixed**
 
