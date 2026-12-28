@@ -109,6 +109,7 @@ What a server does with none of these set (`0` also stands for unset, except whe
 | `DS41_DECODE_EVICT_FIRST` | `0` | opt-in | L2 `evict_first` hint for dense weights of decode steps of up to 64 rows (`0-ULP` bit-exact) |
 | `DS41_FORCE_PREFILL_FAST` | `15` | on | Faster scheduling for text chunks of 1 to 1,024 rows (`0-ULP` bit-exact); bit `16` shards prefill from 256 rows, opt-in on four nodes and on by default on three |
 | `DS41_PREFILL_MHC_ROWS` | `0` | opt-in | With bit `8` of `DS41_FORCE_PREFILL_FAST`: text chunks of up to so many rows (`129` to `500`, not only `128`) compute the mHC projection behind the all-reduce. Needs the same value on every node and `DS41_PREWARM_CQSP64=1`. Same output bits |
+| `DS41_SHORT_PREFILL` | `0` | opt-in | Four nodes, the last 256 to 2,560 tokens of one text prompt. Sum of `1` = 256 to 639 tokens are divided between the nodes as longer chunks are, `2` = layers 20 to 36 keep their attention on the node that has the tokens, `4` = the expert kernels of the last layers in every layer from 640 tokens on. Same output bits, chunks with images unchanged. The start log of every node names the parts in use. `DS41_PREWARM_CQSP64=0` switches all of them off. Not measured in a running server yet |
 | `DS41_ENGRAM_GATE_FAST` | `1` | on | Shorter Engram gate |
 | `DS41_ENGRAM_KEEPALIVE_ROTATE` | `0` | opt-in | NVMe keepalive reads a different page every time |
 | `DS41_ENGRAM_LOOKAHEAD` | `1` | on | Engram prefetch for the next prefill chunk |

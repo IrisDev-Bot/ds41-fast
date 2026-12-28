@@ -2683,6 +2683,8 @@ struct PrefillDiag {
     int cublaslt_gemms = 0;         // Projections that ran in cuBLASLt (0 for chunks of <= 2,048 rows, BINV=1)
     int sp_layers = 0;              // Single-batch layers that ran sequence-parallel, Cyclic-4 included
     int c4_layers = 0;              // Of these, layers in Cyclic-4 SP (CED trapezoid)
+    int block_decoder = 0, block_local_idx = 0;
+    int block_p24b = 0, block_p24d = 0;
 
     void reset() noexcept { *this = PrefillDiag{}; }
 };
@@ -2930,6 +2932,10 @@ public:
     }
 #ifdef DS41_TEST_HOOKS
     void set_swa_boundary_ag_enabled(bool en) noexcept { swa_boundary_ag_enabled_ = en; }
+    // Last 128 rows of the last prefill for the draft model: [128, taps, 5120].
+    const __nv_bfloat16* dspark_seed_rows() const noexcept { return d_dspark_seed_taps_; }
+    const uint8_t* l20_ckpt_data() const noexcept { return d_l20_ckpt_; }
+    ds41::l20_ckpt::Store& l20_ckpt_store() noexcept { return l20_store_; }
 #endif
     const ds41::paired_32k::Paired32kDiag& paired_32k_diag() const noexcept { return paired_32k_diag_; }
     void reset_paired_32k_diag() noexcept { paired_32k_diag_.reset(); }
@@ -3805,6 +3811,8 @@ public:
     // `child_slot` was given the first hit_len tokens of `donor_slot` by other means.
     void l20_ckpt_inherit(int child_slot, int donor_slot, int hit_len);
     bool l20_ckpt_active() const noexcept { return l20_store_.ready(); }
+    // Parts of DS41_SHORT_PREFILL that all ranks agreed on.
+    int short_prefill_parts() const noexcept { return short_prefill_mask_; }
     uint64_t l20_ckpt_startup_tag() const noexcept;
     const ds41::l20_ckpt::Store& l20_ckpt_store() const noexcept { return l20_store_; }
     // One host collective: every rank contributes local_ok. Returns false only if the transport
@@ -5756,6 +5764,9 @@ private:
     // True inside such a forward and inside a BINV=1 prefill chunk of up to 2,048 rows
     // (forward_tokens: `class_chunk`).
     bool                           force_prefill_class_active_  = false;
+    int                            short_prefill_mask_          = 0;
+    int                            short_prefill_               = 0;
+    int                            short_prefill_said_          = 0;
     uint32_t* d_vis_chunk_rows_ = nullptr;
     uint32_t* d_vis_embed_idx_  = nullptr;
     uint8_t*  d_vis_row_mask_   = nullptr;

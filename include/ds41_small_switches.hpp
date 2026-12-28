@@ -9,7 +9,7 @@ namespace ds41 {
 
 struct SmallSwitch {
     const char* name;
-    uint64_t    value;           // as agreed, 0: not in use
+    uint64_t    value;           // what this node uses, 0: not in use
     bool        counted = false;
     uint64_t    used    = 0;
 };

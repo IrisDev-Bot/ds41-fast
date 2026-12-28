@@ -478,6 +478,7 @@ bool Ds41Tp4Runtime::forward_tokens_shared(const std::vector<SharedPrefillPart>&
         return false;
     };
     const auto one_by_one = [&](const char* reason) {
+        if (weights_->world_size() > 1) tp2_alone_ = false; // the command of a shared pass does not tell the other rank
         const uint64_t n = ++share_fallbacks_;
         if (n <= 3ULL || (n & (n - 1ULL)) == 0ULL) {
             std::fprintf(stderr, "[ds41_share] %zu chunks run one after the other: %s (count=%llu)\n",

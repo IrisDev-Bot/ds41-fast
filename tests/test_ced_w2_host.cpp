@@ -66,6 +66,61 @@ void policy() {
     assert(!can_fuse(true, false, 576, 16, 1) && !can_fuse(true, false, 576, 0, 2));
 }
 
+void short_chunks() {
+    using namespace cyclic4_ced;
+    const char* name = "DS41_SHORT_PREFILL";
+    unsetenv(name);
+    assert(!short_mask(4));
+    for (const char* v : {"", "0", "01", "8", "7x", "-1"}) {
+        setenv(name, v, 1);
+        assert(!short_mask(4));
+    }
+    for (int mask = 1; mask <= 7; ++mask) {
+        const char v[] = {char('0' + mask), 0};
+        setenv(name, v, 1);
+        assert(!short_mask(1) && !short_mask(2) && !short_mask(3) && short_mask(4) == mask);
+        for (int m = 1; m <= 2561; ++m) {
+            const int want = m < 256 || m > 2560 ? 0 : m < 640 ? 3 : 6;
+            assert(short_pass(mask, m, true, true, true) == (mask & want));
+            assert(!short_pass(mask, m, false, true, true));
+            assert(!short_pass(mask, m, true, false, true));
+            assert(!short_pass(mask, m, true, true, false));
+        }
+    }
+    unsetenv(name);
+    for (int src : {20, 24, 28, 32, 36}) {
+        const auto ready = [](int l) { return l <= 36; };
+        for (int m = 256; m <= 2560; ++m) {
+            bool whole = true;
+            for (int l = src; l < src + 4; ++l)
+                whole &= l < 37 && m <= 128 + 127 * (38 - l);
+            assert(block_index_local(src, m, ready) == whole);
+            for (int missing = src; missing < src + 4; ++missing)
+                assert(!block_index_local(src, m, [=](int l) { return l != missing; }));
+        }
+    }
+    // At 510 the input window still fits L35, but its queries have changed owners.
+    assert(ced_win_tail(35) >= 510 && !block_index_local(32, 510, [](int) { return true; }));
+    for (int m : {640, 641, 766, 767, 768, 769, 1000, 2000, 2559, 2560}) {
+        auto p = prefill_p16b::plan_w2_direct_mr_bands(m, kHiddenSize, 12u << 20);
+        assert(p.valid && p.num_bands == 5 && p.pad_zero_rows == 4 * p.q_rows - m);
+        assert(should_use_ced_w2_direct_mr_p24b(m, kHiddenSize, 576, p.band_cols, 2560));
+        auto matches = [&]() {
+            for (int r = 0; r < 4; ++r) for (int t = 0; t < m; ++t) {
+                const auto d = prefill_p16b::w2_direct_mr_map_token(t, r, p.q_rows, p.band_cols,
+                    992, p.split_m_a, p.split_ma_sp, p.split_mb_sp, p.c4_trim_off);
+                const int q = (m + 3) / 4;
+                if (d.owner_rank != t / q || d.peer_k != (r ^ (t / q)) - 1 ||
+                    d.elem_off + 32 != size_t(t % q + 1) * 1024) return false;
+            }
+            return true;
+        };
+        assert(matches());
+        p.c4_trim_off = 0;
+        assert(!matches());
+    }
+}
+
 void mode1() {
     unsetenv("DS41_PP_M1_P24B");
     assert(!env_m1_p24b());
@@ -162,6 +217,7 @@ void schedule(int m) {
 } // namespace
 
 int main() {
+    short_chunks();
     policy();
     mode1();
     coverage();

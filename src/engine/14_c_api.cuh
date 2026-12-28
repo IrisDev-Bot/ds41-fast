@@ -2073,6 +2073,13 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     return DS41_ERR_INTERNAL;
                 }
             }
+            // On every rank, also when the ranks never agreed on the parts: a measurement must not compare off with off.
+            if (const char* v = std::getenv("DS41_SHORT_PREFILL"); v && *v) {
+                std::fprintf(stderr, "[ds41_tp4] rank=%u DS41_SHORT_PREFILL=%s: parts in use %d (1 split from %d rows, "
+                             "2 decoder attention, 4 experts)%s\n", cfg->rank, v, eng->tp4_runtime.short_prefill_parts(),
+                             ds41::force_prefill_fast::kSp256MinRows,
+                             prewarm_cqsp64 ? "" : ", none without DS41_PREWARM_CQSP64=1");
+            }
 
             // Open optional NVMe KV tier BEFORE final VMM boot floor verification and READY log
             // so NVMe reader/writer staging buffers and index allocations are included in the floor check!

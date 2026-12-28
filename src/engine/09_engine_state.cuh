@@ -231,6 +231,7 @@ struct ds41_engine_t {
         if (!use_tp4_runtime) return;
         auto all = tp4_runtime.small_switches();
         all.push_back({"prefix_scan_skip", prefix_scan_skip && cfg.rank == 0 ? 1u : 0u, true, prefix_scan_skips});
+        // Each node's own setting, never agreed on: look at the line of every node.
         all.push_back({"kv_solo_prep", ds41::multislot_sync::solo_prep(kv_solo_prep, static_cast<int>(cfg.world_size),
                        tp4_runtime.kv_batch_snapshot_enabled(), 1u, true) ? 1u : 0u, true, kv_solo_preps});
         std::fputs(ds41::small_switches_line(cfg.rank, all, at_end).c_str(), stderr);

@@ -3868,6 +3868,7 @@ void Ds41Tp4Runtime::destroy_nvme_offload(bool preserve_gpu_bufs) noexcept {
 
 bool Ds41Tp4Runtime::prewarm_prefill_cluster_agreed(std::string* error) {
     Ds41Tp4Runtime& rt = *this;
+    short_prefill_mask_ = 0;
     if (!rt.is_initialized() || !rt.weights_) return false;
     if (!rt.tp_policy_.sp_prefill) return true;
     const int W = rt.weights_->world_size();
@@ -3890,6 +3891,17 @@ bool Ds41Tp4Runtime::prewarm_prefill_cluster_agreed(std::string* error) {
     using Plan = std::array<uint8_t, prefill_cqsp64::kDecCqsp64EndLayer + 1>;
     Plan plan{};
     plan.back() = enc | (dec << 1) | (phys << 2) | (sp << 3) | (all_chunks << 4);
+    // The three high bits offer the parts of DS41_SHORT_PREFILL. Only parts that every rank offers are used.
+    int mask = sp ? cyclic4_ced::short_mask(W) : 0;
+    if (mask & cyclic4_ced::kBlockExperts) {
+        bool ready = p24d_smem_ok_ && d_p16a_work_items_ && d_p16a_num_work_ && d_moe_sparse_ei_ &&
+                     env_prefill_moe_hybrid_w1w3() && ds41::p37b::ced_sized_w1w3() &&
+                     prefill_moe_tma::env_moe_tma_w1w3_mode() && prefill_w1w3_p24d::env_w1w3_p24d_mode();
+        for (int l = cfg_.start_layer; ready && l < cfg_.end_layer; ++l)
+            ready = weights_->has_layer(l) && weights_->layer(l).experts.tma_w1w3_valid;
+        if (!ready) mask &= ~cyclic4_ced::kBlockExperts;
+    }
+    plan.back() |= mask << 5;
     for (int l = 0; l < prefill_cqsp64::kDecCqsp64EndLayer; ++l) {
         const auto& lw = rt.weights_->layer(l);
         if (rt.enc_cqsp64_layers_[l].ready) plan[l] = 1;
@@ -3904,7 +3916,10 @@ bool Ds41Tp4Runtime::prewarm_prefill_cluster_agreed(std::string* error) {
         !rt.comm_.allgather_host_small(vote.data(), peers, sizeof(vote), rt.comm_seq_++))
         return fail("CQSP-64 startup agreement failed");
     const int agreed = ds41::force_prefill_fast::agree_mhc_rows(peers, W);
+    plan.back() &= 31;
     for (int r = 0; r < W; ++r) {
+        mask &= peers[r].back() >> 5;
+        peers[r].back() &= 31;
         if (peers[r] != plan) return fail("CQSP-64 startup plans differ across ranks");
     }
     prefill_mhc_rows_ = agreed;
@@ -3950,6 +3965,7 @@ bool Ds41Tp4Runtime::prewarm_prefill_cluster_agreed(std::string* error) {
     const bool healthy = !rt.comm_.check_fault || rt.comm_.check_fault();
     if (!rt.cluster_all_ranks_ok(synced && healthy, 1ULL))
         return fail("CQSP-64 startup stream or transport fault");
+    short_prefill_mask_ = mask;
     return true;
 }
 
