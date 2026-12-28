@@ -80,6 +80,27 @@ static void test_numbered_lines() {
     const Walk w = walk(toy, p, a, a.find("3. "));
     CHECK(w.covered() > 0.85, "numbered lines: covered %.2f", w.covered());
 }
+// The next value of a column is looked for in the first 16,000 bytes of its line, so a line of several MB costs nothing.
+static void test_long_line() {
+    for (const size_t len : {size_t{100}, size_t{15000}, size_t{20000}}) {
+        std::string p = "id,name,town,sum\n", a = "[\n", name = "Elblag";
+        while (name.size() < len) name += " x";
+        for (int i = 0; i < 6; ++i) {
+            p += std::to_string(4100 + i * 37) + "," + (i == 5 ? name : kNames[i]) + "," + kTowns[i] + "," + std::to_string(17 * i + 230) + "\n";
+            a += "  {\n    \"town\": \"" + (i == 5 ? std::string() : std::string(kTowns[i]) + "\",\n    \"number\": " + std::to_string(4100 + i * 37) + "\n  },\n");
+        }
+        Toy toy;
+        EditCopy e(tokenizer(toy));
+        for (const int32_t t : toy.encode(p)) e.append(t);
+        e.begin_answer();
+        e.append(0);
+        for (const int32_t t : toy.encode(a)) e.append(t);
+        const Draft d = e.propose(8);
+        const bool found = d.n > 0 && toy.tok[static_cast<size_t>(d.token[0])] == kTowns[5];
+        CHECK(found == (len < 16000), "a value behind %zu bytes of its line: %s", len, found ? "found" : "not found");
+        CHECK(found || d.n == 0, "no guess instead of a value that is too far away");
+    }
+}
 static void test_renamed_word() {
     std::string p = "def load(path):\n", a;
     for (int i = 0; i < 9; ++i) p += "    " + std::string(kNames[i]) + " = parse(path, " + kTowns[i] + ")\n";
@@ -591,6 +612,7 @@ int main() {
     test_records(0);
     test_records(3000);
     test_numbered_lines();
+    test_long_line();
     test_renamed_word();
     test_special_tokens();
     test_first_copy();

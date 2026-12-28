@@ -435,12 +435,17 @@ private:
         return neg ? -n : n;
     }
     bool field_in_line(uint32_t line, const Place& pl, uint32_t& s, uint32_t& n) const noexcept { // n = kEnd: no such column
+        const uint32_t stop_at = answer_ - line > kNear ? line + kNear : answer_; // what lies further on in the line is not looked for
         uint32_t i = line;
-        for (int c = 0; c < pl.col; ++i) { if (i >= answer_ || text_[i] == '\n' || text_[i] == 0xFF) { n = kEnd; return false; } c += text_[i] == pl.delim; }
-        while (i < answer_ && text_[i] == ' ') ++i;
+        for (int c = 0; c < pl.col; ++i) {
+            if (i >= stop_at || text_[i] == '\n' || text_[i] == 0xFF) { n = kEnd; return false; }
+            c += text_[i] == pl.delim;
+        }
+        while (i < stop_at && text_[i] == ' ') ++i;
         uint32_t e = i;
         const uint8_t stop = pl.end == ' ' && pl.delim != ' ' ? pl.delim : pl.end;
-        while (e < answer_ && text_[e] != '\n' && text_[e] != stop && text_[e] != 0xFF) ++e;
+        while (e < stop_at && text_[e] != '\n' && text_[e] != stop && text_[e] != 0xFF) ++e;
+        if (e == stop_at && stop_at < answer_) return false; // its end is not in reach
         while (e > i && text_[e - 1] == ' ') --e;
         if (e == i || e - i > 160) return false;
         s = i; n = e - i;
