@@ -8,6 +8,7 @@
 - **`/v1/models`** also shows `max_output_tokens` and `default_output_tokens` ([#78](https://github.com/knapcio/ds41-fast/issues/78)).
 - **A waiting list instead of "engine busy", off by default:** with `DS41_WAITLIST=64`, up to 64 requests wait for a free slot instead of getting HTTP 503 or 529 at once ([how it works](docs/running.md#when-all-slots-are-busy)). Tested without hardware only. Thanks to `@trevtravtrev` for the idea ([PR #77](https://github.com/knapcio/ds41-fast/pull/77)).
 - **A budget for the thinking:** `thinking_token_budget` in a chat request ends the thinking after so many tokens, so that `max_tokens` leaves room for the answer or a tool call ([how](docs/running.md#a-budget-for-the-thinking)). `thinking_budget_reached` in the answer says if it happened. Requests without it are as before. Asked for by `@Muwahhidun` ([#78](https://github.com/knapcio/ds41-fast/issues/78)).
+- **`/v1/messages`** counts the thinking in `usage.output_tokens_details.thinking_tokens`, as Anthropic's API does. Thanks to Julien Malka ([PR #83](https://github.com/knapcio/ds41-fast/pull/83)).
 
 **Fixed**
 

@@ -12839,13 +12839,14 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
 
     const BUSY: GenerationError = GenerationError::EngineError(ffi::DS41_ERR_ADMISSION);
 
-    const WAITING_BODIES: [(&str, &str); 6] = [
+    const WAITING_BODIES: [(&str, &str); 7] = [
         ("/v1/chat/completions", r#"{"max_tokens":3,"messages":[{"role":"user","content":"Hi"}]}"#),
         ("/v1/chat/completions", r#"{"max_tokens":3,"stream":true,"messages":[{"role":"user","content":"Hi"}]}"#),
         ("/v1/completions", r#"{"max_tokens":3,"stream":true,"prompt":"Hi"}"#),
         ("/v1/responses", r#"{"max_output_tokens":16,"stream":true,"input":"Hi"}"#),
         ("/v1/messages", r#"{"max_tokens":3,"messages":[{"role":"user","content":"Hi"}]}"#),
         ("/v1/messages", r#"{"max_tokens":3,"stream":true,"messages":[{"role":"user","content":"Hi"}]}"#),
+        ("/v1/chat/completions", r#"{"max_tokens":9,"thinking_token_budget":3,"messages":[{"role":"user","content":"Hi"}]}"#),
     ];
 
     #[test]
@@ -12935,7 +12936,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             let status = if path == "/v1/messages" { "HTTP/1.1 529 " } else { "HTTP/1.1 503 " };
             assert!(late.starts_with(status), "{late}");
         }
-        assert_eq!(waitlist_metric(&with, "total{outcome=\"expired\"}"), 6);
+        assert_eq!(waitlist_metric(&with, "total{outcome=\"expired\"}"), WAITING_BODIES.len() as u64);
     }
 
     #[test]
@@ -12951,7 +12952,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             });
             wait_for("its place in the list is free", || waitlist_metric(&driver, "requests") == 0);
         }
-        assert_eq!(waitlist_metric(&driver, "total{outcome=\"left\"}"), 6);
+        assert_eq!(waitlist_metric(&driver, "total{outcome=\"left\"}"), WAITING_BODIES.len() as u64);
         // None of them ran later.
         engine.mock_steps(u32::MAX);
         assert_eq!(read_all(&running[0]).unwrap(), 40);
