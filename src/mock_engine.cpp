@@ -76,7 +76,7 @@ struct ds41_engine_t {
     uint32_t draft_seed = 0; // added to the seed of the target for them
     // ds41_mock_idle_load: the real timer of DS41_TP2_IDLE_LOAD, whose pieces move nothing.
     ds41::tp2_idle::IdleLoad idle_load;
-    uint64_t work_ended_ns = 0ULL;
+    std::optional<uint64_t> work_ended_ns;
     uint32_t idle_began_ms = UINT32_MAX;
     std::unordered_map<uint64_t, MockReq> reqs;
     ds41_metrics_t metrics{};
@@ -225,7 +225,7 @@ ds41_status_t ds41_engine_idle_tick(ds41_engine_t* engine, uint32_t* next_ms) {
     *next_ms = engine->idle_load.wait_ms(engine->metrics.steps_total + 1u, now, engine->work_ended_ns);
     if (*next_ms > 0u) return DS41_OK;
     if (engine->idle_began_ms == UINT32_MAX) {
-        engine->idle_began_ms = static_cast<uint32_t>((now - engine->work_ended_ns) / 1000000ULL);
+        engine->idle_began_ms = static_cast<uint32_t>((now - engine->work_ended_ns.value_or(now)) / 1000000ULL);
     }
     engine->idle_load.loaded(engine->idle_load.piece());
     *next_ms = 1u;

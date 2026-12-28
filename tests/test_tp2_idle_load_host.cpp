@@ -97,8 +97,9 @@ void test_state() {
     // The first call of a pause comes late: the second counts from the end of the work, not from that call.
     CHECK(on.wait_ms(6u, 101000u * ms, 100000u * ms) == 0u && on.layer() == 0u && !on.done());
     CHECK(on.wait_ms(7u, 200500u * ms, 200000u * ms) == 500u && on.wait_ms(7u, 201000u * ms, 200000u * ms) == 0u);
-    // Unknown, or later than now: from that call.
-    CHECK(on.wait_ms(8u, 300000u * ms, 0u) == idle::kPauseMs && on.wait_ms(9u, 300000u * ms, 300001u * ms) == idle::kPauseMs);
+    // No work yet, or later than now: from that call. A clock that begins with zero is a time like any other.
+    CHECK(on.wait_ms(8u, 300000u * ms) == idle::kPauseMs && on.wait_ms(9u, 300000u * ms, 300001u * ms) == idle::kPauseMs);
+    CHECK(on.wait_ms(10u, 1000u * ms, 0u) == 0u);
 
     // The value follows the share of the prompts, stays within its range, and old prompts fade.
     idle::IdleLoad v;

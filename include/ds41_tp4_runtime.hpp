@@ -2886,8 +2886,8 @@ public:
     // calls it first. `preserve_gpu_bufs`: the GPU state is unknown, so wake all waiters and do not wait for streams.
     void release_tp2_ring_borrows(bool preserve_gpu_bufs) noexcept;
     // DS41_TP2_IDLE_LOAD: call it while no request runs. `idle_ns`: when the last work ended, on the clock of
-    // tp2::steady_now_ns(). `next_ms`: when to call it again, 0 if it is off. False is fatal.
-    bool tp2_idle_load(uint64_t idle_ns, uint32_t* next_ms, std::string* err_out);
+    // tp2::steady_now_ns(), nothing if there was none. `next_ms`: when to call it again, 0 if it is off. False is fatal.
+    bool tp2_idle_load(std::optional<uint64_t> idle_ns, uint32_t* next_ms, std::string* err_out);
     uint32_t tp2_resolved_avg_cap() const noexcept {
         return nvme_offload_active_ ? tp2_cache_dir_.residency_agreement().avg_cap : 0u;
     }
