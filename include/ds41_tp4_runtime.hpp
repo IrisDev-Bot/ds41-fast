@@ -43,6 +43,7 @@
 #include "ds41_tp2_nvme_uring.hpp"
 #include "ds41_tp2_prefill_tma.hpp"
 #include "ds41_tp2_one_w2.hpp"
+#include "ds41_prefill_w2_group.hpp"
 #include "ds41_tp1_layer_major.hpp"
 #include "ds41_tp2_idle_load.hpp"
 #include "ds41_tp2_ws_loan.hpp"
@@ -5932,6 +5933,7 @@ private:
         std::array<int32_t, kNumRoutedExperts>     active_exp{};  // ascending expert IDs
         std::array<int32_t, kNumRoutedExperts + 1> expert_offs{}; // first pair of each active expert
         const ds41::tp2_prefill_tma::JoinedRows* joined = nullptr; // the rows of several chunks, see tp2_join_chunks()
+        const ds41::w2_group::Tables* grouped = nullptr; // DS41_PREFILL_W2_GROUP: the pairs of an expert in another order
     };
     // The layer-major encoder has two chunks of one prompt at W=2 and up to eight at W=1, a shared pass one chunk of up
     // to eight prompts.
@@ -6001,6 +6003,18 @@ private:
         bool                                      in_rows = false; // the waves ran W2 too, the output is in d_shared_out_
     } tp2_w2_layer_;
     bool  tp2_w2_short_ = false;  // a layer had no room, which the log tells once
+    // DS41_PREFILL_W2_GROUP (include/ds41_prefill_w2_group.hpp), for the single W2 pass only.
+    bool init_tp2_groups();
+    bool tp2_launch_groups(int rows, const int32_t* d_num_active, std::string* err_out);
+    void tp2_take_groups(int layer, Tp2PrefillChunk& chunk) noexcept; // or not, if the counts promise nothing
+    bool     tp2_group_ready_ = false;
+    void*    d_tp2_group_mem_ = nullptr;
+    int32_t* h_tp2_group_bounds_ = nullptr; // pinned [3 * experts]
+    ds41::w2_group::Tables tp2_group_tab_{};
+    struct {                                // of the running layer
+        bool                    on = false;
+        ds41::w2_group::Halves  halves{};
+    } tp2_group_;
     bool init_tp2_prefill_tma(const std::array<uint32_t, ds41::tp2::kNumLayers>& caps);
     bool init_tp2_join();
     // W2 tickets for the rows of one sweep. The chunks lie one after the other.

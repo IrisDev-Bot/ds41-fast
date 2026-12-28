@@ -469,6 +469,13 @@ void test_wiring() {
     CHECK(has(fwd, "drain_tp2_pf_prestream("));
     CHECK(has(init, "plan_prefill_banks(") && has(init, "DS41_TP2_CAP_PROFILE") && has(init, "drain_tp2_pf_prestream("));
     CHECK(has(pair, "tp2_layer_major_gate().reject_reason()") && has(fwd, "tp2_lm_ready_ || split_prefill_ok()"));
+    // W2 groups: the map is queued before the host reads the CSR, its counts are read behind that, and the order of the rows is
+    // part of what the ranks agree on. A layer that keeps the plain order builds its tile list where it always did.
+    const auto map = moe.find("tp2_launch_groups(M, d_num_active"), csr = moe.find("tp2_read_chunk_csr(d_num_active, chunk");
+    CHECK(map != std::string::npos && csr != std::string::npos && map < csr && csr < moe.find("tp2_take_groups(layer_id, chunk)"));
+    CHECK(moe.find("tp2_group_.on = false;") < map && has(moe, "(one_w2 && !tp2_group_.on)"));
+    CHECK(has(waves, "(tp2_group_ready_ ? 1ULL << 40 : 0ULL)"));
+    CHECK(has(init, "DS41_PREFILL_W2_GROUP=1: ignored"));
 }
 
 } // namespace

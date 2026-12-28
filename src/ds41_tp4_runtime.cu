@@ -23,6 +23,7 @@
 #include "ds41_tp2_split_moe.cuh"
 #include "ds41_nvme_router_pred.cuh"
 #include "ds41_tp2_prefill_wave_lm.cuh"
+#include "ds41_prefill_w2_group.cuh"
 #include "ds41_c1_decode.hpp"
 #include "ds41_conc_unify.hpp"
 #include "ds41_prefill_cdfp16_gate.hpp"
