@@ -3175,6 +3175,7 @@ void dspark_markov_top2_clean_batched_part_kernel(
                         const int32_t oi2 = __shfl_down_sync(0xFFFFFFFFu, ia2, off);
                         top2_merge(a1, ia1, a2, ia2, o1, oi1, o2, oi2);
                     }
+                    __syncwarp(); // all lanes have compared with the entry that this lane replaces
                     if (lane == 0) {
                         float   w1 = sm_v1[wid][bi], w2 = sm_v2[wid][bi];
                         int32_t wi1 = sm_id1[wid][bi], wi2 = sm_id2[wid][bi];
@@ -3223,6 +3224,7 @@ void dspark_markov_top2_clean_batched_part_kernel(
                             const int32_t oi2 = __shfl_down_sync(half_mask, ia2, off, 16);
                             top2_merge(a1, ia1, a2, ia2, o1, oi1, o2, oi2);
                         }
+                        __syncwarp(half_mask); // all lanes have compared with the entry that this lane replaces
                         if (l16 == 0) {
                             float   w1 = sm_v1[wid][bi], w2 = sm_v2[wid][bi];
                             int32_t wi1 = sm_id1[wid][bi], wi2 = sm_id2[wid][bi];
@@ -3786,6 +3788,7 @@ void dspark_markov_top4_lse_clean_batched_part_kernel(
                         const float bsum = __shfl_down_sync(0xFFFFFFFFu, asum, off);
                         ds41::gumbel_top8::top4_lse_merge(av, aid, amax, asum, bv, bid, bmax, bsum, inv_t);
                     }
+                    __syncwarp(); // all lanes have compared with the entry that this lane replaces
                     if (lane == 0) {
                         float   wv[4];
                         int32_t wid_arr[4];
@@ -3876,6 +3879,7 @@ void dspark_markov_top4_lse_clean_batched_part_kernel(
                             const float bsum = __shfl_down_sync(half_mask, asum, off, 16);
                             ds41::gumbel_top8::top4_lse_merge(av, aid, amax, asum, bv, bid, bmax, bsum, inv_t);
                         }
+                        __syncwarp(half_mask); // all lanes have compared with the entry that this lane replaces
                         if (l16 == 0) {
                             float   wv[4];
                             int32_t wid_arr[4];

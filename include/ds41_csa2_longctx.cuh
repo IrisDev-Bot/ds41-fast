@@ -4909,6 +4909,7 @@ __global__ __launch_bounds__((Q_GRP == 6 ? 192 : 256), 2) void lctx_csa2_indexer
                     const int nc = sm_n_cand[q];
                     if (nc > 0) flush_query_q(q, nc);
                 }
+                __syncthreads(); // every warp has read the counts, and the next one may be written
                 if (want_flush) my_nc = 0;
                 my_tv = sm_top_v[my_q * kIndexTopK + kIndexTopK - 1];
                 my_ti = sm_top_i[my_q * kIndexTopK + kIndexTopK - 1];
