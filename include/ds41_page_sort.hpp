@@ -73,7 +73,7 @@ inline constexpr int kFastReads    = 2;
 inline constexpr double kFastOdds  = 2.0;   // log odds of a reading that counts as fast
 inline constexpr double kAccept    = 0.95;  // below this it stays kUnknown
 inline constexpr double kProbable  = 3.0;   // log odds of a page that may be a control before enough pages are certain
-inline constexpr int kControls     = 128;   // pages of each kind that are certain, read again with every later pass
+inline constexpr int kControls     = 128;   // pages of each kind, certain or probable, read again with every later pass
 
 // Pages of kind 1 and of kind 2 from an earlier call, mapped anywhere on a 2 MiB border, 64 of each are good. At least
 // kMinKnown of each, all different.
@@ -417,7 +417,7 @@ private:
             return k < 0 || k >= n || k / kPassTests != i / kPassTests ? 0.0 : slow[static_cast<size_t>(k)];
         };
         for (int round = 0; round < 6 && (round < 2 || elapsed_() < limit_); ++round) {
-            if (done >= 32 * refs) {
+            if (round > 0 && done >= 32 * refs) { // not before the humps are known: the slow controls of one kind share their references
                 std::vector<int> count(refs, 0);
                 std::fill(per_ref.begin(), per_ref.end(), 0.0);
                 for (size_t i = 0; i < done; ++i) if (good[i]) { per_ref[static_cast<size_t>(used[i])] += y[i] - known[i]; ++count[static_cast<size_t>(used[i])]; }
@@ -500,6 +500,8 @@ private:
         std::vector<uint32_t> todo(n_);
         for (size_t i = 0; i < n_; ++i) todo[i] = static_cast<uint32_t>(i);
         std::vector<int> last_read(n_, -2); // the pass that read the page last
+        std::vector<char> is_ref(n_, 0); // read all the time: never a control
+        for (const auto& v : ref_) for (const uint32_t p : v) if (p < n_) is_ref[p] = 1;
         // Random order, and nearly the same one in every pass: so all pages were last read about one pass ago. New neighbours come
         // from the shaking.
         std::vector<uint32_t> place(n_);
@@ -516,7 +518,7 @@ private:
             if (turn > 0 || known_) {
                 // Some machines read a page 1 us faster if it was read within the last 6,000 tests. That is as much as the kinds make.
                 // So controls are pages that were last read as long ago as the pages to sort, in the pass before, and none comes twice
-                // in a pass. The references come back every 100 tests: beside each other a slow pair of them looks fast there.
+                // in a pass as long as there are enough. The references come back every 100 tests: beside each other a slow pair of them looks fast there.
                 const size_t slow_ones = (turn == 0 ? todo.size() / 5 : todo.size() / 8) + kControls, need = slow_ones / 2 + kControls;
                 std::vector<uint32_t> sample[2];
                 bool few[2];
@@ -524,6 +526,7 @@ private:
                     const auto add = [&](bool sure_ones, bool lately) {
                         if (sample[k].size() >= need) return;
                         for (size_t p = 0; p < n_; ++p) {
+                            if (is_ref[p]) continue;
                             const bool is_sure = certain(p) && (odds[p] < 0.0) == (k == 1), once = !is_sure && fast[k][p] > 0 && (k ? -odds[p] : odds[p]) >= kProbable;
                             if ((sure_ones ? is_sure : once) && (last_read[p] == turn - 1) == lately) sample[k].push_back(static_cast<uint32_t>(p));
                         }

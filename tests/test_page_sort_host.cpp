@@ -91,8 +91,19 @@ int main() {
     // were reported. v0.20.2 gave up in every one of the large ones.
     for (const size_t n : {size_t(54674), size_t(16384), size_t(8192), size_t(4096)}) for (const double noise : {0.16, 0.25, 0.30}) for (unsigned seed = 0; seed < 3; ++seed) {
         Memory m(n, seed == 2 ? 0.75 : 0.5, 0.1); m.cold = 1.1; m.noise = noise; m.gap = 1.2; m.rng.seed(77 + seed);
-        const auto x = run(m, 5000);
-        REQUIRE(x.ok && x.right > 0.985 && x.known > 0.95);
+        const auto x = run(m, 8000);
+        REQUIRE(x.ok && x.right > 0.985 && x.known > 0.98); // the engine takes no answer with more than 2 % unclear
+    }
+    // Few pages of one kind, without that; and hardly more pages than references, with it.
+    for (const double share : {0.12, 0.88}) {
+        int ok = 0;
+        for (unsigned seed = 0; seed < 10; ++seed) { Memory m(8192, share, 0.5); m.rng.seed(500 + seed); const auto x = run(m, 6000); REQUIRE(!x.ok || x.right > 0.985); ok += x.ok; }
+        REQUIRE(ok >= 8);
+    }
+    {
+        int ok = 0;
+        for (unsigned seed = 0; seed < 10; ++seed) { Memory m(1030, 0.5, 0.1); m.cold = 1.1; m.gap = 1.2; m.rng.seed(600 + seed); const auto x = run(m, 6000); REQUIRE(!x.ok || x.right > 0.97); ok += x.ok; }
+        REQUIRE(ok >= 8);
     }
     { Memory m(51200, 0.5, 0.0); m.cold = 1.1; m.gap = 0.0; const auto x = run(m, 3000); REQUIRE(!x.ok || x.r.one_kind); } // no kinds: none out of the reuse
     // One kind only, or no difference between the kinds, at full speed: "one kind", quickly. The same memory, but slower
