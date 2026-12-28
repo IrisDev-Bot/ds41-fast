@@ -8,7 +8,7 @@
 //      (`DS41_ATTN_WINDOW_L2PF`, default ON since v0.7.9: 2 MiB, 1 CTA, 128 ns pace;
 //       `DS41_Z2B_BULK_L2_PREFETCH=1` adds the Z2B bulk form, default OFF)
 //   2. Certified 0-ULP INT8 Router Screen + Exact BF16 Rescore
-//      (`DS41_CERT_INT8_ROUTER=1`, default ON for M <= 32, BINV=1 exact)
+//      (`DS41_CERT_INT8_ROUTER=1`, opt-in, M <= 32, BINV=1 exact)
 //   3. Split-Nibble (`DS41_CERT_SPLIT_NIBBLE`) Decoupling from
 //      `dspark_svd_head` and `dspark_int4_head` (0-ULP exact byte-pair decode)
 // ============================================================================
