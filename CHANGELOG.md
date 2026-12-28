@@ -12,6 +12,10 @@
 - **Vision takes WebP pictures, too** (issue&nbsp;#84 and PR&nbsp;#86, both by `@trevtravtrev`): lossy and lossless, with or without alpha. Of an animated file the model sees the first frame. The decoder is part of the server, so there is nothing to install, and the limits are the same as for PNG and JPEG.
 - **Fixed:** when the model wrote `</think>` twice in a row, the second one stood at the start of the answer.
 
+**Faster**
+
+- **Four Sparks, `top_p`, `top_k` and `min_p`:** most tokens need no second read of the head ([`DS41_FILTER_PASS_LIST`](docs/tuning.md#ds41_filter_pass_list)). With `top_p` 0.95: +3.3, +1.6 and +3.0% with 1, 4 and 8 chats, measured with our own test texts. The answers stay the same. Update all nodes together: v0.20.3 on one of them is refused.
+
 **Fixed**
 
 - **Sorted memory with kernel 7.0 and driver 580:** three of four Sparks threw the sorting away, because the kind of 2.6 to 5.0% of the memory pages stayed unclear and 2% was the limit. Now it counts whether enough pages of a known kind are there for the weights ([`DS41_PAGE_KINDS`](docs/tuning.md#ds41_page_kinds)). As on all sorted machines, 0.3 to 0.5&nbsp;GiB less stay free then on four Sparks. Sorting decides only where the weights lie, not what they are: on one Spark three test texts were the same as with v0.20.3.

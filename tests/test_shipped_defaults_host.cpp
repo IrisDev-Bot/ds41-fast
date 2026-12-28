@@ -356,7 +356,10 @@ std::vector<Row> table() {
              using ds41::grammar::env_filter_short_list;
              // Not with three nodes.
              return env_filter_short_list(3) ? std::string("other") : b(env_filter_short_list(1) && env_filter_short_list(2) && env_filter_short_list(4)); }},
-        {"DS41_FILTER_PASS_LIST", "0", kOptIn, [] { return b(ds41::token_list::env_enabled()); }},
+        {"DS41_FILTER_PASS_LIST", "1", kOn, [] {
+             using ds41::token_list::env_enabled;
+             // Only with four nodes.
+             return env_enabled(1) || env_enabled(2) || env_enabled(3) ? std::string("other") : b(env_enabled(4)); }},
         {"DS41_MHC_SIDE_STREAM_PREFILL", "0", kOptIn, [] {
             return b(ds41::mhc_behind_ar::parse_mhc_side_stream_prefill(std::getenv("DS41_MHC_SIDE_STREAM_PREFILL"))); }},
         {"DS41_C1_TREE_COST_V2", "1", kOn, [] { return b(ds41::c1::TreeCostV2Config::from_env().enabled); }},
