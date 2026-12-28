@@ -6379,6 +6379,10 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     req.base_pos = static_cast<uint64_t>(sds.base_pos);
                     req.ignore_eos = r.ignore_eos ? 1u : 0u;
                     set_block_verify_slot_temps(req, r.params.temperature, engine->spec_gcouple);
+                    if (sds.k_slot > ds41::runtime::kMaxSpecK) { // the arrays below end there
+                        std::fprintf(stderr, "[ds41_engine] rank=0 block verification: %d drafts are too many\n", sds.k_slot);
+                        return DS41_ERR_INTERNAL;
+                    }
                     for (int j = 0; j < sds.k_slot; ++j) {
                         req.draft_tokens[j] = sds.draft_token_at(j, draft_toks, max_k_neural);
                         req.sam_kind[j]     = static_cast<uint8_t>(sds.sam_specs[j].kind);
