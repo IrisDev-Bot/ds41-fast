@@ -436,7 +436,7 @@ fn suffix_prefix_holdback(s: &str, needle: &str) -> usize {
     0
 }
 
-fn char_boundary_floor(s: &str, mut idx: usize) -> usize {
+pub(crate) fn char_boundary_floor(s: &str, mut idx: usize) -> usize {
     idx = idx.min(s.len());
     while idx > 0 && !s.is_char_boundary(idx) {
         idx -= 1;

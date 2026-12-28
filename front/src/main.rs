@@ -625,6 +625,19 @@ impl JsonVal {
         self.write_json("", &|n| n.to_string())
     }
 
+    /// Of each text only the first `most` bytes.
+    fn cut_texts(&mut self, most: usize) {
+        match self {
+            JsonVal::Str(s) if s.len() > most => {
+                s.truncate(dsml_parser::char_boundary_floor(s, most));
+                s.push_str("...");
+            }
+            JsonVal::Arr(items) => items.iter_mut().for_each(|v| v.cut_texts(most)),
+            JsonVal::Obj(fields) => fields.iter_mut().for_each(|(_, v)| v.cut_texts(most)),
+            _ => {}
+        }
+    }
+
     /// `json.dumps(value, ensure_ascii=False)` after `json.loads`, as the official encoder writes
     /// tool schemas and arguments: `", "` and `": "`, numbers in Python notation, and the last
     /// value of a repeated key.
@@ -5577,6 +5590,14 @@ fn anthropic_thinking_config(root: &JsonVal) -> (bool, u32) {
 }
 
 fn http_json_error(status: &str, body: &str) -> String {
+    // An error text can repeat a part of the request, for example an unknown role. Of a long one the beginning is enough.
+    let cut = (body.len() > 8192 && !status.starts_with('2')).then(|| {
+        parse_json(body).map_or(r#"{"error":"bad request"}"#.to_string(), |mut error| {
+            error.cut_texts(1024);
+            error.to_json_string()
+        })
+    });
+    let body = cut.as_deref().unwrap_or(body);
     format!(
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -8240,6 +8261,7 @@ fn serve_owned_http_request(
     writer: &mut impl Write,
     disconnected: &dyn Fn() -> bool,
 ) {
+    let writer = &mut limits::Answer(writer);
     let store = responses::store();
     let Some(req) = responses::serve(driver, tokenizer, store, allow_remote_bind, req, writer, disconnected) else {
         return;
@@ -8326,7 +8348,6 @@ fn serve_owned_http_request(
                     http_json_error("400 Bad Request", &msg)
                 }
             };
-            limits::release_large(); // a client can read slowly
             let _ = writer.write_all(resp.as_bytes());
             let _ = writer.flush();
         }
@@ -8339,7 +8360,6 @@ fn serve_owned_http_request(
                     http_json_error("400 Bad Request", &msg)
                 }
             };
-            limits::release_large(); // a client can read slowly
             let _ = writer.write_all(resp.as_bytes());
             let _ = writer.flush();
         }
@@ -12176,9 +12196,10 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             limits::release_large();
         }
         // While an answer is written, the place is free again.
-        struct Client(bool);
+        struct Client(bool, usize);
         impl Write for Client {
             fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.1 += bytes.len();
                 self.0 = std::thread::scope(|s| s.spawn(|| limits::reserve_large(33 << 20)).join().unwrap());
                 Ok(bytes.len())
             }
@@ -12187,12 +12208,18 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             }
         }
         let driver = EngineDriver::new(Arc::new(ffi::LoadedEngine::load(default_lib_path(), 4).unwrap()));
-        for (path, body) in [("tokenize", r#"{"content":"hi"}"#), ("detokenize", r#"{"tokens":[114]}"#), ("tokenize", "[")] {
+        let role = format!(r#"{{"stream":true,"max_tokens":9,"messages":[{{"role":"{}","content":"hi"}}]}}"#, "\u{1f600}\\n".repeat(200_000));
+        let input = role.replacen("messages", "input", 1);
+        let format = format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],"response_format":{{"type":"{}"}}}}"#, "x".repeat(1_000_000));
+        for (path, body) in [("tokenize", r#"{"content":"hi"}"#), ("detokenize", r#"{"tokens":[114]}"#), ("tokenize", "["),
+                             ("v1/chat/completions", &role), ("v1/messages", &role), ("v1/messages/count_tokens", &role),
+                             ("v1/responses", &input), ("v1/chat/completions", &format), ("v1/completions", "{}"), ("v1/x", "")] {
             assert!(limits::reserve_large(33 * MIB));
-            let mut client = Client(false);
+            let mut client = Client(false, 0);
             let req = format!("POST /{path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{body}", body.len());
             serve_owned_http_request(&driver, default_fallback_tokenizer(), false, req, &mut client, &|| false);
-            assert!(client.0, "/{path} {body}");
+            assert!(client.0, "/{path} {:.99}", body);
+            assert!((1..16_384).contains(&client.1), "/{path} {:.99}: {} bytes", body, client.1);
         }
         assert!(!limits::reserve_large(600 * MIB), "no RAM for two copies");
         assert!(limits::reserve_large(500 * MIB));

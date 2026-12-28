@@ -3,6 +3,7 @@
 
 use crate::vision::{VisionHostGuard, VisionHostReservation};
 use std::cell::RefCell;
+use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const MIB: usize = 1 << 20;
@@ -146,6 +147,20 @@ pub fn reserve_large(bytes: usize) -> bool {
 /// The prompt is ready, with the arguments of all tool calls, or the request ended before.
 pub fn release_large() {
     LARGE_REQUEST.with(|r| r.borrow_mut().take());
+}
+
+/// Gives the place back with the first byte of an answer, whatever it is: a client can read slowly.
+pub struct Answer<'a, W>(pub &'a mut W);
+
+impl<W: Write> Write for Answer<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        release_large();
+        self.0.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
 }
 
 /// The right to wait for a refused client that still sends. None: there are too many already.
