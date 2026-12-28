@@ -5055,6 +5055,10 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 const bool profiled_budget_multi =
                     profiled_budget_step && use_b18_multi && !any_block_verify_draft &&
                     engine->profiled_budget_cfg.applies(static_cast<int>(dec_slots.size()));
+                const bool tail_price = profiled_budget_multi && tp2_gov_step && binv_exact &&
+                    engine->tp2_dynamic_k.tail_price(live_request_count, static_cast<int>(dec_slots.size())) &&
+                    engine->spec_verify_policy == ds41::bverify::SpecVerifyPolicy::Gumbel &&
+                    !engine->profiled_budget_cfg.sweep && !edit_copy_chats_step;
                 const char* irls_env = std::getenv("DS41_MARGIN_IRLS");
                 const bool irls_opt_in = (irls_env && irls_env[0] != '\0' && std::atoi(irls_env) != 0);
                 std::vector<ds41::BlockVerifySurvivalEstimator> cg_estimators;
@@ -5217,6 +5221,19 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         engine->budget_sweep.next(static_cast<int>(dec_slots.size()), budget.rows, drafting, mean_ctx);
                     }
                     pruned_ks = std::move(budget.drafts);
+                    if (tail_price) {
+                        for (size_t i = 0; i < dec_slots.size(); ++i) {
+                            const auto& sds = dec_slots[i];
+                            const bool copy = sds.draft_source == ds41::c1::DraftSource::PLD;
+                            if (!copy && sds.neural_idx < 0) continue;
+                            pruned_ks[i] = ds41::offload_price::tail_depth(
+                                pruned_ks[i], engine->tp2_dynamic_k.p_cold_ewma(), copy, [&](int d) {
+                                    if (!copy) return cg_surv_probs[i][d - 1];
+                                    const auto& h = engine->reqs.at(sds.req_id).wide_copy_policy;
+                                    return adapt::copy_survival(d, sds.copy_match_len, h.km_survival(d), h.history_size());
+                                });
+                        }
+                    }
                 } else if (use_b18_multi) {
                     const float thr = engine->conf_sched.threshold_for(static_cast<int>(dec_slots.size()));
                     ds41::moe_tetris::BatchTetrisContext b18_tetris_ctx{};

@@ -23,6 +23,7 @@
 #include "ds41_c1_opt_tree.hpp"
 #include "ds41_c1_routing_tree.hpp"
 #include "ds41_c1_tree_cost_v2.hpp"
+#include "ds41_dspark_adapt_blk.hpp"
 #include "ds41_profiled_budget.hpp"
 #include "ds41_sampler.hpp"
 #include "ds41_spec.hpp"
@@ -1307,6 +1308,48 @@ void test_row_plan() {
     }
 }
 
+void test_tail_price() {
+    using ds41::offload_price::tail_depth;
+    const char* key = "DS41_OFFLOAD_TAIL_PRICE";
+    unsetenv("DS41_OFFLOAD_ROW_PLAN");
+    unsetenv(key);
+    CHECK(!DynamicKConfig::for_world(1).tail_price);
+    for (const char* v : {"", "0", "1x", "2", "-1", "1"}) {
+        setenv(key, v, 1);
+        for (int w = 1; w <= 4; ++w) {
+            DynamicKGovernor gov(DynamicKConfig::for_world(w));
+            for (int n = 1; n <= 8; ++n) {
+                CHECK(gov.tail_price(n, n) == (w == 1 && n == 4 && std::string(v) == "1"));
+                CHECK(!gov.tail_price(n + 1, n));
+            }
+        }
+    }
+    setenv("DS41_OFFLOAD_ROW_PLAN", "7", 1);
+    CHECK(!DynamicKConfig::for_world(1).tail_price);
+    unsetenv("DS41_OFFLOAD_ROW_PLAN");
+    unsetenv(key);
+
+    // At 8% the third row costs more than .70 of a token. A flat price keeps it.
+    const auto neural = [](int) { return 0.70f; };
+    CHECK(tail_depth(3, 0.08, false, neural) == 2);
+    CHECK(tail_depth(3, 0.04, false, neural) == 3);
+    CHECK(tail_depth(3, 0.14, false, neural) == 0);
+    CHECK(tail_depth(3, 1.0, false, [](int) { return 0.75f; }) == 3);
+    CHECK(tail_depth(0, 0.14, true, neural) == 0);
+    CHECK(tail_depth(3, 0.14, true, neural) == 1);
+    CHECK(tail_depth(3, 0.14, false, [](int d) { return d == 2 ? 0.0f : 1.0f; }) == 1);
+
+    ds41::AdaptiveWideCopyPolicy history;
+    const auto copy = [&](int d) {
+        return ds41::adapt_blk::copy_survival(d, 5, history.km_survival(d), history.history_size());
+    };
+    CHECK(tail_depth(3, 0.12, true, copy) == 1);
+    for (int i = 0; i < 8; ++i) history.observe_wide(1, 1);
+    CHECK(tail_depth(3, 0.12, true, copy) == 3); // untested suffixes are censored
+    for (int i = 0; i < 8; ++i) history.observe_wide(3, 2);
+    CHECK(tail_depth(3, 0.12, true, copy) == 2);
+}
+
 void test_engine_wiring_contracts() {
     std::printf("[Test 4] Engine source wiring checks (12_step_tp4.cuh & 14_c_api.cuh)...\n");
 
@@ -1314,6 +1357,10 @@ void test_engine_wiring_contracts() {
     const std::string e14 = read_text_file("src/engine/14_c_api.cuh");
     CHECK(!e12.empty());
     CHECK(!e14.empty());
+    const size_t tail = e12.find("pruned_ks[i] = ds41::offload_price::tail_depth(");
+    CHECK(e12.find("profiled_budget_multi && tp2_gov_step && binv_exact") < tail);
+    CHECK(e12.find("pruned_ks = std::move(budget.drafts);") < tail);
+    CHECK(tail < e12.find("if (is_tp2_probe(dec_slots[i])) pruned_ks[i]"));
 
     // Knapsack not clobbered by uniform tp2_k_dec.chosen_k
     CHECK(e12.find("bool knapsack_applied = false;") != std::string::npos);
@@ -1407,6 +1454,7 @@ int main() {
     test_k0_probe_survives_knapsack();
     test_lone_request_depth_cap();
     test_row_plan();
+    test_tail_price();
     test_engine_wiring_contracts();
 
     if (g_failures != 0) {

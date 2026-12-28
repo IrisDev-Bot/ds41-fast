@@ -67,6 +67,7 @@ struct DynamicKConfig {
     offload_price::PlannerPrices prices{};     // Everything of a step but the experts (ds41_offload_step_price.hpp)
     unsigned row_plan               = 0u;      // DS41_OFFLOAD_ROW_PLAN
     PlannerDepth c1_planner_depth   = PlannerDepth::Never; // DS41_TP2_C1_PLANNER_DEPTH, see lone_request_depth_cap()
+    bool     tail_price             = false;
 
     // Full discrete K ladder (highest to lowest) including 4 and 2 for fine Prose control
     static constexpr std::array<uint32_t, 6> kLadder = {5u, 4u, 3u, 2u, 1u, 0u};
@@ -83,6 +84,8 @@ struct DynamicKConfig {
         c.init_p_cold         = ds41::tp3_cost::offload_scale(world_size).init_p_cold;
         c.row_plan            = offload_price::row_plan_from_env(world_size);
         c.prices              = offload_price::for_world(world_size, c.row_plan);
+        const char* tail = std::getenv("DS41_OFFLOAD_TAIL_PRICE");
+        c.tail_price = world_size == 1 && c.row_plan == offload_price::kNarrowMany && tail && std::strcmp(tail, "1") == 0;
         return c;
     }
 };
@@ -510,6 +513,7 @@ public:
         return {knapsack_physics(), p_cold_ewma_, cfg_.prices.each.draft_ms(drafters, depth)};
     }
     unsigned row_plan() const noexcept { return cfg_.row_plan; }
+    bool tail_price(int live, int batch) const noexcept { return cfg_.tail_price && live == 4 && batch == 4; }
     double ver_ms_at(uint32_t verify_rows_m, uint32_t active_reqs, double p_cold_override = -1.0) const noexcept {
         const double pc = (p_cold_override >= 0.0 && std::isfinite(p_cold_override))
             ? std::clamp(p_cold_override, 0.0, 1.0)
