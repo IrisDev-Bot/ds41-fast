@@ -2599,7 +2599,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             (tp2_k_dec.max_reqs_per_pass == 0u ||
              static_cast<uint32_t>(active_decode) < tp2_k_dec.max_reqs_per_pass);
         tp2_force_k0 = (tp2_k_dec.chosen_k == 0u) && !tp2_knapsack_will_plan &&
-                       !(engine->spec_trace.on() && active_decode == 1 && engine->spec_trace.root_depth(elig_ids[0]) > 0);
+                       !(engine->spec_trace.on() && active_decode == 1 && engine->spec_trace.root_depth(engine->reqs.at(elig_ids[0]).admit_serial) > 0);
     }
     // One config for the plan, the dead-row limit and the feedback of this step.
     const ds41::c1::TreeCostV2Config step_tree_cost_v2 = engine->c1_tree_cost_v2.for_step(
@@ -2739,7 +2739,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             }
             if (engine->spec_trace.on() && M == 1) { // a step without drafts, test only
                 const auto& rq = engine->reqs.at(decode_ids[0]);
-                engine->spec_trace.begin_request(decode_ids[0], rq.prompt, rq.params.temperature, rq.params.seed);
+                engine->spec_trace.begin_request(rq.admit_serial, decode_ids[0], rq.prompt, rq.params.temperature, rq.params.seed);
                 ds41::spec_trace::Step trace{};
                 trace.req    = decode_ids[0];
                 trace.pos    = rq.next_pos;
@@ -2973,11 +2973,11 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         // DS41_SPEC_TRACE (test only): one line per step of a lone request. In root mode every step drafts
         // `trace_root` tokens and verifies none of them.
         const bool trace_step = engine->spec_trace.on() && elig_ids.size() == 1u;
-        const int trace_root = trace_step && !any_exact_bv_elig ? engine->spec_trace.root_depth(elig_ids[0]) : 0;
+        const int trace_root = trace_step && !any_exact_bv_elig ? engine->spec_trace.root_depth(engine->reqs.at(elig_ids[0]).admit_serial) : 0;
         ds41::spec_trace::Step trace{};
         if (trace_step) {
             const auto& rq = engine->reqs.at(elig_ids[0]);
-            engine->spec_trace.begin_request(elig_ids[0], rq.prompt, rq.params.temperature, rq.params.seed);
+            engine->spec_trace.begin_request(rq.admit_serial, elig_ids[0], rq.prompt, rq.params.temperature, rq.params.seed);
             trace.req   = elig_ids[0];
             trace.pos   = rq.next_pos;
             trace.p_cold = tp2_gov_step ? engine->tp2_dynamic_k.p_cold_ewma() : 0.0;

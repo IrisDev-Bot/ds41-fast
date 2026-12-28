@@ -102,21 +102,22 @@ public:
     }
     bool on() const noexcept { return f_ != nullptr; }
 
-    // Draft depth of this request in root mode, 0 in a normal trace.
-    int root_depth(uint64_t req) {
+    // Draft depth of this request in root mode, 0 in a normal trace. `serial` is the number of its admission: a client can use
+    // the number of a request again.
+    int root_depth(uint64_t serial) {
         if (!f_ || roots_.empty()) return 0;
-        note_request(req);
+        note_request(serial);
         return roots_[(seen_ - 1u) % roots_.size()];
     }
 
     template <typename Prompt>
-    void begin_request(uint64_t req, const Prompt& prompt, float temperature, uint64_t seed) {
-        if (!f_ || (header_req_ == req && header_valid_)) return;
-        note_request(req);
-        header_req_ = req;
+    void begin_request(uint64_t serial, uint64_t req, const Prompt& prompt, float temperature, uint64_t seed) {
+        if (!f_ || (header_serial_ == serial && header_valid_)) return;
+        note_request(serial);
+        header_serial_ = serial;
         header_valid_ = true;
         std::fprintf(f_, "{\"req\":%llu,\"T\":%.3f,\"seed\":%llu,\"root\":%d,\"prompt\":", static_cast<unsigned long long>(req),
-                     static_cast<double>(temperature), static_cast<unsigned long long>(seed), root_depth(req));
+                     static_cast<double>(temperature), static_cast<unsigned long long>(seed), root_depth(serial));
         list(prompt.data(), static_cast<int>(prompt.size()));
         std::fputs("}\n", f_);
         have_end_ = false;
@@ -195,8 +196,8 @@ public:
     }
 
 private:
-    void note_request(uint64_t req) noexcept {
-        if (seen_ == 0u || last_req_ != req) { last_req_ = req; ++seen_; }
+    void note_request(uint64_t serial) noexcept {
+        if (seen_ == 0u || last_serial_ != serial) { last_serial_ = serial; ++seen_; }
     }
     void end_line(const Redraw& r) {
         std::fprintf(f_, ",\"rd\":[%d,%.3f,%.3f,%d,%d]}\n", r.rows, r.ms, r.filter_ms, r.short_rows, r.pass_rows);
@@ -215,7 +216,7 @@ private:
 
     std::FILE* f_ = nullptr;
     std::vector<int> roots_;
-    uint64_t last_req_ = 0, seen_ = 0, header_req_ = 0, lines_ = 0;
+    uint64_t last_serial_ = 0, seen_ = 0, header_serial_ = 0, lines_ = 0;
     uint64_t lookups_ = 0, misses_ = 0, wait_ns_ = 0;
     bool header_valid_ = false, have_end_ = false;
     Step::Clock::time_point end_{};
