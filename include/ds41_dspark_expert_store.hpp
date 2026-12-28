@@ -11,7 +11,8 @@
 //   end      Every request has one time limit for all it does, so stop() returns soon even if the drive never answers.
 //            The memory of a read that is still on its way then stays until the process ends.
 //
-// The thread needs neither the engine's lock nor a CUDA call. Reads of the main model that the GPU waits for go first.
+// The thread needs neither the engine's lock nor a CUDA call. Its lists have a fixed size, because a refused heap request
+// in a thread ends the process. Reads of the main model that the GPU waits for go first.
 
 #include "ds41_dspark_expert_cache.hpp"
 #include "ds41_embed_nvme_cache.hpp"
@@ -353,16 +354,16 @@ private:
 
     // Slots for `n` experts of `layer`: the ones not used for the longest time, never one of the current call.
     bool pick_slots(int layer, uint32_t call, int n, int* out) const {
-        std::vector<std::pair<uint32_t, int>> age; // calls since the last use, slot
-        age.reserve(owner_.size());
+        std::array<std::pair<uint32_t, int>, kAllExperts> age; // calls since the last use, slot
+        int used = 0;
         for (int s = 0; s < slots_; ++s) {
             const int x = owner_[static_cast<size_t>(s)];
             const uint32_t last = __atomic_load_n(&page_->last_call[x / kExperts][x % kExperts], __ATOMIC_RELAXED);
             if (x / kExperts == layer && last == call) continue;
-            age.emplace_back(call - last, s);
+            age[static_cast<size_t>(used++)] = {call - last, s};
         }
-        if (static_cast<int>(age.size()) < n) return false;
-        std::partial_sort(age.begin(), age.begin() + n, age.end(),
+        if (used < n) return false;
+        std::partial_sort(age.begin(), age.begin() + n, age.begin() + used,
                           [](const auto& a, const auto& b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
         for (int i = 0; i < n; ++i) out[i] = age[static_cast<size_t>(i)].second;
         return true;
@@ -384,12 +385,11 @@ private:
             fail("request " + std::to_string(seq) + " of the GPU makes no sense");
             return false;
         }
-        std::vector<Job> jobs;
-        jobs.reserve(static_cast<size_t>(n * kParts));
-        for (int i = 0; i < n; ++i) {
-            for (int k = 0; k < kParts; ++k) jobs.push_back({want[static_cast<size_t>(i)] * kParts + k, slot[static_cast<size_t>(i)]});
+        std::array<Job, kExperts * kParts> jobs;
+        for (int i = 0; i < n * kParts; ++i) {
+            jobs[static_cast<size_t>(i)] = {want[static_cast<size_t>(i / kParts)] * kParts + i % kParts, slot[static_cast<size_t>(i / kParts)]};
         }
-        if (!read(jobs)) return false;
+        if (!read(jobs.data(), n * kParts)) return false;
 
         std::memset(page_->evict, 0, sizeof(page_->evict));
         for (int i = 0; i < n; ++i) {
@@ -412,13 +412,12 @@ private:
         return true;
     }
 
-    // Reads and checks all jobs. The next tensors are on their way while one is checked. On false a fault is set. A read
+    // Reads and checks `n` jobs. The next tensors are on their way while one is checked. On false a fault is set. A read
     // that is still on its way at the time limit is left alone, and its memory is never used again.
-    bool read(const std::vector<Job>& jobs) {
+    bool read(const Job* jobs, int n) {
         constexpr auto kPrio = ds41::tp2::NvmePriority::P1_W2_L1Engram;
         const auto     limit = Clock::now() + std::chrono::milliseconds(limit_ms_);
         const uint64_t room  = g_.part_room();
-        const int      n = static_cast<int>(jobs.size());
         int  sent = 0, done = 0;
         bool ok = true;
         const auto give_up = [&](const std::string& why) {
@@ -428,14 +427,14 @@ private:
         const auto nap = [] { std::this_thread::sleep_for(std::chrono::microseconds(10)); };
         while (done < sent || (ok && sent < n)) {
             if (Clock::now() > limit) {
-                const std::string what = name(jobs[static_cast<size_t>(done)].id);
+                const std::string what = name(jobs[done].id);
                 give_up(sent > done ? "the drive did not deliver " + what + " in time" : "other reads left no room for " + what);
                 if (sent > done) reads_lost_ = true;
                 break;
             }
             if (ok && sent < n && sent - done < ExpertReads::kSlots) {
                 if (!arbiter_ || arbiter_->try_acquire_bytes(kPrio, room)) {
-                    const Job&  j = jobs[static_cast<size_t>(sent)];
+                    const Job&  j = jobs[sent];
                     const Part& p = parts_[static_cast<size_t>(j.id)];
                     const uint64_t first = p.offset / Geometry::kPage * Geometry::kPage;
                     if (reads_->submit(sent % ExpertReads::kSlots, first, address(j.slot, j.id) - (p.offset - first),
@@ -456,7 +455,7 @@ private:
                     continue;
                 }
             }
-            const Job& j = jobs[static_cast<size_t>(done)];
+            const Job& j = jobs[done];
             const auto st = reads_->poll(done % ExpertReads::kSlots);
             if (st == ExpertReads::State::Pending) {
                 nap();

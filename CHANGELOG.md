@@ -26,6 +26,7 @@
 - **Missing barriers in GPU kernels** (found by Christopher Owen, `@christopherowen`): in the draft model, long prompts, the attention and two switches that are off by default, threads could write a value that others were still reading. No wrong answer is known from it. The results stay the same.
 - **`DS41_SPEC_VERIFY_MODE=token`, `block` and `c1_block` on one Spark:** the first request with a temperature stopped the engine (`token id -2013235812 is outside the vocabulary`), in v0.19.0 to v0.20.3. The default `gumbel` and two to four Sparks were not affected.
 - **One Spark, reading likely experts in a pause (`DS41_TP2_IDLE_LOAD`):** it began up to two seconds after the last answer instead of one.
+- **One Spark:** the thread that loads experts of the draft model no longer needs new memory for its lists. If the system had refused it, the server would have ended; nobody has seen that.
 
 **New switch, off by default**
 
