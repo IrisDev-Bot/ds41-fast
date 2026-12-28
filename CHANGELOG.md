@@ -27,6 +27,7 @@
 - **`DS41_SPEC_VERIFY_MODE=token`, `block` and `c1_block` on one Spark:** the first request with a temperature stopped the engine (`token id -2013235812 is outside the vocabulary`), in v0.19.0 to v0.20.3. The default `gumbel` and two to four Sparks were not affected. If a draft ever contains such a token again, only its request ends, with a [numerical fault](docs/running.md#numerical-faults).
 - **One Spark, reading likely experts in a pause (`DS41_TP2_IDLE_LOAD`):** it began up to two seconds after the last answer instead of one, and after an answer that needed no pass through the model it went on at once.
 - **One Spark:** the thread that loads experts of the draft model no longer needs new memory for its lists. If the system had refused it, the server would have ended; nobody has seen that.
+- **`DS41_SPEC_VERIFY_MODE=block` and `c1_block` on two to four Sparks** now need `DS41_PROPCAL_ONLINE=0`. Without it one Spark that is short of memory could make all of them wait for good, so the server does not start and says why. Two more combinations with settings that are off by default are refused, too. The default `gumbel` is not affected.
 
 ## v0.20.3 — 2026-12-28
 

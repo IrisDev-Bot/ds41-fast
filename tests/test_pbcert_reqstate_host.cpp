@@ -677,6 +677,39 @@ void test_c1_block_policy_and_telemetry() {
     CHECK(resolve_step_verify_mode(SpecVerifyPolicy::Gumbel, 1) == SpecVerifyMode::Gumbel,
           "gumbel @ B=1 must resolve to Gumbel");
 
+    // Settings that the start refuses. The default check is never refused, nor token with the defaults of the rest.
+    using P = SpecVerifyPolicy;
+    for (const int w : {1, 2, 3, 4}) {
+        VerifySettings s;
+        s.world_size = w;
+        CHECK(!refused_verify_settings(P::Gumbel, s) && !refused_verify_settings(P::Token, s), "gumbel and token start");
+        for (const P p : {P::Block, P::C1Block}) {
+            VerifySettings b = s;
+            const char* why = refused_verify_settings(p, b);
+            CHECK((why != nullptr) == (w > 1) && (!why || std::strstr(why, "DS41_PROPCAL_ONLINE=0")), "block on several Sparks, and how it starts");
+            b.propcal_online = false;
+            CHECK(!refused_verify_settings(p, b), "block without the online part");
+            b = s;
+            b.propcal_5x4 = false;
+            CHECK(!refused_verify_settings(p, b), "block without the calibration");
+        }
+        s.propcal_online = false;
+        for (const P p : {P::Gumbel, P::Token, P::Block, P::C1Block}) {
+            VerifySettings c = s;
+            c.calibrate = true;
+            CHECK(!refused_verify_settings(p, c), "the scales are not used with the 5x4 calibration");
+            c.propcal_5x4 = false;
+            CHECK((refused_verify_settings(p, c) != nullptr) == (p != P::Gumbel), "probabilities of an earlier step");
+            c.qmix_all_depths = false;
+            CHECK(!refused_verify_settings(p, c), "nothing of an earlier step is read");
+            c = s;
+            c.copy_draft_chats = 1;
+            CHECK((refused_verify_settings(p, c) != nullptr) == (p == P::Token || p == P::Block), "copies by the number of chats");
+            c.batch_invariant = false;
+            CHECK(!refused_verify_settings(p, c), "no promise about other chats");
+        }
+    }
+
     CHECK(std::strcmp(ds41::pb_cert::pb_cert_skip_reason_name(
               static_cast<uint32_t>(ds41::pb_cert::PbCertSkipReason::None)), "none") == 0,
           "PbCertSkipReason::None name");

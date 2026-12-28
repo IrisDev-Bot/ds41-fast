@@ -232,6 +232,13 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             tp_policy.c1_t1 && eng->tree_policy.prose);
         eng->stoch_sam_cfg = ds41::stoch_sam::StochasticSamConfig::from_env();
         eng->propcal_p19c_cfg = ds41::propcal_p19c::PropCalP19cConfig::from_env();
+        if (const char* why = ds41::bverify::refused_verify_settings(ds41::bverify::parse_spec_verify_policy_env(),
+                {static_cast<int>(cfg->world_size), eng->batch_invariant_exact, eng->propcal_p19c_cfg.enabled_5x4,
+                 eng->propcal_p19c_cfg.online_enabled, eng->propcal_p19c_cfg.qmix_all_depths, eng->prop_cal_cfg.enable_online,
+                 eng->copy_draft_max_chats})) {
+            std::fprintf(stderr, "[ds41_engine] rank=%u FATAL: %s\n", cfg->rank, why);
+            return DS41_ERR_INVALID_ARG;
+        }
         eng->oco_gumbel_cfg = ds41::p25b::OcoGumbelConfig::from_env();
         eng->sam_soft_prior_cfg = ds41::p25b::SamSoftPriorConfig::from_env();
         eng->hfd_think_guard_cfg = ds41::p25b::HfdThinkGuardConfig::from_env();

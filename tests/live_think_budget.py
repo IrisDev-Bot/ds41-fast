@@ -4,7 +4,7 @@
 The thinking up to the budget must be the same text as without one, alone and with several chats at once, at temperature 0 and 1.
 Then chats without a budget next to one with it, a tool call behind the budget, and the speed of a lone chat that never reaches
 its budget. Run it on an idle server with one, two and four Sparks, each time once for every DS41_SPEC_VERIFY_MODE (gumbel, token,
-block, c1_block). With c1_block pass 1 as chats at once: the text of a seed depends on their number there.
+block, c1_block; the last two need DS41_PROPCAL_ONLINE=0 on several Sparks). With c1_block pass 1 as chats at once: the text of a seed depends on their number there.
 """
 import json
 import sys
