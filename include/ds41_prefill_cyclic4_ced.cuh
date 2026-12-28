@@ -12,7 +12,9 @@
 // ============================================================================
 
 #include "ds41_config.h"
+#include "ds41_force_prefill_fast.hpp"
 #include "ds41_prefill_superbatch.cuh"
+#include "ds41_prefix_resume.hpp"
 #include "ds41_tp_layout.hpp"
 
 #include <algorithm>
@@ -96,6 +98,22 @@ inline constexpr int ced_compute_tail(int layer_id) noexcept {
     if (layer_id < 20 || layer_id >= ds41::kNumLayers) return 0;
     if (layer_id == ds41::kNumLayers - 1) return 1;
     return ced_win_tail(layer_id + 1);
+}
+
+// DS41_SHORT_PREFILL (four ranks, default 0): the chunk that ends one text prompt.
+//   1  256 to 639 rows are split over the ranks, as chunks from kSpMinRows rows on are. Unlike bit 16 of
+//      DS41_FORCE_PREFILL_FAST it leaves chunks with images and the reads of the Engram store as they are.
+// No bit changes the output. The ranks agree on the mask in prewarm_prefill_cluster_agreed().
+enum ShortPrefill { kSplit256 = 1 };
+
+inline int short_mask(int world) noexcept {
+    const char* v = std::getenv("DS41_SHORT_PREFILL");
+    if (world != ds41::kWorldSize || !v || *v != '1' || v[1]) return 0;
+    return kSplit256;
+}
+
+inline constexpr int short_pass(int mask, int m, bool text, bool final, bool single) noexcept {
+    return text && final && single && m >= force_prefill_fast::kSp256MinRows && m < prefix_resume::kSpMinRows ? mask : 0;
 }
 
 // Per-(src, dst) metadata for a single 1-shot Block-SP -> Cyclic-4 SP All-to-All transition.

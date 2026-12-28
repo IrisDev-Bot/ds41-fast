@@ -2366,6 +2366,12 @@ MINV_OBJS := $(BUILD)/ds41_tp4_runtime.o $(BUILD)/ds41_page_kinds.o $(BUILD)/pac
 $(BUILD)/test_prefill_m_invariance_gpu: tests/test_prefill_m_invariance_gpu.cu tests/test_ced_tail_gpu.cu tests/prefill_mock_agreement.hpp $(MINV_OBJS) $(LIB_CUDA_HDRS) | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) -DDS41_TEST_HOOKS=1 -Itests $< $(MINV_OBJS) -lcuda -lpthread -ldl -o $@
 
+.PHONY: test-short-prefill-gpu
+test-short-prefill-gpu: $(BUILD)/test_prefill_m_invariance_gpu
+	DS41_SHORT_PREFILL=1 ./$< micro:16384,16640,16897,17296,17805,18444,19211
+	DS41_FORCE_PREFILL_FAST=15 DS41_SP_MIN_M=640 ./$< short:255,256,383,400,509,510,639,640,641,768,769,1000,1017,1018,2000,2400,2560,2561 short:16384,256,400,640,767,1000,2000
+	MINV_GLP=1 DS41_FORCE_PREFILL_FAST=15 DS41_SP_MIN_M=640 ./$< short:257,639,642,1025,2033,2034
+
 test-prefill-m-invariance-gpu: $(BUILD)/test_prefill_m_invariance_gpu
 	DS41_PF_SCRATCH=0 ./$< $(MINV_ARGS)
 	DS41_PF_SCRATCH=1 ./$< $(MINV_ARGS)

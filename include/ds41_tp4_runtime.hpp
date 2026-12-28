@@ -5742,6 +5742,9 @@ private:
     // True inside such a forward and inside a BINV=1 prefill chunk of up to 2,048 rows
     // (forward_tokens: `class_chunk`).
     bool                           force_prefill_class_active_  = false;
+    int                            short_prefill_mask_          = 0;
+    int                            short_prefill_               = 0;
+    int                            short_prefill_said_          = 0;
     uint32_t* d_vis_chunk_rows_ = nullptr;
     uint32_t* d_vis_embed_idx_  = nullptr;
     uint8_t*  d_vis_row_mask_   = nullptr;

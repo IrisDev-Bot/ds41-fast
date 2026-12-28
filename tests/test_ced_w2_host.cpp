@@ -66,6 +66,27 @@ void policy() {
     assert(!can_fuse(true, false, 576, 16, 1) && !can_fuse(true, false, 576, 0, 2));
 }
 
+void short_chunks() {
+    using namespace cyclic4_ced;
+    const char* name = "DS41_SHORT_PREFILL";
+    unsetenv(name);
+    assert(!short_mask(4));
+    for (const char* v : {"", "0", "01", "2", "1x", "-1"}) {
+        setenv(name, v, 1);
+        assert(!short_mask(4));
+    }
+    setenv(name, "1", 1);
+    assert(!short_mask(1) && !short_mask(2) && !short_mask(3) && short_mask(4) == 1);
+    unsetenv(name);
+    for (int m = 1; m <= 2561; ++m) {
+        assert(short_pass(1, m, true, true, true) == (m >= 256 && m < 640));
+        assert(!short_pass(0, m, true, true, true));
+        assert(!short_pass(1, m, false, true, true));
+        assert(!short_pass(1, m, true, false, true));
+        assert(!short_pass(1, m, true, true, false));
+    }
+}
+
 void mode1() {
     unsetenv("DS41_PP_M1_P24B");
     assert(!env_m1_p24b());
@@ -162,6 +183,7 @@ void schedule(int m) {
 } // namespace
 
 int main() {
+    short_chunks();
     policy();
     mode1();
     coverage();

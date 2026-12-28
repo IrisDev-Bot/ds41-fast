@@ -299,22 +299,23 @@ struct Rig {
             if (std::getenv("MINV_GLP")) CHECK_TRUE(rts[r].set_glp(random_glp(), &err), err.c_str());
         }
         trace("prewarm_and_paired_init");
-        {
-            std::array<std::thread, 4> wth;
-            for (int r = 0; r < 4; ++r) {
-                wth[r] = std::thread([&, r]() {
-                    std::string perr;
-                    CHECK_TRUE(rts[r].prewarm_prefill_cluster_agreed(&perr), perr.c_str());
-                    if (ds41::paired_32k::env_paired_32k_enabled()) {
-                        CHECK_TRUE(rts[r].init_paired_32k_cluster_agreed(&perr), perr.c_str());
-                    }
-                });
-            }
-            for (auto& t : wth) t.join();
-        }
+        prewarm(true);
         trace("rig_ready");
     }
 
+    void prewarm(bool paired = false) {
+        std::array<std::thread, 4> wth;
+        for (int r = 0; r < 4; ++r) {
+            wth[r] = std::thread([&, r]() {
+                std::string perr;
+                CHECK_TRUE(rts[r].prewarm_prefill_cluster_agreed(&perr), perr.c_str());
+                if (paired && ds41::paired_32k::env_paired_32k_enabled()) {
+                    CHECK_TRUE(rts[r].init_paired_32k_cluster_agreed(&perr), perr.c_str());
+                }
+            });
+        }
+        for (auto& t : wth) t.join();
+    }
 
     void synthetic_ranges() {
         auto* w = static_cast<uint8_t*>(arena.alloc(size_t(kEngOut) * kEngRow));
@@ -1135,6 +1136,68 @@ std::string prompt_diffs(const PromptState& a, const PromptState& b, int len) {
     return d;
 }
 
+// short:rows,... or short:16384,rows,... to replay each size from the same checkpoint.
+int compare_short(Rig& rig, const std::vector<int>& lens) {
+    const char* name = "DS41_SHORT_PREFILL";
+    const char* old = std::getenv(name);
+    const std::string saved = old ? old : "";
+    setenv(name, "0", 1);
+    rig.prewarm();
+    rig.engram_quarters = true;
+    TurnBase base;
+    std::string log;
+    CHECK_TRUE(!lens.empty(), "short: missing row count");
+    if (lens.front() == 16384)
+        run_turns(rig, {16384}, &log, false, nullptr, nullptr, true, nullptr, &base);
+    CHECK_TRUE(lens.size() > size_t(base.at != 0), "short: missing row count");
+    for (size_t i = base.at != 0; i < lens.size(); ++i) {
+        const int m = lens[i], end = base.at + m;
+        CHECK_TRUE(m >= 255 && m <= 2561, "short: row count");
+        PromptState ref;
+        for (int mask : {0, 1}) {
+            if (mask && m >= 640) continue;
+            setenv(name, std::to_string(mask).c_str(), 1);
+            rig.prewarm();
+            TurnBase after;
+            PromptState cur;
+            cur.es = run_turns(rig, {end}, &log, false, nullptr, nullptr, base.at && m <= 1024,
+                               base.at ? &base : nullptr, &after);
+            cur.snap = std::move(after.snap);
+            const bool split = m >= 640 || ((mask & 1) && m >= 256);
+            for (const auto& d : cur.es.chunk_diags.back()) {
+                CHECK_TRUE(d.pp_mode == 0 && d.ma == m && (d.sp_layers > 0) == split, "short: split");
+            }
+            if (!mask) { ref = std::move(cur); continue; }
+            const auto diff = prompt_diffs(ref, cur, end);
+            std::printf("short %d+%d mask=%d %s\n", base.at, m, mask,
+                        diff.empty() ? "SAME" : diff.c_str());
+            CHECK_TRUE(diff.empty(), "short: state differs from stock");
+            reinterpret_cast<uint8_t*>(cur.es.last_logits[3].data())[0] ^= 1;
+            CHECK_TRUE(!prompt_diffs(ref, cur, end).empty(), "short: missed a one-bit fault");
+        }
+    }
+    if (!base.at) {
+        auto vision = [&](const char* mask) {
+            setenv(name, mask, 1);
+            rig.prewarm();
+            for (auto& rt : rig.rts) { rt.set_vision_enabled(true); rt.set_next_vision_class(true); }
+            auto v = run_prompts(rig, {{400, 0}});
+            for (auto& rt : rig.rts) {
+                CHECK_TRUE(!rt.last_prefill_diag().sp_layers, "short: split a vision prompt");
+                rt.set_vision_enabled(false);
+            }
+            return std::move(v[0]);
+        };
+        const auto ref = vision("0");
+        CHECK_TRUE(prompt_diffs(ref, vision("1"), 400).empty(), "short: vision class changed");
+    }
+    if (old) setenv(name, saved.c_str(), 1);
+    else unsetenv(name);
+    rig.prewarm();
+    rig.engram_quarters = false;
+    return 0;
+}
+
 int compare_multi(Rig& rig, const std::vector<int>& lens) {
     static std::map<Prompt, PromptState> solos;
     std::vector<Prompt> prompts;
@@ -1424,6 +1487,9 @@ int main(int argc, char** argv) {
         } else if (mode == "sp") {
             if (!rig_ptr) rig_ptr = std::make_unique<Rig>(static_cast<int>(max_kv_tokens));
             bad += compare_sp(*rig_ptr, ends);
+        } else if (mode == "short") {
+            if (!rig_ptr) rig_ptr = std::make_unique<Rig>(static_cast<int>(max_kv_tokens));
+            bad += compare_short(*rig_ptr, ends);
         } else if (mode == "fast") {
             if (!rig_ptr) rig_ptr = std::make_unique<Rig>(static_cast<int>(max_kv_tokens));
             bad += compare_fast(*rig_ptr, ends);

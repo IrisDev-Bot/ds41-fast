@@ -3777,6 +3777,7 @@ void Ds41Tp4Runtime::destroy_nvme_offload(bool preserve_gpu_bufs) noexcept {
 
 bool Ds41Tp4Runtime::prewarm_prefill_cluster_agreed(std::string* error) {
     Ds41Tp4Runtime& rt = *this;
+    short_prefill_mask_ = 0;
     if (!rt.is_initialized() || !rt.weights_) return false;
     if (!rt.tp_policy_.sp_prefill) return true;
     const int W = rt.weights_->world_size();
@@ -3799,6 +3800,9 @@ bool Ds41Tp4Runtime::prewarm_prefill_cluster_agreed(std::string* error) {
     using Plan = std::array<uint8_t, prefill_cqsp64::kDecCqsp64EndLayer + 1>;
     Plan plan{};
     plan.back() = enc | (dec << 1) | (phys << 2) | (sp << 3) | (all_chunks << 4);
+    // The high bits offer the parts of DS41_SHORT_PREFILL. Only parts that every rank offers are used.
+    int mask = sp ? cyclic4_ced::short_mask(W) : 0;
+    plan.back() |= mask << 5;
     for (int l = 0; l < prefill_cqsp64::kDecCqsp64EndLayer; ++l) {
         const auto& lw = rt.weights_->layer(l);
         if (rt.enc_cqsp64_layers_[l].ready) plan[l] = 1;
@@ -3809,7 +3813,10 @@ bool Ds41Tp4Runtime::prewarm_prefill_cluster_agreed(std::string* error) {
     if (!rt.comm_.allgather_host_small ||
         !rt.comm_.allgather_host_small(plan.data(), peers, sizeof(plan), rt.comm_seq_++))
         return fail("CQSP-64 startup agreement failed");
+    plan.back() &= 31;
     for (int r = 0; r < W; ++r) {
+        mask &= peers[r].back() >> 5;
+        peers[r].back() &= 31;
         if (peers[r] != plan) return fail("CQSP-64 startup plans differ across ranks");
     }
     if (!sp) return true;
@@ -3852,6 +3859,10 @@ bool Ds41Tp4Runtime::prewarm_prefill_cluster_agreed(std::string* error) {
     const bool healthy = !rt.comm_.check_fault || rt.comm_.check_fault();
     if (!rt.cluster_all_ranks_ok(synced && healthy, 1ULL))
         return fail("CQSP-64 startup stream or transport fault");
+    short_prefill_mask_ = mask;
+    if (const char* v = std::getenv("DS41_SHORT_PREFILL"); v && *v && weights_->rank() == 0) {
+        std::fprintf(stderr, "[ds41_tp4] DS41_SHORT_PREFILL=%s: parts in use %d (1 split from %d rows)\n", v, mask, force_prefill_fast::kSp256MinRows);
+    }
     return true;
 }
 

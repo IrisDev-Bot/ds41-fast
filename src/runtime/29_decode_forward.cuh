@@ -2012,7 +2012,16 @@ bool Ds41Tp4Runtime::forward_tokens(
     }();
     // Under BINV=1, chunks too small for SP run the same prefill kernels on every rank
     // (force_prefill_class), so one prompt (M=60) and a batch (M=420 or M=1,800) get equal bits.
-    const int sp_min_m = ds41::prefix_resume::sp_min_rows_from_env(env_batch_invariant_exact() > 0, sp_ranks());
+    namespace c4 = ds41::cyclic4_ced;
+    // DS41_SHORT_PREFILL: every term is the same on all ranks.
+    const int short_mask = short_prefill_mask_ ? c4::short_pass(
+        short_prefill_mask_, M, binv_prefill && !vis_chunk_active_ && !d_init_streams4,
+        ced_active && ced_exact_trim && positions[M - 1] + 1 == static_cast<int>(prompt_total_len),
+        !from_l20 && !share_part_ && !prefill_slice_cuts_ && !kv_pool_.has_active_fork()) : 0;
+    // Below this limit the Engram store gives every rank all rows, also to a chunk that is split.
+    const int store_min = ds41::prefix_resume::sp_min_rows_from_env(env_batch_invariant_exact() > 0, sp_ranks());
+    const int sp_min_m = (short_mask & c4::kSplit256) && store_min == ds41::prefix_resume::kSpMinRows
+                             ? ds41::force_prefill_fast::kSp256MinRows : store_min;
     // Three ranks take the cyclic tail only where their block tail runs the same attention: split up to L35, with
     // the forced prefill kernels, and without a fork, whose rows cannot use CQSP-64 there. Every other chunk
     // keeps the block tail, so the switch changes no bit.
@@ -2415,6 +2424,12 @@ bool Ds41Tp4Runtime::forward_tokens(
         }
     }
     last_prefill_diag_.reset();
+    struct ShortScope {
+        int& mask;
+        int saved;
+        ~ShortScope() { mask = saved; }
+    } short_scope{short_prefill_, short_prefill_};
+    short_prefill_ = sp_active && !pp_will_run ? short_mask : 0;
     PrefillCublasLtCountScope cublaslt_count_scope(last_prefill_diag_.cublaslt_gemms);
     if (!pp_will_run) {
         last_prefill_diag_.pp_mode  = 0;
@@ -2482,7 +2497,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                 weights_->has_layer(ds41::kEngramLayers[1]) &&
                 weights_->layer(ds41::kEngramLayers[1]).engram.valid();
             const bool allow_bg_roce =
-                sp_active && !enc_cqsp64_needs_lazy_gather_ && (l1_needed || l14_needed);
+                sp_active && M >= store_min && !enc_cqsp64_needs_lazy_gather_ && (l1_needed || l14_needed);
             engram_.arm_async_prefill_roce(allow_bg_roce, l1_needed, l14_needed);
         }
     }
@@ -3862,6 +3877,14 @@ bool Ds41Tp4Runtime::forward_tokens(
     // Also when the layers ended early: a read ahead that failed fails this forward. A shared pass ends its reads itself,
     // the other prompts still use them.
     if (share_part_ == nullptr && !finish_tp2_prefill_reads(err_out)) return false;
+    // Each combination of parts says once on rank 0 what its chunk did, every chunk with DS41_PP_PROFILE=2.
+    const bool short_first = short_prefill_ && weights_->rank() == 0 && !(short_prefill_said_ >> short_prefill_ & 1);
+    if (short_first) short_prefill_said_ |= 1 << short_prefill_;
+    if (short_first || (short_prefill_ && ds41::pp_prof::env_pp_profile_level() >= 2)) {
+        const auto& d = last_prefill_diag_;
+        std::fprintf(stderr, "[ds41_pp_xray] rank=%d M=%d short=%d sp=%d cyclic=%d\n",
+                     weights_->rank(), M, short_prefill_, d.sp_layers, d.c4_layers);
+    }
 
     const int final_off = ced_view.cur_off;
     const int final_M   = ced_stopped_early ? 0 : (M - final_off);
