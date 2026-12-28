@@ -101,13 +101,6 @@ inline int border_of(const LayerBytes& wanted, size_t kind1, size_t kind2) noexc
     return l;
 }
 
-// Is that enough to sort? At most 2 % of the `places` may be left without a page of a known kind. How many other pages are
-// unclear does not matter: they are used last and go back. On some machines 5 % are.
-inline bool enough_known(size_t pages, size_t unclear, size_t places) noexcept {
-    const size_t known = pages - unclear;
-    return places <= known || (places - known) * 50u <= places;
-}
-
 // Sorted pages and who gets them: the layers below `border` kind 1, the others kind 2, the draft model what has more left.
 struct Piles {
     std::array<std::vector<uint32_t>, 3> page; // numbers of the pages, by kind, 0: unclear
@@ -121,6 +114,20 @@ struct Piles {
         size_t need[3] = {};
         for (int l = 0; l < kLayers; ++l) need[kind_for(l)] += wanted[static_cast<size_t>(l)];
         draft = page[1].size() * kPageBytes + need[2] >= page[2].size() * kPageBytes + need[1] ? 1u : 2u;
+    }
+    // How many places get no page of their kind.
+    size_t missing(const LayerBytes& wanted) const noexcept {
+        size_t need[3] = {}, out = 0u;
+        for (int l = 0; l <= kDraft; ++l) need[kind_for(l)] += wanted[static_cast<size_t>(l)];
+        for (const size_t k : {size_t{1}, size_t{2}}) out += pages_for(need[k]) - std::min(pages_for(need[k]), page[k].size());
+        return out;
+    }
+    // Is that worth sorting? Yes if at most 2 % of the pages are unclear, or if at most 2 % of the places get no page of their
+    // kind. Some machines leave 5 % unclear, but have far more pages than places.
+    bool enough(const LayerBytes& wanted) const noexcept {
+        size_t places = 0u;
+        for (const size_t bytes : wanted) places += bytes;
+        return page[0].size() * 50u <= page[0].size() + page[1].size() + page[2].size() || missing(wanted) * 50u <= pages_for(places);
     }
     size_t kind_for(int layer) const noexcept { return layer == kDraft ? draft : layer < border ? 1u : 2u; }
     // A page of the kind of this layer, else an unclear one, else the other kind. False: none is left.

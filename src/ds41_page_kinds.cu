@@ -161,9 +161,8 @@ size_t room(size_t later, uint64_t keep_free_mib) {
     return free_mib <= taken ? 0u : static_cast<size_t>(((free_mib - taken) << 20) / (kPageBytes + kHandleBytes));
 }
 
-// Takes n pages with a handle each and finds their kinds. `places`: how many of them get used. `later`: pages that the caller
-// takes afterwards.
-std::vector<uint8_t> sorted_pages(Pages& mem, size_t n, size_t places, size_t later, uint64_t keep_free_mib, page_sort::Report& r) {
+// Takes n pages with a handle each and finds their kinds. `later`: pages that the caller takes afterwards.
+std::vector<uint8_t> sorted_pages(Pages& mem, size_t n, size_t later, uint64_t keep_free_mib, page_sort::Report& r) {
     need(n >= static_cast<size_t>(page_sort::kMinPages), "too few pages to sort", true);
     for (size_t i = 0; i < n; ++i) {
         if (i % 256u == 0u) room_for(n - i + later, n - i, keep_free_mib);
@@ -177,7 +176,6 @@ std::vector<uint8_t> sorted_pages(Pages& mem, size_t n, size_t places, size_t la
     if (r.broken) mem.abandon(); // the GPU may still read
     need(mem.unmap(), "no way back");
     need(ok, r.why && *r.why ? r.why : "two kinds could not be shown", !r.call_failed);
-    need(enough_known(n, static_cast<size_t>(r.pages[0]), places), "too few pages of a known kind", true);
     return kind;
 }
 
@@ -232,8 +230,9 @@ void build(Pages& slab, const std::vector<int>& layer, const LayerBytes& later, 
     s.stock.reset();
     auto pool = std::make_unique<Pages>(on_this_gpu());
     page_sort::Report          r;
-    const std::vector<uint8_t> kind = sorted_pages(*pool, n, std::min(n, least + blocks), rest, keep_free_mib, r);
+    const std::vector<uint8_t> kind = sorted_pages(*pool, n, rest, keep_free_mib, r);
     Piles                      piles(kind, wanted);
+    need(piles.enough(wanted), "too few pages of a known kind", true);
 
     std::vector<size_t>               at;
     std::array<unsigned, kLayers + 1> seen{};
@@ -249,10 +248,13 @@ void build(Pages& slab, const std::vector<int>& layer, const LayerBytes& later, 
     const size_t          other = take_blocks(slab, layer, *pool, piles, keep_free_mib, at);
     std::array<size_t, 3> keep{};
     for (int l = 0; l < kLayers; ++l) keep[piles.kind_for(l)] += later[static_cast<size_t>(l)];
-    size_t stock = 0u;
+    size_t stock = 0u, stay[3] = {};
+    for (size_t k = 1; k < 3u; ++k) {
+        stay[k] = keep[k] == 0u ? 0u : pages_for(keep[k]) + 8u; // a page on the border of two blobs may be of either
+        stay[0] += stay[k] - std::min(stay[k], piles.page[k].size()); // rather an unclear page than one of the other kind
+    }
     for (size_t k = 0; k < 3u; ++k) {
-        const size_t stay = keep[k] == 0u ? 0u : pages_for(keep[k]) + 8u; // a page on the border of two blobs may be of either
-        for (; piles.page[k].size() > stay; piles.page[k].pop_back()) need(pool->give_back(piles.page[k].back()), "no way back");
+        for (; piles.page[k].size() > stay[k]; piles.page[k].pop_back()) need(pool->give_back(piles.page[k].back()), "no way back");
         stock += piles.page[k].size();
     }
     if (blocks == 0u) take_cold(slab, layer, keep_free_mib, at);
