@@ -2574,8 +2574,8 @@ bool Ds41Tp4Runtime::resolve_tp2_compact_slots(bool is_mode_a, bool& out_compact
     };
     const bool auto_cap = tp2_stage_a::is_tp2_avg_cap_auto(std::getenv("DS41_TP2_AVG_CAP"));
     namespace wl = ds41::tp2_wave_lm;
-    const uint64_t early = tp_policy_.early_w13 && is_mode_a && wl::env_prefill_stream() &&
-        wl::env_tp2_prefill_eid_wave() && tp2_stage_a::resolve_tp2_prefill_bank_slots(std::getenv("DS41_TP2_PREFILL_BANK_SLOTS")) >= 2u
+    // Whether the banks are large enough for a stream is known later. Without one nothing starts early.
+    const uint64_t early = tp_policy_.short_last_chunk && is_mode_a && wl::env_prefill_stream() && wl::env_tp2_prefill_eid_wave()
         ? wl::early_w13_vote(std::getenv("DS41_PREFILL_EARLY_W13"))
         : 0ULL;
     const uint64_t own_vote = early | ds41::tp2_ws::slot_vote(
@@ -3131,7 +3131,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     tp2_promo_in_wait_ = 0; // no setting turns the held copies on: this version of them can lose a copy
     tp2_engram_in_wait_ = ds41::early_work::engram_in_wait_level(weights_->world_size(), ds41::early_work::mask(),
                                                                  std::getenv("DS41_TP2_ENGRAM_IN_WAIT"));
-    if (!alloc_dev_z(&d_tp2_work_ctrs_,     16u * sizeof(uint32_t), "d_tp2_work_ctrs") ||
+    if (!alloc_dev_z(&d_tp2_work_ctrs_,     12u * sizeof(uint32_t), "d_tp2_work_ctrs") ||
         !alloc_dev_z(&d_tp2_combine_,       sizeof(ds41::tp2_split_moe::Tp2CombineState), "d_tp2_combine") ||
         (strip_ctr_bytes != 0ULL && !alloc_dev_z(&d_tp2_strip_ctrs_, strip_ctr_bytes, "d_tp2_strip_ctrs")) ||
         !alloc_dev_z(&d_tp2_req_seq_,       sizeof(uint64_t), "d_tp2_req_seq") ||
@@ -3449,9 +3449,8 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         }
     }
 
-    // It changes only when guesses are read, so the nodes need no agreement.
     tp2_few_guesses_chunk_ = false;
-    tp2_few_guesses_rows_ = !prefill_stream ? 0 : static_cast<int>(
+    tp2_few_guesses_rows_ = !prefill_stream || !tp_policy_.short_last_chunk ? 0 : static_cast<int>(
         tp2_stage_a::resolve_clamped_u32_env(std::getenv("DS41_PREFILL_FEW_GUESSES"), 0u, 0u, 16384u));
     if (tp2_few_guesses_rows_ > 0) {
         std::fprintf(stderr, "[ds41_tp2] rank=%d DS41_PREFILL_FEW_GUESSES=%d\n", weights_->rank(), tp2_few_guesses_rows_);
@@ -3462,10 +3461,9 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     tp2_prefill_seed_max_ = (is_mode_a && ds41::tp2_wave_lm::env_tp2_prefill_eid_wave())
         ? ds41::tp2_wave_lm::parse_tp2_prefill_seed_env(std::getenv("DS41_TP2_PREFILL_SEED"), weights_->world_size())
         : 0u;
-    // It changes only when the copies run, so the nodes need no agreement.
     tp2_seed_beside_chunk_ = false;
-    tp2_seed_beside_rows_ = !prefill_stream || !tp2_promo_late_ || tp2_prefill_seed_max_ == 0u ? 0 : static_cast<int>(
-        tp2_stage_a::resolve_clamped_u32_env(std::getenv("DS41_PREFILL_SEED_BESIDE"), 0u, 0u, 16384u));
+    tp2_seed_beside_rows_ = !prefill_stream || !tp_policy_.short_last_chunk || !tp2_promo_late_ || tp2_prefill_seed_max_ == 0u
+        ? 0 : static_cast<int>(tp2_stage_a::resolve_clamped_u32_env(std::getenv("DS41_PREFILL_SEED_BESIDE"), 0u, 0u, 16384u));
     if (tp2_seed_beside_rows_ > 0) {
         std::fprintf(stderr, "[ds41_tp2] rank=%d DS41_PREFILL_SEED_BESIDE=%d\n", weights_->rank(), tp2_seed_beside_rows_);
     }
@@ -3476,6 +3474,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     tp2_prefill_seed_tag_ = ds41::tp2_wave_lm::prefill_seed_startup_tag(
         tp2_prefill_seed_max_, tp2_prefill_bank_slots_,
         !prefill_stream && ds41::tp2_wave_lm::env_tp2_prefill_bank0_prestream()); // as in tp2_bulk_cold()
+    tp2_prefill_seed_tag_ = ds41::tp2_wave_lm::short_last_chunk_startup_tag(tp2_prefill_seed_tag_, tp2_few_guesses_rows_, tp2_seed_beside_rows_);
 
     // Initialize double-buffered PrefillColdBankController (never mutates decode cache LRU)
     ds41::tp2::PrefillBankConfig pf_cfg{};

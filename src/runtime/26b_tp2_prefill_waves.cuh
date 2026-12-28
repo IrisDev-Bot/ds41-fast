@@ -738,11 +738,15 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
     namespace wl = ds41::tp2_wave_lm;
     struct DrainOnFailure {
         Ds41Tp4Runtime* rt;
-        bool early = false;
+        bool early = false, copies = false;
         ~DrainOnFailure() {
             if (!rt) return;
-            // Its event may be missing.
+            // Their events may be missing.
             if (early && cudaStreamSynchronize(rt->stream_) != cudaSuccess) rt->mark_teardown_quarantined();
+            if (copies) {
+                if (cudaStreamSynchronize(rt->s_promo_) == cudaSuccess) (void)rt->tp2_pf_stream_.drain(/*copies_over=*/true);
+                else rt->mark_teardown_quarantined();
+            }
             (void)rt->drain_tp2_pf_prestream();
         }
     } drain_on_failure{this};
@@ -985,14 +989,15 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
         }
         if (seeds_beside) {
             // The copies read slots that are held until the event below, and they replace experts that no wave reads any
-            // more. join_tp2_promo() comes before the next experts and at the end of the pass.
+            // more. join_tp2_promo() comes before the next experts and at the end of the pass. The first counter belongs to
+            // layers without waves, which start behind that join.
             const uint64_t id = tp2_pf_stream_.next_id();
             if (!check_cuda(cudaEventRecord(tp2_promo_ev_[0], stream_), "tp2 seed fork record", err_out) ||
                 !check_cuda(cudaStreamWaitEvent(s_promo_, tp2_promo_ev_[0], 0), "tp2 seed fork wait", err_out)) return false;
-            tp2_promo_open_ = true;
+            tp2_promo_open_ = drain_on_failure.copies = true;
             for (; seeded < seeds.size(); ++seeded) {
                 const auto& seed = seeds[seeded];
-                if (!tp2_admit_seed(seed, cold_slot(0, seed.expert_id), d_tp2_work_ctrs_ + 12, s_promo_, err_out)) return false;
+                if (!tp2_admit_seed(seed, cold_slot(0, seed.expert_id), d_tp2_work_ctrs_, s_promo_, err_out)) return false;
                 tp2_pf_stream_.release_hold(layer, seed.expert_id);
             }
             if (!tp2_pf_stream_.launched(id, 0u, 0u, {}, [&] {

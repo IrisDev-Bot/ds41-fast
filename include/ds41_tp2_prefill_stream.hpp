@@ -37,7 +37,7 @@ namespace ds41::tp2 {
 inline constexpr uint32_t kStreamChunkBytes  = 3u * 1024u * 1024u;  // one request to the drive
 inline constexpr uint32_t kStreamWindowBytes = 48u * 1024u * 1024u; // on the drive at a time: 4 ms
 static_assert(kStreamWindowBytes / kStreamChunkBytes <= kReadAheadLane);
-// begin_layer(..., few_guesses): no guess goes out behind this many requests once the last wave of the layer has started.
+// begin_layer(..., few_guesses): no guess goes out behind this many requests.
 inline constexpr uint32_t kFewGuessRequests = 3u;
 
 // How many experts the next wave takes: at most `full`, so that slots come back one part after the other, and at least
@@ -139,12 +139,11 @@ public:
     uint32_t slot_count() const noexcept { return static_cast<uint32_t>(slots_.size()); }
 
     // The routing of `layer` is known: `needed` are its cold experts in ascending order. Guesses that were wrong lose
-    // their slots. `few_guesses`: after the last wave of this layer only kFewGuessRequests of them are on the drive, so
-    // that the next layer waits for fewer wrong ones.
+    // their slots. `few_guesses`: a guess goes out only while fewer than kFewGuessRequests are on the drive, so that the
+    // next layer waits for fewer wrong ones. Guesses are behind the needed ones, which have no such limit.
     void begin_layer(int layer, const std::vector<uint16_t>& needed, bool few_guesses = false) {
         std::lock_guard<std::mutex> lk(mu_);
         few_guesses_ = few_guesses;
-        all_started_ = false;
         if (!take_slots_locked()) return;
         layer_ = layer;
         if (cfg_.arbiter) cfg_.arbiter->set_prefill_layer(layer);
@@ -244,7 +243,6 @@ public:
             return false;
         }
         launched_ = wave;
-        all_started_ = all_started_ || at + n == needed_.size();
         wake_locked();
         return true;
     }
@@ -276,7 +274,8 @@ public:
     }
 
     // Forgets every read and waits until neither the drive nor the GPU uses a slot. Before anything else uses them.
-    bool drain() {
+    // `copies_over`: a sweep broke off between the copies of held experts, and the caller has waited for these copies.
+    bool drain(bool copies_over = false) {
         std::unique_lock<std::mutex> lk(mu_);
         if (!engine_) return true;
         queue_.clear();
@@ -288,7 +287,10 @@ public:
             bool used = false;
             for (size_t i = 0u; i < slots_.size(); ++i) {
                 State& s = slots_[i];
-                if (s.use == Use::Computing && (s.wave == kReleased || s.wave == kHeld)) s.wave = launched_;
+                if (s.use == Use::Computing && s.wave >= kReleased) {
+                    s.wave = launched_;
+                    if (copies_over && done_ == launched_) s = State{}; // no later wave gives it back
+                }
                 if (s.use == Use::Reading || s.use == Use::Ready) drop_locked(i);
                 used = used || s.use != Use::Free;
             }
@@ -531,7 +533,7 @@ private:
             moved = true;
         }
         while (!failed_ && (!cfg_.in_use || borrowed_)) {
-            const bool no_guess = few_guesses_ && all_started_ && in_flight_ >= kFewGuessRequests; // until one lands
+            const bool no_guess = few_guesses_ && in_flight_ >= kFewGuessRequests; // until one lands
             if (cur_ < 0) {
                 while (next_ < queue_.size() && find_locked(queue_[next_].layer, queue_[next_].eid) >= 0) ++next_;
                 if (next_ >= queue_.size()) break;
@@ -604,7 +606,7 @@ private:
     uint32_t                  in_flight_ = 0u;
     uint64_t                  launched_ = 0ULL, done_ = 0ULL;
     std::atomic<bool>         failed_{false}; // stays set, except for reset(): the runtime reports it as a fault of the offload
-    bool                      few_guesses_ = false, all_started_ = false; // of the running layer, see begin_layer()
+    bool                      few_guesses_ = false; // of the running layer, see begin_layer()
     bool                      stop_ = false, fail_next_ = false, arbiter_busy_ = false, borrowed_ = false;
     bool                      drive_busy_ = false, idle_full_ = false; // since since_ns_
     uint64_t                  since_ns_ = 0ULL;

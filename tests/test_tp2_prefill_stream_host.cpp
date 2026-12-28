@@ -46,6 +46,8 @@ public:
     uint32_t         align = 0u; // aligned reads: every request ends on a whole block of the drive or with its expert
     uint32_t         cuts  = 0u; // requests that end inside an expert
     bool             stuck = false;
+    uint64_t         ahead_from  = ~0ULL; // the most requests on the drive when one from this place on goes out
+    size_t           ahead_depth = 0u;
 
     bool init(const UringBackendConfig& cfg, const std::vector<RegisteredBufDesc>& bufs, int) override {
         entries_ = cfg.ring_entries;
@@ -70,6 +72,7 @@ public:
             }
             flying_.push_back(s[i]);
             ++asked;
+            if (s[i].file_offset >= ahead_from) ahead_depth = std::max(ahead_depth, flying_.size());
         }
         return true;
     }
@@ -375,39 +378,34 @@ void a_wave_of_residents_counts_as_work() {
     }
 }
 
-// few_guesses: behind the last wave at most kFewGuessRequests are on the drive. Every guess is still read, and nothing
-// changes for the experts that a layer needs, before the last wave, or for the next layer.
+// few_guesses: a guess goes out only while fewer than kFewGuessRequests are on the drive. Every guess is still read, and
+// nothing changes for the experts that a layer needs.
 void few_guesses_hold_back_guesses_only() {
+    constexpr size_t kWindow = kStreamWindowBytes / kStreamChunkBytes;
     for (const bool few : {false, true}) for (uint32_t seed = 1u; seed <= 12u; ++seed) {
         Rig rig(60u, seed, false);
+        const auto ahead = [&](uint32_t layer) { rig.drive->ahead_from = offset_of(layer, 0u) - kTmaAlignBytes; rig.drive->ahead_depth = 0u; };
+        const auto rounds = [&](int n) { for (int i = 0; i < n; ++i) rig.stream.pump(); };
         const std::vector<uint16_t> needed{1, 2, 3, 4, 5, 6}, next{20, 21, 22, 23, 24, 25, 26, 27, 28, 29};
-        const auto most = [&](int rounds) { // the most requests on the drive when a new one goes out
-            size_t n = 0u;
-            for (int i = 0; i < rounds; ++i) {
-                const uint32_t asked = rig.drive->asked;
-                rig.stream.pump();
-                if (rig.drive->asked != asked) n = std::max(n, rig.drive->in_flight());
-            }
-            return n;
-        };
+        ahead(2u);
         rig.stream.begin_layer(1, needed, few);
         rig.stream.guess(2, {10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22});
         rig.stream.pump();
-        CHECK(rig.drive->in_flight() > 3u * kFewGuessRequests); // the needed ones, and guesses behind them
-        CHECK(rig.stream.next_wave(0u, {3u, 3u}) == 3u && rig.stream.launched(1u, 0u, 3u, {}, [] { return true; }));
-        CHECK(rig.stream.next_wave(3u, {3u, 3u}) == 3u && rig.stream.launched(2u, 3u, 3u, {}, [] { return true; }));
-        for (int i = 0; i < 200; ++i) rig.stream.pump();
+        CHECK(rig.drive->in_flight() == std::min<size_t>(kWindow, few ? rig.drive->asked : kWindow)); // the needed ones at once
+        CHECK(rig.drive->asked > 3u * kFewGuessRequests && (!few || rig.drive->ahead_depth == 0u));
+        CHECK(rig.stream.next_wave(0u, {6u, 6u}) == 6u); // before any wave has started
+        CHECK(few ? rig.drive->ahead_depth <= kFewGuessRequests : rig.drive->ahead_depth > kFewGuessRequests);
+        CHECK(rig.stream.launched(1u, 0u, 6u, {}, [] { return true; }));
+        rounds(300);
         CHECK(rig.stream.stats().read == 19u && rig.stream.stats().guessed == 13u); // all of them, nothing stalls
+        CHECK(few ? rig.drive->ahead_depth == kFewGuessRequests : rig.drive->ahead_depth == kWindow);
+        rig.gpu_done.store(1u);
         rig.stream.guess(2, {30, 31, 32, 33, 34, 35, 36, 37});
-        const size_t late = most(1);
-        CHECK(few ? late == kFewGuessRequests : late > kFewGuessRequests);
-        CHECK(most(3) <= (few ? kFewGuessRequests : kStreamWindowBytes / kStreamChunkBytes));
-        rig.stream.begin_layer(2, next, few); // in the middle of a guess
+        rig.stream.pump();
+        rig.stream.begin_layer(2, next, few); // in the middle of a guess, and three of its experts were guessed
+        CHECK(rig.stream.stats().guess_used == 3u);
         rig.stream.pump();
         CHECK(rig.drive->in_flight() > kFewGuessRequests);
-        for (int i = 0; i < 200; ++i) rig.stream.pump();
-        rig.stream.guess(3, {40, 41, 42, 43, 44, 45}); // the waves of this layer have not started
-        CHECK(most(1) > kFewGuessRequests);
         for (size_t at = 0u; at < next.size(); at += 5u) {
             CHECK(rig.stream.next_wave(at, {5u, 5u}) == 5u);
             for (size_t i = at; i < at + 5u; ++i) CHECK(holds(rig.stream.slot_ref(2, next[i]), 2u, next[i]));
@@ -415,15 +413,55 @@ void few_guesses_hold_back_guesses_only() {
             CHECK(rig.stream.launched(id, at, 5u, {}, [] { return true; }));
             rig.gpu_done.store(id);
         }
-        rig.stream.begin_layer(3, {40}); // without a word it is off again
-        CHECK(rig.stream.next_wave(0u, {1u, 1u}) == 1u);
-        const uint64_t id = rig.stream.next_id();
-        CHECK(rig.stream.launched(id, 0u, 1u, {}, [] { return true; }));
-        rig.gpu_done.store(id);
-        for (int i = 0; i < 200; ++i) rig.stream.pump();
-        rig.stream.guess(4, {1, 2, 3, 4, 5, 6});
-        CHECK(most(20) > kFewGuessRequests);
+        rounds(100);
+        ahead(4u);
+        rig.stream.begin_layer(3, {}, few); // all in RAM: no wave, and the limit holds from the first request on
+        rig.stream.guess(4, {1, 2, 3, 4, 5, 6, 7, 8});
+        const uint64_t before = rig.drive->asked;
+        rig.stream.pump();
+        CHECK(rig.drive->asked - before == (few ? kFewGuessRequests : kWindow));
+        rounds(300);
+        CHECK(rig.drive->ahead_depth == (few ? kFewGuessRequests : kWindow));
+        ahead(5u);
+        rig.stream.begin_layer(4, {}); // without a word it is off again
+        rig.stream.guess(5, {1, 2, 3, 4, 5, 6, 7, 8});
+        rounds(300);
+        CHECK(rig.drive->ahead_depth == kWindow);
         CHECK(rig.stream.finish_reads() && rig.stream.drain() && rig.drive->in_flight() == 0u);
+    }
+}
+
+// DS41_PREFILL_SEED_BESIDE: a copy fails behind the last wave, with other copies already queued. The caller waits for those,
+// and then every slot comes back at once, whether that wave is over or not.
+void a_failed_copy_gives_the_slots_back() {
+    for (const bool thread : {false, true}) for (const bool over : {false, true}) for (uint32_t seed = 1u; seed <= 4u; ++seed) {
+        Rig rig(20u, seed, thread);
+        const std::vector<uint16_t> needed{1, 2, 3, 4, 5, 6, 7, 8}, held{2, 4, 5, 8};
+        rig.stream.begin_layer(1, needed);
+        CHECK(rig.stream.next_wave(0u, {8u, 8u}) == 8u && rig.stream.launched(1u, 0u, 8u, held, [] { return true; }));
+        rig.stream.guess(2, {1, 2, 3});
+        if (over) {
+            rig.gpu_done.store(1u);
+            for (int i = 0; i < 100; ++i) thread ? std::this_thread::sleep_for(std::chrono::microseconds(50)) : rig.stream.pump();
+            for (const uint16_t e : held) CHECK(holds(rig.stream.slot_ref(1, e), 1u, e)); // the end of the wave frees no held slot
+        }
+        rig.stream.release_hold(1, 2u); // two copies are queued, the third one fails
+        rig.stream.release_hold(1, 4u);
+        std::thread gpu([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            rig.gpu_done.store(1u);
+        });
+        const uint64_t t0 = steady_now_ns();
+        CHECK(rig.stream.drain(/*copies_over=*/true) && rig.gpu_done.load() == 1u && steady_now_ns() - t0 < 5000000000ULL);
+        gpu.join();
+        std::vector<uint16_t> all;
+        for (uint16_t e = 0u; e < 20u; ++e) all.push_back(e);
+        rig.stream.begin_layer(3, all); // needs every slot
+        CHECK(rig.stream.next_wave(0u, {20u, 20u}) == 20u);
+        for (const uint16_t e : all) CHECK(holds(rig.stream.slot_ref(3, e), 3u, e));
+        CHECK(rig.stream.launched(2u, 0u, 20u, {}, [] { return true; }));
+        rig.gpu_done.store(2u);
+        CHECK(rig.stream.drain());
     }
 }
 
@@ -664,6 +702,7 @@ int main() {
         a_right_guess_is_read_once();
         a_wave_of_residents_counts_as_work();
         few_guesses_hold_back_guesses_only();
+        a_failed_copy_gives_the_slots_back();
         a_failed_read_ends_the_sweep();
         a_reset_takes_back_a_failed_read();
         an_idle_load_fits_into_every_stream();

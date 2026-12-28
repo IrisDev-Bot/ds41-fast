@@ -120,6 +120,11 @@ inline int early_w13_agreed(const uint64_t* all) noexcept {
     return rows(all[0]) == rows(all[1]) ? rows(all[0]) : 0;
 }
 
+// DS41_PREFILL_FEW_GUESSES and DS41_PREFILL_SEED_BESIDE go into the tag above: two nodes with other values do not start.
+inline uint64_t short_last_chunk_startup_tag(uint64_t seed_tag, int few_guesses, int seed_beside) noexcept {
+    return seed_tag ^ (static_cast<uint64_t>(few_guesses) << 32) ^ (static_cast<uint64_t>(seed_beside) << 47);
+}
+
 // The last chunk of a prompt, short and not the first one.
 inline bool short_last_chunk(int limit, int rows, int pos, bool final_chunk) noexcept {
     return final_chunk && rows >= 100 && rows <= limit && pos > 0;

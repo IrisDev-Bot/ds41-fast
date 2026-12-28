@@ -462,7 +462,15 @@ void test_resident_w13() {
     const uint64_t split[] = {v, wl::early_w13_vote("200")}, off[] = {v, 0};
     CHECK(wl::early_w13_agreed(votes) == 300 && !wl::early_w13_agreed(split));
     CHECK(!wl::early_w13_agreed(nullptr) && !wl::early_w13_agreed(off));
-    for (int world : {1, 2, 3, 4}) CHECK(ds41::tp::tp_feature_policy(world).early_w13 == (world == 2));
+    for (int world : {1, 2, 3, 4}) CHECK(ds41::tp::tp_feature_policy(world).short_last_chunk == (world == 2));
+    { // two nodes with other values do not start, and nothing changes while both are off
+        const uint64_t seed = wl::prefill_seed_startup_tag(16u, 24u, false);
+        std::vector<uint64_t> tags;
+        for (uint64_t t : {uint64_t{0}, seed}) for (int few : {0, 100, 2400, 16384}) for (int beside : {0, 128, 2400, 16384}) tags.push_back(wl::short_last_chunk_startup_tag(t, few, beside));
+        CHECK(tags[0] == 0ULL && tags[16] == seed);
+        std::sort(tags.begin(), tags.end());
+        CHECK(std::adjacent_find(tags.begin(), tags.end()) == tags.end());
+    }
     CHECK(!wl::early_w13_layer(0, 100) && !wl::early_w13_layer(100, 0) && !wl::early_w13_layer(100, 1));
     CHECK(wl::early_w13_layer(100, 2));
     for (int limit : {100, 200, 300, 600, 767}) {
@@ -689,9 +697,10 @@ void test_wiring() {
         return at < waves.find("tp2_pf_stream_.stats()", beside);
     };
     CHECK(loop < beside && beside != std::string::npos);
-    CHECK(in_order({"cudaEventRecord(tp2_promo_ev_[0], stream_)", "cudaStreamWaitEvent(s_promo_, tp2_promo_ev_[0], 0)", "tp2_promo_open_ = true;",
-                    "d_tp2_work_ctrs_ + 12, s_promo_, err_out)", "release_hold(", "launched(id, 0u, 0u, {}", "cudaEventRecord(tp2_pf_bank_ev_[id & 1u], s_promo_)"}));
-    CHECK(has(waves, "for (; !seeds_beside && seeded < seeds.size(); ++seeded)") && has(init, "&d_tp2_work_ctrs_,     16u * sizeof"));
+    CHECK(in_order({"cudaEventRecord(tp2_promo_ev_[0], stream_)", "cudaStreamWaitEvent(s_promo_, tp2_promo_ev_[0], 0)", "tp2_promo_open_ = drain_on_failure.copies = true;",
+                    "d_tp2_work_ctrs_, s_promo_, err_out)", "release_hold(", "launched(id, 0u, 0u, {}", "cudaEventRecord(tp2_pf_bank_ev_[id & 1u], s_promo_)"}));
+    CHECK(has(waves, "for (; !seeds_beside && seeded < seeds.size(); ++seeded)") &&
+          has(waves, "if (cudaStreamSynchronize(rt->s_promo_) == cudaSuccess) (void)rt->tp2_pf_stream_.drain(/*copies_over=*/true);"));
     CHECK(moe.find("if (!join_tp2_promo(err_out)) return false;") < moe.find("run_tp2_prefill_wave_sweep("));
     CHECK(has(moe, "run_tp2_prefill_wave_sweep(") && has(fwd, "run_tp2_prefill_wave_sweep("));
     CHECK(has(fwd, "drain_tp2_pf_prestream("));
