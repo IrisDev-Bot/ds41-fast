@@ -664,7 +664,7 @@ fn build_conversation<'a>(
         c.push("system", vec![text]);
     }
     for (i, item) in items.into_iter().enumerate() {
-        c.item(item, &path(i))?;
+        if i < known { crate::limits::uncounted(|| c.item(item, &path(i))) } else { c.item(item, &path(i)) }?;
     }
     // Merge first: the images must follow the prompt order of the sorted tool outputs.
     c.messages = normalize_messages(std::mem::take(&mut c.messages));
@@ -1219,7 +1219,6 @@ fn generate(
     let mut wait = crate::GenerationWait::new(crate::generation_timeout(out.streaming), disconnected);
     let keepalive: Option<Duration> = if out.streaming { crate::sse_keepalive_interval() } else { None };
     let mut filter = PostThinkStopFilter::new(thinking, Vec::new());
-    let mut forced = Budget::forced(budget, thinking);
     let mut parser = StreamingDsmlSseState::new(thinking, has_tools);
     let (mut pending, mut ids) = (Vec::new(), Vec::new());
     let (mut raw, mut text) = (MarkedText::default(), MarkedText::default());
@@ -1246,6 +1245,7 @@ fn generate(
         // malformed-tool-call / stop detection independent of speculative batching boundaries.
         for token in tokens.iter() {
             let (was_thinking, before) = (parser.in_thinking(), usage.output);
+            let mut forced = was_thinking && Budget::ended(budget, usage.reasoning + 1, true); // if this one ends it
             let (done, _) = crate::decode_step_with_stop_filter(
                 std::slice::from_ref(token),
                 tokenizer,

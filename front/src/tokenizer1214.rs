@@ -10,7 +10,6 @@ use crate::encoding1214::{EncodedPrompt, DSML_TOKEN, EOS_TOKEN, THINK_END};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::fs;
-use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -1508,7 +1507,7 @@ impl BpeTokenizer1214 {
     pub fn decode(&self, ids: &[i32]) -> String {
         let mut bytes = Vec::new();
         let mut out = String::new();
-        self.decode_step(ids, &mut bytes, true, &mut out, &mut (0..0), |_| {});
+        self.decode_step(ids, &mut bytes, true, &mut out, &mut false, |_| {});
         out
     }
 
@@ -1524,27 +1523,27 @@ impl BpeTokenizer1214 {
         is_done: bool,
         out_delta: &mut String,
     ) {
-        self.decode_step(ids, pending_bytes, is_done, out_delta, &mut (0..0), |_| {});
+        self.decode_step(ids, pending_bytes, is_done, out_delta, &mut false, |_| {});
     }
 
     /// `decode_incremental_step` that also marks where `｜DSML｜` and `</think>` came from their
-    /// own token IDs. The text is identical, except at `forced`, see `Budget::forced`:
-    /// counted from the first of `ids`, and moved on for the next call. Empty behind the first `</think>`.
+    /// own token IDs. The text is identical, unless `forced`: a budget ends the thinking with the
+    /// next `</think>`, see `Budget::ended`. False behind that.
     pub fn decode_marked_step(
         &self,
         ids: &[i32],
         pending_bytes: &mut Vec<u8>,
         is_done: bool,
         out_delta: &mut MarkedText,
-        forced: &mut Range<usize>,
+        forced: &mut bool,
     ) {
         let (text, marks) = out_delta.parts_mut();
         self.decode_step(ids, pending_bytes, is_done, text, forced, |at| marks.push(at));
     }
 
-    pub fn decode_marked(&self, ids: &[i32], forced: &mut Range<usize>) -> MarkedText {
+    pub fn decode_marked(&self, ids: &[i32], mut forced: bool) -> MarkedText {
         let mut out = MarkedText::default();
-        self.decode_marked_step(ids, &mut Vec::new(), true, &mut out, forced);
+        self.decode_marked_step(ids, &mut Vec::new(), true, &mut out, &mut forced);
         out
     }
 
@@ -1561,7 +1560,7 @@ impl BpeTokenizer1214 {
         for (i, &id) in ids.iter().enumerate() {
             let mut piece = String::new();
             let is_last = flush_final && (i + 1 == ids.len());
-            self.decode_step(&[id], pending_bytes, is_last, &mut piece, &mut (0..0), |_| {});
+            self.decode_step(&[id], pending_bytes, is_last, &mut piece, &mut false, |_| {});
             out.push(piece);
         }
         out
@@ -1583,13 +1582,13 @@ impl BpeTokenizer1214 {
         pending_bytes: &mut Vec<u8>,
         is_done: bool,
         out_delta: &mut String,
-        forced: &mut Range<usize>,
+        forced: &mut bool,
         mut on_control: impl FnMut(usize),
     ) {
-        for (i, &id) in ids.iter().enumerate() {
+        for &id in ids {
             if let Some(tok) = self.id_to_tok.get(&id) {
                 if self.special_vocab.get(tok) == Some(&id) {
-                    if tok == THINK_END && std::mem::take(forced).contains(&i) {
+                    if tok == THINK_END && std::mem::take(forced) {
                         // The budget ended the thinking inside a character: what is there of it is not shown.
                         flush_utf8_streaming(pending_bytes, false, out_delta);
                         pending_bytes.clear();
@@ -1611,7 +1610,6 @@ impl BpeTokenizer1214 {
                 }
             }
         }
-        *forced = forced.start.saturating_sub(ids.len())..forced.end.saturating_sub(ids.len());
         flush_utf8_streaming(pending_bytes, is_done, out_delta);
     }
 
@@ -2004,10 +2002,8 @@ mod tests {
         for (bytes, shown) in [(&b"a\xe2"[..], "a"), (b"a\xe2\x82", "a"), (b"a\xff\xf0\x9f", "a\u{fffd}"), ("a\u{20ac}".as_bytes(), "a\u{20ac}")] {
             let ids: Vec<i32> = bytes.iter().map(|&b| byte(b)).chain([end, byte(b'b')]).collect();
             let want = format!("{shown}{THINK_END}b");
-            assert_eq!(tok.decode_marked(&ids, &mut (bytes.len()..bytes.len() + 1)).as_str(), want);
-            for mut forced in [0..0, 0..bytes.len(), bytes.len() + 1..99] {
-                assert_eq!(tok.decode_marked(&ids, &mut forced).as_str(), tok.decode(&ids));
-            }
+            assert_eq!(tok.decode_marked(&ids, true).as_str(), want);
+            assert_eq!(tok.decode_marked(&ids, false).as_str(), tok.decode(&ids));
         }
     }
 

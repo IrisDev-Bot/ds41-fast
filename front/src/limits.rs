@@ -115,6 +115,15 @@ pub fn set_values_left(left: usize) {
     LARGE_REQUEST.with(|r| if let Some(l) = r.borrow_mut().as_mut() { l.left = left });
 }
 
+/// For JSON that an earlier request brought: it does not count for this one.
+pub fn uncounted<T>(read: impl FnOnce() -> T) -> T {
+    let left = values_left();
+    set_values_left(usize::MAX);
+    let read = read();
+    set_values_left(left);
+    read
+}
+
 /// For JSON inside a text, where an error of the parser otherwise means that it is only a text.
 pub fn check_values() -> Result<(), String> {
     if values_left() == 0 { Err(too_many_values()) } else { Ok(()) }
@@ -124,13 +133,18 @@ pub fn too_many_values() -> String {
     format!("more than {MAX_VALUES} values in a request above {} MiB", DEFAULT_BODY_BYTES / MIB)
 }
 
-/// The room above the default size is for pictures. Text takes many times its size when it becomes tokens. With the default size
-/// there is nothing to check. 1 MiB more for what the prompt adds to the text of a smaller request.
+/// The room above the default size is for pictures. Text takes many times its size when it becomes tokens. In a smaller request
+/// there is nothing to check.
 pub fn check_text(bytes: usize) -> Result<(), String> {
-    if bytes > DEFAULT_BODY_BYTES + MIB && body_bytes() > DEFAULT_BODY_BYTES {
+    if bytes > DEFAULT_BODY_BYTES && LARGE_REQUEST.with(|r| r.borrow().is_some()) {
         return Err(format!("more than {} MiB of text", DEFAULT_BODY_BYTES / MIB));
     }
     Ok(())
+}
+
+/// The same for a prompt, with 1 MiB more for what it adds to the text.
+pub fn check_prompt(bytes: usize) -> Result<(), String> {
+    check_text(bytes.saturating_sub(MIB))
 }
 
 /// The place for a request above the default size. There is one, and this thread keeps it until `release_large` or its end.

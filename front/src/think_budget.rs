@@ -37,18 +37,15 @@ impl Budget {
         Self::from_request(&root, tokenizer).unwrap().unwrap().think_end.is_some()
     }
 
-    /// Where the `</think>` of an answer is a forced one, in tokens: behind the budget, and behind at most three tokens that
-    /// finish a character. If the character was not finished, the decoder leaves it out there.
-    pub fn forced(this: &Option<Self>, thinking: bool) -> std::ops::Range<usize> {
-        this.as_ref().filter(|_| thinking).map_or(0..0, |b| b.tokens as usize..b.tokens as usize + 4)
+    /// Whether the budget ended the thinking. `thinking`: the tokens of thinking that have arrived, with `</think>` if it is
+    /// among them (`closed`).
+    pub fn ended(this: &Option<Self>, thinking: usize, closed: bool) -> bool {
+        closed && this.as_ref().is_some_and(|b| thinking > b.tokens as usize)
     }
 
     /// A member for the answer, with a comma before it. Nothing if the request did not ask for a budget.
-    /// `thinking`: the tokens of thinking that have arrived, with `</think>` if it is among them (`closed`).
     pub fn json(this: &Option<Self>, thinking: usize, closed: bool) -> String {
-        this.as_ref().map_or(String::new(), |b| {
-            format!(",\"thinking_budget_reached\":{}", closed && thinking > b.tokens as usize)
-        })
+        this.as_ref().map_or(String::new(), |_| format!(",\"thinking_budget_reached\":{}", Self::ended(this, thinking, closed)))
     }
 }
 
@@ -161,6 +158,9 @@ impl Thinking {
         }
         *left = left.saturating_sub(1);
         self.room = self.room.saturating_sub(1);
+        if token == crate::EOS_TOKEN_ID {
+            return; // ignored, and not in the text: an open character goes on behind it
+        }
         let Some(bytes) = self.char_parts.get(&token) else { return self.open_char.clear() };
         self.open_char.extend_from_slice(bytes);
         while let Err(e) = std::str::from_utf8(&self.open_char) {
@@ -304,6 +304,7 @@ mod tests {
         assert_eq!(rows(&s, &[1, 50, 51, 53, 51]), [None, None, go_on(), go_on(), None, None]);
         assert_eq!(rows(&s, &[1, 50, END, 1]), [None, None, go_on(), None, None], "not before the character is finished");
         assert_eq!(rows(&s, &[51, 52, 1]), [None, None, only_end(), None], "bytes without a beginning do not wait");
+        assert_eq!(rows(&s, &[50, crate::EOS_TOKEN_ID, 51, 52, 1]), [None, None, go_on(), go_on(), only_end(), None], "an ignored end is not in the text");
         assert_eq!(s.advance_committed(&[1, 50, 51]), AdvanceStatus::Continue);
         assert_eq!(rows(&s, &[52]), [go_on(), only_end()]);
         assert_eq!(s.clone_with(&[53]), AdvanceStatus::DeadEnd);
