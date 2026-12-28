@@ -4,36 +4,60 @@
 
 **Added**
 
-- **Long chats with many pictures go on** (issue&nbsp;[#87](https://github.com/knapcio/ds41-fast/issues/87) by `@trevtravtrev`): the limits of 128 pictures and 26,214 image tokens now count only new pictures. Old ones in the prefix cache are free, up to 1,024 in a chat. After a restart of the server they count again, and the error says what to do ([limits](docs/vision.md#guardrails--limits)).
 - **Larger requests with one, two and four Sparks:** up to 128&nbsp;MiB instead of 32, about 60 screenshots of 1.5&nbsp;MB, if the RAM is free when one comes ([limits](docs/vision.md#the-size-of-a-request)). `DS41_HTTP_BODY_MIB` sets another size. A client that is still sending now usually gets the `413`, too; before, the connection was often cut.
 - **More new pictures in one request with one, two and four Sparks**, for example all of a chat after a restart: they are encoded one after another, so their pixels no longer add up, and with enough free RAM their tokens may be up to 131,072 instead of 26,214 ([limits](docs/vision.md#guardrails--limits)). Other answers go on meanwhile (`DS41_VISION_ASYNC`, now on by default there). The memory for pixels can be raised with `DS41_VISION_HOST_MIB`. Asked for by `@Muwahhidun` ([#79](https://github.com/knapcio/ds41-fast/issues/79)).
 - **Three Sparks keep the old values** for both, 32&nbsp;MiB and 26,214 tokens, and `DS41_VISION_ASYNC` stays off, because the new ones have not run there yet.
 - **`/v1/models`** also shows `max_output_tokens` and `default_output_tokens` ([#78](https://github.com/knapcio/ds41-fast/issues/78)).
-- **A waiting list instead of "engine busy", off by default:** with `DS41_WAITLIST=64`, up to 64 requests wait for a free slot instead of getting HTTP 503 or 529 at once ([how it works](docs/running.md#when-all-slots-are-busy)). Tested without hardware only. Thanks to `@trevtravtrev` for the idea ([PR #77](https://github.com/knapcio/ds41-fast/pull/77)).
+- **A waiting list instead of "engine busy", off by default:** with `DS41_WAITLIST=64`, up to 64 requests wait for a free slot instead of getting HTTP 503 or 529 at once ([how it works](docs/running.md#when-all-slots-are-busy)). Tested on one Spark: 24 of 24 waiting requests got their answer. A client that leaves while it waits is tested without hardware only. Thanks to `@trevtravtrev` for the idea ([PR #77](https://github.com/knapcio/ds41-fast/pull/77)).
 - **A budget for the thinking:** `thinking_token_budget` in a chat request ends the thinking after so many tokens, so that `max_tokens` leaves room for the answer or a tool call ([how](docs/running.md#a-budget-for-the-thinking)). `thinking_budget_reached` in the answer says if it happened. Requests without it are as before. Asked for by `@Muwahhidun` ([#78](https://github.com/knapcio/ds41-fast/issues/78)).
-- **`/v1/messages`** counts the thinking in `usage.output_tokens_details.thinking_tokens`, as Anthropic's API does. Thanks to Julien Malka ([PR #83](https://github.com/knapcio/ds41-fast/pull/83)).
 - **Vision takes WebP pictures, too** (issue&nbsp;#84 and PR&nbsp;#86, both by `@trevtravtrev`): lossy and lossless, with or without alpha. Of an animated file the model sees the first frame. The decoder is part of the server, so there is nothing to install, and the limits are the same as for PNG and JPEG.
 
 **Faster**
 
-- **Four Sparks, `top_p`, `top_k` and `min_p`:** most tokens need no second read of the head ([`DS41_FILTER_PASS_LIST`](docs/tuning.md#ds41_filter_pass_list)). With `top_p` 0.95: +3.3, +1.6 and +3.0% with 1, 4 and 8 chats, measured with our own test texts. The answers stay the same. Update all nodes together: v0.20.3 on one of them is refused.
+- **Four Sparks, `top_p`, `top_k` and `min_p`:** most tokens need no second read of the head ([`DS41_FILTER_PASS_LIST`](docs/tuning.md#ds41_filter_pass_list)). With `top_p` 0.95: +3.3, +1.6 and +3.0% with 1, 4 and 8 chats, measured with our own test texts. The answers stay the same. Update all nodes together: v0.20.4 or older on one of them is refused.
 - **Fewer wrong guesses with one or two chats on one, two and four Sparks:** one of the sources of guessed tokens is gone there. Three Sparks keep it. It looked for earlier text of the same shape with other names in it, and about 1 of 6 guesses was right, less than they cost. Measured on two Sparks: two chats that write code at temperature 0 are 1.3% faster (79.5 → 80.5&nbsp;tok/s), one chat and other texts stay the same within the noise. Not measured on one and four Sparks. The answers stay the same; only with [`DS41_SPEC_VERIFY_MODE`](docs/tuning.md) set to something else than its default `gumbel` and a temperature above 0, the same seed can give another, equally right text. Found by Christopher Owen, `@christopherowen`.
 - **Tables with a line of several MB:** copied drafts with changes (`DS41_EDIT_COPY`) read the whole line again for every token, up to 4&nbsp;ms of CPU time at 4&nbsp;MB. Now they look at the first 16,000 bytes of a line, and they no longer take a value from the wrong column when a line is long. Found by Christopher Owen, `@christopherowen`.
 
 **Fixed**
 
+- **A resend right after a cancel** is no longer refused when all places are taken: it waits until the cancelled request has left its place. v0.20.3 and v0.20.4 had this fault, too.
+- **An idle server drops stored conversations for a new picture** also with `DS41_VISION_ASYNC=1`.
+- **A damaged token in a draft** ends only its own request, with a [numerical fault](docs/running.md#numerical-faults), and no longer the engine.
+- **Two reads that came before their wait:** with `DS41_P41B_DENSE=0` (not the default) and up to 8 tokens in a step, a kernel could read numbers that were not finished yet, and results were wrong. The other place is on the default path, but there the numbers were always ready.
+- No memory for the early Engram reads of drafts no longer ends the server.
+- `scripts/fleet-doctor` asks for the 3,072&nbsp;MiB of free memory that the launcher asks for, on any number of Sparks, and no longer looks for a cable with one Spark.
 - When the model wrote `</think>` twice in a row, the second one stood at the start of the answer. A stop word like `think` matched in it, and the answer was empty.
-- **Sorted memory with kernel 7.0 and driver 580:** three of four Sparks threw the sorting away, because the kind of 2.6 to 5.0% of the memory pages stayed unclear and 2% was the limit. Now it counts whether enough pages of a known kind are there for the weights ([`DS41_PAGE_KINDS`](docs/tuning.md#ds41_page_kinds)). As on all sorted machines, 0.3 to 0.5&nbsp;GiB less stay free then on four Sparks. Sorting decides only where the weights lie, not what they are: on one Spark three test texts were the same as with v0.20.3.
-- **Three and four Sparks, a new picture that never got in:** when stored conversations had filled the memory, every new picture got HTTP `503`, also on an idle server. It now drops as many of them as the picture needs, as with one and two Sparks.
-- **Pictures normally no longer wait for the network of `DS41_PEERS`.** Their commands, and those for the log probabilities of a prompt, now use the cables on two to four Sparks ([exceptions](docs/switchless-ring.md#wired-200g-control-plane-ds41_peers)). Before, one that reached a Spark more than 30&nbsp;s late stopped the engine. This may be the cause of [#80](https://github.com/knapcio/ds41-fast/issues/80) (reported by `@Muwahhidun`), which is not proven. The logs now show waits of one second or more for such a command. If a Spark then loses the connection or waits in vain for the prompt behind a picture, its log also says how the command of the picture came and how long ago that Spark was done with it, which leaves out a wait for the other Sparks before that.
 - **Waiting for good after a fault of the ring** (found by Christopher Owen, `@christopherowen`): when the connection between the Sparks failed during a prompt of 640 tokens or more, or with three Sparks during an answer, the GPU could wait for good, and the server had to be killed. Now the pass ends, and the request fails with the ring's fault. Expert numbers that arrive damaged without a fault of the ring fail the request too. Not seen live, found by reading the code.
 - **Missing barriers in GPU kernels** (found by Christopher Owen, `@christopherowen`): in the draft model, long prompts, the attention and two switches that are off by default, threads could write a value that others were still reading. No wrong answer is known from it. The results stay the same.
-- **`DS41_SPEC_VERIFY_MODE=token`, `block` and `c1_block` on one Spark:** the first request with a temperature stopped the engine (`token id -2013235812 is outside the vocabulary`), in v0.19.0 to v0.20.3. The default `gumbel` and two to four Sparks were not affected. If a draft ever contains such a token again, only its request ends, with a [numerical fault](docs/running.md#numerical-faults).
 - **One Spark, reading likely experts in a pause (`DS41_TP2_IDLE_LOAD`):** it began up to two seconds after the last answer instead of one, and after an answer that needed no pass through the model it went on at once.
 - **One Spark:** the thread that loads experts of the draft model no longer needs new memory for its lists. If the system had refused it, the server would have ended; nobody has seen that.
 - **`DS41_SPEC_VERIFY_MODE=block` and `c1_block` on two to four Sparks:** one Spark that is short of memory could make all of them wait for good. These modes now run with `DS41_PROPCAL_ONLINE` off, and nothing has to be changed. Only a server with `DS41_PROPCAL_ONLINE=1` in its settings no longer starts with them and says why, unless `DS41_PROPCAL_5X4=0` is set, too. The same goes for two combinations of `token`, `block` or `c1_block` with other settings that are off by default. The default `gumbel` is not affected.
 - **Clients that leave during a long scoring** (`prompt_logprobs`) left their prompts and pictures in memory until it ended. Now they go at once, except pictures that are just being read and requests on the waiting list.
 - **Stop sequences** may have 64&nbsp;KiB together. Above that a request gets HTTP&nbsp;400. Before, only the size of the request limited them, and each running answer kept them twice.
+
+## v0.20.4 — 2026-12-28
+
+Repairs, above all for long chats with pictures. Nothing in this version is meant to make answers faster or slower.
+
+**Pictures**
+
+- **Long chats with many pictures go on** (issue&nbsp;[#87](https://github.com/knapcio/ds41-fast/issues/87) by `@trevtravtrev`): the limits of 128 pictures and 26,214 image tokens now count only new pictures. Old ones in the prefix cache are free, up to 1,024 in a chat. After a restart of the server they count again, and the error says what to do ([limits](docs/vision.md#guardrails--limits)).
+- **More new pictures in one request:** the memory for their pixels (256&nbsp;MiB) can be raised with `DS41_VISION_HOST_MIB` ([how](docs/vision.md#more-new-images-at-one-moment)). Asked for by `@Muwahhidun` ([#79](https://github.com/knapcio/ds41-fast/issues/79)).
+
+**Fixed**
+
+- **Pictures normally no longer wait for the network of `DS41_PEERS`.** Their commands, and those for the log probabilities of a prompt, now use the cables on two and three Sparks and on a ring of four ([exceptions](docs/switchless-ring.md#wired-200g-control-plane-ds41_peers)). **Four Sparks on a switch** still send pictures and the prompt behind them over that network, unless you turn on `DS41_VISION_ROCE_BCAST=1` ([how](docs/tp4.md#pictures-behind-a-switch)). Before, one that reached a Spark more than 30&nbsp;s late stopped the engine. This may be the cause of [#80](https://github.com/knapcio/ds41-fast/issues/80) (reported by `@Muwahhidun`), which is not proven. The logs now show waits of one second or more for such a command. If a Spark then loses the connection or waits in vain for the prompt behind a picture, its log also says how the command of the picture came and how long ago that Spark was done with it, which leaves out a wait for the other Sparks before that.
+- **Sorted memory with kernel 7.0 and driver 580:** three of four Sparks threw the sorting away, because the kind of 2.6 to 5.0% of the memory pages stayed unclear and 2% was the limit. Now it counts whether enough pages of a known kind are there for the weights ([`DS41_PAGE_KINDS`](docs/tuning.md#ds41_page_kinds)). As on all sorted machines, 0.3 to 0.5&nbsp;GiB less stay free then on four Sparks. Sorting decides only where the weights lie, not what they are: on one Spark three test texts were the same as with v0.20.3.
+- **Three and four Sparks, a new picture that never got in:** when stored conversations had filled the memory, every new picture got HTTP `503`, also on an idle server. It now drops as many of them as the picture needs, as with one and two Sparks. Not yet with `DS41_VISION_ASYNC=1`, which is off by default.
+- **Four Sparks, stored conversations and the watchdog:** they could fill the memory down to the limit at which the watchdog stops the server (`DS41_MIN_FREE_MIB`). Now 512&nbsp;MiB stay free between the two, as on one to three Sparks. With the default settings and 23&nbsp;GB free after the start the limit is never reached.
+- **Two to four Sparks with `DS41_KV_VMM=0`** (not the default): a request that continued a stored conversation and then found too little memory could stop the engine. Now only that request fails, as long as all Sparks can undo it together.
+- **`DS41_SPEC_VERIFY_MODE=token`, `block` and `c1_block` on one Spark:** the first request with a temperature stopped the engine (`token id -2013235812 is outside the vocabulary`), in v0.19.0 to v0.20.3. The default `gumbel` and two to four Sparks were not affected.
+
+**Changed**
+
+- **`/v1/messages`** counts the thinking in `usage.output_tokens_details.thinking_tokens`, as Anthropic's API does. It counts the first thinking section of an answer, up to `</think>`. Thanks to Julien Malka, `@JulienMalka` ([#83](https://github.com/knapcio/ds41-fast/pull/83)).
+
+**Upgrade:** stop all Sparks, replace the server **and** the library on all of them, renew `scripts/`, then start ([steps](docs/running.md#upgrading-to-v0204)). The packs and settings stay the same. Mixed versions refuse to start. On four Sparks the start now asks for 512&nbsp;MiB more free memory ([if it is refused](docs/running.md#upgrading-to-v0204)).
 
 ## v0.20.3 — 2026-12-28
 
@@ -1094,6 +1118,7 @@ Outputs matched cold prefill on all 18 validation cases (`T=0` and seeded `T=1`,
 - `DS41_PREFIX_RESUME=2` is experimental: its bit identity across chunk shapes is established by the validation runs above, not by proof. `DS41_PREFIX_RESUME=1` replays the same chunks as a cold prefill.
 - The failed-admission rollback path of prefix resume is covered by host tests; no admission vote failed in the cluster runs.
 - The BF16 all-gather of `DS41_GLP_FUSED` is covered by host tests and end-to-end output hashes; there is no GPU buffer-level comparison yet.
+
 
 ## v0.7.4 — 2026-12-17
 

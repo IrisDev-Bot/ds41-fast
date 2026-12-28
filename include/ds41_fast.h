@@ -24,7 +24,7 @@ extern "C" {
 #define DS41_CAP_LOSSLESS_0ULP     (1ULL << 0)
 #define DS41_CAP_REUSE_EXACT       (1ULL << 1)
 #define DS41_CAP_DSPARK_NATIVE     (1ULL << 2)
-#define DS41_CAP_SKELETON_SAM      (1ULL << 3)  // never set since v0.20.4
+#define DS41_CAP_SKELETON_SAM      (1ULL << 3)  // not set any more; v0.20.4 was the last to set it
 #define DS41_CAP_CONF_ROW_ALLOC    (1ULL << 4)
 #define DS41_CAP_SHORT_PF_INTERLV  (1ULL << 5)
 #define DS41_CAP_ENGRAM_DRAFT_PF   (1ULL << 6)

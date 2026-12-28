@@ -367,6 +367,7 @@ struct Rank0Ctrl {
     ) {
         return false;
     }
+    static int64_t burst_limit_ms(const StepCmdHeader&) noexcept { return ds41::prefill_ctrl::kBurstTimeoutMs; }
 
 #include "ring4_ctrl_methods.inc"
 

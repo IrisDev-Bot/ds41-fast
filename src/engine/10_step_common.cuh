@@ -2602,9 +2602,11 @@ inline bool evict_parked_slot_lockstep_locked(ds41_engine_t* engine, int32_t slo
 // Reset `slot_id` in lockstep across all ranks, using the worker-acknowledged VMM eviction
 // protocol on rank 0 when DS41_KV_VMM=1 so worker reset failures are observed AND collective
 // sync epoch advances cleanly (allowing request-local OOM recovery without faulting the cluster!).
+// DS41_KV_VMM=0: the reset with a vote, for the same reason.
 inline bool reset_slot_vmm_ack_or_lockstep_locked(ds41_engine_t* engine, int32_t slot_id) {
-    if (engine->kv_vmm_enabled && engine->cluster.is_active() && engine->cfg.rank == 0) {
-        return evict_parked_slot_lockstep_locked(engine, slot_id);
+    if (engine->cluster.is_active() && engine->cfg.rank == 0) {
+        return engine->kv_vmm_enabled ? evict_parked_slot_lockstep_locked(engine, slot_id)
+                                      : reset_slot_verified_lockstep_locked(engine, slot_id);
     }
     return reset_slot_lockstep_locked(engine, slot_id);
 }

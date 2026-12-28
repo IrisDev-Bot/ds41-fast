@@ -137,6 +137,8 @@ The log line `vision job=... done: ... units in ... slices, gpu ... ms, wall ...
 
 **Three nodes:** Vision works without any switch: rank 0 encodes and sends the features to ranks 1 and 2 over RoCE. `DS41_TP3_VISION_ROCE=0` sends them over TCP instead. `DS41_VISION_TP=1` is refused there, because the ViT does not split by three ([numbers](vision_1214_spec.md#three-ranks)).
 
+**Four nodes:** on a switchless ring the features go over the cables. Behind a switch they go over TCP to the addresses in `DS41_PEERS`, unless you set `DS41_VISION_ROCE_BCAST=1` ([details](tp4.md#pictures-behind-a-switch)).
+
 ## Send an Image
 
 Images must be inline base64 PNG, JPEG or WebP. Remote and file URLs are rejected to prevent SSRF.
@@ -200,7 +202,7 @@ To check, send four batches of eight images twice in the same order. Change the 
 | ViT grid side | `3,072` (max `16,384` patches) | Frontend + engine |
 | Concurrent image decodes | `2` | Frontend, held through decode and resize |
 | Outstanding vision buffers | `256 MiB` to `2 GiB` of features in the engine, by free RAM; `256` to `1,024 MiB` of pixels in the frontend (`DS41_VISION_HOST_MIB`) | Frontend + engine |
-| Free RAM needed to admit an image | `min_free_ram_mib + 5 × slab + 64 MiB` | Checked before encoding. If nothing is running, the server first drops stored conversations to make room |
+| Free RAM needed to admit an image | `min_free_ram_mib + 5 × slab + 64 MiB`; with one and two nodes about 1.0 to 1.2 GiB more while the vision encoder is not loaded | Checked before encoding. If nothing is running, the server first drops stored conversations to make room |
 
 **A conversation may hold many more images than one request can bring.** Old images in the [prefix cache](#prefix-reuse-and-feature-cache) need no work and do not count as new. So an agent can go on adding pictures until the context is full, there are 1,024 of them, or the HTTP request is too large: a client sends all old files again each time.
 
@@ -229,7 +231,7 @@ These requests have a limit of their own: 256 MiB together, and up to 2 GiB if e
 
 An agent sends all files of a chat again in every turn. The server takes requests up to 128&nbsp;MiB, about 96&nbsp;MiB of files or 60 screenshots of 1.5&nbsp;MB (`DS41_HTTP_BODY_MIB`, `1` to `256`). With three Sparks the default is 32&nbsp;MiB.
 
-- **Above 32&nbsp;MiB** a request needs twice its size in free RAM above `DS41_MIN_FREE_MIB`, and 568&nbsp;MiB beside it for two picture decoders. The RAM is taken only when such a request comes. If it is not there, the answer is a `413` with the numbers. Expect that on one Spark, where the experts fill the RAM, and on any number of them once stored conversations do: none is dropped for the size of a request. Send fewer or smaller files then.
+- **Above 32&nbsp;MiB** a request needs twice its size in free RAM above `DS41_MIN_FREE_MIB` + 512, and 568&nbsp;MiB beside it for two picture decoders. The RAM is taken only when such a request comes. If it is not there, the answer is a `413` with the numbers. Expect that on one Spark, where the experts fill the RAM, and on any number of them once stored conversations do: none is dropped for the size of a request. Send fewer or smaller files then.
 - One such request is read at a time. The next one gets a `503` with `Retry-After`. It has 30&nbsp;seconds to arrive and one more for each MiB that is there, so 8&nbsp;Mbit/s are enough.
 - The room is for pictures: at most 32&nbsp;MiB of text (33&nbsp;MiB with what the chat format adds) and 500,000 JSON values, else a `400`. The conversation behind a `previous_response_id` does not count. With 15&nbsp;million such values in it, reading took 1&nbsp;GiB. Smaller requests are read as before.
 - A client that is still sending when it gets a `413` or `503` usually sees the answer, but not always: the server reads on for 5&nbsp;seconds, for up to 8 such clients at once.

@@ -2489,6 +2489,17 @@ public:
                                      /*allow_burst=*/true);
     }
 
+    // How long a worker waits for the rest of a burst that begins with `cmd`, and at most rank 0 for the card to send one
+    // message of it. A command of broadcast_late_ctrl_packet() gets the time of its caller, because the vote behind it waits
+    // for a late rank, too.
+    static int64_t burst_limit_ms(const StepCmdHeader& cmd) noexcept {
+        if (cmd.op == CMD_VISION_CHUNK || cmd.op == CMD_VISION_ENCODE ||
+            (cmd.op == CMD_FORWARD && (cmd.flags & kFwdFlagHasVisionChunk) != 0u)) {
+            return ds41::vision_roce::kVisionStagedForwardDeadlineMs;
+        }
+        return cmd.op == CMD_PROMPT_LOGPROBS ? ds41::kv_vmm::kDefaultTxTimeoutMs : ds41::prefill_ctrl::kBurstTimeoutMs;
+    }
+
     // One message in one control slot to every worker. Returns once all sends have completed, so `msg` can be
     // reused. `cmd` is the command it belongs to, for the log: `msg` itself or, in a burst, the whole command.
     bool send_rdma_ctrl_message(
@@ -2498,12 +2509,16 @@ public:
         size_t cmd_len,
         const std::chrono::steady_clock::time_point* deadline
     ) {
+        // The card may report a message late, too: a command with more time than the usual 5 s has it here as well.
+        StepCmdHeader head{};
+        if (cmd_len >= sizeof(head)) std::memcpy(&head, cmd, sizeof(head));
+        const long long limit_ms = burst_limit_ms(head);
         auto rdma_wait_ms = [&]() noexcept -> int {
-            if (!deadline) return 5000;
+            if (!deadline) return static_cast<int>(ds41::prefill_ctrl::kBurstTimeoutMs);
             const auto now = std::chrono::steady_clock::now();
             if (now >= *deadline) return 0;
             const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(*deadline - now).count();
-            return static_cast<int>(std::min<long long>(5000LL, std::max<long long>(1LL, rem)));
+            return static_cast<int>(std::min<long long>(limit_ms, std::max<long long>(1LL, rem)));
         };
         const uint32_t seq = rdma_tx_seq_;
 #if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
@@ -2559,8 +2574,7 @@ public:
         const std::chrono::steady_clock::time_point* deadline
     ) {
         const auto t0 = std::chrono::steady_clock::now();
-        auto burst_dl = t0 + std::chrono::milliseconds(ds41::prefill_ctrl::kBurstTimeoutMs);
-        if (deadline && *deadline < burst_dl) burst_dl = *deadline;
+        const auto burst_dl = deadline ? *deadline : t0 + std::chrono::milliseconds(ds41::prefill_ctrl::kBurstTimeoutMs);
         if (!ds41::prefill_ctrl::send_burst(
                 cmd, len, rdma_ctrl_max_payload(), rdma_tx_seq_, tx_burst_frame_,
                 [&](const void* frame, size_t frame_len) {
@@ -3398,7 +3412,7 @@ public:
     }
 
     // Before a command with `bytes` of data that the workers answer: takes the memory for it and a held-back truncate. So bad_alloc
-    // comes while nobody owes an answer. The session goes on, except with DS41_KV_VMM=0 and a reused prefix: its reset has no vote.
+    // comes while nobody owes an answer, and the session goes on.
     void reserve_answered_command(size_t bytes) {
         constexpr size_t kHeaders = 4096u;
         tx_cmd_buf_.reserve(kHeaders + bytes);
@@ -4715,8 +4729,11 @@ public:
             ctrl_spin_active_ = true;
             last_cmd_tcp_ = false;
             if (roce_prefill_ctrl_ && ds41::prefill_ctrl::is_burst_frame(pkt, pkt_len)) {
-                const auto burst_dl = std::chrono::steady_clock::now() +
-                    std::chrono::milliseconds(ds41::prefill_ctrl::kBurstTimeoutMs);
+                StepCmdHeader cmd{}; // the first frame begins with it
+                if (pkt_len >= sizeof(ds41::prefill_ctrl::BurstFrameHdr) + sizeof(cmd)) {
+                    std::memcpy(&cmd, pkt + sizeof(ds41::prefill_ctrl::BurstFrameHdr), sizeof(cmd));
+                }
+                const auto burst_dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(burst_limit_ms(cmd));
                 if (!ds41::prefill_ctrl::recv_burst(
                         rx_burst_, rdma_ctrl_sync_.rdma_rx_seq, pkt, pkt_len, rdma_ctrl_max_payload(),
                         poll_rdma_ctrl, rdma_msg_consumed,

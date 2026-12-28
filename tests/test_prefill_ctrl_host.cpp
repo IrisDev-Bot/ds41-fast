@@ -194,14 +194,25 @@ struct SimHealth {
     }
 };
 
+// Test hook: how long the card takes to report the next message as sent. Once; a sender that waits less gives up.
+struct SimLateCompletion {
+    std::atomic<int> ms{0};
+    bool wait(int timeout_ms) {
+        const int late = ms.exchange(0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(std::min(late, timeout_ms)));
+        return late <= timeout_ms;
+    }
+};
+
 // The two transports of the engine, with the calls that the cut-out code makes.
 namespace ds41::comm {
 struct SimRoceLink {
     SimRing* ring = nullptr;
     SimHealth health;
+    SimLateCompletion late;
     bool ctrl_ready() const { return health.check(); }
     bool post_ctrl_send(const void* d, size_t n, uint32_t seq) { return health.may_send() && ring->post(d, n, seq); }
-    bool wait_ctrl_send(uint32_t, int) { return health.ok(); }
+    bool wait_ctrl_send(uint32_t, int timeout_ms) { return late.wait(timeout_ms) && health.ok(); }
     int try_poll_ctrl_recv(uint32_t seq, const uint8_t** p, size_t* n) { return health.ok() ? ring->poll(seq, p, n) : -1; }
     bool arm_ctrl_recv_notify() { return true; }
     void ack_ctrl_recv_events() { if (ring) ring->ack_notify(); }
@@ -212,11 +223,12 @@ struct SimRoceLink {
 struct SimSparknet {
     std::vector<SimRing*> peer; // rank 0: by worker rank. Worker: its own ring at [0].
     SimHealth health;
+    SimLateCompletion late;
     bool active() const { return !peer.empty(); }
     bool healthy() const { return health.ok(); }
     bool ctrl_ready() const { return health.check(); }
     bool post_ctrl_send(int r, const void* d, size_t n, uint32_t seq) { return health.may_send() && peer[size_t(r)]->post(d, n, seq); }
-    bool wait_ctrl_send(int, uint32_t, int) { return health.ok(); }
+    bool wait_ctrl_send(int, uint32_t, int timeout_ms) { return late.wait(timeout_ms) && health.ok(); }
     int try_poll_ctrl_recv(uint32_t seq, const uint8_t** p, size_t* n) { return health.ok() ? peer[0]->poll(seq, p, n) : -1; }
 };
 
@@ -282,6 +294,7 @@ public:
             return WorkerPollStatus::CmdPrefillResume;
         }
         if (hdr.op == CMD_EVICT_PARKED) return WorkerPollStatus::CmdEvictParked;
+        if (hdr.op == CMD_RESET_SLOT) return (out_slot_id = int32_t(hdr.count), out_fwd_flags = hdr.flags, WorkerPollStatus::CmdResetSlot);
 #include "prefill_ctrl_forward.inc"
 #include "prefill_ctrl_masked.inc"
 #include "prefill_ctrl_late.inc"
@@ -387,7 +400,8 @@ struct ds41_engine_t {
     Mesh& cluster;
     struct { uint32_t rank, min_free_ram_mib; } cfg;
     struct Runtime {
-        std::function<bool(bool, bool*, bool)> vote_all_ranks;
+        std::function<bool(bool, bool*, bool)> vote;
+        bool vote_all_ranks(bool yes, bool* all, bool work_queued = false) { return vote(yes, all, work_queued); }
         struct Pool { void set_vmm_faulted() noexcept {} } pool;
         Pool& kv_pool() noexcept { return pool; }
         bool is_initialized() const noexcept { return true; }
@@ -421,7 +435,7 @@ inline bool nvme_kv_cancel_and_check_fence_locked(ds41_engine_t*, int32_t) noexc
 inline void clear_slot_checkpoints_locked(ds41_engine_t*, int32_t) noexcept {}
 inline bool kv_vmm_is_faulted(const ds41_engine_t* e) noexcept { return e->kv_vmm_faulted; }
 inline uint8_t kv_vmm_local_pressure_flag(const ds41_engine_t*, uint64_t) noexcept { return 0u; }
-inline bool reset_slot_lockstep_locked(ds41_engine_t*, int32_t) noexcept { return false; } // without DS41_KV_VMM
+inline bool reset_slot_lockstep_locked(ds41_engine_t* e, int32_t slot) { return e->cluster.broadcast_reset_slot(slot); } // nobody votes
 inline void abort_cluster_fatal_locked(ds41_engine_t* e) noexcept {
     e->terminal_fault = e->fatal_faulted = true;
     e->cluster.abort_after_vision_fault();
@@ -2118,7 +2132,7 @@ struct SimVotes {
 // The engine's late_command_vote_locked() on one rank.
 bool shipped_vote(Mesh& m, SimVotes& votes, bool tcp_picture = false) {
     engine::ds41_engine_t e(m);
-    e.tp4_runtime.vote_all_ranks = [&](bool yes, bool* all, bool work_queued) {
+    e.tp4_runtime.vote = [&](bool yes, bool* all, bool work_queued) {
         CHECK(yes && work_queued && m.host_wait == std::chrono::milliseconds(tcp_picture ? 3600 : 600));
         *all = votes.wait(m.rank_, m.world_size_, m.host_wait);
         return *all;
@@ -2174,7 +2188,8 @@ bool send_encode(Mesh& head, uint32_t seq) {
 
 // A picture and its forward on four ranks. TCP to rank 1 is later than the vote waits. The commands, the vote with its limit,
 // the abort and the ring log are the engine's, the links and the doorbells of the GPU are not. Returns the log.
-std::string picture_with_late_tcp(bool rdma_ctrl, size_t rows, std::array<bool, 4>& done) {
+// `tcp_picture`: the picture itself goes over TCP, and no vote comes between it and its forward.
+std::string picture_with_late_tcp(bool rdma_ctrl, size_t rows, std::array<bool, 4>& done, bool tcp_picture = false) {
     Cluster c(4, Cluster::Net::Sparknet, true);
     constexpr uint64_t kOp = 1113859u;
     std::vector<Mesh*> ranks{&c.head};
@@ -2203,17 +2218,18 @@ std::string picture_with_late_tcp(bool rdma_ctrl, size_t rows, std::array<bool, 
             threads.emplace_back([&, r] {
                 Mesh& w = *ranks[size_t(r)];
                 CHECK(poll_worker(w, 5000).st == WorkerPollStatus::CmdVisionChunk && w.worker_vis_chunk_seq_ == 7u &&
-                      w.worker_vis_roce_mode_ && same_vec(w.worker_vis_positions_, pos) && w.last_cmd_tcp_ == !rdma_ctrl);
-                if (shipped_vote(w, votes)) {
-                    signal(w); // the broadcast of the rows
-                    done[size_t(r)] = same_got(poll_worker(w, 5000), ref) && shipped_vote(w, votes);
+                      w.worker_vis_roce_mode_ == !tcp_picture && same_vec(w.worker_vis_positions_, pos) && w.last_cmd_tcp_ == (!rdma_ctrl || tcp_picture));
+                if (tcp_picture || shipped_vote(w, votes)) {
+                    if (!tcp_picture) signal(w); // the broadcast of the rows
+                    done[size_t(r)] = same_got(poll_worker(w, 5000), ref) && w.last_cmd_tcp_ == (!rdma_ctrl || tcp_picture) && shipped_vote(w, votes);
                 }
                 if (!done[size_t(r)]) w.abort_after_vision_fault();
             });
         }
-        CHECK(send_picture(c.head, pos, 7u));
-        if (shipped_vote(c.head, votes)) {
-            signal(c.head);
+        const std::vector<uint16_t> embeds(tcp_picture ? rows * size_t(ds41::kHiddenSize) : 0u, 0x3f80u);
+        CHECK(tcp_picture ? c.head.broadcast_vision_chunk(pos.data(), embeds.data(), uint32_t(rows), 7u) : send_picture(c.head, pos, 7u));
+        if (tcp_picture || shipped_vote(c.head, votes)) {
+            if (!tcp_picture) signal(c.head);
             done[0] = broadcast(c.head, f) && shipped_vote(c.head, votes);
         }
         if (!done[0]) c.head.abort_after_vision_fault();
@@ -2235,6 +2251,25 @@ void test_picture_with_late_tcp() {
         CHECK((done == std::array<bool, 4>{true, true, true, true}));
     }
     std::printf("[PASS] TCP to one rank later than the vote waits: the log of #80 without RDMA control, no fault with it\n");
+}
+
+// The same with the settings that ship, on both cablings of four ranks. On a ring pictures use the cables. Behind a switch they
+// go over TCP unless DS41_VISION_ROCE_BCAST=1, and so does the forward behind them: there a late network still ends the session.
+void test_picture_with_shipped_settings() {
+    namespace vr = ds41::vision_roce;
+    ::unsetenv("DS41_VISION_ROCE_BCAST");
+    ::unsetenv("DS41_RING4_VISION_ROCE");
+    struct Case { bool ring, bcast, survives; };
+    for (const Case& k : {Case{true, false, true}, Case{false, false, false}, Case{false, true, true}}) {
+        if (k.bcast) ::setenv("DS41_VISION_ROCE_BCAST", "1", 1);
+        const bool roce = vr::vision_roce_requested(vr::env_vision_roce_mesh(4), vr::env_ring4_vision_roce(), k.ring);
+        ::unsetenv("DS41_VISION_ROCE_BCAST");
+        std::array<bool, 4> done{};
+        const std::string log = picture_with_late_tcp(true, 5u, done, !roce);
+        CHECK(roce == k.survives && (done == std::array<bool, 4>{k.survives, true, k.survives, k.survives})); // the late rank goes on alone
+        CHECK(times(log, "not every rank has the command of rank 0") == (k.survives ? 0 : 3));
+    }
+    std::printf("[PASS] a late network, settings as shipped: a ring goes on, a switch only with DS41_VISION_ROCE_BCAST=1\n");
 }
 
 // One picture after the other, each step read and voted on before the next, as with the default settings.
@@ -2320,11 +2355,12 @@ struct EncodeRanks {
     std::vector<std::thread> threads;
     engine::ds41_engine_t head{c.head};
 
-    // rdma = false: no RDMA control channel. tcp_patches: no RDMA for pictures.
-    EncodeRanks(bool rdma, bool tcp_patches, std::chrono::milliseconds late = {}) {
+    // rdma = false: no RDMA control channel. tcp_patches: no RDMA for pictures. vmm: DS41_KV_VMM.
+    EncodeRanks(bool rdma, bool tcp_patches, bool vmm, std::chrono::milliseconds late = {}) {
+        head.kv_vmm_enabled = vmm;
         c.head.rdma_ctrl_enabled_ = rdma;
         c.head.patches_over_tcp = tcp_patches;
-        head.tp4_runtime.vote_all_ranks = ring_vote(c.head);
+        head.tp4_runtime.vote = ring_vote(c.head);
         for (auto& wp : c.workers) {
             wp->rdma_ctrl_enabled_ = rdma;
             threads.emplace_back([this, tcp_patches, late, w = wp.get()] { work(*w, tcp_patches, late); });
@@ -2346,11 +2382,15 @@ private:
     }
     void work(Mesh& w, bool tcp_patches, std::chrono::milliseconds late) {
         engine::ds41_engine_t e(w);
-        e.tp4_runtime.vote_all_ranks = ring_vote(w);
+        e.tp4_runtime.vote = ring_vote(w);
         while (!stop.load()) {
-            const WorkerPollStatus st = poll_worker(w, 20).st;
+            const Got g = poll_worker(w, 20);
+            const WorkerPollStatus st = g.st;
             if (st == WorkerPollStatus::Timeout) continue;
-            if (st == WorkerPollStatus::CmdVisionEncode) {
+            if (st == WorkerPollStatus::CmdResetSlot) {
+                ++evictions;
+                CHECK(g.flags == 0u || reset_slot_verified_lockstep_locked(&e, g.slot_id));
+            } else if (st == WorkerPollStatus::CmdVisionEncode) {
                 const auto hdr = w.worker_vis_encode_hdr_;
                 CHECK(((hdr.flags & ds41::vision_tp::kVisionEncodeFlagRoce) == 0u) == tcp_patches);
                 CHECK(!tcp_patches || w.worker_vis_encode_patches_bf16_ == std::vector<uint16_t>(hdr.patch_bytes / 2u, 0x3f80u));
@@ -2371,17 +2411,18 @@ private:
 // Rank 1 answers a shared encode late, and rank 0 has no memory for the text of that error. The rollback of the slot is an
 // eviction with a vote of its own. If that went out, it would mark the encode as answered, the client would get "too little
 // memory, try again", and the next picture would read the old reply. The session has to end instead.
+// The same without the elastic memory (DS41_KV_VMM=0), where the rollback is a reset.
 void test_shared_encode_owes_replies() {
-    for (const bool rdma : {true, false}) for (const bool tcp : {false, true}) for (const bool kept : {true, false}) {
+    for (const bool vmm : {true, false}) for (const bool rdma : {true, false}) for (const bool tcp : {false, true}) for (const bool kept : {true, false}) {
         for (const bool no_memory : {false, true}) {
-            EncodeRanks r(rdma, tcp, std::chrono::milliseconds(500)); // the limit is 300
+            EncodeRanks r(rdma, tcp, vmm, std::chrono::milliseconds(500)); // the limit is 300
             if (no_memory) r.head.vision_encoder.last_step = [] { t_no_memory = 1; };
             ds41_status_t st = DS41_OK;
             const std::string log = stderr_of([&] { st = submit_shared_encode(r.head, kept); });
             CHECK(t_no_memory == 0 && st == DS41_ERR_INTERNAL && r.c.head.poisoned_ && r.evictions == 0);
             CHECK(times(log, "no acknowledgment (timeout") == (no_memory ? 0 : 1));
         }
-        EncodeRanks r(rdma, tcp);
+        EncodeRanks r(rdma, tcp, vmm);
         CHECK(submit_shared_encode(r.head, kept) == DS41_OK && r.evictions == 0 && r.head.slot_in_use[1] == 1u);
         // All replies are in: too little memory after that costs only this request, and the next picture reads its own replies.
         CHECK(submit_shared_encode(r.head, kept, 0, [] { throw std::bad_alloc(); }) == DS41_ERR_OOM_FLOOR);
@@ -2394,10 +2435,10 @@ void test_shared_encode_owes_replies() {
 // Each allocation of rank 0 between the command and the last reply fails once. Before the first byte the request alone fails.
 // After it the session ends. A session that has ended is never reported as "too little memory, try again".
 void test_shared_encode_without_memory() {
-    for (const bool rdma : {true, false}) for (const bool tcp : {false, true}) for (const bool kept : {true, false}) {
+    for (const bool vmm : {true, false}) for (const bool rdma : {true, false}) for (const bool tcp : {false, true}) for (const bool kept : {true, false}) {
         int failed = 0;
         for (int k = 1;; ++k) {
-            EncodeRanks r(rdma, tcp);
+            EncodeRanks r(rdma, tcp, vmm);
             const size_t sent = r.c.tcp_bytes();
             const uint32_t posted = r.c.posted();
             ds41_status_t st = DS41_OK;
@@ -2486,6 +2527,68 @@ void test_two_pending_bursts() {
     std::printf("[PASS] a picture and its forward pending at once, 17 and 33 slots, from all 64 positions of the ring\n");
 }
 
+// Rank 0 stands still for 6 s behind the first frame of a long command, or its card reports a message as sent 6 s late. That
+// is longer than the 5 s that a burst of a text prompt gets. The vote behind these commands waits 30 s for a late rank (15 s to send log probabilities), so must their bursts.
+void test_stall_inside_a_burst() {
+    std::vector<uint32_t> pos(4000u);
+    for (size_t i = 0; i < pos.size(); ++i) pos[i] = uint32_t(2u * i);
+    const std::vector<uint32_t> few(pos.begin(), pos.begin() + 5); // one message, no burst
+    Fwd vis = prefill(4000, true, 5u);
+    vis.vis_seq = 7u;
+    const Fwd text = prefill(4000, true, 5u);
+    const Got vis_ref = v016_got(vis);
+    const std::vector<int32_t> targets(text.tokens.begin(), text.tokens.end());
+    struct Case { const char* name; std::function<bool(Mesh&)> send; std::function<bool(Mesh&, const Got&)> read; bool stays; };
+    const std::vector<Case> cases{
+        {"picture", [&](Mesh& m) { return send_picture(m, pos, 7u); },
+         [&](Mesh& w, const Got& g) { return g.st == WorkerPollStatus::CmdVisionChunk && same_vec(w.worker_vis_positions_, pos); }, true},
+        {"small picture", [&](Mesh& m) { return send_picture(m, few, 7u); },
+         [&](Mesh& w, const Got& g) { return g.st == WorkerPollStatus::CmdVisionChunk && same_vec(w.worker_vis_positions_, few); }, true},
+        {"forward behind a picture", [&](Mesh& m) { return broadcast(m, vis); }, [&](Mesh&, const Got& g) { return same_got(g, vis_ref); }, true},
+        {"log probabilities", [&](Mesh& m) { return m.broadcast_prompt_logprobs(3, targets.data(), int(targets.size()), true, false); },
+         [&](Mesh&, const Got& g) { return g.st == WorkerPollStatus::CmdPromptLogprobs && same_vec(g.tokens, targets); }, true},
+        {"text prompt", [&](Mesh& m) { return broadcast(m, text); }, [&](Mesh&, const Got& g) { return g.st != WorkerPollStatus::Error; }, false}};
+    std::vector<std::thread> all; // side by side: each takes 6 s
+    std::atomic<int> good{0};
+    struct Stall { const char* where; Cluster::Net net; bool completion; };
+    const std::vector<Stall> stalls{{"posting", Cluster::Net::Sparknet, false},
+                                    {"completion, sparknet", Cluster::Net::Sparknet, true},
+                                    {"completion, own link", Cluster::Net::DualRail, true}};
+    for (const Case& k : cases) for (const Stall& s : stalls) {
+        all.emplace_back([&, &k = k, &s = s] {
+            Cluster c(4, s.net, true);
+            if (!s.completion) {
+                c.rings.back()->fault = [](uint32_t seq, std::vector<uint8_t>&) { // the last worker: all have the first frame
+                    if (seq == 1u) std::this_thread::sleep_for(std::chrono::seconds(6));
+                    return true;
+                };
+            } else if (s.net == Cluster::Net::Sparknet) {
+                c.head.sparknet_.late.ms = 6000;
+            } else {
+                c.head.peer_links_[1]->late.ms = 6000;
+            }
+            std::atomic<int> read{0}, ended{0};
+            std::vector<std::thread> workers;
+            const uint32_t first = c.head.rdma_tx_seq_;
+            for (auto& wp : c.workers) workers.emplace_back([&, w = wp.get()] {
+                const Got g = poll_worker(*w, 20000);
+                if (k.read(*w, g)) ++read;
+                if (w->poisoned_) ++ended;
+            });
+            const bool sent = k.send(c.head);
+            for (auto& t : workers) t.join();
+            CHECK(first == 0u || first == 1u);
+            const bool ok = k.stays ? sent && read == 3 && ended == 0 && !c.head.poisoned_ && c.tcp_bytes() == 0u
+                                    : !sent && c.head.poisoned_ && (ended > 0 || s.net == Cluster::Net::DualRail); // there it is one message, and read
+            if (!ok) std::fprintf(stderr, "%s, %s: sent %d, read by %d workers, ended on %d\n", k.name, s.where, sent, read.load(), ended.load());
+            good += ok;
+        });
+    }
+    for (auto& t : all) t.join();
+    CHECK(good == int(cases.size() * stalls.size()));
+    std::printf("[PASS] rank 0 or its card stands still for 6 s inside a command: a picture goes on, a text prompt still ends after 5 s\n");
+}
+
 } // namespace
 
 int main() {
@@ -2509,11 +2612,13 @@ int main() {
     test_failed_channel_on_worker();
     test_never_agreed_is_tcp();
     test_picture_with_late_tcp();
+    test_picture_with_shipped_settings();
     test_late_commands_without_tcp();
     test_shared_encode_owes_replies();
     test_shared_encode_without_memory();
     test_picture_behind_tcp();
     test_two_pending_bursts();
+    test_stall_inside_a_burst();
     test_run_switch_and_split();
     test_run_whole_prompts();
     test_run_random_schedule();

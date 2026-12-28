@@ -23,7 +23,7 @@ namespace ds41 {
 enum StartupFlags : uint32_t {
     STARTUP_FLAG_NONE             = 0u,
     STARTUP_FLAG_REUSE_EXACT      = 1u << 0,
-    // bit 1: never set since v0.20.4
+    // bit 1: not set any more; v0.20.4 was the last to set it
     STARTUP_FLAG_CONF_ALLOC       = 1u << 2,
     STARTUP_FLAG_PREFILL_REPL     = 1u << 3,
     STARTUP_FLAG_SHARDED_EMBED    = 1u << 4,
@@ -151,7 +151,11 @@ inline constexpr uint32_t kStartupFlagsValidMask =
 // probabilities of a prompt, all ranks vote that they have the command. An older rank would wait for the data instead.
 // 28: no new command. DS41_DRAFT_VOCAB and DS41_PRE_THINK_CKPT leave no trace in the agreement while they are off, the default
 // with three ranks. So an older rank would join there without a word.
-inline constexpr uint64_t kStartupProtocolRev = 28ULL;
+// 29 (v0.20.4): the commands for pictures and for the log probabilities of a prompt take the RDMA control channel like all others,
+// and the vote behind them frees its room. A mix with an older rank was never run.
+// 30: the switches and defaults that came after v0.20.4 (token lists, turns, pictures in slices) are new to an older rank, and a
+// mix was never run.
+inline constexpr uint64_t kStartupProtocolRev = 30ULL;
 
 // DS41_DSPARK_MOE_M3_PDL & frozen DSpark control startup agreement tag (folded into
 // StartupAgreement proto_fields via FNV-1a). Unconditionally folds the requested flag and
