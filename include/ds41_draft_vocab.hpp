@@ -70,6 +70,11 @@ inline constexpr Form form_of(Mode mode, int world_size, bool draft_head_g16, bo
     return draft_head_g16 ? Form::None : Form::Packed;
 }
 
+// Free memory that the tables need when they are built: up to 290 MB stay, about 400 MB more are needed for a moment on four
+// nodes. Later parts of the start take memory too, so this much must be left above the floor (DS41_MIN_FREE_MIB): the last
+// check of the start stops all ranks. A rank with less reads all rows.
+inline constexpr uint64_t kBuildMib = 700, kLaterMib = 4096;
+
 // Startup agreement, so that all ranks have the same setting. Off leaves the digest unchanged. A rank without memory for
 // its copies still starts: it reads all rows, and the packets do not change.
 inline constexpr uint64_t fold_startup_agreement(uint64_t digest, Mode mode) noexcept {

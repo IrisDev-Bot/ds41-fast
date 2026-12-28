@@ -734,7 +734,7 @@ $(BUILD)/test_dspark_head_g16_host: tests/test_dspark_head_g16_host.cpp include/
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 test-host: $(BUILD)/test_dspark_head_g16_host
-DRAFT_VOCAB_HEADERS := include/ds41_draft_vocab.hpp include/ds41_draft_vocab_ids.hpp include/ds41_dspark_packed_head.hpp include/ds41_startup_agree.hpp $(LMHEAD_G16_HEADERS)
+DRAFT_VOCAB_HEADERS := include/ds41_draft_vocab.hpp include/ds41_draft_vocab_ids.hpp include/ds41_dspark_packed_head.hpp include/ds41_startup_agree.hpp include/ds41_z2b_runtime_bridge.cuh include/ds41_z2b_mxfp8.hpp $(LMHEAD_G16_HEADERS)
 $(BUILD)/test_draft_vocab_host: tests/test_draft_vocab_host.cpp $(DRAFT_VOCAB_HEADERS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 

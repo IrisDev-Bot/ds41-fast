@@ -1650,6 +1650,11 @@ bool Ds41Tp4Runtime::ensure_dspark_mk_int8_head(
     return true;
 }
 
+static bool draft_vocab_has_room(uint64_t min_free_ram_mib) noexcept {
+    namespace dv = ds41::draft_vocab;
+    return ds41::z2b::ram_budget_allows(ds41::z2b::read_mem_available_mib(), dv::kBuildMib, min_free_ram_mib, dv::kLaterMib);
+}
+
 // DS41_DRAFT_VOCAB. The startup agreement compares the setting. The rest is local to a rank: without memory its drafter
 // reads all rows, and the other ranks do not notice.
 bool Ds41Tp4Runtime::init_draft_vocab(std::string* err_out) {
@@ -1670,7 +1675,8 @@ bool Ds41Tp4Runtime::init_draft_vocab(std::string* err_out) {
         : g16_view.row_ids == nullptr ? "it needs DS41_LMHEAD_G16"
         : !dspark_head_g16_ || !dspark_head_bf16_refine_ || !owned_dspark_int8_head_.row_scale ? "it needs DS41_DSPARK_HEAD_G16 and DS41_DSPARK_HEAD_BF16_REFINE"
         : !dspark_mk_int8_ready_ || dspark_mk_i8_v_local_ != shard || D_mk % 16 != 0 ? "it needs the INT8 Markov table, 16 columns or a multiple"
-        : gumbel_top8_cfg_.hybrid_toprace ? "it does not work with DS41_HYBRID_TOPRACE" : nullptr;
+        : gumbel_top8_cfg_.hybrid_toprace ? "it does not work with DS41_HYBRID_TOPRACE"
+        : !draft_vocab_has_room(min_free_ram_mib_) ? "no memory for its tables" : nullptr;
     if (why == nullptr) {
         const cudaError_t st = dvoc::build(draft_vocab_, g16_view.draft_rows, g16_view.row_ids, d_dspark_mk_i8_w_, d_dspark_mk_i8_sc_,
                                            owned_dspark_int8_head_.row_scale, D_mk, stream_);
@@ -1701,7 +1707,8 @@ bool Ds41Tp4Runtime::init_draft_vocab_packed(ds41::draft_vocab::Mode mode, std::
         : !lmhead_g16_enabled_ && !head.w_int8 ? "it needs DS41_LMHEAD_G16" // the first wider draft gives Packed7 back then
         : !state || !state->packed7.tiles || state->packed_scale != head.row_scale || head.split_nibble ? "it needs the packed INT8 draft head"
         : !dspark_mk_int8_ready_ || dspark_mk_i8_v_local_ != shard || D_mk % 16 != 0 ? "it needs the INT8 Markov table, 16 columns or a multiple"
-        : gumbel_top8_cfg_.hybrid_toprace ? "it does not work with DS41_HYBRID_TOPRACE" : nullptr;
+        : gumbel_top8_cfg_.hybrid_toprace ? "it does not work with DS41_HYBRID_TOPRACE"
+        : !draft_vocab_has_room(min_free_ram_mib_) ? "no memory for its copies" : nullptr;
     if (why == nullptr) {
         const int8_t* raw = head.w_int8; // the drafter dropped it unless the target needs it
         int8_t* unpacked = nullptr;

@@ -3,6 +3,7 @@
 #include "ds41_draft_vocab.hpp"
 #include "ds41_tp_layout.hpp"
 #include "ds41_lmhead_g16_rt.hpp"
+#include "ds41_z2b_runtime_bridge.cuh"
 
 #include <cstdio>
 
@@ -150,6 +151,19 @@ void test_follow() {
     CHECK(f.small_ok(1, 0, 9) && f.small_ok(0, 1000, 9));
 }
 
+// The tables may not take the memory that the last check of the start wants to see free.
+void test_room() {
+    const auto room = [](uint64_t avail, uint64_t floor) { return ds41::z2b::ram_budget_allows(avail, dv::kBuildMib, floor, dv::kLaterMib); };
+    const uint64_t copies_mib = 290; // four nodes, the largest
+    CHECK(dv::kBuildMib >= copies_mib + 400);
+    for (const uint64_t floor : {uint64_t{3072}, uint64_t{8192}, uint64_t{20000}}) {
+        CHECK(room(floor + 4796, floor) && !room(floor + 4795, floor));
+        CHECK(!room(floor + copies_mib, floor) && !room(floor, floor) && !room(floor - 1, floor) && !room(0, floor));
+        CHECK(floor + 4796 - dv::kBuildMib >= floor + dv::kLaterMib);
+    }
+    CHECK(room(25u * 1024, 3072)); // four nodes keep about this much after a start with the defaults
+}
+
 } // namespace
 
 int main() {
@@ -158,5 +172,6 @@ int main() {
     test_ids();
     test_rows();
     test_follow();
+    test_room();
     std::printf("draft vocabulary: %d of %d ids, all host checks passed\n", dv::kKeptIds, dv::kIds);
 }
