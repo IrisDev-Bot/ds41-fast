@@ -223,6 +223,18 @@ With `DS41_VISION_ASYNC=1` the images are encoded one after another and give the
 
 An old image needs this memory again only if it is neither in the prefix cache nor in the feature cache. That is so after a restart of the server. On one Spark it can also happen later, because little RAM is left for the feature cache. Without `DS41_VISION_ASYNC=1`, a conversation with more images than the last column then gets the `400` until you remove some of them.
 
+### More new images at one moment
+
+The 256&nbsp;MiB for the pixels can be raised on the first Spark, up to 1,024:
+
+```bash
+# cluster.conf, next to what DS41_ENV already has
+DS41_ENV=(DS41_VISION_HOST_MIB=512)
+```
+
+- A value outside the range stops the start and names the setting.
+- What goes above 256&nbsp;MiB needs free RAM above `DS41_MIN_FREE_MIB`. After loading the model the server checks for it and leaves 568&nbsp;MiB for the two pictures that can be decoded at the same time. If there is too little, or the free RAM is unknown, 256&nbsp;MiB stay and the log says so; `ds41-serve limits:` shows what is used. On one Spark the experts fill the RAM, so expect that there.
+
 Requests with images are parked in the prefix cache together with their image spans, and no prefix is reused at or after an image that differs ([details](#prefix-reuse-and-feature-cache)). `DS41_PREFIX_XMODAL=0` keeps them out of the cache.
 
 See the [architecture spec](vision_1214_spec.md) for tensor shapes and encoder math, and [quality.md](quality.md#3-vision-and-glp-contracts-v070) for the verification contract.

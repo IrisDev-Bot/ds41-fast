@@ -11,6 +11,7 @@ mod dsml_parser;
 mod encoding1214;
 mod ffi;
 mod json_schema;
+mod limits;
 mod pace;
 mod response_store;
 mod responses;
@@ -8886,6 +8887,11 @@ fn main() {
         }
     }
 
+    let limits = limits::Limits::from_env().unwrap_or_else(|err| {
+        eprintln!("ds41-serve: {err}");
+        std::process::exit(2);
+    });
+
     let load_cfg = ffi::EngineLoadConfig {
         rank: cli.rank,
         world_size: cli.world_size,
@@ -9016,6 +9022,7 @@ fn main() {
         std::process::exit(2);
     }
 
+    limits.install();
     let listener = TcpListener::bind(&cli.bind_addr).expect("bind TCP listener");
     let _ = listener.set_nonblocking(true);
     let driver = Arc::new(EngineDriver::new_with_catalog(Arc::clone(&engine), model_catalog));
@@ -11781,6 +11788,38 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     }
 
     #[test]
+    fn raised_limits_let_one_request_bring_more_images() {
+        if std::env::var_os("OWN_TEST_PROCESS").is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::raised_limits_let_one_request_bring_more_images"])
+                .envs([("OWN_TEST_PROCESS", "1"), ("DS41_VISION_HOST_MIB", "512"), ("DS41_MIN_FREE_MIB", "3072")])
+                .output().unwrap();
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        limits::Limits::from_env().unwrap().set();
+        assert_eq!(limits::host_patch_bytes(), 512 << 20);
+        let small = |patches: usize| {
+            let img = vision_cache::Grid { n_vit_h: 39, n_vit_w: 39, n_llm_h: 13, n_llm_w: 13, span_tokens: 184 };
+            let bare = vision_cache::FeatureCache::new(0, 0, false, Box::new(|| None));
+            bare.activate(b"w");
+            let raw = vision::parse_data_image_url(&tagged_png_url("raised")).unwrap();
+            bare.admit(bare.source_id(&raw), img, None);
+            let images: Vec<_> = (0..patches).map(|_| vision::resolve_image(raw.clone(), &bare).unwrap()).collect();
+            vision::pixels_can_fit(images.iter())
+        };
+        assert_eq!(small(128), Ok(())); // 437 MiB
+        let text = vision::never_fit_text(small(151).unwrap_err()).unwrap();
+        assert!(text.contains("need 516 MiB, the server takes 512 MiB") && text.contains("DS41_VISION_HOST_MIB"), "{text}");
+        // Without /proc/meminfo nothing above the default is given out, because nobody knows whether it is there.
+        if vision_cache::mem_available().is_none() {
+            let held = vision::VisionHostReservation::try_reserve(250 << 20).unwrap();
+            assert!(vision::is_overload(&vision::VisionHostReservation::try_reserve(10 << 20).unwrap_err()));
+            drop(held);
+        }
+    }
+
+    #[test]
     fn test_anthropic_parity_and_thinking_blocks() {
         // 1. max_tokens ceiling raised to 131072 and invalid params return 400
         let ok_large = parse_json(
@@ -12777,7 +12816,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             assert!(r.starts_with("HTTP/1.1 400 ") && r.contains(text) && r.contains("invalid_request_error"), "{r}");
         }
         assert_eq!(vision::outstanding_vision_host_bytes(), 0);
-        let others = vision::VisionHostReservation::try_reserve(vision::MAX_OUTSTANDING_VISION_HOST_BYTES).unwrap();
+        let others = vision::VisionHostReservation::try_reserve(limits::DEFAULT_HOST_PATCH_BYTES).unwrap();
         let r = chat(&one);
         assert!(r.starts_with("HTTP/1.1 503 ") && r.contains("try again"), "{r}");
         drop(others);
@@ -12818,7 +12857,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
 
         // A library without ds41_engine_submit_images copies the pixels at once, so all of them must be there.
         let old = ffi::LoadedEngine::load_with_cfg(default_lib_path(), &cfg).unwrap().without_image_refs();
-        let others = vision::VisionHostReservation::try_reserve(vision::MAX_OUTSTANDING_VISION_HOST_BYTES).unwrap();
+        let others = vision::VisionHostReservation::try_reserve(limits::DEFAULT_HOST_PATCH_BYTES).unwrap();
         let mut images = [vision::resolve_image(vision::parse_data_image_url(&tagged_png_url("old")).unwrap(), &bare).unwrap()];
         let ids = vec![encoding1214::IMAGE_TOKEN_ID; 184];
         let mut go = || engine_submit(&old, &short_req(1, 1), &ids, &mut images, &ffi::Ds41SubmitOpts::default()).0;
@@ -12870,7 +12909,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         };
         assert_eq!((compare(0..75, 0, None), compare(0..76, 1, None)), (Ok(()), Ok(())));
         assert!(vision::never_fit_text(compare(0..76, 0, None).unwrap_err().rc()).unwrap().contains("need 260 MiB"));
-        let others = vision::VisionHostReservation::try_reserve(vision::MAX_OUTSTANDING_VISION_HOST_BYTES).unwrap();
+        let others = vision::VisionHostReservation::try_reserve(limits::DEFAULT_HOST_PATCH_BYTES).unwrap();
         assert_eq!(compare(0..1, 0, None), Err(vision::SubmitResolveError::Engine(ffi::DS41_ERR_OOM_FLOOR)));
         drop(others);
         // No job runs for a request that can never fit, and none for an image in the prefix.
@@ -13435,7 +13474,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         // The same with other requests that leave room for two images only: the first one is given back for the third.
         let raw = vision::parse_data_image_url(&tagged_png_url("d-2")).unwrap();
         cache.admit(cache.source_id(&raw), vision_cache::Grid { n_vit_h: 39, n_vit_w: 39, n_llm_h: 13, n_llm_w: 13, span_tokens: 184 }, None);
-        let others = vision::VisionHostReservation::try_reserve(vision::MAX_OUTSTANDING_VISION_HOST_BYTES - 2 * 39 * 39 * 588 * 4).unwrap();
+        let others = vision::VisionHostReservation::try_reserve(limits::DEFAULT_HOST_PATCH_BYTES - 2 * 39 * 39 * 588 * 4).unwrap();
         let gone = run(3, None, [2, 0, 0], "d");
         // With encoder jobs only the one of the third image runs: the second one still has its pixels, but the first can not come back.
         let raw = vision::parse_data_image_url(&tagged_png_url("j-2")).unwrap();
@@ -13454,7 +13493,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         let (small, large) = (39 * 39 * 588 * 4, (g.n_vit_h * g.n_vit_w) as usize * 588 * 4);
         assert!(large > small && large < 2 * small);
         cache.admit(cache.source_id(&tall), g, None);
-        let others = vision::VisionHostReservation::try_reserve(vision::MAX_OUTSTANDING_VISION_HOST_BYTES - small - large).unwrap();
+        let others = vision::VisionHostReservation::try_reserve(limits::DEFAULT_HOST_PATCH_BYTES - small - large).unwrap();
         assert_eq!(run(3, None, [2, 1, 1], "tall"), Ok(()));
         drop(others);
         assert_eq!(vision::outstanding_vision_host_bytes(), 0);

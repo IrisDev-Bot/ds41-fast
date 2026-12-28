@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+**New**
+
+- **More new pictures in one request:** the memory for their pixels (256&nbsp;MiB) can be raised with `DS41_VISION_HOST_MIB` ([how](docs/vision.md#more-new-images-at-one-moment)). Asked for by `@Muwahhidun` ([#79](https://github.com/knapcio/ds41-fast/issues/79)).
+
 **Fixed**
 
 - **Sorted memory with kernel 7.0 and driver 580:** three of four Sparks threw the sorting away, because the kind of 2.6 to 5.0% of the memory pages stayed unclear and 2% was the limit. Now it counts whether enough pages of a known kind are there for the weights ([`DS41_PAGE_KINDS`](docs/tuning.md#ds41_page_kinds)). As on all sorted machines, 0.3 to 0.5&nbsp;GiB less stay free then on four Sparks. Sorting decides only where the weights lie, not what they are: on one Spark three test texts were the same as with v0.20.3.
