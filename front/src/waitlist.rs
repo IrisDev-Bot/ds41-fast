@@ -62,6 +62,10 @@ impl Client {
         Self { bytes, socket: socket.try_clone().ok(), waited: Arc::default() }
     }
 
+    /// What a stop of the server says to a request that has not started: one that waited can come again (503).
+    pub fn stopped_rc(&self) -> i32 {
+        if self.waited.load(Ordering::Relaxed) { ffi::DS41_ERR_ADMISSION } else { ffi::DS41_ERR_INTERNAL }
+    }
 
     fn has_left(&self) -> bool {
         self.socket.as_ref().is_some_and(crate::peer_closed_shared)
@@ -83,6 +87,12 @@ pub fn client() -> Client {
         let c = c.borrow();
         Client { bytes: c.bytes, socket: c.socket.as_ref().and_then(|s| s.try_clone().ok()), waited: Arc::clone(&c.waited) }
     })
+}
+
+/// The request of this thread was in the list, and now the engine asked for its picture.
+#[cfg(test)]
+pub fn set_waited() {
+    CLIENT.with(|c| c.borrow().waited.store(true, Ordering::Relaxed));
 }
 
 /// The request of this thread keeps `bytes` more, for example its input for the store.

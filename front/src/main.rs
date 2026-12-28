@@ -2707,11 +2707,12 @@ impl EngineDriver {
     ) -> Result<vision_cache::FeatureBuf, vision::SubmitResolveError> {
         use vision::SubmitResolveError::{Disconnected, Engine, TimedOut};
         let cancelled = Arc::new(AtomicBool::new(false));
+        let stopped_rc = waitlist::client().stopped_rc();
         let (reply, done) = mpsc::sync_channel(1);
         {
             let mut guard = self.inbox.inbox.lock().unwrap_or_else(|e| e.into_inner());
             if guard.shutdown {
-                return Err(Engine(ffi::DS41_ERR_INTERNAL));
+                return Err(Engine(stopped_rc));
             }
             if let Some(rc) = guard.faulted_rc {
                 return Err(Engine(rc));
@@ -2720,6 +2721,7 @@ impl EngineDriver {
                 input,
                 deadline: wait_opt.map(|(deadline, _)| deadline),
                 cancelled: Arc::clone(&cancelled),
+                stopped_rc,
                 reply,
             });
             self.inbox.pending.store(true, Ordering::Release);
@@ -2920,7 +2922,7 @@ impl EngineDriver {
             let queue = &self.inbox;
             let mut guard = queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
             if guard.shutdown {
-                return Ok((tok_rx, reserve, lost()));
+                return Ok((tok_rx, reserve, SubmitReply { rc: job.client.stopped_rc(), ..lost() }));
             }
             if let Some(frc) = guard.faulted_rc {
                 let mut job = job;
@@ -3388,10 +3390,10 @@ fn driver_loop(
         pending.encodes.into_iter().for_each(|req| encodes.borrow_mut().push(req));
 
         if pending.shutdown {
-            encodes.borrow_mut().shut_down(&engine, -6);
+            encodes.borrow_mut().shut_down(&engine);
             waiting.borrow_mut().fail_all(ffi::DS41_ERR_ADMISSION);
             for mut job in pending.submits {
-                let reply = SubmitReply::failed(-6, &mut job);
+                let reply = SubmitReply::failed(job.client.stopped_rc(), &mut job);
                 let _ = job.reply_rc.send(reply);
             }
             for lp_job in pending.prompt_logprobs {
@@ -13336,6 +13338,39 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             // The driver's own answer brings the prompt back; the one that stands in for a lost answer does not.
             let answer = answer.join().unwrap();
             assert_eq!((answer.rc, answer.prompt_ids), (ffi::DS41_ERR_INTERNAL, vec![0, 42]), "taken by the engine, or lost");
+        });
+    }
+
+    /// A picture of a request from the waiting list is on its way back to the engine when the server stops.
+    #[test]
+    fn a_stop_tells_a_request_that_waited_to_try_again() {
+        let (engine, driver) = vision_async_driver(ffi::MockVision::default());
+        engine.mock_steps(0);
+        let submit = || driver.submit_once(&short_req(1, 3), vec![0, 42], Vec::new(), ffi::Ds41SubmitOpts::default(), None).2.rc;
+        let encode = || {
+            let raw = vision::parse_data_image_url(&tagged_png_url("waited")).unwrap();
+            let mut img = vision::resolve_image(raw, vision_cache::global()).unwrap();
+            driver.encode_image(img.take_encode_input().ok().unwrap(), None).err().unwrap().rc()
+        };
+        std::thread::scope(|s| {
+            let scoring = s.spawn(|| driver.eval_prompt_logprobs(vec![10, 20], false, LONG, &|| false));
+            wait_for("the scoring runs", || engine.mock_scorings() == 1);
+            let twice = |ask: &dyn Fn() -> i32, waited: bool| {
+                if waited {
+                    waitlist::set_waited();
+                }
+                [ask(), ask()] // the second time the server has stopped
+            };
+            let all = [(false, false), (false, true), (true, false), (true, true)]
+                .map(|(image, waited)| s.spawn(move || if image { twice(&encode, waited) } else { twice(&submit, waited) }));
+            wait_for("they are in the inbox", || {
+                let g = driver.inbox.inbox.lock().unwrap();
+                (g.submits.len(), g.encodes.len()) == (2, 2)
+            });
+            assert!(stops_at_once(&driver, &engine));
+            let (lost, again) = ([ffi::DS41_ERR_INTERNAL; 2], [ffi::DS41_ERR_ADMISSION; 2]);
+            assert_eq!(all.map(|t| t.join().unwrap()), [lost, again, lost, again]);
+            assert!(scoring.join().unwrap().is_err());
         });
     }
 

@@ -719,6 +719,8 @@ pub struct EncodeRequest {
     pub deadline: Option<std::time::Instant>,
     /// Set by the waiting thread when it gives up.
     pub cancelled: Arc<AtomicBool>,
+    /// The answer if the server stops.
+    pub stopped_rc: i32,
     pub reply: SyncSender<Result<FeatureBuf, SubmitResolveError>>,
 }
 
@@ -818,17 +820,21 @@ impl EncodeQueue {
 
     /// Answer everyone with `rc` without calling the engine (it has failed, or abort_all follows).
     pub fn fail_all(&mut self, rc: i32) {
+        self.fail_each(|_| rc);
+    }
+
+    fn fail_each(&mut self, rc: impl Fn(&EncodeRequest) -> i32) {
         for req in self.waiting.drain(..).chain(self.running.drain(..).map(|(_, r)| r)) {
-            let _ = req.reply.send(Err(SubmitResolveError::Engine(rc)));
+            let _ = req.reply.send(Err(SubmitResolveError::Engine(rc(&req))));
         }
     }
 
     /// Shutdown: also end the jobs in the engine.
-    pub fn shut_down(&mut self, engine: &ffi::LoadedEngine, rc: i32) {
+    pub fn shut_down(&mut self, engine: &ffi::LoadedEngine) {
         for (job, _) in &self.running {
             let _ = engine.vision_cancel(*job);
         }
-        self.fail_all(rc);
+        self.fail_each(|req| req.stopped_rc);
     }
 }
 
