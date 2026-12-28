@@ -1215,6 +1215,7 @@ fn generate(
     let mut wait = crate::GenerationWait::new(crate::generation_timeout(out.streaming), disconnected);
     let keepalive: Option<Duration> = if out.streaming { crate::sse_keepalive_interval() } else { None };
     let mut filter = PostThinkStopFilter::new(thinking, Vec::new());
+    let mut forced = Budget::forced(budget, thinking);
     let mut parser = StreamingDsmlSseState::new(thinking, has_tools);
     let (mut pending, mut ids) = (Vec::new(), Vec::new());
     let (mut raw, mut text) = (MarkedText::default(), MarkedText::default());
@@ -1251,7 +1252,7 @@ fn generate(
                 &mut usage.output,
                 &mut raw,
                 &mut text,
-                budget,
+                &mut forced,
             );
             parser.push(&text, false, &crate::format_non_string_param_json, &mut events);
             if was_thinking {

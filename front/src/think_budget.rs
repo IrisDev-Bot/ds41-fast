@@ -37,10 +37,10 @@ impl Budget {
         Self::from_request(&root, tokenizer).unwrap().unwrap().think_end.is_some()
     }
 
-    /// Where a `</think>` was forced, in tokens after the first `before` of an answer: behind the budget, and behind at most
-    /// three tokens that finish a character. If the character was not finished, the decoder leaves it out there.
-    pub fn forced(this: &Option<Self>, before: usize) -> std::ops::Range<usize> {
-        this.as_ref().map_or(0..0, |b| (b.tokens as usize).saturating_sub(before)..(b.tokens as usize + 4).saturating_sub(before))
+    /// Where the `</think>` of an answer is a forced one, in tokens: behind the budget, and behind at most three tokens that
+    /// finish a character. If the character was not finished, the decoder leaves it out there.
+    pub fn forced(this: &Option<Self>, thinking: bool) -> std::ops::Range<usize> {
+        this.as_ref().filter(|_| thinking).map_or(0..0, |b| b.tokens as usize..b.tokens as usize + 4)
     }
 
     /// A member for the answer, with a comma before it. Nothing if the request did not ask for a budget.

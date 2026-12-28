@@ -4871,12 +4871,11 @@ fn decode_step_with_stop_filter(
     completion_tokens: &mut usize,
     raw_delta: &mut dsml_parser::MarkedText,
     filtered_delta: &mut dsml_parser::MarkedText,
-    budget: &Option<think_budget::Budget>,
+    forced: &mut std::ops::Range<usize>,
 ) -> (Option<u8>, bool) {
     filtered_delta.clear();
     if !stop_filter.is_active() {
         step_tok_ids.clear();
-        let forced = think_budget::Budget::forced(budget, *completion_tokens);
         let done_opt = accumulate_step_tokens(toks, step_tok_ids, completion_tokens);
         if let Some(all_toks) = rendered_tokens.as_deref_mut() {
             all_toks.extend_from_slice(step_tok_ids);
@@ -4888,7 +4887,6 @@ fn decode_step_with_stop_filter(
     for t in toks {
         let mut is_fin = None;
         let mut visible_id: Option<i32> = None;
-        let forced = think_budget::Budget::forced(budget, *completion_tokens);
         if t.is_finished != 0 {
             if t.finish_reason != 3 {
                 *completion_tokens += 1;
@@ -4911,7 +4909,7 @@ fn decode_step_with_stop_filter(
         raw_delta.clear();
         match visible_id {
             Some(id) => tokenizer.decode_marked_step(&[id], pending_bytes, is_fin.is_some(), raw_delta, forced),
-            None => tokenizer.decode_marked_step(&[], pending_bytes, is_fin.is_some(), raw_delta, 0..0),
+            None => tokenizer.decode_marked_step(&[], pending_bytes, is_fin.is_some(), raw_delta, forced),
         }
         if stop_filter.push(raw_delta, is_fin.is_some(), filtered_delta) {
             return (is_fin, true);
@@ -5003,7 +5001,7 @@ fn run_stream_to_completion_with_stops_and_pending(
                 &mut completion_tokens,
                 raw_delta,
                 filtered,
-                &None,
+                &mut (0..0),
             );
             if stop_hit {
                 let matched = filter.matched().map(str::to_string);
@@ -5950,7 +5948,7 @@ fn handle_parsed_chat<B: EngineBackend>(
         }
     };
 
-    let mut completion = tokenizer.decode_marked(&gen.tokens, think_budget::Budget::forced(&budget, 0));
+    let mut completion = tokenizer.decode_marked(&gen.tokens, &mut think_budget::Budget::forced(&budget, thinking_on));
     let trunc_stop = dsml_parser::truncate_at_stop_sequence(&mut completion, thinking_on, &stop_sequences);
     let matched_stop = trunc_stop.or(early_stop);
     let parsed = dsml_parser::parse_completion(&completion, thinking_on, tools_enabled);
@@ -6172,7 +6170,7 @@ fn handle_parsed_anthropic_messages<B: EngineBackend>(
         }
     };
 
-    let mut completion = tokenizer.decode_marked(&gen.tokens, think_budget::Budget::forced(&budget, 0));
+    let mut completion = tokenizer.decode_marked(&gen.tokens, &mut think_budget::Budget::forced(&budget, thinking_on));
     let trunc_stop = dsml_parser::truncate_at_stop_sequence(&mut completion, thinking_on, &stop_sequences);
     let matched_stop = trunc_stop.or(early_stop);
     // Arguments are serialized directly from this request and never cached.
@@ -6620,6 +6618,7 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
     let mut raw_delta = dsml_parser::MarkedText::with_capacity(64);
     let mut filtered_delta = dsml_parser::MarkedText::with_capacity(64);
     let mut stop_filter = dsml_parser::PostThinkStopFilter::new(thinking_on, stop_sequences);
+    let mut forced = think_budget::Budget::forced(&budget, thinking_on);
     let mut sse_state = dsml_parser::StreamingDsmlSseState::new(thinking_on, has_tools);
     let mut events: Vec<dsml_parser::StreamEvent> = Vec::with_capacity(8);
     let mut completion_tokens: usize = 0;
@@ -6681,7 +6680,7 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
             &mut completion_tokens,
             &mut raw_delta,
             &mut filtered_delta,
-            &budget,
+            &mut forced,
         );
         let effective_done = done_opt.is_some() || stop_hit;
         if stop_hit && done_opt.is_none() {
@@ -7003,6 +7002,7 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
     let mut raw_delta = dsml_parser::MarkedText::with_capacity(64);
     let mut filtered_delta = dsml_parser::MarkedText::with_capacity(64);
     let mut stop_filter = dsml_parser::PostThinkStopFilter::new(thinking_on, stop_sequences);
+    let mut forced = think_budget::Budget::forced(&budget, thinking_on);
     let mut sse_state = dsml_parser::StreamingDsmlSseState::new(thinking_on, tools_enabled);
     let mut events: Vec<dsml_parser::StreamEvent> = Vec::with_capacity(8);
     let mut completion_tokens: usize = 0;
@@ -7065,7 +7065,7 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
             &mut completion_tokens,
             &mut raw_delta,
             &mut filtered_delta,
-            &budget,
+            &mut forced,
         );
         let effective_done = done_opt.is_some() || stop_hit;
         if stop_hit && done_opt.is_none() {
@@ -7680,7 +7680,7 @@ fn handle_completion_prompt_logprobs<B: EngineBackend>(
             let hit_eos = !ignore_eos && next_tok == EOS_TOKEN_ID;
             let mut marked = dsml_parser::MarkedText::default();
             if next_tok != EOS_TOKEN_ID {
-                tokenizer.decode_marked_step(&[next_tok], &mut pending_bytes, true, &mut marked, 0..0);
+                tokenizer.decode_marked_step(&[next_tok], &mut pending_bytes, true, &mut marked, &mut (0..0));
             }
             let matched_stop = dsml_parser::truncate_at_stop_sequence(&mut marked, false, stop_sequences);
             let reason = if matched_stop.is_some() || hit_eos { "stop" } else { "length" };
@@ -8065,7 +8065,7 @@ fn serve_parsed_openai_completions_live<B: EngineBackend>(
             }
         };
         let mut raw_text = dsml_parser::MarkedText::default();
-        tokenizer.decode_marked_step(&gen.tokens, &mut echo_pending_bytes, true, &mut raw_text, 0..0);
+        tokenizer.decode_marked_step(&gen.tokens, &mut echo_pending_bytes, true, &mut raw_text, &mut (0..0));
         let trunc_stop =
             dsml_parser::truncate_at_stop_sequence(&mut raw_text, false, &stop_sequences);
         let matched_stop = trunc_stop.or(early_stop);
@@ -8168,7 +8168,7 @@ fn serve_parsed_openai_completions_live<B: EngineBackend>(
             &mut completion_tokens,
             &mut raw_delta,
             &mut filtered_delta,
-            &None,
+            &mut (0..0),
         );
         if stop_hit && done_opt.is_none() {
             stream.cancel_for_stop();
@@ -16847,6 +16847,9 @@ sys.stdout.buffer.write(out.tobytes())
             assert_eq!((r.as_str(), t.as_str()), ("\u{FFFD}", "ok"), "size={size}");
         }
         // Not if the budget ended the thinking there: behind its last token, or behind up to three more that finish a character.
+        let root = parse_json(r#"{"thinking_token_budget":1}"#).unwrap();
+        let budget = think_budget::Budget::from_request(&root, tok).unwrap();
+        assert_eq!([true, false].map(|thinking| think_budget::Budget::forced(&budget, thinking)), [1..5, 0..0]);
         for (budget, want) in [("null", "\u{FFFD}"), ("1", ""), ("2", ""), ("3", "\u{FFFD}")] {
             for (api, stream, size) in ["openai", "anthropic"].into_iter().flat_map(|api| [(api, false, 1), (api, true, 1), (api, true, 64)]) {
                 for stop in ["", if api == "openai" { ",\"stop\":\"x\"" } else { ",\"stop_sequences\":[\"x\"]" }] {
@@ -16854,6 +16857,11 @@ sys.stdout.buffer.write(out.tobytes())
                     let (r, t, ..) = serve(api, stream, batches_of(&ids, size, 1), &extra);
                     assert_eq!((r.as_str(), t.as_str()), (want, "ok"), "{api} {stream} {size} {extra}");
                 }
+                // Only the first </think> ends the thinking: behind it, half a character is a part of the answer.
+                let mut late = mixed_ids(&[(true, "</think>")]);
+                late.extend(&ids);
+                let (r, t, ..) = serve(api, stream, batches_of(&late, size, 1), ",\"thinking_token_budget\":0");
+                assert!(r.is_empty() && t.starts_with('\u{FFFD}') && t.ends_with("ok"), "{api} {stream} {size} {t}");
             }
         }
     }
@@ -16926,7 +16934,7 @@ sys.stdout.buffer.write(out.tobytes())
             }
             let ids = mixed_ids(&parts);
             let stops = if case % 3 == 0 { vec!["STOP".to_string()] } else { Vec::new() };
-            let mut full_text = tok.decode_marked(&ids, 0..0);
+            let mut full_text = tok.decode_marked(&ids, &mut (0..0));
             assert_eq!(full_text.as_str(), tok.decode(&ids));
             let stop = dsml_parser::truncate_at_stop_sequence(&mut full_text, true, &stops);
             let full = dsml_parser::parse_completion(&full_text, true, true);
@@ -16938,7 +16946,7 @@ sys.stdout.buffer.write(out.tobytes())
                 let n = (1 + next(9)).min(ids.len() - at);
                 let last = at + n == ids.len();
                 let (mut d, mut f) = (dsml_parser::MarkedText::default(), dsml_parser::MarkedText::default());
-                tok.decode_marked_step(&ids[at..at + n], &mut pending, last, &mut d, 0..0);
+                tok.decode_marked_step(&ids[at..at + n], &mut pending, last, &mut d, &mut (0..0));
                 hit = filter.push(&d, last, &mut f);
                 st.push(&f, last || hit, &format_non_string_param_json, &mut evs);
                 at += n;
