@@ -37,12 +37,7 @@ Then follow [From Hugging Face to the first request](running.md#from-hugging-fac
 On a switchless ring, pictures use the cables. **Behind a switch they still go over TCP** to the addresses in `DS41_PEERS`, and so does the part of the prompt with the picture. If that network is slow, for example Wi-Fi, running answers wait, and a delay of more than 30&nbsp;s stops the engine. Two ways out:
 
 - use addresses on the 200G network in `DS41_PEERS`, or
-- send pictures over RDMA, on all four Sparks:
-
-```bash
-# cluster.conf, next to what DS41_ENV already has
-DS41_ENV=(DS41_VISION_ROCE_BCAST=1)
-```
+- send pictures over RDMA, on all four Sparks. Add `DS41_VISION_ROCE_BCAST=1` **inside** the parentheses of your `DS41_ENV=( ... )` in `cluster.conf`. A second `DS41_ENV=` line would replace all your other settings.
 
 It is off by default because it has not been run on four Sparks behind a switch yet. On two and three Sparks and on a ring of four the same way is the default and tested.
 

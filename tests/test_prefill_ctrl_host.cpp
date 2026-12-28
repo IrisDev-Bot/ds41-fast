@@ -194,14 +194,25 @@ struct SimHealth {
     }
 };
 
+// Test hook: how long the card takes to report the next message as sent. Once; a sender that waits less gives up.
+struct SimLateCompletion {
+    std::atomic<int> ms{0};
+    bool wait(int timeout_ms) {
+        const int late = ms.exchange(0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(std::min(late, timeout_ms)));
+        return late <= timeout_ms;
+    }
+};
+
 // The two transports of the engine, with the calls that the cut-out code makes.
 namespace ds41::comm {
 struct SimRoceLink {
     SimRing* ring = nullptr;
     SimHealth health;
+    SimLateCompletion late;
     bool ctrl_ready() const { return health.check(); }
     bool post_ctrl_send(const void* d, size_t n, uint32_t seq) { return health.may_send() && ring->post(d, n, seq); }
-    bool wait_ctrl_send(uint32_t, int) { return health.ok(); }
+    bool wait_ctrl_send(uint32_t, int timeout_ms) { return late.wait(timeout_ms) && health.ok(); }
     int try_poll_ctrl_recv(uint32_t seq, const uint8_t** p, size_t* n) { return health.ok() ? ring->poll(seq, p, n) : -1; }
     bool arm_ctrl_recv_notify() { return true; }
     void ack_ctrl_recv_events() { if (ring) ring->ack_notify(); }
@@ -212,11 +223,12 @@ struct SimRoceLink {
 struct SimSparknet {
     std::vector<SimRing*> peer; // rank 0: by worker rank. Worker: its own ring at [0].
     SimHealth health;
+    SimLateCompletion late;
     bool active() const { return !peer.empty(); }
     bool healthy() const { return health.ok(); }
     bool ctrl_ready() const { return health.check(); }
     bool post_ctrl_send(int r, const void* d, size_t n, uint32_t seq) { return health.may_send() && peer[size_t(r)]->post(d, n, seq); }
-    bool wait_ctrl_send(int, uint32_t, int) { return health.ok(); }
+    bool wait_ctrl_send(int, uint32_t, int timeout_ms) { return late.wait(timeout_ms) && health.ok(); }
     int try_poll_ctrl_recv(uint32_t seq, const uint8_t** p, size_t* n) { return health.ok() ? peer[0]->poll(seq, p, n) : -1; }
 };
 
@@ -2515,11 +2527,12 @@ void test_two_pending_bursts() {
     std::printf("[PASS] a picture and its forward pending at once, 17 and 33 slots, from all 64 positions of the ring\n");
 }
 
-// Rank 0 stands still for 6 s behind the first frame of a long command, longer than the 5 s that a burst of a text prompt
-// gets. The vote behind these commands waits 30 s for a late rank (15 s to send log probabilities), so must their bursts.
+// Rank 0 stands still for 6 s behind the first frame of a long command, or its card reports a message as sent 6 s late. That
+// is longer than the 5 s that a burst of a text prompt gets. The vote behind these commands waits 30 s for a late rank (15 s to send log probabilities), so must their bursts.
 void test_stall_inside_a_burst() {
     std::vector<uint32_t> pos(4000u);
     for (size_t i = 0; i < pos.size(); ++i) pos[i] = uint32_t(2u * i);
+    const std::vector<uint32_t> few(pos.begin(), pos.begin() + 5); // one message, no burst
     Fwd vis = prefill(4000, true, 5u);
     vis.vis_seq = 7u;
     const Fwd text = prefill(4000, true, 5u);
@@ -2529,19 +2542,31 @@ void test_stall_inside_a_burst() {
     const std::vector<Case> cases{
         {"picture", [&](Mesh& m) { return send_picture(m, pos, 7u); },
          [&](Mesh& w, const Got& g) { return g.st == WorkerPollStatus::CmdVisionChunk && same_vec(w.worker_vis_positions_, pos); }, true},
+        {"small picture", [&](Mesh& m) { return send_picture(m, few, 7u); },
+         [&](Mesh& w, const Got& g) { return g.st == WorkerPollStatus::CmdVisionChunk && same_vec(w.worker_vis_positions_, few); }, true},
         {"forward behind a picture", [&](Mesh& m) { return broadcast(m, vis); }, [&](Mesh&, const Got& g) { return same_got(g, vis_ref); }, true},
         {"log probabilities", [&](Mesh& m) { return m.broadcast_prompt_logprobs(3, targets.data(), int(targets.size()), true, false); },
          [&](Mesh&, const Got& g) { return g.st == WorkerPollStatus::CmdPromptLogprobs && same_vec(g.tokens, targets); }, true},
         {"text prompt", [&](Mesh& m) { return broadcast(m, text); }, [&](Mesh&, const Got& g) { return g.st != WorkerPollStatus::Error; }, false}};
     std::vector<std::thread> all; // side by side: each takes 6 s
     std::atomic<int> good{0};
-    for (const Case& k : cases) {
-        all.emplace_back([&, &k = k] {
-            Cluster c(4, Cluster::Net::Sparknet, true);
-            c.rings.back()->fault = [](uint32_t seq, std::vector<uint8_t>&) { // the last worker: all have the first frame
-                if (seq == 1u) std::this_thread::sleep_for(std::chrono::seconds(6));
-                return true;
-            };
+    struct Stall { const char* where; Cluster::Net net; bool completion; };
+    const std::vector<Stall> stalls{{"posting", Cluster::Net::Sparknet, false},
+                                    {"completion, sparknet", Cluster::Net::Sparknet, true},
+                                    {"completion, own link", Cluster::Net::DualRail, true}};
+    for (const Case& k : cases) for (const Stall& s : stalls) {
+        all.emplace_back([&, &k = k, &s = s] {
+            Cluster c(4, s.net, true);
+            if (!s.completion) {
+                c.rings.back()->fault = [](uint32_t seq, std::vector<uint8_t>&) { // the last worker: all have the first frame
+                    if (seq == 1u) std::this_thread::sleep_for(std::chrono::seconds(6));
+                    return true;
+                };
+            } else if (s.net == Cluster::Net::Sparknet) {
+                c.head.sparknet_.late.ms = 6000;
+            } else {
+                c.head.peer_links_[1]->late.ms = 6000;
+            }
             std::atomic<int> read{0}, ended{0};
             std::vector<std::thread> workers;
             const uint32_t first = c.head.rdma_tx_seq_;
@@ -2554,14 +2579,14 @@ void test_stall_inside_a_burst() {
             for (auto& t : workers) t.join();
             CHECK(first == 0u || first == 1u);
             const bool ok = k.stays ? sent && read == 3 && ended == 0 && !c.head.poisoned_ && c.tcp_bytes() == 0u
-                                    : !sent && ended > 0 && c.head.poisoned_;
-            if (!ok) std::fprintf(stderr, "%s: sent %d, read by %d workers, ended on %d\n", k.name, sent, read.load(), ended.load());
+                                    : !sent && c.head.poisoned_ && (ended > 0 || s.net == Cluster::Net::DualRail); // there it is one message, and read
+            if (!ok) std::fprintf(stderr, "%s, %s: sent %d, read by %d workers, ended on %d\n", k.name, s.where, sent, read.load(), ended.load());
             good += ok;
         });
     }
     for (auto& t : all) t.join();
-    CHECK(good == int(cases.size()));
-    std::printf("[PASS] rank 0 stands still for 6 s inside a long command: a picture goes on, a text prompt still ends after 5 s\n");
+    CHECK(good == int(cases.size() * stalls.size()));
+    std::printf("[PASS] rank 0 or its card stands still for 6 s inside a command: a picture goes on, a text prompt still ends after 5 s\n");
 }
 
 } // namespace

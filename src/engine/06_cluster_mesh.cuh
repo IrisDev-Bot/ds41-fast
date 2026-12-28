@@ -2489,8 +2489,9 @@ public:
                                      /*allow_burst=*/true);
     }
 
-    // How long a worker waits for the rest of a burst that begins with `cmd`: as long as rank 0 may take to send it. A command of
-    // broadcast_late_ctrl_packet() gets the time of its caller, because the vote behind it waits for a late rank, too.
+    // How long a worker waits for the rest of a burst that begins with `cmd`, and at most rank 0 for the card to send one
+    // message of it. A command of broadcast_late_ctrl_packet() gets the time of its caller, because the vote behind it waits
+    // for a late rank, too.
     static int64_t burst_limit_ms(const StepCmdHeader& cmd) noexcept {
         if (cmd.op == CMD_VISION_CHUNK || cmd.op == CMD_VISION_ENCODE ||
             (cmd.op == CMD_FORWARD && (cmd.flags & kFwdFlagHasVisionChunk) != 0u)) {
@@ -2508,12 +2509,16 @@ public:
         size_t cmd_len,
         const std::chrono::steady_clock::time_point* deadline
     ) {
+        // The card may report a message late, too: a command with more time than the usual 5 s has it here as well.
+        StepCmdHeader head{};
+        if (cmd_len >= sizeof(head)) std::memcpy(&head, cmd, sizeof(head));
+        const long long limit_ms = burst_limit_ms(head);
         auto rdma_wait_ms = [&]() noexcept -> int {
-            if (!deadline) return 5000;
+            if (!deadline) return static_cast<int>(ds41::prefill_ctrl::kBurstTimeoutMs);
             const auto now = std::chrono::steady_clock::now();
             if (now >= *deadline) return 0;
             const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(*deadline - now).count();
-            return static_cast<int>(std::min<long long>(5000LL, std::max<long long>(1LL, rem)));
+            return static_cast<int>(std::min<long long>(limit_ms, std::max<long long>(1LL, rem)));
         };
         const uint32_t seq = rdma_tx_seq_;
 #if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
