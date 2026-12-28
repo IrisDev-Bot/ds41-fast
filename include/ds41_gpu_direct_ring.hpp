@@ -4950,9 +4950,9 @@ static __global__ void ds41_ring_wait_and_reduce4_f32_1cta_kernel(
                 if constexpr (W >= 3) s_r[ring_peer_rank(self_rank, 1, W)] = reinterpret_cast<const float*>(rx1_p);
                 if constexpr (W == 4) s_r[ring_peer_rank(self_rank, 2)] = reinterpret_cast<const float*>(rx2_p);
             }
+            if (threadIdx.x == 0 && ds && !ok) ds->fault_cached = 1u; // behind the __syncwarp above: every lane has read it
         }
         if (threadIdx.x == 0) {
-            if (ds) ds->fault_cached = ok ? 0u : 1u;
             s_ok = ok ? 1 : 0;
             if (multi_warp_pf) ds41_ring_cta_flag_store(&s_wait_done, 1u);
         }
@@ -5632,9 +5632,9 @@ static __global__ void ds41_ring_wait_and_unpack_allgather_bf16_1cta_kernel(
                 if constexpr (W >= 3) s_r[ring_peer_rank(self_rank, 1, W)] = reinterpret_cast<const unsigned short*>(rx1_p);
                 if constexpr (W == 4) s_r[ring_peer_rank(self_rank, 2)] = reinterpret_cast<const unsigned short*>(rx2_p);
             }
+            if (threadIdx.x == 0 && ds && !ok) ds->fault_cached = 1u; // behind the __syncwarp above: every lane has read it
         }
         if (threadIdx.x == 0) {
-            if (ds) ds->fault_cached = ok ? 0u : 1u;
             s_ok = ok ? 1 : 0;
             if (multi_warp_pf) ds41_ring_cta_flag_store(&s_wait_done, 1u);
         }
@@ -6233,9 +6233,9 @@ static __global__ void ds41_ring_wait_and_unpack_allgather_bytes_1cta_kernel(
                     if constexpr (W == 4) s_src[ring_peer_rank(self_rank, 2)] = reinterpret_cast<const unsigned char*>(rx2_p);
                 }
             }
+            if (threadIdx.x == 0 && ds && !ok) ds->fault_cached = 1u; // behind the __syncwarp above: every lane has read it
         }
         if (threadIdx.x == 0) {
-            if (ds) ds->fault_cached = ok ? 0u : 1u;
             s_ok = ok ? 1 : 0;
             if (multi_warp_pf) ds41_ring_cta_flag_store(&s_wait_done, 1u);
         }

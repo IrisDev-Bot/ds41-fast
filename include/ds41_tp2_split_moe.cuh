@@ -3453,9 +3453,10 @@ static __global__ void rt_tp2_combine_tx_begin_kernel(const uint32_t* d_fault_ou
         const uint64_t seq = tx.ds->gpu_seq_counter + 1ull;
         slot = ds41::comm::ring_slot_index(seq, tx.ds->initial_seq);
         ok = ds41::comm::ds41_ring_wait_send_credit_warp_device(tx.ctrl, &tx.ctrl->slots[slot], tx.ds, seq);
+        // Behind the __syncwarp of the wait: every lane has read the flag. One that was set stays as it is.
+        if (threadIdx.x == 0 && !ok) tx.ds->fault_cached = 1u;
     }
     if (threadIdx.x != 0) return;
-    if (!ok) tx.ds->fault_cached = 1u;
     state->fault   = detail::ld_acquire_sys_u32(d_fault_out);
     state->arrived = 0u;
     state->tx      = ok ? reinterpret_cast<float*>(tx.ds->tx_buf[slot]) : nullptr;
