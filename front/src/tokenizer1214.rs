@@ -1585,6 +1585,11 @@ impl BpeTokenizer1214 {
         for &id in ids {
             if let Some(tok) = self.id_to_tok.get(&id) {
                 if self.special_vocab.get(tok) == Some(&id) {
+                    if tok == THINK_END {
+                        // A budget can end the thinking inside a character: what is there of it is not shown.
+                        flush_utf8_streaming(pending_bytes, false, out_delta);
+                        pending_bytes.clear();
+                    }
                     flush_utf8_streaming(pending_bytes, true, out_delta);
                     if MarkedText::is_control_token(tok) {
                         on_control(out_delta.len());
@@ -1982,6 +1987,20 @@ mod tests {
                 tok.encode_chunk_bpe(&text[..n], &mut got);
                 assert_eq!(got, expected, "piece {:?}", &text[..n]);
             }
+        }
+    }
+
+    /// A thinking budget can end the thinking there. Only the character that no token finished any more is left out.
+    #[test]
+    fn half_a_character_before_the_end_of_the_thinking_is_not_shown() {
+        let tok = rich_test_tokenizer();
+        let byte = |b: u8| 10 + i32::from(b); // see rich_test_tokenizer
+        let end = tok.special_token_id(THINK_END).unwrap();
+        for (bytes, shown) in [(&b"a\xe2"[..], "a"), (b"a\xe2\x82", "a"), (b"a\xff\xf0\x9f", "a\u{fffd}"), ("a\u{20ac}".as_bytes(), "a\u{20ac}")] {
+            let ids: Vec<i32> = bytes.iter().map(|&b| byte(b)).chain([end, byte(b'b')]).collect();
+            let want = format!("{shown}{THINK_END}b");
+            assert_eq!(tok.decode_marked(&ids).as_str(), want);
+            assert_eq!(tok.decode_tokens_incremental_with_pending(&ids, &mut Vec::new(), true).concat(), want);
         }
     }
 

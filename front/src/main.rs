@@ -16902,14 +16902,17 @@ sys.stdout.buffer.write(out.tobytes())
             assert_eq!((r.as_str(), t.as_str()), ("myśl 🚀", "zażółć 🦀"));
             assert_eq!(calls[0].2, "{\"ż\":\"łódź 🚀\"}");
         }
-        // A character cut off by a control token becomes U+FFFD; the token itself still counts.
+        // A character cut off by </think> is left out, by another control token it becomes U+FFFD; the token itself still counts.
         let tok = default_fallback_tokenizer();
         let mut ids = tok.encode_literal_bpe("🚀");
         ids.truncate(2);
+        let half = ids.clone();
         ids.extend(mixed_ids(&[(true, "</think>ok")]));
+        ids.extend(half);
+        ids.extend(mixed_ids(&[(true, "<｜DSML｜ calls><｜DSML｜ invoke name=\"w\"></｜DSML｜ invoke></｜DSML｜ calls>")]));
         for size in [1, 2, 3, 64] {
-            let (r, t, ..) = serve("anthropic", true, batches_of(&ids, size, 1), "");
-            assert_eq!((r.as_str(), t.as_str()), ("\u{FFFD}", "ok"), "size={size}");
+            let (r, t, calls, ..) = serve("anthropic", true, batches_of(&ids, size, 1), "");
+            assert_eq!((r.as_str(), t.as_str(), calls.len()), ("", "ok\u{FFFD}", 1), "size={size}");
         }
     }
 
