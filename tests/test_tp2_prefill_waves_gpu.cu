@@ -826,22 +826,24 @@ void shared_copy() {
     Chunk a(zipf(m, 1.1, 21), 31), b(zipf(m, 0.9, 22), 32), c(sample_weights(m, std::vector<double>(kE, 1.0), 23), 33),
           d(zipf(m, 1.2, 24), 34), tail(zipf(403, 1.1, 25), 35);
     std::vector<Chunk*> chunks{&a, &b, &c};
-    for (int rows : {3 * m, 4 * m, 4 * m + 403}) {
+    for (int rows : {3 * m, 4 * m, 4 * m + 403}) for (Form form : {Form::kCompactFile, Form::kCompactResidents}) { // a compact file, a raw one
         std::vector<uint8_t*> refs;
         tma::shared_copy_refs(19, rows, owner, range, loan, slots.index, kPacked, n, refs);
         CHECK_TRUE(refs.size() == n, "workspace copy slots");
-        rig.joined_sweep(chunks, on, true, Form::kCompactFile, m * 6, true);
+        rig.joined_sweep(chunks, on, true, form, m * 6, true);
         std::vector<std::vector<float>> expected;
         for (Chunk* ch : chunks) expected.push_back(ch->out.get());
         slots.copy_packed.fill(0x7f);
-        rig.joined_sweep(chunks, on, true, Form::kCompactFile, m * 6, true, refs);
+        rig.joined_sweep(chunks, on, true, form, m * 6, true, refs);
         for (size_t s = 0; s < chunks.size(); ++s) chunks[s]->out.compare(expected[s], "shared copy");
         std::vector<uint8_t> guard(kPacked);
         for (auto* p : {loan.front(), loan.back()}) {
             CHECK_CUDA(cudaMemcpy(guard.data(), p, guard.size(), cudaMemcpyDeviceToHost));
             CHECK_TRUE(std::all_of(guard.begin(), guard.end(), [](uint8_t v) { return v == 0x7f; }), "workspace guard");
         }
-        std::printf("PASS shared copy: %d rows, %d copies, 0 ULP\n", rows, std::exchange(rig.copied, 0));
+        std::printf("PASS shared copy: %d rows, %s file, %d copies, 0 ULP\n", rows, form == Form::kCompactFile ? "compact" : "raw",
+                    std::exchange(rig.copied, 0));
+        if (form == Form::kCompactFile) continue;
         if (rows == 3 * m) chunks.push_back(&d);
         if (rows == 4 * m) chunks.push_back(&tail);
     }

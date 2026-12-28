@@ -695,6 +695,13 @@ void test_shared_copies() {
         CHECK(plan(20, 65939, q, bytes).empty() && plan(0, 47999, q, bytes).empty());
         CHECK(plan(0, 65536, {}, bytes).empty() && plan(0, 65536, q, bytes, 0).empty());
         CHECK(plan(0, 65536, q, compact ? raw.slot_bytes : packed).empty());
+        // The slots decide, not the file: compact slots with a raw file are used too.
+        for (const uint64_t file : {raw.slot_bytes, packed}) {
+            tp2::Tp2PoolBacking pool{};
+            pool.slot_bytes       = file;
+            pool.resident_compact = compact;
+            if (compact || file == raw.slot_bytes) CHECK(plan(19, 65939, q, pool.resident_slot_stride()) == refs);
+        }
         uintptr_t last = 0;
         for (auto* ref : refs) {
             const auto at = reinterpret_cast<uintptr_t>(tp2::slot_ref_address(ref));

@@ -2605,7 +2605,7 @@ bool Ds41Tp4Runtime::resolve_tp2_compact_slots(bool is_mode_a, bool& out_compact
                       tp2_ws_tails_, out_loan)) {
         // Only the cyclic indexer uses these. Release before measuring MemAvailable for the expert slabs.
         for (auto** p : {&d_c4_cblk_sp_, &d_c4_ccnt_sp_, &d_c4_local_topk_, &d_c4_local_topk_n_}) {
-            if (*p) cudaFree(*p);
+            if (*p && !check_cuda(cudaFree(*p), "free the cyclic scratch", err_out)) return false;
             *p = nullptr;
         }
         c4_cand_sp_cap_ = 0;
@@ -2748,7 +2748,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     // memory from the contiguous slabs of mode A.
     tp1_lm_subs_     = is_mode_a ? ds41::tp1_lm::max_subchunks_from_env(weights_->world_size()) : 0;
     tp1_lm_tail_     = tp1_lm_subs_ > 0 && ds41::tp1_lm::short_tail_from_env(weights_->world_size());
-    tp2_copy_slots_  = tp1_lm_subs_ > 0 ? ds41::tp1_lm::copy_slots_from_env(weights_->world_size()) : 0;
+    tp2_copy_slots_  = tp1_lm_subs_ > 0 || tp2_shared_copy_range_.begin ? ds41::tp1_lm::copy_slots_from_env(weights_->world_size()) : 0;
     share_max_parts_ = is_mode_a ? ds41::shared_prefill::max_parts_from_env(weights_->world_size()) : 0;
 
     tp2_staging_slots_ = tp2_stage_a::resolve_tp2_staging_slots_for_mode(
@@ -3553,6 +3553,22 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     }
 
     tp2_pf_tma_ready_ = init_tp2_prefill_tma(caps);
+    if (weights_->world_size() == 1 && ds41::parse_bool_with_default(std::getenv("DS41_PREFILL_SHARED_COPY"), false)) {
+        std::vector<uint8_t*> refs;
+        ds41::tp2_ws::Owner full;
+        full.large = 1; // as in a shared pass
+        if (tp2_join_on_ && share_max_parts_ > 1) {
+            ds41::tp2_prefill_tma::shared_copy_refs(0, ds41::tp2_prefill_tma::kSharedCopyMinRows, full, tp2_shared_copy_range_, tp2_ws_slots_,
+                tp2_pf_slot_index_, tp2_pool_backing_.resident_slot_stride(), tp2_copy_slots_, refs);
+        }
+        if (refs.empty()) {
+            std::fprintf(stderr, "[ds41_tp2] WARNING: DS41_PREFILL_SHARED_COPY has no effect: needs DS41_PREFILL_SHARED, "
+                         "DS41_PREFILL_JOIN_CHUNKS, DS41_PREFILL_COPY_COLD, DS41_TP2_WS_LOAN and free scratch memory\n");
+        } else {
+            std::fprintf(stderr, "[ds41_tp2] shared prefill passes copy cold experts to %zu scratch slots of %llu B\n", refs.size(),
+                         static_cast<unsigned long long>(tp2_pool_backing_.resident_slot_stride()));
+        }
+    }
     // It needs the slots of the stream, and the seed's reason not to run on Mode B holds here too.
     tp2_idle_.init(is_mode_a && tp2_pf_stream_.ready() && ds41::tp2::is_co_routed(eviction)
         ? ds41::tp2_idle::parse_per_layer(std::getenv("DS41_TP2_IDLE_LOAD"), weights_->world_size()) : 0u,

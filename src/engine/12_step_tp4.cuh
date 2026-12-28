@@ -5746,7 +5746,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             int32_t fork_cont_toks[ds41::ytree_p28a::kMaxContSteps] = {-1, -1};
             bool    fork_stochastic_w1 = false;
             const bool solo_prep = ds41::multislot_sync::solo_prep(
-                engine->kv_solo_prep, engine->tp4_runtime.kv_batch_snapshot_enabled(), snap_slot_ids.size());
+                engine->kv_solo_prep, static_cast<int>(engine->cfg.world_size),
+                engine->tp4_runtime.kv_batch_snapshot_enabled(), snap_slot_ids.size(), dec_slots.size() == 1u);
             WireForkCmd pending_prepare_fork_cmd{};
             const bool sam_fork_compatible =
                 dec_slots.empty() ? false :

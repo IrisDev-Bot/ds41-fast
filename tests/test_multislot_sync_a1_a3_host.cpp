@@ -998,11 +998,17 @@ void test_solo_prep() {
     assert(!env_kv_solo_prep());
     for (const char* v : {"", "0", "1", "2", "1x"}) {
         setenv("DS41_KV_SOLO_PREP", v, 1);
-        for (size_t n : {0u, 1u, 2u}) for (bool batch : {false, true}) {
-            assert(solo_prep(env_kv_solo_prep(), batch, n) == (std::strcmp(v, "1") == 0 && batch && n == 1u));
+        for (size_t n : {0u, 1u, 2u}) for (bool batch : {false, true}) for (int world : {1, 2, 3, 4}) for (bool one : {false, true}) {
+            assert(solo_prep(env_kv_solo_prep(), world, batch, n, one) ==
+                   (std::strcmp(v, "1") == 0 && world == 4 && batch && n == 1u && one));
         }
     }
     unsetenv("DS41_KV_SOLO_PREP");
+    const std::vector<int32_t> rows{5, 5, 5, 9, 7}; // slot 5 with the forks 9 and 7
+    const int32_t forks[] = {9, 7};
+    assert(rows_of_one_chat(rows.data(), 5, 5, forks, 2) && rows_of_one_chat(rows.data(), 3, 5, forks, 0));
+    assert(!rows_of_one_chat(rows.data(), 5, 5, forks, 1)); // slot 7 is another chat
+    assert(!rows_of_one_chat(rows.data(), 4, 5, forks, 0) && !rows_of_one_chat(rows.data(), 1, 6, forks, 2));
 
     const int32_t slot = 1;
     for (int32_t k = 1; k <= kv_layout::kMaxCopyK; ++k) {

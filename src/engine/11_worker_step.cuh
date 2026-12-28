@@ -935,9 +935,12 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
             auto t0 = active_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
             // Handle fused inline prepare_fork_slots (`kFwdFlagInlinePrepareFork`) before history & prefetch!
-            const bool solo_prep = ds41::multislot_sync::solo_prep(
-                engine->kv_solo_prep, engine->tp4_runtime.kv_batch_snapshot_enabled(), inline_snap_slots.size());
-            if ((fwd_flags & kFwdFlagInlinePrepareFork) != 0u && engine->use_tp4_runtime) {
+            const bool inline_fork = (fwd_flags & kFwdFlagInlinePrepareFork) != 0u;
+            const bool solo_prep = engine->kv_solo_prep && inline_snap_slots.size() == 1u && ds41::multislot_sync::solo_prep(
+                true, static_cast<int>(engine->cfg.world_size), engine->tp4_runtime.kv_batch_snapshot_enabled(), 1u,
+                ds41::multislot_sync::rows_of_one_chat(slot_ids.data(), slot_ids.size(), inline_snap_slots[0],
+                    fork_cmd.fork_slot, inline_fork ? std::clamp<int>(fork_cmd.num_forks, 0, kMaxWireForkBranches) : 0));
+            if (inline_fork && engine->use_tp4_runtime) {
                 if (!exec_prepare_fork_locked(engine, fork_cmd, solo_prep)) {
                     std::fprintf(stderr, "[ds41_engine] worker rank=%u inline prepare_fork_slots failed\n", engine->cfg.rank);
                     return DS41_ERR_INTERNAL;

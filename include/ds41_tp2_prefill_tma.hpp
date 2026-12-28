@@ -204,11 +204,12 @@ inline tp2_ws::Span shared_copy_range(int world_size, const char* value, uintptr
     return {arena + moe_end, q_end};
 }
 
-// Take only whole workspace slots already mapped in the same form as the file.
+// Takes only whole workspace slots that have tensor maps. `bytes`: the size of a resident slot. The copy packs a raw blob.
+inline constexpr int kSharedCopyMinRows = 48000;
 inline void shared_copy_refs(int layer, int rows, const tp2_ws::Owner& owner, tp2_ws::Span range,
                              const std::vector<uint8_t*>& slots, const SlotIndex& index, uint64_t bytes,
                              int limit, std::vector<uint8_t*>& refs) {
-    if (layer >= kNumEncoderLayers || rows < 48000 || owner.lent || owner.large <= 0 || !refs.empty() ||
+    if (layer >= kNumEncoderLayers || rows < kSharedCopyMinRows || owner.lent || owner.large <= 0 || !refs.empty() ||
         range.end <= range.begin || range.end - range.begin < bytes || limit <= 0) return;
     const bool compact = bytes == ds41::tp2::compact_slot_layout(index.raw()).stride_bytes;
     if (!compact && bytes != index.raw().slot_bytes) return;
