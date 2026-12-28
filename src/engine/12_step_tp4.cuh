@@ -2786,6 +2786,11 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             bool end_draft = false;
             int32_t rows() const { return k_slot + (end_draft ? 0 : 1); }
 
+            // The drafter's own tokens among the drafts, without a copy behind them.
+            int32_t neural_drafts() const {
+                return used_copy_draft || neural_idx < 0 ? 0 : k_slot - static_cast<int32_t>(sam_chain_tokens.size());
+            }
+
             // The pass checks at most the first `k` drafts.
             void keep_drafts(int32_t k) {
                 k_slot   = std::min(k_slot, k);
@@ -3357,7 +3362,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
 
             // Task C1 + AdaptiveWideCopyPolicy: Query zero-cost CopyPredictionDrafter BEFORE neural drafter!
             const bool lookup_step = engine->copy_draft_enabled &&
-                (engine->copy_draft_max_chats == 0 || pre_partition_elig_count <= engine->copy_draft_max_chats);
+                ds41::edit_copy::lookup_runs(engine->copy_draft_max_chats, pre_partition_elig_count);
             if (!pld_c1_attempted && !sds.used_copy_draft && !sds.offer_copy && k_slot > 0 && lookup_step && allow_copy_slot) {
                 const int wide_query_cap = is_tp2_probe(sds) ? k_slot
                     : (active_decode == 1 || (active_decode <= 16 && binv_exact && can_exact_bv_slot))
@@ -5203,7 +5208,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     const size_t base_off =
                         static_cast<size_t>(sds.neural_idx) * static_cast<size_t>(max_k_neural);
                     // A copy behind the drafter's tokens stays as long as all of these do.
-                    const int32_t neural = sds.k_slot - static_cast<int32_t>(sds.sam_chain_tokens.size());
+                    const int32_t neural = sds.neural_drafts();
                     if (base_off + static_cast<size_t>(neural) > draft_confs.size()) continue;
                     if (budget_prices) continue; // the budget has weighed these rows at the same prices
                     auto dr_cfg = engine->tp2_dynamic_k.dead_rows_cfg();
@@ -5220,8 +5225,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
 
             int cur_batch_rows = 0;
             for (auto& sds : dec_slots) {
-                sds.k_neural = (!sds.used_copy_draft && sds.neural_idx >= 0)
-                    ? sds.k_slot - static_cast<int32_t>(sds.sam_chain_tokens.size()) : 0;
+                sds.k_neural = sds.neural_drafts();
                 cur_batch_rows += (sds.k_slot + 1);
             }
             if (use_spec_dspark && !use_spec_eagle3 && !draft_toks.empty()) {
@@ -6781,6 +6785,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     q.drafted  = std::min<int>(sds.draft_survival_n, ds41::spec_trace::kMaxK);
                     std::copy_n(sds.draft_survival, q.drafted, q.survival);
                     q.verified = sds.k_slot;
+                    q.neural   = sds.k_neural;
                     q.accepted = accepted_primary + end_hit;
                     q.emitted  = emitted;
                     trace_b.requests.push_back(q);

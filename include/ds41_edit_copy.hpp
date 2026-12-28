@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
@@ -142,12 +143,16 @@ public:
     void store_prompt(const int32_t* ids, size_t n) { toks_.assign(ids, ids + n); prompt_ = n; }
     void store(int32_t id) { toks_.push_back(id); }
     bool has_prompt() const noexcept { return prompt_ != SIZE_MAX; }
-    // Until all of them are done, propose() gives nothing. At most `most` tokens of the answer at once: one of them costs
-    // as much as a hundred of the prompt.
-    void catch_up(size_t most = SIZE_MAX) {
+    // Until all of them are done, propose() gives nothing. At most `most` tokens of the answer at once, or kPromptShare
+    // times as many of the prompt: one of these costs that much less.
+    static constexpr size_t kPromptShare = 100;
+    void catch_up(size_t most = SIZE_MAX / kPromptShare) {
+        size_t left = most * kPromptShare;
         while (true) {
-            if (begs_.size() == prompt_ && answer_ == UINT32_MAX) { answer_ = size(); index_words(); }
-            if (begs_.size() == toks_.size() || (answer_ != UINT32_MAX && most-- == 0)) return;
+            if (begs_.size() == prompt_ && answer_ == UINT32_MAX) answer_ = size();
+            const size_t cost = answer_ == UINT32_MAX ? 1 : kPromptShare;
+            if (begs_.size() == toks_.size() || left < cost) return;
+            left -= cost;
             learn(toks_[begs_.size()]);
         }
     }
@@ -200,6 +205,8 @@ private:
             View v{*this, nullptr};
             for (uint32_t p = from; p < size(); ++p) feed(cur_, v, p, true);
             maybe_set_cursor();
+        } else {
+            index_words();
         }
         index_tail();
     }
@@ -558,15 +565,17 @@ private:
     }
     struct Word { uint32_t at; int32_t prev; };
     static uint32_t word_hash(const uint8_t* p, uint32_t n) noexcept { uint64_t h = n; for (uint32_t i = 0; i < n; ++i) h = (h ^ p[i]) * 0x100000001B3ULL; return static_cast<uint32_t>((h * 0x9E3779B97F4A7C15ULL) >> 48); }
+    // The words of the prompt as far as it is read, without one that may still grow.
     void index_words() {
-        word_head_.assign(1u << 16, -1);
-        for (uint32_t p = 0; p < answer_;) {
-            if (!is_word(text_[p])) { ++p; continue; }
-            const uint32_t a = p;
-            while (p < answer_ && is_word(text_[p])) ++p;
-            int32_t& h = word_head_[word_hash(text_.data() + a, p - a)];
-            words_.push_back({a, h});
-            h = static_cast<int32_t>(words_.size()) - 1;
+        if (word_head_.empty()) word_head_.assign(1u << 16, -1);
+        for (; words_read_ < size(); ++words_read_) {
+            if (is_word(text_[words_read_])) continue;
+            if (words_read_ > word_from_) {
+                int32_t& h = word_head_[word_hash(text_.data() + word_from_, words_read_ - word_from_)];
+                words_.push_back({word_from_, h});
+                h = static_cast<int32_t>(words_.size()) - 1;
+            }
+            word_from_ = words_read_ + 1;
         }
     }
 
@@ -993,6 +1002,7 @@ private:
     std::vector<int32_t>  head_, prev_;
     std::vector<int32_t>  word_head_;
     std::vector<Word>     words_; // of the prompt
+    uint32_t              words_read_ = 0, word_from_ = 0; // text looked at, and where its last word begins
     std::vector<Event>    ev_;
     std::vector<Edit>     edits_;
     std::unordered_map<std::string, Subst> subst_;
@@ -1056,7 +1066,7 @@ enum class Offer : uint8_t { kNoCopy, kBehind, kInstead };
 // Only in an answer that copies: below one right token in four, copies earned less than the rows they took from others.
 inline constexpr size_t kChatsRightOneIn = 4;
 inline constexpr float  kRowWorth = 0.5f;      // a draft with a smaller chance seldom gets a row
-inline constexpr size_t kChatsLearnMost = 64;  // tokens per step: all chats wait for one that has a long answer to catch up
+inline constexpr size_t kChatsLearnMost = 64;  // tokens of the answer per step (catch_up): all chats wait for the one that reads
 
 // `survival` has the chance of each of the `drafted` tokens to be reached and right, and gets those of the chosen drafts.
 // `copy` gets the copied tokens, at least kMinCopyK. All drafts together are at most `cap`.
@@ -1094,6 +1104,21 @@ inline double drafter_ms(int world_size, int k) noexcept {
     return world_size == 1 ? 6.6 : world_size == 2 ? 4.0 : 2.10 + 0.25 * k;
 }
 
+// DS41_EDIT_COPY_CHATS and DS41_COPY_DRAFT_CHATS: a number of chats at once. Anything else counts as not set, with a line
+// in the log: it must not pass for 0, which switches the one off and the other on for any number.
+inline int chats_from_env(const char* name) noexcept {
+    const char* v = std::getenv(name);
+    if (!v || !*v) return 0;
+    char* end = nullptr;
+    const long n = std::strtol(v, &end, 10);
+    if (*end == '\0' && n >= 0 && n <= 1024) return static_cast<int>(n);
+    std::fprintf(stderr, "[ds41_engine] %s is not a number of chats, the default stays\n", name);
+    return 0;
+}
+
+// DS41_COPY_DRAFT_CHATS: does the word-for-word lookup run in front of the drafter with `chats` at once? 0: with any number.
+inline constexpr bool lookup_runs(int most, int chats) noexcept { return most == 0 || chats <= most; }
+
 // DS41_EDIT_COPY: 0 = off, 1 = on, 2 to 15 = on with at most this many tokens. Read by rank 0, which drafts for all.
 // On by default. One node has room for 11 tokens (kOneNodePrefillBankSlots).
 // DS41_EDIT_COPY_CHATS: also with 2 to this many chats at once, at most 8. Default 0: only a chat that runs alone.
@@ -1103,17 +1128,13 @@ struct Config {
     int max_chats = 0;
     bool several(int chats) const noexcept { return max_k > 0 && chats >= 2 && chats <= max_chats; }
     static Config from_env(int /*world_size*/) noexcept {
-        const auto number = [](const char* name, long unset) {
-            const char* v = std::getenv(name);
-            if (!v || !*v) return unset;
-            char* end = nullptr;
-            const long n = std::strtol(v, &end, 10);
-            return *end != '\0' ? 0L : n;
-        };
-        const long k = number("DS41_EDIT_COPY", 1);
-        if (k <= 0) return {};
-        return {k == 1 ? kv_layout::kMaxCopyK : static_cast<int>(std::min<long>(k, kv_layout::kMaxCopyK)),
-                static_cast<int>(std::clamp<long>(number("DS41_EDIT_COPY_CHATS", 0), 0, kMostChats))};
+        const int chats = std::min(chats_from_env("DS41_EDIT_COPY_CHATS"), kMostChats);
+        const char* v = std::getenv("DS41_EDIT_COPY");
+        if (!v || !*v) return {kv_layout::kMaxCopyK, chats};
+        char* end = nullptr;
+        const long k = std::strtol(v, &end, 10);
+        if (*end != '\0' || k <= 0) return {};
+        return {k == 1 ? kv_layout::kMaxCopyK : static_cast<int>(std::min<long>(k, kv_layout::kMaxCopyK)), chats};
     }
 };
 

@@ -72,10 +72,11 @@ struct Step {
 struct BatchStep {
     struct Request {
         uint64_t req = 0;
-        char     source = '-';      // n: drafter, p: prompt lookup, c: other copies, -: none
+        char     source = '-';      // n: drafter, p: prompt lookup, e: copy with changes, c: other copies, -: none
         int      drafted = 0;       // drafts with a survival estimate
         float    survival[kMaxK]{};
         int      verified = 0, accepted = 0, emitted = 0;
+        int      neural = 0;        // of the verified, from the drafter: with source n the others are a copy behind them
     };
     int    rows = 0;                // verified rows with the roots
     int    drafters = 0, depth = 0; // requests and depth of the draft pass
@@ -175,7 +176,7 @@ public:
             std::fprintf(f_, "%s{\"r\":%llu,\"src\":\"%c\",\"sv\":", first ? "" : ",",
                          static_cast<unsigned long long>(r.req), r.source);
             list(r.survival, r.drafted);
-            std::fprintf(f_, ",\"k\":%d,\"a\":%d,\"e\":%d}", r.verified, r.accepted, r.emitted);
+            std::fprintf(f_, ",\"k\":%d,\"kn\":%d,\"a\":%d,\"e\":%d}", r.verified, r.neural, r.accepted, r.emitted);
             first = false;
         }
         // Milliseconds: since the last step ended, up to the verify pass, verify pass, commit.
