@@ -231,13 +231,14 @@ struct SimPool {
     struct Options {
         uint32_t num_layers     = 1u;
         uint32_t num_blobs      = 3u; // 0 generates unique bytes per layer, expert, and offset
+        uint32_t cap            = kCap; // places of a layer, and the most experts of a request
         uint32_t staging_slots  = 8u;
         uint32_t overflow_slots = 0u; // Compute-only staging beyond `staging_slots`, in each of `overflow_banks`
         uint32_t overflow_banks = 1u;
         bool     probation      = false;
         bool     compact_file   = false; // needs a compact pool
         CompactSlotLayout layout = kLayoutW2; // expert width
-        uint32_t writable       = 0u;    // DS41_TP1_ROTATE_SLOTS: of the kCap slots of a layer. Needs a compact file.
+        uint32_t writable       = 0u;    // DS41_TP1_ROTATE_SLOTS: of the slots of a layer. Needs a compact file.
         bool     defer_ring     = false; // caller opens both decode and prompt rings via open_rings_with_cells()
         std::function<std::unique_ptr<INvmeUringBackend>(std::unique_ptr<INvmeUringBackend>)> wrap_drive; // Optional
     };
@@ -272,11 +273,11 @@ struct SimPool {
         const size_t stride = static_cast<size_t>(backing.resident_slot_stride());
         CHECK(staging.alloc(opt.staging_slots * blob_bytes, false, true));
         CHECK(pad.alloc(kPageBytes, true, true));
-        CHECK(resident.alloc(opt.num_layers * kCap * stride, true));
+        CHECK(resident.alloc(opt.num_layers * opt.cap * stride, true));
         CHECK(scrap.alloc(stride, true));
         for (uint32_t l = 0u; l < kNumLayers; ++l) {
             backing.resident_layer_bases[l] =
-                has_slots(l) ? resident.bytes_ptr() + (l - kLayer) * kCap * stride : scrap.bytes_ptr();
+                has_slots(l) ? resident.bytes_ptr() + (l - kLayer) * opt.cap * stride : scrap.bytes_ptr();
         }
         backing.demand_staging_base  = staging.bytes_ptr();
         backing.demand_staging_slots = opt.staging_slots;
@@ -342,7 +343,7 @@ struct SimPool {
     bool has_slots(uint32_t l) const { return l >= kLayer && l < kLayer + opt.num_layers; }
     std::array<uint32_t, kNumLayers> caps() const {
         std::array<uint32_t, kNumLayers> c{};
-        for (uint32_t l = 0u; l < kNumLayers; ++l) c[l] = has_slots(l) ? kCap : std::max(1u, opt.writable);
+        for (uint32_t l = 0u; l < kNumLayers; ++l) c[l] = has_slots(l) ? opt.cap : std::max(1u, opt.writable);
         return c;
     }
 };
