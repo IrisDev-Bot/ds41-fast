@@ -1,8 +1,11 @@
 // Host test of the lines of the decode step that give several chats at once their copied drafts (DS41_EDIT_COPY_CHATS,
 // DS41_COPY_DRAFT_CHATS). tests/extract_methods.py cuts them out of the engine, so the lines that ship run here.
 #include "../include/ds41_c1_adaptive_depth.hpp"
+#include "../include/ds41_corpus_suffix.hpp"
+#include "../include/ds41_draft_end.hpp"
 #include "../include/ds41_dspark_adapt_blk.hpp"
 #include "../include/ds41_edit_copy.hpp"
+#include "../include/ds41_fast.h"
 #include "../include/ds41_profiled_budget.hpp"
 #include "../include/ds41_prompt_lookup.hpp"
 #include "../include/ds41_request_spec_state.hpp"
@@ -10,6 +13,7 @@
 #include "../include/ds41_spec_memory.hpp"
 #include "../include/ds41_spec_trace.hpp"
 #include "../include/ds41_stochastic_sam.hpp"
+#include "../include/ds41_tp2_cold_shield.hpp"
 #include "../include/ds41_tp2_dynamic_k.hpp"
 #include "edit_copy_toy.hpp"
 
@@ -74,7 +78,6 @@ struct Engine {
     bool copy_draft_enabled = true;
     int copy_draft_max_chats = 0;
     int copy_draft_min_len = 2;
-    bool copy_behind_cut = true;
 };
 
 struct Text { std::vector<int32_t> prompt, answer; };
@@ -104,7 +107,7 @@ static void test_steps(int steps, uint32_t seed) {
     const auto part = [&] { return static_cast<float>(rng() >> 8) * 0x1p-24f; }; // the same with every standard library
     Toy toy;
     const auto pool = texts(toy);
-    struct { long behind, instead, cut, dead, dead_behind, probes, long_ones, two_long, none_planned, whole; int most; } seen{};
+    struct { long behind, instead, cut, dead, dead_behind, probes, long_ones, two_long, none_planned; int most; } seen{};
 
     for (int step = 0; step < steps; ++step) {
         Engine state;
@@ -233,23 +236,6 @@ static void test_steps(int steps, uint32_t seed) {
             ds41::spec_trace::BatchStep::Request q{};
 #include "trace.inc"
             const int neural = w.offer == Offer::kInstead ? 0 : std::min(left, static_cast<int>(w.drafted.size()));
-            // DS41_COPY_BEHIND_CUT: no word-for-word copy behind a draft that lost some of the drafter's own tokens.
-            const bool shorter = w.offer != Offer::kInstead && neural < static_cast<int>(w.drafted.size());
-            seen.whole += !shorter && neural > 0;
-            for (const bool on : {true, false}) {
-                engine->copy_behind_cut = on;
-#include "behind.inc"
-                CHECK(not_behind_cut == (!on && shorter), "chat %zu: %d of %zu tokens of the drafter", i, neural, w.drafted.size());
-            }
-            {
-                engine->copy_behind_cut = false;
-                const std::vector<SpecDecodeSlot> one{sds};
-                const auto alone = [&](const std::vector<SpecDecodeSlot>& dec_slots) {
-#include "behind.inc"
-                    return !not_behind_cut;
-                };
-                CHECK(alone(one), "one chat: as before");
-            }
             CHECK(sds.k_neural == neural && q.neural == neural, "chat %zu: %d of %d from the drafter, want %d, trace %d", i, sds.k_neural, sds.k_slot, neural, q.neural);
             const bool instead = w.offer == Offer::kInstead && left > 0;
             CHECK(sds.used_copy_draft == instead && (!instead || (sds.neural_idx == -1 && sds.draft_source == ds41::c1::DraftSource::EditCopy)), "chat %zu: whose drafts", i);
@@ -271,7 +257,7 @@ static void test_steps(int steps, uint32_t seed) {
     std::printf("%d steps: %ld copies behind the drafter, %ld in its place, %ld shortened by the budget, %ld by doomed rows (%ld with a copy), "
                 "%ld with more than 9 rows, %ld steps with two of these, %ld probes, %ld without planned drafts\n",
                 steps, seen.behind, seen.instead, seen.cut, seen.dead, seen.dead_behind, seen.long_ones, seen.two_long, seen.probes, seen.none_planned);
-    CHECK(seen.most == 15 && seen.behind && seen.instead && seen.cut && seen.dead_behind && seen.two_long && seen.probes && seen.none_planned && seen.whole, "every case came up");
+    CHECK(seen.most == 15 && seen.behind && seen.instead && seen.cut && seen.dead_behind && seen.two_long && seen.probes && seen.none_planned, "every case came up");
 }
 
 // The word-for-word lookup in front of the drafter: with how many chats it runs, and that a chat with an offer skips it.
@@ -325,8 +311,233 @@ static void test_lookup() {
     CHECK(most(nullptr, true, true) == 0 && most("4", true, true) == 0, "a chat that is offered a copy with changes does not ask it");
 }
 
+// Word-for-word copies behind the drafter's tokens, from the cut of the row budget to the tokens that go out, over whole
+// answers: which chat gets one (DS41_COPY_BEHIND_CUT), and that every draft that holds is committed, a copied one too.
+struct Tails {
+    struct Chat {
+        ds41::RequestSpecState spec_state;
+        ds41::c1::C1AdaptiveDepthState c1_adapt_state;
+        ds41::CopyPredictionDrafter copy_drafter;
+        std::unique_ptr<EditCopy> edit_copy;
+        std::unique_ptr<ds41::pld::PromptLookup> pld_index;
+        std::vector<int32_t> history, truth; // the answer it gives, whatever is drafted
+        int next_pos = 0, generated = 0;
+        int32_t last_token = 0;
+        bool ignore_eos = true;
+        struct { float temperature = 0.f; int max_tokens = 0; } params;
+        struct { void append_token(int32_t, uint64_t) {} } kv;
+        void on_committed_token(int32_t t) { pld_index->append(t); history.push_back(t); }
+    };
+    struct State {
+        std::map<uint64_t, Chat> reqs;
+        ds41::stoch_sam::StochasticSamConfig stoch_sam_cfg;
+        ds41::edit_copy::Config edit_copy_cfg;
+        ds41::c1::C1AdaptConfig c1_adapt_cfg;
+        struct { bool sweep = false; } profiled_budget_cfg;
+        struct { bool cold_shield_enabled() const { return false; } int logits_buf_rows() const { return 64; } } tp4_runtime;
+        ds41::corpus_suffix::CorpusSuffixConfig corpus_suffix_cfg;
+        ds41::corpus_suffix::ReadOnlyCorpusSuffixTree corpus_suffix_tree;
+        ds41::StaticSpecCostTable static_spec_cost;
+        std::vector<std::vector<int32_t>> slot_history;
+        ds41::spec_mem::PersistentSpecMemory spec_memory;
+        std::unique_ptr<ds41::tage_ras::TageRasPredictor> tage_ras;
+        bool sam_chain_enabled = true, spec_mem_enabled = false, copy_behind_cut = true, use_tp4_runtime = true;
+        int sam_chain_max = 4, copy_draft_min_len = 2;
+    };
+    long steps = 0, behind = 0, behind_cut = 0, left_out = 0, copied = 0, partly = 0;
+
+    std::vector<std::vector<int32_t>> run(int chats, bool on, bool smdp, uint32_t seed) {
+        std::mt19937 rng(seed);
+        const auto pick = [&](int a, int b) { return a + static_cast<int>(rng() % static_cast<uint32_t>(b - a + 1)); };
+        State state;
+        State* engine = &state;
+        engine->copy_behind_cut = on;
+        engine->slot_history.resize(static_cast<size_t>(chats));
+#include "slot.inc"
+        ;
+        const int max_k_neural = 5, max_model_len = 100000, verify_limit = 64, batch_row_limit = 64, b2_k_limit = ds41::runtime::kMaxSpecK;
+        const auto step_verify_mode = ds41::bverify::SpecVerifyMode::Gumbel;
+        const bool c1_edit_copy_step = false, budget_step = false, profiled_budget_step = true, binv_exact = true, c1_bayes_tree_active = false, routing_step = false;
+        const bool sam_chain_conc_ok = true; // as with DS41_SAM_CHAIN_MAX_B=3
+        const int planned_num_forks = 0;
+        const double c1_kv_delta_ms = 0.0;
+        const ds41::c1::TreeCostV2Config step_tree_cost_v2;
+        const struct { int add = 0; } long_draft;
+        const std::vector<int32_t> c1_corpus_tail_planned;
+        constexpr size_t kQueryHistTail = 64u;
+        std::vector<int32_t> query_tail;
+        const auto is_tp2_probe = [](const auto&) { return false; };
+
+        for (int b = 0; b < chats; ++b) { // an answer that repeats pieces of its prompt
+            Chat& r = engine->reqs[static_cast<uint64_t>(b)];
+            std::vector<int32_t> prompt;
+            for (int i = 0; i < 400; ++i) prompt.push_back(10 + pick(0, 3000));
+            while (r.truth.size() < 300) {
+                const int from = pick(0, 370), n = pick(8, 30);
+                r.truth.insert(r.truth.end(), prompt.begin() + from, prompt.begin() + from + n);
+                r.truth.push_back(4000 + pick(0, 3000));
+            }
+            r.params.max_tokens = static_cast<int>(r.truth.size());
+            r.pld_index = std::make_unique<ds41::pld::PromptLookup>();
+            r.pld_index->append_batch(prompt.data(), prompt.size());
+            r.history = prompt;
+            r.on_committed_token(r.last_token = r.truth[0]);
+            r.generated = 1;
+        }
+        std::vector<std::vector<int32_t>> out(static_cast<size_t>(chats));
+        for (int b = 0; b < chats; ++b) out[static_cast<size_t>(b)].push_back(engine->reqs[static_cast<uint64_t>(b)].truth[0]);
+
+        for (bool open = true; open && g_fail < 50;) {
+            std::vector<SpecDecodeSlot> dec_slots;
+            std::vector<int32_t> draft_toks;
+            std::vector<float> draft_confs;
+            std::vector<int> planned, kept;
+            for (auto& [id, r] : engine->reqs) {
+                if (r.generated >= r.params.max_tokens) continue;
+                const int left = r.params.max_tokens - r.generated - 1;
+                r.next_pos = static_cast<int>(r.history.size()) - 1;
+                SpecDecodeSlot sds{};
+                sds.req_id = id;
+                sds.slot_id = static_cast<int32_t>(id);
+                sds.base_pos = r.next_pos;
+                engine->slot_history[static_cast<size_t>(id)] = r.history;
+                sds.k_slot = std::min(max_k_neural, left);
+                planned.push_back(sds.k_slot);
+                if (sds.k_slot > 0) {
+                    sds.neural_idx = static_cast<int32_t>(draft_confs.size()) / max_k_neural;
+                    const int wrong = pick(0, 9); // the first token the drafter has wrong, mostly none
+                    for (int j = 0; j < max_k_neural; ++j) {
+                        draft_toks.push_back(j < sds.k_slot && j != wrong ? r.truth[static_cast<size_t>(r.generated + j)] : 9000 + j);
+                        draft_confs.push_back(0.9f);
+                    }
+                }
+                dec_slots.push_back(std::move(sds));
+            }
+            if (dec_slots.empty()) break;
+            ++steps;
+            // The row budget, or the planner of DS41_SMDP_RLS, gives some chats fewer tokens.
+            struct { std::vector<int32_t> k_alloc; } bplan;
+            for (const int k : planned) bplan.k_alloc.push_back(pick(0, 1) ? k : pick(0, k));
+            for (size_t i = 0; i < dec_slots.size(); ++i) {
+                if (smdp) {
+                    if (dec_slots[i].neural_idx >= 0 &&
+#include "smdp.inc"
+                } else if (dec_slots[i].k_slot > 0) {
+                    dec_slots[i].keep_drafts(bplan.k_alloc[i]);
+                }
+                kept.push_back(std::min(planned[i], bplan.k_alloc[i]));
+            }
+            int cur_batch_rows = 0;
+            for (auto& sds : dec_slots) {
+#include "split.inc"
+                cur_batch_rows += sds.k_slot + 1;
+            }
+            const std::vector<int> sam_slot_lead_caps(dec_slots.size(), ds41::runtime::kMaxSpecK);
+
+            // What each chat should get: what the lookup says for its text and its own drafts.
+            std::vector<std::vector<int32_t>> want(dec_slots.size());
+            for (size_t i = 0; i < dec_slots.size(); ++i) {
+                const Chat& r = engine->reqs.at(dec_slots[i].req_id);
+                const int k = kept[i], room = std::min({4, ds41::runtime::kMaxSpecK - k, r.params.max_tokens - r.generated - 1 - k});
+                if (k < 1 || room < 2) continue;
+                std::vector<int32_t> text(r.history.end() - 65, r.history.end());
+                text.insert(text.end(), draft_toks.begin() + dec_slots[i].neural_idx * max_k_neural, draft_toks.begin() + dec_slots[i].neural_idx * max_k_neural + k);
+                const auto copy = r.pld_index->propose_for_tail(text.data(), text.size(), room);
+                if (copy.count < 2) continue;
+                if (!on && dec_slots.size() == 2 && k < planned[i]) { ++left_out; continue; }
+                want[i].assign(copy.tokens, copy.tokens + copy.count);
+                ++behind;
+                behind_cut += k < planned[i];
+            }
+#include "tail.inc"
+            int rows = 0;
+            for (size_t i = 0; i < dec_slots.size(); ++i) {
+                const auto& sds = dec_slots[i];
+                CHECK(sds.sam_chain_tokens == want[i], "%zu chats, switch %d: %zu tokens behind %d of %d, want %zu", dec_slots.size(), on, sds.sam_chain_tokens.size(), kept[i], planned[i], want[i].size());
+                CHECK(sds.k_slot == kept[i] + static_cast<int>(want[i].size()) && sds.k_neural == kept[i], "chat %zu: %d drafts", i, sds.k_slot);
+                rows += sds.k_slot + 1;
+            }
+            CHECK(rows == cur_batch_rows, "%d rows, counted %d", rows, cur_batch_rows);
+
+            // The pass: every row draws the next token of the answer as long as the drafts in front of it hold.
+            struct Drawn { int32_t token_id; };
+            struct { std::vector<Drawn> sampled; } fout;
+            for (auto& sds : dec_slots) {
+                const Chat& r = engine->reqs.at(sds.req_id);
+                sds.batch_offset = static_cast<int32_t>(fout.sampled.size());
+                bool holds = true;
+                for (int j = 0; j <= sds.k_slot; ++j) {
+                    const int32_t next = r.truth[static_cast<size_t>(r.generated + j)];
+                    fout.sampled.push_back({holds ? next : 8000 + j});
+                    holds = holds && j < sds.k_slot && sds.draft_token_at(j, draft_toks, max_k_neural) == next;
+                }
+            }
+            const int32_t live_rows = std::numeric_limits<int32_t>::max();
+            std::vector<ds41_step_token_t> produced;
+            std::vector<uint64_t> finished_ids;
+            for (size_t i = 0; i < dec_slots.size(); ++i) {
+                const auto& sds = dec_slots[i];
+                Chat& r = engine->reqs.at(sds.req_id);
+                int right = 0;
+                while (right < sds.k_slot && sds.draft_token_at(right, draft_toks, max_k_neural) == r.truth[static_cast<size_t>(r.generated + right)]) ++right;
+                const int before = r.generated;
+                int32_t step_emit_toks[ds41::kv_layout::kMaxCopyK + 8]{};
+                int step_emit_n = 0, accepted_primary = 0;
+                bool took_sibling = false;
+                int32_t hit_fork_idx = -1, cut_hit = 0, end_hit = 0;
+                // No draft of the GPU pipeline, no fork, no block verify.
+                struct Packet { int accepted_primary, hit, count; int32_t tokens[16]; int reason; };
+                const Packet* packet = nullptr;
+                struct { int accepted_primary, num_emitted; bool took_sibling; int32_t emitted_tokens[16]; } fork_vr{};
+                struct Block { int accepted_drafts, fork_took_sib_idx; int32_t final_token, fork_sib_bonus_tok, fork_sib_bonus_tok2; };
+                const std::vector<Block> bv_outs;
+                const bool is_fork_slot0 = false, used_fork_exact_fp64 = false, used_bv = false, bv_sparse_fork_active = false;
+                const int fork_active_count = 0;
+                const int32_t fork_depths[4]{}, fork_alt_toks[4]{}, fork_lens[4]{}, fork_sib_batch_rows[4]{}, fork_cont_toks[8]{};
+#include "live.inc"
+#include "accept.inc"
+                const bool grammar_inc_check = false, quarantined = false;
+                const auto check_sampled_row = [](const Chat&, uint64_t, const Drawn&) { return true; };
+                const auto advance_req_grammar_locked = [](const Chat&, uint64_t, int32_t, bool&) { return true; };
+                int emitted = 0, accepted_drafts = 0;
+                bool req_done = false;
+                int32_t last_emitted_tok = r.last_token;
+                const int stream_count = step_emit_n;
+                produced.clear();
+#include "commit.inc"
+                r.last_token = last_emitted_tok;
+                CHECK(accepted_primary == right && accepted_drafts == right && emitted == right + 1, "%d of %d drafts hold, %d counted, %d tokens go out", right, sds.k_slot, accepted_primary, emitted);
+                CHECK(produced.size() == static_cast<size_t>(emitted) && r.generated == before + emitted, "every token goes out once");
+                CHECK(req_done == (r.generated == r.params.max_tokens) && finished_ids.empty() == !req_done, "the end");
+                finished_ids.clear();
+                for (size_t j = 0; j < produced.size(); ++j) {
+                    const bool copy = static_cast<int>(j) < right && static_cast<int>(j) >= kept[i];
+                    CHECK(produced[j].token_id == r.truth[static_cast<size_t>(before) + j], "token %zu", j);
+                    CHECK(produced[j].from_sam == copy, "token %zu of %d from the drafter: marked %d", j, kept[i], produced[j].from_sam);
+                    out[static_cast<size_t>(sds.req_id)].push_back(produced[j].token_id);
+                    copied += copy;
+                }
+                partly += right > kept[i] && right < sds.k_slot;
+            }
+        }
+        for (auto& [id, r] : engine->reqs) CHECK(out[static_cast<size_t>(id)] == r.truth, "the whole answer of chat %d", static_cast<int>(id));
+        return out;
+    }
+};
+static void test_tails() {
+    Tails t;
+    for (const int chats : {1, 2, 3})
+        for (const bool smdp : {false, true})
+            for (uint32_t seed = 1; seed <= 4; ++seed)
+                CHECK(t.run(chats, true, smdp, seed) == t.run(chats, false, smdp, seed), "the switch changes no text");
+    std::printf("%ld steps: %ld copies behind the drafter's tokens, %ld of them behind a cut, %ld left out there, %ld copied tokens committed, %ld copies held in part\n",
+                t.steps, t.behind, t.behind_cut, t.left_out, t.copied, t.partly);
+    CHECK(t.behind > t.behind_cut && t.behind_cut && t.left_out && t.copied && t.partly, "every case came up");
+}
+
 int main() {
     test_lookup();
+    test_tails();
     test_steps(1200, 1);
     if (g_fail) std::printf("%ld checks failed\n", g_fail);
     else std::printf("copies in the step: all checks passed\n");

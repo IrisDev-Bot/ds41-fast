@@ -4414,8 +4414,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 for (int32_t i = 0; i < B_smdp; ++i) {
                     if (dec_slots[static_cast<size_t>(i)].neural_idx >= 0 &&
                         dec_slots[static_cast<size_t>(i)].k_slot > 0) {
-                        dec_slots[static_cast<size_t>(i)].k_slot =
-                            std::min(dec_slots[static_cast<size_t>(i)].k_slot, bplan.k_alloc[i]);
+                        dec_slots[static_cast<size_t>(i)].keep_drafts(bplan.k_alloc[i]);
                     }
                 }
             } else if (c1_bayes_tree_active && fork_top2_ready && fork_is_gumbel_posterior &&
@@ -5471,9 +5470,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
 
                 for (size_t sds_idx = 0; sds_idx < dec_slots.size(); ++sds_idx) {
                     auto& sds = dec_slots[sds_idx];
-                    if (sds.used_copy_draft || sds.neural_idx < 0 || sds.k_neural < 1) {
-                        continue;
-                    }
+                    if (sds.used_copy_draft || sds.neural_idx < 0 || sds.k_neural < 1) continue;
                     const auto& r = engine->reqs.at(sds.req_id);
                     const bool is_greedy = (r.params.temperature <= 0.0f);
                     const bool is_stoch_sam = (!is_greedy) && engine->stoch_sam_cfg.enabled && sds.use_block_verify;
@@ -5515,8 +5512,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     // Keep calibration sweep verify M exact by skipping post-budget SAM expansion during sweep.
                     if (profiled_budget_step && engine->profiled_budget_cfg.sweep) continue;
                     // DS41_COPY_BEHIND_CUT=0: the rows behind a shortened draft were not worth their time, a copy there is not either.
-                    const bool not_behind_cut = !engine->copy_behind_cut && dec_slots.size() >= 2 && sds.cut;
-                    if (not_behind_cut) continue;
+                    if (!engine->copy_behind_cut && dec_slots.size() == 2 && sds.cut) continue;
                     const bool conc_ok_slot = (is_stoch_sam && binv_exact) ? true : sam_chain_conc_ok;
                     if (!engine->sam_chain_enabled || engine->sam_chain_max <= 0 || !conc_ok_slot) continue;
                     const int max_k_pos = std::max(0, (max_model_len - 1) - r.next_pos);

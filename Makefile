@@ -374,11 +374,15 @@ $(COPY_STEP_GEN)/read.inc: src/engine/12_step_tp4.cuh src/engine/14_c_api.cuh te
 		cut 'if (dec_slots[i].k_slot > 0 &&' \
 		dead 'if (tp2_gov_step && engine->tp2_dynamic_k.dead_rows_cfg().enabled &&' \
 		split 'sds.k_neural =' \
-		behind 'const bool not_behind_cut =' \
+		smdp 'dec_slots[static_cast<size_t>(i)].k_slot > 0) {' \
+		tail 'for (size_t sds_idx = 0; sds_idx < dec_slots.size(); ++sds_idx) {\nauto& sds = dec_slots[sds_idx];\nif (sds.used_copy_draft || sds.neural_idx < 0 || sds.k_neural < 1) continue;' \
+		live 'const int32_t slot_live        =' \
+		accept 'if (packet) {\naccepted_primary = packet->accepted_primary;' \
+		commit 'for (int j = 0; j < stream_count; ++j) {' \
 		trace 'q.neural   ='
 	python3 -B tests/extract_methods.py --each src/engine/14_c_api.cuh $(@D) read 'eng->copy_draft_max_chats ='
 
-COPY_STEP_DEPS := tests/test_copy_step_host.cpp tests/edit_copy_toy.hpp $(COPY_STEP_GEN)/read.inc include/ds41_edit_copy.hpp include/ds41_prompt_lookup.hpp include/ds41_profiled_budget.hpp include/ds41_dspark_adapt_blk.hpp include/ds41_c1_adaptive_depth.hpp include/ds41_request_spec_state.hpp include/ds41_spec.hpp include/ds41_spec_memory.hpp include/ds41_spec_trace.hpp include/ds41_stochastic_sam.hpp include/ds41_tp2_dynamic_k.hpp include/ds41_tp2_knapsack_k.hpp include/ds41_kv_layout.hpp
+COPY_STEP_DEPS := tests/test_copy_step_host.cpp tests/edit_copy_toy.hpp $(COPY_STEP_GEN)/read.inc include/ds41_edit_copy.hpp include/ds41_prompt_lookup.hpp include/ds41_profiled_budget.hpp include/ds41_dspark_adapt_blk.hpp include/ds41_c1_adaptive_depth.hpp include/ds41_request_spec_state.hpp include/ds41_spec.hpp include/ds41_spec_memory.hpp include/ds41_spec_trace.hpp include/ds41_stochastic_sam.hpp include/ds41_tp2_dynamic_k.hpp include/ds41_tp2_knapsack_k.hpp include/ds41_kv_layout.hpp include/ds41_corpus_suffix.hpp include/ds41_draft_end.hpp include/ds41_tp2_cold_shield.hpp include/ds41_block_verify.hpp include/ds41_fast.h
 $(BUILD)/test_copy_step_host: $(COPY_STEP_DEPS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) -I$(COPY_STEP_GEN) $< -o $@
 test-host: $(BUILD)/test_copy_step_host

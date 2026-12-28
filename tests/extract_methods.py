@@ -4,7 +4,8 @@
 ClusterMesh needs CUDA and verbs as a whole, but single methods do not. Usage:
     extract_methods.py [--launches] SOURCE OUTPUT 'signature start' ['signature start' ...]
     extract_methods.py --each SOURCE DIRECTORY NAME 'signature start' [NAME 'signature start' ...]
-Each signature start must match exactly one place in SOURCE. The copy ends at the closing brace of the body and
+Each signature start must match exactly one place in SOURCE; `\\n` in it stands for a line break and the indentation behind
+it. The copy ends at the closing brace of the body, or of its last `else`, and
 starts at the `template <...>` line right above the signature, if there is one.
 A start that ends with `=` is a statement: the copy ends at its semicolon.
 --each writes every copy to a file of its own, DIRECTORY/NAME.inc.
@@ -21,9 +22,10 @@ LAUNCH = re.compile(r"([\w:]+(?:<[\w:()]+>)?)<<<([^;{}]*?)>>>\(")
 
 
 def method(text: str, start: str) -> str:
-    if text.count(start) != 1:
-        raise SystemExit(f"{start!r} matches {text.count(start)} places, want 1")
-    begin = text.index(start)
+    places = [m.start() for m in re.finditer(r"\n[ \t]*".join(map(re.escape, start.split("\\n"))), text)]
+    if len(places) != 1:
+        raise SystemExit(f"{start!r} matches {len(places)} places, want 1")
+    begin = places[0]
     head = re.search(r"^[ \t]*template <[^\n]*>\n[ \t]*\Z", text[:begin], re.M)
     if head:
         begin = head.start()
@@ -36,7 +38,7 @@ def method(text: str, start: str) -> str:
             depth += 1
         elif token.group() == "}":
             depth -= 1
-            if depth == 0 and not statement:
+            if depth == 0 and not statement and not re.match(r"\s*else\b", text[token.end():]):
                 return text[begin:token.end()]
     raise SystemExit(f"{start!r} has no end")
 
