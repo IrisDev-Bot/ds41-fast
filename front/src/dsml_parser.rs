@@ -111,7 +111,7 @@ impl MarkedText {
     }
 
     /// Move the first `n` bytes, with their marks, to the end of `out`.
-    fn move_prefix(&mut self, n: usize, out: &mut MarkedText) {
+    pub(crate) fn move_prefix(&mut self, n: usize, out: &mut MarkedText) {
         let base = out.text.len();
         out.text.push_str(&self.text[..n]);
         out.marks.extend(self.marks.iter().take_while(|&&m| m < n).map(|m| base + m));
@@ -133,6 +133,14 @@ impl MarkedText {
 
     fn find(&self, needle: &Marker) -> Option<usize> {
         self.find_from(0, needle)
+    }
+
+    /// The place behind each `</think>` that stands at `at`. The model can write it twice in a row; the second is no text either.
+    fn behind_think_closes(&self, mut at: usize) -> usize {
+        while self.find_from(at, &THINK_CLOSE) == Some(at) {
+            at += THINK_CLOSE.text.len();
+        }
+        at
     }
 
     fn has_mark_in(&self, from: usize, to: usize) -> bool {
@@ -183,7 +191,7 @@ fn split_thinking(raw: &MarkedText, thinking_prefilled: bool) -> (&str, usize) {
         return ("", 0);
     }
     match raw.find(&THINK_CLOSE) {
-        Some(end_t) => (raw.text[..end_t].trim_start_matches('\n'), end_t + THINK_CLOSE.text.len()),
+        Some(end_t) => (raw.text[..end_t].trim_start_matches('\n'), raw.behind_think_closes(end_t)),
         None => (raw.text.trim_start_matches('\n'), raw.len()),
     }
 }
@@ -507,6 +515,8 @@ pub struct StreamingDsmlSseState {
     buf: MarkedText,
     param_names: Vec<String>, // of the open invoke
     seen_reasoning_non_nl: bool,
+    /// Directly behind the thinking: nothing of the answer has come yet.
+    behind_thinking: bool,
     prose: Prose,
     next_tool_index: usize,
     completed_tool_calls: usize,
@@ -527,6 +537,7 @@ impl StreamingDsmlSseState {
             buf: MarkedText::with_capacity(128),
             param_names: Vec::new(),
             seen_reasoning_non_nl: false,
+            behind_thinking: false,
             prose: Prose::default(),
             next_tool_index: 0,
             completed_tool_calls: 0,
@@ -595,7 +606,8 @@ impl StreamingDsmlSseState {
                             self.seen_reasoning_non_nl = true;
                             push_coalesced_event(out, StreamEvent::ReasoningDelta(emit.to_string()));
                         }
-                        self.buf.drain_to(pos + THINK_CLOSE.text.len());
+                        self.buf.drain_to(pos);
+                        self.behind_thinking = true;
                         self.phase = DsmlStreamPhase::Prose;
                         continue;
                     }
@@ -632,6 +644,14 @@ impl StreamingDsmlSseState {
                 }
 
                 DsmlStreamPhase::Prose => {
+                    if self.behind_thinking {
+                        self.buf.drain_to(self.buf.behind_think_closes(0));
+                        // A stop word can hold back the last bytes of a `</think>`.
+                        if !is_done && self.buf.holdback(&THINK_CLOSE) == self.buf.len() {
+                            break;
+                        }
+                        self.behind_thinking = false;
+                    }
                     if let Some(open_pos) = self.buf.find(&CALLS_OPEN) {
                         let before = self.buf.text[..open_pos].to_string();
                         self.buf.drain_to(open_pos + CALLS_OPEN.text.len());

@@ -10,6 +10,7 @@
 - **A budget for the thinking:** `thinking_token_budget` in a chat request ends the thinking after so many tokens, so that `max_tokens` leaves room for the answer or a tool call ([how](docs/running.md#a-budget-for-the-thinking)). `thinking_budget_reached` in the answer says if it happened. Requests without it are as before. Asked for by `@Muwahhidun` ([#78](https://github.com/knapcio/ds41-fast/issues/78)).
 - **`/v1/messages`** counts the thinking in `usage.output_tokens_details.thinking_tokens`, as Anthropic's API does. Thanks to Julien Malka ([PR #83](https://github.com/knapcio/ds41-fast/pull/83)).
 - **Vision takes WebP pictures, too** (issue&nbsp;#84 and PR&nbsp;#86, both by `@trevtravtrev`): lossy and lossless, with or without alpha. Of an animated file the model sees the first frame. The decoder is part of the server, so there is nothing to install, and the limits are the same as for PNG and JPEG.
+- **Fixed:** when the model wrote `</think>` twice in a row, the second one stood at the start of the answer.
 
 **Fixed**
 

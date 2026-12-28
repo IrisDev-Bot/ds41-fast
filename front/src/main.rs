@@ -14708,6 +14708,46 @@ sys.stdout.buffer.write(out.tobytes())
         encoding1214::EncodedPrompt { text: text.to_string(), special_spans }
     }
 
+    /// The model writes `</think>` once more: v0.20.3 showed it at the start of the answer.
+    #[test]
+    fn a_second_think_close_is_not_part_of_the_answer() {
+        use dsml_parser::{trusted, MarkedText, StreamEvent, StreamingDsmlSseState};
+        let spelled = |text: &str| {
+            let mut plain = MarkedText::default();
+            plain.parts_mut().0.push_str(text);
+            plain
+        };
+        // In pieces, as they arrive. With tokens that only spell the marker it is text.
+        let cases = [
+            (vec![trusted("plan</think>"), trusted("</think>"), trusted("OK")], "OK"),
+            (vec![trusted("plan</think></think></think>\n\nOK")], "\n\nOK"),
+            (vec![trusted("plan"), trusted("</think></think>")], ""),
+            (vec![trusted("plan</think>"), spelled("</think>OK")], "</think>OK"),
+            (vec![trusted("plan</think>"), spelled("</th"), spelled("OK")], "</thOK"),
+            (vec![trusted("plan</think>O"), trusted("</think>K")], "O</think>K"),
+        ];
+        for (pieces, want) in cases {
+            let mut raw = MarkedText::default();
+            pieces.iter().for_each(|p| raw.push(p));
+            // The last marker behind the thinking is also cut, as a stop word that begins with its end does it.
+            let (mut cut, mut held) = (MarkedText::default(), raw.clone());
+            if let Some(at) = raw.as_str().rfind("</think>").filter(|&at| at > "plan".len()) {
+                held.move_prefix(at + 5, &mut cut);
+            }
+            for pieces in [pieces, vec![cut, held]] {
+                let mut state = StreamingDsmlSseState::new(true, false);
+                let mut events = Vec::new();
+                for (i, piece) in pieces.iter().enumerate() {
+                    state.push(piece, i + 1 == pieces.len(), &format_non_string_param_json, &mut events);
+                }
+                let text: String = events.iter().filter_map(|e| if let StreamEvent::TextDelta(t) = e { Some(t.as_str()) } else { None }).collect();
+                assert_eq!(text, want, "{raw:?}");
+            }
+            let full = dsml_parser::parse_completion(&raw, true, false);
+            assert_eq!((full.reasoning.as_str(), full.content.as_str()), ("plan", want));
+        }
+    }
+
     #[test]
     fn generated_dsml_call_without_tools_never_reaches_content() {
         const CALL: &str = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"run\">\n\
