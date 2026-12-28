@@ -15,7 +15,7 @@ The generated tokens stay the same. Measured with one chat over 30 prompts, with
 **Fixed**
 
 - `reasoning_effort` in `chat_template_kwargs` counts, too. The field at the top level wins if both are there.
-- `/v1/responses`: when the engine fails in the middle of a stream, the text or function call so far is closed and listed in the answer. The input of a custom tool stays open, so that no client runs half of it.
+- `/v1/responses`: when the engine fails in the middle of a stream, the text so far is closed and listed in the answer. An open tool call is left out.
 - When one of the readers of Engram rows breaks, later prompts no longer read these rows twice. Too little memory in one of them no longer ends the server at once.
 - `DS41_PAGE_KINDS=0` no longer measures the memory at the start. An empty value now means the default.
 - The start log also shows `DS41_KV_SEARCH_ASIDE` when it is on by default.

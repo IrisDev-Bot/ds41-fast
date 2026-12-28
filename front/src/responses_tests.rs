@@ -521,23 +521,28 @@ fn engine_failure_mid_stream_ends_with_response_failed() {
 }
 
 #[test]
-fn engine_failure_in_a_call_closes_a_function_call_but_no_custom_input() {
+fn a_client_can_go_on_after_an_engine_failure_in_a_call() {
     let cut = |end: &str| &CALLS[..CALLS.find(end).unwrap()];
-    for (sent, open) in [(cut("</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"lines"), 0), (cut("\n\\tż"), 1)] {
-        let b = Backend::new(&[(sent, 1)]);
+    // In a function call, and in the custom call after a complete one.
+    for (sent, done) in [(cut("</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"lines"), 2), (cut("\n\\tż"), 3)] {
+        let b = Backend::new(&[(sent, 1), ("k</think>fine", 1)]);
         *b.runs.lock().unwrap()[0].last_mut().unwrap() = Err(-6);
-        let ev = events(&b, &new_store(), &format!(r#"{{"input":"hi","stream":true,{TOOLS}}}"#));
+        let st = new_store();
+        let ev = events(&b, &st, &format!(r#"{{"input":"hi","stream":true,{TOOLS}}}"#));
         let (name, data) = ev.last().unwrap();
         assert_eq!(name, "response.failed");
-        let count = |name: &str| ev.iter().filter(|(n, _)| n == name).count();
-        assert_eq!(count("response.output_item.added"), count("response.output_item.done") + open);
-        let items = output(data.get("response").unwrap());
-        assert_eq!(items.len(), count("response.output_item.done"));
-        assert_eq!(count("response.custom_tool_call_input.done"), 0);
-        let call = items.last().unwrap();
-        assert_eq!((text(call, "type"), text(call, "name")), ("function_call", "read_file"));
-        assert_eq!(text(call, "status"), if open == 0 { "incomplete" } else { "completed" });
-        assert_eq!(parse_json(text(call, "arguments")).is_err(), open == 0);
+        // The open call was announced, but is neither done nor listed.
+        let items: Vec<_> = ev.iter().filter(|(n, _)| n == "response.output_item.done").map(|(_, d)| d.get("item").unwrap().clone()).collect();
+        assert_eq!(ev.iter().filter(|(n, _)| n == "response.output_item.added").count(), done + 1);
+        assert_eq!(items.len(), done);
+        assert_eq!(raw_items(&items), raw_items(output(data.get("response").unwrap())));
+        // The client keeps every item that was done and sends it again.
+        let mut again = raw_items(&items);
+        if done == 3 {
+            again += &format!(r#",{{"type":"function_call_output","call_id":"{}","output":"x"}}"#, text(&items[2], "call_id"));
+        }
+        let v = post(&b, &st, &format!(r#"{{"input":[{{"role":"user","content":"hi"}},{again},{{"role":"user","content":"go on"}}],{TOOLS}}}"#));
+        assert_eq!(text(&v, "status"), "completed");
     }
 }
 
