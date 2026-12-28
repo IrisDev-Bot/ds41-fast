@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <random>
@@ -381,6 +382,216 @@ bool same_bits(const std::vector<float>& a, const std::vector<float>& b) {
     return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
 }
 
+// The copies can sit in the queue while the host binds a bank and publishes a seed.
+enum class Damage { None, Pinned, Duplicate, Evict, Overwrite, Order };
+bool mapped_sweep(const Prompt& p, int step, Damage damage) {
+    constexpr int E = wl::kNumExperts;
+    const int n = int(p.active.size());
+    std::array<bool, E> resident{}, active{}, written{};
+    std::array<const uint8_t*, E> slots{}, saved{};
+    std::vector<int> needed;
+    for (int e : p.active) {
+        active[e] = true;
+        if ((e * 17 + 3) % 5 < 3) {
+            resident[e] = true;
+            slots[e] = at(e);
+        } else needed.push_back(e);
+    }
+    std::array<int32_t, 3 * E + 2> pin{};
+    pin.front() = pin.back() = -1;
+    auto* map = pin.data() + 1;
+    const int hot = wl::resident_w13_map(map, p.active.data(), n, resident.data(), slots.data());
+    CHECK(hot > 1 && hot + int(needed.size()) == n && pin.front() == -1 && pin.back() == -1);
+    const int victim = p.active[map[hot - 1]];
+    if (damage == Damage::Pinned) std::memset(map + E, 0, E * sizeof(*slots.data()));
+    if (damage == Damage::Duplicate) map[1] = map[0];
+    std::memcpy(saved.data(), map + E, sizeof(saved));
+    std::vector<float> vals(p.pair_vals.size()), out = p.shared;
+    auto source = p.pair_vals;
+    if (damage == Damage::Order) {
+        std::vector<int> first_pair(p.M);
+        for (size_t j = 0; j < p.slot.size(); ++j) {
+            if (p.slot[j] == 0) first_pair[p.rows[j]] = int(j);
+            if (p.slot[j] == 1) {
+                auto a = source.begin() + first_pair[p.rows[j]] * p.H;
+                std::swap_ranges(a, a + p.H, source.begin() + j * p.H);
+            }
+        }
+    }
+    const auto write = [&](int i, const auto& table) {
+        if (i < 0 || i >= n || written[i] || table[p.active[i]] != at(p.active[i])) return false;
+        written[i] = true;
+        std::copy(source.begin() + p.offs[i] * p.H, source.begin() + p.offs[i + 1] * p.H,
+                  vals.begin() + p.offs[i] * p.H);
+        return true;
+    };
+    for (int j = 0; j < hot; ++j) if (!write(map[j], saved)) return false;
+    if (damage == Damage::Evict) slots[victim] = at(E);
+    if (damage == Damage::Overwrite) vals[p.offs[map[hot - 1]] * p.H] += 20;
+    int lo = 0;
+    for (int start = 0, idx = 0; start < int(needed.size()); ++idx) {
+        const int end = std::min(int(needed.size()), start + step + idx % 3);
+        const int hi = end == int(needed.size()) ? E : needed[end];
+        const auto wave = wl::make_eid_wave(resident, active, idx, lo, hi);
+        const auto part = wl::find_wave_csr_slice(p.active.data(), n, lo, hi);
+        CHECK(part.valid && wave.num_active_cold() == end - start);
+        for (int e : wave.active_cold_eids) slots[e] = at(e);
+        for (int j = start; j < end; ++j) {
+            const int i = map[hot + j];
+            if (!write(i, slots) || p.active[i] != needed[j]) return false;
+        }
+        for (int e : wave.hot_eids) if (slots[e] != saved[e]) return false;
+        const int first = part.ei_begin, count = part.ei_count;
+        uint32_t fault = 0;
+        CHECK(sp::tp2_w2_wave_accum_ref_host(p.offs.data() + first, p.active.data() + first, count, slots.data(),
+                                             p.rows.data(), p.slot.data(), vals.data(), out.data(), out.data(), p.H, &fault));
+        CHECK(!fault);
+        for (int e : wave.active_eids) slots[e] = nullptr;
+        lo = hi;
+        start = end;
+    }
+    return same_bits(out, sweep({&p}, resident, 40, false).out[0]);
+}
+
+void test_resident_w13() {
+    for (const char* v : {"", "0", "1", "99", "768", "2000", "-200", "100x", "99999999999"})
+        CHECK(!wl::early_w13_vote(v, 768));
+    CHECK(!wl::early_w13_vote(nullptr, 768) && !wl::early_w13_vote("300", 300));
+    const uint64_t v = wl::early_w13_vote("300", 768);
+    const uint64_t votes[] = {v | 1 | (378ULL << 16), v | 6 | (360ULL << 32)};
+    const uint64_t split[] = {v, wl::early_w13_vote("200", 768)}, off[] = {v, 0};
+    CHECK(wl::early_w13_agreed(2, votes) == 300 && !wl::early_w13_agreed(2, split));
+    CHECK(!wl::early_w13_agreed(2, nullptr) && !wl::early_w13_agreed(2, off));
+    for (int world : {1, 3, 4}) CHECK(!wl::early_w13_agreed(world, votes));
+    CHECK(!wl::early_w13_layer(0, 100) && !wl::early_w13_layer(100, 0) && !wl::early_w13_layer(100, 1));
+    CHECK(wl::early_w13_layer(100, 2));
+    for (int limit : {100, 200, 300, 600, 767}) {
+        CHECK(wl::early_w13_vote(std::to_string(limit).c_str(), 768) == uint64_t(limit) << 3);
+        CHECK(wl::early_w13_chunk(limit, 100, 16384, -1, true));
+        CHECK(wl::early_w13_chunk(limit, limit, 100000, -1, true));
+        CHECK(!wl::early_w13_chunk(limit, limit + 1, 16384, -1, true));
+        CHECK(!wl::early_w13_chunk(limit, 300, 16384, 16384, true));
+        CHECK(!wl::early_w13_chunk(limit, 300, 16384, -1, false));
+        CHECK(!wl::early_w13_chunk(limit, 300, 0, -1, true));
+    }
+    std::mt19937 rng(59);
+    for (int m : {100, 200, 300, 600, 767}) {
+        const Prompt p(m, wl::kNumExperts, rng);
+        for (int step : {1, 4, 8, 18, 30, 384}) CHECK(mapped_sweep(p, step, Damage::None));
+        for (Damage d : {Damage::Pinned, Damage::Duplicate, Damage::Evict, Damage::Overwrite, Damage::Order})
+            CHECK(!mapped_sweep(p, 8, d));
+    }
+}
+
+// Optional wave records, one line per rank, block and layer. The cuts give the
+// cold count of each prefix. Any order inside their intersections has the same cost.
+void replay_w13(const char* path) {
+    struct Wave { int n, cold; double start, end, host; };
+    struct Layer { int rows = 0; double gap = 0; std::vector<Wave> waves; };
+    std::map<int, std::map<int, std::array<Layer, 2>>> blocks;
+    std::ifstream in(path);
+    std::string line;
+    while (std::getline(in, line)) {
+        for (char& ch : line) if (ch == '[' || ch == ']' || ch == ',') ch = ' ';
+        std::istringstream s(line);
+        int r, block, l;
+        CHECK(s >> r >> block >> l && (r == 0 || r == 1) && l >= 0 && l < 40);
+        auto& a = blocks[block][l][r];
+        CHECK(!a.rows && (s >> a.rows >> a.gap));
+        Wave w{};
+        double wait;
+        int h32, c32;
+        while (s >> w.n) {
+            CHECK(s >> w.cold >> w.start >> w.end >> w.host >> wait >> h32 >> c32);
+            CHECK(w.cold > 0 && w.cold <= w.n && w.end >= w.start && h32 >= w.n - w.cold && c32 >= w.cold);
+            a.waves.push_back(w);
+        }
+        CHECK(s.eof() && !a.waves.empty());
+    }
+    CHECK(!blocks.empty());
+    std::puts("block rows rank waves early after_first gross hidden lost net locked (us)");
+    for (const auto& [block, layers] : blocks) {
+        int rows = 0;
+        using Cost = std::array<double, 8>;
+        Cost totals[3]{};
+        for (const auto& [l, ranks] : layers) {
+            CHECK(ranks[0].rows == ranks[1].rows);
+            rows = std::max(rows, ranks[0].rows);
+            std::map<int, int> cuts;
+            int n = 0, cold = 0;
+            for (const auto& a : ranks) {
+                int i = 0, j = 0;
+                for (auto w : a.waves) {
+                    i += w.n;
+                    j += w.cold;
+                    CHECK(cuts.emplace(i, j).first->second == j);
+                }
+                CHECK(!n || (i == n && j == cold));
+                n = i;
+                cold = j;
+            }
+            constexpr int E = wl::kNumExperts;
+            CHECK(n <= E);
+            std::array<int32_t, E> ids{};
+            std::array<bool, E> resident{};
+            std::array<const uint8_t*, E> slots{};
+            int i = 0, j = 0;
+            for (auto [end, count] : cuts) {
+                CHECK(count > j && count - j <= end - i);
+                for (; i < end; ++i) {
+                    ids[i] = i;
+                    if (j < count) ++j;
+                    else { resident[i] = true; slots[i] = at(i); }
+                }
+            }
+            std::array<int32_t, 3 * E> map{};
+            const int hot = wl::resident_w13_map(map.data(), ids.data(), n, resident.data(), slots.data());
+            CHECK(hot == n - cold);
+            Cost cost[2]{};
+            for (int r : {0, 1}) {
+                const auto& a = ranks[r];
+                int left = 0, cursor = hot;
+                const auto move = [](Wave w) { return (w.n - w.cold) * std::min(23.5, (w.end - w.start) * 2 / (3 * w.n)); };
+                double work = 0;
+                for (auto w : a.waves) {
+                    for (int k = 0; k < w.cold; ++k) {
+                        const int ei = map[cursor++];
+                        CHECK(ei >= left && ei < left + w.n && !resident[ei]);
+                    }
+                    left += w.n;
+                    work += move(w);
+                }
+                CHECK(cursor == n);
+                cost[r][0] = double(a.waves.size());
+                cost[r][3] = std::max(0., std::min(a.gap, hot * 23.5) - 50);
+                if (!wl::early_w13_layer(hot, cold)) continue;
+                // Preserve gaps. A wave can advance at most to host submission, or not at all if locked.
+                double lead = a.gap - 100 - work, locked = lead;
+                for (auto w : a.waves) {
+                    lead = std::min(lead, std::max(0., w.start - w.host)) + move(w);
+                    locked = std::min(locked, 0.) + move(w);
+                }
+                const double hidden = std::clamp(a.gap - 100, 0., work), tax = 50 + .08 * hidden;
+                cost[r][1] = hot;
+                cost[r][2] = hot - (a.waves.front().n - a.waves.front().cold);
+                cost[r][4] = hidden;
+                cost[r][5] = hidden - lead;
+                cost[r][6] = lead - tax;
+                cost[r][7] = locked - tax;
+            }
+            for (size_t k = 0; k < cost[0].size(); ++k) {
+                for (int r : {0, 1}) totals[r][k] += cost[r][k];
+                totals[2][k] += std::min(cost[0][k], cost[1][k]);
+            }
+        }
+        for (int r : {0, 1, 2}) {
+            std::printf("%d %d %s", block, rows, r == 2 ? "min" : r ? "1" : "0");
+            for (double v : totals[r]) std::printf(" %.1f", v);
+            std::puts("");
+        }
+    }
+}
+
 // Prompts that share a sweep get the bits of a sweep of their own, and of the canonical sum.
 void test_joint_tail_sweep() {
     std::mt19937 rng(46);
@@ -464,6 +675,11 @@ void test_wiring() {
     CHECK(own != std::string::npos && tiled.find("_kernel<false, false, true, true>") > own && tiled.find("_kernel<false, 96, true, true>") > own);
     CHECK(has(waves, "tp2_join_on_ = tma::join_from_env(weights_->world_size()) && init_tp2_join();\n    return true;"));
     CHECK(has(waves, "launch_tp2_prefill_w1w3_slots(") && has(waves, "launch_tp2_prefill_w2_wave_accum_slots("));
+    const auto early = waves.find("wl::resident_w13_map(");
+    CHECK(waves.find("tp2_stream_guess(layer + 1)") < early && early < waves.find("tp2_pf_stream_.next_wave("));
+    CHECK(has(waves, "w13_map && !with_w2 ? h_tp2_pf_num_active_") && has(waves, "cold_map += wave.num_active_cold()"));
+    CHECK(has(waves, "w13_map ? d_active_exp_ : act, w13_map") && has(waves, "offs, act, ei_count, slots, d_expert_rows_"));
+    CHECK(has(waves, "early && cudaStreamSynchronize(rt->stream_)") && has(init, "wl::early_w13_agreed("));
     CHECK(has(moe, "run_tp2_prefill_wave_sweep(") && has(fwd, "run_tp2_prefill_wave_sweep("));
     CHECK(has(fwd, "drain_tp2_pf_prestream("));
     CHECK(has(init, "plan_prefill_banks(") && has(init, "DS41_TP2_CAP_PROFILE") && has(init, "drain_tp2_pf_prestream("));
@@ -640,7 +856,9 @@ void test_copy_plan() {
     CHECK(tma::plan_copies(std::vector<uint16_t>{}, rows, 24, out) == 0);
 }
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2) replay_w13(argv[1]);
+    test_resident_w13();
     test_join_plan();
     test_copy_plan();
     test_one_w2_pass();

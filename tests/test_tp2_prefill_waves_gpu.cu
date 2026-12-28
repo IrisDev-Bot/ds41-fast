@@ -25,6 +25,7 @@
 //        --time-w2: 3 with the shared expert in front against 5, in milliseconds.
 //        --time-rows: a layer in the scalar and in the tensor-core kernels, in milliseconds, on captured routings.
 //        --time-hints: 5 without and with L2 hints, in milliseconds, on captured routings (width 1152, repository root).
+//        --early-w13: scalar waves with the resident experts first, against today's mixed waves.
 // Exit code: 0 = every byte equal, 1 = a difference or a CUDA error.
 #ifndef DS41_FIXTURE_INTER
 #define DS41_FIXTURE_INTER 1152 // 2304: the slots of one node
@@ -682,6 +683,72 @@ std::array<bool, kE> residents(int count, uint32_t seed) {
     return on;
 }
 
+void early_w13(Rig& r, Chunk& c, Form form, bool alias, int missing) {
+    auto on = residents(kE - missing, 5);
+    std::array<bool, kE> active{};
+    for (int e : c.act) active[e] = true;
+    on[c.act.front()] = false;
+    on[c.act[1]] = false;
+    on[c.act.back()] = true;
+    r.sweep({&c}, on, false, alias, form);
+    const auto fp8 = r.inter.get(), sc = r.inter_sc.get();
+    const auto out = c.out.get();
+
+    Pinned<int32_t> pin(3 * kE + 1);
+    Buf<int32_t> map(kE);
+    Buf<uint32_t> fault(1);
+    fault.fill();
+    r.begin({&c}, on, alias);
+    CHECK_CUDA(cudaDeviceSynchronize());
+    const auto plan = wl::plan_ascending_eid_waves(on, active, 8);
+    CHECK_TRUE(plan.valid && plan.total_active_hot && plan.total_active_cold, "mixed waves");
+    const auto push = [&](void* dst, const void* src, size_t bytes) {
+        CHECK_CUDA(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, r.compute));
+    };
+    int next = 0;
+    const auto w13 = [&](size_t bank, int32_t* count, const void* slots) {
+        push(r.table.p + bank * kE, slots, kE * sizeof(const uint8_t*));
+        push(r.wave_experts.p + bank, count, sizeof(*count));
+        CHECK_CUDA(cudaMemsetAsync(r.ctr.p, 0, r.ctr.bytes(), r.compute));
+        CHECK_CUDA(sp::launch_tp2_prefill_w1w3_slots(c.x.p, c.xs.p, c.csr.rows, c.rw.p, c.csr.offs, c.csr.act,
+            map.p + next, r.wave_experts.p + bank, r.table.p + bank * kE, r.inter.p, r.inter_sc.p, r.ctr.p,
+            c.M(), kH, kI, kSms, r.compute, true, true, fault.p));
+        next += *count;
+    };
+    std::array<const uint8_t*, kE> hot{};
+    for (int e : c.act) if (on[e]) hot[e] = r.slots.ref(e, Rig::is_compact(form, true));
+    pin.p[3 * kE] = wl::resident_w13_map(pin.p, c.act.data(), int(c.act.size()), on.data(), hot.data());
+    push(map.p, pin.p, c.act.size() * sizeof(int32_t));
+    w13(0, pin.p + 3 * kE, pin.p + kE);
+    r.holds.fill(-1);
+    int moved = 0;
+    for (size_t i = 0; i < plan.waves.size(); ++i) {
+        const auto& wave = plan.waves[i];
+        const size_t bank = i & 1u;
+        CHECK_CUDA(cudaEventSynchronize(r.used[bank]));
+        std::array<const uint8_t*, kE> bases{};
+        for (int e : wave.active_eids) bases[e] = r.slots.ref(e, Rig::is_compact(form, on[e]));
+        moved += r.read_bank(wave, i, form, bases);
+        auto* slots = r.w2_host.p + bank * kE;
+        std::copy(bases.begin(), bases.end(), slots);
+        auto& count = r.wave_host.p[bank].experts;
+        count = wave.num_active_cold();
+        w13(bank, &count, slots);
+        const auto part = wl::find_wave_csr_slice(c.act.data(), int(c.act.size()), wave.e_lo, wave.e_hi);
+        CHECK_TRUE(part.valid, "wave slice");
+        CHECK_CUDA(sp::launch_tp2_prefill_w2_wave_accum_slots(r.inter.p, r.inter_sc.p, c.csr.offs + part.ei_begin,
+            c.csr.act + part.ei_begin, part.ei_count, r.table.p + bank * kE, c.csr.rows, c.csr.slot,
+            alias ? c.out.p : c.shared.p, c.out.p, c.M(), kH, kI, kSms, r.compute, true, true, fault.p));
+        CHECK_CUDA(cudaEventRecord(r.used[bank], r.compute));
+    }
+    r.check_tickets();
+    CHECK_TRUE(next == int(c.act.size()) && fault.get()[0] == 0, "mapped experts");
+    CHECK_TRUE(missing == 0 || moved > 0, "bank reuse");
+    r.inter.compare(fp8, "early W1/W3 FP8");
+    r.inter_sc.compare(sc, "early W1/W3 scales");
+    c.out.compare(out, "early W1/W3 output");
+}
+
 int one_chunk(Rig& rig, Chunk& c, const char* route) {
     int checks = 0;
     std::vector<float> first;
@@ -1045,7 +1112,10 @@ void time_fences(Rig& rig, Chunk& c) {
 
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
+    const bool early = argc == 2 && std::strcmp(argv[1], "--early-w13") == 0;
+    if (early) --argc;
     std::vector<int> rows(std::begin(kRowsDefault), std::end(kRowsDefault));
+    if (early) rows = {100, 200, 300, 600, 767};
     int reps = 0;
     if (argc > 2 && std::strcmp(argv[1], "--time") == 0) { reps = std::atoi(argv[2]); argc -= 2; argv += 2; }
     const bool time = argc > 1 && std::strcmp(argv[1], "--time-w2") == 0;
@@ -1059,7 +1129,7 @@ int main(int argc, char** argv) {
         for (int i = 1; i < argc; ++i) rows.push_back(std::atoi(argv[i]));
     }
     for (int m : rows) {
-        CHECK_TRUE(m >= tma::kMinRowsFloor && m <= 16384, "rows must be 129..16384");
+        CHECK_TRUE((early || m >= tma::kMinRowsFloor) && m <= 16384, "rows must be 129..16384");
         g_max_m = std::max(g_max_m, m);
     }
     CHECK_CUDA(cudaSetDevice(0));
@@ -1097,6 +1167,17 @@ int main(int argc, char** argv) {
     const int short_rows[2] = {std::min(g_max_m, 700), 129};
     constexpr int kMostChunks = 6; // of one sweep. DS41_TP1_LAYER_MAJOR_MAX_SUBCHUNKS allows more, but nothing recommends it
     Rig rig(slots, g_max_m, kMostChunks * g_max_m);
+    if (early) {
+        for (int m : rows) {
+            Chunk c(zipf(m, 0.9, 65), 66);
+            for (Form form : {Form::kRaw, Form::kCompactResidents, Form::kCompactFile}) {
+                early_w13(rig, c, form, false, 0);
+                early_w13(rig, c, form, true, kE / 2);
+            }
+        }
+        std::printf("early W1/W3, width %d, 0 ULP\nPASS\n", kI);
+        return 0;
+    }
     int checks = 0;
     unsigned seed = 1100;
     for (const int m : rows) {

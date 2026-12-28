@@ -323,14 +323,16 @@ bool Ds41Tp4Runtime::tp2_bind_wave(const uint8_t* const* slot_bases, int bank, b
 // The experts [ei_begin, ei_begin + ei_count) of one chunk, or of the joined chunks: W1/W3, then W2 into the output if
 // `with_w2`. `s` counts the launches of the wave. `only`: no other wave of this chunk exists.
 bool Ds41Tp4Runtime::tp2_launch_wave(const Tp2PrefillChunk& c, int s, int ei_begin, int ei_count, int bank,
-                                     bool cold, bool only, bool with_w2, std::string* err_out) {
+                                     bool cold, bool only, bool with_w2, std::string* err_out,
+                                     const int32_t* w13_map, int w13_count) {
     const int I_rank = nvme_spec().inter_per_rank;
-    int32_t* const h_num = h_tp2_pf_num_sub_ + kTp2MaxWaveLaunches * bank + s;
+    // The early launch has no bank event. Keep its pinned count separate too.
+    int32_t* const h_num = w13_map && !with_w2 ? h_tp2_pf_num_active_ : h_tp2_pf_num_sub_ + kTp2MaxWaveLaunches * bank + s;
     int32_t* const d_num = d_tp2_pf_num_sub_ + bank;
     uint32_t* const ctrs = d_tp2_work_ctrs_ + 4 * (1 + bank);
     const int32_t* const offs = (c.joined ? d_tp2_join_tab_ + kNumRoutedExperts : d_expert_offs_) + ei_begin;
     const int32_t* const act  = (c.joined ? d_tp2_join_tab_ : d_active_exp_) + ei_begin;
-    *h_num = ei_count;
+    *h_num = w13_map ? w13_count : ei_count;
     if (!check_cuda(cudaMemsetAsync(ctrs, 0, 4u * sizeof(uint32_t), stream_), "tp2 wave work_ctrs", err_out) ||
         !check_cuda(cudaMemcpyAsync(d_num, h_num, sizeof(int32_t), cudaMemcpyHostToDevice, stream_),
                     "tp2 wave num_sub", err_out)) {
@@ -340,13 +342,14 @@ bool Ds41Tp4Runtime::tp2_launch_wave(const Tp2PrefillChunk& c, int s, int ei_beg
     if (!c.joined && !tp2_wave_tma_ok(c)) {
         const uint8_t** const slots = d_tp2_pf_slot_ptrs_ + static_cast<size_t>(bank) * kNumRoutedExperts;
         return check_cuda(ds41::tp2_split_moe::launch_tp2_prefill_w1w3_slots(
-                              c.act_fp8, c.act_scale, d_expert_rows_, d_pair_rw_, offs, act, /*d_ei_map=*/nullptr,
+                              c.act_fp8, c.act_scale, d_expert_rows_, d_pair_rw_, w13_map ? d_expert_offs_ : offs,
+                              w13_map ? d_active_exp_ : act, w13_map,
                               d_num, slots, d_moe_act_fp8_, d_moe_act_sc_, ctrs, c.M, kHiddenSize, I_rank, sm_count_, stream_,
                               /*dev_ptr_table=*/true, cold, tp2_gpu_fault_dev_), "tp2 wave w1w3", err_out) &&
-               check_cuda(ds41::tp2_split_moe::launch_tp2_prefill_w2_wave_accum_slots(
+               (!with_w2 || check_cuda(ds41::tp2_split_moe::launch_tp2_prefill_w2_wave_accum_slots(
                               d_moe_act_fp8_, d_moe_act_sc_, offs, act, ei_count, slots, d_expert_rows_, d_pair_slot_,
                               c.shared, c.out, c.M, kHiddenSize, I_rank, sm_count_, stream_,
-                              /*dev_ptr_table=*/true, cold, tp2_gpu_fault_dev_), "tp2 wave w2 accum", err_out);
+                              /*dev_ptr_table=*/true, cold, tp2_gpu_fault_dev_), "tp2 wave w2 accum", err_out));
     }
 
     namespace tma = ds41::tp2_prefill_tma;
@@ -403,7 +406,15 @@ bool Ds41Tp4Runtime::tp2_seeds_from(int rows) const noexcept {
 }
 
 // Before a prefill chunk whose sweeps may keep experts: their counts, and whether a new conversation starts.
-void Ds41Tp4Runtime::tp2_begin_seed_chunk(const int32_t* slot_ids, const int32_t* positions, int rows) noexcept {
+void Ds41Tp4Runtime::tp2_begin_seed_chunk(const int32_t* slot_ids, const int32_t* positions, int rows, bool final_chunk) noexcept {
+    if (tp2_early_w13_rows_ && forward_is_prefill_) {
+        tp2_early_w13_chunk_ = false;
+        if (slot_ids[0] >= 0 && slot_ids[0] < kMaxSlots && slot_ids[0] == slot_ids[rows - 1]) {
+            auto& next = tp2_early_w13_next_[static_cast<size_t>(slot_ids[0])];
+            tp2_early_w13_chunk_ = ds41::tp2_wave_lm::early_w13_chunk(tp2_early_w13_rows_, rows, positions[0], next, final_chunk);
+            next = final_chunk ? 0 : positions[rows - 1] + 1;
+        }
+    }
     if (!tp2_seeds_from(rows)) return;
     const bool fresh = tp2_prefill_hist_.begin_chunk(slot_ids[0], positions[0], slot_ids[rows - 1], positions[rows - 1],
                                                      static_cast<uint64_t>(rows));
@@ -731,7 +742,13 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
     namespace wl = ds41::tp2_wave_lm;
     struct DrainOnFailure {
         Ds41Tp4Runtime* rt;
-        ~DrainOnFailure() { if (rt) (void)rt->drain_tp2_pf_prestream(); }
+        bool early = false;
+        ~DrainOnFailure() {
+            if (!rt) return;
+            // No bank event covers the first launch on a read fault.
+            if (early && cudaStreamSynchronize(rt->stream_) != cudaSuccess) rt->mark_teardown_quarantined();
+            (void)rt->drain_tp2_pf_prestream();
+        }
     } drain_on_failure{this};
     auto fail = [&](const char* what) {
         poison_nvme_offload();
@@ -845,6 +862,7 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
     size_t seeded = 0u;
     std::array<const uint8_t*, kNumRoutedExperts> cold{};
     wl::Tp2WaveEffectivePtrTables tables{};
+    const int32_t* cold_map = nullptr;
     // `record` marks the end of the wave on the GPU.
     auto run_wave_then = [&](const wl::AscendingEidWave& wave, int bank, bool only, const auto& record) -> bool {
         tp2_trace('S', layer, wave.wave_idx, bank, wave.num_active(), true);
@@ -874,9 +892,10 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
             if (part.ei_count == 0) continue;
             if (bind_csr && !bind_csr(s)) return false;
             if (!tp2_launch_wave(chunks[s], s, part.ei_begin, part.ei_count, bank, cold_wave,
-                                 only, /*with_w2=*/!one_w2, err_out)) {
+                                 only, /*with_w2=*/!one_w2, err_out, cold_map, wave.num_active_cold())) {
                 return false;
             }
+            if (cold_map) cold_map += wave.num_active_cold();
         }
         if (one_w2 && !tp2_keep_w2(layer, rows, wave.active_cold_eids, err_out)) return fail("TP=2 wave sweep: W2 has no room");
         tp2_trace('E', layer, wave.wave_idx, bank, wave.num_active_cold(), true);
@@ -918,6 +937,22 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
         }
         tp2_pf_stream_.begin_layer(layer, needed);
         tp2_stream_guess(layer + 1);
+        if (tp2_early_w13_chunk_ && forward_is_prefill_ && n_chunks == 1 && !bind_csr && !any_tma && !one_w2 &&
+            rows <= tp2_early_w13_rows_ && wl::early_w13_layer(plan.total_active_hot, plan.total_active_cold)) {
+            const auto& c = chunks[0];
+            drain_on_failure.early = true;
+            tp2_trace('H', layer, 0, 0, plan.total_active_hot, true);
+            const int hot = wl::resident_w13_map(h_tp2_pf_ei_map_, c.active_exp.data(), c.n_act, resident.data(),
+                                                 tp2_slot_table_host_->hot_slot_ptrs[layer]);
+            if (!check_cuda(cudaMemcpyAsync(d_tp2_pf_ei_map_, h_tp2_pf_ei_map_, c.n_act * sizeof(int32_t),
+                                            cudaMemcpyHostToDevice, stream_), "tp2 wave expert map", err_out) ||
+                !check_cuda(cudaMemcpyAsync(d_tp2_pf_slot_ptrs_, h_tp2_pf_ei_map_ + kNumRoutedExperts,
+                                            kNumRoutedExperts * sizeof(const uint8_t*), cudaMemcpyHostToDevice, stream_),
+                            "tp2 wave resident slots", err_out) ||
+                !tp2_launch_wave(c, 0, 0, hot, 0, true, false, /*with_w2=*/false, err_out, d_tp2_pf_ei_map_, hot)) return false;
+            tp2_trace('J', layer, 0, 0, hot, true);
+            cold_map = d_tp2_pf_ei_map_ + hot;
+        }
         const ds41::tp2::StreamWaveRule rule = wl::stream_wave_rule(static_cast<int>(tp2_prefill_bank_slots_), weights_->world_size());
         int e_lo = 0, idx = 0;
         for (size_t at = 0u; at < needed.size(); ++idx) {

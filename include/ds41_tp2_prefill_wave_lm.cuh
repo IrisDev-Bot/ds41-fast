@@ -102,6 +102,49 @@ inline bool env_prefill_stream() noexcept {
     return parse_env_bool_flag(std::getenv("DS41_PREFILL_STREAM"), true);
 }
 
+// Bits 3..12 of the resident slot vote. Never decide from a local read completion.
+inline uint64_t early_w13_vote(const char* raw, int tma_min) noexcept {
+    int rows = 0;
+    if (!raw) return 0;
+    for (; *raw; ++raw) {
+        if (*raw < '0' || *raw > '9') return 0;
+        rows = 10 * rows + *raw - '0';
+        if (rows > 767 || rows >= tma_min) return 0;
+    }
+    return rows >= 100 ? static_cast<uint64_t>(rows) << 3 : 0;
+}
+
+inline int early_w13_agreed(int world, const uint64_t* all) noexcept {
+    if (world != 2 || !all) return 0;
+    const auto rows = [](uint64_t vote) { return static_cast<int>((vote >> 3) & 1023u); };
+    return rows(all[0]) == rows(all[1]) ? rows(all[0]) : 0;
+}
+
+inline bool early_w13_chunk(int limit, int rows, int pos, int next, bool final_chunk) noexcept {
+    return final_chunk && rows >= 100 && rows <= limit && pos > 0 && pos != next;
+}
+
+inline bool early_w13_layer(int hot, int cold) noexcept {
+    return hot > 0 && cold >= 2; // a lone miss often arrives with the guess
+}
+
+// The pinned map is free from the CSR sync to the next layer. Cold indices follow
+// the stream's needed list, so every cut it makes is a slice of this same map.
+inline int resident_w13_map(int32_t* map, const int32_t* ids, int n, const bool* resident,
+                            const uint8_t* const* slots) noexcept {
+    static_assert(sizeof(*slots) == 2 * sizeof(*map));
+    int hot = 0;
+    for (int i = 0; i < n; ++i) {
+        if (resident[ids[i]]) map[hot++] = i;
+    }
+    int at = hot;
+    for (int i = 0; i < n; ++i) {
+        if (!resident[ids[i]]) map[at++] = i;
+    }
+    std::memcpy(map + kNumExperts, slots, kNumExperts * sizeof(*slots));
+    return hot;
+}
+
 // Rows of a chunk: `rows` of them from `first` on.
 struct RowRun {
     int first = 0;

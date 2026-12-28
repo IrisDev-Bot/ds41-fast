@@ -2572,7 +2572,12 @@ bool Ds41Tp4Runtime::resolve_tp2_compact_slots(bool is_mode_a, bool& out_compact
         return is_mode_a ? ds41::tp2_ws::count_slots(ds41::tp2_ws::cut_slots(tp2_ws_tails_, stride)) : 0u;
     };
     const bool auto_cap = tp2_stage_a::is_tp2_avg_cap_auto(std::getenv("DS41_TP2_AVG_CAP"));
-    const uint64_t own_vote = ds41::tp2_ws::slot_vote(
+    namespace wl = ds41::tp2_wave_lm;
+    const uint64_t early = weights_->world_size() == 2 && is_mode_a && wl::env_prefill_stream() &&
+        wl::env_tp2_prefill_eid_wave() && tp2_stage_a::resolve_tp2_prefill_bank_slots(std::getenv("DS41_TP2_PREFILL_BANK_SLOTS")) >= 2u
+        ? wl::early_w13_vote(std::getenv("DS41_PREFILL_EARLY_W13"), ds41::tp2_prefill_tma::env_min_rows(nvme_spec().inter_per_rank))
+        : 0ULL;
+    const uint64_t own_vote = early | ds41::tp2_ws::slot_vote(
         local_ok != 0ULL, loan_slots(layout.stride_bytes), loan_slots(layout.raw.slot_bytes), auto_cap,
         tp2_stage_a::large_banks_fit(weights_->world_size(), is_mode_a, auto_cap, read_host_mem_available_mib_cqsp64()));
     std::array<uint64_t, kWorldSize> votes{};
@@ -2589,6 +2594,13 @@ bool Ds41Tp4Runtime::resolve_tp2_compact_slots(bool is_mode_a, bool& out_compact
     out_compact = tp2_stage_a::compact_slots_agreed(local_ok != 0ULL, weights_->world_size(), all);
     out_loan    = ds41::tp2_ws::loan_slots_agreed(out_compact, own_vote, weights_->world_size(), all);
     out_large_banks = ds41::tp2_ws::large_banks_agreed(weights_->world_size(), own_vote, all);
+    tp2_early_w13_rows_ = wl::early_w13_agreed(weights_->world_size(), all);
+    tp2_early_w13_next_.fill(0);
+    tp2_early_w13_chunk_ = false;
+    if (early != 0ULL) {
+        std::fprintf(stderr, "[ds41_tp2] rank=%d DS41_PREFILL_EARLY_W13=%d agreed=%d\n", weights_->rank(),
+                     static_cast<int>(early >> 3), tp2_early_w13_rows_);
+    }
     if (local_ok != 0ULL && !out_compact) {
         why = can_vote ? "the peer rank needs raw slots" : "no collective to agree with the peer rank";
     }

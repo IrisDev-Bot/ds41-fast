@@ -5882,7 +5882,7 @@ private:
     void poison_nvme_offload() noexcept;
     // DS41_TP2_PREFILL_SEED, see src/runtime/26b_tp2_prefill_waves.cuh.
     bool tp2_seeds_from(int rows) const noexcept;
-    void tp2_begin_seed_chunk(const int32_t* slot_ids, const int32_t* positions, int rows) noexcept;
+    void tp2_begin_seed_chunk(const int32_t* slot_ids, const int32_t* positions, int rows, bool final_chunk = false) noexcept;
     bool tp2_admit_seed(const ds41::tp2::PrefillAdmitEntry& seed, const uint8_t* src, int bank,
                          std::string* err_out);
     bool run_nvme_offload_moe_routed(
@@ -5967,7 +5967,8 @@ private:
     bool tp2_copy_cold(const std::vector<uint16_t>& cold_eids, int bank, std::array<const uint8_t*, kNumRoutedExperts>& cold,
                        std::string* err_out);
     bool tp2_launch_wave(const Tp2PrefillChunk& chunk, int s, int ei_begin, int ei_count, int bank,
-                         bool cold, bool only, bool with_w2, std::string* err_out);
+                         bool cold, bool only, bool with_w2, std::string* err_out,
+                         const int32_t* w13_map = nullptr, int w13_count = 0);
     // `one_w2`: the waves run W1/W3 only and leave the weights of W2 in d_tp2_pf_slot_ptrs_, for one chunk.
     bool run_tp2_prefill_wave_sweep(int layer, int prestream_layer, bool bulk_cold,
                                     Tp2PrefillChunk* chunks, int n_chunks,
@@ -6122,6 +6123,9 @@ private:
     void tp2_trace_flush() noexcept;
     void tp2_trace_forget_events() noexcept;
     uint32_t tp2_overflow_staging_slots_ = 0u;
+    int      tp2_early_w13_rows_         = 0;    // DS41_PREFILL_EARLY_W13, scalar waves only
+    std::array<int32_t, kMaxSlots> tp2_early_w13_next_{}; // unfinished prompt ends, by slot
+    bool     tp2_early_w13_chunk_        = false;
     uint32_t tp2_prefill_seed_max_       = 0u;   // experts per layer and sweep, 0 = off
     int      tp2_prefill_seed_rows_      = 128;  // from this many prompt rows on, set with the line above
     ds41::tp2_idle::IdleLoad tp2_idle_{};        // DS41_TP2_IDLE_LOAD, src/runtime/26d_tp2_idle_load.cuh
