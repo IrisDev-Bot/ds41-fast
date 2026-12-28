@@ -805,7 +805,12 @@ bool Ds41Tp4Runtime::forward_tokens(
         }
     }
     // The second half of a 32K pair was counted with the pair.
-    if (!tp2_lm_l20_handoff) tp2_begin_seed_chunk(slot_ids, positions, M);
+    if (!tp2_lm_l20_handoff) {
+        const bool last = (tp2_early_w13_rows_ || tp2_few_guesses_rows_ || tp2_seed_beside_rows_) && contiguous_single_slot &&
+                          !from_l20 && !vis_chunk_active_ && !share_part_ && !prefill_slice_cuts_ && forward_is_prefill_ &&
+                          static_cast<uint32_t>(positions[M - 1]) + 1u == prompt_total_len;
+        tp2_begin_seed_chunk(slot_ids, positions, M, last);
+    } else tp2_early_w13_chunk_ = tp2_few_guesses_chunk_ = tp2_seed_beside_chunk_ = false;
     gin.world_size            = weights_->world_size();
     gin.ring_direct_active    = comm_.is_graph_capturable;
     gin.ring_max_elems        = comm_.graph_max_allreduce_elems;

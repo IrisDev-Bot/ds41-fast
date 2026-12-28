@@ -1246,6 +1246,7 @@ bool Ds41Tp4Runtime::init(
     // (-235.93 MB RAM saved per Spark, -78.64 MB/step DRAM read saved, 0-ULP bit-identical!).
     mhc_onthefly_fp32_ = ds41::mhc_behind_ar::env_mhc_onthefly_fp32();
     mhc_behind_ar_     = ds41::mhc_behind_ar::env_mhc_behind_ar();
+    prefill_mhc_rows_  = tp_policy_.sp_prefill ? 0 : ds41::force_prefill_fast::mhc_rows_from_env();
     // DS41_MHC_SIDE_STREAM (default 1; 0 = off): the deferred projection runs on
     // its own stream, joined by event before the AR epilogue. Nothing is created
     // when off or when DS41_MHC_BEHIND_AR=0.
@@ -2574,7 +2575,12 @@ bool Ds41Tp4Runtime::resolve_tp2_compact_slots(bool is_mode_a, bool& out_compact
     const bool auto_cap = tp2_stage_a::is_tp2_avg_cap_auto(std::getenv("DS41_TP2_AVG_CAP"));
     const int world = weights_->world_size();
     const int wait = ds41::early_work::engram_in_wait_level(world, ds41::early_work::mask(), std::getenv("DS41_TP2_ENGRAM_IN_WAIT"));
-    uint64_t own_vote = ds41::tp2_ws::slot_vote(
+    namespace wl = ds41::tp2_wave_lm;
+    // Whether the banks are large enough for a stream is known later. Without one nothing starts early.
+    const uint64_t early = tp_policy_.short_last_chunk && is_mode_a && wl::env_prefill_stream() && wl::env_tp2_prefill_eid_wave()
+        ? wl::early_w13_vote(std::getenv("DS41_PREFILL_EARLY_W13"))
+        : 0ULL;
+    uint64_t own_vote = early | ds41::tp2_ws::slot_vote(
         local_ok != 0ULL, loan_slots(layout.stride_bytes), loan_slots(layout.raw.slot_bytes), auto_cap,
         tp2_stage_a::large_banks_fit(weights_->world_size(), is_mode_a, auto_cap, read_host_mem_available_mib_cqsp64()));
     if (tp_policy_.sharded_engram && wait) own_vote |= ds41::tp2_ws::kVoteEngramWait;
@@ -2593,6 +2599,12 @@ bool Ds41Tp4Runtime::resolve_tp2_compact_slots(bool is_mode_a, bool& out_compact
     out_compact = tp2_stage_a::compact_slots_agreed(local_ok != 0ULL, weights_->world_size(), all);
     out_loan    = ds41::tp2_ws::loan_slots_agreed(out_compact, own_vote, weights_->world_size(), all);
     out_large_banks = ds41::tp2_ws::large_banks_agreed(weights_->world_size(), own_vote, all);
+    tp2_early_w13_rows_ = wl::early_w13_agreed(all);
+    tp2_early_w13_chunk_ = false;
+    if (early != 0ULL) {
+        std::fprintf(stderr, "[ds41_tp2] rank=%d DS41_PREFILL_EARLY_W13=%d agreed=%d\n", weights_->rank(),
+                     static_cast<int>(early >> 3), tp2_early_w13_rows_);
+    }
     if (local_ok != 0ULL && !out_compact) {
         why = can_vote ? "the peer rank needs raw slots" : "no collective to agree with the peer rank";
     }
@@ -3440,11 +3452,24 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         }
     }
 
+    tp2_few_guesses_chunk_ = false;
+    tp2_few_guesses_rows_ = !prefill_stream || !tp_policy_.short_last_chunk ? 0 : static_cast<int>(
+        tp2_stage_a::resolve_clamped_u32_env(std::getenv("DS41_PREFILL_FEW_GUESSES"), 0u, 0u, 16384u));
+    if (tp2_few_guesses_rows_ > 0) {
+        std::fprintf(stderr, "[ds41_tp2] rank=%d DS41_PREFILL_FEW_GUESSES=%d\n", weights_->rank(), tp2_few_guesses_rows_);
+    }
+
     // Mode B would need a copy between two host buffers, which CUDA does not queue on a stream, and the path
     // without waves (DS41_TP2_PREFILL_EID_WAVE=0) has no point where a slot is free. Both run without the seed.
     tp2_prefill_seed_max_ = (is_mode_a && ds41::tp2_wave_lm::env_tp2_prefill_eid_wave())
         ? ds41::tp2_wave_lm::parse_tp2_prefill_seed_env(std::getenv("DS41_TP2_PREFILL_SEED"), weights_->world_size())
         : 0u;
+    tp2_seed_beside_chunk_ = false;
+    tp2_seed_beside_rows_ = !prefill_stream || !tp_policy_.short_last_chunk || !tp2_promo_late_ || tp2_prefill_seed_max_ == 0u
+        ? 0 : static_cast<int>(tp2_stage_a::resolve_clamped_u32_env(std::getenv("DS41_PREFILL_SEED_BESIDE"), 0u, 0u, 16384u));
+    if (tp2_seed_beside_rows_ > 0) {
+        std::fprintf(stderr, "[ds41_tp2] rank=%d DS41_PREFILL_SEED_BESIDE=%d\n", weights_->rank(), tp2_seed_beside_rows_);
+    }
     tp2_prefill_seed_rows_ = ds41::tp2_wave_lm::parse_tp2_prefill_seed_rows_env(
         std::getenv("DS41_TP2_PREFILL_SEED_ROWS"), weights_->world_size());
     tp2_new_chat_.init(tp2_prefill_seed_max_ > 0u && ds41::tp2::is_co_routed(eviction) &&
@@ -3452,6 +3477,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     tp2_prefill_seed_tag_ = ds41::tp2_wave_lm::prefill_seed_startup_tag(
         tp2_prefill_seed_max_, tp2_prefill_bank_slots_,
         !prefill_stream && ds41::tp2_wave_lm::env_tp2_prefill_bank0_prestream()); // as in tp2_bulk_cold()
+    tp2_prefill_seed_tag_ = ds41::tp2_wave_lm::short_last_chunk_startup_tag(tp2_prefill_seed_tag_, tp2_few_guesses_rows_, tp2_seed_beside_rows_);
 
     // Initialize double-buffered PrefillColdBankController (never mutates decode cache LRU)
     ds41::tp2::PrefillBankConfig pf_cfg{};
@@ -3828,13 +3854,20 @@ bool Ds41Tp4Runtime::prewarm_prefill_cluster_agreed(std::string* error) {
         else if ((l < kNumEncoderLayers ? enc : dec) && cqsp64_shard_eligible(lw))
             plan[l] = lw.attn_sink.dtype == pack::DTYPE_F32 ? 4 : 2;
     }
+    const int requested = mhc_behind_ar_ ? ds41::force_prefill_fast::mhc_rows_from_env() : 0;
+    Plan vote = plan;
+    ds41::force_prefill_fast::put_mhc_rows(vote.data(), requested);
     Plan peers[kWorldSize]{}; // the gather fills one entry per rank
     if (!rt.comm_.allgather_host_small ||
-        !rt.comm_.allgather_host_small(plan.data(), peers, sizeof(plan), rt.comm_seq_++))
+        !rt.comm_.allgather_host_small(vote.data(), peers, sizeof(vote), rt.comm_seq_++))
         return fail("CQSP-64 startup agreement failed");
+    const int agreed = ds41::force_prefill_fast::agree_mhc_rows(peers, W);
     for (int r = 0; r < W; ++r) {
         if (peers[r] != plan) return fail("CQSP-64 startup plans differ across ranks");
     }
+    prefill_mhc_rows_ = agreed;
+    if (requested) std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_PREFILL_MHC_ROWS=%d agreed=%d\n",
+                                weights_->rank(), requested, agreed);
     if (!sp) return true;
 
     // A budget rejection or coordinated OOM is a normal fallback.

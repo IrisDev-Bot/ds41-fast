@@ -226,6 +226,7 @@ std::vector<Row> table() {
         {"DS41_DECODE_M64_FAST", "14", kOn, [] { return n(ds41::m32_fast::mask() >> ds41::m32_fast::kM64Shift); }},
         {"DS41_DECODE_M192_FAST", "94", kOn, [] { return n(static_cast<int>(ds41::m192_fast::mask())); }},
         {"DS41_FORCE_PREFILL_FAST", "15", kOn, [] { return n(static_cast<int>(ds41::force_prefill_fast::mask())); }},
+        {"DS41_PREFILL_MHC_ROWS", "0", kOptIn, [] { return n(ds41::force_prefill_fast::mhc_rows_from_env()); }},
         {"DS41_DECODE_EVICT_FIRST", "0", kOptIn, [] { return n(int(ds41::decode_evict_first::mask())); }},
         {"DS41_ENGRAM_GATE_FAST", "1", kOn, {}, flags, "return env_flag_default_on(\"DS41_ENGRAM_GATE_FAST\")"},
         {"DS41_ENGRAM_KEEPALIVE_ROTATE", "0", kOptIn, {}, "src/engine/07_engram_store.cuh", "explicit_opt_in(\"DS41_ENGRAM_KEEPALIVE_ROTATE\")"},
@@ -628,6 +629,12 @@ std::vector<Row> table() {
         {"DS41_TEST_PREFILL_READ_FAULT", "0", kTest, {}, "include/ds41_tp2_prefill_wave_lm.cuh", "std::getenv(\"DS41_TEST_PREFILL_READ_FAULT\")"},
         {"DS41_TEST_IDLE_LOAD_FAULT", "0", kTest, {}, "src/runtime/26d_tp2_idle_load.cuh", "std::getenv(\"DS41_TEST_IDLE_LOAD_FAULT\")"},
         {"DS41_PREFILL_STREAM", "1", kOn, [] { return b(ds41::tp2_wave_lm::env_prefill_stream()); }},
+        {"DS41_PREFILL_EARLY_W13", "0", kOptIn, [] {
+             return n(static_cast<int>(ds41::tp2_wave_lm::early_w13_vote(std::getenv("DS41_PREFILL_EARLY_W13")) >> 3)); }},
+        {"DS41_PREFILL_FEW_GUESSES", "0", kOptIn, {}, "src/runtime/22_init_lifecycle.cuh",
+         "resolve_clamped_u32_env(std::getenv(\"DS41_PREFILL_FEW_GUESSES\"), 0u, 0u, 16384u)"},
+        {"DS41_PREFILL_SEED_BESIDE", "0", kOptIn, {}, "src/runtime/22_init_lifecycle.cuh",
+         "resolve_clamped_u32_env(std::getenv(\"DS41_PREFILL_SEED_BESIDE\"), 0u, 0u, 16384u)"},
         {"DS41_TP2_PREFILL_ONE_W2", "1", kOn, [] {
              // On at two nodes only.
              using namespace ds41::tp2_one_w2;

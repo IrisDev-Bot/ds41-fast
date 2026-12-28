@@ -175,7 +175,8 @@ static_assert((kFwdFlagLayerMajor & (kFwdFlagSharedPrefill | kFwdFlagColdShield 
                                      kFwdFlagForcePrefillClass | kFwdForcePrefillExcludes | kFwdFlagDisablePbCert |
                                      kFwdFlagInlineEngramLookahead | kFwdFlagInlineTruncate |
                                      ds41::c1_pipe::kCommandMask | 31u)) == 0u);
-// DS41_TP2_ENGRAM_IN_WAIT on two nodes: this decode step belongs to the only request, which only rank 0 knows
+// This prompt chunk (DS41_PREFILL_EARLY_W13, DS41_PREFILL_FEW_GUESSES, DS41_PREFILL_SEED_BESIDE) or this decode step
+// (DS41_TP2_ENGRAM_IN_WAIT on two nodes) belongs to the only request, which only rank 0 knows
 // (Ds41Tp4Runtime::tp2_set_lone_request). No trailer.
 constexpr uint32_t kFwdFlagLoneRequest = 1u << 31;
 static_assert((kFwdFlagLoneRequest & (kFwdLayerMajorAllows | kFwdFlagSharedPrefill | kFwdFlagColdShield | kFwdFlagPairRun |

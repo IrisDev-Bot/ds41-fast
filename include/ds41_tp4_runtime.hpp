@@ -2905,6 +2905,8 @@ public:
     // Whether the other rank has to hear with a decode step that its request is the only one.
     bool tp2_lone_decode() const noexcept { return tp2_alone_ && tp2_engram_in_wait_ != 0 && tp_policy_.sharded_engram; }
     void tp2_end_new_chat() noexcept { tp2_new_chat_.end(); }
+    // The other rank has to know that this prompt runs alone.
+    bool tp2_tell_lone_request() const noexcept { return tp2_alone_ && (tp2_early_w13_rows_ > 0 || tp2_few_guesses_rows_ > 0 || tp2_seed_beside_rows_ > 0); }
     void tp2_set_decode_active(bool active) noexcept {
         if (!nvme_offload_active_ || active == tp2_decode_active_flag_) return;
         tp2_decode_active_flag_ = active;
@@ -4767,6 +4769,7 @@ private:
     uint32_t*      d_mhc_arrive_ctr_ = nullptr; // 128 B cache-line-aligned self-resetting arrive counter
     bool           mhc_onthefly_fp32_ = true; // DS41_MHC_ONTHEFLY_FP32 (default 1)
     bool           mhc_behind_ar_     = true; // DS41_MHC_BEHIND_AR (default 1)
+    int            prefill_mhc_rows_  = 0;    // DS41_PREFILL_MHC_ROWS, agreed at prewarm
     // DS41_MHC_SIDE_STREAM (default 1). `mhc_core_fork_task_` is the attention
     // task waiting for its fork at the attention core (modes 1, 2); it only ever
     // points at a task on the stack of the running `forward_single_layer_impl`.
@@ -5887,8 +5890,8 @@ private:
     void poison_nvme_offload() noexcept;
     // DS41_TP2_PREFILL_SEED, see src/runtime/26b_tp2_prefill_waves.cuh.
     bool tp2_seeds_from(int rows) const noexcept;
-    void tp2_begin_seed_chunk(const int32_t* slot_ids, const int32_t* positions, int rows) noexcept;
-    bool tp2_admit_seed(const ds41::tp2::PrefillAdmitEntry& seed, const uint8_t* src, int bank,
+    void tp2_begin_seed_chunk(const int32_t* slot_ids, const int32_t* positions, int rows, bool final_chunk = false) noexcept;
+    bool tp2_admit_seed(const ds41::tp2::PrefillAdmitEntry& seed, const uint8_t* src, uint32_t* d_pool_used, cudaStream_t to,
                          std::string* err_out);
     struct GuessInput { const __nv_bfloat16 *first, *second; };
     bool guesses_layer(int target, int M, const __nv_bfloat16* x) const;
@@ -5975,7 +5978,8 @@ private:
     bool tp2_copy_cold(const std::vector<uint16_t>& cold_eids, int bank, std::array<const uint8_t*, kNumRoutedExperts>& cold,
                        std::string* err_out);
     bool tp2_launch_wave(const Tp2PrefillChunk& chunk, int s, int ei_begin, int ei_count, int bank,
-                         bool cold, bool only, bool with_w2, std::string* err_out);
+                         bool cold, bool only, bool with_w2, std::string* err_out,
+                         const int32_t* w13_map = nullptr, int w13_count = 0);
     // `one_w2`: the waves run W1/W3 only and leave the weights of W2 in d_tp2_pf_slot_ptrs_, for one chunk.
     bool run_tp2_prefill_wave_sweep(int layer, int prestream_layer, bool bulk_cold,
                                     Tp2PrefillChunk* chunks, int n_chunks,
@@ -6131,6 +6135,12 @@ private:
     void tp2_trace_flush() noexcept;
     void tp2_trace_forget_events() noexcept;
     uint32_t tp2_overflow_staging_slots_ = 0u;
+    int      tp2_early_w13_rows_         = 0;    // DS41_PREFILL_EARLY_W13, scalar waves only
+    bool     tp2_early_w13_chunk_        = false;
+    int      tp2_few_guesses_rows_       = 0;    // DS41_PREFILL_FEW_GUESSES
+    bool     tp2_few_guesses_chunk_      = false;
+    int      tp2_seed_beside_rows_       = 0;    // DS41_PREFILL_SEED_BESIDE
+    bool     tp2_seed_beside_chunk_      = false;
     uint32_t tp2_prefill_seed_max_       = 0u;   // experts per layer and sweep, 0 = off
     int      tp2_prefill_seed_rows_      = 128;  // from this many prompt rows on, set with the line above
     ds41::tp2_idle::IdleLoad tp2_idle_{};        // DS41_TP2_IDLE_LOAD, src/runtime/26d_tp2_idle_load.cuh
