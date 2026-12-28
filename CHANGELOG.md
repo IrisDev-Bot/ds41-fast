@@ -28,6 +28,7 @@
 - **One Spark, reading likely experts in a pause (`DS41_TP2_IDLE_LOAD`):** it began up to two seconds after the last answer instead of one, and after an answer that needed no pass through the model it went on at once.
 - **One Spark:** the thread that loads experts of the draft model no longer needs new memory for its lists. If the system had refused it, the server would have ended; nobody has seen that.
 - **`DS41_SPEC_VERIFY_MODE=block` and `c1_block` on two to four Sparks:** one Spark that is short of memory could make all of them wait for good. These modes now run with `DS41_PROPCAL_ONLINE` off, and nothing has to be changed. Only a server with `DS41_PROPCAL_ONLINE=1` in its settings no longer starts with them and says why. The same goes for two combinations of `token`, `block` or `c1_block` with other settings that are off by default. The default `gumbel` is not affected.
+- **Stop and ask again:** a question sent again while its long prompt was still being read, next to a running answer, could start from nothing. Now it waits until what was read is in the cache.
 
 ## v0.20.3 — 2026-12-28
 

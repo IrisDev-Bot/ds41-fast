@@ -1963,8 +1963,9 @@ type StepResult = Result<StepBatch, i32>;
 
 /// Admission result sent back by the driver thread: the engine status plus, on success, the
 /// prefix-cache outcome read right after submit (before any step can finish the request).
-/// The prompt and images come back too: for a retry with the pixels the engine asked for, and so
-/// that the HTTP thread, not the driver, stores features and frees the buffers.
+/// The images come back too: for a retry with the pixels the engine asked for, and so that the HTTP
+/// thread, not the driver, stores features and frees the buffers. So does the prompt if the engine
+/// did not take the request.
 struct SubmitReply {
     rc: i32,
     prefix: Option<ffi::Ds41PrefixInfo>,
@@ -3183,6 +3184,12 @@ fn send_early(
     }
 }
 
+/// At least half of `prompt` is also the beginning of `old`: the same question again, or the same chat with another one.
+fn begins_like(prompt: &[i32], old: &[i32]) -> bool {
+    let half = prompt.len().div_ceil(2);
+    prompt.get(..half) == old.get(..half)
+}
+
 fn driver_loop(
     engine: Arc<ffi::LoadedEngine>,
     queue: Arc<DriverQueue>,
@@ -3196,6 +3203,7 @@ fn driver_loop(
 ) {
     let mut active_senders: HashMap<u64, SyncSender<StepResult>> = HashMap::new();
     let mut draining_cancels: HashSet<u64> = HashSet::new();
+    let mut prompts: HashMap<u64, Vec<i32>> = HashMap::new(); // of the requests in these two
     let mut out_buf = vec![ffi::Ds41StepToken::default(); 2048];
     let mut zero_drain_streak: usize = 0;
     let mut faulted_rc: Option<i32> = None;
@@ -3283,6 +3291,7 @@ fn driver_loop(
     };
 
     loop {
+        prompts.retain(|id, _| active_senders.contains_key(id) || draining_cancels.contains(id));
         let was_idle = active_senders.is_empty() && draining_cancels.is_empty() && encodes.borrow().is_empty()
             && waiting.borrow().is_empty();
         let pending = if !was_idle && !queue.pending.load(Ordering::Acquire) {
@@ -3435,7 +3444,8 @@ fn driver_loop(
 
         // A resend that arrives with the cancel of the request it replaces (client Esc + retry)
         // must be admitted after the cancelled slot is finished and parked, so that it hits the
-        // cached prefix: step once first and admit these submits in the next iteration.
+        // cached prefix: step once first and admit these submits in the next iteration. If the slot is
+        // still not finished then, only the resend goes on waiting (`resends` below).
         let mut pending_submits = pending.submits;
         let mut pending_prompt_logprobs = pending.prompt_logprobs;
         if engine_cancelled
@@ -3563,6 +3573,9 @@ fn driver_loop(
             }
         }
         let mut submit_terminal_cleanup: Option<(Vec<u64>, Vec<u64>)> = None;
+        // Resends whose cancelled request still has its slot: a pass that was paused first runs to its end, which can take
+        // several steps. Before that they would find nothing in the cache. They come back with every step.
+        let mut resends: VecDeque<SubmitJob> = VecDeque::new();
         // Those in the waiting list go first, but not before a scoring that waits for the engine to drain.
         waiting.borrow_mut().sweep();
         loop {
@@ -3574,6 +3587,11 @@ fn driver_loop(
             let from_list = waited.is_some();
             let Some(job) = waited.or_else(|| pending_submits.pop_front()) else { break };
             if !from_list {
+                let resend = |id: &u64| prompts.get(id).is_some_and(|old| begins_like(&job.prompt_ids, old));
+                if faulted_rc.is_none() && draining_cancels.iter().any(resend) {
+                    resends.push_back(job);
+                    continue;
+                }
                 if faulted_rc.is_none() { // a terminal fault already cleared the count
                     queued_submits.fetch_sub(1, Ordering::Relaxed);
                 }
@@ -3638,11 +3656,13 @@ fn driver_loop(
                 trace = timing.map(|(queued, start)| C1Trace::new(req_id, queued, start));
                 active_senders.insert(req_id, job.tok_tx);
                 slot_membership_changed = true;
+                let prompt_len = job.prompt_ids.len();
                 prefix = engine
                     .prefix_info(req_id)
-                    .or_else(|| ex_cached.map(|c| synthesize_prefix_info(job.prompt_ids.len(), c)));
+                    .or_else(|| ex_cached.map(|c| synthesize_prefix_info(prompt_len, c)));
                 let reused = prefix.map_or(0, |p| p.reused_tokens as usize);
-                ledger.admitted(req_id, job.reserve, job.prompt_ids.len().saturating_sub(reused));
+                ledger.admitted(req_id, job.reserve, prompt_len.saturating_sub(reused));
+                prompts.insert(req_id, std::mem::take(&mut job.prompt_ids)); // nobody needs it back
             } else if let Some(crc) = cancel_after_admit_rc {
                 if crc == ffi::DS41_OK {
                     draining_cancels.insert(req_id);
@@ -3674,6 +3694,19 @@ fn driver_loop(
                 }
                 slot_membership_changed = true;
             }
+        }
+        if let Some(frc) = faulted_rc {
+            for mut job in resends {
+                let reply = SubmitReply::failed(frc, &mut job);
+                let _ = job.reply_rc.send(reply);
+            }
+        } else if !resends.is_empty() {
+            let mut guard = queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
+            while let Some(job) = resends.pop_back() {
+                guard.submits.push_front(job);
+            }
+            queued_submits.store(guard.submits.len() as u64, Ordering::Relaxed);
+            queue.pending.store(true, Ordering::Release);
         }
         if let Some((ca, cd)) = submit_terminal_cleanup {
             cleanup_terminal_fault(ca, cd);
@@ -13274,6 +13307,36 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             let answer = answer.join().unwrap();
             assert_eq!((answer.rc, answer.prompt_ids), (ffi::DS41_ERR_INTERNAL, vec![0, 42]), "taken by the engine, or lost");
         });
+    }
+
+    /// The slot of a cancelled prompt can need several steps to end: its pass was paused and first runs to its end.
+    #[test]
+    fn a_resend_waits_until_the_cancelled_slot_is_in_the_cache() {
+        let engine = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 4).unwrap());
+        let driver = EngineDriver::with_coalesce_us(Arc::clone(&engine), 0);
+        let submit = |id, prompt: &[i32]| driver.submit_once(&short_req(id, 40), prompt.to_vec(), Vec::new(), ffi::Ds41SubmitOpts::default(), None);
+        engine.mock_steps(0);
+        let old = submit(1, &[0, 5, 6, 7]);
+        let other = submit(2, &[0, 8, 9]);
+        assert_eq!((old.2.rc, other.2.rc), (ffi::DS41_OK, ffi::DS41_OK));
+        std::thread::scope(|s| {
+            driver.cancel(1);
+            let again = s.spawn(|| submit(3, &[0, 5, 6, 7]));
+            let next_question = s.spawn(|| submit(4, &[0, 5, 6, 40, 41]));
+            wait_for("both wait", || driver.queue_depth() == 2 || again.is_finished() && next_question.is_finished());
+            // Many steps later they still wait. Whoever asks something else does not.
+            assert_eq!(submit(5, &[0, 5, 50, 51, 52, 53]).2.rc, ffi::DS41_OK);
+            std::thread::sleep(Duration::from_millis(50));
+            let waited = !again.is_finished() && !next_question.is_finished() && driver.queue_depth() == 2;
+            engine.mock_steps(u32::MAX);
+            for resend in [again, next_question] {
+                let (rx, _, reply) = resend.join().unwrap();
+                assert_eq!((reply.rc, read_all(&rx)), (ffi::DS41_OK, Ok(40)));
+            }
+            assert!(waited, "taken before the cancelled one had ended");
+            assert_eq!(read_all(&other.0), Ok(40));
+        });
+        assert_eq!(driver.queue_depth(), 0);
     }
 
     #[test]
