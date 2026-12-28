@@ -4658,20 +4658,32 @@ void rt_binv_cosched_shared_w1w3_plus_router_p17e_kernel(
         if constexpr (tiled) __syncthreads();
         if (warp_id < T_M) {
             const int m_base = warp_id * 16;
-            auto store = [&](int row, int col, float v) {
-                const float sp = (v > 20.0f) ? v : log1pf(expf(v));
-                if constexpr (tiled) sm.tile[0][row * 8 + col] = sqrtf(sp);
-                else router_raw_out[static_cast<size_t>(row) * kNumRoutedExperts + n_cta + col] = sqrtf(sp);
-            };
-            const int c0 = t * 2;
-            if (m_base + r0 < M) {
-                store(m_base + r0, c0, d0);
-                store(m_base + r0, c0 + 1, d1);
-            }
-            if constexpr (M_SMEM > 8) {
-                if (m_base + r1 < M) {
-                    store(m_base + r1, c0, d2);
-                    store(m_base + r1, c0 + 1, d3);
+            if constexpr (tiled) {
+                const auto store = [&](int row, int col, float v) {
+                    const float sp = (v > 20.0f) ? v : log1pf(expf(v));
+                    if (row < M) sm.tile[0][row * 8 + col] = sqrtf(sp);
+                };
+                store(m_base + r0, t * 2, d0);
+                store(m_base + r0, t * 2 + 1, d1);
+                if constexpr (M_SMEM > 8) {
+                    store(m_base + r1, t * 2, d2);
+                    store(m_base + r1, t * 2 + 1, d3);
+                }
+            } else {
+                auto apply_router_epilogue = [](float v) -> float {
+                    const float sp = (v > 20.0f) ? v : log1pf(expf(v));
+                    return sqrtf(sp);
+                };
+                const int c0 = n_cta + t * 2;
+                if (m_base + r0 < M) {
+                    router_raw_out[static_cast<size_t>(m_base + r0) * kNumRoutedExperts + c0]     = apply_router_epilogue(d0);
+                    router_raw_out[static_cast<size_t>(m_base + r0) * kNumRoutedExperts + c0 + 1] = apply_router_epilogue(d1);
+                }
+                if constexpr (M_SMEM > 8) {
+                    if (m_base + r1 < M) {
+                        router_raw_out[static_cast<size_t>(m_base + r1) * kNumRoutedExperts + c0]     = apply_router_epilogue(d2);
+                        router_raw_out[static_cast<size_t>(m_base + r1) * kNumRoutedExperts + c0 + 1] = apply_router_epilogue(d3);
+                    }
                 }
             }
         }

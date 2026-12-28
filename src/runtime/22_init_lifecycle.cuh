@@ -3563,11 +3563,12 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
                  ds41::tp2::eviction_policy_name(eviction));
     if (tp2_proxy_.lookahead_enabled()) {
         std::fprintf(stderr,
-                     "[ds41_tp2] rank=%d next-layer read-ahead on: up to %u experts per layer, %llu MiB, w2=%d reach=%d first=%d tail=%d gate4=%d learn=%d%s, guessed %s\n",
+                     "[ds41_tp2] rank=%d next-layer read-ahead on: up to %u experts per layer, %llu MiB, w2=%d reach=%d first=%d tail=%d gate4=%d learn=%d%s%s, guessed %s\n",
                      weights_->rank(), read_ahead.max_guesses, static_cast<unsigned long long>(ahead_bytes >> 20),
                      tp2_router_pred_.whole ? 1 : 0, tp2_router_pred_.two_layers ? 2 : 1, static_cast<int>(tp2_router_pred_.start),
                      pcfg.lookahead_tail ? 1 : 0, d_tp2_pred_gate4_ != nullptr ? 1 : 0, d_tp2_pred_correction_ != nullptr ? 1 : 0,
                      tp2_router_pred_.mix ? " mix=1" : "",
+                     tp2_router_pred_.tile ? " tile=1" : "",
                      tp2_router_pred_.by_misses    ? "by the router of the next layer while experts are missing that past requests do not name, else from past requests (DS41_OFFLOAD_ROUTER_PRED=0: only those, DS41_TP2_LOOKAHEAD_MAX=0 turns it off)"
                      : read_ahead.history_max > 0u ? "from past requests (DS41_TP2_LOOKAHEAD_MAX=0 turns it off)"
                                              : "by the router of the next layer (DS41_OFFLOAD_ROUTER_PRED=0 turns it off)");

@@ -206,15 +206,16 @@ static void test_doorbell_first(int width, std::mt19937& rng) {
     std::printf("PASS doorbell first: width %d, 1 to %d rows, 0 bytes differ\n", width, kMaxM);
 }
 
-// Passes of changing requests over layers 7 and 8. In each, layer 7 guesses for 8 and layer 8 for 9, with every way to start.
+// Passes of changing requests over layers 7 to 9. In each, a layer guesses for the next one, with every way to start.
+// The guess for layer 9 both learns from the last one and is corrected, as nearly all are in use.
 static void test_small_gate_and_correction() {
     namespace gg = ds41::guess_gate;
     constexpr int E = ds41::kNumRoutedExperts, H = ds41::kHiddenSize, kL = 7, kPasses = 256;
     const int I = ds41::tp::NvmeOffloadSpec::for_world(1).inter_per_rank;
     std::mt19937 rng(21u);
     std::normal_distribution<float> gauss(0.0f, 1.0f);
-    std::vector<uint16_t> gate(size_t(2) * E * H), norm(size_t(3) * H), x(size_t(rp::kMaxRows) * H);
-    std::vector<float> bias(size_t(2) * E), offset(E);
+    std::vector<uint16_t> gate(size_t(3) * E * H), norm(size_t(4) * H), x(size_t(rp::kMaxRows) * H);
+    std::vector<float> bias(size_t(3) * E), offset(E);
     for (auto& v : gate) v = gg::bf16_near(0.03f * gauss(rng));
     for (auto& v : norm) v = gg::bf16_near(0.5f + 0.1f * gauss(rng));
     for (auto& v : bias) v = 0.05f * gauss(rng);
@@ -233,10 +234,10 @@ static void test_small_gate_and_correction() {
     cudaStream_t st;
     CU(cudaStreamCreate(&st));
     uint8_t* d_small;
-    CU(cudaMalloc(&d_small, 2 * gg::kLayerBytes));
+    CU(cudaMalloc(&d_small, 3 * gg::kLayerBytes));
     std::vector<uint8_t> want(gg::kLayerBytes), got(gg::kLayerBytes);
     std::vector<std::vector<uint8_t>> small;
-    for (int l = 0; l < 2; ++l) {
+    for (int l = 0; l < 3; ++l) {
         for (const bool factors : {false, true}) { // the last one stays
             const auto part = [&](const uint16_t* p, int i) { return factors ? p + size_t(i) * H : nullptr; };
             CU(gg::launch_build(d_gate + size_t(l) * E * H, part(d_norm, l + 1), part(d_norm, l), d_small + size_t(l) * gg::kLayerBytes, st));
@@ -277,7 +278,7 @@ static void test_small_gate_and_correction() {
     std::memset(static_cast<void*>(alt), 0, sizeof(*alt));
     unsigned widths = 0;
     uint64_t seq = 500u, key = 1u;
-    int hints = 0, corrected = 0, ways[8] = {};
+    int hints = 0, corrected = 0, together = 0, ways[8] = {};
     double worst = 0.0;
     std::vector<double> z(size_t(rp::kMaxRows) * E);
     for (int pass = 0; pass < kPasses + rp::kMaxRows; ++pass) {
@@ -289,11 +290,11 @@ static void test_small_gate_and_correction() {
         if (!sweep && rng() % 6u == 0u) ++key;
         const uint64_t k = !sweep && rng() % 7u == 0u ? 0u : key;
         CU(cudaMemcpy(d_key, &k, 8, cudaMemcpyHostToDevice));
-        for (int l = 0; l < 2; ++l) {
+        for (int l = 0; l < 3; ++l) {
             ++seq;
-            for (int i = 0; i < M * H; ++i) x[size_t(i)] = gg::bf16_near(gauss(rng));
+            for (int i = 0; i < M * H; ++i) x[size_t(i)] = gg::bf16_near((sweep && i < H ? 6.0f : 1.0f) * gauss(rng)); // also logits above 20
             std::vector<float> real(size_t(M) * E);
-            for (auto& v : real) v = rp::score_of(3.0f * gauss(rng));
+            for (auto& v : real) v = rp::score_of((rng() % 16u == 0u ? 12.0f : 3.0f) * gauss(rng));
             std::vector<const uint8_t*> hot(E, nullptr);
             for (auto& v : hot) if (rng() % 100u < 70u) v = reinterpret_cast<const uint8_t*>(uintptr_t(4096));
             CU(cudaMemcpy(d_x, x.data(), size_t(M) * H * 2, cudaMemcpyHostToDevice));
@@ -345,9 +346,11 @@ static void test_small_gate_and_correction() {
                 }
             }
             for (size_t i = 0; i < twin.size(); ++i) twin[i] = rp::score_of(float(z[i]));
+            const uint64_t key_before = host->error_key[kL + 1 + l], guess_before = host->guessed_seq[kL + l];
             if (learn) rp::correct_host(*host, twin.data(), real.data(), M, kL + 1 + l, seq, k, fixed ? offset.data() : nullptr);
             for (size_t i = 0; i < twin.size(); ++i) worst = std::max(worst, std::fabs(double(twin[i]) - raw[i]));
             CHECK(worst < 2e-4);
+            together += learn && fused && !gate4 && k != 0u && key_before == k && guess_before + 1u == seq;
             corrected += learn && k != 0u && host->error_key[kL + 1 + l] == k;
 
             const auto guess = rp::predict_host(raw.data(), bias.data() + size_t(l) * E, M, 5u,
@@ -362,13 +365,13 @@ static void test_small_gate_and_correction() {
         }
         CHECK(std::memcmp(back->error_key, host->error_key, sizeof(host->error_key)) == 0);
         CHECK(std::memcmp(back->guessed_seq, host->guessed_seq, sizeof(host->guessed_seq)) == 0);
-        for (int l = kL; l < kL + 3; ++l) {
+        for (int l = kL; l < kL + 4; ++l) {
             for (int e = 0; e < E; ++e) {
                 CHECK(std::fabs(back->error[l][e] - host->error[l][e]) < 2e-3f && std::fabs(back->guessed[l][e] - host->guessed[l][e]) < 2e-3f);
             }
         }
     }
-    CHECK(hints > kPasses && corrected > kPasses / 4 && db->fault == 0u);
+    CHECK(hints > kPasses && corrected > kPasses / 4 && together >= rp::kMaxRows && db->fault == 0u);
     CHECK(widths == (1u << rp::kMaxRows) - 1u);
     CU(cudaFree(d_tile));
     CU(cudaFree(d_scores));
@@ -628,6 +631,7 @@ int main() {
             extras.correction  = d_state;
             extras.real_scores = d_real;
             extras.run_key     = d_key;
+            extras.tile        = (trial / (4 * rp::kMaxRows)) % 2 == 1; // in one kernel, also beside a shield and a second guess
         }
 
         rp::Prediction guess[2]{};
