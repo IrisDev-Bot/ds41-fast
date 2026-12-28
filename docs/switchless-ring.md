@@ -50,7 +50,7 @@ Without `SPARKNET_DIR` you get the stock switched library, with no Sparknet code
 
 ### Wired 200G control plane (`DS41_PEERS`)
 
-While the server runs, prompts and answers use the cables. Only pictures and log probabilities of a prompt still go over the management network. The masks of a [JSON schema](tuning.md#ds41_json_schema) do so only with `DS41_RDMA_CTRL=0` or `DS41_ROCE_PREFILL_CTRL=0`.
+While the server runs, prompts, answers and pictures use the cables. Pictures, log probabilities of a prompt and the masks of a [JSON schema](tuning.md#ds41_json_schema) go over the management network only with `DS41_RDMA_CTRL=0` or `DS41_ROCE_PREFILL_CTRL=0`.
 
 On Wi-Fi one message can take 0.3&nbsp;s, and more than a second when a packet is lost. Up to v0.19.0 new prompts waited for it too: when all 64 slots held conversations, when the KV pool grew, and after a pause of two seconds or more.
 
