@@ -32,6 +32,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <string>
 #include <vector>
 
 namespace ds41::draft_vocab {
@@ -71,9 +72,14 @@ inline constexpr Form form_of(Mode mode, int world_size, bool draft_head_g16, bo
 }
 
 // Free memory that the tables need when they are built: up to 290 MB stay, about 400 MB more are needed for a moment on four
-// nodes. Later parts of the start take memory too, so this much must be left above the floor (DS41_MIN_FREE_MIB): the last
-// check of the start stops all ranks. A rank with less reads all rows.
+// nodes. On three nodes, where the shards are longer, it is about 840 MB in all; kLaterMib covers the rest. Later parts of
+// the start take memory too, so this much must be left above the floor (DS41_MIN_FREE_MIB): the last check of the start stops
+// all ranks. A rank with less reads all rows.
 inline constexpr uint64_t kBuildMib = 700, kLaterMib = 4096;
+inline std::string no_room_text(uint64_t avail_mib, uint64_t floor_mib) {
+    return "no memory for its tables: " + std::to_string(avail_mib) + " MiB free, it needs " + std::to_string(kBuildMib + kLaterMib) +
+           " MiB above the " + std::to_string(floor_mib) + " MiB of DS41_MIN_FREE_MIB";
+}
 
 // Startup agreement, so that all ranks have the same setting. Off leaves the digest unchanged. A rank without memory for
 // its copies still starts: it reads all rows, and the packets do not change.

@@ -161,6 +161,7 @@ void test_room() {
         CHECK(!room(floor + copies_mib, floor) && !room(floor, floor) && !room(floor - 1, floor) && !room(0, floor));
         CHECK(floor + 4796 - dv::kBuildMib >= floor + dv::kLaterMib);
     }
+    CHECK(dv::no_room_text(7168, 3072) == "no memory for its tables: 7168 MiB free, it needs 4796 MiB above the 3072 MiB of DS41_MIN_FREE_MIB");
     CHECK(room(25u * 1024, 3072)); // four nodes keep about this much after a start with the defaults
 }
 
