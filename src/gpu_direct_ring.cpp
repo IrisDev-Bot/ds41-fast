@@ -668,6 +668,7 @@ bool GpuDirectRingAllocator::sync_dev_state() noexcept {
     const char* trace = std::getenv("DS41_P38A_PROF");
     h_ds.profile_decode_wait = trace && std::strcmp(trace, "1") == 0 && ctrl_host_->self_rank == 0;
     h_ds.p41a_compact_wait = ring_p41a_enabled(std::getenv("DS41_P41A_COMPACT_WAIT"));
+    h_ds.next_credit_on = ctrl_host_->world_size == 2u && ring_p41a_enabled(std::getenv("DS41_RING_NEXT_CREDIT"));
     h_ds.gpu_seq_counter   = ring_host_load_acquire(&ctrl_host_->gpu_seq_counter);
     h_ds.initial_seq       = ctrl_host_->initial_seq;
     h_ds.self_rank         = ctrl_host_->self_rank;

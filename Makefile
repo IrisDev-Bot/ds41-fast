@@ -823,6 +823,10 @@ $(BUILD)/test_ring_wait_host: tests/test_ring_wait_host.cpp include/ds41_gpu_dir
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 test-host: $(BUILD)/test_ring_wait_host
+$(BUILD)/test_ring_credit_host: tests/test_ring_credit_host.cpp include/ds41_gpu_direct_ring.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) -pthread $< -o $@
+
+test-host: $(BUILD)/test_ring_credit_host
 $(BUILD)/test_l2pf_windows_host: tests/test_l2pf_windows_host.cpp include/ds41_l2pf_windows.hpp include/ds41_dspark_wait_l2pf.hpp include/ds41_sharded_reads.cuh include/ds41_tp_policy.hpp include/ds41_early_work.hpp include/ds41_tp_layout.hpp include/ds41_router_l2_prefetch.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
@@ -1508,6 +1512,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_superbatch_host $(BUILD)/test_dspark
 	./$(BUILD)/test_checked_tokens_host
 	./$(BUILD)/test_attn_router_host
 	./$(BUILD)/test_ring_wait_host
+	./$(BUILD)/test_ring_credit_host
 	./$(BUILD)/test_l2pf_windows_host
 	./$(BUILD)/test_page_kinds_host
 	./$(BUILD)/test_page_sort_host
@@ -2546,6 +2551,13 @@ $(BUILD)/test_ring_wait_gpu: tests/test_ring_wait_host.cpp tests/mhc_gpu_fixture
 	$(NVCC) $(NVCC_FLAGS) -x cu -Xptxas=-v $< -o $@
 
 test-ring-wait-gpu: $(BUILD)/test_ring_wait_gpu
+	./$<
+
+.PHONY: test-ring-credit-gpu
+$(BUILD)/test_ring_credit_gpu: tests/test_ring_credit_gpu.cu $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) -Xptxas=-v $< -o $@
+
+test-ring-credit-gpu: $(BUILD)/test_ring_credit_gpu
 	./$<
 
 # Narrow prefill tiles for chunks of up to 128 rows against the 128-row reference kernels, byte for byte
