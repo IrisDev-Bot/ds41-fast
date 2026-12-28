@@ -40,10 +40,19 @@ int main() {
         t.write(b, 150, 12, 3000000);
         t.first_token(11, 7, 9, 1, 2.5);
         assert(t.root_depth(11) == 7 && t.root_depth(12) == 5);
+        BatchStep copies; // a copy of three tokens behind two of the drafter, and a copy alone
+        copies.rows = 10; copies.drafters = 1; copies.depth = 2;
+        BatchStep::Request behind, alone;
+        behind.req = 12; behind.source = 'n'; behind.drafted = 2; behind.survival[0] = 0.5f; behind.verified = 5; behind.neural = 2; behind.accepted = 4; behind.emitted = 5;
+        alone.req = 13; alone.source = 'e'; alone.verified = 3; alone.accepted = 3; alone.emitted = 4;
+        copies.requests = {behind, alone};
+        t.write(copies, 160, 12, 3000000);
     }
     std::ifstream f(path);
     const std::string all((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    assert(std::count(all.begin(), all.end(), '\n') == 5);
+    assert(std::count(all.begin(), all.end(), '\n') == 6);
+    assert(all.find("{\"C\":2,\"m\":10,\"nb\":1,\"kb\":2,\"q\":[{\"r\":12,\"src\":\"n\",\"sv\":[0.5,0],\"k\":5,\"kn\":2,\"a\":4,\"e\":5},"
+                    "{\"r\":13,\"src\":\"e\",\"sv\":[],\"k\":3,\"kn\":0,\"a\":3,\"e\":4}]") != std::string::npos);
     assert(all.find("{\"req\":10,\"T\":0.000,\"seed\":7,\"root\":5,\"prompt\":[1,2,3]}") == 0);
     assert(all.find("\"d\":[4,5],\"c\":[0.5,0]") != std::string::npos);
     assert(all.find("\"lk\":50,\"ms\":2,\"nw\":1.000") != std::string::npos); // differences, not totals

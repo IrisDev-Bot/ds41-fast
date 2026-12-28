@@ -14,6 +14,11 @@ The generated tokens stay the same. Measured with one chat over 30 prompts, with
 - **One Spark, both together:** 21.5 → 21.8&nbsp;tok/s (+1.7%, two starts each), all six kinds of text faster.
 - **`top_p`, `top_k` and `min_p`:** less work on the CPU. Two Sparks with `top_p` 0.95: +4.5% with 1 chat, +8.5% with 4, +9.7% with 8 ([`DS41_FILTER_SHORTLIST`](docs/tuning.md#ds41_filter_shortlist)). `0` switches it off.
 
+**New switches, off by default**
+
+- `DS41_EDIT_COPY_CHATS=8` offers [copied drafts with changes](docs/tuning.md) with 2 to 8 chats at once, too. Not measured on Sparks yet.
+- `DS41_COPY_DRAFT_CHATS=1` keeps the word-for-word lookup for a chat that writes alone.
+
 **Fixed**
 
 - `reasoning_effort` in `chat_template_kwargs` counts, too. The field at the top level wins if both are there.
