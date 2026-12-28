@@ -1454,32 +1454,12 @@ struct alignas(64) GpuRingDevState {
     uint64_t w2_decoupled_seq[kGpuDirectRingDecoupledBandSlots];
     uint32_t w2_decoupled_tx_ok[kGpuDirectRingDecoupledBandSlots];
     uint32_t w2_decoupled_rx_ok[kGpuDirectRingDecoupledBandSlots];
-    // DS41_RING_NEXT_CREDIT=1, two ranks: the wait for one operation has seen that the slot of the next one is free.
-    // Its sequence minus initial_seq, 0 = not seen. Each rank keeps this about its own sends. In the tail padding.
-    uint64_t next_credit[kGpuDirectRingSlots];
-    uint32_t next_credit_on;
 };
 
 static_assert(alignof(GpuRingDevState) == 64u,
               "GpuRingDevState must be 64-byte aligned");
 static_assert(std::is_standard_layout<GpuRingDevState>::value,
               "GpuRingDevState must be standard-layout for CUDA device sharing");
-
-DS41_RING_HD inline bool ring_probe_next_credit(const GpuRingDevState& ds) noexcept {
-    const uint32_t i = ring_slot_index(ds.gpu_seq_counter, ds.initial_seq);
-    const auto op = static_cast<GpuDirectRingOp>(ds.slot_op[i]);
-    return ds.next_credit_on && ds.direct_mr_enabled == 1u && !ds.fault_cached &&
-           ds.gpu_seq_counter - ds.initial_seq >= kGpuDirectRingSlots &&
-           !(ds.slot_flags[i] & kRingLocalPdlConsumer) &&
-           (op == GpuDirectRingOp::ALLREDUCE_F32_1HOP || op == GpuDirectRingOp::ALLGATHER_BF16_1HOP);
-}
-
-DS41_RING_HD inline bool ring_next_credit_matches(const GpuRingDevState& ds, uint64_t seq,
-                                                  uint32_t slot, uint64_t ticket) noexcept {
-    return ticket > kGpuDirectRingSlots && ticket == seq - ds.initial_seq &&
-           seq == ds.gpu_seq_counter + 1ull && slot == ring_slot_index(seq, ds.initial_seq) &&
-           ring_probe_next_credit(ds);
-}
 
 // Only the two single-wave AR waits. In particular a one-hop QKV gather
 // with the same byte count must keep its own prefetch scheduling.
@@ -2962,9 +2942,6 @@ __device__ __forceinline__ bool ds41_ring_slot_uses_direct_peer_flags_hbm(
 #ifdef DS41_RING_TEST_POLL_HOOK
 static __device__ uint64_t* ds41_ring_test_poll_entered_ptr = nullptr;
 #endif
-#ifdef DS41_RING_TEST_CREDIT_HOOK
-static __device__ unsigned ds41_ring_test_credit_hits;
-#endif
 
 // Warp-0 parallel Direct-MR send-credit wait (lanes 0 & 1 issue `send_done_seq` and `fault`
 // `ld.acquire.sys` in parallel in ONE NVLink-C2C RTT!). Must be called by all 32 lanes of warp 0.
@@ -2984,17 +2961,7 @@ __device__ __forceinline__ bool ds41_ring_wait_send_credit_warp_device(
     const uint32_t dmr = ds ? ds->direct_mr_enabled : ctrl->direct_mr_enabled;
     const uint64_t init_seq = ds ? ds->initial_seq : ctrl->initial_seq;
     const bool need_credit = (dmr != 0u) && ((next_seq - init_seq) > static_cast<uint64_t>(kGpuDirectRingSlots));
-    int hit = 0;
-    if (lane == 0u && need_credit && ds && ds->next_credit_on) {
-        const uint32_t i = ring_slot_index(next_seq, init_seq);
-        const uint64_t ticket = ds41_ld_acq_gpu_u64(&ds->next_credit[i]);
-        hit = slot == &ctrl->slots[i] && ring_next_credit_matches(*ds, next_seq, i, ticket);
-#ifdef DS41_RING_TEST_CREDIT_HOOK
-        if (hit) atomicAdd(&ds41_ring_test_credit_hits, 1u);
-#endif
-    }
-    // A hit replaces only the send_done_seq acquire. Check the live fault after it.
-    if (!need_credit || __shfl_sync(0xFFFFFFFFu, hit, 0)) {
+    if (!need_credit) {
         int ok = 1;
         if (lane == 0u) {
             ok = (ds41_ring_load_fault_device(ctrl) == 0u) ? 1 : 0;
@@ -4164,13 +4131,7 @@ static __global__ void ds41_ring_wait_peer_flags_1thread_kernel(
               ring_p41a_compact(ds, seq_lag, wire_bytes_per_peer / sizeof(float),
                                 GpuDirectRingOp::ALLREDUCE_F32_1HOP));
         __shared__ uint32_t s_wait_done;
-        bool probe = false;
         if (multi_warp_pf) {
-            // Snapshot before warp 0 can populate lazy config or latch a receive fault.
-            if constexpr (W == 2) {
-                probe = blockDim.x == 256 && threadIdx.x == 224 && !seq_lag &&
-                        ds && ring_probe_next_credit(*ds);
-            }
             if (threadIdx.x == 0) s_wait_done = 0u;
             __syncthreads();
         } else if (threadIdx.x >= 32) {
@@ -4218,13 +4179,6 @@ static __global__ void ds41_ring_wait_peer_flags_1thread_kernel(
                 ds41_ring_cta_flag_store(&s_wait_done, 1u);
             }
         } else {
-            if (probe) {
-                const uint64_t next = ds->gpu_seq_counter + 1ull;
-                const uint32_t i = ring_slot_index(next, ds->initial_seq);
-                if (ds41_ld_acq_sys_u64(&ctrl->slots[i].send_done_seq) == next - kGpuDirectRingSlots &&
-                    ds41_ring_load_fault_device(ctrl) == 0u)
-                    ds41_st_rel_gpu_u64(&ds->next_credit[i], next - ds->initial_seq);
-            }
             if (!ds41_ring_wait_l2_prefetch_warps(pf_ptr0, pf_bytes0, pf_ptr1, pf_bytes1, &s_wait_done))
                 ds41_ring_wait_l2_prefetch_rows_warps(pf2, &s_wait_done);
         }
