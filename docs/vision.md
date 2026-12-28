@@ -187,29 +187,32 @@ To check, send four batches of eight images twice in the same order. Change the 
 
 | Limit | Value | Enforced by |
 | :--- | ---: | :--- |
-| Images per request | `128` | Frontend + engine |
+| Images per request, old ones included | `1,024` | Frontend + engine |
+| New images per request | `128` | Frontend + engine |
 | Image file | `18 MiB` | Frontend |
 | Input image size | `32 MP`, max side `16,384` | Frontend (`192 MiB` decoder budget) |
 | Tokens per image span | `1,024` | Grid planner + engine |
-| Image tokens per request | `26,214` | Frontend + engine |
+| Tokens of its new images | `26,214` | Frontend + engine |
 | HTTP request | `32 MiB`, about 24 MiB of image files | Frontend |
 | ViT grid side | `3,072` (max `16,384` patches) | Frontend + engine |
 | Concurrent image decodes | `2` | Frontend, held through decode and resize |
 | Outstanding vision buffers | `256 MiB` total | Frontend + engine |
 | Free RAM needed to admit an image | `min_free_ram_mib + 4 × slab + 64 MiB` | Checked before encoding |
 
-The limits per request count every image of the conversation, old ones too. Each request has its own, so several agents do not share them.
+**A conversation may hold many more images than one request can bring.** Old images in the [prefix cache](#prefix-reuse-and-feature-cache) need no work and do not count as new. So an agent can go on adding pictures until the context is full, there are 1,024 of them, or the HTTP request is too large: a client sends all old files again each time.
 
-New images also need memory for their pixels: 256 MiB for all requests together. So fewer new images fit at one moment than a conversation may hold:
+New images also need memory for their pixels, 256 MiB for all requests together ([can be raised](#more-new-images-at-one-moment)). That is the smaller limit:
 
-| Image size | Tokens | Images per request | New images at one moment |
+| Image size | Tokens | New images per request | At one moment |
 | :--- | ---: | ---: | ---: |
 | 544×544 | 184 | 128 | 75 |
 | 800×600 | 317 | 82 | 45 |
 | 1024×1024 | 652 | 40 | 20 |
 | 1920×1080, 4K | 968 | 27 | 13 |
 
-If one request needs more, the answer is a `400` with the numbers: send the images over several turns. If other requests hold the memory, the answer is a `503`, or a `529` on `/v1/messages`: try again.
+If one request needs more, the answer is a `400` that says so: send the images over several turns. If other requests hold the memory, or another request with the same conversation is not finished yet, the answer is a `503`, or a `529` on `/v1/messages`, with `Retry-After`: try again.
+
+**After a restart of the server all images of a conversation are new.** The same is true if it was dropped from the prefix cache, or if something before the images changed, such as the system prompt. In rare cases a request that fails while it takes over a cached conversation drops it, too, for example when free RAM runs out at that moment: the next request then reads everything again. The feature cache can still hold some of them. A conversation with more than the table says then gets the `400` until you remove old images or start a new one. The server never leaves an image out or makes it smaller by itself, because that would change the answers.
 
 While a request waits, the server also keeps the files of its images that it has seen before. `/v1/responses` keeps the new input as well if it is going to store the response, and the tools and instructions that its answer repeats; up to 256 KiB of each is not counted. A conversation that is deleted or evicted while a request continues it also counts, until that request ends.
 
@@ -220,8 +223,6 @@ New images are decoded two at a time. A request that waits for this keeps its ow
 These requests have a limit of their own: 256 MiB together, and up to 2 GiB if enough RAM is free. That is 12 to about 100 requests with an image of 15 MiB each. Above that the answer is the `503` or `529`, too. Requests that are still arriving do not count yet, up to 32&nbsp;MiB each: if many clients send large images at the same moment, limit them in front of the server.
 
 With `DS41_VISION_ASYNC=1` the images are encoded one after another and give their memory back. So one request can bring more new images than the last column.
-
-An old image needs this memory again only if it is neither in the prefix cache nor in the feature cache. That is so after a restart of the server. On one Spark it can also happen later, because little RAM is left for the feature cache. Without `DS41_VISION_ASYNC=1`, a conversation with more images than the last column then gets the `400` until you remove some of them.
 
 ### More new images at one moment
 
