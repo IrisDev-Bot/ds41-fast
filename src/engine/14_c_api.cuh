@@ -380,6 +380,11 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
 
             // Fail-closed: load O_DIRECT VMM pack & validate rank/world_size
             ds41::pack::PackLoadOptions load_opts{};
+            // DS41_PACK_AHEAD=1 reads the next part of the pack while this one is checked. 0 only prints the times.
+            const char* const pack_ahead = std::getenv("DS41_PACK_AHEAD");
+            ds41::pack::PackLoadTimes pack_times{};
+            load_opts.read_ahead = pack_ahead && std::strcmp(pack_ahead, "1") == 0;
+            if (load_opts.read_ahead || (pack_ahead && std::strcmp(pack_ahead, "0") == 0)) load_opts.times = &pack_times;
             ds41::pack::ExternalTensorSinks sinks;
             if (embed_plan.offload) sinks.add(&eng->embed_cache);
             const bool draft_cache = draft_plan.slots > 0 && eng->draft_experts.configure(cfg->pack_path, draft_plan.slots);
@@ -413,10 +418,17 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 load_opts.slab_memory = {&ds41::page_kinds::alloc, &ds41::page_kinds::release, ds41::resolve_min_free_ram_mib(cfg->min_free_ram_mib) + draft_mib,
                                          page_kinds.experts() && cfg->world_size > 2}; // else they are slots
             }
+            const auto pack_start = std::chrono::steady_clock::now();
             if (!eng->vmm_loader.load_file(cfg->pack_path, load_opts)) {
                 std::fprintf(stderr, "[ds41_engine] rank=%u failed to load pack '%s'\n",
                              cfg->rank, cfg->pack_path);
                 return DS41_ERR_INVALID_ARG;
+            }
+            if (load_opts.times) {
+                std::fprintf(stderr, "[ds41_engine] rank=%u pack loaded in %.3f s: setup=%.3f read=%.3f wait=%.3f verify=%.3f "
+                             "ahead=%zu fallback=%zu\n", cfg->rank,
+                             std::chrono::duration<double>(std::chrono::steady_clock::now() - pack_start).count(),
+                             pack_times.setup, pack_times.read, pack_times.wait, pack_times.verify, pack_times.ahead, pack_times.fallback);
             }
             eng->dense_store.loaded();
 #if defined(DS41_CUDA_MALLOC_SLAB)
