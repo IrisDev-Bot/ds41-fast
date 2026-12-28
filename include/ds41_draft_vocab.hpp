@@ -9,7 +9,7 @@
 // reads these rows only: the same kernels, fewer rows. The target reads the whole plane and maps its rows back. Which ids
 // are kept follows from the tokenizer and Unicode (tools/make_draft_vocab.py).
 //
-// Three and four nodes, opt-in. There the drafter has its own copies of the head (Packed5 and Packed7 up to 8 rows, INT8
+// Three and four nodes: on by default with four, not measured with three. There the drafter has its own copies of the head (Packed5 and Packed7 up to 8 rows, INT8
 // above) and the target falls back to Packed7, so neither they nor the 4-bit plane change their order. The kept rows get
 // copies of their own instead, see PackedTables: about 285 MB per rank on four nodes.
 //
@@ -26,6 +26,7 @@
 
 #include "ds41_draft_vocab_ids.hpp"
 #include "ds41_dspark_packed_head.hpp"
+#include "ds41_startup_agree.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -51,10 +52,10 @@ inline constexpr bool kept(int32_t id) noexcept {
 enum class Mode : uint8_t { Off, On, Pick };
 inline constexpr int kBlockLog2 = 6;
 
-// On by default with one and two nodes. Three and four nodes need "1" and keep more copies of the rows for it.
+// On by default, but three nodes need "1": it was not measured there. Three and four nodes keep more copies of the rows.
 inline constexpr Mode parse_mode(const char* v, int world_size) noexcept {
     if (world_size < 1 || world_size > 4) return Mode::Off;
-    if (v == nullptr || v[0] == '\0') return world_size <= 2 ? Mode::On : Mode::Off;
+    if (v == nullptr || v[0] == '\0') return world_size == 3 ? Mode::Off : Mode::On;
     return v[1] != '\0' ? Mode::Off : v[0] == '1' ? Mode::On : v[0] == '2' ? Mode::Pick : Mode::Off;
 }
 inline Mode env_mode(int world_size) noexcept { return parse_mode(std::getenv("DS41_DRAFT_VOCAB"), world_size); }
@@ -74,6 +75,12 @@ inline constexpr Form form_of(Mode mode, int world_size, bool draft_head_g16, bo
 inline constexpr uint64_t fold_startup_agreement(uint64_t digest, Mode mode) noexcept {
     if (mode == Mode::Off) return digest;
     return (digest ^ (0x4456434200000000ULL | static_cast<uint64_t>(mode))) * 1099511628211ULL; // "DVCB", mode
+}
+
+// Names the setting in the message when the ranks differ. No bit: the rank has the default.
+inline constexpr uint32_t startup_settings(int world_size, Mode mode) noexcept {
+    if (mode == parse_mode(nullptr, world_size)) return 0u;
+    return mode == Mode::Pick ? STARTUP_SETTING_DRAFT_VOCAB_PICK : STARTUP_SETTING_DRAFT_VOCAB;
 }
 
 inline constexpr bool in_turn(Mode mode, int32_t position, uint64_t seed) noexcept {

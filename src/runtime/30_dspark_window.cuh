@@ -1654,7 +1654,12 @@ bool Ds41Tp4Runtime::ensure_dspark_mk_int8_head(
 bool Ds41Tp4Runtime::init_draft_vocab(std::string* err_out) {
     namespace dv = ds41::draft_vocab;
     const dv::Mode mode = dv::env_mode(weights_->world_size());
-    if (mode == dv::Mode::Off) return true;
+    if (mode == dv::Mode::Off) {
+        if (const char* env = std::getenv("DS41_DRAFT_VOCAB"); env && env[0]) {
+            std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_DRAFT_VOCAB: not active, set to %s\n", weights_->rank(), env);
+        }
+        return true;
+    }
     const auto& g16_view = weights_->lmhead_g16();
     const int shard = weights_->head_weight().rows, D_mk = dspark_mk_i8_d_mk_;
     if (dv::form_of(mode, weights_->world_size(), dspark_head_g16_, dspark_head_bf16_refine_) == dv::Form::Packed) {
@@ -1692,6 +1697,7 @@ bool Ds41Tp4Runtime::init_draft_vocab_packed(ds41::draft_vocab::Mode mode, std::
     int kept = 0;
     const std::vector<int32_t> ids = dv::shard_order(weights_->head_vocab_offset(), shard, kept, dv::kHeadTile);
     const char* why = ids.empty() ? "this shard has no other vocabulary"
+        : !lmhead_g16_enabled_ && !head.w_int8 ? "it needs DS41_LMHEAD_G16" // the first wider draft gives Packed7 back then
         : !state || !state->packed7.tiles || state->packed_scale != head.row_scale || head.split_nibble ? "it needs the packed INT8 draft head"
         : !dspark_mk_int8_ready_ || dspark_mk_i8_v_local_ != shard || D_mk % 16 != 0 ? "it needs the INT8 Markov table, 16 columns or a multiple"
         : gumbel_top8_cfg_.hybrid_toprace ? "it does not work with DS41_HYBRID_TOPRACE" : nullptr;

@@ -63,10 +63,12 @@ enum StartupSettings : uint32_t {
     STARTUP_SETTING_DEC_CQSP64_TP2     = 1u << 2, // two ranks: DS41_DEC_CQSP64=1, there it is off by default
     STARTUP_SETTING_DENSE_RAW          = 1u << 3, // two ranks: DS41_DENSE_ONE_COPY=0
     STARTUP_SETTING_NO_ROW_LOGITS      = 1u << 4, // cannot gather the logits of a row. The switches of the ring are agreed before
+    STARTUP_SETTING_DRAFT_VOCAB        = 1u << 5, // DS41_DRAFT_VOCAB=0, three ranks: 1
+    STARTUP_SETTING_DRAFT_VOCAB_PICK   = 1u << 6, // DS41_DRAFT_VOCAB=2
 };
 inline constexpr uint32_t kStartupSettingsValidMask =
     STARTUP_SETTING_ATTN_DECODER_WHOLE | STARTUP_SETTING_DEC_CQSP64_OFF | STARTUP_SETTING_DEC_CQSP64_TP2 | STARTUP_SETTING_DENSE_RAW |
-    STARTUP_SETTING_NO_ROW_LOGITS;
+    STARTUP_SETTING_NO_ROW_LOGITS | STARTUP_SETTING_DRAFT_VOCAB | STARTUP_SETTING_DRAFT_VOCAB_PICK;
 
 inline std::string format_startup_settings(uint32_t bits) {
     std::string out;
@@ -79,6 +81,7 @@ inline std::string format_startup_settings(uint32_t bits) {
         if (!out.empty()) out += ", ";
         out += "DS41_BATCH_INVARIANT_EXACT or DS41_TC_DECODE_GEMV";
     }
+    if (bits & (STARTUP_SETTING_DRAFT_VOCAB | STARTUP_SETTING_DRAFT_VOCAB_PICK)) out += out.empty() ? "DS41_DRAFT_VOCAB" : ", DS41_DRAFT_VOCAB";
     return out.empty() ? "unknown" : out;
 }
 
