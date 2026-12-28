@@ -12,6 +12,7 @@
 //   test_early_work_gpu PACK poison     only the checks that a rolled-back window entry is never read
 //   test_early_work_gpu PACK masks 2,31 only these masks, layer 1 rows late (the whole test takes minutes)
 //   test_early_work_gpu PACK main_proj  only main_proj, whole against shards
+//   test_early_work_gpu l14_wait        both TP2 shards, synthetic weights, no pack
 //   EARLY_WORK_BREAK=1 ...              positive control: masks 1 and 15 must fail, the others pass
 //   EARLY_WORK_BREAK=2 ...              positive control: wrong peer parts of main_proj too, every mask with bit 2 must fail
 //   test_early_work_gpu PACK bench M LATE_US [REPS]   ms/step per mask only, interleaved A..F F..A
@@ -410,7 +411,95 @@ struct Rig {
     }
 };
 
+// Real projection and join with a mock peer. A graph stands in for B and publishes a proxy hint.
+__global__ void fill_wkv(uint8_t* w, int n) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
+        w[i] = 0x20 + ((i ^ (i >> 12) ^ (i >> 21)) & 31);
+}
+
+static void check_l14(int rank) {
+    constexpr int N = kEngramKvOutDim, K = kEngramFlatDim;
+    uint8_t *w, *sc;
+    CU(cudaMalloc(&w, N * K)); CU(cudaMalloc(&sc, N * K / 1024));
+    fill_wkv<<<512, 256>>>(w, N * K);
+    CU(cudaMemset(sc, 121, N * K / 1024));
+    CU(cudaDeviceSynchronize());
+    Ds41ModelWeights weights;
+    weights.set_manual_global(rank, 2, {}, {}, {}, 0);
+    LayerWeights lw{};
+    lw.engram.wkv = {w, sc, N, K};
+    weights.set_manual_layer(14, lw);
+    Ds41Tp4Runtime rt;
+    rt.weights_ = &weights;
+    rt.tp_policy_ = ds41::tp::tp_feature_policy(weights.world_size());
+    CU(cudaStreamCreateWithFlags(&rt.stream_, cudaStreamNonBlocking));
+    std::string err;
+    if (!rt.init_early_work(&err)) DIE("init: %s", err.c_str());
+    rt.sharded_max_m_ = 16;
+    CU(cudaMalloc(&rt.d_engram_rows_l14_, 16 * K * 2));
+    CU(cudaMalloc(&rt.d_sharded_ag_tx_, 16 * N));
+    CU(cudaMalloc(&rt.d_sharded_ag_buf_, 16 * N * 2));
+    rt.comm_.decode_direct_mr_enabled = true;
+    rt.comm_.allgather_bf16 = [](const __nv_bfloat16*, __nv_bfloat16*, size_t, cudaStream_t, uint32_t) { return false; };
+    bool corrupt = false;
+    uint32_t next = rt.comm_seq_;
+    rt.comm_.allgather_host_small = [&](const void* src, void* dst, size_t bytes, uint32_t seq) {
+        if (seq != next++) return false;
+        auto* p = static_cast<uint16_t*>(dst);
+        std::memcpy(p + rank * (bytes / 2), src, bytes);
+        for (size_t i = 0; i < bytes / 2; ++i)
+            p[(1 - rank) * (bytes / 2) + i] = static_cast<const uint16_t*>(src)[i] ^ 1u;
+        if (corrupt) p[(1 - rank) * (bytes / 2)] ^= 1u;
+        return true;
+    };
+    struct Hint { std::atomic<uint64_t>* word; uint64_t value; } hint{&rt.tp2_proxy_.opened_, 0};
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    CU(cudaStreamBeginCapture(rt.stream_, cudaStreamCaptureModeThreadLocal));
+    net_wait_k<<<1, 1, 0, rt.stream_>>>(200000);
+    CU(cudaLaunchHostFunc(rt.stream_, [](void* arg) {
+        const auto& h = *static_cast<Hint*>(arg);
+        h.word->store(h.value, std::memory_order_release);
+    }, &hint));
+    net_wait_k<<<1, 1, 0, rt.stream_>>>(300000);
+    CU(cudaStreamEndCapture(rt.stream_, &graph));
+    CU(cudaGraphInstantiate(&exec, graph, 0));
+    for (int M : {1, 3, 5, 9, 16}) {
+        if (!rt.early_l14_active(M, true)) DIE("L14 inactive");
+        const auto run = [&](uint32_t layer, bool flip) {
+            corrupt = flip;
+            const uint32_t seq = next;
+            hint.value = (uint64_t{seq} << 32) | (layer << 16) | (layer < 11);
+            CU(cudaMemsetAsync(rt.d_engram_kv_l14_, 0xa5, M * N * 2, rt.stream_));
+            CU(cudaEventRecord(rt.ev_early_fork_, rt.stream_));
+            CU(cudaStreamWaitEvent(rt.s_early_, rt.ev_early_fork_, 0));
+            CU(cudaGraphLaunch(exec, rt.stream_));
+            for (int m = 0; m < M; ++m)
+                CU(cudaMemsetAsync(rt.d_engram_rows_l14_ + m * K, 0x30 + m, K * 2, rt.s_early_));
+            if (!rt.run_engram_l14_early(M, layer != 0, seq - 1, &err) || next != seq + 1) DIE("L14: %s", err.c_str());
+            CU(cudaMemcpyAsync(rt.d_sharded_ag_buf_, rt.d_engram_kv_l14_, M * N * 2, cudaMemcpyDeviceToDevice, rt.stream_));
+            CU(cudaStreamSynchronize(rt.stream_));
+            std::vector<uint16_t> out(M * N);
+            CU(cudaMemcpy(out.data(), rt.d_sharded_ag_buf_, M * N * 2, cudaMemcpyDeviceToHost));
+            return out;
+        };
+        const auto ref = run(0, false);
+        const uint16_t local = ref[rank * (N / 2)];
+        if (!local || local == 0xa5a5 || (local & 0x7f80u) == 0x7f80u) DIE("invalid reference");
+        if (run(3, false) != ref || run(11, false) != ref || run(8, true) == ref) DIE("L14 rank=%d M=%d", rank, M);
+    }
+    const auto& s = rt.early_work_stats();
+    if (s.l14 != 20 || s.l14_miss != 10 || s.l14_deadline != 5 || s.l14_aborted) DIE("L14 counters");
+    CU(cudaGraphExecDestroy(exec)); CU(cudaGraphDestroy(graph));
+    CU(cudaFree(sc)); CU(cudaFree(w));
+}
+
 int main(int argc, char** argv) {
+    if (argc == 2 && !std::strcmp(argv[1], "l14_wait")) {
+        check_l14(0); check_l14(1);
+        std::puts("L14 wait PASS");
+        return 0;
+    }
     if (argc < 2) { std::printf("usage: %s PACK [bench M LATE_US [REPS]]\n", argv[0]); return 2; }
     Rig rig(argv[1]);
     int bad = 0;

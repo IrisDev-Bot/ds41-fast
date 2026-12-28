@@ -2326,6 +2326,10 @@ $(BUILD)/test_early_work_gpu: tests/test_early_work_gpu.cu $(BUILD)/ds41_tp4_run
 test-early-work-gpu: $(BUILD)/test_early_work_gpu
 	./$< $(EARLY_WORK_PACK)
 
+.PHONY: test-engram-in-wait-gpu
+test-engram-in-wait-gpu: $(BUILD)/test_early_work_gpu
+	DS41_EARLY_WORK=1 DS41_TP2_ENGRAM_IN_WAIT=1 ./$< l14_wait
+
 .PHONY: test-l2pf-windows-gpu
 $(BUILD)/test_l2pf_windows_gpu: tests/test_l2pf_windows_gpu.cu $(LIB_CUDA_HDRS) | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) $< -o $@

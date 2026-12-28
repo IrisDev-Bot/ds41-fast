@@ -4477,9 +4477,9 @@ private:
     bool start_l1_gap_prefetch(std::string* err_out);
     bool start_seam_prefetch(std::string* err_out);
     bool early_l14_active(int M, bool split_graph) const noexcept;
-    bool run_engram_l14_early(int M, std::string* err_out);
+    bool run_engram_l14_early(int M, bool in_wait, uint32_t before, std::string* err_out);
     bool run_engram_l1_early(int M, std::string* err_out);
-    template <class F> void wait_for_opened_layer(uint32_t after_seq, F starts) const noexcept;
+    template <class F> int wait_for_opened_layer(uint32_t after_seq, F starts) const noexcept;
     bool run_seed_stage_body(int M, std::string* err_out);
     bool stage_dspark_seed(const int32_t* positions, int M, std::string* err_out);
     bool commit_staged_seed(const int32_t* slots, const int32_t* rows, const int32_t* positions, int count,
