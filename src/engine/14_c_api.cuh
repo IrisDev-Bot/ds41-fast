@@ -3480,7 +3480,7 @@ static ds41_status_t ds41_engine_submit_internal(
                         }
                     }
                 } vs_guard{vs, false, &quarantine_vis_sync_loss};
-                // Set while workers still owe features or, with DS41_VISION_TP, their word on a shared encode. Leaving then
+                // Set while workers still owe features or, after a shared encode, their word that it worked. Leaving then
                 // must close the control sockets before any rollback command goes out, also when an exception unwinds: the
                 // vote behind a rollback would count as an answer to everything sent, and the next image read an old reply.
                 struct VisRepliesPending {
@@ -3509,6 +3509,7 @@ static ds41_status_t ds41_engine_submit_internal(
                         dp_batch.push_back(ds41::vision_dp::make_header(
                             images[i].n_vit_h, images[i].n_vit_w, engine->alloc_vision_chunk_seq()));
                     }
+                    engine->cluster.reserve_answered_command(dp_batch.size() * sizeof(dp_batch[0]));
                     replies_pending.mesh = &engine->cluster;
                     if (!engine->cluster.scatter_vision_dp(dp_batch, [&](uint32_t k) -> const void* {
                             auto& host = engine->rank0_vis_patch_bf16_host;
@@ -3590,6 +3591,7 @@ static ds41_status_t ds41_engine_submit_internal(
                             return sync_vis_before_fail(DS41_ERR_INTERNAL);
                         }
                         const uint32_t enc_seq = engine->alloc_vision_chunk_seq();
+                        engine->cluster.reserve_answered_command(vplan.use_roce() ? 0u : patch_bytes);
                         replies_pending.mesh = &engine->cluster;
                         bool tx_ok = false;
                         if (vplan.use_roce()) {
