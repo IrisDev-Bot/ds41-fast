@@ -58,7 +58,7 @@ struct ds41_mock_vision_t {
     uint32_t sleep_us;    // real time of one unit
     uint32_t fail_unit;   // this unit of every job fails (UINT32_MAX = none)
     uint32_t lost_unit;   // the GPU wait after this unit fails (UINT32_MAX = none)
-    uint32_t reserved;
+    uint32_t lost_begin;  // 1: the engine is lost while a job is started
     uint64_t avail_mib;   // MemAvailable of the memory check
 };
 
@@ -684,6 +684,7 @@ ds41_status_t ds41_engine_vision_begin(ds41_engine_t* engine, const ds41_vision_
     try {
         std::lock_guard<std::mutex> lk(engine->mu);
         if (!engine->vision_async_enabled) return DS41_ERR_INVALID_ARG;
+        if (engine->vision_mock.lost_begin != 0u) return DS41_ERR_INTERNAL;
         ds41::vision_job::Request q{};
         std::memcpy(q.source.data(), req->source_id, q.source.size());
         q.n_vit_h = req->n_vit_h;

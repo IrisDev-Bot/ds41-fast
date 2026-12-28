@@ -746,7 +746,9 @@ impl EncodeQueue {
     }
 
     /// Give up cancelled jobs, answer finished ones and start waiting ones. Call it before every step.
-    pub fn service(&mut self, engine: &ffi::LoadedEngine) {
+    /// Returns DS41_ERR_INTERNAL if the engine was lost while it started a job.
+    pub fn service(&mut self, engine: &ffi::LoadedEngine) -> Option<i32> {
+        let mut lost = None;
         let now = std::time::Instant::now();
         for (job, mut req) in std::mem::take(&mut self.running) {
             let done = if req.cancelled.load(Ordering::Acquire) {
@@ -810,10 +812,12 @@ impl EncodeQueue {
                     break;
                 }
                 Err(rc) => {
+                    lost = lost.or((rc == ffi::DS41_ERR_INTERNAL).then_some(rc));
                     let _ = req.reply.send(Err(SubmitResolveError::Engine(rc)));
                 }
             }
         }
+        lost
     }
 
     /// Answer everyone with `rc` without calling the engine (it has failed, or abort_all follows).

@@ -581,14 +581,14 @@ pub struct MockVision {
     pub sleep_us: u32,
     pub fail_unit: u32,
     pub lost_unit: u32,
-    pub reserved: u32,
+    pub lost_begin: u32,
     pub avail_mib: u64,
 }
 
 #[cfg(test)]
 impl Default for MockVision {
     fn default() -> Self {
-        Self { enable: 1, unit_us: 8000, sleep_us: 0, fail_unit: u32::MAX, lost_unit: u32::MAX, reserved: 0, avail_mib: 1 << 20 }
+        Self { enable: 1, unit_us: 8000, sleep_us: 0, fail_unit: u32::MAX, lost_unit: u32::MAX, lost_begin: 0, avail_mib: 1 << 20 }
     }
 }
 
