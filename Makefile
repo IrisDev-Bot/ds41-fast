@@ -1231,7 +1231,7 @@ $(BUILD)/test_block_judge_host: tests/test_block_judge_host.cpp tests/block_judg
 $(BUILD)/test_tp2_expert_cache_host: tests/test_tp2_expert_cache_host.cpp include/ds41_tp2_expert_cache.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
-$(BUILD)/test_tp2_dynamic_k_host: tests/test_tp2_dynamic_k_host.cpp include/ds41_tp2_dynamic_k.hpp include/ds41_c1_adaptive_depth.hpp include/ds41_c1_tree_cost_v2.hpp include/ds41_c1_opt_tree.hpp include/ds41_offload_step_price.hpp include/ds41_profiled_budget.hpp include/ds41_tp2_knapsack_k.hpp include/ds41_tp3_cost_scale.hpp include/ds41_nvme_offload_spec.hpp include/ds41_config.h include/ds41_c1_routing_tree.hpp include/ds41_sampler.hpp | $(BUILD)
+$(BUILD)/test_tp2_dynamic_k_host: tests/test_tp2_dynamic_k_host.cpp include/ds41_dspark_adapt_blk.hpp include/ds41_tp2_dynamic_k.hpp include/ds41_c1_adaptive_depth.hpp include/ds41_c1_tree_cost_v2.hpp include/ds41_c1_opt_tree.hpp include/ds41_offload_step_price.hpp include/ds41_profiled_budget.hpp include/ds41_tp2_knapsack_k.hpp include/ds41_tp3_cost_scale.hpp include/ds41_nvme_offload_spec.hpp include/ds41_config.h include/ds41_c1_routing_tree.hpp include/ds41_sampler.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 $(BUILD)/test_tp1_kernels_and_pack_host: tests/test_tp1_kernels_and_pack_host.cpp $(BUILD)/host/src/tp2_expert_offload.o include/ds41_nvme_offload_spec.hpp include/ds41_tp2_split_moe.cuh include/ds41_tp4_runtime.hpp include/ds41_moe_w2_geom.hpp include/ds41_dspark_moe_m3_pdl.hpp include/ds41_prefill_w2_direct_mr_plan.hpp include/ds41_config.h pack/pack_model_1214.py | $(BUILD)
@@ -2144,6 +2144,13 @@ $(BUILD)/test_tp2_early_promote_gpu: tests/test_tp2_early_promote_gpu.cu include
 
 test-tp2-early-promote-gpu: $(BUILD)/test_tp2_early_promote_gpu
 	./$(BUILD)/test_tp2_early_promote_gpu
+
+.PHONY: test-offload-tail-price-gpu
+$(BUILD)/test_offload_tail_price_gpu: tests/test_offload_tail_price_gpu.cu include/ds41_tp2_split_moe.cuh include/ds41_dspark_adapt_blk.hpp include/ds41_offload_step_price.hpp include/ds41_profiled_budget.hpp | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $< -o $@
+
+test-offload-tail-price-gpu: $(BUILD)/test_offload_tail_price_gpu
+	./$(BUILD)/test_offload_tail_price_gpu
 
 # DS41_TP2_COMBINE_TX on one GB10: the bytes in the send buffer, the request for the ring, and the time of both paths.
 .PHONY: test-tp2-combine-tx-gpu
