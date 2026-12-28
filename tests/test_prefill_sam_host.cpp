@@ -9,15 +9,15 @@
 //      proves 0-ULP bit-exactness across aligned & odd M (256, 257, 513, 1024,
 //      2048, 4096) AND verifies `plan_sp_engram_chunk` skips 75% of prefill
 //      H2D chunks cleanly while preserving exact rows on every active chunk.
-//   3. DSpark -> Skeleton SAM Greedy Chaining (Strictly 0-ULP `K=0 == K=5+SAM`!):
+//   3. DSpark -> copy chaining, greedy (Strictly 0-ULP `K=0 == K=5+copy`!):
 //      - Immutable read-only query over `history + last_token + DSpark[0..k-1]`
-//        NEVER mutates committed `SkeletonSamIndex` / `CopyPredictionDrafter`.
-//      - Chains exact copy matches AND Baker parameterized skeleton matches
+//        NEVER mutates the committed `CopyPredictionDrafter`.
+//      - Chains exact copy matches
 //        up to `DS41_SAM_CHAIN_MAX` capped cleanly by `kMaxSpecK == 8`,
 //        `max_tokens`, `max_model_len`, and batch verify row budget.
 //      - Strictly disabled for non-greedy `temperature > 0.0f` or direct copy-draft.
 //      - Proves 100% 0-ULP token-for-token identity (`K=0 == K=5+SAM`) across
-//        exact spans, renamed skeletons, partial rejections, and early rejections!
+//        exact spans, partial rejections, and early rejections!
 // ============================================================================
 
 #include "ds41_config.h"
@@ -267,7 +267,6 @@ void apply_dspark_sam_greedy_chain(
     const std::vector<int32_t>& committed_history, // positions [0 .. base_pos - 1]
     int32_t last_token,                            // committed token at base_pos
     const CopyPredictionDrafter& immutable_copy,
-    const SkeletonSamIndex& immutable_sam,
     float temperature,
     bool sam_chain_enabled,
     int sam_chain_max,
@@ -302,9 +301,6 @@ void apply_dspark_sam_greedy_chain(
     }
 
     std::vector<int32_t> chain_toks = immutable_copy.propose_copy(query_tail, room);
-    if (static_cast<int>(chain_toks.size()) < copy_draft_min_len) {
-        chain_toks = immutable_sam.extend_chain(query_tail, room);
-    }
     if (static_cast<int>(chain_toks.size()) >= copy_draft_min_len) {
         if (static_cast<int>(chain_toks.size()) > room) {
             chain_toks.resize(static_cast<size_t>(room));
@@ -320,11 +316,10 @@ void test_dspark_sam_greedy_chaining_0ulp_parity() {
     // Build a realistic ground-truth target token stream combining:
     //   - Prompt containing repeated code blocks & structural templates
     //   - Exact copied continuation spans (hits CopyPredictionDrafter after DSpark's 5 tokens!)
-    //   - Renamed variable skeleton spans (hits Baker SkeletonSamIndex after DSpark's 5 tokens!)
-    //   - Novel prose spans where DSpark partially misses (exercises rollback & zero SAM pollution!)
+    //   - Novel prose spans where DSpark partially misses (exercises rollback & zero pollution of the index!)
     const std::vector<int32_t> prompt = {
         10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160,
-        // Skeleton pattern: func(x, y, x, y, x) -> y, x, y, x
+        // Two alternating tokens
         500, 501, 500, 501, 500, 501, 500, 501, 500, 501,
         200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214,
     };
@@ -335,8 +330,7 @@ void test_dspark_sam_greedy_chaining_0ulp_parity() {
         // [30,40,50,60,70] and SAM chains [80,90,100] -> 8 drafts accepted in 1 verify step!
         900, 901, 902,
         30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150,
-        // Segment 2: renamed skeleton [700, 701, 700, 701, 700, 701, 700, 701, 700]
-        // (DSpark drafts [700,701,700,701,700], Baker SAM chains [701,700,701]!)
+        // Segment 2: the same pattern with other tokens, copied from the answer itself
         903, 904, 700, 701, 700, 701, 700, 701, 700, 701, 700,
         // Segment 3: partial SAM mismatch (matches prompt[25..31] then diverges at 999!)
         200, 201, 202, 203, 204, 205, 999, 998, 997,
@@ -356,14 +350,11 @@ void test_dspark_sam_greedy_chaining_0ulp_parity() {
 
     // Speculative K=5 + SAM chaining run (with realistic imperfect DSpark drafter!)
     CopyPredictionDrafter copy_drafter;
-    SkeletonSamIndex sam;
     copy_drafter.add_source_tokens(prompt.data(), prompt.size());
-    sam.append_tokens(prompt.data(), prompt.size());
 
     std::vector<int32_t> slot_history(prompt.begin(), prompt.end());
     int32_t last_token = target_oracle(0); // first token emitted from prefill!
     copy_drafter.add_source_tokens(&last_token, 1);
-    sam.append_tokens(&last_token, 1);
 
     std::vector<int32_t> spec_out;
     spec_out.push_back(last_token);
@@ -392,14 +383,13 @@ void test_dspark_sam_greedy_chaining_0ulp_parity() {
             }
         }
 
-        const size_t sam_sz_before = sam.history_size();
         const size_t copy_sz_before = copy_drafter.source_size();
 
         // 1. Verify non-greedy T > 0 NEVER chains SAM!
         {
             MockChainSpecSlot nongreedy = sds;
             apply_dspark_sam_greedy_chain(
-                slot_history, last_token, copy_drafter, sam,
+                slot_history, last_token, copy_drafter,
                 /*temperature=*/0.6f, /*enabled=*/true, /*sam_chain_max=*/4,
                 /*min_len=*/2, kMaxSpecK, max_k_pos, max_k_gen, /*batch_room=*/64, nongreedy);
             REQUIRE(nongreedy.sam_chain_tokens.empty() && nongreedy.k_slot == k_dspark,
@@ -408,12 +398,11 @@ void test_dspark_sam_greedy_chaining_0ulp_parity() {
 
         // 2. Run greedy (T = 0.0f) DSpark -> SAM chaining!
         apply_dspark_sam_greedy_chain(
-            slot_history, last_token, copy_drafter, sam,
+            slot_history, last_token, copy_drafter,
             /*temperature=*/0.0f, /*enabled=*/true, /*sam_chain_max=*/4,
             /*min_len=*/2, kMaxSpecK, max_k_pos, max_k_gen, /*batch_room=*/64, sds);
 
-        // Verify immutable read-only invariant (ZERO mutation of committed SAM / copy state!)
-        REQUIRE(sam.history_size() == sam_sz_before, "SAM state mutated during speculative query!");
+        // Verify immutable read-only invariant (ZERO mutation of the committed copy state!)
         REQUIRE(copy_drafter.source_size() == copy_sz_before, "CopyDrafter mutated during speculative query!");
         REQUIRE(sds.k_slot <= kMaxSpecK, "k_slot=%d exceeded kMaxSpecK=%d", sds.k_slot, kMaxSpecK);
         REQUIRE(sds.k_slot <= max_k_gen, "k_slot=%d exceeded max_k_gen=%d", sds.k_slot, max_k_gen);
@@ -441,7 +430,6 @@ void test_dspark_sam_greedy_chaining_0ulp_parity() {
         for (int j = 0; j <= a; ++j) {
             const int32_t tok = target_oracle(base_gen + static_cast<size_t>(j));
             spec_out.push_back(tok);
-            sam.append_tokens(&tok, 1);
             copy_drafter.add_source_tokens(&tok, 1);
             if (j < a) {
                 slot_history.push_back(tok);
@@ -458,9 +446,9 @@ void test_dspark_sam_greedy_chaining_0ulp_parity() {
         REQUIRE(spec_out[i] == baseline_out[i],
                 "0-ULP greedy mismatch at token %zu (got=%d want=%d)", i, spec_out[i], baseline_out[i]);
     }
-    REQUIRE(total_sam_chained >= 6u, "expected SAM chaining to trigger on copy + skeleton spans (got=%llu)",
+    REQUIRE(total_sam_chained >= 3u, "expected SAM chaining to trigger on copied spans (got=%llu)",
             static_cast<unsigned long long>(total_sam_chained));
-    REQUIRE(total_sam_accepted >= 5u, "expected SAM chained tokens accepted (got=%llu)",
+    REQUIRE(total_sam_accepted >= 3u, "expected SAM chained tokens accepted (got=%llu)",
             static_cast<unsigned long long>(total_sam_accepted));
     REQUIRE(max_step_accepted == 8u, "expected full K=5+3=8 accepted step (got=%llu)",
             static_cast<unsigned long long>(max_step_accepted));
@@ -471,7 +459,7 @@ void test_dspark_sam_greedy_chaining_0ulp_parity() {
         sds.k_slot = 5;
         sds.neural_tokens = {30, 40, 50, 60, 70};
         apply_dspark_sam_greedy_chain(
-            prompt, 902, copy_drafter, sam,
+            prompt, 902, copy_drafter,
             0.0f, /*enabled=*/true, /*sam_chain_max=*/4, /*min_len=*/2,
             kMaxSpecK, 100, 100, /*batch_room=*/2, sds);
         REQUIRE(sds.k_slot == 7 && sds.sam_chain_tokens.size() == 2u,
@@ -479,7 +467,7 @@ void test_dspark_sam_greedy_chaining_0ulp_parity() {
 
         sds.k_slot = 5;
         apply_dspark_sam_greedy_chain(
-            prompt, 902, copy_drafter, sam,
+            prompt, 902, copy_drafter,
             0.0f, /*enabled=*/false, /*sam_chain_max=*/4, /*min_len=*/2,
             kMaxSpecK, 100, 100, /*batch_room=*/64, sds);
         REQUIRE(sds.k_slot == 5 && sds.sam_chain_tokens.empty(),

@@ -20,7 +20,7 @@ extern "C" {
 #define DS41_CAP_LOSSLESS_0ULP     (1ULL << 0)
 #define DS41_CAP_REUSE_EXACT       (1ULL << 1)
 #define DS41_CAP_DSPARK_NATIVE     (1ULL << 2)
-#define DS41_CAP_SKELETON_SAM      (1ULL << 3)
+#define DS41_CAP_SKELETON_SAM      (1ULL << 3)  // never set since v0.20.4
 #define DS41_CAP_CONF_ROW_ALLOC    (1ULL << 4)
 #define DS41_CAP_SHORT_PF_INTERLV  (1ULL << 5)
 #define DS41_CAP_ENGRAM_DRAFT_PF   (1ULL << 6)
@@ -61,7 +61,7 @@ typedef struct ds41_init_cfg_t {
     uint32_t    max_slots;           // offset 20 (4 B) - 1..64
     uint32_t    min_free_ram_mib;    // offset 24 (4 B) - hard floor (default 8192 MiB)
     uint8_t     reuse_exact;         // offset 28 (1 B) - default 1 (lossless KV 2:1 boundary replay)
-    uint8_t     enable_skeleton_sam; // offset 29 (1 B) - default 1
+    uint8_t     enable_skeleton_sam; // offset 29 (1 B) - without effect
     uint8_t     enable_conf_alloc;   // offset 30 (1 B) - default 1
     uint8_t     enable_prefill_repl; // offset 31 (1 B) - auto-gated by worst-rank MemAvailable
     const char* pack_path;           // offset 32 (8 B) - rank{r}.ds41 (nullable in mock)

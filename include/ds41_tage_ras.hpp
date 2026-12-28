@@ -1606,6 +1606,8 @@ public:
     VocabSyntaxTable& vocab() noexcept { return vocab_; }
     const VocabSyntaxTable& vocab() const noexcept { return vocab_; }
 
+    // The engine leaves the vocabulary out on purpose. With it, open brackets and tags count as certain ends, and these
+    // drafts take the place of the drafter: about 1 of 100 was right, answers of agents came out 25% slower (offline replay).
     void init_vocab(const char* const* token_strs, int32_t vocab_size) {
         vocab_.init_from_vocab(token_strs, vocab_size);
         // Recompute slot path hashes if any slot already has tokens.

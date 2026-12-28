@@ -39,7 +39,6 @@ struct MockReq {
     bool stepped = false;
     ds41_prefix_info_t prefix{};
     ds41::CedKvStateMachine kv;
-    ds41::SkeletonSamIndex sam;
     ds41::grammar::GrammarController grammar;
 };
 
@@ -259,7 +258,7 @@ ds41_status_t ds41_engine_info(const ds41_engine_t* engine, ds41_engine_info_t* 
     std::memset(out_info, 0, sizeof(*out_info));
     out_info->abi_version = DS41_ABI_VERSION;
     out_info->capabilities = DS41_CAP_LOSSLESS_0ULP | DS41_CAP_REUSE_EXACT |
-                             DS41_CAP_DSPARK_NATIVE | DS41_CAP_SKELETON_SAM |
+                             DS41_CAP_DSPARK_NATIVE |
                              DS41_CAP_CONF_ROW_ALLOC | DS41_CAP_SHORT_PF_INTERLV |
                              DS41_CAP_ENGRAM_DRAFT_PF | DS41_CAP_WEIGHTLESS_GLP |
                              DS41_CAP_PER_REQ_GLP |
@@ -468,7 +467,6 @@ static ds41_status_t mock_submit(ds41_engine_t* engine, const ds41_req_params_t*
     r.filter = ds41::take_filter(sp, ds41::kVocabSize);
     r.params.temperature = sp.temperature;
     r.prompt.assign(prompt_tokens, prompt_tokens + prompt_len);
-    r.sam.append_tokens(prompt_tokens, prompt_len);
     {
         ds41::prefix_image::Marks marks(num_images);
         for (size_t i = 0u; i < num_images; ++i) {
@@ -932,7 +930,6 @@ ds41_status_t ds41_engine_step_early(
         }
 
         r.kv.append_token(tok, static_cast<uint64_t>(tok) * 11400714819323198485ULL);
-        r.sam.append_tokens(&tok, 1);
         r.generated++;
 
         engine->metrics.emitted_tokens_total += 1;

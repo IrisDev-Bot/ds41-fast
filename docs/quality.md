@@ -118,7 +118,7 @@ Details: [glp.md](glp.md).
 
 - **Dinkelbach Adaptive-K.** DSpark is masked bidirectional (`[root, MASK×5]`), so `mtp_2_confidence_head` scores depend only on the committed prefix, never on sampled draft tokens. Choosing `K(conf)` before target verification is therefore unbiased at all `T ≥ 0`, with no replay.
 - **Strictly causal CED layer-20 pruning.** The decision to prune `x_j` before layers `20..39` uses **only `H_20(x_0..x_{j-1})`** and never looks at `x_j`. This preserves Leviathan rejection sampling at all `T ≥ 0`, with no replay.
-- **Drafter-side accelerations** (Skeleton SAM, SVD LM-head screen, token recycling, EAGLE-3) change only the proposal distribution. Full target verification preserves the output distribution.
+- **Drafter-side accelerations** (SVD LM-head screen, token recycling, EAGLE-3) change only the proposal distribution. Full target verification preserves the output distribution.
 
 ## 5. Prompt & Tool-Call Parity (`1214`)
 

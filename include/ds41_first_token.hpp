@@ -1,12 +1,11 @@
 // include/ds41_first_token.hpp — The first token leaves before the host bookkeeping it does not need
 //
 // A replayed prompt (exact prefix hit) runs no layer, yet its time to first token grew with the
-// prompt. Rank 0 did work per prompt token before the sampled token could leave: the draft index of
-// the last 65,536 tokens (in submit) and the training of the per-request TAGE predictor on the whole
-// prompt (in the step). Both only steer later drafts. With DS41_FIRST_TOKEN_FIRST=1 (default):
-//   - the draft index is built when the first token is committed, not at admission;
-//   - the first token goes to the ds41_engine_step_early sink before both of them;
-//   - a request that ends with its first token skips them, nothing would read the result;
+// prompt. Rank 0 did work per prompt token before the sampled token could leave: the training of the
+// per-request TAGE predictor on the whole prompt. It only steers later drafts. With
+// DS41_FIRST_TOKEN_FIRST=1 (default):
+//   - the first token goes to the ds41_engine_step_early sink before it;
+//   - a request that ends with its first token skips it, nothing would read the result;
 //   - a due KV pool or NVMe tick does not hold back a step that carries a last token. It runs after
 //     the next step or in the idle tick, at most kMaxMaintDeferMs later.
 //
@@ -15,11 +14,9 @@
 #ifndef DS41_FIRST_TOKEN_HPP
 #define DS41_FIRST_TOKEN_HPP
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
-#include <vector>
 
 namespace ds41::first_token {
 
@@ -27,30 +24,6 @@ namespace ds41::first_token {
 inline bool parse_env(const char* e) noexcept {
     return (!e || e[0] == '\0') ? true : std::atoi(e) != 0;
 }
-
-// Prompt tokens the draft index looks back on.
-inline constexpr size_t kIndexTailTokens = 65536u;
-
-// Prompt part of a draft index that is still to be built. It must go in before the first committed
-// token, so the owner flushes it at the top of its commit hook.
-struct PendingPromptIndex {
-    bool armed = false;
-
-    // The index is a hint: if memory runs out it starts empty and drafts get rarer, while the
-    // request goes on. (In submit the same failure refused the request before anything had run.)
-    template <typename Index>
-    void flush(Index& index, const std::vector<int32_t>& prompt) noexcept {
-        if (!armed) return;
-        armed = false;
-        const size_t n = std::min(prompt.size(), kIndexTailTokens);
-        if (n == 0u) return;
-        try {
-            index.append_tokens(prompt.data() + (prompt.size() - n), n);
-        } catch (...) {
-            index.reset();
-        }
-    }
-};
 
 inline constexpr int64_t kMaxMaintDeferMs = 250;
 

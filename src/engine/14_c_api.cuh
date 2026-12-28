@@ -2397,7 +2397,7 @@ ds41_status_t ds41_engine_info(const ds41_engine_t* engine, ds41_engine_info_t* 
                           (engine->cfg.rank != 0 && !engine->vision_tp_enabled) ||
                           vis_ready_or_lazy);
     out_info->capabilities = DS41_CAP_LOSSLESS_0ULP | DS41_CAP_REUSE_EXACT |
-                             DS41_CAP_DSPARK_NATIVE | DS41_CAP_SKELETON_SAM |
+                             DS41_CAP_DSPARK_NATIVE |
                              DS41_CAP_CONF_ROW_ALLOC | DS41_CAP_SHORT_PF_INTERLV |
                              DS41_CAP_ENGRAM_DRAFT_PF | DS41_CAP_WEIGHTLESS_GLP |
                              DS41_CAP_PER_REQ_GLP |
@@ -3763,9 +3763,6 @@ static ds41_status_t ds41_engine_submit_internal(
             r.prompt.assign(prompt_tokens, prompt_tokens + prompt_len);
             const size_t tail_len = std::min<size_t>(prompt_len, 65536u);
             const int32_t* tail_ptr = prompt_tokens + (prompt_len - tail_len);
-            // Up to three hash-map inserts per token: with the first token, not before it.
-            r.sam_prompt.armed = engine->first_token_first && engine->use_tp4_runtime;
-            if (!r.sam_prompt.armed) r.sam.append_tokens(tail_ptr, tail_len);
             if (engine->c1_adapt_cfg.pld_enabled) {
                 r.pld_index = std::make_unique<ds41::pld::PromptLookup>();
                 r.pld_index->append_batch(tail_ptr, tail_len);
@@ -3775,7 +3772,6 @@ static ds41_status_t ds41_engine_submit_internal(
         } else if (engine->use_tp4_runtime) {
             r.prompt.push_back(ds41::kBosTokenId);
             const int32_t bos = ds41::kBosTokenId;
-            r.sam.append_tokens(&bos, 1);
             if (engine->c1_adapt_cfg.pld_enabled) {
                 r.pld_index = std::make_unique<ds41::pld::PromptLookup>();
                 r.pld_index->append(bos);
@@ -5352,7 +5348,6 @@ ds41_status_t ds41_engine_health_generate(ds41_engine_t* engine, uint32_t timeou
         r.slot_id = probe_slot;
         const int32_t prompt[2] = {ds41::kBosTokenId, 42};
         r.prompt.assign(prompt, prompt + 2);
-        r.sam.append_tokens(prompt, 2);
         engine->reqs.emplace(probe_id, std::move(r));
         engine->metrics.active_slots = static_cast<uint32_t>(engine->reqs.size());
 

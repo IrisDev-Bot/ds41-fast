@@ -149,19 +149,15 @@ struct ActiveReq {
     int32_t last_prefix_hits = 0; // drafts of the last step that held in a row, without a sibling (DS41_GREEDY_LONG_DRAFTS)
     ds41::adapt_blk::RunScore run_score{}; // DS41_DSPARK_C8_ADAPT_BLK / DS41_DSPARK_C2_ADAPT_K7
     ds41::CedKvStateMachine kv;
-    ds41::SkeletonSamIndex sam;
-    ds41::first_token::PendingPromptIndex sam_prompt; // DS41_FIRST_TOKEN_FIRST: the prompt goes into `sam` at the first commit
     ds41::CopyPredictionDrafter copy_drafter;
     std::unique_ptr<ds41::pld::PromptLookup> pld_index; // DS41_C1_PLD (default 1) allocation-free per-request 4-gram index
     std::unique_ptr<ds41::edit_copy::EditCopy> edit_copy; // DS41_EDIT_COPY
     ds41::c1::C1AdaptiveDepthState c1_adapt_state{};    // DS41_C1_ADAPT_DEPTH / DS41_C1_PLD (default 1) request-local state
     ds41::CensoredAcceptanceTracker accept_tracker{0.90f, 4.0f, 1.0f};
 
-    // Shared committed-token hook: feeds per-request SAM + PLD (or legacy copy_drafter when PLD is off).
+    // Shared committed-token hook: feeds per-request PLD (or legacy copy_drafter when PLD is off).
     // Must ONLY be called on real committed tokens (never rejected drafts, discarded forks, or quarantined output).
     void on_committed_token(int32_t tok) {
-        sam_prompt.flush(sam, prompt);
-        sam.append_tokens(&tok, 1);
         ds41::edit_copy::commit(edit_copy, prompt, tok);
         if (pld_index) {
             pld_index->append(tok);
