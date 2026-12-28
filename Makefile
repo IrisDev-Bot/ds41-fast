@@ -1032,6 +1032,8 @@ $(BUILD)/gen/startup_mesh_methods.inc: src/engine/06_cluster_mesh.cuh tests/extr
 		'bool connect_control_sockets(' \
 		'bool control_ready_barrier()' \
 		'bool agree_on_smallest(' \
+		'bool enable_link_guard()' \
+		'bool idle_control_ok(' \
 		'bool exchange_and_verify_startup_agreement('
 
 STARTUP_SOCKETS_DEPS := tests/test_startup_sockets_host.cpp $(BUILD)/gen/startup_mesh_methods.inc src/engine/04_net_helpers.cuh src/engine/05_ctrl_protocol.cuh include/ds41_startup_agree.hpp include/ds41_mesh3.hpp include/ds41_config.h
@@ -1193,8 +1195,13 @@ TP1_HOST_BINS += $(BUILD)/test_tp2_idle_load_host
 $(BUILD)/test_tp2_idle_load_host: tests/test_tp2_idle_load_host.cpp tests/tp2_sim_pool.hpp $(BUILD)/host/src/tp2_expert_offload.o include/ds41_tp2_idle_load.hpp include/ds41_tp2_prefill_wave_lm.cuh include/ds41_tp2_nvme_proxy.hpp include/ds41_tp2_expert_cache.hpp include/ds41_tp4_runtime.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread $< $(BUILD)/host/src/tp2_expert_offload.o -o $@
 
-$(BUILD)/test_tp2_split_moe_host: tests/test_tp2_split_moe_host.cpp include/ds41_tp2_split_moe.cuh include/ds41_tp4_runtime.hpp include/ds41_config.h | $(BUILD)
-	$(CXX) $(CXXFLAGS) -pthread $< -o $@
+$(BUILD)/gen/tp2_quiesce.inc: src/runtime/26_moe.cuh tests/extract_methods.py | $(BUILD)
+	@mkdir -p $(@D)
+	python3 -B tests/extract_methods.py $< $@ 'bool Ds41Tp4Runtime::tp2_quiesce_decode('
+
+TP2_QUIESCE_DEPS := tests/tp2_quiesce.hpp $(BUILD)/gen/tp2_quiesce.inc
+$(BUILD)/test_tp2_split_moe_host: tests/test_tp2_split_moe_host.cpp include/ds41_tp2_split_moe.cuh include/ds41_tp4_runtime.hpp include/ds41_config.h $(TP2_QUIESCE_DEPS) | $(BUILD)
+	$(CXX) $(CXXFLAGS) -I$(BUILD)/gen -pthread $< -o $@
 
 # Draft rows that are cut to spare cold experts, for both offload worlds. In the W=1 suite, where it is on by default.
 TP1_HOST_BINS += $(BUILD)/test_tp2_cold_shield_host
@@ -1330,6 +1337,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_superbatch_host $(BUILD)/test_dspark
 	./$(BUILD)/test_shortlist_cdfp16_host
 	./$(BUILD)/test_conc_unify_host
 	python3 -B tests/test_doc_links_host.py
+	python3 -B tests/test_vision_engram_order_host.py
 	sh tests/no_dev_switches.sh
 	bash tests/test_drive_memlock.sh
 	./$(BUILD)/test_tp_layout_host
@@ -2154,8 +2162,8 @@ test-offload-router-pred-gpu: $(BUILD)/test_offload_router_pred_gpu
 
 # DS41_TP2_EARLY_PROMOTE: the two halves of a promotion write the same bytes as one copy. No model needed.
 .PHONY: test-tp2-early-promote-gpu
-$(BUILD)/test_tp2_early_promote_gpu: tests/test_tp2_early_promote_gpu.cu include/ds41_tp2_split_moe.cuh include/ds41_tp2_compact_slot.hpp include/ds41_tp2_doorbell_abi.hpp | $(BUILD)
-	$(NVCC) $(NVCC_FLAGS) $< -o $@
+$(BUILD)/test_tp2_early_promote_gpu: tests/test_tp2_early_promote_gpu.cu include/ds41_tp2_split_moe.cuh include/ds41_tp2_compact_slot.hpp include/ds41_tp2_doorbell_abi.hpp $(TP2_QUIESCE_DEPS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) -I$(BUILD)/gen $< -o $@
 
 test-tp2-early-promote-gpu: $(BUILD)/test_tp2_early_promote_gpu
 	./$(BUILD)/test_tp2_early_promote_gpu

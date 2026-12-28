@@ -757,7 +757,9 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             // Each rank looked at its own memory. A chunk needs the same rows on every rank.
             int32_t agreed_chunk = std::max(env_chunk, long_rows);
             int chunk_rank = 0;
-            if (!eng->cluster.agree_on_smallest(agreed_chunk, chunk_rank, "prefill chunk")) {
+            const char* guard_env = std::getenv("DS41_LINK_GUARD");
+            const bool want_guard = guard_env && std::strcmp(guard_env, "1") == 0;
+            if (!eng->cluster.agree_on_smallest(agreed_chunk, chunk_rank, "prefill chunk", want_guard)) {
                 return DS41_ERR_INTERNAL;
             }
             long_rows = agreed_chunk > ds41::runtime::kMaxPrefillChunk ? agreed_chunk : 0;
@@ -1919,6 +1921,11 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     std::fprintf(stderr, "[ds41_engine] rank=%u FATAL: %s\n",
                                  cfg->rank, agree_err.c_str());
                     return DS41_ERR_INTERNAL;
+                }
+                const bool guarded = eng->cluster.enable_link_guard();
+                eng->tp4_runtime.set_link_guard(guarded);
+                if (want_guard) {
+                    std::fprintf(stderr, "[ds41_engine] rank=%u DS41_LINK_GUARD=%d (all ranks)\n", cfg->rank, int(guarded));
                 }
                 const uint64_t agree_digest = ds41::startup_agreement_digest_u64(local_agree);
                 eng->startup_digest = fnv1a_update(eng->startup_digest, &agree_digest, sizeof(agree_digest));
@@ -5344,6 +5351,10 @@ ds41_status_t ds41_engine_idle_tick(ds41_engine_t* engine, uint32_t* next_ms) {
             return DS41_OK;
         }
         engine->idle_upkeep_due = now + std::chrono::milliseconds(500);
+        if (!engine->cluster.idle_control_ok(next_ms)) {
+            latch_kv_vmm_fatal_locked(engine, "idle control connection lost");
+            return DS41_ERR_INTERNAL;
+        }
         engine->maint_deferred_since = {};
         bool ok = true;
         if (engine->nvme_kv) {

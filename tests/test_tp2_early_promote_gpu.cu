@@ -24,6 +24,7 @@
 // Exit code: 0 = every byte equal, 1 = a difference or a CUDA error.
 #include "ds41_tp2_compact_slot.hpp"
 #include "ds41_tp2_split_moe.cuh"
+#include "tp2_quiesce.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -429,6 +430,21 @@ int main() {
             Rig r(inter, form);
             CHECK_CUDA(cudaStreamSynchronize(r.s));
             r.check_launcher_refuses();
+            std::vector<uint8_t> reference;
+            for (bool guard : {false, true}) {
+                r.arm(4, false); r.land(false); r.land(true); r.w2_done(4);
+                r.db->store_req_seq_release(4);
+                r.promote(16, false);
+                quiesce::Ds41Tp4Runtime rt{r.db, r.d_fault, guard};
+                CHECK(rt.tp2_quiesce_decode(nullptr) && r.db->load_promo_done_seq_acquire() == 4);
+                std::memset(r.staging, 0x5A, kExperts * r.slot);
+                CHECK_CUDA(cudaStreamSynchronize(r.s));
+                CHECK(r.published(4) && r.counters_clear());
+                auto got = r.slots();
+                r.check_slots(got); // wide scale rows can take different places in compact slots
+                if (!guard) reference.swap(got);
+                else if (form != Form::kCompactSlots) CHECK(got == reference);
+            }
             for (const int grid : {1, 16, 32, 48}) {
                 // The whole slot in one go.
                 r.arm(5, false); r.land(false); r.land(true); r.w2_done(5);

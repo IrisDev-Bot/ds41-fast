@@ -292,6 +292,8 @@ bool Ds41Tp4Runtime::tp2_finish_broken_pass(std::string* err_out) {
 bool Ds41Tp4Runtime::tp2_quiesce_decode(std::string* err_out) {
     if (!tp2_finish_broken_pass(err_out)) return false;
     const uint64_t req_s = tp2_doorbell_host_->load_req_seq_acquire();
+    // Leave room for the proxy's 15 s drive wait and 10 s staging wait.
+    const uint64_t limit_ns = link_guard_ ? 30000000000ULL : 5000000000ULL;
     const uint64_t t0_ns = ds41::tp2::steady_now_ns();
     while (tp2_doorbell_host_->load_done_seq_acquire() < req_s) {
         if (nvme_offload_is_faulted()) {
@@ -299,7 +301,8 @@ bool Ds41Tp4Runtime::tp2_quiesce_decode(std::string* err_out) {
             if (err_out) *err_out = "NVMe proxy faulted before prefill cold sweep";
             return false;
         }
-        if (ds41::tp2::steady_now_ns() - t0_ns > 5000000000ULL) {
+        if (ds41::tp2::steady_now_ns() - t0_ns > limit_ns) {
+            if (link_guard_ && tp2_doorbell_host_->load_done_seq_acquire() >= req_s && !nvme_offload_is_faulted()) break;
             if (tp2_gpu_fault_host_ != nullptr) {
                 __atomic_fetch_or(tp2_gpu_fault_host_, ds41::tp2::kTp2FaultTimeout, __ATOMIC_RELEASE);
             }
@@ -316,7 +319,8 @@ bool Ds41Tp4Runtime::tp2_quiesce_decode(std::string* err_out) {
             if (err_out) *err_out = "NVMe proxy faulted waiting for decode staging release";
             return false;
         }
-        if (ds41::tp2::steady_now_ns() - t0_ns > 5000000000ULL) {
+        if (ds41::tp2::steady_now_ns() - t0_ns > limit_ns) {
+            if (link_guard_ && tp2_doorbell_host_->load_promo_done_seq_acquire() >= promo_target && !nvme_offload_is_faulted()) break;
             if (tp2_gpu_fault_host_ != nullptr) {
                 __atomic_fetch_or(tp2_gpu_fault_host_, ds41::tp2::kTp2FaultTimeout, __ATOMIC_RELEASE);
             }

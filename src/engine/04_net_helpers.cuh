@@ -79,6 +79,20 @@ bool set_tcp_nodelay(int fd) noexcept {
     return setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) == 0;
 }
 
+inline bool control_keepalive(int fd) noexcept {
+    const int idle = 180, interval = 15, probes = 6, one = 1;
+#ifdef __APPLE__
+    constexpr int idle_opt = TCP_KEEPALIVE;
+#else
+    constexpr int idle_opt = TCP_KEEPIDLE;
+#endif
+    // Enable last, so a failed option cannot leave a shorter system default armed.
+    return ::setsockopt(fd, IPPROTO_TCP, idle_opt, &idle, sizeof(idle)) == 0 &&
+           ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(interval)) == 0 &&
+           ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &probes, sizeof(probes)) == 0 &&
+           ::setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one)) == 0;
+}
+
 bool send_all(int fd, const void* buf, size_t len) noexcept {
     const auto* p = static_cast<const uint8_t*>(buf);
     size_t sent = 0;

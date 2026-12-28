@@ -2888,6 +2888,7 @@ public:
     // DS41_TP2_IDLE_LOAD: call it while no request runs. `idle_ns`: when the last work ended, on the clock of
     // tp2::steady_now_ns(), nothing if there was none. `next_ms`: when to call it again, 0 if it is off. False is fatal.
     bool tp2_idle_load(std::optional<uint64_t> idle_ns, uint32_t* next_ms, std::string* err_out);
+    void set_link_guard(bool enabled) noexcept { link_guard_ = enabled; }
     uint32_t tp2_resolved_avg_cap() const noexcept {
         return nvme_offload_active_ ? tp2_cache_dir_.residency_agreement().avg_cap : 0u;
     }
@@ -6226,6 +6227,7 @@ private:
     bool           tp2_promo_open_      = false;   // stream_ has not waited for the last work on s_promo_ yet
     int            tp2_promo_in_wait_   = 0;       // DS41_TP2_PROMO_IN_WAIT
     bool           tp2_pass_open_       = false;   // ... and a decode pass has begun and not reached its end
+    bool           link_guard_          = false;
     int            tp2_engram_in_wait_  = 0;       // DS41_TP2_ENGRAM_IN_WAIT
     bool           tp2_combine_tx_      = false;   // DS41_TP2_COMBINE_TX
 
