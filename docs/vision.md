@@ -136,6 +136,8 @@ The log line `vision job=... done: ... units in ... slices, gpu ... ms, wall ...
 
 **Three nodes:** Vision works without any switch: rank 0 encodes and sends the features to ranks 1 and 2 over RoCE. `DS41_TP3_VISION_ROCE=0` sends them over TCP instead. `DS41_VISION_TP=1` is refused there, because the ViT does not split by three ([numbers](vision_1214_spec.md#three-ranks)).
 
+**Four nodes:** on a switchless ring the features go over the cables. Behind a switch they go over TCP to the addresses in `DS41_PEERS`, unless you set `DS41_VISION_ROCE_BCAST=1` ([details](tp4.md#pictures-behind-a-switch)).
+
 ## Send an Image
 
 Images must be inline base64 PNG or JPEG. Remote and file URLs are rejected to prevent SSRF.
@@ -197,7 +199,7 @@ To check, send four batches of eight images twice in the same order. Change the 
 | ViT grid side | `3,072` (max `16,384` patches) | Frontend + engine |
 | Concurrent image decodes | `2` | Frontend, held through decode and resize |
 | Outstanding vision buffers | `256 MiB` total | Frontend + engine |
-| Free RAM needed to admit an image | `min_free_ram_mib + 4 × slab + 64 MiB` | Checked before encoding. If nothing is running, the server first drops stored conversations to make room |
+| Free RAM needed to admit an image | `min_free_ram_mib + 4 × slab + 64 MiB` | Checked before encoding. If nothing is running, the server first drops stored conversations to make room, except with `DS41_VISION_ASYNC=1` |
 
 **A conversation may hold many more images than one request can bring.** Old images in the [prefix cache](#prefix-reuse-and-feature-cache) need no work and do not count as new. So an agent can go on adding pictures until the context is full, there are 1,024 of them, or the HTTP request is too large: a client sends all old files again each time.
 
