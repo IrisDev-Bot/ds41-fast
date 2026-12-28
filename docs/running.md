@@ -466,6 +466,27 @@ Prompts are byte-identical, control tokens included, to the official DeepSeek-V4
 | `cache_salt` | String up to 4,096 bytes. Requests with different salts never share a cached prefix. OpenAI endpoints only |
 | `ignore_eos` | `true` keeps generating after the end-of-sequence token until `max_tokens` or a stop sequence. OpenAI endpoints only |
 
+## When all slots are busy
+
+The server runs up to `DS41_MAX_SLOTS` requests at once. One more gets HTTP 503 (`engine busy or admission rejected`), or 529 on `/v1/messages`, and the client has to try again. With a waiting list it waits for a free slot instead:
+
+```bash
+DS41_ENV=(... DS41_WAITLIST=64)   # in cluster.conf; only the first Spark uses it
+```
+
+| Setting | Default | Meaning |
+| :--- | :--- | :--- |
+| `DS41_WAITLIST` | `0` (off) | How many requests may wait. `64` is a good start. At most 128 up to 64 slots, so that `/health` and `/metrics` always get a connection |
+| `DS41_WAITLIST_SECS` | `45` | Longest wait. Many proxies give up after 60&nbsp;s of silence |
+| `DS41_WAITLIST_MIB` | `128` | Memory for the prompts and pictures of all that wait. 64 prompts of 262,144 tokens need 64&nbsp;MiB |
+
+- First come, first served. When the list is full or the wait is over, the client gets the same 503 or 529 as without a list.
+- Only a missing slot makes a request wait. A wrong request, a request that is too large, a stopped engine or a server that is shutting down is answered at once. Too little memory gives the usual error when the turn comes.
+- Until a request starts, the server sends nothing, not even the header of a stream. So a refusal is always a real error, never a broken stream. The client must allow that much silence.
+- A client that hangs up leaves the list within about a quarter of a second and never starts.
+- A chat keeps its stored beginning only while a slot is left for it. When all slots are busy, a waiting follow-up may have to read its text again.
+- `/metrics` shows `ds41_waitlist_requests`, `ds41_waitlist_bytes` and `ds41_waitlist_total` with `started`, `full`, `expired` and `left`. The time to the first token includes the wait.
+
 ## Numerical faults
 
 If NaN or Inf appears in a request's hidden state, logits or KV state, or its last hidden state is all zeros, the engine stops that request instead of sampling from it. Other requests continue.

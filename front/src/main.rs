@@ -19,6 +19,7 @@ mod sha256;
 mod tokenizer1214;
 mod vision;
 mod vision_cache;
+mod waitlist;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -2092,6 +2093,8 @@ struct SubmitJob {
     tok_tx: SyncSender<StepResult>,
     reserve: Arc<pace::Reserve>,
     queued_at: Option<Instant>,
+    /// When the request came. `None` = never in the waiting list.
+    arrived: Option<Instant>,
 }
 
 type PromptLogprobsResult = Result<ffi::PromptLogprobsOutput, GenerationError>;
@@ -2537,6 +2540,7 @@ struct EngineDriver {
     queued_submits: Arc<AtomicU64>,
     faulted: Arc<AtomicBool>,
     pace: Arc<pace::Hub>,
+    waitlist: Arc<waitlist::Shared>,
     frontend_metrics: Arc<FrontendMetrics>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
@@ -2562,6 +2566,16 @@ impl EngineDriver {
         coalesce_us: u64,
         model_catalog: ModelCatalog,
     ) -> Self {
+        let limits = waitlist::Limits::from_env(&engine.info());
+        Self::with_waitlist(engine, coalesce_us, model_catalog, limits)
+    }
+
+    fn with_waitlist(
+        engine: Arc<ffi::LoadedEngine>,
+        coalesce_us: u64,
+        model_catalog: ModelCatalog,
+        limits: waitlist::Limits,
+    ) -> Self {
         let info = engine.info();
         let max_model_len = info.max_model_len as usize;
         let vision_enabled = (info.capabilities & ffi::DS41_CAP_VISION_PACK_1214) != 0;
@@ -2583,6 +2597,8 @@ impl EngineDriver {
         let faulted_bg = Arc::clone(&faulted);
         let pace = pace::Hub::from_env();
         let ledger = pace::Ledger::new(Arc::clone(&pace));
+        let waitlist = Arc::new(waitlist::Shared::default());
+        let waiting = waitlist::WaitList::new(limits, Arc::clone(&waitlist));
         let handle = std::thread::Builder::new()
             .name("ds41-engine-driver".to_string())
             .spawn(move || {
@@ -2596,6 +2612,7 @@ impl EngineDriver {
                     faulted_bg,
                     coalesce_us,
                     ledger,
+                    waiting,
                 )
             })
             .expect("spawn ds41-engine-driver thread");
@@ -2616,6 +2633,7 @@ impl EngineDriver {
             queued_submits,
             faulted,
             pace,
+            waitlist,
             frontend_metrics: Arc::new(FrontendMetrics::default()),
             worker: Mutex::new(Some(handle)),
         }
@@ -2718,6 +2736,7 @@ impl EngineDriver {
         }
     }
 
+    /// `may_wait`: in the waiting list, if there is one and all places are taken.
     #[allow(clippy::too_many_arguments)]
     fn submit_vl_with_prefix_opts_wait(
         &self,
@@ -2728,8 +2747,11 @@ impl EngineDriver {
         grammar: Option<Arc<json_schema::SchemaMask>>,
         timeout: Duration,
         disconnected: &dyn Fn() -> bool,
+        may_wait: bool,
     ) -> Result<(Receiver<StepResult>, Option<ffi::Ds41PrefixInfo>, pace::Pacer), GenerationError> {
-        let deadline = Instant::now() + timeout;
+        let now = Instant::now();
+        let arrived = may_wait.then_some(now);
+        let deadline = now + timeout;
         let mut attempt = 0usize;
         let mut wait_err: Option<GenerationError> = None;
         let mut encode = |input| self.encode_image(input, Some((deadline, disconnected)));
@@ -2759,6 +2781,7 @@ impl EngineDriver {
                     opts,
                     grammar.clone(),
                     Some((deadline, disconnected)),
+                    arrived,
                 ) {
                     Ok((rx, reserve, reply)) => {
                         let pacer = pace::Pacer::new(Arc::clone(&self.pace), reserve);
@@ -2783,6 +2806,61 @@ impl EngineDriver {
         }
     }
 
+    /// A request of a client, with its place in the counters.
+    #[allow(clippy::too_many_arguments)]
+    fn submit_counted<'a>(
+        &'a self,
+        params: &ffi::Ds41ReqParams,
+        prompt_ids: Vec<i32>,
+        images: Vec<vision::PreparedImage>,
+        opts: ffi::Ds41SubmitOpts,
+        grammar: Option<Arc<json_schema::SchemaMask>>,
+        timeout: Duration,
+        disconnected: &dyn Fn() -> bool,
+        may_wait: bool,
+    ) -> Result<StepRecv<'a>, GenerationError> {
+        let submitted_at = Instant::now();
+        let prompt_len = prompt_ids.len() as u64;
+        let (rx, prefix, pacer) = match self.submit_vl_with_prefix_opts_wait(
+            params,
+            prompt_ids,
+            images,
+            opts,
+            grammar,
+            timeout,
+            disconnected,
+            may_wait,
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                let outcome = match err {
+                    GenerationError::Disconnected | GenerationError::Cancelled => {
+                        RequestOutcome::Cancelled
+                    }
+                    GenerationError::TimedOut
+                    | GenerationError::EngineError(_)
+                    | GenerationError::NumericalFault(_)
+                    | GenerationError::GrammarFault => RequestOutcome::Error,
+                };
+                self.frontend_metrics
+                    .record_completed(outcome, submitted_at.elapsed());
+                return Err(err);
+            }
+        };
+        self.frontend_metrics.record_admitted(prompt_len);
+        Ok(StepRecv::Driver {
+            driver: self,
+            req_id: params.request_id,
+            rx,
+            finished: false,
+            prefix,
+            pacer,
+            submitted_at,
+            ttft_recorded: false,
+            outcome_recorded: false,
+        })
+    }
+
     fn submit_once(
         &self,
         params: &ffi::Ds41ReqParams,
@@ -2791,10 +2869,11 @@ impl EngineDriver {
         opts: ffi::Ds41SubmitOpts,
         grammar: Option<Arc<json_schema::SchemaMask>>,
     ) -> (Receiver<StepResult>, Arc<pace::Reserve>, SubmitReply) {
-        self.submit_once_wait(params, prompt_ids, images, opts, grammar, None)
+        self.submit_once_wait(params, prompt_ids, images, opts, grammar, None, None)
             .expect("unbounded submit_once cannot time out")
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn submit_once_wait(
         &self,
         params: &ffi::Ds41ReqParams,
@@ -2803,6 +2882,7 @@ impl EngineDriver {
         opts: ffi::Ds41SubmitOpts,
         grammar: Option<Arc<json_schema::SchemaMask>>,
         wait_opt: Option<(Instant, &dyn Fn() -> bool)>,
+        arrived: Option<Instant>,
     ) -> Result<(Receiver<StepResult>, Arc<pace::Reserve>, SubmitReply), GenerationError> {
         let lost = || SubmitReply { rc: -6, prefix: None, prompt_ids: Vec::new(), images: Vec::new() };
         let reserve = Arc::new(pace::Reserve::default());
@@ -2820,6 +2900,7 @@ impl EngineDriver {
             tok_tx,
             reserve: Arc::clone(&reserve),
             queued_at: self.profile.then(Instant::now),
+            arrived,
         };
         {
             let queue = &self.inbox;
@@ -2974,6 +3055,11 @@ impl EngineDriver {
         self.queued_submits.load(Ordering::Relaxed)
     }
 
+    /// The server is about to stop: refuses those in the waiting list at once, and takes nobody in any more.
+    fn close_waitlist(&self) {
+        self.waitlist.closed.store(true, Ordering::Release);
+    }
+
     fn shutdown(&self) {
         {
             let queue = &self.inbox;
@@ -3093,6 +3179,7 @@ fn driver_loop(
     faulted: Arc<AtomicBool>,
     coalesce_us: u64,
     mut ledger: pace::Ledger,
+    waiting: waitlist::WaitList,
 ) {
     let mut active_senders: HashMap<u64, SyncSender<StepResult>> = HashMap::new();
     let mut draining_cancels: HashSet<u64> = HashSet::new();
@@ -3103,6 +3190,7 @@ fn driver_loop(
     let mut trace: Option<C1Trace> = None;
     let mut last_metrics_refresh = Instant::now();
     let encodes = RefCell::new(vision::EncodeQueue::default());
+    let waiting = RefCell::new(waiting);
     // Split terminal fault publication from potentially blocking native cleanup so `/health`
     // immediately returns HTTP 503 AND every current, queued, active, and future request
     // receives its error reply BEFORE `engine.cancel()` / `engine.abort_all()` / `metrics()`!
@@ -3133,6 +3221,7 @@ fn driver_loop(
             let reply = SubmitReply::failed(rc, &mut qjob);
             let _ = qjob.reply_rc.send(reply);
         }
+        waiting.borrow_mut().fail_all(rc);
         for lp_job in queued_logprobs {
             let _ = lp_job.reply.send(Err(rc));
         }
@@ -3180,7 +3269,8 @@ fn driver_loop(
     };
 
     loop {
-        let was_idle = active_senders.is_empty() && draining_cancels.is_empty() && encodes.borrow().is_empty();
+        let was_idle = active_senders.is_empty() && draining_cancels.is_empty() && encodes.borrow().is_empty()
+            && waiting.borrow().is_empty();
         let pending = if !was_idle && !queue.pending.load(Ordering::Acquire) {
             DriverInbox::default()
         } else {
@@ -3267,6 +3357,7 @@ fn driver_loop(
 
         if pending.shutdown {
             encodes.borrow_mut().shut_down(&engine, -6);
+            waiting.borrow_mut().fail_all(ffi::DS41_ERR_ADMISSION);
             for mut job in pending.submits {
                 let reply = SubmitReply::failed(-6, &mut job);
                 let _ = job.reply_rc.send(reply);
@@ -3458,9 +3549,25 @@ fn driver_loop(
             }
         }
         let mut submit_terminal_cleanup: Option<(Vec<u64>, Vec<u64>)> = None;
-        for mut job in pending_submits {
-            if faulted_rc.is_none() { // a terminal fault already cleared the count
-                queued_submits.fetch_sub(1, Ordering::Relaxed);
+        // Those in the waiting list go first, but not before a scoring that waits for the engine to drain.
+        if !waiting.borrow().is_empty() {
+            waiting.borrow_mut().sweep(Instant::now());
+        }
+        let mut serve_list = !scoring_waiting_for_drain;
+        loop {
+            serve_list = serve_list && !waiting.borrow().is_empty() && waiting.borrow().place_free(&engine);
+            let waited = if serve_list { waiting.borrow_mut().pop() } else { None };
+            let from_list = waited.is_some();
+            let Some(mut job) = waited.or_else(|| pending_submits.pop_front()) else { break };
+            if !from_list {
+                if faulted_rc.is_none() { // a terminal fault already cleared the count
+                    queued_submits.fetch_sub(1, Ordering::Relaxed);
+                }
+                let behind = !waiting.borrow().is_empty() && waiting.borrow().may_hold(&job);
+                if behind && !job.cancelled.load(Ordering::SeqCst) {
+                    waiting.borrow_mut().push(job);
+                    continue;
+                }
             }
             if job.cancelled.load(Ordering::SeqCst) {
                 let reply = SubmitReply::failed(ffi::DS41_ERR_CANCELLED, &mut job);
@@ -3482,6 +3589,12 @@ fn driver_loop(
                 &job.opts,
                 job.grammar.as_ref(),
             );
+            // The engine also says this for a request that does not fit into the memory; that one does not wait.
+            if rc == ffi::DS41_ERR_ADMISSION && waiting.borrow().may_hold(&job) && !waiting.borrow().place_free(&engine) {
+                waiting.borrow_mut().push(job);
+                serve_list = false;
+                continue;
+            }
             let mut prefix = None;
             let mut fatal_rc: Option<i32> = (rc == ffi::DS41_ERR_INTERNAL).then_some(rc);
             if rc == ffi::DS41_OK {
@@ -3509,6 +3622,9 @@ fn driver_loop(
                 trace = timing.map(|(queued, start)| C1Trace::new(req_id, queued, start));
                 active_senders.insert(req_id, job.tok_tx);
                 slot_membership_changed = true;
+                if from_list {
+                    waiting.borrow().started();
+                }
                 prefix = engine
                     .prefix_info(req_id)
                     .or_else(|| ex_cached.map(|c| synthesize_prefix_info(job.prompt_ids.len(), c)));
@@ -3554,8 +3670,9 @@ fn driver_loop(
         // 2b. Collect finished image encodes and start new ones; the step below runs the next slice.
         encodes.borrow_mut().service(&engine);
 
-        // 3. Execute ONE lockstep engine.step() if any request, cancel-reap or image encode is active
-        if active_senders.is_empty() && draining_cancels.is_empty() && encodes.borrow().is_empty() {
+        // 3. Execute ONE lockstep engine.step() if any request, cancel-reap or image encode is active. If somebody still
+        // waits for a place, the engine has requests of its own in all of them, and steps free them.
+        if active_senders.is_empty() && draining_cancels.is_empty() && encodes.borrow().is_empty() && waiting.borrow().is_empty() {
             if slot_membership_changed || metrics_requested.swap(false, Ordering::AcqRel) {
                 cached_metrics.refresh(&engine);
                 last_metrics_refresh = Instant::now();
@@ -4033,6 +4150,17 @@ trait EngineBackend {
             self.submit_request_vl(params, prompt_ids, images)
         }
     }
+    /// Like `submit_request_ex_cancellable`, but a full engine says so at once, also with a waiting list.
+    fn submit_probe<'a>(
+        &'a self,
+        params: &ffi::Ds41ReqParams,
+        prompt_ids: Vec<i32>,
+        opts: ffi::Ds41SubmitOpts,
+        timeout: Duration,
+        disconnected: &dyn Fn() -> bool,
+    ) -> Result<StepRecv<'a>, GenerationError> {
+        self.submit_request_ex_cancellable(params, prompt_ids, opts, timeout, disconnected)
+    }
     #[allow(clippy::too_many_arguments)]
     fn submit_request_full_cancellable<'a>(
         &'a self,
@@ -4071,6 +4199,9 @@ trait EngineBackend {
     }
     fn queue_depth(&self) -> u64 {
         0
+    }
+    fn waitlist_prometheus(&self) -> String {
+        String::new()
     }
     fn max_slots(&self) -> u32 {
         0
@@ -4150,45 +4281,18 @@ impl EngineBackend for EngineDriver {
         timeout: Duration,
         disconnected: &dyn Fn() -> bool,
     ) -> Result<StepRecv<'a>, GenerationError> {
-        let submitted_at = Instant::now();
-        let prompt_len = prompt_ids.len() as u64;
-        let (rx, prefix, pacer) = match self.submit_vl_with_prefix_opts_wait(
-            params,
-            prompt_ids,
-            Vec::new(),
-            opts,
-            None,
-            timeout,
-            disconnected,
-        ) {
-            Ok(v) => v,
-            Err(err) => {
-                let outcome = match err {
-                    GenerationError::Disconnected | GenerationError::Cancelled => {
-                        RequestOutcome::Cancelled
-                    }
-                    GenerationError::TimedOut
-                    | GenerationError::EngineError(_)
-                    | GenerationError::NumericalFault(_)
-                    | GenerationError::GrammarFault => RequestOutcome::Error,
-                };
-                self.frontend_metrics
-                    .record_completed(outcome, submitted_at.elapsed());
-                return Err(err);
-            }
-        };
-        self.frontend_metrics.record_admitted(prompt_len);
-        Ok(StepRecv::Driver {
-            driver: self,
-            req_id: params.request_id,
-            rx,
-            finished: false,
-            prefix,
-            pacer,
-            submitted_at,
-            ttft_recorded: false,
-            outcome_recorded: false,
-        })
+        self.submit_counted(params, prompt_ids, Vec::new(), opts, None, timeout, disconnected, true)
+    }
+
+    fn submit_probe<'a>(
+        &'a self,
+        params: &ffi::Ds41ReqParams,
+        prompt_ids: Vec<i32>,
+        opts: ffi::Ds41SubmitOpts,
+        timeout: Duration,
+        disconnected: &dyn Fn() -> bool,
+    ) -> Result<StepRecv<'a>, GenerationError> {
+        self.submit_counted(params, prompt_ids, Vec::new(), opts, None, timeout, disconnected, false)
     }
 
     fn eval_prompt_logprobs(
@@ -4269,45 +4373,7 @@ impl EngineBackend for EngineDriver {
         timeout: Duration,
         disconnected: &dyn Fn() -> bool,
     ) -> Result<StepRecv<'a>, GenerationError> {
-        let submitted_at = Instant::now();
-        let prompt_len = prompt_ids.len() as u64;
-        let (rx, prefix, pacer) = match self.submit_vl_with_prefix_opts_wait(
-            params,
-            prompt_ids,
-            images,
-            opts,
-            grammar,
-            timeout,
-            disconnected,
-        ) {
-            Ok(v) => v,
-            Err(err) => {
-                let outcome = match err {
-                    GenerationError::Disconnected | GenerationError::Cancelled => {
-                        RequestOutcome::Cancelled
-                    }
-                    GenerationError::TimedOut
-                    | GenerationError::EngineError(_)
-                    | GenerationError::NumericalFault(_)
-                    | GenerationError::GrammarFault => RequestOutcome::Error,
-                };
-                self.frontend_metrics
-                    .record_completed(outcome, submitted_at.elapsed());
-                return Err(err);
-            }
-        };
-        self.frontend_metrics.record_admitted(prompt_len);
-        Ok(StepRecv::Driver {
-            driver: self,
-            req_id: params.request_id,
-            rx,
-            finished: false,
-            prefix,
-            pacer,
-            submitted_at,
-            ttft_recorded: false,
-            outcome_recorded: false,
-        })
+        self.submit_counted(params, prompt_ids, images, opts, grammar, timeout, disconnected, true)
     }
 
     fn metrics_snapshot(&self) -> ffi::Ds41Metrics {
@@ -4325,6 +4391,10 @@ impl EngineBackend for EngineDriver {
 
     fn queue_depth(&self) -> u64 {
         self.queue_depth()
+    }
+
+    fn waitlist_prometheus(&self) -> String {
+        self.waitlist.prometheus()
     }
 
     fn max_slots(&self) -> u32 {
@@ -8137,7 +8207,7 @@ fn generates_a_token<B: EngineBackend>(backend: &B, timeout: Duration, disconnec
         max_tokens: 1, reasoning_effort: 0, thinking_mode: 0,
     };
     let opts = ffi::Ds41SubmitOpts::default();
-    backend.is_healthy() && match backend.submit_request_ex_cancellable(&params, vec![0, 42], opts, timeout, disconnected) {
+    backend.is_healthy() && match backend.submit_probe(&params, vec![0, 42], opts, timeout, disconnected) {
         Ok(stream) => {
             let left = deadline.saturating_duration_since(Instant::now());
             run_stream_to_completion_with_limits(stream, compute_max_steps(2, 1), left, disconnected).is_ok_and(|g| g.completion_tokens > 0)
@@ -8215,6 +8285,7 @@ fn handle_http_with_backend<B: EngineBackend>(
             if let Some(fm) = backend.frontend_metrics_snapshot() {
                 body.push_str(&format_frontend_prometheus(&fm));
             }
+            body.push_str(&backend.waitlist_prometheus());
             format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
@@ -9045,6 +9116,13 @@ fn main() {
         limits.max_bytes >> 20,
         limits.ttl.map_or(0, |t| t.as_secs())
     );
+    let waitlist = waitlist::Limits::from_env(&info);
+    if waitlist.requests > 0 {
+        eprintln!(
+            "ds41-serve waiting list: requests={} mib={} secs={}",
+            waitlist.requests, waitlist.bytes >> 20, waitlist.wait.as_secs()
+        );
+    }
     let mut last_sweep = Instant::now();
     while !SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
         if last_sweep.elapsed() >= Duration::from_secs(10) {
@@ -9162,6 +9240,7 @@ fn drain_http(active: &AtomicUsize, timeout: Duration) {
 }
 
 fn shutdown_server(driver: Arc<EngineDriver>, engine: Arc<ffi::LoadedEngine>, active: &AtomicUsize, grace: Duration) {
+    driver.close_waitlist();
     drain_http(active, grace);
     // Explicitly shut down and join the driver thread even if a slow HTTP socket survived the
     // drain window; this cancels active requests and releases the driver's Arc<LoadedEngine>
@@ -12469,7 +12548,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         prompt.extend([20, 30]);
         let opts = ffi::Ds41SubmitOpts::default();
         let (rx, _, _) = driver.submit_vl_with_prefix_opts_wait(
-            &short_req(id, 3), prompt, vec![img], opts, None, timeout, disconnected,
+            &short_req(id, 3), prompt, vec![img], opts, None, timeout, disconnected, true,
         )?;
         read_all(&rx)
     }
@@ -12612,6 +12691,207 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             assert_eq!(engine.vision_poll(job, &mut []).err(), Some(ffi::DS41_ERR_NOT_FOUND));
         }
         driver.shutdown();
+    }
+
+    /// A driver with a waiting list whose places are all taken. The engine stands still.
+    fn full_house(slots: u32, set: impl Fn(&mut waitlist::Limits)) -> (Arc<ffi::LoadedEngine>, Arc<EngineDriver>, Vec<Receiver<StepResult>>) {
+        let (engine, off) = vision_async_driver_with(slots, ffi::MockVision::default());
+        off.shutdown();
+        let mut limits = waitlist::Limits::new(&engine.info(), 128, 128, 240);
+        set(&mut limits);
+        let driver = EngineDriver::with_waitlist(Arc::clone(&engine), 0, ModelCatalog::single(DEFAULT_MODEL_ID), limits);
+        engine.mock_steps(0);
+        let running = (0..slots).map(|i| driver.submit(&short_req(1000 + u64::from(i), 40), vec![0, 42]).unwrap()).collect();
+        (engine, Arc::new(driver), running)
+    }
+
+    fn ask(driver: &EngineDriver, id: u64, tokens: i32, gone: &dyn Fn() -> bool) -> Result<Receiver<StepResult>, GenerationError> {
+        let opts = ffi::Ds41SubmitOpts::default();
+        driver.submit_vl_with_prefix_opts_wait(&short_req(id, tokens), vec![0, 42], Vec::new(), opts, None, LONG, gone, true).map(|r| r.0)
+    }
+
+    fn waitlist_metric(driver: &EngineDriver, name: &str) -> u64 {
+        let all = handle_http_with_driver(driver, default_fallback_tokenizer(), "GET /metrics HTTP/1.1\r\n\r\n");
+        let line = all.lines().find_map(|l| l.strip_prefix(&format!("ds41_waitlist_{name} "))).expect(name);
+        line.parse().unwrap()
+    }
+
+    /// The whole answer to a request, as its client gets it.
+    fn http_answer(driver: &EngineDriver, path: &str, body: &str, gone: &dyn Fn() -> bool) -> String {
+        let mut out = Vec::new();
+        serve_owned_http_request(driver, default_fallback_tokenizer(), false, http_post(path, body), &mut out, gone);
+        String::from_utf8(out).unwrap()
+    }
+
+    const BUSY: GenerationError = GenerationError::EngineError(ffi::DS41_ERR_ADMISSION);
+
+    const WAITING_BODIES: [(&str, &str); 6] = [
+        ("/v1/chat/completions", r#"{"max_tokens":3,"messages":[{"role":"user","content":"Hi"}]}"#),
+        ("/v1/chat/completions", r#"{"max_tokens":3,"stream":true,"messages":[{"role":"user","content":"Hi"}]}"#),
+        ("/v1/completions", r#"{"max_tokens":3,"stream":true,"prompt":"Hi"}"#),
+        ("/v1/responses", r#"{"max_output_tokens":16,"stream":true,"input":"Hi"}"#),
+        ("/v1/messages", r#"{"max_tokens":3,"messages":[{"role":"user","content":"Hi"}]}"#),
+        ("/v1/messages", r#"{"max_tokens":3,"stream":true,"messages":[{"role":"user","content":"Hi"}]}"#),
+    ];
+
+    #[test]
+    fn waitlist_serves_in_order_and_refuses_above_its_length() {
+        let (engine, driver, running) = full_house(1, |l| l.requests = 3);
+        let order = Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            for id in 1..=3u64 {
+                let (driver, order) = (&driver, &order);
+                s.spawn(move || {
+                    let rx = ask(driver, id, 40, &|| false).unwrap();
+                    order.lock().unwrap().push(id);
+                    assert_eq!(read_all(&rx).unwrap(), 40);
+                });
+                wait_for("it waits", || waitlist_metric(driver, "requests") == id);
+            }
+            // The list is full. What can never start does not wait, and the health probe does not either.
+            assert_eq!(ask(&driver, 4, 3, &|| false).err(), Some(BUSY));
+            assert_eq!(waitlist_metric(&driver, "total{outcome=\"full\"}"), 1);
+            assert!(generates_a_token(&*driver, LONG, &|| false));
+            for started in 1..=3 {
+                wait_for("a place gets free", || {
+                    if waitlist_metric(&driver, "total{outcome=\"started\"}") == started {
+                        return true;
+                    }
+                    engine.mock_steps(1);
+                    false
+                });
+                wait_for("it knows", || order.lock().unwrap().len() as u64 == started);
+            }
+            engine.mock_steps(u32::MAX);
+        });
+        assert_eq!(*order.lock().unwrap(), [1, 2, 3]);
+        assert_eq!(read_all(&running[0]).unwrap(), 40);
+        assert_eq!((waitlist_metric(&driver, "requests"), waitlist_metric(&driver, "bytes")), (0, 0));
+    }
+
+    #[test]
+    fn waitlist_and_a_scoring_both_get_their_turn() {
+        let (engine, driver, running) = full_house(1, |_| ());
+        std::thread::scope(|s| {
+            let waits = s.spawn(|| ask(&driver, 1, 3, &|| false).and_then(|rx| read_all(&rx)));
+            wait_for("it waits", || waitlist_metric(&driver, "requests") == 1);
+            let scoring = s.spawn(|| driver.eval_prompt_logprobs(vec![10, 20], false, LONG, &|| false).is_ok());
+            wait_for("scoring waits", || !driver.inbox.inbox.lock().unwrap().prompt_logprobs.is_empty());
+            // It needs an empty engine, so nobody takes the free place before it.
+            engine.mock_steps(u32::MAX);
+            assert!(scoring.join().unwrap());
+            assert_eq!(waits.join().unwrap(), Ok(3));
+        });
+        assert_eq!(read_all(&running[0]).unwrap(), 40);
+    }
+
+    #[test]
+    fn waitlist_does_not_hold_what_never_fits() {
+        let (_engine, driver, _running) = full_house(1, |l| l.tokens = 10);
+        assert_eq!(ask(&driver, 1, 9, &|| false).err(), Some(BUSY));
+        assert_eq!(waitlist_metric(&driver, "total{outcome=\"full\"}"), 0);
+    }
+
+    #[test]
+    fn waitlist_a_late_refusal_is_the_same_answer_as_without_a_list() {
+        let (_e1, with, _r1) = full_house(1, |l| l.wait = Duration::from_millis(300));
+        let (_e2, without, _r2) = full_house(1, |l| l.requests = 0);
+        for (path, body) in WAITING_BODIES {
+            let start = Instant::now();
+            let late = http_answer(&with, path, body, &|| false);
+            assert!(start.elapsed() >= Duration::from_millis(300), "{path} did not wait");
+            assert_eq!(late, http_answer(&without, path, body, &|| false));
+            let status = if path == "/v1/messages" { "HTTP/1.1 529 " } else { "HTTP/1.1 503 " };
+            assert!(late.starts_with(status), "{late}");
+        }
+        assert_eq!(waitlist_metric(&with, "total{outcome=\"expired\"}"), 6);
+    }
+
+    #[test]
+    fn waitlist_drops_clients_that_leave() {
+        let (engine, driver, running) = full_house(1, |_| ());
+        for (path, body) in WAITING_BODIES {
+            let gone = AtomicBool::new(false);
+            std::thread::scope(|s| {
+                let answer = s.spawn(|| http_answer(&driver, path, body, &|| gone.load(Ordering::Acquire)));
+                wait_for("it waits", || waitlist_metric(&driver, "requests") == 1);
+                gone.store(true, Ordering::Release);
+                assert_eq!(answer.join().unwrap(), "", "{path}");
+            });
+            wait_for("its place in the list is free", || waitlist_metric(&driver, "requests") == 0);
+        }
+        assert_eq!(waitlist_metric(&driver, "total{outcome=\"left\"}"), 6);
+        // None of them ran later.
+        engine.mock_steps(u32::MAX);
+        assert_eq!(read_all(&running[0]).unwrap(), 40);
+        assert_eq!(engine.metrics().emitted_tokens_total, 40);
+    }
+
+    #[test]
+    fn waitlist_an_engine_fault_answers_everybody() {
+        let (engine, driver, _running) = full_house(2, |_| ());
+        std::thread::scope(|s| {
+            let waiting: Vec<_> = (1..=5).map(|id| { let d = &driver; s.spawn(move || ask(d, id, 3, &|| false).err()) }).collect();
+            wait_for("all wait", || waitlist_metric(&driver, "requests") == 5);
+            // The encoder of a picture is lost, which ends the engine.
+            engine.mock_vision_async(&ffi::MockVision { lost_unit: 0, ..Default::default() });
+            let image = s.spawn(|| {
+                let raw = vision::parse_data_image_url(&tagged_png_url("waitlist-lost")).unwrap();
+                let mut img = vision::resolve_image(raw, vision_cache::global()).unwrap();
+                driver.encode_image(img.take_encode_input().ok().unwrap(), None).is_err()
+            });
+            wait_for("the encoder has it", || engine.vision_poll(1, &mut []).is_ok());
+            engine.mock_steps(u32::MAX);
+            for w in waiting {
+                assert_eq!(w.join().unwrap(), Some(GenerationError::EngineError(ffi::DS41_ERR_INTERNAL)));
+            }
+            assert!(image.join().unwrap());
+        });
+        assert!(!driver.is_healthy());
+        assert_eq!(waitlist_metric(&driver, "requests"), 0);
+        assert_eq!(ask(&driver, 9, 3, &|| false).err(), Some(GenerationError::EngineError(ffi::DS41_ERR_INTERNAL)));
+    }
+
+    #[test]
+    fn waitlist_a_stop_refuses_at_once() {
+        let (engine, driver, _running) = full_house(1, |_| ());
+        let active = Arc::new(AtomicUsize::new(0));
+        let guard = HttpConnGuard::try_acquire(&active, 1).unwrap();
+        let drv = Arc::clone(&driver);
+        let (path, body) = WAITING_BODIES[1];
+        let client = std::thread::spawn(move || {
+            let answer = http_answer(&drv, path, body, &|| false);
+            drop(drv);
+            drop(guard);
+            answer
+        });
+        wait_for("it waits", || waitlist_metric(&driver, "requests") == 1);
+        let start = Instant::now();
+        shutdown_server(driver, engine, &active, LONG);
+        assert!(start.elapsed() < LONG / 2, "the stop waited for the list");
+        assert!(client.join().unwrap().starts_with("HTTP/1.1 503 "));
+    }
+
+    #[test]
+    fn waitlist_100_requests_on_16_slots() {
+        for (length, answers) in [(100, 100), (0, 0)] {
+            let (engine, driver, running) = full_house(16, |l| l.requests = length);
+            std::thread::scope(|s| {
+                let all: Vec<_> = (1..=100)
+                    .map(|id| { let d = &driver; s.spawn(move || ask(d, id, 3, &|| false).and_then(|rx| read_all(&rx))) })
+                    .collect();
+                wait_for("all wait", || waitlist_metric(&driver, "requests") == length as u64);
+                if length > 0 {
+                    engine.mock_steps(u32::MAX);
+                }
+                let ends: Vec<_> = all.into_iter().map(|t| t.join().unwrap()).collect();
+                assert_eq!(ends.iter().filter(|r| **r == Ok(3)).count(), answers);
+                assert_eq!(ends.iter().filter(|r| **r == Err(BUSY)).count(), 100 - answers);
+            });
+            engine.mock_steps(u32::MAX);
+            assert!(running.iter().all(|rx| read_all(rx) == Ok(40)));
+            assert!(driver.is_healthy());
+        }
     }
 
     #[test]
@@ -13051,7 +13331,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         let ask = |id: u64, prompt: Vec<i32>, mut img: vision::PreparedImage, gone: &dyn Fn() -> bool| {
             img.span_start = 2;
             let opts = ffi::Ds41SubmitOpts::default();
-            read_all(&driver.submit_vl_with_prefix_opts_wait(&short_req(id, 3), prompt, vec![img], opts, None, LONG, gone)?.0)
+            read_all(&driver.submit_vl_with_prefix_opts_wait(&short_req(id, 3), prompt, vec![img], opts, None, LONG, gone, true)?.0)
         };
         let mut prompt = vec![0, 10];
         prompt.extend(std::iter::repeat_n(encoding1214::IMAGE_TOKEN_ID, 184));
@@ -15700,6 +15980,7 @@ sys.stdout.buffer.write(out.tobytes())
                 tok_tx,
                 reserve: Arc::default(),
                 queued_at: None,
+                arrived: None,
             });
             driver.inbox.pending.store(true, Ordering::Release);
             driver.inbox.wake.notify_one();

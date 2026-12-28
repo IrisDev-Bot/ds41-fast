@@ -413,6 +413,11 @@ pub struct PreparedImage {
 }
 
 impl PreparedImage {
+    /// Bytes that only this request holds. Cached rows belong to the cache.
+    pub fn held_bytes(&self) -> usize {
+        std::mem::size_of_val(self.patches_f32.as_slice()) + self.raw.bytes.len()
+    }
+
     fn grid(&self) -> Grid {
         Grid {
             n_vit_h: self.n_vit_h,
@@ -444,7 +449,7 @@ impl PreparedImage {
     }
 
     /// Hands the patches over to an encoder job.
-    fn take_encode_input(&mut self) -> Result<EncodeInput, SubmitResolveError> {
+    pub fn take_encode_input(&mut self) -> Result<EncodeInput, SubmitResolveError> {
         let rows = FeatureBuf::zeroed(self.span_tokens as usize * FEATURE_DIM)
             .ok_or(SubmitResolveError::Engine(ffi::DS41_ERR_OOM_FLOOR))?;
         let none = VisionHostReservation::try_reserve(0).map_err(|_| SubmitResolveError::Engine(ffi::DS41_ERR_OOM_FLOOR))?;
