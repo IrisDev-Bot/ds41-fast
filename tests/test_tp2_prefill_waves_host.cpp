@@ -10,6 +10,7 @@
 #include "ds41_tp2_prefill_tma.hpp"
 #include "ds41_tp2_prefill_wave_lm.cuh"
 #include "ds41_tp2_split_moe.cuh"
+#include "w2_group_reference.hpp"
 
 #include <algorithm>
 #include <array>
@@ -563,6 +564,162 @@ void test_one_w2_pass() {
     for (const int world : {3, 4}) CHECK(!plan_w2_direct_mr_bands(16384, 5120, 5u << 20, 0, 0, 0, -1, world).valid);
 }
 
+// DS41_PREFILL_W2_GROUP: the switch, the two halves of a chunk and their packets.
+void test_w2_group_plan() {
+    namespace wg = ds41::w2_group;
+    for (const char* v : {static_cast<const char*>(nullptr), "", "0", "2", "x", "01", "1 "}) CHECK(!wg::parse_switch(v));
+    CHECK(wg::parse_switch("1"));
+    CHECK(!wg::world_ok(1) && wg::world_ok(2) && !wg::world_ok(3) && !wg::world_ok(4));
+    const auto plan = [](int rows, int world = 2, int packets = 20) { return wg::plan_halves(rows, 5120, 12u << 20, world, packets); };
+    for (const int world : {1, 3, 4}) CHECK(!plan(16384, world).valid);
+    CHECK(!plan(16384, 2, 19).valid && !plan(0).valid && !plan(-1).valid && !plan(9000).valid);
+    CHECK(!wg::plan_halves(16384, 5120, 1u << 20, 2, 20).valid);
+    for (int m = 1; m <= 18432; m += m < 9000 || (m > 9300 && m < 12200) || (m > 12400 && m < 16300) ? 97 : 1) {
+        const auto h = plan(m);
+        CHECK(m < ds41::tp2_one_w2::kMinRowsDefault || h.valid); // every chunk of the single W2 pass
+        if (!h.valid) continue;
+        const auto& l = h.layout;
+        CHECK(l.places() >= m && l.places() <= m + 3 && l.live(0) == l.own && l.live(0) + l.live(1) == m);
+        CHECK(l.to[1].first == 2 * l.to[0].stride && l.to[0].stride + l.to[1].stride == l.own && l.group_rows(0) + l.group_rows(1) == m);
+        CHECK(l.group(l.to[1].first - 1) == 0 && l.group(l.to[1].first) == 1);
+        // The packets cover every float that a rank keeps once, and each group sends to the ranks what the kernel expects.
+        std::vector<char> col(static_cast<size_t>(h.packets()) * 2u);
+        size_t at = 0;
+        for (int p = 0; p < h.packets(); ++p) {
+            const auto k = h.packet(p, 5120);
+            CHECK(k.at == at && k.group == p / 10 && k.band == p % 10 && k.plan->band_cols == 512 && k.plan->q_rows == l.to[k.group].stride);
+            CHECK(k.row0 == l.to[k.group].first && k.rows == l.group_rows(k.group) && k.plan->q_bytes <= (12u << 20));
+            at += k.plan->q_elems;
+        }
+        CHECK(at == static_cast<size_t>(l.own) * 5120u);
+        CHECK(h.packets() * 512 == 2 * 5120);
+        // Any place of a rank is one row before and one after, and the padding is at the end of both.
+        for (const int rank : {0, 1}) {
+            for (const int i : {0, 1, l.to[0].stride - 1, l.to[0].stride, l.own - 1}) {
+                CHECK(l.old_row(rank, i) == rank * l.own + i);
+                CHECK(l.new_row(rank, i) == (i < l.to[0].stride ? rank * l.to[0].stride + i : l.to[1].first + rank * l.to[1].stride + i - l.to[0].stride));
+                CHECK((i < l.live(rank)) == (l.new_row(rank, i) < m) && (i < l.live(rank)) == (l.old_row(rank, i) < m));
+            }
+        }
+    }
+    // The tables do not touch each other.
+    std::vector<int32_t> mem(wg::Tables::bytes(16388) / 4u + 1u);
+    const auto t = wg::Tables::in(mem.data(), 16388);
+    const int32_t* const order[] = {t.key, t.order, t.new_of, t.old_of, t.own, t.hist, t.bounds, t.row13, t.row2, reinterpret_cast<int32_t*>(t.rw)};
+    CHECK(t.key == mem.data() && std::is_sorted(std::begin(order), std::end(order)));
+    CHECK(t.bounds - t.hist >= static_cast<ptrdiff_t>(2u * wg::Tables::strips(8194) * 384u) && t.row13 - t.bounds == 5 * 384);
+    CHECK(t.slot + 16388u * 6u <= reinterpret_cast<uint8_t*>(mem.data() + mem.size()) && wg::Tables::bytes(18436) < (3u << 20));
+}
+
+// Six different experts for each row, as the router gives them.
+w2_group_reference::HostCsr csr_of(const std::vector<std::array<int, 6>>& rows) {
+    w2_group_reference::HostCsr c;
+    std::vector<std::vector<std::pair<int, int>>> of(384);
+    for (size_t r = 0; r < rows.size(); ++r) {
+        auto six = rows[r];
+        std::sort(six.begin(), six.end());
+        for (int s = 0; s < 6; ++s) of[static_cast<size_t>(six[static_cast<size_t>(s)])].push_back({static_cast<int>(r), s});
+    }
+    c.offs.push_back(0);
+    for (int e = 0; e < 384; ++e) {
+        const auto& pairs = of[static_cast<size_t>(e)];
+        if (pairs.empty()) continue;
+        c.eids.push_back(e);
+        for (const auto& [r, s] : pairs) {
+            c.rows.push_back(r);
+            c.slot.push_back(static_cast<uint8_t>(s));
+            c.rw.push_back(static_cast<float>(1 + r * 6 + s));
+        }
+        c.offs.push_back(static_cast<int32_t>(c.rows.size()));
+    }
+    return c;
+}
+
+// The map of any routing moves rows only inside their rank and takes their pairs along. Each planted fault is found.
+void test_w2_group_map() {
+    namespace wg = ds41::w2_group;
+    namespace ref = w2_group_reference;
+    std::mt19937 rng(41);
+    const auto random_row = [&](int from, int n) {
+        std::array<int, 6> six{};
+        for (int s = 0; s < 6; ++s) do six[static_cast<size_t>(s)] = from + static_cast<int>(rng() % static_cast<unsigned>(n));
+            while (std::find(six.begin(), six.begin() + s, six[static_cast<size_t>(s)]) != six.begin() + s);
+        return six;
+    };
+    int visits_apart = 0, visits_mixed = 0;
+    for (const int m : {9300, 12287, 12288, 12289, 12290, 16381, 16384}) {
+        const auto l = wg::plan_halves(m, 5120, 12u << 20, 2, 20).layout;
+        for (const int kind : {0, 1, 2, 3, 4}) {
+            std::vector<std::array<int, 6>> rows(static_cast<size_t>(m));
+            for (int r = 0; r < m; ++r) {
+                rows[static_cast<size_t>(r)] = kind == 0 ? random_row(0, 384)                         // no pattern
+                                             : kind == 1 ? random_row(rng() % 2u ? 192 : 0, 192)     // two topics
+                                             : kind == 2 ? std::array<int, 6>{3, 64, 65, 200, 382, 383} // all routes the same
+                                             : kind == 3 ? random_row(0, 12)                          // few experts
+                                                         : std::array<int, 6>{1, 2, 3, 4, 5, 6};
+            }
+            if (kind == 4) rows[static_cast<size_t>(m - 1)] = {10, 20, 30, 40, 50, 383}; // one token, six experts of its own
+            const auto c = csr_of(rows);
+            const int active = static_cast<int>(c.eids.size());
+            for (const int self : {0, 1}) {
+                const auto map = ref::make_map(l, c, self);
+                CHECK(ref::check_map(l, c, map, self).empty());
+                const auto reads = wg::count_reads(map.bounds.data(), 2, active);
+                CHECK(reads.visits >= active && reads.visits <= 2 * active && reads.tiles >= reads.visits);
+                if (kind == 2) { // the sort is stable, so nothing moves
+                    CHECK(reads.visits == 12);
+                    for (int i = 0; i < l.own; ++i) CHECK(map.own[static_cast<size_t>(i)] == i);
+                }
+                if (kind == 4 && self == 1) {
+                    CHECK(reads.visits == 6 + 12 && map.own[0] == l.live(1) - 1); // the rarest row comes first
+                    CHECK(map.new_of[static_cast<size_t>(m - 1)] == l.new_row(1, 0));
+                }
+                if (kind < 2) (kind == 0 ? visits_mixed : visits_apart) += reads.visits;
+                const auto bad = [&](auto&& plant, const char* what) {
+                    auto f = map;
+                    plant(f);
+                    const std::string found = ref::check_map(l, c, f, self);
+                    if (found != what) std::fprintf(stderr, "m=%d kind=%d rank=%d: planted '%s', found '%s'\n", m, kind, self, what, found.c_str());
+                    CHECK(found == what);
+                };
+                const auto z = [](int i) { return static_cast<size_t>(i); };
+                bad([&](auto& f) { std::swap(f.old_of[z(l.new_row(0, 5))], f.old_of[z(l.new_row(1, 5))]); }, "a row left its rank");
+                bad([&](auto& f) { f.old_of[z(l.new_row(0, 6))] = f.old_of[z(l.new_row(0, 5))]; }, "a row is there twice");
+                bad([&](auto& f) { std::swap(f.new_of[z(7)], f.new_of[z(8)]); }, "new_of and old_of differ");
+                bad([&](auto& f) { std::swap(f.own[0], f.own[1]); }, "the store puts a row elsewhere");
+                bad([&](auto& f) { f.old_of[z(l.new_row(1, 3))] = -1; }, "no row at a place");
+                bad([&](auto& f) { f.rw[0] += 1.f; }, "a pair has another weight");
+                bad([&](auto& f) { f.slot[1] ^= 1; }, "a pair has another slot");
+                bad([&](auto& f) { f.bounds[z(active - 1 + 2 * 384)] -= 1; }, "an expert has other pairs");
+                bad([&](auto& f) { f.row13[0] ^= 1; }, "a pair has another row");
+                int both = 0; // the first expert with rows in both halves
+                while (both < active && (map.bounds[z(384 + both)] == map.bounds[z(both)] || map.bounds[z(768 + both)] == map.bounds[z(384 + both)])) ++both;
+                CHECK(both < active);
+                bad([&](auto& f) { f.bounds[z(384 + both)] += 1; }, "a pair is in the wrong group");
+                if (l.places() > m) {
+                    bad([&](auto& f) { f.old_of.back() = m - 1; }, "padding has a row");
+                    if (self == 1) bad([&](auto& f) { f.own.back() = 0; }, "padding moved in the store");
+                }
+            }
+        }
+    }
+    CHECK(visits_apart < visits_mixed);
+}
+
+// The answer depends on the counts alone. It is no where the pass could lose: few rows, or experts that are all in both halves.
+void test_w2_group_guard() {
+    namespace wg = ds41::w2_group;
+    CHECK(wg::worth_it(16384 * 6, 0) && wg::worth_it(12288 * 6, 0) && !wg::worth_it(1024 * 6, 0));
+    // Measured: the real layer with the most extra visits, and layers with an even spread.
+    CHECK(wg::worth_it(12288 * 6, 195) && wg::worth_it(16384 * 6, 339) && !wg::worth_it(12288 * 6, 338));
+    for (int extra = 1; extra <= 384; ++extra) CHECK(!wg::worth_it(12288 * 6, extra) || wg::worth_it(12288 * 6, extra - 1));
+    int32_t bounds[3 * 384]{};
+    const int32_t begin[] = {0, 200, 300}, mid[] = {129, 200, 428}, end[] = {200, 300, 429}; // 129 + 71, 0 + 100, 128 + 1
+    for (int i = 0; i < 3; ++i) { bounds[i] = begin[i]; bounds[384 + i] = mid[i]; bounds[768 + i] = end[i]; }
+    const auto r = wg::count_reads(bounds, 2, 3);
+    CHECK(r.visits == 5 && r.tiles == 2 + 1 + 1 + 1 + 1);
+}
+
 struct JoinTables {
     int n_act = 0;
     std::array<int32_t, tma::kExperts> active_exp{};
@@ -644,6 +801,9 @@ int main() {
     test_join_plan();
     test_copy_plan();
     test_one_w2_pass();
+    test_w2_group_plan();
+    test_w2_group_map();
+    test_w2_group_guard();
     test_one_node_slots();
     test_tma_switch();
     test_slot_index();
