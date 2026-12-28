@@ -171,7 +171,10 @@ std::vector<Row> table() {
         {"DS41_PREFIX_INFLIGHT_SHARE", "1", kOn, [] { return b(ds41::prefix_resume::inflight_share_enabled_from_env()); }},
         {"DS41_PREFIX_MICRO_CONT", "1", kOn, [] { return b(ds41::prefix_resume::micro_cont_enabled_from_env()); }},
         {"DS41_PREFIX_PASS_COST", "1", kOn, [] { return b(ds41::reuse_cost::enabled_from_env()); }},
-        {"DS41_PRE_THINK_CKPT", "0", kOptIn, [] { return b(ds41::pre_think_ckpt::enabled_from_env()); }},
+        {"DS41_PRE_THINK_CKPT", "1", kOn, [] {
+            using ds41::pre_think_ckpt::enabled_from_env;
+            // Not with three nodes.
+            return enabled_from_env(3) ? std::string("other") : b(enabled_from_env(1) && enabled_from_env(2) && enabled_from_env(4)); }},
         {"DS41_L20_CKPT", "0", kOptIn, [] { return b(ds41::l20_ckpt::enabled_from_env()); }},
         {"DS41_L20_CKPT_STEP", "2048", kValue, [] { return n(ds41::l20_ckpt::step_from_env()); }},
         {"DS41_L20_CKPT_MIB", "512", kValue, [] { return n(static_cast<long long>(ds41::l20_ckpt::budget_from_env() >> 20)); }},

@@ -1,7 +1,7 @@
 #pragma once
 // ============================================================================
 // include/ds41_pre_think_ckpt.hpp — Lossless Pre-<think> Prompt-End Checkpoint
-// (`DS41_PRE_THINK_CKPT`, strictly OFF when unset; `"1"` enables).
+// (`DS41_PRE_THINK_CKPT`; default by the number of nodes, see enabled()).
 //
 // In a non-tool multi-turn thinking chat, the follow-up prompt strips prior
 // thinking and replaces the previous prompt's trailing `<think>` (128821) with
@@ -60,13 +60,15 @@ static_assert(kCkptId == ds41::prefix_resume::kCkptPreThink, "ckpt id mismatch w
 static_assert(kCarryBytesPerRank == 12288u, "pre-think carry delta must be 12 KiB");
 static_assert(kAllGatherBytesPerRank == 4096u, "pre-think SP allgather chunk must be 4 KiB");
 
-// DS41_PRE_THINK_CKPT: strictly OFF when unset/empty; only "1" turns it on.
-inline bool enabled(const char* v) noexcept {
-    return v != nullptr && std::strcmp(v, "1") == 0;
+// DS41_PRE_THINK_CKPT: "1" = on, any other value = off. Unset or empty: on with one, two and four nodes, off with three,
+// where it has not run yet.
+inline bool enabled(const char* v, int world_size) noexcept {
+    if (v == nullptr || v[0] == '\0') return world_size == 1 || world_size == 2 || world_size == 4;
+    return std::strcmp(v, "1") == 0;
 }
 
-inline bool enabled_from_env() noexcept {
-    return enabled(std::getenv("DS41_PRE_THINK_CKPT"));
+inline bool enabled_from_env(int world_size) noexcept {
+    return enabled(std::getenv("DS41_PRE_THINK_CKPT"), world_size);
 }
 
 // Requires DS41_PREFIX_PARK (on unless explicitly "0").
@@ -82,7 +84,7 @@ inline constexpr bool effective_enabled(bool env_on, bool prefix_park_enabled) n
     return env_on && prefix_park_enabled;
 }
 
-// Startup agreement tag: 0 when off so default digest is bit-identical.
+// Startup agreement tag: 0 when off, which leaves the digest unchanged.
 inline constexpr uint64_t startup_tag(bool is_enabled) noexcept {
     return is_enabled ? kStartupMagic : 0ULL;
 }

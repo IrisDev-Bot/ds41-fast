@@ -337,7 +337,7 @@ struct ds41_engine_t {
     uint64_t split_id_clock = 0ULL;
     // DS41_L20_CKPT (default 0): resume from Layer-20 checkpoints below a prompt end. Set at init.
     bool l20_ckpt_enabled = false;
-    // DS41_PRE_THINK_CKPT (default 0): continuation-only checkpoint at (P - 1) before trailing <think>.
+    // DS41_PRE_THINK_CKPT: continuation-only checkpoint at (P - 1) before trailing <think>.
     bool pre_think_ckpt_enabled = false;
     // Bounds on parked state (include/ds41_prefix_limits.hpp): parked slots per lineage and host
     // bytes of checkpoint snapshots (same env on every rank; evictions are rank-0 decisions).

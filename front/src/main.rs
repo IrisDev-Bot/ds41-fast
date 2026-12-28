@@ -8853,6 +8853,18 @@ fn think_ids_match_engine(tokenizer: &tokenizer1214::BpeTokenizer1214) -> bool {
         && tokenizer.special_token_id(encoding1214::THINK_END) == Some(end)
 }
 
+/// DS41_PRE_THINK_CKPT looks for fixed ids. With others no chat gains from it, which changes no answer. A warning only if
+/// somebody asked for it; the default depends on the number of nodes, so the plain line does not say that it is on.
+fn pre_think_ckpt_line(set: Option<&str>, tokenizer: &tokenizer1214::BpeTokenizer1214) -> Option<String> {
+    let start = match set {
+        Some("1") => "WARNING: DS41_PRE_THINK_CKPT=1",
+        None | Some("") => "DS41_PRE_THINK_CKPT",
+        _ => return None,
+    };
+    (!think_ids_match_engine(tokenizer))
+        .then(|| format!("{start} cannot speed up chats here: <think> and </think> are not {THINK_TOKEN_IDS:?} in this tokenizer"))
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let cli = match parse_cli_args(&args) {
@@ -8967,9 +8979,8 @@ fn main() {
         eprintln!("ds41-serve: tokenizer EOS special token ID does not match engine EOS token ID ({EOS_TOKEN_ID})");
         std::process::exit(1);
     }
-    // DS41_PRE_THINK_CKPT looks for fixed ids. With others it stores nothing, which changes no answer.
-    if std::env::var("DS41_PRE_THINK_CKPT").is_ok_and(|v| v == "1") && !think_ids_match_engine(&tokenizer) {
-        eprintln!("ds41-serve: WARNING: DS41_PRE_THINK_CKPT=1 has no effect: <think> and </think> are not {THINK_TOKEN_IDS:?} in this tokenizer");
+    if let Some(line) = pre_think_ckpt_line(std::env::var("DS41_PRE_THINK_CKPT").ok().as_deref(), &tokenizer) {
+        eprintln!("ds41-serve: {line}");
     }
     // The engine alone decides whether it drafts from text, so its default is the only one.
     let asked_for = std::env::var("DS41_EDIT_COPY").is_ok_and(|v| !matches!(v.trim(), "" | "0"));
@@ -18075,6 +18086,11 @@ sys.stdout.buffer.write(out.tobytes())
             std::fs::write(&path, json).unwrap();
             let tok = tokenizer1214::BpeTokenizer1214::from_hf_json(&path).unwrap();
             assert_eq!(think_ids_match_engine(&tok), want, "</think> = {end}");
+            // Other ids: a warning for "1", a plain line for the default, nothing if it is switched off.
+            for (set, warns) in [(Some("1"), Some(true)), (None, Some(false)), (Some(""), Some(false)), (Some("0"), None), (Some("2"), None)] {
+                let line = pre_think_ckpt_line(set, &tok);
+                assert_eq!(line.as_ref().map(|l| l.starts_with("WARNING")), if want { None } else { warns }, "{set:?}, </think> = {end}");
+            }
         }
         let _ = std::fs::remove_file(&path);
     }

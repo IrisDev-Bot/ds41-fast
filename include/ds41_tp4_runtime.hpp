@@ -5175,7 +5175,7 @@ private:
     __nv_bfloat16* d_batch_taps_         = nullptr; // [dspark_max_tap_rows_, dspark_num_taps_, 5120]
     __nv_bfloat16* d_slot_last_hidden_   = nullptr; // [max_slots, 5120]
     __nv_bfloat16* d_batch_last_hidden_  = nullptr; // [dspark_max_tap_rows_, 5120]
-    // DS41_PRE_THINK_CKPT=1 (default off): per-slot raw FP32 carry staging for row (P - 2)
+    // DS41_PRE_THINK_CKPT=1: per-slot raw FP32 carry staging for row (P - 2)
     // across L2/L8/L14 (768 KiB for 64 slots) + 16 KiB 4-rank SP AllGather staging buffer.
     bool                 pre_think_ckpt_enabled_  = false;
     float*               d_pre_think_carry_ckv_   = nullptr; // [max_slots, 3, 512]

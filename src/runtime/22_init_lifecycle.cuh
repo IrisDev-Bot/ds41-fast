@@ -711,7 +711,7 @@ bool Ds41Tp4Runtime::init(
         return false;
     }
     pre_think_ckpt_enabled_ = ds41::pre_think_ckpt::effective_enabled(
-        ds41::pre_think_ckpt::enabled_from_env(), ds41::pre_think_ckpt::requirements_in_env());
+        ds41::pre_think_ckpt::enabled_from_env(weights_->world_size()), ds41::pre_think_ckpt::requirements_in_env());
     if (pre_think_ckpt_enabled_) {
         const size_t pt_carry_bytes =
             static_cast<size_t>(cfg_.max_slots) * ds41::pre_think_ckpt::kCarryFloats * sizeof(float);

@@ -1302,10 +1302,15 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                                  static_cast<unsigned long long>(st.capacity() >> 20));
                 }
                 // Most follow-ups of a chat are short continuations: without them the capture would cost and not pay.
-                if (!eng->prefix_micro_cont_enabled && ds41::pre_think_ckpt::enabled_from_env()) {
-                    std::fprintf(stderr,
-                        "[ds41_engine] rank=%u WARNING: DS41_PRE_THINK_CKPT=1 is ignored: it needs DS41_PREFIX_MICRO_CONT=1 "
-                        "and what that needs\n", cfg->rank);
+                // A warning only if somebody asked for it, else one plain line.
+                if (!eng->prefix_micro_cont_enabled && ds41::pre_think_ckpt::enabled_from_env(static_cast<int>(cfg->world_size))) {
+                    if (const char* set = std::getenv("DS41_PRE_THINK_CKPT"); set && set[0]) {
+                        std::fprintf(stderr,
+                            "[ds41_engine] rank=%u WARNING: DS41_PRE_THINK_CKPT=1 is ignored: it needs DS41_PREFIX_MICRO_CONT=1 "
+                            "and what that needs\n", cfg->rank);
+                    } else if (cfg->rank == 0) {
+                        std::fprintf(stderr, "[ds41_engine] rank=0 DS41_PRE_THINK_CKPT: off, because DS41_PREFIX_MICRO_CONT is off\n");
+                    }
                     eng->tp4_runtime.set_pre_think_ckpt_enabled(false);
                 }
                 eng->pre_think_ckpt_enabled = eng->tp4_runtime.pre_think_ckpt_enabled();
