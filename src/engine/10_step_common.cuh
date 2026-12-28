@@ -3033,9 +3033,10 @@ inline bool kv_vmm_shrink_tick_locked(ds41_engine_t* engine, bool force_now = fa
     return kv_vmm_apply_sync_locked(engine, cmd, slabs);
 }
 
-// Rank 0, after an image was refused for lack of RAM: on an idle server parked prompts must not keep out the vision
-// weights. kEnough: the same request can be tried again.
-inline ds41::kv_vmm::MakeRoom make_room_for_vision_locked(ds41_engine_t* engine, uint64_t need_avail_mib) {
+// Rank 0, after an image was refused for lack of RAM: on an idle server parked prompts must not keep out images, nor on
+// one and two ranks the vision weights. Every rank drops the same prompts and unmaps the same slabs, and confirms it.
+// kEnough: the same request can be tried again. `keep_slot` stays parked (-1: none).
+inline ds41::kv_vmm::MakeRoom make_room_for_vision_locked(ds41_engine_t* engine, uint64_t need_avail_mib, int32_t keep_slot) {
     using ds41::kv_vmm::MakeRoom;
     if (!engine->kv_vmm_enabled || engine->cfg.rank != 0 || !engine->use_tp4_runtime ||
         !engine->tp4_runtime.is_initialized() || !engine->reqs.empty() || engine->slice.active()) {
@@ -3058,7 +3059,7 @@ inline ds41::kv_vmm::MakeRoom make_room_for_vision_locked(ds41_engine_t* engine,
         },
         [&] { return kv_vmm_shrink_tick_locked(engine, /*force_now=*/true, need_avail_mib + spare_mib); },
         [&]() -> int {
-            const int32_t victim = engine->parked_mgr.select_lru_evict_slot(-1);
+            const int32_t victim = engine->parked_mgr.select_lru_evict_slot(keep_slot);
             if (victim < 0) return 0;
             if (!evict_parked_slot_lockstep_locked(engine, victim)) return -1;
             ++dropped;

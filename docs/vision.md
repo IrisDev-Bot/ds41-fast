@@ -158,7 +158,7 @@ Images must be inline base64 PNG, JPEG or WebP. Remote and file URLs are rejecte
 }
 ```
 
-WebP may be lossy or lossless, with or without alpha. Of an animated file the model sees the first frame. The limits are the same for all formats: 18&nbsp;MiB per file, 16,384 pixels per side, 32&nbsp;million pixels, 128 images per request. The content of the file decides how it is read, not the media type in the request.
+WebP may be lossy or lossless, with or without alpha. Of an animated file the model sees the first frame. The limits are the same for all formats: 18&nbsp;MiB per file, 16,384 pixels per side, 32&nbsp;million pixels, 1,024 images per request. The content of the file decides how it is read, not the media type in the request.
 
 Resizing uses a pure-Rust version of PIL's separable antialiased bicubic algorithm, equivalent to `PIL.ImageOps.pad(..., method=Image.Resampling.BICUBIC, color=(127, 127, 127))`. Output stays within 1 LSB of PIL (`91.69 dB` PSNR).
 
@@ -189,29 +189,32 @@ To check, send four batches of eight images twice in the same order. Change the 
 
 | Limit | Value | Enforced by |
 | :--- | ---: | :--- |
-| Images per request | `128` | Frontend + engine |
+| Images per request, old ones included | `1,024` | Frontend + engine |
+| New images per request | `128` | Frontend + engine |
 | Image file | `18 MiB` | Frontend |
 | Input image size | `32 MP`, max side `16,384` | Frontend (`192 MiB` decoder budget) |
 | Tokens per image span | `1,024` | Grid planner + engine |
-| Image tokens per request | `26,214` | Frontend + engine |
+| Tokens of its new images | `26,214` | Frontend + engine |
 | HTTP request | `32 MiB`, about 24 MiB of image files ([can be raised](#raise-the-two-limits)) | Frontend |
 | ViT grid side | `3,072` (max `16,384` patches) | Frontend + engine |
 | Concurrent image decodes | `2` | Frontend, held through decode and resize |
 | Outstanding vision buffers | `256 MiB` total | Frontend + engine |
-| Free RAM needed to admit an image | `min_free_ram_mib + 4 × slab + 64 MiB` | Checked before encoding |
+| Free RAM needed to admit an image | `min_free_ram_mib + 4 × slab + 64 MiB` | Checked before encoding. If nothing is running, the server first drops stored conversations to make room |
 
-The limits per request count every image of the conversation, old ones too. Each request has its own, so several agents do not share them.
+**A conversation may hold many more images than one request can bring.** Old images in the [prefix cache](#prefix-reuse-and-feature-cache) need no work and do not count as new. So an agent can go on adding pictures until the context is full, there are 1,024 of them, or the HTTP request is too large: a client sends all old files again each time.
 
-New images also need memory for their pixels: 256 MiB for all requests together ([can be raised](#raise-the-two-limits)). So fewer new images fit at one moment than a conversation may hold:
+New images also need memory for their pixels, 256 MiB for all requests together ([can be raised](#raise-the-two-limits)). That is the smaller limit:
 
-| Image size | Tokens | Images per request | New images at one moment |
+| Image size | Tokens | New images per request | At one moment |
 | :--- | ---: | ---: | ---: |
 | 544×544 | 184 | 128 | 75 |
 | 800×600 | 317 | 82 | 45 |
 | 1024×1024 | 652 | 40 | 20 |
 | 1920×1080, 4K | 968 | 27 | 13 |
 
-If one request needs more, the answer is a `400` with the numbers: send the images over several turns. If other requests hold the memory, the answer is a `503`, or a `529` on `/v1/messages`: try again.
+If one request needs more, the answer is a `400` that says so: send the images over several turns. If other requests hold the memory, or another request with the same conversation is not finished yet, the answer is a `503`, or a `529` on `/v1/messages`, with `Retry-After`: try again.
+
+**After a restart of the server all images of a conversation are new.** The same is true if it was dropped from the prefix cache, or if something before the images changed, such as the system prompt. In rare cases a request that fails while it takes over a cached conversation drops it, too, for example when free RAM runs out at that moment: the next request then reads everything again. The feature cache can still hold some of them. A conversation with more than the table says then gets the `400` until you remove old images or start a new one. The server never leaves an image out or makes it smaller by itself, because that would change the answers.
 
 While a request waits, the server also keeps the files of its images that it has seen before. `/v1/responses` keeps the new input as well if it is going to store the response, and the tools and instructions that its answer repeats; up to 256 KiB of each is not counted. A conversation that is deleted or evicted while a request continues it also counts, until that request ends.
 
@@ -222,8 +225,6 @@ New images are decoded two at a time. A request that waits for this keeps its ow
 These requests have a limit of their own: 256 MiB together, and up to 2 GiB if enough RAM is free. That is 12 to about 100 requests with an image of 15 MiB each. Above that the answer is the `503` or `529`, too. Requests that are still arriving do not count yet, up to 32&nbsp;MiB each (larger ones do, see below): if many clients send large images at the same moment, limit them in front of the server.
 
 With `DS41_VISION_ASYNC=1` the images are encoded one after another and give their memory back. So one request can bring more new images than the last column.
-
-An old image needs this memory again only if it is neither in the prefix cache nor in the feature cache. That is so after a restart of the server. On one Spark it can also happen later, because little RAM is left for the feature cache. Without `DS41_VISION_ASYNC=1`, a conversation with more images than the last column then gets the `400` until you remove some of them.
 
 ### Raise the two limits
 
@@ -241,10 +242,11 @@ DS41_ENV=(DS41_VISION_HOST_MIB=512 DS41_HTTP_BODY_MIB=64)
 
 - A value outside the range stops the start and names the setting.
 - What goes above the defaults needs free RAM above `DS41_MIN_FREE_MIB`. After loading the model the server checks for it, counting a larger request twice and leaving 568&nbsp;MiB for the two pictures that can be decoded at the same time. If there is too little, or the free RAM is unknown, the defaults stay and the log says so; `ds41-serve limits:` shows what is used. On one Spark the experts fill the RAM, so expect that there.
+- The free RAM is checked again for each request. If stored conversations have filled it meanwhile, the limit for the pixels falls back to as little as 256&nbsp;MiB, and a request that needs more gets the `503` until RAM is free again: send fewer new images at once.
 - One request above 32&nbsp;MiB is read and prepared at a time. The next one gets a `503` with `Retry-After`, also when RAM got short later. So one slow upload can keep the others out for up to 30&nbsp;seconds.
 - **The room above 32&nbsp;MiB is for pictures.** A larger request may hold 32&nbsp;MiB of text and 500,000 JSON values, the ones in the `arguments` of its tool calls included; with more it gets a `400`. So reading one takes about 520&nbsp;MiB at most (measured with 128&nbsp;MiB of text, numbers, nested lists, tool calls and pictures). Without that limit 128&nbsp;MiB of tiny lists would take 8&nbsp;GiB. Requests up to 32&nbsp;MiB are read as before.
 - A client that is still sending when it gets a `413` or `503` usually sees the answer, but not always: the server reads on for 5&nbsp;seconds, for up to 8 such clients at once.
-- The other limits stay: 128 images and 26,214 image tokens per request. All limits are the same for PNG, JPEG and WebP.
+- The other limits stay: 1,024 images, 128 of them new, with 26,214 tokens. All limits are the same for PNG, JPEG and WebP.
 
 Requests with images are parked in the prefix cache together with their image spans, and no prefix is reused at or after an image that differs ([details](#prefix-reuse-and-feature-cache)). `DS41_PREFIX_XMODAL=0` keeps them out of the cache.
 
