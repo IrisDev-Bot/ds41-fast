@@ -774,7 +774,7 @@ impl Envelope {
             self.reasoning_effort,
             list(&self.ignored),
             list(&self.advisory),
-            Budget::json(&self.budget),
+            usage.map_or_else(|| Budget::json(&self.budget, 0, false), |u| Budget::json(&self.budget, u.reasoning, u.thinking_closed)),
         )
     }
 }
@@ -804,6 +804,7 @@ struct Usage {
     cached: usize,
     output: usize,
     reasoning: usize,
+    thinking_closed: bool,
 }
 
 impl Usage {
@@ -1252,6 +1253,7 @@ fn generate(
             parser.push(&text, false, &crate::format_non_string_param_json, &mut events);
             if was_thinking {
                 usage.reasoning += usage.output - before;
+                usage.thinking_closed = !parser.in_thinking();
             }
             for event in events.drain(..) {
                 out.apply(event);
@@ -1312,7 +1314,7 @@ fn create<B: EngineBackend>(
     writer: &mut impl Write,
     disconnected: &dyn Fn() -> bool,
 ) -> Result<(), String> {
-    let budget = Budget::from_request(&root, tokenizer, backend.grammar_enabled())
+    let budget = Budget::from_request(&root, tokenizer)
         .map_err(|e| invalid(crate::think_budget::FIELD, &e))?;
     let p = prepare(root, store, tokenizer, backend.vision_enabled(), backend.token_filters(), backend.max_model_len(), disconnected)?;
     let Prepared { mut request, params, mut history, prompt, images, kept, kept_fields } = p;
@@ -1345,7 +1347,8 @@ fn create<B: EngineBackend>(
         }
         None => None,
     };
-    let grammar = Constraint::new(schema, &budget, params.thinking_mode != 0);
+    let grammar = Constraint::new(schema, &budget, &params, backend.grammar_enabled())
+        .map_err(|e| unsupported(crate::think_budget::FIELD, e))?;
     let mut envelope = Envelope::new(&request, &params, budget)?;
     let mut out = Output::new(&request)?;
     let mut usage = Usage { input: prompt.len(), ..Usage::default() };

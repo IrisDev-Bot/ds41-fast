@@ -2,6 +2,7 @@
 """Checks thinking_token_budget on a running server: python3 tests/live_think_budget.py http://127.0.0.1:8199 [chats at once]
 
 The thinking up to the budget must be the same text as without one, alone and with several chats at once, at temperature 0 and 1.
+Temperature 1 needs the default DS41_SPEC_VERIFY_MODE=gumbel.
 Then a tool call behind the budget, and the speed of one chat with a budget it does not reach. Run it on an idle server.
 """
 import json
@@ -17,6 +18,7 @@ PROMPTS = [
     "Write a short story about a lighthouse keeper who finds a letter. Plan it carefully first.",
     "Prove that there are infinitely many primes of the form 4k+3.",
     "Implement an LRU cache with expiry times in Python. Think about every edge case first.",
+    "Think in emojis and rare Chinese characters only, at least 300 of them, then name the ten best. Do not explain anything.",
 ]
 TOOLS = [{"type": "function", "function": {"name": "write_file", "description": "Write a file", "parameters": {
     "type": "object", "properties": {"path": {"type": "string"}, "text": {"type": "string"}}, "required": ["path", "text"]}}}]
@@ -52,8 +54,9 @@ def same_until_budget(job):
     if used <= budget:  # the model ended the thinking itself
         return cut == free and choice.get("thinking_budget_reached") is False, name + " (not reached)"
     text = cut.get("reasoning_content") or ""
-    prefix = (free.get("reasoning_content") or "").startswith(text.rstrip("\ufffd"))
-    return prefix and n == budget + 1 and choice.get("thinking_budget_reached") is True and bool(cut["content"]), name
+    prefix = (free.get("reasoning_content") or "").startswith(text) and bool(text) == (budget > 0)
+    # `</think>` counts, too, and up to three tokens finish a character.
+    return prefix and budget < n <= budget + 4 and choice.get("thinking_budget_reached") is True and bool(cut["content"]), name
 
 
 def rate(budget):
@@ -71,7 +74,7 @@ def rate(budget):
     return (tokens - 1) / max(last - first, 1e-9)
 
 
-jobs = [(p, t, b) for b in (0, 1, 37, 256) for t in (0, 1) for p in PROMPTS]
+jobs = [(p, t, b) for b in (0, 1, 37, 38, 39, 40, 256) for t in (0, 1) for p in PROMPTS]
 for at_once in sorted({1, CHATS}):
     print(f"-- {at_once} at once")
     with ThreadPoolExecutor(at_once) as pool:

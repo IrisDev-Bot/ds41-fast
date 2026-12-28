@@ -4624,6 +4624,7 @@ struct GenerationResult {
     completion_tokens: usize,
     /// Part of `completion_tokens`, see `ReasoningTokens`.
     reasoning_tokens: usize,
+    thinking_closed: bool,
     finish_reason_code: u8,
     prefix: Option<ffi::Ds41PrefixInfo>,
 }
@@ -4656,13 +4657,15 @@ fn accumulate_step_tokens(
 struct ReasoningTokens {
     count: usize,
     open: bool,
+    /// `</think>` has come.
+    closed: bool,
     think_end: Option<i32>,
 }
 
 impl ReasoningTokens {
     fn new(tokenizer: Option<&tokenizer1214::BpeTokenizer1214>, thinking_on: bool) -> Self {
         let think_end = tokenizer.and_then(|t| t.special_token_id(encoding1214::THINK_END));
-        Self { count: 0, open: thinking_on, think_end }
+        Self { count: 0, open: thinking_on, closed: false, think_end }
     }
 
     /// Takes the same step batches as `accumulate_step_tokens` and skips the same records. Stop
@@ -4674,7 +4677,8 @@ impl ReasoningTokens {
                 return;
             }
             self.count += 1;
-            self.open = t.is_finished == 0 && Some(t.token_id) != self.think_end;
+            self.closed = Some(t.token_id) == self.think_end;
+            self.open = t.is_finished == 0 && !self.closed;
         }
     }
 }
@@ -4961,6 +4965,7 @@ fn run_stream_to_completion_with_stops_and_pending(
                         tokens: rendered_tokens,
                         completion_tokens,
                         reasoning_tokens: reasoning.count,
+                        thinking_closed: reasoning.closed,
                         finish_reason_code: 1,
                         prefix,
                     },
@@ -4973,6 +4978,7 @@ fn run_stream_to_completion_with_stops_and_pending(
                         tokens: rendered_tokens,
                         completion_tokens,
                         reasoning_tokens: reasoning.count,
+                        thinking_closed: reasoning.closed,
                         finish_reason_code,
                         prefix,
                     },
@@ -4987,6 +4993,7 @@ fn run_stream_to_completion_with_stops_and_pending(
                     tokens: rendered_tokens,
                     completion_tokens,
                     reasoning_tokens: reasoning.count,
+                    thinking_closed: reasoning.closed,
                     finish_reason_code,
                     prefix,
                 },
@@ -5781,7 +5788,7 @@ fn handle_parsed_chat<B: EngineBackend>(
         Err(resp) => return resp,
     };
     opts.flags = resolved_model.glp_flag;
-    let budget = match think_budget::Budget::from_request(&root, tokenizer, backend.grammar_enabled()) {
+    let budget = match think_budget::Budget::from_request(&root, tokenizer) {
         Ok(b) => b,
         Err(err) => return sampling_error(think_budget::FIELD, &err, "invalid_value"),
     };
@@ -5796,8 +5803,12 @@ fn handle_parsed_chat<B: EngineBackend>(
         params.thinking_mode,
         backend.grammar_enabled(),
         "response_format",
-    ) {
-        Ok(schema) => think_budget::Constraint::new(schema, &budget, params.thinking_mode != 0),
+    )
+    .and_then(|schema| {
+        think_budget::Constraint::new(schema, &budget, &params, backend.grammar_enabled())
+            .map_err(|err| sampling_error(think_budget::FIELD, err, "unsupported_parameter"))
+    }) {
+        Ok(g) => g,
         Err(response) => return response,
     };
 
@@ -5887,7 +5898,7 @@ fn handle_parsed_chat<B: EngineBackend>(
         gen.finish_reason_code,
         &parsed,
         matched_stop.as_deref(),
-        &think_budget::Budget::json(&budget),
+        &think_budget::Budget::json(&budget, gen.reasoning_tokens, gen.thinking_closed),
     )
 }
 
@@ -6000,7 +6011,7 @@ fn handle_parsed_anthropic_messages<B: EngineBackend>(
         Err(resp) => return resp,
     };
     submit_opts.flags = resolved_model.glp_flag;
-    let budget = match think_budget::Budget::from_request(&root, tokenizer, backend.grammar_enabled()) {
+    let budget = match think_budget::Budget::from_request(&root, tokenizer) {
         Ok(b) => b,
         Err(err) => return anthropic_invalid_error(&format!("{}: {err}", think_budget::FIELD)),
     };
@@ -6046,13 +6057,18 @@ fn handle_parsed_anthropic_messages<B: EngineBackend>(
     if (params.max_tokens as usize) > remaining {
         params.max_tokens = remaining.min(MAX_TOKENS_CAP as usize) as i32;
     }
+    params.thinking_mode = u8::from(thinking_on);
+    let limit = match think_budget::Constraint::new(None, &budget, &params, backend.grammar_enabled()) {
+        Ok(l) => l,
+        Err(err) => return anthropic_invalid_error(&format!("{}: {err}", think_budget::FIELD)),
+    };
     let submit_res = backend
         .submit_request_full_cancellable(
             &params,
             prompt_ids,
             images,
             submit_opts,
-            think_budget::Constraint::new(None, &budget, thinking_on),
+            limit,
             generation_timeout(stream),
             disconnected,
         );
@@ -6097,7 +6113,7 @@ fn handle_parsed_anthropic_messages<B: EngineBackend>(
         gen.finish_reason_code,
         &parsed,
         matched_stop.as_deref(),
-        &think_budget::Budget::json(&budget),
+        &think_budget::Budget::json(&budget, gen.reasoning_tokens, gen.thinking_closed),
     )
 }
 
@@ -6435,7 +6451,7 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
         }
     };
     opts.flags = resolved_model.glp_flag;
-    let budget = match think_budget::Budget::from_request(&root, tokenizer, backend.grammar_enabled()) {
+    let budget = match think_budget::Budget::from_request(&root, tokenizer) {
         Ok(b) => b,
         Err(err) => {
             let _ = tcp.write_all(sampling_error(think_budget::FIELD, &err, "invalid_value").as_bytes());
@@ -6457,8 +6473,12 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
         params.thinking_mode,
         backend.grammar_enabled(),
         "response_format",
-    ) {
-        Ok(schema) => think_budget::Constraint::new(schema, &budget, params.thinking_mode != 0),
+    )
+    .and_then(|schema| {
+        think_budget::Constraint::new(schema, &budget, &params, backend.grammar_enabled())
+            .map_err(|err| sampling_error(think_budget::FIELD, err, "unsupported_parameter"))
+    }) {
+        Ok(g) => g,
         Err(response) => {
             let _ = tcp.write_all(response.as_bytes());
             return;
@@ -6721,7 +6741,7 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
     let tail = chat_stream_end(
         &format!("\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_esc}\""),
         finish_reason,
-        &think_budget::Budget::json(&budget),
+        &think_budget::Budget::json(&budget, reasoning.count, reasoning.closed),
         include_usage.then(|| openai_usage_json(prompt_len, completion_tokens, cached_tokens, Some(reasoning.count))),
     );
     let _ = write_sse_frame(tcp, &tail);
@@ -6792,7 +6812,7 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
         }
     };
     submit_opts.flags = resolved_model.glp_flag;
-    let budget = match think_budget::Budget::from_request(&root, tokenizer, backend.grammar_enabled()) {
+    let budget = match think_budget::Budget::from_request(&root, tokenizer) {
         Ok(b) => b,
         Err(err) => {
             let _ = tcp.write_all(anthropic_invalid_error(&format!("{}: {err}", think_budget::FIELD)).as_bytes());
@@ -6859,6 +6879,14 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
     if (params.max_tokens as usize) > remaining {
         params.max_tokens = remaining.min(MAX_TOKENS_CAP as usize) as i32;
     }
+    params.thinking_mode = u8::from(thinking_on);
+    let limit = match think_budget::Constraint::new(None, &budget, &params, backend.grammar_enabled()) {
+        Ok(l) => l,
+        Err(err) => {
+            let _ = tcp.write_all(anthropic_invalid_error(&format!("{}: {err}", think_budget::FIELD)).as_bytes());
+            return;
+        }
+    };
 
     let submitted = trace_start.map(|_| Instant::now());
     let mut first_step = None;
@@ -6868,7 +6896,7 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
             prompt_ids,
             images,
             submit_opts,
-            think_budget::Constraint::new(None, &budget, thinking_on),
+            limit,
             generation_timeout(true),
             disconnected,
         );
@@ -6905,6 +6933,7 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
     let mut sse_state = dsml_parser::StreamingDsmlSseState::new(thinking_on, tools_enabled);
     let mut events: Vec<dsml_parser::StreamEvent> = Vec::with_capacity(8);
     let mut completion_tokens: usize = 0;
+    let mut reasoning = ReasoningTokens::new(Some(tokenizer), thinking_on);
     let mut progress_steps: usize = 0;
     let mut open_block = AnthropicOpenBlock::None;
     let mut next_block_idx: usize = 0;
@@ -6952,6 +6981,7 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
             first_step = Some(Instant::now());
         }
         progress_steps += 1;
+        reasoning.push(&toks);
         let (done_opt, stop_hit) = decode_step_with_stop_filter(
             &toks,
             tokenizer,
@@ -7168,7 +7198,7 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
     } else {
         ("max_tokens", String::new())
     };
-    let budget = think_budget::Budget::json(&budget);
+    let budget = think_budget::Budget::json(&budget, reasoning.count, reasoning.closed);
     let tail = format!(
         "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{stop_reason}\"{stop_seq_field}{budget}}},\"usage\":{{{input_usage},\"output_tokens\":{completion_tokens}}}}}\n\n\
          event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
@@ -12582,7 +12612,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         (engine, driver)
     }
 
-    fn short_req(request_id: u64, max_tokens: i32) -> ffi::Ds41ReqParams {
+    pub fn short_req(request_id: u64, max_tokens: i32) -> ffi::Ds41ReqParams {
         ffi::Ds41ReqParams {
             request_id, seed: 1, temperature: 0.0, top_p: 1.0, top_k: 0, max_tokens,
             reasoning_effort: 0, thinking_mode: 0,
@@ -17884,6 +17914,9 @@ sys.stdout.buffer.write(out.tobytes())
                     assert_eq!(thinking, free[..budget], "{api} {stream} {budget}: {raw}");
                     assert_eq!(answer, free[budget + 1..], "{api} {stream} {budget}: one token is </think>, the rest is the answer");
                     assert_eq!(flag(&raw), Some(true), "{raw}");
+                    // Nothing has arrived when a stream of /v1/responses starts.
+                    let start = raw.split("event: response.in_progress").next().unwrap();
+                    assert!(api != "responses" || !stream || flag(start) == Some(false), "{raw}");
                 }
                 for extra in [r#","thinking_token_budget":40"#, r#","thinking_token_budget":4000000000"#] {
                     let (thinking, answer, raw) = ask(extra);
@@ -17915,6 +17948,38 @@ sys.stdout.buffer.write(out.tobytes())
         serve_parsed_openai_completions_live(&driver, default_fallback_tokenizer(), body, &mut out, &|| false);
         assert!(out.starts_with(b"HTTP/1.1 400 "));
         assert_eq!(engine.metrics().active_slots, 0);
+    }
+
+    /// The mock drafts what it would draw without a budget, so every draft up to the budget is right and the next one is wrong.
+    #[test]
+    fn thinking_token_budget_cuts_drafts_that_go_on() {
+        let engine = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 4).unwrap());
+        let driver = EngineDriver::new(Arc::clone(&engine));
+        for sampling in ["", r#","temperature":1,"seed":7"#] {
+            engine.mock_drafts(0);
+            let (free, ..) = think_and_answer(&driver, "chat", true, sampling);
+            assert_eq!(free.chars().count(), 40, "a character for each token: {free:?}");
+            let mut more = 0;
+            for drafts in [1, 3, 7] {
+                engine.mock_drafts(drafts);
+                for api in ["chat", "messages", "responses"] {
+                    if api == "chat" || sampling.is_empty() {
+                        assert_eq!(think_and_answer(&driver, api, true, sampling).0, free, "{api} {drafts}");
+                    }
+                }
+                for budget in 0..39 {
+                    let (thinking, answer, raw) =
+                        think_and_answer(&driver, "chat", true, &format!(r#"{sampling},"thinking_token_budget":{budget}"#));
+                    let used = thinking.chars().count();
+                    more += used - budget;
+                    // At temperature 1 some tokens are the first byte of a character that never comes.
+                    assert!((budget..budget + 4).contains(&used) && free.starts_with(&thinking), "{drafts} {budget}: {raw}");
+                    assert!(answer.chars().eq(free.chars().skip(used + 1)), "{drafts} {budget}: {raw}");
+                    assert!(raw.contains("\"thinking_budget_reached\":true"), "{raw}");
+                }
+            }
+            assert_eq!(more > 0, !sampling.is_empty(), "{more} {free:?}");
+        }
     }
 
     #[test]

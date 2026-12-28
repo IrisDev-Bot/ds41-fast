@@ -277,6 +277,7 @@ pub struct BpeTokenizer1214 {
     byte_to_char: [char; 256],
     char_to_byte: HashMap<char, u8>,
     grammar_vocab: OnceLock<Arc<crate::json_schema::VocabTrie>>,
+    char_parts: OnceLock<Arc<HashMap<i32, Vec<u8>>>>,
 }
 
 fn is_cjk_or_kana(c: char) -> bool {
@@ -856,6 +857,7 @@ impl BpeTokenizer1214 {
             byte_to_char,
             char_to_byte,
             grammar_vocab: OnceLock::new(),
+            char_parts: OnceLock::new(),
         }
     }
 
@@ -1651,6 +1653,14 @@ impl BpeTokenizer1214 {
     /// Lazily build and cache the byte-level vocabulary trie for constrained JSON-schema decoding.
     /// Excludes all special tokens (BOS/EOS/DSML/think/image/grounding) from regular byte matches
     /// and passes the EOS token ID separately so documents terminate cleanly.
+    /// The bytes of the tokens that begin or end inside a character.
+    pub fn char_parts(&self) -> Arc<HashMap<i32, Vec<u8>>> {
+        Arc::clone(self.char_parts.get_or_init(|| {
+            let tokens = self.id_to_tok.iter().filter(|(id, tok)| self.special_vocab.get(*tok) != Some(*id));
+            Arc::new(tokens.map(|(&id, tok)| (id, self.bytes_of(tok))).filter(|(_, b)| std::str::from_utf8(b).is_err()).collect())
+        }))
+    }
+
     pub fn grammar_vocab(&self) -> Arc<crate::json_schema::VocabTrie> {
         Arc::clone(self.grammar_vocab.get_or_init(|| {
             let mut entries: Vec<(u32, Vec<u8>)> = Vec::with_capacity(self.vocab.len());

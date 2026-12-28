@@ -71,6 +71,7 @@ struct ds41_engine_t {
     std::mutex mu;
     uint32_t steps = UINT32_MAX; // ds41_mock_steps
     uint32_t scorings = 0; // ds41_mock_scorings
+    uint32_t drafts = 0;   // ds41_mock_drafts
     std::unordered_map<uint64_t, MockReq> reqs;
     ds41_metrics_t metrics{};
     // Mock prefix cache: per-namespace recent prompts stand in for parked slots (LCP reuse).
@@ -173,6 +174,14 @@ ds41_status_t ds41_mock_steps(ds41_engine_t* engine, uint32_t steps) {
     if (!engine) return DS41_ERR_INVALID_ARG;
     std::lock_guard<std::mutex> lk(engine->mu);
     engine->steps = steps;
+    return DS41_OK;
+}
+
+// Nor this: from now on every request drafts `drafts` tokens in each step. They are what it would draw without a grammar.
+ds41_status_t ds41_mock_drafts(ds41_engine_t* engine, uint32_t drafts) {
+    if (!engine) return DS41_ERR_INVALID_ARG;
+    std::lock_guard<std::mutex> lk(engine->mu);
+    engine->drafts = drafts;
     return DS41_OK;
 }
 
@@ -804,9 +813,20 @@ ds41_status_t ds41_engine_step_early(
     static constexpr int32_t kMockThinkEndId = 128799; // builtin_fallback </think>
     float logits[kMockVocab];
     const uint32_t g_words = ds41::grammar::vocab_words(ds41::kVocabSize);
-    std::vector<uint32_t> g_mask(g_words);
+    const size_t draft_rows = engine->drafts;
+    std::vector<uint32_t> g_masks(g_words * (draft_rows + 1u));
+    std::vector<uint8_t>  g_active(draft_rows + 1u);
+    std::vector<int32_t>  drafts(draft_rows);
     std::vector<ds41::RankedToken> g_tokens;
-    for (const auto& al : allocs) {
+    const auto draw_plain = [&](const MockReq& r, uint64_t pos) {
+        const int glp_shift = r.glp_active ? 17 : 0;
+        for (int i = 0; i < kMockVocab; ++i) {
+            logits[i] = -2.0f + ((i == (((static_cast<int>(pos) + glp_shift) % 90) + 32)) ? 6.0f : 0.0f);
+        }
+        ds41::SampleParams sp{r.params.seed, r.params.temperature, r.filter.top_p, r.filter.top_k, r.filter.min_p};
+        return ds41::sample_token_exact(logits, kMockVocab, pos, sp);
+    };
+    for (const auto& al : allocs) for (size_t row = 0; row <= draft_rows; ++row) {
         if (*out_count >= max_out_tokens) break;
         auto& r = engine->reqs.at(al.request_id);
         r.stepped = true;
@@ -816,14 +836,15 @@ ds41_status_t ds41_engine_step_early(
         bool grammar_complete = false;
         bool grammar_fault = false;
 
-        uint8_t row_active = 0u;
-        if (r.grammar.active() && !r.grammar.build_verify_masks(nullptr, 0u, g_words, g_mask.data(), &row_active)) {
-            row_active    = 1u;
-            grammar_fault = true;
+        if (row == 0u) {
+            for (size_t j = 0; j < draft_rows; ++j) drafts[j] = draw_plain(r, pos + j);
+            std::fill(g_active.begin(), g_active.end(), uint8_t{0});
+            grammar_fault = r.grammar.active() &&
+                !r.grammar.build_verify_masks(drafts.data(), draft_rows, g_words, g_masks.data(), g_active.data());
         }
-        if (row_active != 0u) { // a row without a mask is drawn like without a grammar
+        if (grammar_fault || g_active[row] != 0u) { // a row without a mask is drawn like without a grammar
             if (!grammar_fault) {
-                const uint32_t* mask_row = g_mask.data();
+                const uint32_t* mask_row = g_masks.data() + row * g_words;
                 const auto allowed_id = [&](int32_t id) -> bool { return ds41::grammar::bit_allowed(mask_row, g_words, id); };
                 const auto& filter = r.filter;
                 // Unarmed reasoning mode (when </think> is allowed): only emit preferred mock
@@ -877,12 +898,7 @@ ds41_status_t ds41_engine_step_early(
                 }
             }
         } else {
-            const int glp_shift = r.glp_active ? 17 : 0;
-            for (int i = 0; i < kMockVocab; ++i) {
-                logits[i] = -2.0f + ((i == (((static_cast<int>(pos) + glp_shift) % 90) + 32)) ? 6.0f : 0.0f);
-            }
-            ds41::SampleParams sp{r.params.seed, r.params.temperature, r.filter.top_p, r.filter.top_k, r.filter.min_p};
-            tok = ds41::sample_token_exact(logits, kMockVocab, pos, sp);
+            tok = draw_plain(r, pos);
         }
         if (r.grammar.active() && !grammar_fault) {
             const int32_t g_rc = r.grammar.advance_committed(&tok, 1u);
@@ -896,7 +912,7 @@ ds41_status_t ds41_engine_step_early(
                 static_cast<uint8_t>(ds41::numeric_guard::Fault::kGrammar)
             };
             finished_ids.push_back(al.request_id);
-            continue;
+            break;
         }
 
         r.kv.append_token(tok, static_cast<uint64_t>(tok) * 11400714819323198485ULL);
@@ -915,6 +931,7 @@ ds41_status_t ds41_engine_step_early(
             out_tokens[(*out_count)++] = st;
         }
         if (done) finished_ids.push_back(al.request_id);
+        if (done || row >= draft_rows || tok != drafts[row]) break; // the rows behind a refused draft do not count
     }
 
     for (uint64_t id : finished_ids) engine->reqs.erase(id);
