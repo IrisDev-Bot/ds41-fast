@@ -4167,7 +4167,9 @@ private:
 
             if (cur_mode == PfJobMode::DraftIncremental) {
                 if (cur_draft_active) {
-                    run_incremental_draft_prefetch_layer(li, cur_draft_B, cur_draft_K, cur_draft_mb);
+                    ds41::engram_dpf::run_draft_prefetch(draft_pf_stop_, [&] {
+                        run_incremental_draft_prefetch_layer(li, cur_draft_B, cur_draft_K, cur_draft_mb);
+                    });
                     {
                         std::lock_guard<std::mutex> lk(pf_mu_);
                         // Preserve `pf_layer_active_[li]` if a zero-wait `Batch` handoff
