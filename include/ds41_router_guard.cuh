@@ -49,6 +49,7 @@ struct FaultSink {
     uint32_t current_fault_seq;
     uint32_t head_row;   // kernel row + 1 of the last report, 0 = none
     uint32_t router_row; // same
+    uint32_t ring_word;  // stands in for the ring's fault word when several nodes run without the GPU ring
 };
 
 #if defined(__CUDACC__)
@@ -78,7 +79,7 @@ DS41_RING_ROW_HD bool ring_row_accept(uint32_t (&w)[12], int row) {
 }
 
 #if defined(__CUDACC__)
-static __constant__ uint32_t* g_ring_fault = nullptr; // the word that check_fault reads, set once by the runtime; null = no ring
+static __constant__ uint32_t* g_ring_fault = nullptr; // the word that check_fault reads, set once by the runtime; null = one node
 
 // For a refused row. The first fault stays, so a row that is bad because the ring failed keeps the ring's reason.
 __device__ inline void report_ring_row() {
