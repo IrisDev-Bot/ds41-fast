@@ -382,6 +382,7 @@ public:
 
         doorbell->reset();
         Tp2NvmeProxyConfig pc{};
+        pc.count_named = true;
         pc.pin_cpu        = -1;
         pc.lookahead_max  = c.max_candidates;
         pc.lookahead_whole = c.whole;
