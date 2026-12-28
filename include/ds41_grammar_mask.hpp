@@ -34,9 +34,9 @@ inline constexpr int32_t kAdvanceDeadEnd  = -1;
 inline bool env_redraw_test() noexcept { const char* v = std::getenv("DS41_REDRAW_TEST"); return v && std::strcmp(v, "1") == 0; }
 inline constexpr TokenFilter kRedrawTestFilters[] = {{0.95f, 0, 0.0f}, {0.9f, 0, 0.0f}, {1.0f, 20, 0.0f}, {1.0f, 0, 0.05f}, {0.8f, 40, 0.01f}};
 
-// DS41_FILTER_SHORTLIST=1: rank 0 settles top_p, top_k and min_p from the eight best logits of a row where they are enough. The
-// tokens are the same, so the ranks need not agree on it.
-inline bool env_filter_short_list() noexcept { const char* v = std::getenv("DS41_FILTER_SHORTLIST"); return v && std::strcmp(v, "1") == 0; }
+// Rank 0 settles top_p, top_k and min_p from the eight best logits of a row where they are enough (DS41_FILTER_SHORTLIST=0: always
+// from the whole row). The tokens are the same, so the ranks need not agree on it.
+inline bool env_filter_short_list() noexcept { const char* v = std::getenv("DS41_FILTER_SHORTLIST"); return !v || std::strcmp(v, "0") != 0; }
 
 // StartupAgreement::settings: every rank draws rows again and gathers their logits, so all of them or none must be able to
 // (row_logits_ready).

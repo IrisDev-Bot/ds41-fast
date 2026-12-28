@@ -2,7 +2,7 @@
 //
 // Plays a row for one to four Sparks: each races its cut of the vocabulary without filters and names its eight largest logits.
 // Rank 0 settles the row from the merged list or, if that is not enough, from all logits. The engine gathers all logits and takes
-// draw_filtered(), or with DS41_FILTER_SHORTLIST=1 draw_filtered_short(), which looks for the eight best itself.
+// draw_filtered_short(), which looks for the eight best itself, or with DS41_FILTER_SHORTLIST=0 draw_filtered().
 // tests/test_checked_tokens_host.cpp runs the engine's own code.
 //   1. pointwise: token, score bits and the set of kept tokens equal a brute-force version that follows the rule token by token
 //      with its own exact comparison at the border, for one to four Sparks, with and without a grammar, with equal logits also
