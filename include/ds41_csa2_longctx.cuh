@@ -3674,8 +3674,11 @@ __device__ __forceinline__ void lctx_csa2_flash_split_merge_body(
 
     // Fused KV ring commit on `hd == 0` CTA (all attention CTAs have finished!)
     if (do_commit) {
+        // The KV norm writes this buffer several launches earlier. It has finished even before the wait above, but
+        // only because the wq_b kernel in between releases its successor after its own full wait. With __ldg this
+        // read stood in front of the wait and depended on that.
         *reinterpret_cast<uint2*>(win_ring_commit + c_dst) =
-            __ldg(reinterpret_cast<const uint2*>(kv_win_cur_commit + static_cast<size_t>(m) * kHeadDim + d0));
+            prim::ld_awaited(reinterpret_cast<const uint2*>(kv_win_cur_commit + static_cast<size_t>(m) * kHeadDim + d0));
     }
 
     const float* ml_row = split_ml + (static_cast<size_t>(m) * H_local + hd) * num_splits * 2;

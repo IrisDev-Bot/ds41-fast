@@ -2651,7 +2651,10 @@ void rt_linear_mxfp8_tc_decode_p12_kernel(
         }
         for (int u = tid; u < m_valid * rem; u += THREADS) {
             const int r = u / rem, s = u - r * rem;
-            smSFA[st][r][s] = __ldg(A_scale + static_cast<size_t>(m_cta + r) * a_k_blocks + g_a_kb_off + kb0 + s);
+            const uint8_t* from = A_scale + static_cast<size_t>(m_cta + r) * a_k_blocks + g_a_kb_off + kb0 + s;
+            // The norm kernel may still write these scales before pdl_wait. Only the copy with three stages for up to
+            // 8 rows was compiled to read them that early. The others keep their code.
+            smSFA[st][r][s] = (USE_PDL && STAGES == 3 && M_SMEM == 8) ? prim::ld_awaited(from) : __ldg(from);
         }
     };
     auto issue_stage = [&](int kb0, int st) {

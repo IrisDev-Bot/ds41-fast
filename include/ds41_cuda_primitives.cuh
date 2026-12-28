@@ -771,6 +771,28 @@ DS41_PRIM void pdl_wait() {
     }
 }
 
+// Reads of what an earlier, overlapped kernel writes. They stay behind pdl_wait. The compiler may move a __ldg
+// over it, and just as well a plain read through a `const T* __restrict__` parameter: both tell it that the memory
+// does not change. CUDA 13.0 and 13.5 do so. tests/check_early_reads.py looks for it in the machine code.
+DS41_PRIM uint8_t ld_awaited(const uint8_t* p) {
+#if defined(__CUDA_ARCH__)
+    uint32_t v;
+    asm volatile("ld.global.u8 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return static_cast<uint8_t>(v);
+#else
+    return *p;
+#endif
+}
+DS41_PRIM uint2 ld_awaited(const uint2* p) {
+#if defined(__CUDA_ARCH__)
+    uint2 v;
+    asm volatile("ld.global.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p) : "memory");
+    return v;
+#else
+    return *p;
+#endif
+}
+
 template <bool USE_PDL>
 DS41_PRIM void pdl_launch_dependents() {
     if constexpr (USE_PDL) {

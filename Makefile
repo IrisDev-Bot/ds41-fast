@@ -1319,6 +1319,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_superbatch_host $(BUILD)/test_dspark
 	./$(BUILD)/test_shortlist_cdfp16_host
 	./$(BUILD)/test_conc_unify_host
 	python3 -B tests/test_doc_links_host.py
+	python3 -B tests/test_early_reads_host.py
 	sh tests/no_dev_switches.sh
 	bash tests/test_drive_memlock.sh
 	./$(BUILD)/test_tp_layout_host
@@ -2247,6 +2248,12 @@ $(BUILD)/ds41_vision_kernels.o: vision/ds41_vision_kernels.cu $(LIB_CUDA_HDRS) |
 lib-cuda: $(LIB_CUDA_OBJS)
 	$(NVCC) $(NVCC_FLAGS) --cudart=static --shared -Xlinker -z -Xlinker nodelete $(LIB_CUDA_OBJS) -libverbs -lcuda -lpthread -ldl -o $(BUILD)/libds41_fast.so
 
+# Run it on every library before a release and after a change of the CUDA version: no kernel in the check's list may
+# read its predecessor's output before its wait.
+.PHONY: check-lib-sass
+check-lib-sass: lib-cuda
+	$(dir $(firstword $(NVCC)))cuobjdump -sass $(BUILD)/libds41_fast.so | python3 -B tests/check_early_reads.py --all
+
 $(BUILD)/test_early_publish_gpu: tests/test_early_publish_gpu.cpp include/ds41_fast.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -ldl -o $@
 
@@ -2712,12 +2719,16 @@ $(BUILD)/test_dense_dspark_gpu: tests/test_dense_dspark_gpu.cu include/ds41_dspa
 test-dense-dspark-gpu: $(BUILD)/test_dense_dspark_gpu
 	./$(BUILD)/test_dense_dspark_gpu
 
-.PHONY: test-dense-gemv-gpu
+.PHONY: test-dense-gemv-gpu check-dense-gemv-sass
 $(BUILD)/test_dense_gemv_gpu: tests/test_dense_gemv_gpu.cu $(LIB_CUDA_HDRS) | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) -Xptxas=-v $< -o $@
 
-test-dense-gemv-gpu: $(BUILD)/test_dense_gemv_gpu
-	./$<
+# CUDA 13.0 and 13.5 moved a read of the P12 kernel over its wait, see tests/check_early_reads.py.
+check-dense-gemv-sass: $(BUILD)/test_dense_gemv_gpu
+	$(dir $(firstword $(NVCC)))cuobjdump -sass $< | python3 -B tests/check_early_reads.py
+
+test-dense-gemv-gpu: check-dense-gemv-sass
+	./$(BUILD)/test_dense_gemv_gpu
 
 # The search for the 512 old tokens in a decode step, on one GB10. 0.6 GB, no model.
 .PHONY: test-kv-search-gpu
