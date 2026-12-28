@@ -14,7 +14,7 @@ static long checks = 0;
 static constexpr uint32_t kSplit = 12u; // rows of the split path on one Spark
 
 static Ids range(uint64_t a, uint64_t b) { Ids v; for (; a <= b; ++a) v.push_back(a); return v; }
-static Ids pick(dt::Turns& t, Ids v, bool prompts = false, uint32_t split = kSplit) { t.pick(v, split, prompts); return v; }
+static Ids pick(dt::Turns& t, Ids v, bool prompts = false, uint32_t split = kSplit) { t.pick(v, split, prompts, [](uint64_t id) { return id; }); return v; }
 
 static void settings() {
     CHECK(dt::chats(1, nullptr) == 0 && dt::chats(1, "") == 0 && dt::chats(1, "0") == 0 && dt::chats(1, "x") == 0);
@@ -68,6 +68,19 @@ static void order() {
     CHECK((pick(e, v) == Ids{1, 11, 12, 13, 14, 15, 16, 17})); // until it has had three steps, too
 }
 
+// The caller uses the id of a chat that has ended again, for example while the other kind of chats had its step.
+static void reused_id() {
+    std::map<uint64_t, uint64_t> serial;
+    for (uint64_t id = 1; id <= 16; ++id) serial[id] = 100 + id;
+    dt::Turns t(8, 1500);
+    auto next = [&] { Ids v = range(1, 16); t.pick(v, kSplit, false, [&](uint64_t id) { return serial.at(id); }); return v; };
+    CHECK(next() == range(1, 8)); t.note_step(500.0);
+    serial[1] = 200; // another chat: it stands behind 9 to 16, and 9 moves up
+    CHECK(next() == range(2, 9)); t.note_step(1000.0);
+    CHECK(next() == range(9, 16)); t.note_step(1500.0);
+    CHECK(next() == range(1, 8));
+}
+
 // Chats come, end and are cancelled at random. Everybody gets a step within the promised time, and equal shares of them.
 static void random_loads() {
     std::mt19937 g(5);
@@ -119,6 +132,7 @@ int main() {
     settings();
     unchanged();
     order();
+    reused_id();
     random_loads();
     std::printf("PASS test_decode_turns_host: %ld checks\n", checks);
 }

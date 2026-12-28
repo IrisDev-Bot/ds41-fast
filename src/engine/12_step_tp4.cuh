@@ -2458,6 +2458,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         PrefillSliceRun* run;
         std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
         ds41::decode_turns::Turns* turns = nullptr;
+        const bool* committed = nullptr; // false: the step failed before it changed anything and is tried again
         ~DecodeCostNote() {
             if (!run) return;
             run->last_decode = std::chrono::steady_clock::now();
@@ -2465,7 +2466,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             const double ms = std::chrono::duration<double, std::milli>(run->last_decode - t0).count();
             run->cost.note_decode(ms);
             run->share.note_decode(ms);
-            if (turns) turns->note_step(ms);
+            if (turns && *committed) turns->note_step(ms);
         }
     } decode_cost_note{active_decode > 0 ? &slice : nullptr};
     const bool use_spec_eagle3 = (engine->spec_k > 0) && engine->tp4_runtime.has_eagle3();
@@ -2557,9 +2558,11 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             const auto& r = kv.second;
             return !r.cancelled && !r.faulted() && r.prefill_done < static_cast<int32_t>(r.prompt.size());
         });
-        turns.pick(elig_ids, engine->tp4_runtime.tp2_split_decode_row_limit(), prompts_wait);
+        turns.pick(elig_ids, engine->tp4_runtime.tp2_split_decode_row_limit(), prompts_wait,
+                   [&](uint64_t id) { return engine->reqs.at(id).admit_serial; });
         active_decode = static_cast<int>(elig_ids.size());
         decode_cost_note.turns = &turns;
+        decode_cost_note.committed = &engine->step_committed_mutation;
     }
     if (tp2_gov_step && active_decode > 0) {
         const uint32_t tp2_req_max_k = static_cast<uint32_t>(

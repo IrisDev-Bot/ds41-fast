@@ -67,6 +67,7 @@
 #include "ds41_offload_step_price.hpp"
 #include "ds41_shared_prefill.hpp"
 #include "ds41_decode_share.hpp"
+#include "ds41_decode_turns.hpp"
 #include "ds41_tp1_layer_major.hpp"
 #include "ds41_mhc_sharded.hpp"
 #include "ds41_multislot_sync.hpp"
@@ -612,6 +613,8 @@ std::vector<Row> table() {
             // One node; 0 with more.
             using ds41::decode_share::percent_from_env;
             return percent_from_env(2) == 0 && percent_from_env(4) == 0 ? n(percent_from_env(1)) : std::string("other"); }},
+        {"DS41_DECODE_TURNS", "0", kOptIn, [] { return n(ds41::decode_turns::chats(1, std::getenv("DS41_DECODE_TURNS"))); }},
+        {"DS41_DECODE_TURN_MS", "0", kValue, [] { return n(ds41::decode_turns::turn_ms(std::getenv("DS41_DECODE_TURN_MS"))); }},
         {"DS41_TP2_PROFILE_NVME", "0", kTest, {}, "include/ds41_tp2_nvme_proxy.hpp", "std::getenv(\"DS41_TP2_PROFILE_NVME\")"},
         {"DS41_PREFILL_WAVE_TRACE", "0", kTest, {}, "src/runtime/26b_tp2_prefill_waves.cuh", "std::getenv(\"DS41_PREFILL_WAVE_TRACE\")"},
         {"DS41_TEST_ONE_W2_ROOM", "0", kTest, {}, "include/ds41_tp2_one_w2.hpp", "std::getenv(\"DS41_TEST_ONE_W2_ROOM\")"},

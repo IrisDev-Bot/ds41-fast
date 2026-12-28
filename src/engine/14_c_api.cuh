@@ -305,12 +305,6 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 std::fprintf(stderr, "[ds41_engine] rank=0 DS41_DECODE_SHARE=%d\n",
                              ds41::decode_share::percent_from_env(static_cast<int>(cfg->world_size)));
             }
-            if (const int turns = ds41::decode_turns::chats(static_cast<int>(cfg->world_size), std::getenv("DS41_DECODE_TURNS"));
-                turns > 0) {
-                const int turn_ms = ds41::decode_turns::turn_ms(std::getenv("DS41_DECODE_TURN_MS"));
-                for (auto& t : eng->decode_turns) t = ds41::decode_turns::Turns(turns, turn_ms);
-                std::fprintf(stderr, "[ds41_engine] rank=0 DS41_DECODE_TURNS=%d DS41_DECODE_TURN_MS=%d\n", turns, turn_ms);
-            }
             // DS41_ENGRAM_QUEUE_LOOKAHEAD (default 1 with three or four ranks, 0 with fewer): silent when off by default.
             const char* qla_env = std::getenv("DS41_ENGRAM_QUEUE_LOOKAHEAD");
             eng->engram_queue_lookahead =
@@ -1204,6 +1198,15 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     dk_on = (std::atoi(dk_e) != 0);
                 }
                 eng->tp2_dynamic_k_active = dk_on;
+                if (const int turns = ds41::decode_turns::chats(static_cast<int>(cfg->world_size), std::getenv("DS41_DECODE_TURNS"));
+                    turns > 0 && !dk_on) {
+                    std::fprintf(stderr, "[ds41_engine] rank=0 DS41_DECODE_TURNS is off: it needs DS41_TP2_DYNAMIC_K=1\n");
+                } else if (turns > 0) {
+                    const int turn_ms = ds41::decode_turns::turn_ms(std::getenv("DS41_DECODE_TURN_MS"));
+                    for (auto& t : eng->decode_turns) t = ds41::decode_turns::Turns(turns, turn_ms);
+                    std::fprintf(stderr, "[ds41_engine] rank=0 DS41_DECODE_TURNS=%d DS41_DECODE_TURN_MS=%d (with more than %u answers)\n",
+                                 turns, turn_ms, eng->tp4_runtime.tp2_split_decode_row_limit());
+                }
             } else {
                 eng->tp2_dynamic_k.set_dead_rows_cfg(
                     ds41::tp2::DeadRowsTauConfig::from_env(static_cast<int>(cfg->world_size), false));
