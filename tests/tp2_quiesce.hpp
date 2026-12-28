@@ -24,6 +24,10 @@ struct Ds41Tp4Runtime {
     bool poisoned = false;
     struct Proxy { bool residents_in_place() const { return true; } } tp2_proxy_{};
     bool tp2_finish_broken_pass(std::string*) { return true; }
+    bool tp2_rotate_idle_ = false; // DS41_TP1_ROTATE_IDLE
+    void* stream_ = nullptr;
+    int cudaStreamSynchronize(void*) { return 0; }
+    bool check_cuda(int rc, const char*, std::string*) { return rc == 0; }
     bool nvme_offload_is_faulted() const {
         return tp2_doorbell_host_->load_fault_acquire() || __atomic_load_n(tp2_gpu_fault_host_, __ATOMIC_ACQUIRE);
     }
