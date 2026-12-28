@@ -3571,6 +3571,7 @@ fn driver_loop(
             }
         }
         let mut submit_terminal_cleanup: Option<(Vec<u64>, Vec<u64>)> = None;
+        let mut after_cancels = VecDeque::new();
         // Those in the waiting list go first, but not before a scoring that waits for the engine to drain.
         waiting.borrow_mut().sweep();
         loop {
@@ -3616,6 +3617,11 @@ fn driver_loop(
             if rc == ffi::DS41_ERR_ADMISSION && waiting.borrow().may_hold(&job) && !waiting.borrow().place_free(&engine.metrics()) {
                 waiting.borrow_mut().push(job);
                 room = false;
+                continue;
+            }
+            // A cancelled request can keep its place for more than the one step above, while others wait for its prompt.
+            if rc == ffi::DS41_ERR_ADMISSION && !draining_cancels.is_empty() {
+                after_cancels.push_back(job);
                 continue;
             }
             let mut prefix = None;
@@ -3682,6 +3688,11 @@ fn driver_loop(
                 }
                 slot_membership_changed = true;
             }
+        }
+        if !after_cancels.is_empty() {
+            let mut guard = queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
+            guard.return_submits(&mut after_cancels, &queued_submits);
+            queue.pending.store(true, Ordering::Release);
         }
         if let Some((ca, cd)) = submit_terminal_cleanup {
             cleanup_terminal_fault(ca, cd);
@@ -16691,6 +16702,25 @@ sys.stdout.buffer.write(out.tobytes())
         let r = run_stream_to_completion_with_limits(resend, 20, Duration::from_secs(2), &|| false).unwrap();
         assert_eq!(r.completion_tokens, 4);
         assert!(driver.is_healthy());
+    }
+
+    /// With others behind it, a cancelled request keeps its place for more than one step.
+    #[test]
+    fn a_resend_waits_until_the_cancelled_request_has_left() {
+        let engine = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 2).unwrap());
+        let driver = EngineDriver::with_coalesce_us(Arc::clone(&engine), 0);
+        engine.mock_steps(0);
+        let submit = |id| driver.submit_once(&short_req(id, 3), vec![0, 42], Vec::new(), ffi::Ds41SubmitOpts::default(), None).2.rc;
+        assert_eq!([1, 2, 3].map(submit), [ffi::DS41_OK, ffi::DS41_OK, ffi::DS41_ERR_ADMISSION]);
+        driver.cancel(1);
+        std::thread::scope(|s| {
+            let again = s.spawn(|| submit(4));
+            std::thread::sleep(Duration::from_millis(100));
+            let waits = !again.is_finished();
+            engine.mock_steps(u32::MAX);
+            assert_eq!((waits, again.join().unwrap()), (true, ffi::DS41_OK));
+        });
+        assert_eq!(driver.queue_depth(), 0);
     }
 
     // ---- special-token provenance -------------------------------------------------------
