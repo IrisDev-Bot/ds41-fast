@@ -611,9 +611,10 @@ void short_list(int rows) {
         for (const TokenFilter& f : filters) for (const FilteredDraw& u : {FilteredDraw{pass.token_id, pass.score, false}, FilteredDraw{}}) {
             int by_list = 0;
             const FilteredDraw d = both_ways(l.data(), V, allowed, race, f, u, kept, &by_list);
-            REQUIRE(!d.bad && (d.token < 0) == want.empty());
+            const bool refused = allowed && !grammar::bit_allowed(allowed, static_cast<uint32_t>(mask.size()), u.token);
+            REQUIRE(!d.bad && (d.token < 0) == want.empty() && !(refused && by_list)); // a refused token goes the full way at once
             settled += by_list;
-            ++drawn;
+            drawn += !refused;
         }
         // Not finite, anywhere.
         l[rng() % l.size()] = pick(rng, {std::nanf(""), -std::nanf(""), std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()});
@@ -622,7 +623,7 @@ void short_list(int rows) {
         ++faults;
     }
     REQUIRE(empty > 10 && single > 10 && partial > 10 && settled > drawn / 4 && settled < drawn);
-    std::printf("short list: %d rows equal to a sort, %ld draws with the same bits as the full filter (%ld settled by the list), %ld rows with a fault seen, "
+    std::printf("short list: %d rows equal to a sort, the same bits as the full filter, %ld draws of an allowed token (%ld settled by the list), %ld rows with a fault seen, "
                 "%ld with one allowed token, %ld with none\n", rows, drawn, settled, faults, single, empty);
 }
 

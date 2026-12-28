@@ -317,6 +317,9 @@ struct ShortList {
 inline FilteredDraw draw_filtered_short(const float* logits, int32_t vocab_size, const uint32_t* allowed, const TokenRace& race,
                                         const TokenFilter& f, const FilteredDraw& unfiltered, std::vector<RankedToken>& kept, int& settled) {
     if (unfiltered.bad) return unfiltered;
+    // A grammar that refuses the drawn token: eight tokens rarely settle such a row, and the full way is short with few allowed ones.
+    if (allowed != nullptr && (unfiltered.token < 0 || ((allowed[unfiltered.token >> 5] >> (unfiltered.token & 31)) & 1u) == 0u))
+        return draw_filtered(logits, vocab_size, allowed, race, f, unfiltered, kept);
     const ShortList list = ShortList::of(logits, vocab_size, allowed);
     if (list.bad) return {-1, -1e300, true};
     // A list with free places holds every allowed token.
