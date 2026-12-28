@@ -77,6 +77,8 @@ public:
             since_  = std::min(idle_ns.value_or(now_ns), now_ns);
             layer_  = seen_ ? 0u : tp2::kNumLayers;
             left_   = per_layer_;
+        } else if (idle_ns) {
+            since_ = std::max(since_, std::min(*idle_ns, now_ns)); // an answer without a pass: pause again, then go on
         }
         if (done()) return kPauseMs;
         const uint64_t ms = (now_ns - since_) / 1000000ULL;

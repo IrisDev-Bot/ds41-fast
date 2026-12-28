@@ -25,7 +25,7 @@
 - **Waiting for good after a fault of the ring** (found by Christopher Owen, `@christopherowen`): when the connection between the Sparks failed during a prompt of 640 tokens or more, or with three Sparks during an answer, the GPU could wait for good, and the server had to be killed. Now the pass ends, and the request fails with the ring's fault. Expert numbers that arrive damaged without a fault of the ring fail the request too. Not seen live, found by reading the code.
 - **Missing barriers in GPU kernels** (found by Christopher Owen, `@christopherowen`): in the draft model, long prompts, the attention and two switches that are off by default, threads could write a value that others were still reading. No wrong answer is known from it. The results stay the same.
 - **`DS41_SPEC_VERIFY_MODE=token`, `block` and `c1_block` on one Spark:** the first request with a temperature stopped the engine (`token id -2013235812 is outside the vocabulary`), in v0.19.0 to v0.20.3. The default `gumbel` and two to four Sparks were not affected. If a draft ever contains such a token again, only its request ends, with a [numerical fault](docs/running.md#numerical-faults).
-- **One Spark, reading likely experts in a pause (`DS41_TP2_IDLE_LOAD`):** it began up to two seconds after the last answer instead of one.
+- **One Spark, reading likely experts in a pause (`DS41_TP2_IDLE_LOAD`):** it began up to two seconds after the last answer instead of one, and after an answer that needed no pass through the model it went on at once.
 - **One Spark:** the thread that loads experts of the draft model no longer needs new memory for its lists. If the system had refused it, the server would have ended; nobody has seen that.
 
 ## v0.20.3 — 2026-12-28
