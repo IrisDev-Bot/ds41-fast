@@ -141,6 +141,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             int parsed = std::atoi(scm);
             if (parsed >= 0 && parsed <= ds41::runtime::kMaxSpecK) eng->sam_chain_max = parsed;
         }
+        if (const char* cut = std::getenv("DS41_COPY_BEHIND_CUT")) eng->copy_behind_cut = std::atoi(cut) != 0;
         eng->sam_chain_max_b = ds41::GlobalScoredPrefixBudget::parse_env_sam_chain_max_b(2);
         if (const char* ak = std::getenv("DS41_ADAPTIVE_K")) {
             eng->adaptive_k_enabled = (std::atoi(ak) != 0);

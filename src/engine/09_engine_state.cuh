@@ -245,6 +245,7 @@ struct ds41_engine_t {
     bool sam_chain_enabled = true;   // DS41_SAM_CHAIN (default 1) — DSpark->SAM greedy chaining
     int sam_chain_max = 4;           // DS41_SAM_CHAIN_MAX (default 4)
     int sam_chain_max_b = 2;         // DS41_SAM_CHAIN_MAX_B (default 2: enable SAM_CHAIN only for B <= 2!)
+    bool copy_behind_cut = true;     // DS41_COPY_BEHIND_CUT (default 1), with several chats: a copy also behind a shortened draft
     bool adaptive_k_enabled = true;  // DS41_ADAPTIVE_K (default 1) — Expert-Union E[w_j] auction
     int decode_max_m = ds41::conc_unify::decode_max_m(std::getenv("DS41_DECODE_MAX_M"));
     int adaptive_max_rows = decode_max_m;

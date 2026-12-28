@@ -74,6 +74,7 @@ struct Engine {
     bool copy_draft_enabled = true;
     int copy_draft_max_chats = 0;
     int copy_draft_min_len = 2;
+    bool copy_behind_cut = true;
 };
 
 struct Text { std::vector<int32_t> prompt, answer; };
@@ -103,7 +104,7 @@ static void test_steps(int steps, uint32_t seed) {
     const auto part = [&] { return static_cast<float>(rng() >> 8) * 0x1p-24f; }; // the same with every standard library
     Toy toy;
     const auto pool = texts(toy);
-    struct { long behind, instead, cut, dead, dead_behind, probes, long_ones, two_long, none_planned; int most; } seen{};
+    struct { long behind, instead, cut, dead, dead_behind, probes, long_ones, two_long, none_planned, whole; int most; } seen{};
 
     for (int step = 0; step < steps; ++step) {
         Engine state;
@@ -232,6 +233,23 @@ static void test_steps(int steps, uint32_t seed) {
             ds41::spec_trace::BatchStep::Request q{};
 #include "trace.inc"
             const int neural = w.offer == Offer::kInstead ? 0 : std::min(left, static_cast<int>(w.drafted.size()));
+            // DS41_COPY_BEHIND_CUT: no word-for-word copy behind a draft that lost some of the drafter's own tokens.
+            const bool shorter = w.offer != Offer::kInstead && neural < static_cast<int>(w.drafted.size());
+            seen.whole += !shorter && neural > 0;
+            for (const bool on : {true, false}) {
+                engine->copy_behind_cut = on;
+#include "behind.inc"
+                CHECK(not_behind_cut == (!on && shorter), "chat %zu: %d of %zu tokens of the drafter", i, neural, w.drafted.size());
+            }
+            {
+                engine->copy_behind_cut = false;
+                const std::vector<SpecDecodeSlot> one{sds};
+                const auto alone = [&](const std::vector<SpecDecodeSlot>& dec_slots) {
+#include "behind.inc"
+                    return !not_behind_cut;
+                };
+                CHECK(alone(one), "one chat: as before");
+            }
             CHECK(sds.k_neural == neural && q.neural == neural, "chat %zu: %d of %d from the drafter, want %d, trace %d", i, sds.k_neural, sds.k_slot, neural, q.neural);
             const bool instead = w.offer == Offer::kInstead && left > 0;
             CHECK(sds.used_copy_draft == instead && (!instead || (sds.neural_idx == -1 && sds.draft_source == ds41::c1::DraftSource::EditCopy)), "chat %zu: whose drafts", i);
@@ -253,7 +271,7 @@ static void test_steps(int steps, uint32_t seed) {
     std::printf("%d steps: %ld copies behind the drafter, %ld in its place, %ld shortened by the budget, %ld by doomed rows (%ld with a copy), "
                 "%ld with more than 9 rows, %ld steps with two of these, %ld probes, %ld without planned drafts\n",
                 steps, seen.behind, seen.instead, seen.cut, seen.dead, seen.dead_behind, seen.long_ones, seen.two_long, seen.probes, seen.none_planned);
-    CHECK(seen.most == 15 && seen.behind && seen.instead && seen.cut && seen.dead_behind && seen.two_long && seen.probes && seen.none_planned, "every case came up");
+    CHECK(seen.most == 15 && seen.behind && seen.instead && seen.cut && seen.dead_behind && seen.two_long && seen.probes && seen.none_planned && seen.whole, "every case came up");
 }
 
 // The word-for-word lookup in front of the drafter: with how many chats it runs, and that a chat with an offer skips it.

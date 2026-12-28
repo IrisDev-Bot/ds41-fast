@@ -374,6 +374,7 @@ $(COPY_STEP_GEN)/read.inc: src/engine/12_step_tp4.cuh src/engine/14_c_api.cuh te
 		cut 'if (dec_slots[i].k_slot > 0 &&' \
 		dead 'if (tp2_gov_step && engine->tp2_dynamic_k.dead_rows_cfg().enabled &&' \
 		split 'sds.k_neural =' \
+		behind 'const bool not_behind_cut =' \
 		trace 'q.neural   ='
 	python3 -B tests/extract_methods.py --each src/engine/14_c_api.cuh $(@D) read 'eng->copy_draft_max_chats ='
 
