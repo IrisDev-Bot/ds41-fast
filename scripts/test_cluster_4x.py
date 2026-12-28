@@ -980,16 +980,16 @@ case "$script" in
                              ("v0.19.0", True), ("v0190", True),
                              ("v0.20.0", True), ("v0200", True),
                              ("v0.20.1", True), ("v0201", True),
-                             ("v0.20.2", False), ("v0202", False)):
+                             ("v0.20.2", True), ("v0202", True),
+                             ("v0.20.3", False), ("v0203", False), ("v0.21.0", False), ("v0210", False)):
             with self.subTest(version=version):
                 lib = f"libds41_fast-{version}-sm121a-cuda135.so"
                 self.invoke(config=f"DS41_LIB=/opt/{lib}\n")
                 self.assertEqual(f"{older} ({lib})" in self.stderr, old, self.stderr)
-        # v0.20.1 and v0.20.2 have the server of v0.20.0
-        for version, old in (("v0.9.0", True), ("v0.19.0", True), ("v0190", True), ("v0.20.0", False), ("v0200", False),
-                             ("v0.20.1", False), ("v0201", False), ("v0.20.2", False), ("v0202", False)):
+        for version, old in (("v0.9.0", True), ("v0190", True), ("v0.20.0", True), ("v0200", True), ("v0.20.2", True),
+                             ("v0202", True), ("v0.20.3", False), ("v0203", False)):
             with self.subTest(server=version):
-                self.invoke(config=f"DS41_SERVE_BIN=/opt/ds41-serve-{version}\nDS41_LIB=/opt/libds41_fast-v0.20.2.so\n")
+                self.invoke(config=f"DS41_SERVE_BIN=/opt/ds41-serve-{version}\nDS41_LIB=/opt/libds41_fast-v0.20.3.so\n")
                 self.assertEqual(f"{older} (ds41-serve-{version})" in self.stderr, old, self.stderr)
         for flag in ("DS41_PREFILL_SRTF", "DS41_C64_COPY_ONLY", "DS41_PREFIX_INFLIGHT_SHARE", "DS41_PREFIX_CLASS_MIN_M",
                      "DS41_PREFIX_MICRO_CONT", "DS41_CSA2_SHARED_BIGM", "DS41_DECODE_M32_FAST",
