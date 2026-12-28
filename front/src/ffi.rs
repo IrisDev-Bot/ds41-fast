@@ -391,7 +391,7 @@ type FnBuildVerifyMasks = unsafe extern "C" fn(
 type FnAdvanceCommitted = unsafe extern "C" fn(*mut c_void, *const i32, usize) -> i32;
 type FnDestroyGrammar = unsafe extern "C" fn(*mut c_void);
 type FnSetRequestGrammar = unsafe extern "C" fn(*mut c_void, u64, *const Ds41GrammarHooks) -> i32;
-type FnSetRequestGrammarFrom = unsafe extern "C" fn(*mut c_void, u64, *const Ds41GrammarHooks, u32, i32) -> i32;
+type FnSetRequestGrammarV2 = unsafe extern "C" fn(*mut c_void, u64, *const Ds41GrammarHooks, u32, i32) -> i32;
 
 /// For hooks that do not check every token: the first `first_checked` ones are free, and so are all behind `last`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -440,7 +440,7 @@ unsafe extern "C" fn tokenizer_encode(ctx: *const c_void, text: *const u8, len: 
     ids.len() as i32
 }
 
-/// `ds41_grammar_hooks_t` (optional symbols `ds41_engine_set_request_grammar` and `ds41_engine_set_request_grammar_from`).
+/// `ds41_grammar_hooks_t` (optional symbols `ds41_engine_set_request_grammar` and `ds41_engine_set_request_grammar_v2`).
 /// Raw C descriptor; do not copy/clone because `user_ctx` has single-owner lifetime semantics.
 #[repr(C)]
 pub struct Ds41GrammarHooks {
@@ -624,7 +624,7 @@ pub struct LoadedEngine {
     fn_idle_tick: Option<FnIdleTick>,
     fn_set_stream_slack: Option<FnSetStreamSlack>,
     fn_set_request_grammar: Option<FnSetRequestGrammar>,
-    fn_set_request_grammar_from: Option<FnSetRequestGrammarFrom>,
+    fn_set_request_grammar_v2: Option<FnSetRequestGrammarV2>,
     fn_set_tokenizer: Option<FnSetTokenizer>,
     // The engine keeps a pointer to it.
     tokenizer: OnceLock<Box<TokenizerCtx>>,
@@ -760,8 +760,8 @@ impl LoadedEngine {
                 sym("ds41_engine_set_stream_slack").ok().map(|p| std::mem::transmute::<*mut c_void, FnSetStreamSlack>(p));
             let fn_set_request_grammar: Option<FnSetRequestGrammar> =
                 sym("ds41_engine_set_request_grammar").ok().map(|p| std::mem::transmute::<*mut c_void, FnSetRequestGrammar>(p));
-            let fn_set_request_grammar_from: Option<FnSetRequestGrammarFrom> =
-                sym("ds41_engine_set_request_grammar_from").ok().map(|p| std::mem::transmute::<*mut c_void, FnSetRequestGrammarFrom>(p));
+            let fn_set_request_grammar_v2: Option<FnSetRequestGrammarV2> =
+                sym("ds41_engine_set_request_grammar_v2").ok().map(|p| std::mem::transmute::<*mut c_void, FnSetRequestGrammarV2>(p));
             let fn_set_tokenizer: Option<FnSetTokenizer> =
                 sym("ds41_engine_set_tokenizer").ok().map(|p| std::mem::transmute::<*mut c_void, FnSetTokenizer>(p));
 
@@ -854,7 +854,7 @@ impl LoadedEngine {
                 fn_idle_tick,
                 fn_set_stream_slack,
                 fn_set_request_grammar,
-                fn_set_request_grammar_from,
+                fn_set_request_grammar_v2,
                 fn_set_tokenizer,
                 tokenizer: OnceLock::new(),
                 _pack_path: c_pack,
@@ -1319,7 +1319,7 @@ impl LoadedEngine {
 
     /// False if the library is older than `FreeTokens`. JSON schemas work without them.
     pub fn supports_free_tokens(&self) -> bool {
-        self.fn_set_request_grammar_from.is_some() && self.supports_grammar_mask()
+        self.fn_set_request_grammar_v2.is_some() && self.supports_grammar_mask()
     }
 
     /// Attach per-request constrained grammar callbacks.
@@ -1327,7 +1327,7 @@ impl LoadedEngine {
     /// error `hooks` is dropped automatically and releases its context exactly once.
     pub fn set_request_grammar(&self, req_id: u64, hooks: OwnedGrammarHooks, free: Option<FreeTokens>) -> i32 {
         let raw = &hooks.0 as *const Ds41GrammarHooks;
-        let rc = match (free, self.fn_set_request_grammar, self.fn_set_request_grammar_from) {
+        let rc = match (free, self.fn_set_request_grammar, self.fn_set_request_grammar_v2) {
             (None, Some(f), _) => unsafe { f(self.eng, req_id, raw) },
             (Some(free), _, Some(f)) => unsafe { f(self.eng, req_id, raw, free.first_checked, free.last) },
             _ => DS41_ERR_INVALID_ARG,

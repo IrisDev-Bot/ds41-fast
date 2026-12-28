@@ -535,7 +535,8 @@ ds41_status_t ds41_engine_set_request_grammar(
 // The same for hooks that allow everything for the first `first_checked` tokens, and again behind `last_token` (-1: they never
 // do). Up to there the request runs like one without hooks, with every fast path of its own and of the requests next to it.
 // `advance_committed` gets these tokens, too. Once `last_token` is committed, the engine destroys the hooks.
-ds41_status_t ds41_engine_set_request_grammar_from(
+// Other arguments need another name: a caller that finds this symbol knows how to call it.
+ds41_status_t ds41_engine_set_request_grammar_v2(
     ds41_engine_t*              engine,
     uint64_t                    request_id,
     const ds41_grammar_hooks_t* hooks,

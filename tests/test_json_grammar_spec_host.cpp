@@ -660,7 +660,7 @@ void test_exact_equivalence_m1_vs_m6_tp4_with_rejection_and_think() {
 
 // Like a budget for the thinking: the tokens before `first` are free, the one behind them must be `kEnd`, the rest is free again.
 struct EndAfter {
-    static constexpr int32_t kEnd = 128799;
+    static constexpr int32_t kEnd = ds41::kThinkEndTokenId;
     int32_t first;
     std::vector<int32_t> seen;
     int  masks = 0;
@@ -752,7 +752,7 @@ void test_free_first_tokens(ds41_engine_t* eng) {
         }
         if (first >= 0) {
             const auto h = EndAfter::hooks(&ctx);
-            assert(ds41_engine_set_request_grammar_from(eng, 70, &h, static_cast<uint32_t>(first), last) == DS41_OK);
+            assert(ds41_engine_set_request_grammar_v2(eng, 70, &h, static_cast<uint32_t>(first), last) == DS41_OK);
         }
         std::vector<int32_t> got[2];
         for (int step = 0; step < 64; ++step) {
@@ -960,7 +960,7 @@ void test_mock_engine_c_api_grammar_lifecycle() {
             static int32_t c_build(void*, const int32_t*, size_t nd, uint32_t words, uint32_t* m, uint8_t* act) {
                 std::memset(m, 0, (nd + 1u) * words * sizeof(uint32_t));
                 std::memset(act, 0, nd + 1u);
-                for (const uint32_t t : {uint32_t{128799u}, uint32_t{'a' + 10}, uint32_t{'}' + 10}}) m[t >> 5u] |= 1u << (t & 31u);
+                for (const uint32_t t : {uint32_t{ds41::kThinkEndTokenId}, uint32_t{'a' + 10}, uint32_t{'}' + 10}}) m[t >> 5u] |= 1u << (t & 31u);
                 act[0] = 1u;
                 return 0;
             }
@@ -980,14 +980,14 @@ void test_mock_engine_c_api_grammar_lifecycle() {
         assert(n == 1u && out[0].is_finished && out[0].token_id == c.want + 10);
     }
 
-    // P2-01: Direct restrictive-mask mock ABI probe (ONLY token 128799 allowed) MUST emit 128799!
+    // P2-01: Direct restrictive-mask mock ABI probe (ONLY </think> allowed) MUST emit it!
     {
         struct OnlyThinkEndCtx {
             int seen_tok = -1;
             static int32_t c_build(void*, const int32_t*, size_t nd, uint32_t words, uint32_t* m, uint8_t* act) {
                 std::memset(m, 0, (nd + 1u) * words * sizeof(uint32_t));
                 std::memset(act, 0, nd + 1u);
-                const uint32_t tid = 128799u;
+                const uint32_t tid = ds41::kThinkEndTokenId;
                 m[tid >> 5u] = 1u << (tid & 31u);
                 act[0] = 1u;
                 return 0;
@@ -995,7 +995,7 @@ void test_mock_engine_c_api_grammar_lifecycle() {
             static int32_t c_adv(void* ctx, const int32_t* toks, size_t n) {
                 auto* self = static_cast<OnlyThinkEndCtx*>(ctx);
                 if (n > 0) self->seen_tok = toks[0];
-                return (n == 1 && toks[0] == 128799) ? 1 : -1;
+                return (n == 1 && toks[0] == ds41::kThinkEndTokenId) ? 1 : -1;
             }
             static void c_dest(void* ctx) { delete static_cast<OnlyThinkEndCtx*>(ctx); }
         };
@@ -1012,7 +1012,7 @@ void test_mock_engine_c_api_grammar_lifecycle() {
             assert(ds41_engine_step(eng, out, 4, &n) == DS41_OK);
             for (size_t i = 0; i < n; ++i) {
                 if (out[i].request_id == 44ULL) {
-                    assert(out[i].token_id == 128799);
+                    assert(out[i].token_id == ds41::kThinkEndTokenId);
                     assert(out[i].is_finished == 1u && out[i].finish_reason == 1u);
                     done_only = true;
                 }

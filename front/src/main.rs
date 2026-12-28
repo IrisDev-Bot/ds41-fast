@@ -8277,6 +8277,7 @@ fn serve_owned_http_request(
                     http_json_error("400 Bad Request", &msg)
                 }
             };
+            limits::release_large(); // a client can read slowly
             let _ = writer.write_all(resp.as_bytes());
             let _ = writer.flush();
         }
@@ -8289,6 +8290,7 @@ fn serve_owned_http_request(
                     http_json_error("400 Bad Request", &msg)
                 }
             };
+            limits::release_large(); // a client can read slowly
             let _ = writer.write_all(resp.as_bytes());
             let _ = writer.flush();
         }
@@ -12079,6 +12081,25 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             assert!(limits::reserve_large(33 * MIB));
             assert_eq!(parse_assistant_tool_calls(&calls(n)).err().is_none_or(|e| !e.contains("more than 500000 values")), fine);
             limits::release_large();
+        }
+        // While an answer is written, the place is free again.
+        struct Client(bool);
+        impl Write for Client {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0 = std::thread::scope(|s| s.spawn(|| limits::reserve_large(33 << 20)).join().unwrap());
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let driver = EngineDriver::new(Arc::new(ffi::LoadedEngine::load(default_lib_path(), 4).unwrap()));
+        for (path, body) in [("tokenize", r#"{"content":"hi"}"#), ("detokenize", r#"{"tokens":[114]}"#), ("tokenize", "[")] {
+            assert!(limits::reserve_large(33 * MIB));
+            let mut client = Client(false);
+            let req = format!("POST /{path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            serve_owned_http_request(&driver, default_fallback_tokenizer(), false, req, &mut client, &|| false);
+            assert!(client.0, "/{path} {body}");
         }
         assert!(!limits::reserve_large(600 * MIB), "no RAM for two copies");
         assert!(limits::reserve_large(500 * MIB));
@@ -18202,7 +18223,7 @@ sys.stdout.buffer.write(out.tobytes())
                 for budget in 0..38 {
                     let (thinking, answer, raw) =
                         think_and_answer(&driver, "chat", true, &format!(r#"{sampling},"thinking_token_budget":{budget}"#));
-                    // At temperature 1 some tokens are the first byte of a character that never comes. The budget lets it be finished.
+                    // At temperature 1 some tokens are the first byte of a character that never comes. It is finished before `</think>`.
                     let same = thinking.chars().zip(free.chars()).take_while(|(a, b)| a == b).count();
                     assert!(same >= budget || (same + 1 == budget && thinking.chars().count() == budget), "{drafts} {budget}: {raw}");
                     more += usize::from(same < budget);
@@ -18212,7 +18233,7 @@ sys.stdout.buffer.write(out.tobytes())
                     assert!(raw.contains("\"thinking_budget_reached\":true"), "{raw}");
                 }
             }
-            assert_eq!(more > 0, sampling.contains("top_p"), "{more} {free:?}"); // else the mock takes `</think>` as soon as it may
+            assert_eq!(more > 0, !sampling.is_empty(), "{more} {free:?}");
         }
     }
 
@@ -19043,8 +19064,8 @@ sys.stdout.buffer.write(out.tobytes())
         };
         assert!(has("kThinkStartTokenId", THINK_TOKEN_IDS.0) && has("kThinkEndTokenId", THINK_TOKEN_IDS.1));
 
-        // The built-in test vocabulary has other ids for both, a tokenizer.json with the right ones passes.
-        assert!(!think_ids_match_engine(&tokenizer1214::BpeTokenizer1214::builtin_fallback()));
+        // The built-in test vocabulary has the same ids, and so does a tokenizer.json that fits the model.
+        assert!(think_ids_match_engine(&tokenizer1214::BpeTokenizer1214::builtin_fallback()));
         let path = std::env::temp_dir().join(format!("ds41_think_ids_{}.json", std::process::id()));
         for (end, want) in [(THINK_TOKEN_IDS.1, true), (THINK_TOKEN_IDS.1 + 1, false)] {
             let json = format!(
@@ -19054,6 +19075,7 @@ sys.stdout.buffer.write(out.tobytes())
             std::fs::write(&path, json).unwrap();
             let tok = tokenizer1214::BpeTokenizer1214::from_hf_json(&path).unwrap();
             assert_eq!(think_ids_match_engine(&tok), want, "</think> = {end}");
+            assert_eq!(think_budget::Budget::can_end_thinking(&tok), want, "</think> = {end}");
             // Other ids: a warning for "1", a plain line for the default, nothing if it is switched off.
             for (set, warns) in [(Some("1"), Some(true)), (None, Some(false)), (Some(""), Some(false)), (Some("0"), None), (Some("2"), None)] {
                 let line = pre_think_ckpt_line(set, &tok);

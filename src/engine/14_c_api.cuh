@@ -4807,10 +4807,10 @@ ds41_status_t ds41_engine_set_request_grammar(
     uint64_t request_id,
     const ds41_grammar_hooks_t* hooks
 ) {
-    return ds41_engine_set_request_grammar_from(engine, request_id, hooks, 0u, -1);
+    return ds41_engine_set_request_grammar_v2(engine, request_id, hooks, 0u, -1);
 }
 
-ds41_status_t ds41_engine_set_request_grammar_from(
+ds41_status_t ds41_engine_set_request_grammar_v2(
     ds41_engine_t* engine,
     uint64_t request_id,
     const ds41_grammar_hooks_t* hooks,

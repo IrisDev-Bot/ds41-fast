@@ -709,10 +709,10 @@ ds41_status_t ds41_engine_set_request_grammar(
     uint64_t request_id,
     const ds41_grammar_hooks_t* hooks
 ) {
-    return ds41_engine_set_request_grammar_from(engine, request_id, hooks, 0u, -1);
+    return ds41_engine_set_request_grammar_v2(engine, request_id, hooks, 0u, -1);
 }
 
-ds41_status_t ds41_engine_set_request_grammar_from(
+ds41_status_t ds41_engine_set_request_grammar_v2(
     ds41_engine_t* engine,
     uint64_t request_id,
     const ds41_grammar_hooks_t* hooks,
@@ -823,7 +823,7 @@ ds41_status_t ds41_engine_step_early(
 
     // 4. Deterministic FP64 Philox4x32 mock decode tokens
     static constexpr int32_t kMockVocab = 256;
-    static constexpr int32_t kMockThinkEndId = 128799; // builtin_fallback </think>
+    static constexpr int32_t kMockThinkEndId = ds41::kThinkEndTokenId;
     float logits[kMockVocab];
     const uint32_t g_words = ds41::grammar::vocab_words(ds41::kVocabSize);
     const size_t draft_rows = engine->drafts;

@@ -873,8 +873,8 @@ impl BpeTokenizer1214 {
         special.insert("<｜end▁of▁sentence｜>".to_string(), 1);
         special.insert("<｜User｜>".to_string(), 128803);
         special.insert("<｜Assistant｜>".to_string(), 128804);
-        special.insert("<think>".to_string(), 128798);
-        special.insert("</think>".to_string(), 128799);
+        special.insert("<think>".to_string(), crate::THINK_TOKEN_IDS.0);
+        special.insert("</think>".to_string(), crate::THINK_TOKEN_IDS.1);
         special.insert("<｜deepseek_image｜>".to_string(), 128815);
         special.insert("｜DSML｜".to_string(), 128816);
         special.insert("<｜point｜>".to_string(), 129269);
@@ -1934,8 +1934,8 @@ mod tests {
         special.insert("<｜System｜>".to_string(), 128802);
         special.insert("<｜User｜>".to_string(), 128803);
         special.insert("<｜Assistant｜>".to_string(), 128804);
-        special.insert("<think>".to_string(), 128798);
-        special.insert("</think>".to_string(), 128799);
+        special.insert("<think>".to_string(), crate::THINK_TOKEN_IDS.0);
+        special.insert("</think>".to_string(), crate::THINK_TOKEN_IDS.1);
         special.insert("<｜deepseek_image｜>".to_string(), 128815);
         special.insert("｜DSML｜".to_string(), 128816);
         special.insert("<｜point｜>".to_string(), 129269);
@@ -2136,9 +2136,9 @@ mod tests {
         ];
         let enc_single = encode_messages_1214(&msgs_single, true, 80).unwrap();
         let gold_single = tok.encode_prompt_serial(&enc_single);
-        // Anti-injection check: only ONE real <｜Assistant｜> (128804) and ONE real <think> (128798)
+        // Anti-injection check: only ONE real <｜Assistant｜> (128804) and ONE real <think>
         assert_eq!(gold_single.iter().filter(|&&id| id == 128804).count(), 1);
-        assert_eq!(gold_single.iter().filter(|&&id| id == 128798).count(), 1);
+        assert_eq!(gold_single.iter().filter(|&&id| id == crate::THINK_TOKEN_IDS.0).count(), 1);
         assert_eq!(gold_single.iter().filter(|&&id| id == 128816).count(), 0);
         assert_eq!(gold_single.iter().filter(|&&id| id == 129269).count(), 0);
         for w in [1usize, 2, 3, 4, 6, 8] {
