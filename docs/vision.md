@@ -192,7 +192,7 @@ To check, send four batches of eight images twice in the same order. Change the 
 | Input image size | `32 MP`, max side `16,384` | Frontend (`192 MiB` decoder budget) |
 | Tokens per image span | `1,024` | Grid planner + engine |
 | Image tokens per request | `26,214` | Frontend + engine |
-| HTTP request | `32 MiB`, about 24 MiB of image files | Frontend |
+| HTTP request | `32 MiB`, about 24 MiB of image files ([can be raised](#raise-the-two-limits)) | Frontend |
 | ViT grid side | `3,072` (max `16,384` patches) | Frontend + engine |
 | Concurrent image decodes | `2` | Frontend, held through decode and resize |
 | Outstanding vision buffers | `256 MiB` total | Frontend + engine |
@@ -200,7 +200,7 @@ To check, send four batches of eight images twice in the same order. Change the 
 
 The limits per request count every image of the conversation, old ones too. Each request has its own, so several agents do not share them.
 
-New images also need memory for their pixels: 256 MiB for all requests together. So fewer new images fit at one moment than a conversation may hold:
+New images also need memory for their pixels: 256 MiB for all requests together ([can be raised](#raise-the-two-limits)). So fewer new images fit at one moment than a conversation may hold:
 
 | Image size | Tokens | Images per request | New images at one moment |
 | :--- | ---: | ---: | ---: |
@@ -217,11 +217,29 @@ All requests together may keep 256 MiB, and up to 1 GiB if enough RAM is free. A
 
 New images are decoded two at a time. A request that waits for this keeps its own text, but not the decoded file of the image that waits.
 
-These requests have a limit of their own: 256 MiB together, and up to 2 GiB if enough RAM is free. That is 12 to about 100 requests with an image of 15 MiB each. Above that the answer is the `503` or `529`, too. Requests that are still arriving do not count yet, up to 32&nbsp;MiB each: if many clients send large images at the same moment, limit them in front of the server.
+These requests have a limit of their own: 256 MiB together, and up to 2 GiB if enough RAM is free. That is 12 to about 100 requests with an image of 15 MiB each. Above that the answer is the `503` or `529`, too. Requests that are still arriving do not count yet, up to 32&nbsp;MiB each (larger ones do, see below): if many clients send large images at the same moment, limit them in front of the server.
 
 With `DS41_VISION_ASYNC=1` the images are encoded one after another and give their memory back. So one request can bring more new images than the last column.
 
 An old image needs this memory again only if it is neither in the prefix cache nor in the feature cache. That is so after a restart of the server. On one Spark it can also happen later, because little RAM is left for the feature cache. Without `DS41_VISION_ASYNC=1`, a conversation with more images than the last column then gets the `400` until you remove some of them.
+
+### Raise the two limits
+
+One request with many new pictures, for example 43 of 1280×720, needs 462&nbsp;MiB for their pixels and gets a `400` with the defaults. The first Spark can take more:
+
+```bash
+DS41_ENV=(... DS41_VISION_HOST_MIB=512 DS41_HTTP_BODY_MIB=64)   # in cluster.conf
+```
+
+| Setting | Default | Range | What it limits |
+| :--- | ---: | ---: | :--- |
+| `DS41_VISION_HOST_MIB` | `256` | `256` to `1024` | Pixels of new images, all requests together |
+| `DS41_HTTP_BODY_MIB` | `32` | `1` to `256` | One HTTP request. Above it the answer is a `413` with the limit |
+
+- A value outside the range stops the start and names the setting.
+- What goes above the defaults needs free RAM above `DS41_MIN_FREE_MIB`. After loading the model the server checks for it, counting a larger request twice. If there is too little, the defaults stay and the log says so; `ds41-serve limits:` shows what is used. On one Spark the experts fill the RAM, so expect that there.
+- Memory can also get short later. Then a request gets a `503` or `529` and can be sent again. Requests above 32&nbsp;MiB share up to 1&nbsp;GiB while they arrive.
+- The other limits stay: 128 images and 26,214 image tokens per request.
 
 Requests with images are parked in the prefix cache together with their image spans, and no prefix is reused at or after an image that differs ([details](#prefix-reuse-and-feature-cache)). `DS41_PREFIX_XMODAL=0` keeps them out of the cache.
 

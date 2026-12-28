@@ -25,7 +25,6 @@ pub const MAX_IMAGES_PER_REQUEST: usize = 128;
 /// Rows of 10 KiB in the 256 MiB that the engine has for them, and as many as the feature cache holds.
 pub const MAX_VISION_TOKENS_PER_REQUEST: u32 = 26_214;
 pub const MAX_CONCURRENT_IMAGE_DECODES: usize = 2;
-pub const MAX_OUTSTANDING_VISION_HOST_BYTES: usize = 256 * 1024 * 1024; // 256 MiB aggregate cap
 pub const MAX_BASE64_BYTES: usize = 24 * 1024 * 1024; // 24 MiB base64 (~18 MiB raw)
 pub const MAX_RAW_IMAGE_BYTES: usize = 18 * 1024 * 1024;
 pub const MAX_IMAGE_DIM: u32 = 16_384;
@@ -53,7 +52,7 @@ extern "C" {
 
 // ============================================================================
 // Watchdog-safe Decode Concurrency Semaphore (max 2 concurrent C decodes, 6 looks into the cache)
-// and Aggregate Outstanding Host Patch Slab Reservation (<= 256 MiB)
+// and Aggregate Outstanding Host Patch Slab Reservation (<= limits::host_patch_bytes, 256 MiB by default)
 // ============================================================================
 
 struct DecodeSemaphore {
@@ -76,12 +75,12 @@ const IMAGES_NEVER_FIT: i32 = -1_000_000;
 /// Do the pixels of these images fit into the budget at all? If not, the code for `never_fit_text`.
 pub fn pixels_can_fit<'a>(images: impl Iterator<Item = &'a PreparedImage>) -> Result<(), i32> {
     let bytes: usize = images.map(|i| i.n_vit_h as usize * i.n_vit_w as usize * VISION_PATCH_DIM * 4).sum();
-    if bytes > MAX_OUTSTANDING_VISION_HOST_BYTES { Err(IMAGES_NEVER_FIT - bytes.div_ceil(1 << 20) as i32) } else { Ok(()) }
+    if bytes > crate::limits::host_patch_bytes() { Err(IMAGES_NEVER_FIT - bytes.div_ceil(1 << 20) as i32) } else { Ok(()) }
 }
 
 pub fn never_fit_text(rc: i32) -> Option<String> {
-    let (need, cap) = (IMAGES_NEVER_FIT.saturating_sub(rc), MAX_OUTSTANDING_VISION_HOST_BYTES >> 20);
-    (need > 0).then(|| format!("the pixels of the images in this request need {need} MiB, the server takes {cap} MiB at a time: send fewer or smaller ones"))
+    let (need, cap) = (IMAGES_NEVER_FIT.saturating_sub(rc), crate::limits::host_patch_bytes() >> 20);
+    (need > 0).then(|| format!("the pixels of the images in this request need {need} MiB, the server takes {cap} MiB at a time: send fewer or smaller ones, or raise DS41_VISION_HOST_MIB on the server"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,7 +239,8 @@ impl<'a> VisionHostGuard<'a> {
 
 impl VisionHostReservation {
     pub fn try_reserve(bytes: usize) -> Result<Self, String> {
-        Self::try_reserve_in(&OUTSTANDING_HOST_PATCH_BYTES, bytes, MAX_OUTSTANDING_VISION_HOST_BYTES)
+        let held = OUTSTANDING_HOST_PATCH_BYTES.load(Ordering::Acquire);
+        Self::try_reserve_in(&OUTSTANDING_HOST_PATCH_BYTES, bytes, free_ram_limit(held, bytes, crate::limits::host_patch_bytes()))
     }
 }
 
@@ -274,6 +274,15 @@ static PREPARING_BYTES: AtomicUsize = AtomicUsize::new(0);
 fn kept_file_limit(held: usize, available: Option<u64>, floor: u64, max: usize) -> usize {
     let bytes = available.map_or(0, |a| (held as u64).saturating_add(a).saturating_sub(floor));
     (bytes as usize).clamp(MIN_KEPT_FILE_BYTES, max)
+}
+
+/// The limit for `need` more bytes. Up to 256 MiB, the default of the limits, no look at the free RAM is needed.
+pub fn free_ram_limit(held: usize, need: usize, max: usize) -> usize {
+    if held.saturating_add(need) <= MIN_KEPT_FILE_BYTES {
+        MIN_KEPT_FILE_BYTES
+    } else {
+        kept_file_limit(held, crate::vision_cache::mem_available(), crate::vision_cache::min_free_bytes(), max)
+    }
 }
 
 /// Room for `need` bytes that a request keeps while it waits. The room is given back when the guard is dropped.

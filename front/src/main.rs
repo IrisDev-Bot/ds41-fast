@@ -11,6 +11,7 @@ mod dsml_parser;
 mod encoding1214;
 mod ffi;
 mod json_schema;
+mod limits;
 mod pace;
 mod response_store;
 mod responses;
@@ -38,7 +39,6 @@ const MAX_TOKENS_CAP: i32 = 131_072;
 const PEER_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 const METRICS_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_REQ_BYTES: usize = 32 * 1024 * 1024;
 const EOS_TOKEN_ID: i32 = 1;
 /// The ids that the engine knows as `<think>` and `</think>` (`include/ds41_config.h`).
 const THINK_TOKEN_IDS: (i32, i32) = (128_821, 128_822);
@@ -8192,18 +8192,14 @@ fn handle_http_with_backend<B: EngineBackend>(
         ("GET", "/v1/models") => {
             let catalog = backend.model_catalog();
             let max_len = backend.max_model_len();
-            let body = if let Some(glp_id) = &catalog.glp_id {
-                format!(
-                    r#"{{"object":"list","data":[{{"id":"{}","object":"model","owned_by":"ds41","max_model_len":{max_len}}},{{"id":"{}","object":"model","owned_by":"ds41","max_model_len":{max_len}}}]}}"#,
-                    json_escape(&catalog.primary_id),
-                    json_escape(glp_id),
-                )
-            } else {
-                format!(
-                    r#"{{"object":"list","data":[{{"id":"{}","object":"model","owned_by":"ds41","max_model_len":{max_len}}}]}}"#,
-                    json_escape(&catalog.primary_id),
-                )
-            };
+            // What a request gets without max_tokens, and the most that it can ask for.
+            let longest = max_len.min(MAX_TOKENS_CAP as usize);
+            let default = longest.min(DEFAULT_MAX_TOKENS as usize);
+            let models: Vec<String> = std::iter::once(&catalog.primary_id).chain(&catalog.glp_id).map(|id| format!(
+                r#"{{"id":"{}","object":"model","owned_by":"ds41","max_model_len":{max_len},"max_output_tokens":{longest},"default_output_tokens":{default}}}"#,
+                json_escape(id),
+            )).collect();
+            let body = format!(r#"{{"object":"list","data":[{}]}}"#, models.join(","));
             format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
@@ -8318,6 +8314,8 @@ enum HttpReadError {
     EofOrIo,
     TimedOut,
     PayloadTooLarge,
+    /// Requests above the default size have no room for one more now.
+    Overloaded,
     BadRequest(&'static str),
 }
 
@@ -8458,6 +8456,13 @@ fn read_full_http_request_inner<R: Read>(
     let mut decoded_body: Vec<u8> = Vec::new();
     let mut chunk_state = ChunkDecodeState::SizeLine;
     let mut wire_bytes_read: usize = 0;
+    let mut large = None; // room for a request above the default size
+    let mut make_room = |bytes: usize| {
+        if bytes > limits::DEFAULT_BODY_BYTES && large.is_none() {
+            large = Some(limits::reserve_arriving(bytes).ok_or(HttpReadError::Overloaded)?);
+        }
+        Ok(())
+    };
     let max_chunked_wire = max_bytes.saturating_mul(2).max(max_bytes.saturating_add(4096));
 
     loop {
@@ -8497,6 +8502,9 @@ fn read_full_http_request_inner<R: Read>(
             let hend = header_end.unwrap();
             chunk_buf.extend_from_slice(&chunk[..n]);
             let done = step_chunked_decoder(&mut chunk_buf, &mut decoded_body, &mut chunk_state, hend, max_bytes)?;
+            if decoded_body.len() > limits::DEFAULT_BODY_BYTES {
+                make_room(max_bytes)?; // it does not say how much comes
+            }
             // Bytes behind the end of the request don't count.
             if wire_bytes_read - if done { chunk_buf.len() } else { 0 } > max_chunked_wire {
                 return Err(HttpReadError::PayloadTooLarge);
@@ -8597,6 +8605,7 @@ fn read_full_http_request_inner<R: Read>(
                 if hend.checked_add(content_len).is_none_or(|total| total > max_bytes) {
                     return Err(HttpReadError::PayloadTooLarge);
                 }
+                make_room(hend + content_len)?;
                 if expect_continue && raw.len() - hend < content_len {
                     send_continue(stream).map_err(|_| HttpReadError::EofOrIo)?;
                 }
@@ -8617,6 +8626,18 @@ fn read_full_http_request_inner<R: Read>(
     String::from_utf8(raw).map_err(|_| HttpReadError::BadRequest("invalid UTF-8 in HTTP request"))
 }
 
+/// Throws away what a client still sends after its refusal. Closing before that resets the connection, and the answer is lost.
+fn read_off(stream: &mut TcpStream, limit: Duration) {
+    let deadline = Instant::now() + limit;
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let mut chunk = [0u8; 65536];
+    while let Some(left) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) {
+        if stream.set_read_timeout(Some(left)).is_err() || !matches!(stream.read(&mut chunk), Ok(n) if n > 0) {
+            break;
+        }
+    }
+}
+
 fn read_full_http_request_tcp(stream: &mut TcpStream, head: &mut bool) -> Result<String, HttpReadError> {
     read_full_http_request_inner(
         stream,
@@ -8628,7 +8649,7 @@ fn read_full_http_request_tcp(stream: &mut TcpStream, head: &mut bool) -> Result
             let _ = s.set_read_timeout(Some(rem));
         },
         READ_TIMEOUT,
-        MAX_REQ_BYTES,
+        limits::body_bytes(),
         head,
     )
 }
@@ -8654,7 +8675,7 @@ fn read_full_http_request_rw<S: Read + Write>(
 
 #[cfg(test)]
 fn read_full_http_request(stream: &mut impl Read) -> Result<String, HttpReadError> {
-    read_full_http_request_inner(stream, |_| Ok(()), |_, _| {}, READ_TIMEOUT, MAX_REQ_BYTES, &mut false)
+    read_full_http_request_inner(stream, |_| Ok(()), |_, _| {}, READ_TIMEOUT, limits::DEFAULT_BODY_BYTES, &mut false)
 }
 
 #[cfg(test)]
@@ -8885,6 +8906,10 @@ fn main() {
             std::process::exit(2);
         }
     }
+    let limits = limits::Limits::from_env().unwrap_or_else(|err| {
+        eprintln!("ds41-serve: {err}");
+        std::process::exit(2);
+    });
 
     let load_cfg = ffi::EngineLoadConfig {
         rank: cli.rank,
@@ -9016,6 +9041,7 @@ fn main() {
         std::process::exit(2);
     }
 
+    limits.install();
     let listener = TcpListener::bind(&cli.bind_addr).expect("bind TCP listener");
     let _ = listener.set_nonblocking(true);
     let driver = Arc::new(EngineDriver::new_with_catalog(Arc::clone(&engine), model_catalog));
@@ -9101,17 +9127,26 @@ fn main() {
                     serve_owned_http_request(&drv, &tok, allow_remote_bind, req, &mut writer, &disconnected);
                 }
                 Err(err) => {
+                    let unread = matches!(err, HttpReadError::PayloadTooLarge | HttpReadError::Overloaded);
                     let resp = match err {
                         HttpReadError::BadRequest(msg) =>
                             http_json_error("400 Bad Request", &format!(r#"{{"error":"{}"}}"#, json_escape(msg))),
                         HttpReadError::PayloadTooLarge =>
-                            http_json_error("413 Payload Too Large", r#"{"error":"request payload too large"}"#),
+                            http_json_error("413 Payload Too Large", &format!(
+                                r#"{{"error":"request payload too large: the server takes {} MiB, DS41_HTTP_BODY_MIB on the server sets it"}}"#,
+                                limits::body_bytes() >> 20,
+                            )),
+                        HttpReadError::Overloaded =>
+                            http_json_error("503 Service Unavailable", r#"{"error":"no free memory for another large request right now, try again later"}"#),
                         HttpReadError::TimedOut =>
                             http_json_error("408 Request Timeout", r#"{"error":"request read timeout"}"#),
                         HttpReadError::EofOrIo => return,
                     };
                     let _ = s.write_all(omit_body_for_head(head, resp).as_bytes());
                     let _ = s.flush();
+                    if unread {
+                        read_off(&mut s, Duration::from_secs(5));
+                    }
                 }
             }
         });
@@ -9461,7 +9496,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         }
         let mut bad = &b"HEAD / HTTP/1.1\r\nContent-Length: bad\r\n\r\n"[..];
         let mut head = false;
-        let err = read_full_http_request_inner(&mut bad, |_| Ok(()), |_, _| {}, READ_TIMEOUT, MAX_REQ_BYTES, &mut head);
+        let err = read_full_http_request_inner(&mut bad, |_| Ok(()), |_, _| {}, READ_TIMEOUT, limits::DEFAULT_BODY_BYTES, &mut head);
         assert!(head && matches!(err, Err(HttpReadError::BadRequest(_))));
     }
 
@@ -11354,6 +11389,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         let models_resp = handle_http_with_driver(&driver, &tok, "GET /v1/models HTTP/1.1\r\n\r\n");
         assert!(models_resp.starts_with("HTTP/1.1 200 OK"));
         assert!(models_resp.contains("\"owned_by\":\"ds41\""), "models_resp={models_resp}");
+        assert!(models_resp.contains(r#""max_output_tokens":131072,"default_output_tokens":8192}"#), "models_resp={models_resp}");
 
         let (mut tcp, mut cli) = socket_pair();
         let drv_srv = Arc::clone(&driver);
@@ -11778,6 +11814,84 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             read_full_http_request_rw(&mut srv2, Duration::from_secs(1), 512),
             Err(HttpReadError::PayloadTooLarge)
         );
+    }
+
+    #[test]
+    fn requests_above_the_default_size_share_the_free_memory() {
+        // The room that they share belongs to the process. Nothing else in the tests is as large.
+        const MIB: usize = 1 << 20;
+        let read = |head: &str, body: &[u8]| {
+            let head = format!("POST /v1/tokenize HTTP/1.1\r\nHost: 127.0.0.1\r\n{head}\r\n\r\n");
+            let mut stream = head.as_bytes().chain(body);
+            read_full_http_request_with_limits(&mut stream, Duration::from_secs(60), 48 * MIB).map(|r| r.len())
+        };
+        let large = vec![b' '; 40 * MIB];
+        let length = format!("Content-Length: {}", large.len());
+        let mut chunked = format!("{:x}\r\n", large.len()).into_bytes();
+        chunked.extend_from_slice(&large);
+        chunked.extend_from_slice(b"\r\n0\r\n\r\n");
+        assert!(read(&length, &large).unwrap() > large.len());
+        assert!(read("Transfer-Encoding: chunked", &chunked).unwrap() > large.len());
+        assert_eq!(read("Content-Length: 60000000", b""), Err(HttpReadError::PayloadTooLarge));
+        // Others are arriving already. The default size needs no room.
+        let others = limits::reserve_arriving(230 * MIB).unwrap();
+        if vision_cache::mem_available().is_none() {
+            assert_eq!(read(&length, &large), Err(HttpReadError::Overloaded));
+            assert_eq!(read("Transfer-Encoding: chunked", &chunked), Err(HttpReadError::Overloaded));
+        }
+        assert!(read("Content-Length: 1048576", &large[..MIB]).is_ok());
+        drop(others);
+        assert!(read(&length, &large).is_ok());
+    }
+
+    #[test]
+    fn a_client_that_still_sends_gets_its_refusal() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let sender = std::thread::spawn(move || {
+            client.write_all(&vec![b' '; 8 << 20]).unwrap();
+            let mut answer = String::new();
+            client.read_to_string(&mut answer).unwrap();
+            answer
+        });
+        server.read_exact(&mut [0; 100]).unwrap();
+        server.write_all(b"too large").unwrap();
+        read_off(&mut server, Duration::from_secs(60));
+        drop(server);
+        assert_eq!(sender.join().unwrap(), "too large");
+    }
+
+    #[test]
+    fn raised_limits_let_one_request_bring_more_images() {
+        if std::env::var_os("OWN_TEST_PROCESS").is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::raised_limits_let_one_request_bring_more_images"])
+                .envs([("OWN_TEST_PROCESS", "1"), ("DS41_VISION_HOST_MIB", "512"), ("DS41_HTTP_BODY_MIB", "64"), ("DS41_MIN_FREE_MIB", "3072")])
+                .output().unwrap();
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        limits::Limits::from_env().unwrap().set();
+        assert_eq!((limits::host_patch_bytes(), limits::body_bytes()), (512 << 20, 64 << 20));
+        let small = |patches: usize| {
+            let img = vision_cache::Grid { n_vit_h: 39, n_vit_w: 39, n_llm_h: 13, n_llm_w: 13, span_tokens: 184 };
+            let bare = vision_cache::FeatureCache::new(0, 0, false, Box::new(|| None));
+            bare.activate(b"w");
+            let raw = vision::parse_data_image_url(&tagged_png_url("raised")).unwrap();
+            bare.admit(bare.source_id(&raw), img, None);
+            let images: Vec<_> = (0..patches).map(|_| vision::resolve_image(raw.clone(), &bare).unwrap()).collect();
+            vision::pixels_can_fit(images.iter())
+        };
+        assert_eq!(small(128), Ok(())); // 437 MiB
+        let text = vision::never_fit_text(small(151).unwrap_err()).unwrap();
+        assert!(text.contains("need 516 MiB, the server takes 512 MiB") && text.contains("DS41_VISION_HOST_MIB"), "{text}");
+        // Without /proc/meminfo nothing above the default is given out, because nobody knows whether it is there.
+        if vision_cache::mem_available().is_none() {
+            let held = vision::VisionHostReservation::try_reserve(250 << 20).unwrap();
+            assert!(vision::is_overload(&vision::VisionHostReservation::try_reserve(10 << 20).unwrap_err()));
+            drop(held);
+        }
     }
 
     #[test]
@@ -12777,7 +12891,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             assert!(r.starts_with("HTTP/1.1 400 ") && r.contains(text) && r.contains("invalid_request_error"), "{r}");
         }
         assert_eq!(vision::outstanding_vision_host_bytes(), 0);
-        let others = vision::VisionHostReservation::try_reserve(vision::MAX_OUTSTANDING_VISION_HOST_BYTES).unwrap();
+        let others = vision::VisionHostReservation::try_reserve(limits::DEFAULT_HOST_PATCH_BYTES).unwrap();
         let r = chat(&one);
         assert!(r.starts_with("HTTP/1.1 503 ") && r.contains("try again"), "{r}");
         drop(others);
@@ -12818,7 +12932,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
 
         // A library without ds41_engine_submit_images copies the pixels at once, so all of them must be there.
         let old = ffi::LoadedEngine::load_with_cfg(default_lib_path(), &cfg).unwrap().without_image_refs();
-        let others = vision::VisionHostReservation::try_reserve(vision::MAX_OUTSTANDING_VISION_HOST_BYTES).unwrap();
+        let others = vision::VisionHostReservation::try_reserve(limits::DEFAULT_HOST_PATCH_BYTES).unwrap();
         let mut images = [vision::resolve_image(vision::parse_data_image_url(&tagged_png_url("old")).unwrap(), &bare).unwrap()];
         let ids = vec![encoding1214::IMAGE_TOKEN_ID; 184];
         let mut go = || engine_submit(&old, &short_req(1, 1), &ids, &mut images, &ffi::Ds41SubmitOpts::default()).0;
@@ -12870,7 +12984,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         };
         assert_eq!((compare(0..75, 0, None), compare(0..76, 1, None)), (Ok(()), Ok(())));
         assert!(vision::never_fit_text(compare(0..76, 0, None).unwrap_err().rc()).unwrap().contains("need 260 MiB"));
-        let others = vision::VisionHostReservation::try_reserve(vision::MAX_OUTSTANDING_VISION_HOST_BYTES).unwrap();
+        let others = vision::VisionHostReservation::try_reserve(limits::DEFAULT_HOST_PATCH_BYTES).unwrap();
         assert_eq!(compare(0..1, 0, None), Err(vision::SubmitResolveError::Engine(ffi::DS41_ERR_OOM_FLOOR)));
         drop(others);
         // No job runs for a request that can never fit, and none for an image in the prefix.
@@ -13435,7 +13549,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         // The same with other requests that leave room for two images only: the first one is given back for the third.
         let raw = vision::parse_data_image_url(&tagged_png_url("d-2")).unwrap();
         cache.admit(cache.source_id(&raw), vision_cache::Grid { n_vit_h: 39, n_vit_w: 39, n_llm_h: 13, n_llm_w: 13, span_tokens: 184 }, None);
-        let others = vision::VisionHostReservation::try_reserve(vision::MAX_OUTSTANDING_VISION_HOST_BYTES - 2 * 39 * 39 * 588 * 4).unwrap();
+        let others = vision::VisionHostReservation::try_reserve(limits::DEFAULT_HOST_PATCH_BYTES - 2 * 39 * 39 * 588 * 4).unwrap();
         let gone = run(3, None, [2, 0, 0], "d");
         // With encoder jobs only the one of the third image runs: the second one still has its pixels, but the first can not come back.
         let raw = vision::parse_data_image_url(&tagged_png_url("j-2")).unwrap();
@@ -13454,7 +13568,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         let (small, large) = (39 * 39 * 588 * 4, (g.n_vit_h * g.n_vit_w) as usize * 588 * 4);
         assert!(large > small && large < 2 * small);
         cache.admit(cache.source_id(&tall), g, None);
-        let others = vision::VisionHostReservation::try_reserve(vision::MAX_OUTSTANDING_VISION_HOST_BYTES - small - large).unwrap();
+        let others = vision::VisionHostReservation::try_reserve(limits::DEFAULT_HOST_PATCH_BYTES - small - large).unwrap();
         assert_eq!(run(3, None, [2, 1, 1], "tall"), Ok(()));
         drop(others);
         assert_eq!(vision::outstanding_vision_host_bytes(), 0);

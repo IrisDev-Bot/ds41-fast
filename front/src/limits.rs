@@ -1,0 +1,119 @@
+//! Two limits of the server that can be raised: the memory for the pixels of new images (`DS41_VISION_HOST_MIB`) and the size of
+//! an HTTP request (`DS41_HTTP_BODY_MIB`). What goes above the defaults also needs free RAM, at the start and for each request.
+
+use crate::vision::{free_ram_limit, VisionHostGuard, VisionHostReservation};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const MIB: usize = 1 << 20;
+pub const DEFAULT_HOST_PATCH_BYTES: usize = 256 * MIB;
+pub const DEFAULT_BODY_BYTES: usize = 32 * MIB;
+/// All requests larger than the default together, while they arrive.
+const MAX_ARRIVING_BYTES: usize = 1 << 30;
+
+static HOST_PATCH_BYTES: AtomicUsize = AtomicUsize::new(DEFAULT_HOST_PATCH_BYTES);
+static BODY_BYTES: AtomicUsize = AtomicUsize::new(DEFAULT_BODY_BYTES);
+static ARRIVING_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+pub fn host_patch_bytes() -> usize {
+    HOST_PATCH_BYTES.load(Ordering::Relaxed)
+}
+
+pub fn body_bytes() -> usize {
+    BODY_BYTES.load(Ordering::Relaxed)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    pub host_patch_bytes: usize,
+    pub body_bytes: usize,
+}
+
+impl Limits {
+    pub fn from_env() -> Result<Self, String> {
+        Self::parse(|name| std::env::var_os(name).map(|v| v.to_string_lossy().into_owned()))
+    }
+
+    fn parse(get: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let mib = |name: &str, default: usize, min: usize, max: usize| match get(name) {
+            Some(v) if !v.trim().is_empty() => match v.trim().parse::<usize>() {
+                Ok(n) if (min..=max).contains(&n) => Ok(n * MIB),
+                _ => Err(format!("{name}={v}: expected a whole number of MiB from {min} to {max}")),
+            },
+            _ => Ok(default),
+        };
+        Ok(Self {
+            host_patch_bytes: mib("DS41_VISION_HOST_MIB", DEFAULT_HOST_PATCH_BYTES, 256, 1024)?,
+            body_bytes: mib("DS41_HTTP_BODY_MIB", DEFAULT_BODY_BYTES, 1, 256)?,
+        })
+    }
+
+    /// `free` is the RAM above the floor of the server once the model is loaded. If the part above the defaults does not fit,
+    /// the defaults stay, and the text says why.
+    fn that_fit(self, free: Option<u64>) -> (Self, Option<String>) {
+        // A body is there twice for a moment: as it came, and as the values read from it.
+        let more = self.host_patch_bytes - DEFAULT_HOST_PATCH_BYTES + 2 * self.body_bytes.saturating_sub(DEFAULT_BODY_BYTES);
+        match free {
+            Some(free) if more as u64 > free => (
+                Self { host_patch_bytes: DEFAULT_HOST_PATCH_BYTES, body_bytes: self.body_bytes.min(DEFAULT_BODY_BYTES) },
+                Some(format!(
+                    "DS41_VISION_HOST_MIB and DS41_HTTP_BODY_MIB need {} MiB more than the defaults, but only {} MiB are free above DS41_MIN_FREE_MIB: the defaults stay",
+                    more / MIB, free >> 20
+                )),
+            ),
+            _ => (self, None),
+        }
+    }
+
+    /// Call it once the model is loaded.
+    pub fn install(self) {
+        let free = crate::vision_cache::mem_available().map(|a| a.saturating_sub(crate::vision_cache::min_free_bytes()));
+        let (fit, why) = self.that_fit(free);
+        if let Some(why) = why {
+            eprintln!("ds41-serve: {why}");
+        }
+        fit.set();
+        eprintln!("ds41-serve limits: vision_host_mib={} http_body_mib={}", fit.host_patch_bytes / MIB, fit.body_bytes / MIB);
+    }
+
+    pub fn set(self) {
+        HOST_PATCH_BYTES.store(self.host_patch_bytes, Ordering::Relaxed);
+        BODY_BYTES.store(self.body_bytes, Ordering::Relaxed);
+    }
+}
+
+/// Room for a request that is larger than the default, while it arrives. `None`: not now.
+pub fn reserve_arriving(bytes: usize) -> Option<VisionHostReservation> {
+    let held = ARRIVING_BYTES.load(Ordering::Acquire);
+    VisionHostGuard::try_reserve_in(&ARRIVING_BYTES, bytes, free_ram_limit(held, bytes, MAX_ARRIVING_BYTES)).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(patches: &str, body: &str) -> Result<Limits, String> {
+        Limits::parse(|name| Some(if name == "DS41_VISION_HOST_MIB" { patches } else { body }.to_string()))
+    }
+
+    #[test]
+    fn limits_have_a_range_and_need_free_ram() {
+        let default = Limits { host_patch_bytes: 256 * MIB, body_bytes: 32 * MIB };
+        assert_eq!(Limits::parse(|_| None), Ok(default));
+        assert_eq!(parse("", " "), Ok(default));
+        let raised = parse("512", "64").unwrap();
+        assert_eq!(raised, Limits { host_patch_bytes: 512 * MIB, body_bytes: 64 * MIB });
+        for (patches, body, name) in [("255", "32", "VISION_HOST"), ("1025", "32", "VISION_HOST"), ("256", "0", "HTTP_BODY"),
+                                      ("256", "257", "HTTP_BODY"), ("1g", "32", "VISION_HOST"), ("-1", "32", "VISION_HOST")] {
+            let err = parse(patches, body).unwrap_err();
+            assert!(err.contains(name) && err.contains("MiB from"), "{err}");
+        }
+        assert_eq!(raised.that_fit(None), (raised, None));
+        assert_eq!(raised.that_fit(Some(320 << 20)), (raised, None));
+        let (fit, why) = raised.that_fit(Some(319 << 20));
+        assert_eq!(fit, default);
+        assert!(why.unwrap().contains("need 320 MiB more than the defaults, but only 319 MiB are free"));
+        // The defaults and less never need a check.
+        let small = parse("256", "1").unwrap();
+        assert_eq!(small.that_fit(Some(0)), (small, None));
+    }
+}

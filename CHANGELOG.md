@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+**Added**
+
+- **More new pictures in one request:** the memory for their pixels (256&nbsp;MiB) and the size of a request (32&nbsp;MiB) can be raised with `DS41_VISION_HOST_MIB` and `DS41_HTTP_BODY_MIB` ([how](docs/vision.md#raise-the-two-limits)). The defaults stay, and the error texts name the limits. A client that is still sending now gets the `413`, too; before, the connection was often cut. Asked for by `@Muwahhidun` ([#79](https://github.com/knapcio/ds41-fast/issues/79)).
+- **`/v1/models`** also shows `max_output_tokens` and `default_output_tokens` ([#78](https://github.com/knapcio/ds41-fast/issues/78)).
+
 **Fixed**
 
 - **Sorted memory with kernel 7.0 and driver 580:** three of four Sparks threw the sorting away, because the kind of 2.6 to 5.0% of the memory pages stayed unclear and 2% was the limit. Now it counts whether enough pages of a known kind are there for the weights ([`DS41_PAGE_KINDS`](docs/tuning.md#ds41_page_kinds)). As on all sorted machines, 0.3 to 0.5&nbsp;GiB less stay free then on four Sparks. Sorting decides only where the weights lie, not what they are: on one Spark three test texts were the same as with v0.20.3.
