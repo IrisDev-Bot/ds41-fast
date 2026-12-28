@@ -7,6 +7,7 @@
 #define DS41_TP4_RUNTIME_HOST_TP2_ONLY 1
 #include "ds41_tp2_split_moe.cuh"
 #include "ds41_tp4_runtime.hpp"
+#include "tp2_quiesce.hpp"
 
 #include <algorithm>
 #include <array>
@@ -948,9 +949,49 @@ void test_promotion_stream_joins() {
     CHECK(arrive2 < kernel.find("if (discard_partials_l2) {"));
 }
 
+void test_quiesce() {
+    static ds41::tp2::Tp2DoorbellAbi db;
+    static int tick, done, promo, fault;
+    quiesce::ds41::tp2::clock_ns = []() -> uint64_t {
+        CHECK(tick <= 32);
+        if (tick == done) {
+            db.out_promo_seq = 7;
+            db.store_done_seq_release(7);
+        }
+        if (tick == promo) db.store_promo_done_seq_release(7);
+        if (tick == fault) db.store_fault_release(1);
+        return uint64_t(tick++) * 1000000000ULL;
+    };
+    const auto run = [](bool guard, int d, int p, int f, bool ok, bool timeout) {
+        db.reset();
+        db.store_req_seq_release(7);
+        tick = 0; done = d; promo = p; fault = f;
+        uint32_t word = 0;
+        quiesce::Ds41Tp4Runtime rt{&db, &word, guard};
+        CHECK(rt.tp2_quiesce_decode(nullptr) == ok && rt.poisoned == !ok);
+        CHECK(word == (timeout ? ds41::tp2::kTp2FaultTimeout : 0u));
+        if (ok) CHECK(db.load_promo_done_seq_acquire() == 7);
+        if (f > 0) CHECK(tick == f + 1);
+    };
+    for (bool guard : {false, true}) {
+        run(guard, 7, 9, -1, guard, !guard);
+        run(guard, 2, 8, -1, guard, !guard);
+        run(guard, -1, -1, -1, false, true);
+        run(guard, 2, -1, -1, false, true);
+        run(guard, -1, -1, 2, false, false);
+        run(guard, 1, -1, 3, false, false);
+    }
+    run(true, 1, 31, -1, true, false); // released between the last poll and the clock read
+    run(true, 1, 31, 31, false, true);
+    run(true, 31, 31, -1, true, false);
+    run(true, 31, 31, 31, false, true);
+    quiesce::ds41::tp2::clock_ns = nullptr;
+}
+
 } // namespace
 
 int main() {
+    test_quiesce();
     test_promotion_stream_joins();
     test_prefill_hot_slice_partitioning();
     test_prefill_hot_bank_interleaving_0ulp_parity();
