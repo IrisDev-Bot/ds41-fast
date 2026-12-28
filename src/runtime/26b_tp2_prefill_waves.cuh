@@ -794,7 +794,11 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
             }
         }
         for (int e = 0; e < kNumRoutedExperts; ++e) t += (e ? "," : "") + std::to_string(pairs[static_cast<size_t>(e)]);
-        t += "]}\n";
+        t += "]";
+        if (tp2_shared_copy_range_.begin && joined && !tp2_copy_refs_.empty()) {
+            t += ",\"copy_slots\":" + std::to_string(tp2_copy_refs_.size());
+        }
+        t += "}\n";
     }
     if (forward_is_prefill_) tp2_idle_.note_prompt(static_cast<uint32_t>(layer), active.data(), rows);
     std::vector<ds41::tp2::PrefillAdmitEntry> seeds;

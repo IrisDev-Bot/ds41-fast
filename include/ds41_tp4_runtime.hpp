@@ -6248,8 +6248,8 @@ private:
     float*           d_tp2_join_pair_rw_     = nullptr;
     uint8_t*         d_tp2_join_pair_slot_   = nullptr;
 
-    // DS41_PREFILL_COPY_COLD: slots in device memory for the cold experts of a joined wave. The layer-major pass borrows
-    // them with its frames (Tp1LmOps::borrow) and gives them back with them, so the list is empty outside of that pass.
+    // DS41_PREFILL_COPY_COLD: slots borrowed with the layer-major frames, or from scratch for one shared sweep.
+    ds41::tp2_ws::Span    tp2_shared_copy_range_{};
     int                   tp2_copy_slots_ = 0;
     std::vector<uint8_t*> tp2_copy_refs_;
 };

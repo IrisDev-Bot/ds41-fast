@@ -1163,6 +1163,9 @@ bool Ds41Tp4Runtime::init(
         d_moe_pair_out_    = sptrs.moe_pair_out;
         d_moe_out_band_    = sptrs.moe_out_band;
 
+        tp2_shared_copy_range_ = ds41::tp2_prefill_tma::shared_copy_range(
+            W, ws_loan ? std::getenv("DS41_PREFILL_SHARED_COPY") : nullptr,
+            reinterpret_cast<uintptr_t>(d_pf_scratch_arena_), arena.mark(), reinterpret_cast<uintptr_t>(d_o_local_));
         if (pf_scratch_enabled_) {
             std::fprintf(stderr,
                          "[ds41_tp4] rank=%d DS41_PF_SCRATCH=1 (arena %.2f MiB, c4_topk %.2f MiB, separate %.2f MiB, net_saved %.2f MiB for max_M=%d)\n",

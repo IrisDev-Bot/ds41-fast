@@ -597,6 +597,7 @@ std::vector<Row> table() {
              using namespace ds41::tp1_lm;
              return b(copy_slots_from_env(1) == kCopySlots && copy_slots_from_env(2) == 0);
          }},
+        {"DS41_PREFILL_SHARED_COPY", "0", kOptIn, [] { return b(ds41::tp2_prefill_tma::shared_copy_range(1, std::getenv("DS41_PREFILL_SHARED_COPY"), 4096u, 1u, 8192u).begin != 0u); }},
         {"DS41_TP1_LAYER_MAJOR_TAIL", "1", kOn, [] {
              // On at one node only.
              using ds41::tp1_lm::short_tail_from_env;

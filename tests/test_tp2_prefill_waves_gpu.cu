@@ -25,6 +25,7 @@
 //        --time-w2: 3 with the shared expert in front against 5, in milliseconds.
 //        --time-rows: a layer in the scalar and in the tensor-core kernels, in milliseconds, on captured routings.
 //        --time-hints: 5 without and with L2 hints, in milliseconds, on captured routings (width 1152, repository root).
+//        --shared-copy: shared encoder waves with and without workspace copies (width 2304).
 // Exit code: 0 = every byte equal, 1 = a difference or a CUDA error.
 #ifndef DS41_FIXTURE_INTER
 #define DS41_FIXTURE_INTER 1152 // 2304: the slots of one node
@@ -77,7 +78,7 @@ struct Slots {
     std::vector<tma::TensorMapBytes> maps, pipe_maps;
 
     // One scale row in `wide_one_in` is wide: 100 in the byte tests, 2,300 as in the real weights to measure time.
-    explicit Slots(unsigned wide_one_in = 100) {
+    explicit Slots(unsigned wide_one_in = 100, int copies = kCopySlots) : copy_packed(size_t(copies) * kPacked) {
         pattern<<<768, 256>>>(mem.p, mem.n, 77, 255);
         std::mt19937 rng(78);
         std::vector<uint8_t> s(size_t(kH) * kI / 32);
@@ -105,7 +106,7 @@ struct Slots {
         }
         index.clear(kRaw);
         CHECK_TRUE(index.add_slab(mem.p, kAllSlots) && index.add_slab(packed.p, kAllSlots, /*compact=*/true) &&
-                   index.add_slab(copy.p, kCopySlots) && index.add_slab(copy_packed.p, kCopySlots, /*compact=*/true), "slabs");
+                   index.add_slab(copy.p, kCopySlots) && index.add_slab(copy_packed.p, copies, /*compact=*/true), "slabs");
         maps.resize(2 * size_t(index.size()));
         pipe_maps.resize(maps.size());
         CHECK_TRUE(index.for_each([&](int32_t i, const uint8_t* slot) {
@@ -331,7 +332,7 @@ struct Rig {
     // number of launches. `queued`: nothing waits for the GPU between the waves, as in the runtime. Bank slots and copy
     // slots then get new experts while earlier waves are still running. Otherwise every launch ends before the next one.
     int joined_sweep(const std::vector<Chunk*>& chunks, const std::array<bool, kE>& resident, bool alias, Form form, int cap,
-                     bool queued) {
+                     bool queued, const std::vector<uint8_t*>& refs = {}) {
         struct Tables {
             int M = 0, n_act = 0;
             std::array<int32_t, kE> active_exp{};
@@ -384,9 +385,10 @@ struct Rig {
             if (queued) (void)read_bank(wave, wi, form, bases);
             // As tp2_copy_cold() does it, for every expert with rows. All waves use the same few slots.
             uint16_t eids[kE];
-            const int n_copies = tma::plan_copies(wave.active_cold_eids, pairs_of, copy_cold, eids, /*min_rows=*/1);
+            const int n_copies = refs.empty() ? tma::plan_copies(wave.active_cold_eids, pairs_of, copy_cold, eids, /*min_rows=*/1)
+                                              : tma::plan_copies(wave.active_cold_eids, pairs_of, int(refs.size()), eids);
             for (int i = 0; i < n_copies; ++i, ++copied) {
-                uint8_t* const to = slots.copy_ref(i, form != Form::kRaw);
+                uint8_t* const to = refs.empty() ? slots.copy_ref(i, form != Form::kRaw) : refs[size_t(i)];
                 CHECK_CUDA(sp::launch_tp2_fill_resident_slot(to, bases[eids[i]], form == Form::kCompactFile ? kPacked : kSlot,
                                                              copy_words.p, copy_words.p + 1, kSms, compute));
                 bases[eids[i]] = to;
@@ -431,7 +433,7 @@ struct Rig {
             overlapped += wi > 0 && cudaEventQuery(used[bank ^ 1u]) == cudaErrorNotReady;
         }
         check_tickets();
-        CHECK_TRUE(copy_cold == 0 || copy_waves >= 3, "the copy slots were not used by three waves");
+        CHECK_TRUE((copy_cold == 0 && refs.empty()) || copy_waves >= 3, "the copy slots were not used by three waves");
         CHECK_TRUE(copy_words.get()[1] == 0u, "fault of a copy");
         return launches;
     }
@@ -811,6 +813,40 @@ int several_chunks(Rig& rig, const std::vector<Chunk*>& chunks, bool joined_only
     return checks;
 }
 
+void shared_copy() {
+    constexpr int n = ds41::tp1_lm::kCopySlots, m = 16384;
+    Slots slots(100, n + 2);
+    Rig rig(slots, m, 4 * m + 403);
+    std::vector<uint8_t*> loan;
+    for (int i = 0; i < n + 2; ++i) loan.push_back(slots.copy_packed.p + size_t(i) * kPacked);
+    const ds41::tp2_ws::Span range{reinterpret_cast<uintptr_t>(loan[1]), reinterpret_cast<uintptr_t>(loan.back())};
+    ds41::tp2_ws::Owner owner;
+    owner.large = 1;
+    const auto on = residents(132, 11);
+    Chunk a(zipf(m, 1.1, 21), 31), b(zipf(m, 0.9, 22), 32), c(sample_weights(m, std::vector<double>(kE, 1.0), 23), 33),
+          d(zipf(m, 1.2, 24), 34), tail(zipf(403, 1.1, 25), 35);
+    std::vector<Chunk*> chunks{&a, &b, &c};
+    for (int rows : {3 * m, 4 * m, 4 * m + 403}) {
+        std::vector<uint8_t*> refs;
+        tma::shared_copy_refs(19, rows, owner, range, loan, slots.index, kPacked, n, refs);
+        CHECK_TRUE(refs.size() == n, "workspace copy slots");
+        rig.joined_sweep(chunks, on, true, Form::kCompactFile, m * 6, true);
+        std::vector<std::vector<float>> expected;
+        for (Chunk* ch : chunks) expected.push_back(ch->out.get());
+        slots.copy_packed.fill(0x7f);
+        rig.joined_sweep(chunks, on, true, Form::kCompactFile, m * 6, true, refs);
+        for (size_t s = 0; s < chunks.size(); ++s) chunks[s]->out.compare(expected[s], "shared copy");
+        std::vector<uint8_t> guard(kPacked);
+        for (auto* p : {loan.front(), loan.back()}) {
+            CHECK_CUDA(cudaMemcpy(guard.data(), p, guard.size(), cudaMemcpyDeviceToHost));
+            CHECK_TRUE(std::all_of(guard.begin(), guard.end(), [](uint8_t v) { return v == 0x7f; }), "workspace guard");
+        }
+        std::printf("PASS shared copy: %d rows, %d copies, 0 ULP\n", rows, std::exchange(rig.copied, 0));
+        if (rows == 3 * m) chunks.push_back(&d);
+        if (rows == 4 * m) chunks.push_back(&tail);
+    }
+}
+
 // Milliseconds of W1/W3 alone with captured routings, one wave of all experts: P43A, then the pipelined kernel. The order
 // alternates. `saved` is the median of the paired differences.
 void time_w1w3(const std::string& path, int reps, const std::vector<int>& rows) {
@@ -1047,6 +1083,8 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
     std::vector<int> rows(std::begin(kRowsDefault), std::end(kRowsDefault));
     int reps = 0;
+    const bool copy = argc == 2 && std::strcmp(argv[1], "--shared-copy") == 0;
+    if (copy) --argc;
     if (argc > 2 && std::strcmp(argv[1], "--time") == 0) { reps = std::atoi(argv[2]); argc -= 2; argv += 2; }
     const bool time = argc > 1 && std::strcmp(argv[1], "--time-w2") == 0;
     if (time) { --argc; ++argv; }
@@ -1080,6 +1118,12 @@ int main(int argc, char** argv) {
     }
     CHECK_CUDA(init_tp2_w2_hints());
 
+    if (copy) {
+        CHECK_TRUE(kI == 2304, "shared copies need width 2304");
+        shared_copy();
+        std::puts("PASS");
+        return 0;
+    }
     if (hint_reps > 0) {
         CHECK_TRUE((tp2_w2_hints_v<true, true, false, kI>), "only width 1152 has a W2 kernel with hints");
         time_hints(hint_reps, rows);
@@ -1137,6 +1181,6 @@ int main(int argc, char** argv) {
         checks += several_chunks(rig, {&a, &b, &c, &d, &y}, /*joined_only=*/true);
         checks += several_chunks(rig, {&a, &c, &d, &f, &two}, /*joined_only=*/true);
     }
-    std::printf("PASS test_tp2_prefill_waves_gpu, width %d: %d comparisons, 0 ULP\n", kI, checks);
+    std::printf("PASS test_tp2_prefill_waves_gpu, width %d: %d comparisons, 0 ULP\nPASS\n", kI, checks);
     return 0;
 }

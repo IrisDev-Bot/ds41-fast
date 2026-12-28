@@ -1,6 +1,8 @@
 // Two-rank prefill waves on the host: tensor-map tables of a wave, slots of the cold banks, the startup gate of the
 // 32K layer-major encoder, and the tails of several prompts behind one pass over the experts.
 
+#include "ds41_longctx_decode.hpp"
+#include "ds41_scratch_arena.hpp"
 #include "ds41_prefill_w1w3_tiled.cuh"
 #include "ds41_prefill_w2_direct_mr_plan.hpp"
 #include "ds41_tp2_compact_slot.hpp"
@@ -640,7 +642,86 @@ void test_copy_plan() {
     CHECK(tma::plan_copies(std::vector<uint16_t>{}, rows, 24, out) == 0);
 }
 
+void test_shared_copies() {
+    namespace ar = ds41::scratch_arena;
+    namespace ws = ds41::tp2_ws;
+    constexpr uintptr_t base = 1ULL << 34;
+    const auto raw = ds41::tp::make_offload_blob_offsets(2304);
+    const auto packed = tp2::compact_slot_layout(raw).stride_bytes;
+    const auto layout = [](const ar::RuntimeScratchDims& dims, auto& spans) {
+        ar::ScratchArena a{};
+        ar::RuntimeScratchPtrs<uint16_t, ds41::longctx::PackedIndexQuery> p{};
+        a.spans = &spans;
+        CHECK(ar::bind_runtime_scratch_arena(a, dims, p, [](auto**, size_t, const char*) { return false; }));
+        return a;
+    };
+    const auto check = [&](int ctx, int chats, int head, bool fit, bool compact) {
+        auto d = ar::make_runtime_scratch_dims(16384, chats, ctx, 1, 2304, 2304, ds41::kHiddenSize, fit);
+        std::vector<std::pair<size_t, size_t>> full, few;
+        const auto arena = layout(d, full);
+        d.max_m = d.max_m_pad4 = head + ws::kPadRows;
+        d.eng_chunk = d.max_m;
+        d.moe_pair_out_rows = ds41::moe_w2::pair_out_rows(2304, d.max_m, chats, d.hidden_size, fit);
+        layout(d, few);
+        CHECK(full.size() == few.size());
+        std::vector<ws::Span> heads;
+        for (size_t i = 0; i < full.size(); ++i) heads.push_back({full[i].first, full[i].first + few[i].second});
+        tma::SlotIndex index;
+        index.clear(raw);
+        const uint64_t bytes = compact ? packed : raw.slot_bytes;
+        std::vector<uint8_t*> slots;
+        for (const auto& r : ws::cut_slots(ws::gaps(arena.peak, heads), bytes)) {
+            CHECK(index.add_slab(reinterpret_cast<uint8_t*>(base + r.first), r.slots, compact));
+            for (uint32_t i = 0; i < r.slots; ++i) slots.push_back(reinterpret_cast<uint8_t*>(base + r.first + i * bytes));
+        }
+        ws::Owner owner;
+        owner.large = 1;
+        const auto range_for = [&](int world, const char* v) {
+            return tma::shared_copy_range(world, v, base, arena.mark(), base + full[1].first);
+        };
+        const auto q = range_for(1, "1");
+        for (int w : {2, 3, 4}) CHECK(range_for(w, "1").begin == 0);
+        CHECK(!range_for(1, nullptr).begin && !range_for(1, "0").begin && !range_for(1, "x").begin);
+        CHECK(!tma::shared_copy_range(1, "1", 0, 0, 1).begin);
+        const auto plan = [&](int l, int rows, ws::Span range, uint64_t stride, int limit = 16) {
+            std::vector<uint8_t*> refs;
+            tma::shared_copy_refs(l, rows, owner, range, slots, index, stride, limit, refs);
+            return refs;
+        };
+        const auto refs = plan(19, 65939, q, bytes);
+        if (!fit) { CHECK(!q.begin && refs.empty()); return; }
+        if (compact) CHECK(plan(0, 65536, q, bytes, 24).size() == 24);
+        CHECK(refs.size() == 16 && plan(0, 48000, q, bytes) == refs);
+        CHECK(plan(20, 65939, q, bytes).empty() && plan(0, 47999, q, bytes).empty());
+        CHECK(plan(0, 65536, {}, bytes).empty() && plan(0, 65536, q, bytes, 0).empty());
+        CHECK(plan(0, 65536, q, compact ? raw.slot_bytes : packed).empty());
+        uintptr_t last = 0;
+        for (auto* ref : refs) {
+            const auto at = reinterpret_cast<uintptr_t>(tp2::slot_ref_address(ref));
+            CHECK(index.find(ref) >= 0 && tp2::slot_ref_is_compact(ref) == compact);
+            CHECK(at >= last && at + bytes <= base + full[0].second);
+            for (size_t i = full.size() - 6; i < full.size(); ++i) CHECK(at >= base + full[i].first + full[i].second);
+            last = at + bytes;
+        }
+        // A slot crosses either edge by one byte, starts off the map, or still holds a decode expert.
+        const auto p = last - bytes;
+        CHECK(plan(0, 65536, {p, last}, bytes).size() == 1u);
+        CHECK(plan(0, 65536, {p + 1, last + 1}, bytes).empty() && plan(0, 65536, {p - 1, last - 1}, bytes).empty());
+        slots.insert(slots.begin(), reinterpret_cast<uint8_t*>(p + 4096));
+        slots.insert(slots.begin(), 2, tp2::slot_ref_address(refs[0]));
+        CHECK(plan(0, 65536, q, bytes) == refs);
+        owner.lent = true;
+        CHECK(plan(0, 65536, q, bytes).empty());
+        owner = {};
+        CHECK(plan(0, 65536, q, bytes).empty());
+    };
+    for (int ctx : {262144, 1048576}) for (int chats : {16, 64}) for (int head : {ws::kHeadRows, ws::kMaxHeadRows}) {
+        for (bool fit : {false, true}) for (bool compact : {false, true}) check(ctx, chats, head, fit, compact);
+    }
+}
+
 int main() {
+    test_shared_copies();
     test_join_plan();
     test_copy_plan();
     test_one_w2_pass();
