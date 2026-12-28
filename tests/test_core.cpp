@@ -114,6 +114,56 @@ static void test_kv_2to1_pending_carry_rollback() {
     std::printf("[PASS] test_kv_2to1_pending_carry_rollback (+ stale lineage_gen_id guard)\n");
 }
 
+static void test_skeleton_sam_baker_renaming() {
+    // Fixed immutable literal syntax tokens: 10="<invoke>", 11="param", 12="=", 13="</invoke>", 14="\n"
+    // Parameter tokens: first call uses var 901, second call uses 902, third call uses 903!
+    std::unordered_set<int32_t> fixed_lits = {10, 11, 12, 13, 14};
+    std::vector<int32_t> hist = {
+        10, 11, 12, 901, 11, 12, 901, 13, 14, 10, 11, 12, 13, 14,
+        10, 11, 12, 902, 11, 12, 902, 13, 14, 10, 11, 12, 13, 14,
+        10, 11, 12, 903, 11, 12, 903, 13, 14, 10, 11, 12, 13, 14
+    };
+    ds41::SkeletonSamIndex sam(fixed_lits);
+    // O(1) incremental indexing (no full rebuild needed!)
+    sam.append_tokens(hist.data(), hist.size());
+
+    // Now DSpark drafts the start of a NEW parallel tool call with brand-new identifier 999:
+    // [10, 11, 12, 999, 11, 12, 999, 13] -> Skeleton SAM predicts [14, 10, 11, 12, 13]!
+    std::vector<int32_t> dspark_tail = {10, 11, 12, 999, 11, 12, 999, 13};
+    auto ext = sam.extend_chain(dspark_tail, 5);
+    REQUIRE(ext.size() == 5);
+    REQUIRE(ext[0] == 14 && ext[1] == 10 && ext[2] == 11 && ext[3] == 12 && ext[4] == 13);
+
+    // Also test renaming IN the continuation itself!
+    std::vector<int32_t> dspark_tail2 = {14, 10, 11, 12, 999};
+    auto ext2 = sam.extend_chain(dspark_tail2, 4);
+    REQUIRE(ext2.size() == 4);
+    REQUIRE(ext2[0] == 11 && ext2[1] == 12 && ext2[2] == 999 && ext2[3] == 13);
+
+    // Safety rule: stop immediately on unmapped non-literal (do not emit unmapped token 777).
+    std::vector<int32_t> hist_unmapped = {10, 11, 12, 801, 11, 12, 777, 13, 14};
+    ds41::SkeletonSamIndex sam2(fixed_lits);
+    sam2.append_tokens(hist_unmapped.data(), hist_unmapped.size());
+    std::vector<int32_t> q_unmapped = {10, 11, 12, 999, 11};
+    auto ext_stop = sam2.extend_chain(q_unmapped, 4);
+    REQUIRE(ext_stop.size() == 1 && ext_stop[0] == 12); // stopped right before unmapped 777!
+
+    // The same shape with three other names.
+    const std::vector<int32_t> shape = {500, 501, 500, 502, 501, 500, 501};
+    ds41::SkeletonSamIndex sam3;
+    sam3.append_tokens(shape.data(), shape.size());
+    REQUIRE(sam3.extend_chain({700, 701, 700, 702, 701}, 2) == std::vector<int32_t>({700, 701}));
+
+    // Prose 2nd-branch SAM fork at first low-confidence depth (0 ms extra DSpark cost).
+    std::vector<int32_t> committed = {14, 10, 11, 12, 999};
+    std::vector<int32_t> dspark_toks = {11, 12, 888, 13, 14}; // depth 2 has wrong token 888 w/ low conf!
+    std::vector<float>   dspark_conf = {0.95f, 0.90f, 0.35f, 0.40f, 0.30f};
+    auto fork = sam.fork_prose_branch(committed, dspark_toks, dspark_conf, 0.55f, 3);
+    REQUIRE(fork.fork_depth == 2);
+    REQUIRE(!fork.alt_suffix.empty() && fork.alt_suffix[0] == 999 && fork.alt_suffix[1] == 13);
+    std::printf("[PASS] test_skeleton_sam_baker_renaming (+ O(1) index, unmapped-stop, prose 2nd-branch fork!)\n");
+}
+
 static void test_certified_csa2_zero_diffs() {
     // 4096 tokens organized in 64 sub-pages of 64 tokens each (clustered topics -> high pruning)
     const int N = 4096, D = 32, SUB = 64, TOPK = 64;
@@ -1861,6 +1911,7 @@ static void test_pass15b_measured_draft_ms_for_batch() {
 int main() {
     test_sampler_no_inf_topp1();
     test_kv_2to1_pending_carry_rollback();
+    test_skeleton_sam_baker_renaming();
     test_certified_csa2_zero_diffs();
     test_scheduler_and_ram_voter();
     test_cpu_ref_0ulp_wide_eq_narrow_and_scale_hybrid();

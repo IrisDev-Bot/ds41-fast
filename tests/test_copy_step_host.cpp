@@ -321,13 +321,14 @@ struct Tails {
         ds41::CopyPredictionDrafter copy_drafter;
         std::unique_ptr<EditCopy> edit_copy;
         std::unique_ptr<ds41::pld::PromptLookup> pld_index;
+        std::unique_ptr<ds41::SkeletonSamIndex> sam; // three Sparks
         std::vector<int32_t> history, truth; // the answer it gives, whatever is drafted
         int next_pos = 0, generated = 0;
         int32_t last_token = 0;
         bool ignore_eos = true;
         struct { float temperature = 0.f; int max_tokens = 0; } params;
         struct { void append_token(int32_t, uint64_t) {} } kv;
-        void on_committed_token(int32_t t) { pld_index->append(t); history.push_back(t); }
+        void on_committed_token(int32_t t) { pld_index->append(t); if (sam) sam->append_tokens(&t, 1); history.push_back(t); }
     };
     struct State {
         std::map<uint64_t, Chat> reqs;
@@ -345,9 +346,10 @@ struct Tails {
         bool sam_chain_enabled = true, spec_mem_enabled = false, use_tp4_runtime = true;
         int sam_chain_max = 4, copy_draft_min_len = 2;
     };
+    long renamed = 0, renamed_held = 0; // from earlier text with other names
     long steps = 0, behind = 0, behind_cut = 0, copied = 0, partly = 0;
 
-    void run(int chats, uint32_t seed) {
+    void run(int chats, uint32_t seed, bool names) {
         std::mt19937 rng(seed);
         const auto pick = [&](int a, int b) { return a + static_cast<int>(rng() % static_cast<uint32_t>(b - a + 1)); };
         State state;
@@ -372,14 +374,24 @@ struct Tails {
             Chat& r = engine->reqs[static_cast<uint64_t>(b)];
             std::vector<int32_t> prompt;
             for (int i = 0; i < 400; ++i) prompt.push_back(10 + pick(0, 3000));
+            // One shape with three names, first in the prompt and then with new names in the answer.
+            const auto shape = [&](std::vector<int32_t>& to, int32_t name) {
+                for (int i = 0; i < 24; ++i) to.push_back(name + (i % 3 == 1 ? 1 : i % 5 == 4 ? 2 : 0));
+            };
+            shape(prompt, 7100);
             while (r.truth.size() < 300) {
                 const int from = pick(0, 370), n = pick(8, 30);
                 r.truth.insert(r.truth.end(), prompt.begin() + from, prompt.begin() + from + n);
                 r.truth.push_back(4000 + pick(0, 3000));
+                shape(r.truth, 10000 + 10 * static_cast<int32_t>(r.truth.size()));
             }
             r.params.max_tokens = static_cast<int>(r.truth.size());
             r.pld_index = std::make_unique<ds41::pld::PromptLookup>();
             r.pld_index->append_batch(prompt.data(), prompt.size());
+            if (names) {
+                r.sam = std::make_unique<ds41::SkeletonSamIndex>();
+                r.sam->append_tokens(prompt.data(), prompt.size());
+            }
             r.history = prompt;
             r.on_committed_token(r.last_token = r.truth[0]);
             r.generated = 1;
@@ -436,8 +448,14 @@ struct Tails {
                 std::vector<int32_t> text(r.history.end() - 65, r.history.end());
                 text.insert(text.end(), draft_toks.begin() + dec_slots[i].neural_idx * max_k_neural, draft_toks.begin() + dec_slots[i].neural_idx * max_k_neural + k);
                 const auto copy = r.pld_index->propose_for_tail(text.data(), text.size(), room);
-                if (copy.count < 2) continue;
-                want[i].assign(copy.tokens, copy.tokens + copy.count);
+                if (copy.count >= 2) want[i].assign(copy.tokens, copy.tokens + copy.count);
+                else if (names) want[i] = r.sam->extend_chain(text, room);
+                if (want[i].size() < 2) { want[i].clear(); continue; }
+                if (copy.count < 2) {
+                    ++renamed;
+                    const auto next = r.truth.begin() + r.generated + k;
+                    renamed_held += std::equal(want[i].begin(), want[i].end(), next);
+                }
                 ++behind;
                 behind_cut += k < planned[i];
             }
@@ -519,7 +537,12 @@ struct Tails {
 static void test_tails() {
     Tails t;
     for (const int chats : {1, 2, 3})
-        for (uint32_t seed = 1; seed <= 8; ++seed) t.run(chats, seed);
+        for (uint32_t seed = 1; seed <= 8; ++seed) t.run(chats, seed, false);
+    CHECK(t.renamed == 0, "without the index of renamed copies there are none");
+    Tails three;
+    for (const int chats : {1, 2}) for (uint32_t seed = 1; seed <= 8; ++seed) three.run(chats, seed, true);
+    std::printf("three Sparks: %ld copies with other names, %ld of them held\n", three.renamed, three.renamed_held);
+    CHECK(three.renamed_held > 0 && three.renamed > three.renamed_held, "every case came up");
     std::printf("%ld steps: %ld copies behind the drafter's tokens, %ld of them behind a cut, %ld copied tokens committed, %ld copies held in part\n",
                 t.steps, t.behind, t.behind_cut, t.copied, t.partly);
     CHECK(t.behind > t.behind_cut && t.behind_cut && t.copied && t.partly, "every case came up");

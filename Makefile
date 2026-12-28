@@ -855,7 +855,7 @@ $(BUILD)/test_down_line_host: tests/test_down_line_host.cpp include/ds41_down_li
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 test-host: $(BUILD)/test_down_line_host
-$(BUILD)/test_first_token_host: tests/test_first_token_host.cpp include/ds41_first_token.hpp src/engine/12_step_tp4.cuh src/engine/14_c_api.cuh | $(BUILD)
+$(BUILD)/test_first_token_host: tests/test_first_token_host.cpp include/ds41_first_token.hpp include/ds41_spec.hpp include/ds41_tp_policy.hpp src/engine/01_request_state.cuh src/engine/12_step_tp4.cuh src/engine/14_c_api.cuh | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 test-host: $(BUILD)/test_first_token_host
@@ -1725,7 +1725,7 @@ $(ASAN_BUILD)/test_force_prefill_fast_host: tests/test_force_prefill_fast_host.c
 $(ASAN_BUILD)/test_early_publish_host: tests/test_early_publish_host.cpp include/ds41_early_publish.hpp include/ds41_fast.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_early_publish_host.cpp -o $@
 
-$(ASAN_BUILD)/test_first_token_host: tests/test_first_token_host.cpp include/ds41_first_token.hpp | $(ASAN_BUILD)
+$(ASAN_BUILD)/test_first_token_host: tests/test_first_token_host.cpp include/ds41_first_token.hpp include/ds41_spec.hpp include/ds41_tp_policy.hpp | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_first_token_host.cpp -o $@
 
 $(ASAN_BUILD)/test_mhc_side_stream_host: tests/test_mhc_side_stream_host.cpp include/ds41_mhc_behind_ar.hpp include/ds41_config.h | $(ASAN_BUILD)

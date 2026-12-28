@@ -5603,6 +5603,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         } else {
                             chain_toks = r.copy_drafter.propose_copy(query_tail, room);
                         }
+                        if (r.sam && static_cast<int>(chain_toks.size()) < engine->copy_draft_min_len) {
+                            chain_toks = r.sam->extend_chain(query_tail, room);
+                        }
                         if (static_cast<int>(chain_toks.size()) < engine->copy_draft_min_len && allow_sm_chain) {
                             const size_t sm_take = std::min<size_t>(query_tail.size(), static_cast<size_t>(ds41::spec_mem::kMaxOrder));
                             const auto cprop = engine->spec_memory.propose_continuation(

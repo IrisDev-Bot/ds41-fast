@@ -9,7 +9,7 @@
 //    + distributed FP64 Philox4x32 Gumbel-Max argmax) + Rank-0 TCP lockstep ctrl
 //  - RawUringEngramReader + EngramApstKeepalive (bg-APST=7 ms) external NVMe
 //    Engram provider for 4 KiB 15-row/page TP4 shards or raw model-00047/48
-//  - CedKvStateMachine, interleaved short prefill, and
+//  - CedKvStateMachine, SkeletonSamIndex, interleaved short prefill, and
 //    GpuWorkspace bringup fallback (when pack_path is null/empty).
 // ============================================================================
 

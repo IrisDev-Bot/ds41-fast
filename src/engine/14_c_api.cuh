@@ -3849,6 +3849,12 @@ static ds41_status_t ds41_engine_submit_internal(
                 r.copy_drafter.add_source_tokens(&bos, 1);
             }
         }
+        if (engine->use_tp4_runtime && ds41::tp::tp_feature_policy(static_cast<int>(engine->cfg.world_size)).renamed_copies) {
+            r.sam = std::make_unique<ds41::SkeletonSamIndex>();
+            // Up to three hash-map inserts per token: with the first token, not before it.
+            r.sam_prompt.armed = true;
+            if (!engine->first_token_first) r.sam_prompt.flush(*r.sam, r.prompt);
+        }
         if (engine->edit_copy_cfg.max_k > 0 && engine->tokenizer.encode != nullptr) {
             r.edit_copy = std::make_unique<ds41::edit_copy::EditCopy>(ds41::edit_copy::Tokenizer{
                 &engine->tokenizer,

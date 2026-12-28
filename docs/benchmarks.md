@@ -185,7 +185,7 @@ Run via `python3 -B -m sim.ds41sim calibrate` (12/12 pass):
 
 | Feature | Verdict | Delta | Notes |
 | :--- | :--- | ---: | :--- |
-| `chained_dspark_skeleton_sam_superblock` | **KEEP** | `+34.75%` | Breaks `block=5` ceiling on 1214 code and parallel tools. Not confirmed on real answers, removed in v0.20.4 |
+| `chained_dspark_skeleton_sam_superblock` | **KEEP** | `+34.75%` | Breaks `block=5` ceiling on 1214 code and parallel tools. Not confirmed on real answers, removed in v0.20.4 except on three Sparks |
 | `certified_csa2_subpage_pruning_512k` | **KEEP** | `+16.57%` | Higham-certified `0/512` diffs at 512K context |
 | `confidence_row_auction_c16` | **KEEP** | `+16.18%` | Fixed `B=64` budget across 16 streams |
 | `interleaved_short_prefill_c16` | **KEEP** | `-79.90%` | C16 short-prompt p50 TTFT (`3092 -> 622 ms`) |
