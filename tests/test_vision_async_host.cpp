@@ -22,6 +22,7 @@
 #include "ds41_fast.h"
 #include "ds41_kv_make_room.hpp"
 #include "ds41_sched.hpp"
+#include "ds41_spec.hpp"
 #include "ds41_startup_agree.hpp"
 #include "ds41_vision_job.hpp"
 #include "ds41_vision_tp.hpp"
@@ -394,6 +395,62 @@ void test_begin_drops_parked_prompts() {
     assert(run(t, small, 1u, kEncoder) == DS41_ERR_OOM_FLOOR && small.parked.size() == 2u);
     assert(run(t, busy, 1u, kEncoder) == DS41_ERR_OOM_FLOOR && busy.parked.size() == 2u && t.size() == 0u);
     std::printf("[PASS] a job on an idle server drops parked prompts, and only as many as it needs\n");
+}
+
+// Two chats bring a new image at nearly the same time. Room for one of them must not cost the prefix of the other.
+void test_waiting_prefixes_stay() {
+    using ds41::kv_vmm::MakeRoom;
+    ds41::ParkedSlotPrefixManager parked;
+    uint64_t free = 0u, empty = 0u;
+    const auto setup = [&](int chats) {
+        while (parked.parked_count() > 0u) parked.evict_slot(parked.select_lru_evict_slot());
+        for (int32_t slot = 0; slot < chats; ++slot) {
+            assert(parked.park_slot(slot, std::vector<int32_t>(200u, 1000 + slot), {}, true));
+        }
+        free = 100u;
+        empty = 0u;
+    };
+    // Each chat holds 300 MiB.
+    const auto room = [&](const vj::WaitingPrefixes& w, vj::Clock::time_point now, uint64_t need) {
+        return vj::make_room_beside(
+            w, now, need, 0u,
+            [&](const std::vector<int32_t>& keep) { return empty + 300u * (parked.parked_count() - std::min<size_t>(keep.size(), 1u)); },
+            [&](uint64_t& m) { m = free; return true; }, [&] { free += std::exchange(empty, 0u); return true; },
+            [&](const std::vector<int32_t>& keep) {
+                const int32_t v = parked.select_lru_evict_slot_if([&](int32_t s) { return std::find(keep.begin(), keep.end(), s) == keep.end(); });
+                if (v < 0) return 0;
+                assert(parked.evict_slot(v));
+                empty += 300u;
+                return 1;
+            });
+    };
+    const auto now = vj::Clock::now();
+    // A (oldest chat, needs its prefix) is asked first, then B. The job of A comes after that.
+    vj::WaitingPrefixes w;
+    setup(4);
+    w.put(1u, 0, true, now);
+    w.put(2u, 1, false, now);
+    assert(room(w, now, 700u) == MakeRoom::kEnough && parked.is_parked(0) && parked.is_parked(1) && parked.parked_count() == 2u);
+    // More is needed: the prefix of B goes, that of A never does.
+    assert(room(w, now, 1000u) == MakeRoom::kEnough && parked.is_parked(0) && parked.parked_count() == 1u);
+    assert(room(w, now, 1300u) == MakeRoom::kShort && parked.is_parked(0));
+    // Nothing is dropped in vain when the prefix that stays is what is missing.
+    setup(3);
+    assert(room(w, now, 1000u) == MakeRoom::kShort && parked.parked_count() == 3u);
+    // The last submit of A, or ten minutes without one, and its prefix is like any other.
+    assert(room(w, now + vj::WaitingPrefixes::kLongest, 1000u) == MakeRoom::kEnough && parked.parked_count() == 0u);
+    setup(3);
+    w.drop(1u);
+    assert(room(w, now, 1000u) == MakeRoom::kEnough && parked.parked_count() == 0u);
+    // A request without a prefix, asked twice, more than the list holds.
+    w.put(2u, -1, true, now);
+    assert(w.slots(false, now).empty());
+    w.put(3u, 5, true, now);
+    w.put(3u, 6, false, now);
+    assert(w.slots(false, now) == std::vector<int32_t>{6} && w.slots(true, now).empty());
+    for (uint64_t r = 0u; r < vj::WaitingPrefixes::kMax; ++r) w.put(100u + r, static_cast<int32_t>(r), true, now);
+    assert(w.slots(false, now).size() == vj::WaitingPrefixes::kMax && w.slots(false, now).front() == 0);
+    std::printf("[PASS] the prefixes of waiting requests stay parked\n");
 }
 
 // ---- 5, 6, 9: one step, with a GPU that records what happens --------------------------------------------------
@@ -918,10 +975,14 @@ void test_engine_order() {
     in_order(api, {"conflicts_with_tp(vis_async_req, eng->vision_tp_enabled)", "--shard-vision", "fold_startup_agreement"});
     in_order(api, {"engine->vision_jobs.clear();", "engine->vision_encoder.release();"});
     // Parked prompts make room for an image on any number of ranks.
-    in_order(api, {"submit_images_make_room(", "if (st != DS41_ERR_OOM_FLOOR) return st;", "vision_refused_need_mib = 0u;", "make_room_for_vision_locked(engine, need_mib, engine->vision_refused_keep_slot)"});
-    in_order(api, {"engine->vision_refused_keep_slot = images_fit_from(0) ? -1 : prefix_slot;", "return DS41_ERR_IMAGE_DATA;", "ds41_status_t ds41_engine_vision_begin(",
-                   "vision_encoder_need_mib(engine, vgrid)", "engine->vision_jobs.begin(", "*out_job, encoder_mib,",
-                   "room = make_room_for_vision_locked(engine, need_mib, engine->vision_refused_keep_slot);", "MakeRoom::kFatal) return ds41::vision_job::MemoryView{};",
+    // The prefix of a request is on the list from the ask to the last submit.
+    const char* put = "engine->vision_waiting_prefixes.put(params->request_id, prefix_slot, !images_fit_from(0),";
+    in_order(api, {"if (!have_data) {", put, "return DS41_ERR_IMAGE_DATA;", "engine->vision_refused_need_mib = floor_mib + need_mib;", put, "return DS41_ERR_OOM_FLOOR;"});
+    in_order(api, {"submit_images_make_room(", "engine->vision_waiting_prefixes.drop(params->request_id);", "std::exchange(engine->vision_refused_need_mib, 0u);",
+                   "make_room_for_vision_locked(engine, need_mib);", "no_longer_waiting();", "ds41_status_t st = submit();", "st = make_room();",
+                   "if (st == DS41_OK) st = submit();", "if (st != DS41_ERR_IMAGE_DATA) no_longer_waiting();"});
+    in_order(api, {"ds41_status_t ds41_engine_vision_begin(", "vision_encoder_need_mib(engine, vgrid)", "engine->vision_jobs.begin(", "*out_job, encoder_mib,",
+                   "room = make_room_for_vision_locked(engine, need_mib);", "MakeRoom::kFatal) return ds41::vision_job::MemoryView{};",
                    "MakeRoom::kFatal", "abort_cluster_fatal_locked(engine)", "return DS41_ERR_INTERNAL;"});
     std::printf("[PASS] engine order (join, publish, slice; conflicts; jobs before the encoder goes away)\n");
 }
@@ -937,6 +998,7 @@ int main() {
     test_images_keep_the_turn_of_a_long_prompt();
     test_job_table();
     test_begin_drops_parked_prompts();
+    test_waiting_prefixes_stay();
     test_quanta();
     test_interrupted_jobs();
     test_slices_give_the_same_bytes();

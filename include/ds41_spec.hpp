@@ -3020,6 +3020,12 @@ public:
     // a share chain frees only its unshared pages). Inside the chosen lineage the oldest member
     // goes first. Without share links this is plain LRU by tick, then slot id.
     int32_t select_lru_evict_slot(int32_t exclude_slot_id = -1) const {
+        return select_lru_evict_slot_if([exclude_slot_id](int32_t slot) { return slot != exclude_slot_id; });
+    }
+
+    // The same among the slots for which `may_go(slot)` is true.
+    template <typename MayGo>
+    int32_t select_lru_evict_slot_if(MayGo&& may_go) const {
         // Allocation-free fast path covering all production max_slots (<= 128 parked slots):
         // computes exact same connected-component lineage effective tick without heap allocs!
         // Note: use literal 128u in std::array<..., 128u> (not a function-local constexpr) so
@@ -3085,7 +3091,7 @@ public:
             int32_t victim = -1;
             uint64_t best_eff = 0u, best_tick = 0u;
             for (size_t i = 0u; i < n; ++i) {
-                if (ids[i] == exclude_slot_id) continue;
+                if (!may_go(ids[i])) continue;
                 const bool better = victim < 0 || eff[i] < best_eff ||
                     (eff[i] == best_eff && (ticks[i] < best_tick || (ticks[i] == best_tick && ids[i] < victim)));
                 if (better) {
@@ -3108,7 +3114,7 @@ public:
         uint64_t best_eff = 0u, best_tick = 0u;
         for (const auto& kv : parked_) {
             const ParkedSlot& ps = kv.second;
-            if (ps.slot_id == exclude_slot_id) continue;
+            if (!may_go(ps.slot_id)) continue;
             const uint64_t e = eff[ps.slot_id];
             const bool better = victim < 0 || e < best_eff ||
                 (e == best_eff && (ps.lru_tick < best_tick || (ps.lru_tick == best_tick && ps.slot_id < victim)));

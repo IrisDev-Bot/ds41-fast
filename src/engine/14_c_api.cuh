@@ -2667,7 +2667,7 @@ static ds41_status_t ds41_engine_submit_internal(
                 return DS41_ERR_IMAGE_DATA;
             }
             if (!have_data) { // an encoder job for an image may have to make room, but not with the prefix of this request
-                engine->vision_refused_keep_slot = images_fit_from(0) ? -1 : prefix_slot;
+                engine->vision_waiting_prefixes.put(params->request_id, prefix_slot, !images_fit_from(0), std::chrono::steady_clock::now());
                 return DS41_ERR_IMAGE_DATA;
             }
             // DS41_VISION_ASYNC: the encoder workspace holds a half-encoded image that this one would overwrite.
@@ -2723,7 +2723,7 @@ static ds41_status_t ds41_engine_submit_internal(
                 }
                 if (avail_mib < floor_mib + need_mib) {
                     engine->vision_refused_need_mib = floor_mib + need_mib;
-                    engine->vision_refused_keep_slot = images_fit_from(0) ? -1 : prefix_slot;
+                    engine->vision_waiting_prefixes.put(params->request_id, prefix_slot, !images_fit_from(0), std::chrono::steady_clock::now());
                     std::fprintf(stderr,
                         "[ds41_engine] submit_vl rejected req=%llu: MemAvailable=%zu MiB < floor(%llu)+need(%zu) MiB\n",
                         static_cast<unsigned long long>(params->request_id),
@@ -4700,21 +4700,30 @@ static ds41_status_t submit_images_make_room(
         return ds41_engine_submit_internal(
             engine, params, prompt_tokens, prompt_len, images, num_images, opts, out_cached_tokens);
     };
-    const ds41_status_t st = submit();
-    if (st != DS41_ERR_OOM_FLOOR) return st;
-    {
+    if (!engine || !params) return submit();
+    // A submit that asks for images puts its prefix on the list.
+    const auto no_longer_waiting = [&] {
         std::lock_guard<std::mutex> lk(engine->mu);
-        const uint64_t need_mib = engine->vision_refused_need_mib;
-        engine->vision_refused_need_mib = 0u;
-        if (need_mib == 0u || engine_has_terminal_fault(engine)) return st;
-        const auto room = make_room_for_vision_locked(engine, need_mib, engine->vision_refused_keep_slot);
+        engine->vision_waiting_prefixes.drop(params->request_id);
+    };
+    const auto make_room = [&] {
+        std::lock_guard<std::mutex> lk(engine->mu);
+        const uint64_t need_mib = std::exchange(engine->vision_refused_need_mib, 0u);
+        if (need_mib == 0u || engine_has_terminal_fault(engine)) return DS41_ERR_OOM_FLOOR;
+        const auto room = make_room_for_vision_locked(engine, need_mib);
         if (room == ds41::kv_vmm::MakeRoom::kFatal) {
             if (engine->cluster.is_active()) abort_cluster_fatal_locked(engine);
             return DS41_ERR_INTERNAL;
         }
-        if (room != ds41::kv_vmm::MakeRoom::kEnough) return st;
-    }
-    return submit();
+        return room == ds41::kv_vmm::MakeRoom::kEnough ? DS41_OK : DS41_ERR_OOM_FLOOR;
+    };
+    no_longer_waiting();
+    ds41_status_t st = submit();
+    if (st == DS41_ERR_OOM_FLOOR) st = make_room();
+    else return st;
+    if (st == DS41_OK) st = submit();
+    if (st != DS41_ERR_IMAGE_DATA) no_longer_waiting();
+    return st;
 }
 
 ds41_status_t ds41_engine_submit_images_ex(
@@ -4770,7 +4779,7 @@ ds41_status_t ds41_engine_vision_begin(ds41_engine_t* engine, const ds41_vision_
             },
             *out_job, encoder_mib,
             [&](uint64_t need_mib) { // drops parked prompts, as submit_images_make_room does
-                room = make_room_for_vision_locked(engine, need_mib, engine->vision_refused_keep_slot);
+                room = make_room_for_vision_locked(engine, need_mib);
                 if (room == ds41::kv_vmm::MakeRoom::kFatal) return ds41::vision_job::MemoryView{}; // no job on a lost engine
                 return mem = vision_memory_view(engine);
             });

@@ -23,6 +23,7 @@
 // ============================================================================
 
 #include "ds41_fast.h"
+#include "ds41_kv_make_room.hpp"
 #include "ds41_vision_inject.hpp"
 
 #include <algorithm>
@@ -39,6 +40,7 @@
 #include <new>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace ds41::vision_job {
 
@@ -338,6 +340,49 @@ struct Request {
     uint32_t n_vit_h = 0u, n_vit_w = 0u;
     uint32_t deadline_ms = 0u; // 0 = kDefaultDeadlineMs
 };
+
+// The parked prefixes that image requests continue, from the moment they are asked for new images until their last submit.
+// Meanwhile an image of any request may need room, and its prefix may be all that keeps such a request within the limits.
+class WaitingPrefixes {
+public:
+    static constexpr size_t kMax = 64u;
+    static constexpr std::chrono::minutes kLongest{10}; // for a request that never comes back
+    // `needed`: without this prefix the request has too many new images.
+    void put(uint64_t request, int32_t slot, bool needed, Clock::time_point now) {
+        drop(request);
+        if (slot < 0) return;
+        if (all_.size() == kMax) all_.erase(all_.begin());
+        all_.push_back({request, slot, needed, now + kLongest});
+    }
+    void drop(uint64_t request) {
+        all_.erase(std::remove_if(all_.begin(), all_.end(), [&](const Entry& e) { return e.request == request; }), all_.end());
+    }
+    // The prefixes to keep: all of them, or if that leaves too little room, only the needed ones.
+    std::vector<int32_t> slots(bool only_needed, Clock::time_point now) const {
+        std::vector<int32_t> out;
+        for (const Entry& e : all_) {
+            if (now < e.until && (e.needed || !only_needed)) out.push_back(e.slot);
+        }
+        return out;
+    }
+
+private:
+    struct Entry { uint64_t request; int32_t slot; bool needed; Clock::time_point until; };
+    std::vector<Entry> all_; // oldest first
+};
+
+// make_room_idle() beside waiting requests. Their prefixes go last, and those that they need never.
+//   reclaimable(keep) -> uint64_t   the KV in MiB that can be unmapped without these prefixes
+//   evict_lru(keep) -> int          as there, but none of these
+template <typename ReclaimableFn, typename AvailFn, typename ShrinkFn, typename EvictFn>
+kv_vmm::MakeRoom make_room_beside(const WaitingPrefixes& waiting, Clock::time_point now, uint64_t need_mib, uint64_t spare_mib,
+                                  ReclaimableFn&& reclaimable, AvailFn&& avail, ShrinkFn&& shrink, EvictFn&& evict_lru) {
+    for (bool only_needed = false;; only_needed = true) {
+        const std::vector<int32_t> keep = waiting.slots(only_needed, now);
+        const auto r = kv_vmm::make_room_idle(need_mib, spare_mib, reclaimable(keep), avail, shrink, [&] { return evict_lru(keep); });
+        if (r != kv_vmm::MakeRoom::kShort || only_needed || keep.empty()) return r;
+    }
+}
 
 // begin() without a way to free memory.
 struct NoRoom {
