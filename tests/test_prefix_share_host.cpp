@@ -16,6 +16,7 @@
 #include "ds41_prefix_limits.hpp"
 #include "ds41_prefix_resume.hpp"
 #include "ds41_spec.hpp"
+#include "ds41_tp_policy.hpp"
 
 #include <algorithm>
 #include <array>

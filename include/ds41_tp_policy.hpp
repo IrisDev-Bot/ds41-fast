@@ -85,6 +85,7 @@ struct TpFeaturePolicy {
     bool gap_l2pf_no_miss = false; // W = 1: DS41_GAP_L2PF behind the experts skips the layers with a missing expert
     bool roce_td_verbs    = false; // W = 2: thread-domain verbs without DS41_ROCE_TD_VERBS (ds41_roce_td_verbs.hpp)
     bool whole_mhc        = false; // W = 1: a prefill chunk has all rows on this rank for its mHC steps (DS41_PREFILL_MHC_W1)
+    bool cancel_ends_now  = false; // W in {1, 2, 4}: a cancelled prompt ends in the step that saw it, not in the next one
 
     // Any projection that reads only this rank's rows and gathers the rest.
     constexpr bool sharded_reads() const noexcept { return sharded_qkv || sharded_engram || sharded_main_proj; }
@@ -114,6 +115,7 @@ constexpr TpFeaturePolicy tp_feature_policy(TpCapabilities c) noexcept {
     p.gap_l2pf_no_miss  = c.world_size == 1;
     p.roce_td_verbs     = two;
     p.whole_mhc         = c.world_size == 1;
+    p.cancel_ends_now   = eq_shares; // has not run on three ranks
     return p;
 }
 constexpr TpFeaturePolicy tp_feature_policy(int world_size) noexcept { return tp_feature_policy(TpCapabilities{world_size, 0}); }

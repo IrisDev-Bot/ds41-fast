@@ -2212,7 +2212,7 @@ inline bool fault_cleanup_pending_locked(const ds41_engine_t* engine) noexcept {
 // leave all of them to the next step: this has not run there.
 inline std::vector<uint64_t> cancelled_owners_to_end_locked(const ds41_engine_t* engine) {
     std::vector<uint64_t> ids;
-    if (engine->cfg.world_size == 3u || engine->slice.active() || fault_cleanup_pending_locked(engine)) return ids;
+    if (!ds41::tp::tp_feature_policy(static_cast<int>(engine->cfg.world_size)).cancel_ends_now || engine->slice.active() || fault_cleanup_pending_locked(engine)) return ids;
     for (const auto& p : engine->slice.parts) { // several parts may be of one prompt
         const uint64_t id = p.request_id;
         const auto owner = engine->reqs.find(id);
