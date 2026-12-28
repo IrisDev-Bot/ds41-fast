@@ -2901,7 +2901,7 @@ public:
     void tp2_clear_lone_request() noexcept { tp2_alone_ = false; }
     void tp2_end_new_chat() noexcept { tp2_new_chat_.end(); }
     // The other rank has to know that this prompt runs alone.
-    bool tp2_tell_lone_request() const noexcept { return tp2_alone_ && (tp2_early_w13_rows_ > 0 || tp2_few_guesses_rows_ > 0); }
+    bool tp2_tell_lone_request() const noexcept { return tp2_alone_ && (tp2_early_w13_rows_ > 0 || tp2_few_guesses_rows_ > 0 || tp2_seed_beside_rows_ > 0); }
     void tp2_set_decode_active(bool active) noexcept {
         if (!nvme_offload_active_ || active == tp2_decode_active_flag_) return;
         tp2_decode_active_flag_ = active;
@@ -5886,7 +5886,7 @@ private:
     // DS41_TP2_PREFILL_SEED, see src/runtime/26b_tp2_prefill_waves.cuh.
     bool tp2_seeds_from(int rows) const noexcept;
     void tp2_begin_seed_chunk(const int32_t* slot_ids, const int32_t* positions, int rows, bool final_chunk = false) noexcept;
-    bool tp2_admit_seed(const ds41::tp2::PrefillAdmitEntry& seed, const uint8_t* src, int bank,
+    bool tp2_admit_seed(const ds41::tp2::PrefillAdmitEntry& seed, const uint8_t* src, uint32_t* d_pool_used, cudaStream_t to,
                          std::string* err_out);
     bool run_nvme_offload_moe_routed(
         int layer_id,
@@ -6130,6 +6130,8 @@ private:
     bool     tp2_early_w13_chunk_        = false;
     int      tp2_few_guesses_rows_       = 0;    // DS41_PREFILL_FEW_GUESSES
     bool     tp2_few_guesses_chunk_      = false;
+    int      tp2_seed_beside_rows_       = 0;    // DS41_PREFILL_SEED_BESIDE
+    bool     tp2_seed_beside_chunk_      = false;
     uint32_t tp2_prefill_seed_max_       = 0u;   // experts per layer and sweep, 0 = off
     int      tp2_prefill_seed_rows_      = 128;  // from this many prompt rows on, set with the line above
     ds41::tp2_idle::IdleLoad tp2_idle_{};        // DS41_TP2_IDLE_LOAD, src/runtime/26d_tp2_idle_load.cuh

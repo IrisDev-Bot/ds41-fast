@@ -626,6 +626,8 @@ std::vector<Row> table() {
              return n(static_cast<int>(ds41::tp2_wave_lm::early_w13_vote(std::getenv("DS41_PREFILL_EARLY_W13")) >> 3)); }},
         {"DS41_PREFILL_FEW_GUESSES", "0", kOptIn, {}, "src/runtime/22_init_lifecycle.cuh",
          "resolve_clamped_u32_env(std::getenv(\"DS41_PREFILL_FEW_GUESSES\"), 0u, 0u, 16384u)"},
+        {"DS41_PREFILL_SEED_BESIDE", "0", kOptIn, {}, "src/runtime/22_init_lifecycle.cuh",
+         "resolve_clamped_u32_env(std::getenv(\"DS41_PREFILL_SEED_BESIDE\"), 0u, 0u, 16384u)"},
         {"DS41_TP2_PREFILL_ONE_W2", "1", kOn, [] {
              // On at two nodes only.
              using namespace ds41::tp2_one_w2;

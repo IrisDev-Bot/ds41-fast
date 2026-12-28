@@ -680,6 +680,19 @@ void test_wiring() {
     CHECK(has(waves, "w13_map ? d_active_exp_ : act, w13_map") && has(waves, "offs, act, ei_count, slots, d_expert_rows_"));
     CHECK(has(waves, "early && cudaStreamSynchronize(rt->stream_)") && has(init, "wl::early_w13_agreed("));
     CHECK(has(waves, "tp2_early_w13_chunk_ = tp2_alone_ && ") && has(waves, "tp2_few_guesses_chunk_ = tp2_alone_ && ") && has(waves, "tp2_pf_stream_.launched(id, 0u, 0u, {}, [&] {\n                    return"));
+    // DS41_PREFILL_SEED_BESIDE: fork behind the last wave, all copies on the other stream with a counter of their own, and
+    // the event that frees their slots behind them. The next experts and the end of the pass join that stream.
+    const auto beside = waves.find("        if (seeds_beside) {"), loop = waves.find("for (size_t at = 0u; at < needed.size(); ++idx)");
+    const auto in_order = [&](std::initializer_list<const char*> parts) {
+        size_t at = beside;
+        for (const char* p : parts) if ((at = waves.find(p, at)) == std::string::npos) return false;
+        return at < waves.find("tp2_pf_stream_.stats()", beside);
+    };
+    CHECK(loop < beside && beside != std::string::npos);
+    CHECK(in_order({"cudaEventRecord(tp2_promo_ev_[0], stream_)", "cudaStreamWaitEvent(s_promo_, tp2_promo_ev_[0], 0)", "tp2_promo_open_ = true;",
+                    "d_tp2_work_ctrs_ + 12, s_promo_, err_out)", "release_hold(", "launched(id, 0u, 0u, {}", "cudaEventRecord(tp2_pf_bank_ev_[id & 1u], s_promo_)"}));
+    CHECK(has(waves, "for (; !seeds_beside && seeded < seeds.size(); ++seeded)") && has(init, "&d_tp2_work_ctrs_,     16u * sizeof"));
+    CHECK(moe.find("if (!join_tp2_promo(err_out)) return false;") < moe.find("run_tp2_prefill_wave_sweep("));
     CHECK(has(moe, "run_tp2_prefill_wave_sweep(") && has(fwd, "run_tp2_prefill_wave_sweep("));
     CHECK(has(fwd, "drain_tp2_pf_prestream("));
     CHECK(has(init, "plan_prefill_banks(") && has(init, "DS41_TP2_CAP_PROFILE") && has(init, "drain_tp2_pf_prestream("));
