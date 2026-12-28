@@ -379,6 +379,7 @@ struct Tp2NvmeProxyStats {
     uint64_t w13_early_wakeups      = 0ULL;
     uint64_t total_lookups          = 0ULL;
     uint64_t total_cold_misses      = 0ULL;
+    uint64_t next_named             = 0ULL; // profile only: misses in the preceding plan for this layer
     uint64_t history_named          = 0ULL; // of total_cold_misses: the guess from past requests named them, whether it was read or not
     uint64_t total_cold_experts_read = 0ULL;
     uint64_t total_cold_bytes_read  = 0ULL;
@@ -1701,6 +1702,7 @@ private:
 
         // The guesses end here. Chunks that are still in flight stay in the background; nothing below waits for one
         // unless this request uses its bytes.
+        const uint32_t jobs = la_count_;
         la_count_ = 0u;
         if (lookahead_enabled_ && !is_faulted()) (void)collect_lookahead_locked(/*wait=*/false);
 
@@ -1742,6 +1744,14 @@ private:
         ++stats_.requests_handled;
         stats_.total_lookups     += (res.hot_eids.size() + res.cold_eids.size());
         stats_.total_cold_misses += res.cold_eids.size();
+        if (profile_nvme_ && jobs != 0u) {
+            for (uint16_t eid : res.cold_eids) {
+                // One name even when W13 and W2 have separate jobs. Count it before any new plan replaces this one.
+                stats_.next_named += std::any_of(la_jobs_.begin(), la_jobs_.begin() + jobs, [&](const LookaheadJob& j) {
+                    return !j.far && j.layer == layer && j.eid == eid;
+                });
+            }
+        }
         if (predictor_) stats_.history_named += predictor_->planned_among(layer, res.cold_eids.data(), static_cast<uint32_t>(res.cold_eids.size()));
 
         if (res.cold_eids.empty()) {
@@ -2225,7 +2235,7 @@ private:
                      "cold_exp=%llu cold_mib=%.1f nvme_wait_ms=%.2f eff_gbps=%.2f "
                      "avg_w13_ms=%.3f role_major=%llu prob_hits=%llu "
                      "ahead_exp=%llu ahead_mib=%.1f ahead_hit_mib=%.1f "
-                     "ahead_w2_mib=%.1f ahead_far=%llu far_hits=%llu gap_ms=%.1f gap_idle_ms=%.1f step_gap_ms=%.1f\n",
+                     "ahead_w2_mib=%.1f ahead_far=%llu far_hits=%llu gap_ms=%.1f gap_idle_ms=%.1f step_gap_ms=%.1f next_named=%llu misses=%llu\n",
                      cfg_.rank, cfg_.pin_cpu,
                      static_cast<unsigned long long>(stats_.requests_handled),
                      static_cast<unsigned long long>(stats_.lru_only_requests),
@@ -2240,7 +2250,9 @@ private:
                      static_cast<unsigned long long>(stats_.lookahead_far_issued),
                      static_cast<unsigned long long>(stats_.probation_far_hits),
                      static_cast<double>(stats_.gap_ns) / 1e6, static_cast<double>(stats_.gap_idle_ns) / 1e6,
-                     static_cast<double>(stats_.step_gap_ns) / 1e6);
+                     static_cast<double>(stats_.step_gap_ns) / 1e6,
+                     static_cast<unsigned long long>(stats_.next_named),
+                     static_cast<unsigned long long>(stats_.total_cold_misses));
         if (backing_.cells != nullptr) {
             std::fprintf(out, "[ds41_tp2] rank=%u rotating slots: %llu experts stayed where they were read, for %llu of them another one moved, %llu of these were left for behind the read\n",
                          cfg_.rank, static_cast<unsigned long long>(stats_.turned_in_place + stats_.turned_with_move),

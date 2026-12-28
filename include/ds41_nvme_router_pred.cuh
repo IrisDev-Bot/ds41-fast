@@ -23,6 +23,7 @@
 
 #include "ds41_decode_fused.cuh"
 #include "ds41_guess_gate.cuh"
+#include "ds41_guess_mix.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
