@@ -175,7 +175,7 @@ static_assert((kFwdFlagLayerMajor & (kFwdFlagSharedPrefill | kFwdFlagColdShield 
                                      kFwdFlagForcePrefillClass | kFwdForcePrefillExcludes | kFwdFlagDisablePbCert |
                                      kFwdFlagInlineEngramLookahead | kFwdFlagInlineTruncate |
                                      ds41::c1_pipe::kCommandMask | 31u)) == 0u);
-// DS41_PREFILL_EARLY_W13: this prompt chunk belongs to the only request (Ds41Tp4Runtime::tp2_set_lone_request). No trailer.
+// DS41_PREFILL_EARLY_W13 and DS41_PREFILL_FEW_GUESSES: this prompt chunk belongs to the only request (Ds41Tp4Runtime::tp2_set_lone_request). No trailer.
 constexpr uint32_t kFwdFlagLoneRequest = 1u << 31;
 static_assert((kFwdFlagLoneRequest & (kFwdLayerMajorAllows | kFwdFlagSharedPrefill | kFwdFlagColdShield | kFwdFlagPairRun |
                                       kFwdFlagForcePrefillClass | kFwdForcePrefillExcludes | kFwdFlagDisablePbCert |

@@ -37,6 +37,8 @@ namespace ds41::tp2 {
 inline constexpr uint32_t kStreamChunkBytes  = 3u * 1024u * 1024u;  // one request to the drive
 inline constexpr uint32_t kStreamWindowBytes = 48u * 1024u * 1024u; // on the drive at a time: 4 ms
 static_assert(kStreamWindowBytes / kStreamChunkBytes <= kReadAheadLane);
+// begin_layer(..., few_guesses): no guess goes out behind this many requests once the last wave of the layer has started.
+inline constexpr uint32_t kFewGuessRequests = 3u;
 
 // How many experts the next wave takes: at most `full`, so that slots come back one part after the other, and at least
 // `idle`, unless the layer ends. In between it goes as soon as the GPU has nothing else to do.
@@ -137,9 +139,12 @@ public:
     uint32_t slot_count() const noexcept { return static_cast<uint32_t>(slots_.size()); }
 
     // The routing of `layer` is known: `needed` are its cold experts in ascending order. Guesses that were wrong lose
-    // their slots.
-    void begin_layer(int layer, const std::vector<uint16_t>& needed) {
+    // their slots. `few_guesses`: after the last wave of this layer only kFewGuessRequests of them are on the drive, so
+    // that the next layer waits for fewer wrong ones.
+    void begin_layer(int layer, const std::vector<uint16_t>& needed, bool few_guesses = false) {
         std::lock_guard<std::mutex> lk(mu_);
+        few_guesses_ = few_guesses;
+        all_started_ = false;
         if (!take_slots_locked()) return;
         layer_ = layer;
         if (cfg_.arbiter) cfg_.arbiter->set_prefill_layer(layer);
@@ -239,6 +244,7 @@ public:
             return false;
         }
         launched_ = wave;
+        all_started_ = all_started_ || at + n == needed_.size();
         wake_locked();
         return true;
     }
@@ -525,10 +531,12 @@ private:
             moved = true;
         }
         while (!failed_ && (!cfg_.in_use || borrowed_)) {
+            const bool no_guess = few_guesses_ && all_started_ && in_flight_ >= kFewGuessRequests; // until one lands
             if (cur_ < 0) {
                 while (next_ < queue_.size() && find_locked(queue_[next_].layer, queue_[next_].eid) >= 0) ++next_;
                 if (next_ >= queue_.size()) break;
                 const bool certain = next_ < certain_;
+                if (no_guess && !certain) break;
                 const int i = take_slot_locked(certain);
                 if (i < 0) break;
                 State& s = slots_[static_cast<size_t>(i)];
@@ -542,6 +550,7 @@ private:
                 cur_ = i;
             }
             State& s = slots_[static_cast<size_t>(cur_)];
+            if (no_guess && s.guess) break;
             const Slot& to = cfg_.slots[static_cast<size_t>(cur_)];
             ExpertReadOp op{};
             op.file_offset = cfg_.file_offset(static_cast<uint32_t>(s.layer), s.eid) + s.asked;
@@ -595,6 +604,7 @@ private:
     uint32_t                  in_flight_ = 0u;
     uint64_t                  launched_ = 0ULL, done_ = 0ULL;
     std::atomic<bool>         failed_{false}; // stays set, except for reset(): the runtime reports it as a fault of the offload
+    bool                      few_guesses_ = false, all_started_ = false; // of the running layer, see begin_layer()
     bool                      stop_ = false, fail_next_ = false, arbiter_busy_ = false, borrowed_ = false;
     bool                      drive_busy_ = false, idle_full_ = false; // since since_ns_
     uint64_t                  since_ns_ = 0ULL;

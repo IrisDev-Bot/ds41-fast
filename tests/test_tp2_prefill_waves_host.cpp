@@ -679,7 +679,7 @@ void test_wiring() {
     CHECK(has(waves, "w13_map && !with_w2 ? h_tp2_pf_num_active_") && has(waves, "cold_map += wave.num_active_cold()"));
     CHECK(has(waves, "w13_map ? d_active_exp_ : act, w13_map") && has(waves, "offs, act, ei_count, slots, d_expert_rows_"));
     CHECK(has(waves, "early && cudaStreamSynchronize(rt->stream_)") && has(init, "wl::early_w13_agreed("));
-    CHECK(has(waves, "tp2_early_w13_chunk_ = tp2_alone_ && ") && has(waves, "tp2_pf_stream_.launched(id, 0u, 0u, {}, [&] {\n                    return"));
+    CHECK(has(waves, "tp2_early_w13_chunk_ = tp2_alone_ && ") && has(waves, "tp2_few_guesses_chunk_ = tp2_alone_ && ") && has(waves, "tp2_pf_stream_.launched(id, 0u, 0u, {}, [&] {\n                    return"));
     CHECK(has(moe, "run_tp2_prefill_wave_sweep(") && has(fwd, "run_tp2_prefill_wave_sweep("));
     CHECK(has(fwd, "drain_tp2_pf_prestream("));
     CHECK(has(init, "plan_prefill_banks(") && has(init, "DS41_TP2_CAP_PROFILE") && has(init, "drain_tp2_pf_prestream("));

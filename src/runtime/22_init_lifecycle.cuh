@@ -3449,6 +3449,14 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         }
     }
 
+    // It changes only when guesses are read, so the nodes need no agreement.
+    tp2_few_guesses_chunk_ = false;
+    tp2_few_guesses_rows_ = !prefill_stream ? 0 : static_cast<int>(
+        tp2_stage_a::resolve_clamped_u32_env(std::getenv("DS41_PREFILL_FEW_GUESSES"), 0u, 0u, 16384u));
+    if (tp2_few_guesses_rows_ > 0) {
+        std::fprintf(stderr, "[ds41_tp2] rank=%d DS41_PREFILL_FEW_GUESSES=%d\n", weights_->rank(), tp2_few_guesses_rows_);
+    }
+
     // Mode B would need a copy between two host buffers, which CUDA does not queue on a stream, and the path
     // without waves (DS41_TP2_PREFILL_EID_WAVE=0) has no point where a slot is free. Both run without the seed.
     tp2_prefill_seed_max_ = (is_mode_a && ds41::tp2_wave_lm::env_tp2_prefill_eid_wave())

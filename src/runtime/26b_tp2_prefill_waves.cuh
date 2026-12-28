@@ -409,6 +409,7 @@ bool Ds41Tp4Runtime::tp2_seeds_from(int rows) const noexcept {
 void Ds41Tp4Runtime::tp2_begin_seed_chunk(const int32_t* slot_ids, const int32_t* positions, int rows, bool final_chunk) noexcept {
     // Beside a chat that writes, the reads and the waves stay as they are.
     tp2_early_w13_chunk_ = tp2_alone_ && ds41::tp2_wave_lm::short_last_chunk(tp2_early_w13_rows_, rows, positions[0], final_chunk);
+    tp2_few_guesses_chunk_ = tp2_alone_ && ds41::tp2_wave_lm::short_last_chunk(tp2_few_guesses_rows_, rows, positions[0], final_chunk);
     if (!tp2_seeds_from(rows)) return;
     const bool fresh = tp2_prefill_hist_.begin_chunk(slot_ids[0], positions[0], slot_ids[rows - 1], positions[rows - 1],
                                                      static_cast<uint64_t>(rows));
@@ -929,7 +930,7 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
             const auto budget = static_cast<size_t>(ds41::tp2_one_w2::hold_budget(static_cast<int>(tp2_pf_stream_.slot_count())));
             for (size_t i = needed.size(); i > 0u && l.held.size() < budget; --i) hold(needed[i - 1u]);
         }
-        tp2_pf_stream_.begin_layer(layer, needed);
+        tp2_pf_stream_.begin_layer(layer, needed, tp2_few_guesses_chunk_ && forward_is_prefill_);
         tp2_stream_guess(layer + 1);
         if (tp2_early_w13_chunk_ && forward_is_prefill_ && n_chunks == 1 && !bind_csr && !any_tma && !one_w2 &&
             rows <= tp2_early_w13_rows_ && wl::early_w13_layer(plan.total_active_hot, plan.total_active_cold)) {
