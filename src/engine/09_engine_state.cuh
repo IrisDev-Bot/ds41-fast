@@ -239,6 +239,7 @@ struct ds41_engine_t {
     ds41::gumbel_top8::C1BayesRenewalTreeController c1_bayes_tree_ctrl{}; // causal EMA lambda_ema + online-calibrated latency curve
     ds41::ytree_p28a::YTreeForkContConfig ytree_fork_cont_cfg{}; // DS41_YTREE_FORK_CONT (default 1 = ON; L_fork = 1..3)
     bool copy_draft_enabled = true;  // Task C1: DS41_COPY_DRAFT (default 1)
+    int copy_draft_max_chats = 0;    // DS41_COPY_DRAFT_CHATS (default 0: with any number)
     int copy_draft_min_len = 2;      // Task C1: DS41_COPY_DRAFT_MIN_LEN (default 2)
     bool sam_chain_enabled = true;   // DS41_SAM_CHAIN (default 1) — DSpark->SAM greedy chaining
     int sam_chain_max = 4;           // DS41_SAM_CHAIN_MAX (default 4)

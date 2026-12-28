@@ -3349,7 +3349,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             }
 
             // Task C1 + AdaptiveWideCopyPolicy: Query zero-cost CopyPredictionDrafter BEFORE neural drafter!
-            if (!pld_c1_attempted && !sds.used_copy_draft && k_slot > 0 && engine->copy_draft_enabled && allow_copy_slot) {
+            const bool lookup_step = engine->copy_draft_enabled &&
+                (engine->copy_draft_max_chats == 0 || pre_partition_elig_count <= engine->copy_draft_max_chats);
+            if (!pld_c1_attempted && !sds.used_copy_draft && k_slot > 0 && lookup_step && allow_copy_slot) {
                 const int wide_query_cap = is_tp2_probe(sds) ? k_slot
                     : (active_decode == 1 || (active_decode <= 16 && binv_exact && can_exact_bv_slot))
                     ? std::min(std::min(max_k_pos, max_k_gen),

@@ -129,6 +129,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
         if (const char* cd = std::getenv("DS41_COPY_DRAFT")) {
             eng->copy_draft_enabled = (std::atoi(cd) != 0);
         }
+        if (const char* chats = std::getenv("DS41_COPY_DRAFT_CHATS")) eng->copy_draft_max_chats = std::max(0, std::atoi(chats));
         if (const char* cdm = std::getenv("DS41_COPY_DRAFT_MIN_LEN")) {
             int parsed = std::atoi(cdm);
             if (parsed >= 1 && parsed <= ds41::runtime::kMaxSpecK) eng->copy_draft_min_len = parsed;
