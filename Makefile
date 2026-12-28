@@ -1027,11 +1027,15 @@ $(BUILD)/gen/prefill_ctrl_%.inc: src/engine/06_cluster_mesh.cuh tests/cut_ctrl_m
 	@mkdir -p $(BUILD)/gen
 	awk -v part=$* -f tests/cut_ctrl_mesh.awk $< > $@.tmp && mv $@.tmp $@
 
-$(BUILD)/gen/prefill_ctrl_vote.inc: src/engine/10_step_common.cuh tests/cut_ctrl_mesh.awk
+PREFILL_CTRL_STEP_INCS := $(addprefix $(BUILD)/gen/prefill_ctrl_,vote.inc rollback.inc)
+PREFILL_CTRL_API_INCS := $(addprefix $(BUILD)/gen/prefill_ctrl_,slot.inc replies.inc encode.inc oom.inc)
+$(PREFILL_CTRL_STEP_INCS): src/engine/10_step_common.cuh tests/cut_ctrl_mesh.awk
+$(PREFILL_CTRL_API_INCS): src/engine/14_c_api.cuh tests/cut_ctrl_mesh.awk
+$(PREFILL_CTRL_STEP_INCS) $(PREFILL_CTRL_API_INCS):
 	@mkdir -p $(BUILD)/gen
-	awk -v part=vote -f tests/cut_ctrl_mesh.awk $< > $@.tmp && mv $@.tmp $@
+	awk -v part=$(patsubst prefill_ctrl_%.inc,%,$(@F)) -f tests/cut_ctrl_mesh.awk $< > $@.tmp && mv $@.tmp $@
 
-PREFILL_CTRL_HOST_DEPS := tests/test_prefill_ctrl_host.cpp $(BUILD)/gen/prefill_ctrl_methods.inc $(BUILD)/gen/prefill_ctrl_forward.inc $(BUILD)/gen/prefill_ctrl_masked.inc $(BUILD)/gen/prefill_ctrl_late.inc $(BUILD)/gen/prefill_ctrl_epoch.inc $(BUILD)/gen/prefill_ctrl_vote.inc $(BUILD)/gen/prefill_ctrl_fault.inc include/ds41_gpu_direct_ring.hpp include/ds41_vision_dp.hpp include/ds41_vision_roce_bcast.hpp include/ds41_vision_tp.hpp include/ds41_grammar_mask.hpp include/ds41_prefill_ctrl.hpp include/ds41_prefill_pair_run.hpp include/ds41_prefill_pingpong.hpp include/ds41_ctrl_fastpath.hpp include/ds41_fork_wire.hpp include/ds41_prefill_paired_32k.hpp include/ds41_prefill_slice.hpp include/ds41_startup_agree.hpp include/ds41_tp2_cold_shield.hpp include/ds41_tp1_layer_major.hpp include/ds41_tp_layout.hpp include/ds41_config.h src/engine/04_net_helpers.cuh src/engine/05_ctrl_protocol.cuh
+PREFILL_CTRL_HOST_DEPS := tests/test_prefill_ctrl_host.cpp $(BUILD)/gen/prefill_ctrl_methods.inc $(BUILD)/gen/prefill_ctrl_forward.inc $(BUILD)/gen/prefill_ctrl_masked.inc $(BUILD)/gen/prefill_ctrl_late.inc $(BUILD)/gen/prefill_ctrl_epoch.inc $(PREFILL_CTRL_STEP_INCS) $(PREFILL_CTRL_API_INCS) $(BUILD)/gen/prefill_ctrl_fault.inc $(BUILD)/gen/prefill_ctrl_acks.inc $(BUILD)/gen/prefill_ctrl_evict.inc include/ds41_fast.h include/ds41_kv_vmm.hpp include/ds41_gpu_direct_ring.hpp include/ds41_vision_dp.hpp include/ds41_vision_roce_bcast.hpp include/ds41_vision_tp.hpp include/ds41_grammar_mask.hpp include/ds41_prefill_ctrl.hpp include/ds41_prefill_pair_run.hpp include/ds41_prefill_pingpong.hpp include/ds41_ctrl_fastpath.hpp include/ds41_fork_wire.hpp include/ds41_prefill_paired_32k.hpp include/ds41_prefill_slice.hpp include/ds41_startup_agree.hpp include/ds41_tp2_cold_shield.hpp include/ds41_tp1_layer_major.hpp include/ds41_tp_layout.hpp include/ds41_config.h src/engine/04_net_helpers.cuh src/engine/05_ctrl_protocol.cuh
 
 $(BUILD)/test_prefill_ctrl_host: $(PREFILL_CTRL_HOST_DEPS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) -I$(BUILD)/gen -pthread $< -o $@

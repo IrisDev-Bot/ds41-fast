@@ -15,8 +15,8 @@
 //   6. A channel that was agreed and then failed: no burst, no message and no TCP byte after it, on either side,
 //      whatever was in flight. A channel that was never agreed still means TCP.
 //   7. A picture, a shared encode and the log probabilities of a prompt (#80): TCP that is later than the vote waits, votes
-//      that expire, a picture behind an unread TCP command, two bursts in the ring at once. The links, the transport of the
-//      votes and the GPU are simulated, and the replies of a shared encode are not sent.
+//      that expire, a picture behind an unread TCP command, two bursts in the ring at once, late replies to a shared encode.
+//      The links, the transport of the votes and the GPU are simulated.
 //   6. Pair runs: the split of a prompt, every pair of prompts up to 1M tokens against the v0.16.0 encoder, the
 //      bytes on each path, prompts that take turns, stop, skip pairs or reuse a slot, and broken commands.
 // ============================================================================
@@ -29,6 +29,7 @@
 #include "ds41_c1_gpu_pipeline.cuh"
 #include "ds41_config.h"
 #include "ds41_ctrl_fastpath.hpp"
+#include "ds41_fast.h"
 #include "ds41_fork_wire.hpp"
 #include "ds41_gpu_direct_ring.hpp"
 #include "ds41_grammar_mask.hpp"
@@ -222,6 +223,15 @@ struct SimSparknet {
 // ---- The engine's code -------------------------------------------------------------------------------------------
 
 #define DS41_ENGINE_TU 1
+namespace ds41 {
+namespace vision { // of src/../vision, which needs CUDA
+struct VisionConfig1214 {};
+struct VisionGrid1214 { uint32_t n_vit_h, n_vit_w; };
+using VisionAllReduceF32Fn = std::function<bool(float*, size_t, int, uint32_t)>;
+}
+template <class Runtime> bool reset_runtime_slot(Runtime&, int32_t) noexcept { return true; }
+}
+
 #define DS41_HAS_SPARKNET 1
 #define DualRailRoceLink SimRoceLink // the real class needs verbs
 namespace engine {
@@ -271,6 +281,7 @@ public:
             short_cmd = hdr.count;
             return WorkerPollStatus::CmdPrefillResume;
         }
+        if (hdr.op == CMD_EVICT_PARKED) return WorkerPollStatus::CmdEvictParked;
 #include "prefill_ctrl_forward.inc"
 #include "prefill_ctrl_masked.inc"
 #include "prefill_ctrl_late.inc"
@@ -288,7 +299,7 @@ public:
     size_t vision_roce_chunk_cap_bytes() const noexcept { return size_t{12} << 20; }
 
     // Stands for the engine's CMD_TRUNCATE.
-    bool flush_pending_truncate() {
+    bool flush_pending_truncate(const Clock::time_point* = nullptr) {
         pending_trunc_.clear();
         const StepCmdHeader h{kCtrlMagic, CMD_PREFILL_RESUME, 4711u, 0u, 0u};
         return broadcast_ctrl_packet(&h, sizeof(h));
@@ -297,6 +308,16 @@ public:
 #include "prefill_ctrl_methods.inc"
 #include "prefill_ctrl_epoch.inc"
 #include "prefill_ctrl_fault.inc"
+#include "prefill_ctrl_evict.inc"
+#define kDefaultTxTimeoutMs kDefaultTxTimeoutMs / 50 // here 1/50 of the real time, too
+#include "prefill_ctrl_acks.inc"
+#undef kDefaultTxTimeoutMs
+    // The rows and the sums on the ring are not simulated.
+    bool is_healthy() const noexcept { return connected_ && !poisoned_; }
+    bool ring_bcast_root0_bytes(const void*, void*, size_t, size_t, int, uint32_t, void*) noexcept { return !poisoned_; }
+    bool vision_allreduce_f32(float*, size_t, int, uint32_t) noexcept { return !poisoned_; }
+    bool probe_ring_pending_nonpoisoning() noexcept { return !poisoned_; }
+    bool broadcast_vision_encode(uint32_t, uint32_t, uint32_t, const uint16_t*, uint32_t) { return false; } // over TCP
 
     // Test access.
     uint32_t short_cmd = 0u;
@@ -355,18 +376,72 @@ public:
     ds41::vision_tp::WireVisionEncodeHeader worker_vis_encode_hdr_{};
 };
 
-// What late_command_vote_locked() needs of the engine.
+// What the votes, the rollback of a slot and a shared encode need of the engine. The GPU does nothing and never fails.
+using cudaStream_t = int;
+using __nv_bfloat16 = uint16_t;
+constexpr int cudaSuccess = 0;
+int cudaStreamSynchronize(cudaStream_t) noexcept { return cudaSuccess; }
 struct ds41_engine_t {
+    explicit ds41_engine_t(Mesh& m) : cluster(m), cfg{uint32_t(m.rank_), 0u} {}
     Mesh& cluster;
-    struct { uint32_t rank; } cfg;
-    struct { std::function<bool(bool, bool*, bool)> vote_all_ranks; } tp4_runtime;
+    struct { uint32_t rank, min_free_ram_mib; } cfg;
+    struct Runtime {
+        std::function<bool(bool, bool*, bool)> vote_all_ranks;
+        struct Pool { void set_vmm_faulted() noexcept {} } pool;
+        Pool& kv_pool() noexcept { return pool; }
+        bool is_initialized() const noexcept { return true; }
+        void mark_teardown_quarantined() noexcept {}
+        cudaStream_t stream() const noexcept { return 0; }
+        bool cancel_pending_async_checkpoint(int32_t) noexcept { return true; }
+    } tp4_runtime;
+    struct Tage { void reset_slot(int32_t) noexcept {} } * tage_ras = nullptr;
+    struct { void evict_slot(int32_t) noexcept {} } parked_mgr;
+    struct { std::function<void()> last_step; // of the encoder, just before the replies are read
+        template <class Sum>
+        bool encode_and_assemble_span_tp(uint16_t*, const ds41::vision::VisionGrid1214&, uint16_t*, const Sum&, uint32_t, int,
+                                         ds41::vision::VisionConfig1214, std::string*) {
+            if (last_step) last_step();
+            return true;
+        }
+    } vision_encoder;
+    void* nvme_kv = nullptr;
+    bool use_tp4_runtime = true, kv_vmm_enabled = true, kv_vmm_faulted = false, kv_vmm_worker_pressure = false;
+    bool terminal_fault = false, fatal_faulted = false;
+    std::vector<uint8_t> slot_in_use{0u, 1u};
+    std::vector<std::vector<int32_t>> slot_history{2u}, slot_images{2u};
+    std::vector<std::unique_ptr<int>> slot_resume_prov{};
+    std::vector<uint16_t> rank0_vis_patch_bf16_host{};
+    uint32_t next_seq = 0u;
+    uint32_t alloc_kv_vmm_tx_id() noexcept { return ++next_seq; }
+    uint32_t alloc_vision_chunk_seq() noexcept { return ++next_seq; }
 };
+inline bool nvme_kv_gpu_sync_lost(const void*) noexcept { return false; }
+inline bool nvme_kv_cancel_and_check_fence_locked(ds41_engine_t*, int32_t) noexcept { return true; }
+inline void clear_slot_checkpoints_locked(ds41_engine_t*, int32_t) noexcept {}
+inline bool kv_vmm_is_faulted(const ds41_engine_t* e) noexcept { return e->kv_vmm_faulted; }
+inline uint8_t kv_vmm_local_pressure_flag(const ds41_engine_t*, uint64_t) noexcept { return 0u; }
+inline bool reset_slot_lockstep_locked(ds41_engine_t*, int32_t) noexcept { return false; } // without DS41_KV_VMM
+inline void abort_cluster_fatal_locked(ds41_engine_t* e) noexcept {
+    e->terminal_fault = e->fatal_faulted = true;
+    e->cluster.abort_after_vision_fault();
+}
 #include "prefill_ctrl_vote.inc"
+#include "prefill_ctrl_rollback.inc"
 } // namespace engine
 #undef DualRailRoceLink
 #undef DS41_HAS_SPARKNET
 
 using namespace engine;
+
+// The next allocation of this thread fails.
+static thread_local bool t_no_memory = false;
+void* operator new(size_t n) {
+    if (std::exchange(t_no_memory, false)) throw std::bad_alloc();
+    if (void* p = std::malloc(n ? n : 1u)) return p;
+    throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, size_t) noexcept { std::free(p); }
 
 namespace {
 
@@ -2041,7 +2116,7 @@ struct SimVotes {
 };
 // The engine's late_command_vote_locked() on one rank.
 bool shipped_vote(Mesh& m, SimVotes& votes, bool tcp_picture = false) {
-    engine::ds41_engine_t e{m, {uint32_t(m.rank_)}, {}};
+    engine::ds41_engine_t e(m);
     e.tp4_runtime.vote_all_ranks = [&](bool yes, bool* all, bool work_queued) {
         CHECK(yes && work_queued && m.host_wait == std::chrono::milliseconds(tcp_picture ? 3600 : 600));
         *all = votes.wait(m.rank_, m.world_size_, m.host_wait);
@@ -2185,7 +2260,7 @@ void test_late_commands_without_tcp() {
                 CHECK(g.st == WorkerPollStatus::CmdPromptLogprobs && g.slot_id == 3 && g.flags == 1u && same_vec(g.tokens, targets));
             }
             vote_in_time(c);
-            CHECK(send_encode(c.head, 11u)); // its replies use TCP, they are not in this test
+            CHECK(send_encode(c.head, 11u)); // its replies use TCP, see test_shared_encode_owes_replies()
             for (auto& w : c.workers) CHECK(poll_worker(*w, 1000).st == WorkerPollStatus::CmdVisionEncode && w->worker_vis_encode_hdr_.encode_seq == 11u);
             vote_in_time(c);
         }
@@ -2194,23 +2269,106 @@ void test_late_commands_without_tcp() {
     std::printf("[PASS] commands of pictures, shared encodes and log probabilities, one at a time: 0 TCP bytes\n");
 }
 
-// The vote frees the room in the control channel, but the command is not finished: a submit that runs out of memory before the
-// replies of a shared encode are read has to end the session, or the next encode would read them.
-void test_vote_does_not_finish_a_command() {
-    for (const bool tcp : {false, true}) {
-        Cluster c(4, Cluster::Net::Sparknet, true);
-        if (tcp) c.head.tcp_barrier_needed_ = true; // an earlier TCP command that nobody confirmed
-        const uint64_t start = c.head.ctrl_broadcast_epoch();
-        CHECK(!c.head.has_unsynced_broadcast());
-        CHECK(send_encode(c.head, 11u));
-        for (auto& w : c.workers) CHECK(poll_worker(*w, 1000).st == WorkerPollStatus::CmdVisionEncode && w->last_cmd_tcp_ == tcp);
-        vote_in_time(c);
-        CHECK(!c.head.rdma_ctrl_would_wait() && c.head.unacked_rdma_ctrl_ == 0u);
-        CHECK(c.head.ctrl_broadcast_epoch() != start && c.head.has_unsynced_broadcast()); // what the submit asks after bad_alloc
-        c.head.note_collective_sync(); // all replies are in
-        CHECK(!c.head.has_unsynced_broadcast());
+// A picture with a shared encode in a slot that kept a prefix, on four ranks, then `after_encode`. The sequence from the
+// command to the last reply, both guards, the rollback with its vote and the end of the submit are the engine's.
+ds41_status_t submit_shared_encode(engine::ds41_engine_t& eng, const std::function<void()>& after_encode) {
+    using ds41_engine_t = engine::ds41_engine_t; // the names in the cut-out code
+    using ClusterMesh = Mesh;
+    ds41_engine_t* engine = &eng;
+    const uint64_t bcast_epoch_start = engine->cluster.ctrl_broadcast_epoch();
+    const bool vis_sync_lost = false, adopted_parked = true;
+    const int32_t slot_id = 1;
+    engine->slot_in_use[1] = 1u;
+    try {
+#include "prefill_ctrl_slot.inc"
+#include "prefill_ctrl_replies.inc"
+        auto sync_vis_before_fail = [&](ds41_status_t st) noexcept -> ds41_status_t {
+            replies_pending.abort();
+            return slot_guard.rollback() ? st : DS41_ERR_INTERNAL;
+        };
+        auto quarantine_vis_sync_loss = [] { CHECK(false); };
+        struct { bool armed = true; } vs_guard;
+        const cudaStream_t vs = 0;
+        const size_t i = 0u;
+        const ds41::vision::VisionGrid1214 grid{6u, 6u};
+        const uint32_t patch_bytes = 36u * uint32_t(ds41::vision::kVisionPatchDim) * 2u;
+        uint16_t* const d_patches = nullptr; uint16_t* const dst = nullptr;
+        std::string enc_err;
+        const auto vplan = ds41::vision_roce::plan_vision_roce_bcast_bytes_state(
+            patch_bytes, engine->cluster.vision_roce_chunk_cap_bytes(), engine->cluster.vision_roce_transport_state());
+        CHECK(vplan.use_roce());
+#include "prefill_ctrl_encode.inc"
+        CHECK(!vs_guard.armed);
+        if (after_encode) after_encode();
+        slot_guard.disarm();
+        return DS41_OK;
+    } catch (const std::bad_alloc&) {
+#include "prefill_ctrl_oom.inc"
     }
-    std::printf("[PASS] the vote behind a shared encode leaves the command unfinished until its replies are in\n");
+}
+
+// Rank 1 answers a shared encode late, and rank 0 has no memory for the text of that error. The rollback of the slot is an
+// eviction with a vote of its own. If that went out, it would mark the encode as answered, the client would get "too little
+// memory, try again", and the next picture would read the old reply. The session has to end instead.
+void test_shared_encode_owes_replies() {
+    enum class Case { InTime, Late, LateNoMemory, NoMemoryAfter };
+    for (const bool rdma : {true, false}) for (const Case k : {Case::InTime, Case::Late, Case::LateNoMemory, Case::NoMemoryAfter}) {
+        const bool late = k == Case::Late || k == Case::LateNoMemory;
+        Cluster c(4, Cluster::Net::Sparknet, true);
+        c.head.rdma_ctrl_enabled_ = rdma; // false: DS41_RDMA_CTRL=0
+        for (auto& w : c.workers) w->rdma_ctrl_enabled_ = rdma;
+        SimVotes votes;
+        std::atomic<int> evictions{0};
+        std::atomic<bool> stop{false};
+        engine::ds41_engine_t head(c.head);
+        const auto ring_vote = [&votes](Mesh& m) {
+            return [&votes, &m](bool yes, bool* all, bool) {
+                CHECK(yes);
+                *all = votes.wait(m.rank_, m.world_size_, m.host_wait.count() ? m.host_wait : std::chrono::milliseconds(2000));
+                return *all;
+            };
+        };
+        head.tp4_runtime.vote_all_ranks = ring_vote(c.head);
+        std::vector<std::thread> threads;
+        for (auto& wp : c.workers) threads.emplace_back([&, w = wp.get()] {
+            engine::ds41_engine_t e(*w);
+            e.tp4_runtime.vote_all_ranks = ring_vote(*w);
+            while (!stop.load()) {
+                const WorkerPollStatus st = poll_worker(*w, 20).st;
+                if (st == WorkerPollStatus::Timeout) continue;
+                if (st == WorkerPollStatus::CmdVisionEncode) {
+                    const auto hdr = w->worker_vis_encode_hdr_;
+                    if (!late_command_vote_locked(&e)) return;
+                    if (late && w->rank_ == 1) std::this_thread::sleep_for(std::chrono::milliseconds(500)); // the limit is 300
+                    const auto ack = ds41::vision_tp::make_wire_vision_encode_ack(hdr, uint32_t(w->rank_), true);
+                    (void)engine::send_all(w->rank0_ctrl_fd_, &ack, sizeof(ack));
+                } else if (st == WorkerPollStatus::CmdEvictParked) {
+                    ++evictions;
+                    CHECK(kv_vmm_evict_vote_locked(&e, true));
+                } else {
+                    return; // the end of the session
+                }
+            }
+        });
+        if (k == Case::LateNoMemory) head.vision_encoder.last_step = [] { t_no_memory = true; };
+        ds41_status_t st = DS41_OK;
+        const std::string log = stderr_of([&] {
+            st = submit_shared_encode(head, k == Case::NoMemoryAfter ? [] { throw std::bad_alloc(); } : std::function<void()>{});
+        });
+        CHECK(!t_no_memory);
+        if (late) {
+            CHECK(st == DS41_ERR_INTERNAL && c.head.poisoned_ && head.fatal_faulted && evictions == 0);
+            CHECK(times(log, "no acknowledgment (timeout") == (k == Case::Late ? 1 : 0));
+        } else {
+            CHECK(st == (k == Case::InTime ? DS41_OK : DS41_ERR_OOM_FLOOR));
+            CHECK(evictions == (k == Case::InTime ? 0 : 3) && head.slot_in_use[1] == (k == Case::InTime ? 1u : 0u));
+            CHECK(submit_shared_encode(head, {}) == DS41_OK); // the next picture reads its own replies
+            CHECK(!c.head.poisoned_ && !c.head.has_unsynced_broadcast() && !head.fatal_faulted);
+        }
+        stop.store(true);
+        for (auto& t : threads) t.join();
+    }
+    std::printf("[PASS] a late reply to a shared encode ends the session, also without memory for the error, before any rollback\n");
 }
 
 // A TCP command that nobody has confirmed (DS41_VISION_DP=1 with fewer pictures than ranks), or a full window: a picture must
@@ -2306,7 +2464,7 @@ int main() {
     test_never_agreed_is_tcp();
     test_picture_with_late_tcp();
     test_late_commands_without_tcp();
-    test_vote_does_not_finish_a_command();
+    test_shared_encode_owes_replies();
     test_picture_behind_tcp();
     test_two_pending_bursts();
     test_run_switch_and_split();
