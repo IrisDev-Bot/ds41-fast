@@ -1220,7 +1220,7 @@ pub fn truncate_at_stop_sequence(raw: &mut MarkedText, thinking_prefilled: bool,
         return None;
     }
     let post_start = if thinking_prefilled {
-        raw.find(&THINK_CLOSE)? + THINK_CLOSE.text.len()
+        raw.behind_think_closes(raw.find(&THINK_CLOSE)?)
     } else {
         0
     };
@@ -1233,6 +1233,8 @@ pub fn truncate_at_stop_sequence(raw: &mut MarkedText, thinking_prefilled: bool,
 /// Zero-cost pass-through when `stops` is empty.
 pub struct PostThinkStopFilter {
     in_thinking: bool,
+    /// Directly behind the thinking: one more `</think>` is no text, so no stop word is looked for in it.
+    behind_thinking: bool,
     stops: Vec<String>,
     buf: MarkedText,
     matched: Option<String>,
@@ -1258,6 +1260,7 @@ impl PostThinkStopFilter {
     pub fn new(thinking_prefilled: bool, stops: Vec<String>) -> Self {
         Self {
             in_thinking: thinking_prefilled,
+            behind_thinking: false,
             stops,
             buf: MarkedText::default(),
             matched: None,
@@ -1284,13 +1287,16 @@ impl PostThinkStopFilter {
         loop {
             if self.in_thinking {
                 // `</think>` arrives as one token: either it is here or nothing has to wait.
-                let end = self.buf.find(&THINK_CLOSE).map(|pos| pos + THINK_CLOSE.text.len());
-                self.buf.move_prefix(end.unwrap_or(self.buf.len()), out);
-                if end.is_none() {
+                let close = self.buf.find(&THINK_CLOSE);
+                self.buf.move_prefix(close.unwrap_or(self.buf.len()), out);
+                if close.is_none() {
                     break;
                 }
-                self.in_thinking = false;
-                continue;
+                (self.in_thinking, self.behind_thinking) = (false, true);
+            }
+            if self.behind_thinking {
+                self.buf.move_prefix(self.buf.behind_think_closes(0), out);
+                self.behind_thinking = self.buf.is_empty();
             }
             if let Some((pos, seq)) = find_earliest_stop(&self.buf.text, &self.stops) {
                 if !is_done {

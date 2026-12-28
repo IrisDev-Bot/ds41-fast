@@ -14803,6 +14803,33 @@ sys.stdout.buffer.write(out.tobytes())
         }
     }
 
+    /// Neither does a stop word match in it. It did, and the answer behind it was lost.
+    #[test]
+    fn no_stop_word_is_looked_for_in_a_second_think_close() {
+        const CALL: &str = "<｜DSML｜ calls><｜DSML｜ invoke name=\"w\"></｜DSML｜ invoke></｜DSML｜ calls>";
+        let cases = [
+            ("</think>", vec![(true, "plan</think></think>OK")], "OK", 0, false),
+            ("think", vec![(true, "plan</think></think></think>OK think")], "OK ", 0, true),
+            ("think>", vec![(true, "plan</think></think>"), (true, CALL)], "", 1, false),
+            // This one is text, and so is a real one later in the answer.
+            ("</think>", vec![(true, "plan</think></think>"), (false, "</think>OK")], "", 0, true),
+            ("</think>", vec![(true, "plan</think></think>OK</think>more")], "OK", 0, true),
+        ];
+        for (stop, parts, text, calls, matched) in cases {
+            let ids = mixed_ids(&parts);
+            for api in ["openai", "anthropic"] {
+                let field = if api == "openai" { "stop" } else { "stop_sequences" };
+                for (stream, size) in [(false, 1), (true, 1), (true, 2), (true, 4096)] {
+                    let (r, t, got, finish, _) = serve(api, stream, batches_of(&ids, size, 1), &format!(",\"{field}\":[\"{stop}\"]"));
+                    assert_eq!((r.as_str(), t.as_str(), got.len()), ("plan", text, calls), "{stop} {api} {stream} {size}");
+                    if api == "anthropic" {
+                        assert_eq!(finish == "stop_sequence", matched, "{stop} {finish}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn generated_dsml_call_without_tools_never_reaches_content() {
         const CALL: &str = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"run\">\n\
