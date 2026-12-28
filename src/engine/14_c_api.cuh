@@ -4180,6 +4180,12 @@ ds41_status_t ds41_engine_submit_ex(
 // peers observe immediate EOF/reset and the caller (e.g. ds41-serve) can publish `/health -> 503`
 // and wake all queued waiters BEFORE potentially blocking Engram thread joins or CUDA stream syncs
 // run inside ds41_engine_abort_all() / ds41_engine_destroy()!
+// Notes when the engine had nothing more to do. Made and destroyed under engine->mu.
+struct WorkEnded {
+    ds41_engine_t* engine;
+    ~WorkEnded() { engine->work_ended_ns = ds41::tp2::steady_now_ns(); }
+};
+
 static void abort_cluster_transport_locked(ds41_engine_t* engine) noexcept {
     if (!engine) return;
     engine->fatal_faulted = true;
@@ -4276,6 +4282,7 @@ ds41_status_t ds41_engine_prompt_logprobs_ex(
     // inner try/catch keeps engine->mu continuously held through fatal transport teardown.
     try {
         std::lock_guard<std::mutex> lk(engine->mu);
+        const WorkEnded work_ended{engine};
         bool distributed_started = false;
         try {
             if (engine->fatal_faulted || engine->terminal_fault || kv_vmm_is_faulted(engine) ||
@@ -4969,6 +4976,7 @@ ds41_status_t ds41_engine_step_early(
             return DS41_ERR_INTERNAL;
         }
         UnwindClusterAbortGuard unwind_abort_guard(engine);
+        const WorkEnded work_ended{engine};
 
         // Workers (Ranks 1..3) execute lockstep commands received from Rank 0.
         // Centralize terminal VMM fault latching across every worker dispatch error or exception!
@@ -5233,7 +5241,7 @@ ds41_status_t ds41_engine_idle_tick(ds41_engine_t* engine, uint32_t* next_ms) {
         uint32_t load_ms = 0u;
         if (engine->reqs.empty() && nvme_offload_active_locked(engine)) {
             std::string err;
-            if (!engine->tp4_runtime.tp2_idle_load(&load_ms, &err)) {
+            if (!engine->tp4_runtime.tp2_idle_load(engine->work_ended_ns, &load_ms, &err)) {
                 std::fprintf(stderr, "[ds41_engine] idle_tick: %s\n", err.c_str());
                 engine->fatal_faulted = true;
                 engine->terminal_fault = true;

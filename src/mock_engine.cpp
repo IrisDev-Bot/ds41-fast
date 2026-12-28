@@ -7,12 +7,14 @@
 #include "ds41_sampler.hpp"
 #include "ds41_sched.hpp"
 #include "ds41_spec.hpp"
+#include "ds41_tp2_idle_load.hpp"
 #include "ds41_vision_inject.hpp"
 #include "ds41_vision_job.hpp"
 #include "ds41_vision_tp.hpp"
 #include "ds41_prefix_image.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -72,6 +74,10 @@ struct ds41_engine_t {
     uint32_t scorings = 0; // ds41_mock_scorings
     uint32_t drafts = 0;   // ds41_mock_drafts
     uint32_t draft_seed = 0; // added to the seed of the target for them
+    // ds41_mock_idle_load: the real timer of DS41_TP2_IDLE_LOAD, whose pieces move nothing.
+    ds41::tp2_idle::IdleLoad idle_load;
+    uint64_t work_ended_ns = 0ULL;
+    uint32_t idle_began_ms = UINT32_MAX;
     std::unordered_map<uint64_t, MockReq> reqs;
     ds41_metrics_t metrics{};
     // Mock prefix cache: per-namespace recent prompts stand in for parked slots (LCP reuse).
@@ -191,6 +197,39 @@ ds41_status_t ds41_mock_drafts(ds41_engine_t* engine, uint32_t drafts, uint32_t 
 uint32_t ds41_mock_scorings(ds41_engine_t* engine) {
     std::lock_guard<std::mutex> lk(engine->mu);
     return engine->scorings;
+}
+
+static uint64_t mock_now_ns() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+// Nor this: switches the idle load on (`on` != 0). Returns after how many ms the load of this pause began, UINT32_MAX if
+// it did not begin yet.
+uint32_t ds41_mock_idle_load(ds41_engine_t* engine, uint32_t on) {
+    std::lock_guard<std::mutex> lk(engine->mu);
+    if (on != 0u) {
+        const bool active[ds41::tp2::kNumExperts] = {true};
+        engine->idle_load.init(ds41::tp2_idle::kPerLayer);
+        engine->idle_load.note_prompt(0u, active, 10);
+    }
+    return engine->idle_began_ms;
+}
+
+ds41_status_t ds41_engine_idle_tick(ds41_engine_t* engine, uint32_t* next_ms) {
+    if (!engine || !next_ms) return DS41_ERR_INVALID_ARG;
+    std::lock_guard<std::mutex> lk(engine->mu);
+    *next_ms = 0u;
+    if (!engine->idle_load.on() || !engine->reqs.empty()) return DS41_OK;
+    const uint64_t now = mock_now_ns();
+    *next_ms = engine->idle_load.wait_ms(engine->metrics.steps_total + 1u, now, engine->work_ended_ns);
+    if (*next_ms > 0u) return DS41_OK;
+    if (engine->idle_began_ms == UINT32_MAX) {
+        engine->idle_began_ms = static_cast<uint32_t>((now - engine->work_ended_ns) / 1000000ULL);
+    }
+    engine->idle_load.loaded(engine->idle_load.piece());
+    *next_ms = 1u;
+    return DS41_OK;
 }
 
 ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out_engine) {
@@ -949,6 +988,8 @@ ds41_status_t ds41_engine_step_early(
 
     for (uint64_t id : finished_ids) engine->reqs.erase(id);
     engine->metrics.steps_total++;
+    engine->work_ended_ns = mock_now_ns();
+    engine->idle_began_ms = UINT32_MAX;
     engine->metrics.active_slots = static_cast<uint32_t>(engine->reqs.size());
     uint32_t kv_sum = 0;
     for (const auto& [_, r] : engine->reqs) kv_sum += static_cast<uint32_t>(r.kv.committed_len());

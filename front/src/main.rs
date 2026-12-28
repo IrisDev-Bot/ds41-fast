@@ -9757,6 +9757,41 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         assert!(submit_error_openai(ffi::DS41_ERR_ADMISSION, &short_req(1, 1), 1).starts_with("HTTP/1.1 503"));
     }
 
+    /// An engine with an idle load and a driver that has been idle long enough to know only the long delay between two calls.
+    fn idle_driver() -> (Arc<ffi::LoadedEngine>, EngineDriver) {
+        let engine = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 2).unwrap());
+        engine.mock_idle_load(true);
+        let driver = EngineDriver::with_coalesce_us(Arc::clone(&engine), 0);
+        (engine, driver)
+    }
+
+    /// One answer of `n` tokens, read to its end.
+    fn answer(driver: &EngineDriver, id: u64, n: i32) {
+        let rx = driver.submit(&short_req(id, n), vec![0, 42]).unwrap();
+        while !rx.recv().unwrap().unwrap().iter().any(|t| t.is_finished != 0) {}
+    }
+
+    fn load_began_after(engine: &ffi::LoadedEngine) -> u32 {
+        let start = Instant::now();
+        loop {
+            if let Some(ms) = engine.mock_idle_load(false) { return ms; }
+            assert!(start.elapsed() < Duration::from_secs(20), "no load in this pause");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// DS41_TP2_IDLE_LOAD begins one second after the last answer, whatever delay the last call of the pause before asked for.
+    #[test]
+    fn a_pause_counts_from_the_end_of_the_last_answer() {
+        let (engine, driver) = idle_driver();
+        for id in 1..=2 {
+            answer(&driver, id, 3);
+            let ms = load_began_after(&engine);
+            assert!((1000..1900).contains(&ms), "answer {id}: the load began after {ms} ms");
+            std::thread::sleep(Duration::from_millis(400)); // the load ends, and the next call is a second away
+        }
+    }
+
     /// Whatever ends the driver thread: nobody waits for it, and /health says that the server needs a restart.
     #[test]
     fn a_driver_that_ended_is_a_fault() {

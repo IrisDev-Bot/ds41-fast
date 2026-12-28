@@ -1198,6 +1198,18 @@ impl LoadedEngine {
         }
     }
 
+    /// Hook of the mock library: switches its idle load on. After how many ms the load of this pause began, `None` = not yet.
+    #[cfg(test)]
+    pub fn mock_idle_load(&self, on: bool) -> Option<u32> {
+        type FnMock = unsafe extern "C" fn(*mut c_void, u32) -> u32;
+        unsafe {
+            let p = dlsym(self.lib, c"ds41_mock_idle_load".as_ptr());
+            assert!(!p.is_null(), "not the mock library");
+            let ms = std::mem::transmute::<*mut c_void, FnMock>(p)(self.eng, u32::from(on));
+            (ms != u32::MAX).then_some(ms)
+        }
+    }
+
     pub fn cancel(&self, req_id: u64) -> i32 {
         unsafe { (self.fn_cancel)(self.eng, req_id) }
     }

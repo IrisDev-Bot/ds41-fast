@@ -94,6 +94,12 @@ void test_state() {
     CHECK(on.done() && on.wait_ms(4u, 20000u * ms) > 0u && on.wait_ms(4u, 90000u * ms) > 0u && on.done());
     CHECK(on.wait_ms(5u, 90001u * ms) > 0u && !on.done());
 
+    // The first call of a pause comes late: the second counts from the end of the work, not from that call.
+    CHECK(on.wait_ms(6u, 101000u * ms, 100000u * ms) == 0u && on.layer() == 0u && !on.done());
+    CHECK(on.wait_ms(7u, 200500u * ms, 200000u * ms) == 500u && on.wait_ms(7u, 201000u * ms, 200000u * ms) == 0u);
+    // Unknown, or later than now: from that call.
+    CHECK(on.wait_ms(8u, 300000u * ms, 0u) == idle::kPauseMs && on.wait_ms(9u, 300000u * ms, 300001u * ms) == idle::kPauseMs);
+
     // The value follows the share of the prompts, stays within its range, and old prompts fade.
     idle::IdleLoad v;
     v.init(16u);
