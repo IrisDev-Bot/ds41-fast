@@ -3573,7 +3573,7 @@ fn driver_loop(
             }
         }
         let mut submit_terminal_cleanup: Option<(Vec<u64>, Vec<u64>)> = None;
-        let mut after_cancels = VecDeque::new();
+        let mut again = 0; // so many of these submits go back to the front of the inbox
         // Those in the waiting list go first, but not before a scoring that waits for the engine to drain.
         waiting.borrow_mut().sweep();
         loop {
@@ -3622,8 +3622,15 @@ fn driver_loop(
                 continue;
             }
             // A cancelled request can keep its place for more than the one step above, while others wait for its prompt.
-            if rc == ffi::DS41_ERR_ADMISSION && !draining_cancels.is_empty() {
-                after_cancels.push_back(job);
+            // The health probe does not wait: that all places are taken is a good answer for it.
+            if rc == ffi::DS41_ERR_ADMISSION && !draining_cancels.is_empty() && job.arrived.is_some() {
+                job.client.refused = true;
+                let mut guard = queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
+                let at = guard.submits.len().min(again);
+                guard.submits.insert(at, job);
+                again += 1;
+                queued_submits.fetch_add(1, Ordering::Relaxed);
+                queue.pending.store(true, Ordering::Release);
                 continue;
             }
             let mut prefix = None;
@@ -3690,11 +3697,6 @@ fn driver_loop(
                 }
                 slot_membership_changed = true;
             }
-        }
-        if !after_cancels.is_empty() {
-            let mut guard = queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
-            guard.return_submits(&mut after_cancels, &queued_submits);
-            queue.pending.store(true, Ordering::Release);
         }
         if let Some((ca, cd)) = submit_terminal_cleanup {
             cleanup_terminal_fault(ca, cd);
@@ -16757,17 +16759,49 @@ sys.stdout.buffer.write(out.tobytes())
         let engine = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 2).unwrap());
         let driver = EngineDriver::with_coalesce_us(Arc::clone(&engine), 0);
         engine.mock_steps(0);
-        let submit = |id| driver.submit_once(&short_req(id, 3), vec![0, 42], Vec::new(), ffi::Ds41SubmitOpts::default(), None).2.rc;
-        assert_eq!([1, 2, 3].map(submit), [ffi::DS41_OK, ffi::DS41_OK, ffi::DS41_ERR_ADMISSION]);
+        let submit = |id| ask_as_it_is(&driver, id, 3, &|| false);
+        let _running = [1, 2].map(|id| submit(id).unwrap());
+        assert_eq!(submit(3).err(), Some(BUSY));
         driver.cancel(1);
         std::thread::scope(|s| {
-            let again = s.spawn(|| submit(4));
+            let again = s.spawn(|| submit(4).err());
             std::thread::sleep(Duration::from_millis(100));
             let waits = !again.is_finished();
+            // The health probe does not wait.
+            let t0 = Instant::now();
+            let healthy = generates_a_token(&driver, Duration::from_secs(5), &|| false) && t0.elapsed() < Duration::from_secs(4);
             engine.mock_steps(u32::MAX);
-            assert_eq!((waits, again.join().unwrap()), (true, ffi::DS41_OK));
+            assert_eq!((waits, healthy, again.join().unwrap()), (true, true, None));
         });
         assert_eq!(driver.queue_depth(), 0);
+    }
+
+    /// The server stops, or another request finds the engine broken, while a resend waits like that.
+    #[test]
+    fn a_resend_that_waits_gets_the_answer_of_a_stop_or_a_fault() {
+        for stop in [true, false] {
+            let engine = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 2).unwrap());
+            let driver = EngineDriver::with_coalesce_us(Arc::clone(&engine), 0);
+            engine.mock_steps(0);
+            engine.mock_lost_submit(5);
+            let submit = |id| ask_as_it_is(&driver, id, 3, &|| false);
+            let _running = [1, 2].map(|id| submit(id).unwrap());
+            driver.cancel(1);
+            std::thread::scope(|s| {
+                let again = s.spawn(|| submit(4).err());
+                std::thread::sleep(Duration::from_millis(100));
+                assert!(!again.is_finished());
+                let lost = GenerationError::EngineError(ffi::DS41_ERR_INTERNAL);
+                if stop {
+                    driver.shutdown();
+                    assert_eq!(again.join().unwrap(), Some(BUSY));
+                } else {
+                    assert_eq!(submit(5).err().as_ref(), Some(&lost));
+                    assert_eq!(again.join().unwrap(), Some(lost));
+                }
+            });
+            assert_eq!(driver.queue_depth(), 0);
+        }
     }
 
     // ---- special-token provenance -------------------------------------------------------

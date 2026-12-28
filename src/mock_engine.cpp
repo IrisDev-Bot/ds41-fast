@@ -72,6 +72,7 @@ struct ds41_engine_t {
     std::mutex mu;
     uint32_t steps = UINT32_MAX; // ds41_mock_steps
     uint32_t scorings = 0; // ds41_mock_scorings
+    uint64_t lost_submit = 0; // ds41_mock_lost_submit
     uint32_t drafts = 0;   // ds41_mock_drafts
     uint32_t draft_seed = 0; // added to the seed of the target for them
     // ds41_mock_idle_load: the real timer of DS41_TP2_IDLE_LOAD, whose pieces move nothing.
@@ -190,6 +191,14 @@ ds41_status_t ds41_mock_drafts(ds41_engine_t* engine, uint32_t drafts, uint32_t 
     std::lock_guard<std::mutex> lk(engine->mu);
     engine->drafts = drafts;
     engine->draft_seed = own_draw ? 1u : 0u;
+    return DS41_OK;
+}
+
+// Nor this: the engine breaks when the request with this number comes.
+ds41_status_t ds41_mock_lost_submit(ds41_engine_t* engine, uint64_t request_id) {
+    if (!engine) return DS41_ERR_INVALID_ARG;
+    std::lock_guard<std::mutex> lk(engine->mu);
+    engine->lost_submit = request_id;
     return DS41_OK;
 }
 
@@ -488,6 +497,7 @@ static ds41_status_t mock_submit(ds41_engine_t* engine, const ds41_req_params_t*
         if (prompt_tokens[i] < 0 || prompt_tokens[i] >= ds41::kVocabSize) return DS41_ERR_INVALID_ARG;
     }
     std::lock_guard<std::mutex> lk(engine->mu);
+    if (engine->lost_submit != 0u && params->request_id == engine->lost_submit) return DS41_ERR_INTERNAL;
     if (engine->reqs.size() >= engine->cfg.max_slots) return DS41_ERR_ADMISSION;
     if (engine->reqs.count(params->request_id)) return DS41_ERR_INVALID_ARG;
 
