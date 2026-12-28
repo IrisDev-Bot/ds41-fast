@@ -14,6 +14,7 @@
 //      and lost, cut, repeated, swapped and damaged frames.
 //   6. A channel that was agreed and then failed: no burst, no message and no TCP byte after it, on either side,
 //      whatever was in flight. A channel that was never agreed still means TCP.
+//   7. A picture, a shared encode and the log probabilities of a prompt while TCP stands still on one worker (#80).
 //   6. Pair runs: the split of a prompt, every pair of prompts up to 1M tokens against the v0.16.0 encoder, the
 //      bytes on each path, prompts that take turns, stop, skip pairs or reuse a slot, and broken commands.
 // ============================================================================
@@ -249,7 +250,7 @@ public:
     // CMD_FORWARD is the engine's branch. CMD_PREFILL_RESUME stands for all short commands.
     template <typename ByteReader>
     WorkerPollStatus parse_ctrl_cmd_body(
-        const StepCmdHeader& hdr, ByteReader& reader, int32_t&, int32_t&, std::vector<int32_t>& out_slots,
+        const StepCmdHeader& hdr, ByteReader& reader, int32_t& out_slot_id, int32_t&, std::vector<int32_t>& out_slots,
         std::vector<int32_t>& out_tokens, std::vector<int32_t>& out_positions,
         std::vector<ds41::SampleParams>& out_sample_params, std::vector<WireTruncateItem>& out_trunc_items,
         bool& out_has_sp, uint32_t& out_fwd_flags, uint32_t& out_prompt_total_len,
@@ -267,9 +268,17 @@ public:
         }
 #include "prefill_ctrl_forward.inc"
 #include "prefill_ctrl_masked.inc"
+#include "prefill_ctrl_late.inc"
         poisoned_ = true;
         return WorkerPollStatus::Error;
     }
+
+    using ClusterMesh = Mesh; // the name in the cut-out code
+    void abort_after_vision_fault() noexcept { poisoned_ = true; }
+    ds41::vision_roce::VisionTransportState vision_roce_transport_state() const noexcept {
+        return ds41::vision_roce::VisionTransportState::Ready;
+    }
+    size_t vision_roce_chunk_cap_bytes() const noexcept { return size_t{12} << 20; }
 
     // Stands for the engine's CMD_TRUNCATE.
     bool flush_pending_truncate() {
@@ -320,6 +329,12 @@ public:
     WireLayerMajor worker_layer_major_{};
     std::vector<ds41::grammar::MaskedRow> worker_masked_rows_;
     std::vector<uint32_t> worker_masks_;
+    std::vector<uint32_t> worker_vis_positions_;
+    std::vector<uint16_t> worker_vis_embeds_bf16_, worker_vis_encode_patches_bf16_;
+    uint32_t worker_vis_chunk_seq_ = 0u;
+    bool worker_vis_roce_mode_ = false;
+    ds41::vision_roce::WireVisionRoceHeader worker_vis_roce_hdr_{}, worker_vis_encode_roce_hdr_{};
+    ds41::vision_tp::WireVisionEncodeHeader worker_vis_encode_hdr_{};
 };
 } // namespace engine
 #undef DualRailRoceLink
@@ -737,7 +752,7 @@ void test_command_matrix() {
                 f.has_trunc_fork = true;
                 f.trunc_fork = a_fork(3);
                 cases.push_back(f);
-                f = base; // vision chunk: must use TCP
+                f = base; // vision chunk
                 f.vis_seq = 0xdeadbeefu;
                 cases.push_back(f);
                 f = base; // snapshot and fork
@@ -787,7 +802,7 @@ void test_command_matrix() {
                 const std::vector<uint8_t> on = engine_bytes(f, true, &burst);
                 bursts += burst ? 1 : 0;
                 const size_t room = pc::burst_room(true, true, false, false, kSparknetSlotPayload, 0u); // behind it TCP
-                CHECK(burst == (on.size() > kSparknetSlotPayload && on.size() <= room && f.vis_seq == 0u));
+                CHECK(burst == (on.size() > kSparknetSlotPayload && on.size() <= room));
                 if (m == 1) {
                     CHECK(same_vec(on, want));
                 } else {
@@ -1334,7 +1349,7 @@ struct FailCase {
 std::vector<FailCase> fail_cases() {
     Fwd vision = prefill(4096, true, 41u);
     vision.vis_seq = 17u;
-    return {{"burst", pair_with_lookahead(40u)}, {"vision over TCP", vision}, {"one message", prefill(300, true, 43u)}};
+    return {{"burst", pair_with_lookahead(40u)}, {"vision", vision}, {"one message", prefill(300, true, 43u)}};
 }
 
 // Rows that a JSON schema refused, with their masks, from 1 row to the most one command takes: over RDMA, or over TCP without
@@ -1421,7 +1436,7 @@ void test_paths_while_healthy() {
                 const size_t tcp = c.head.tcp_tx_bytes;
                 CHECK(fc.send(c));
                 for (auto& t : readers) t.join();
-                const bool wants_tcp = fc.f.vis_seq != 0u;
+                const bool wants_tcp = fc.f.vis_seq != 0u && what == InFlight::TcpBarrier; // does not wait for the workers
                 const uint32_t frames = (c.posted() - posted) / uint32_t(k.world - 1);
                 CHECK(wants_tcp ? frames == 0u && c.head.tcp_tx_bytes > tcp : frames > 0u || what == InFlight::TcpBarrier);
                 if (k.net == Cluster::Net::Sparknet && fc.f.pair.chunk0_tokens != 0 && what != InFlight::TcpBarrier) {
@@ -1431,7 +1446,7 @@ void test_paths_while_healthy() {
             }
         }
     }
-    std::printf("[PASS] healthy channel: burst, vision over TCP, forced TCP and one message, with and without commands in flight\n");
+    std::printf("[PASS] healthy channel: burst, vision and one message, with and without commands in flight\n");
 }
 
 void test_failed_channel_on_rank0() {
@@ -1469,7 +1484,7 @@ void test_channel_fails_during_tcp_forward() {
     for (const auto& k : kNets) {
         for (const InFlight what : kInFlight) {
             for (const FailCase& fc : fail_cases()) {
-                if (fc.f.vis_seq == 0u) continue;
+                if (fc.f.vis_seq == 0u || what != InFlight::TcpBarrier) continue; // the others use RDMA
                 Cluster c(k.world, k.net, true);
                 const uint32_t before = put_in_flight(c, what);
                 std::vector<std::thread> readers;
@@ -1492,7 +1507,7 @@ void test_channel_fails_during_tcp_forward() {
             }
         }
     }
-    std::printf("[PASS] channel fails during a vision or forced TCP forward: reported, nothing follows it\n");
+    std::printf("[PASS] channel fails during a vision forward over TCP: reported, nothing follows it\n");
 }
 
 void test_failed_channel_on_worker() {
@@ -1941,6 +1956,169 @@ void test_pair_clock() {
     std::printf("[PASS] pair clock\n");
 }
 
+// ---- 7. TCP stands still -----------------------------------------------------------------------------------------
+
+// The network of DS41_PEERS between rank 0 and one worker: everything arrives `late` after it was sent.
+class SlowTcp {
+public:
+    SlowTcp(Mesh& worker, std::chrono::milliseconds late) : worker_(worker), late_(late), near_(worker.rank0_ctrl_fd_) {
+        int fds[2];
+        CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        far_ = fds[0];
+        worker_.rank0_ctrl_fd_ = fds[1];
+        thread_ = std::thread([this] {
+            std::vector<uint8_t> buf(1u << 16);
+            while (!stop_.load()) {
+                struct pollfd p{near_, POLLIN, 0};
+                if (::poll(&p, 1, 5) <= 0) continue;
+                const ssize_t n = ::recv(near_, buf.data(), buf.size(), 0);
+                if (n <= 0) break;
+                const auto due = Clock::now() + late_;
+                while (Clock::now() < due && !stop_.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                CHECK(stop_.load() || engine::send_all(far_, buf.data(), size_t(n)));
+            }
+        });
+    }
+    ~SlowTcp() {
+        stop_.store(true);
+        thread_.join();
+        ::close(far_);
+        ::close(worker_.rank0_ctrl_fd_);
+        worker_.rank0_ctrl_fd_ = near_;
+    }
+
+private:
+    Mesh& worker_;
+    std::chrono::milliseconds late_;
+    int near_, far_ = -1;
+    std::atomic<bool> stop_{false};
+    std::thread thread_;
+};
+
+// The vote over the cables, as sparknet does it: each rank writes its vote to all others and waits until it has theirs. A rank
+// that gave up has still voted, so the late one finds all votes and goes on alone.
+struct SimVote {
+    std::array<std::atomic<bool>, 4> in{};
+    bool wait(int rank, int world, std::chrono::milliseconds limit) {
+        in[size_t(rank)].store(true);
+        const auto end = Clock::now() + limit;
+        for (;;) {
+            bool all = true;
+            for (int r = 0; r < world; ++r) all = all && in[size_t(r)].load();
+            if (all) return true;
+            if (Clock::now() >= end) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+};
+
+bool send_picture(Mesh& head, const std::vector<uint32_t>& pos, uint32_t seq) {
+    const auto plan = ds41::vision_roce::plan_vision_roce_bcast_rows_state(
+        uint32_t(pos.size()), ds41::vision_roce::kVisionRowBytesBf16, head.vision_roce_chunk_cap_bytes(),
+        ds41::vision_roce::VisionTransportState::Ready);
+    CHECK(plan.use_roce());
+    return head.broadcast_vision_chunk_roce_meta(pos.data(), uint32_t(pos.size()), seq, plan);
+}
+
+// Which ranks pass the vote behind a picture when TCP is later than the limit of the vote on rank 1. Times: 1/50 of the real 30 s.
+std::array<bool, 4> picture_with_late_tcp(bool rdma_ctrl, size_t rows) {
+    using std::chrono::milliseconds;
+    Cluster c(4, Cluster::Net::Sparknet, true);
+    if (!rdma_ctrl) {
+        c.head.rdma_ctrl_enabled_ = false;
+        for (auto& w : c.workers) w->rdma_ctrl_enabled_ = false;
+    }
+    SlowTcp slow(*c.workers[0], milliseconds(900));
+    std::vector<uint32_t> pos(rows);
+    for (size_t i = 0; i < rows; ++i) pos[i] = uint32_t(5u + i);
+    SimVote vote;
+    std::array<bool, 4> pass{};
+    std::vector<std::thread> threads;
+    for (int r = 1; r < 4; ++r) {
+        threads.emplace_back([&, r] {
+            Mesh& w = *c.workers[size_t(r - 1)];
+            const Got g = poll_worker(w, 5000);
+            CHECK(g.st == WorkerPollStatus::CmdVisionChunk && w.worker_vis_chunk_seq_ == 7u && w.worker_vis_roce_mode_ &&
+                  same_vec(w.worker_vis_positions_, pos));
+            pass[size_t(r)] = vote.wait(r, 4, milliseconds(600));
+        });
+    }
+    CHECK(send_picture(c.head, pos, 7u));
+    pass[0] = vote.wait(0, 4, milliseconds(600));
+    for (auto& t : threads) t.join();
+    return pass;
+}
+
+void test_picture_with_late_tcp() {
+    // Without the RDMA control channel: what #80 shows. Only the late rank goes on, so its ring is one operation ahead.
+    CHECK((picture_with_late_tcp(false, 196u) == std::array<bool, 4>{false, true, false, false}));
+    for (const size_t rows : {size_t{1}, size_t{196}, size_t{4000}, size_t{16384}}) {
+        CHECK((picture_with_late_tcp(true, rows) == std::array<bool, 4>{true, true, true, true}));
+    }
+    std::printf("[PASS] a picture while TCP is later than the limit on one rank: all ranks go on\n");
+}
+
+// Everything that belongs to a picture or to log probabilities stays off TCP, in order, on every kind of network.
+void test_late_commands_without_tcp() {
+    for (Cluster::Net net : {Cluster::Net::Sparknet, Cluster::Net::DualRail}) {
+        for (int world : {2, 3, 4}) {
+            Cluster c(world, net, true);
+            std::vector<uint32_t> pos(16384u);
+            for (size_t i = 0; i < pos.size(); ++i) pos[i] = uint32_t(i);
+            Fwd f = prefill(16384, true, 5u);
+            f.vis_seq = 9u;
+            const Got ref = v016_got(f);
+            const std::vector<int32_t> targets(f.tokens.begin(), f.tokens.begin() + 9000);
+            const auto plan = ds41::vision_roce::plan_vision_roce_bcast_rows_state(
+                36u, size_t(ds41::vision::kVisionPatchDim) * 2u, c.head.vision_roce_chunk_cap_bytes(),
+                ds41::vision_roce::VisionTransportState::Ready);
+            CHECK(plan.use_roce());
+            for (int round = 0; round < 40; ++round) { // more messages than the ring has slots
+                CHECK(send_picture(c.head, pos, 9u));
+                for (auto& w : c.workers) CHECK(poll_worker(*w, 1000).st == WorkerPollStatus::CmdVisionChunk && same_vec(w->worker_vis_positions_, pos));
+                c.head.note_collective_sync(); // the vote
+                CHECK(broadcast(c.head, f));
+                for (auto& w : c.workers) CHECK(same_got(poll_worker(*w, 1000), ref));
+                c.head.note_collective_sync();
+                CHECK(c.head.broadcast_prompt_logprobs(3, targets.data(), int(targets.size()), true, false));
+                for (auto& w : c.workers) {
+                    const Got g = poll_worker(*w, 1000);
+                    CHECK(g.st == WorkerPollStatus::CmdPromptLogprobs && g.slot_id == 3 && g.flags == 1u && same_vec(g.tokens, targets));
+                }
+                c.head.note_collective_sync();
+                CHECK(c.head.broadcast_vision_encode_roce_meta(6u, 6u, 11u, uint32_t(plan.total_bytes), plan));
+                for (auto& w : c.workers) CHECK(poll_worker(*w, 1000).st == WorkerPollStatus::CmdVisionEncode && w->worker_vis_encode_hdr_.encode_seq == 11u);
+                c.head.note_collective_sync();
+            }
+            CHECK(c.tcp_bytes() == 0u && !c.overrun());
+        }
+    }
+    std::printf("[PASS] pictures, shared encodes and log probabilities: 0 TCP bytes\n");
+}
+
+// A TCP command that nobody has confirmed, or a full window: a picture must not wait for an answer over TCP. It queues behind.
+void test_picture_behind_tcp() {
+    for (const bool full : {false, true}) {
+        Cluster c(4, Cluster::Net::Sparknet, true);
+        const StepCmdHeader h{kCtrlMagic, CMD_PREFILL_RESUME, 1u, 0u, 0u};
+        const int before = full ? int(ds41::ctrl::kRdmaCtrlCreditWindow) : 1;
+        for (int i = 0; i < before; ++i) CHECK(c.head.broadcast_ctrl_packet(&h, sizeof(h), /*force_tcp=*/!full));
+        const std::vector<uint32_t> pos(196u, 3u);
+        Fwd f = prefill(222, true, 6u);
+        f.vis_seq = 4u;
+        const auto t0 = Clock::now();
+        CHECK(send_picture(c.head, pos, 4u) && broadcast(c.head, f)); // nobody reads yet
+        CHECK(Clock::now() - t0 < std::chrono::seconds(2));
+        for (auto& w : c.workers) {
+            for (int i = 0; i < before; ++i) CHECK(poll_worker(*w, 1000).st == WorkerPollStatus::CmdPrefillResume);
+            CHECK(poll_worker(*w, 1000).st == WorkerPollStatus::CmdVisionChunk);
+            CHECK(same_got(poll_worker(*w, 1000), v016_got(f)));
+        }
+        CHECK(!c.head.poisoned_);
+    }
+    std::printf("[PASS] a picture behind an unread TCP command keeps its place\n");
+}
+
 } // namespace
 
 int main() {
@@ -1963,6 +2141,9 @@ int main() {
     test_channel_fails_during_tcp_forward();
     test_failed_channel_on_worker();
     test_never_agreed_is_tcp();
+    test_picture_with_late_tcp();
+    test_late_commands_without_tcp();
+    test_picture_behind_tcp();
     test_run_switch_and_split();
     test_run_whole_prompts();
     test_run_random_schedule();
