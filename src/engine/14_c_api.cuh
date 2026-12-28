@@ -305,6 +305,12 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 std::fprintf(stderr, "[ds41_engine] rank=0 DS41_DECODE_SHARE=%d\n",
                              ds41::decode_share::percent_from_env(static_cast<int>(cfg->world_size)));
             }
+            if (const int turns = ds41::decode_turns::chats(static_cast<int>(cfg->world_size), std::getenv("DS41_DECODE_TURNS"));
+                turns > 0) {
+                const int turn_ms = ds41::decode_turns::turn_ms(std::getenv("DS41_DECODE_TURN_MS"));
+                for (auto& t : eng->decode_turns) t = ds41::decode_turns::Turns(turns, turn_ms);
+                std::fprintf(stderr, "[ds41_engine] rank=0 DS41_DECODE_TURNS=%d DS41_DECODE_TURN_MS=%d\n", turns, turn_ms);
+            }
             // DS41_ENGRAM_QUEUE_LOOKAHEAD (default 1 with three or four ranks, 0 with fewer): silent when off by default.
             const char* qla_env = std::getenv("DS41_ENGRAM_QUEUE_LOOKAHEAD");
             eng->engram_queue_lookahead =

@@ -2457,6 +2457,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     struct DecodeCostNote { // feeds the slice planner; timing never reaches a worker
         PrefillSliceRun* run;
         std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+        ds41::decode_turns::Turns* turns = nullptr;
         ~DecodeCostNote() {
             if (!run) return;
             run->last_decode = std::chrono::steady_clock::now();
@@ -2464,6 +2465,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             const double ms = std::chrono::duration<double, std::milli>(run->last_decode - t0).count();
             run->cost.note_decode(ms);
             run->share.note_decode(ms);
+            if (turns) turns->note_step(ms);
         }
     } decode_cost_note{active_decode > 0 ? &slice : nullptr};
     const bool use_spec_eagle3 = (engine->spec_k > 0) && engine->tp4_runtime.has_eagle3();
@@ -2549,6 +2551,16 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     const bool tp2_gov_step = nvme_offload_active_locked(engine) && engine->tp2_dynamic_k_active && !any_exact_bv_elig;
     ds41::tp2::DynamicKDecision tp2_k_dec{};
     bool tp2_force_k0 = false;
+    // DS41_DECODE_TURNS: more chats than the split decode path has rows for take turns.
+    if (auto& turns = engine->decode_turns[step_decode_glp ? 1 : 0]; turns.on() && tp2_gov_step && active_decode > 0) {
+        const bool prompts_wait = std::any_of(engine->reqs.begin(), engine->reqs.end(), [](const auto& kv) {
+            const auto& r = kv.second;
+            return !r.cancelled && !r.faulted() && r.prefill_done < static_cast<int32_t>(r.prompt.size());
+        });
+        turns.pick(elig_ids, engine->tp4_runtime.tp2_split_decode_row_limit(), prompts_wait);
+        active_decode = static_cast<int>(elig_ids.size());
+        decode_cost_note.turns = &turns;
+    }
     if (tp2_gov_step && active_decode > 0) {
         const uint32_t tp2_req_max_k = static_cast<uint32_t>(
             std::max(0, std::min(engine->spec_k, ds41::runtime::kMaxSpecK)));

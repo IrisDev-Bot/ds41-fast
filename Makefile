@@ -1119,7 +1119,7 @@ TP2_HOST_BINS := \
 
 # Next-layer expert predictor, for both offload worlds. In the W=1 suite, where the predictor is on by default.
 WAVED_ROUTER_PRED_HOST_DEPS := tests/test_waveD_router_pred_host.cpp include/ds41_nvme_router_pred.hpp include/ds41_guess_gate.hpp include/ds41_nvme_offload_spec.hpp include/ds41_tp2_doorbell_abi.hpp include/ds41_tp2_expert_cache.hpp include/ds41_tp2_nvme_proxy.hpp include/ds41_tp2_compact_slot.hpp include/ds41_tp2_cross_layer_lookahead.hpp include/ds41_tp2_nvme_uring.hpp include/ds41_cpu_ref.hpp include/ds41_config.h
-TP1_HOST_BINS += $(BUILD)/test_waveD_router_pred_host $(BUILD)/test_tp1_layer_major_host $(BUILD)/test_shared_prefill_host $(BUILD)/test_decode_share_host
+TP1_HOST_BINS += $(BUILD)/test_waveD_router_pred_host $(BUILD)/test_tp1_layer_major_host $(BUILD)/test_shared_prefill_host $(BUILD)/test_decode_share_host $(BUILD)/test_decode_turns_host
 TP2_HOST_BINS += $(BUILD)/test_ced_tail_rows_host
 
 $(BUILD)/test_waveD_router_pred_host: $(WAVED_ROUTER_PRED_HOST_DEPS) $(BUILD)/host/src/tp2_expert_offload.o $(BUILD)/host/src/cpu_ref_layer.o | $(BUILD)
@@ -1288,6 +1288,9 @@ $(BUILD)/gen/share_pass_host.inc: src/engine/10_step_common.cuh
 DECODE_SHARE_HOST_DEPS := tests/test_decode_share_host.cpp $(BUILD)/gen/kv_budget_host.inc $(BUILD)/gen/share_pass_host.inc include/ds41_decode_share.hpp include/ds41_shared_prefill.hpp include/ds41_tp1_layer_major.hpp include/ds41_prefill_slice.hpp include/ds41_sched.hpp include/ds41_config.h
 $(BUILD)/test_decode_share_host: $(DECODE_SHARE_HOST_DEPS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) -I$(BUILD)/gen $< -o $@
+
+$(BUILD)/test_decode_turns_host: tests/test_decode_turns_host.cpp include/ds41_decode_turns.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
 
 .PHONY: test-tp1 test-tp2
 test-tp1: $(TP1_HOST_BINS)
@@ -1885,6 +1888,9 @@ $(ASAN_BUILD)/test_ced_tail_rows_host: $(CED_TAIL_ROWS_HOST_DEPS) | $(ASAN_BUILD
 $(ASAN_BUILD)/test_decode_share_host: $(DECODE_SHARE_HOST_DEPS) | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) -I$(BUILD)/gen $< -o $@
 
+$(ASAN_BUILD)/test_decode_turns_host: tests/test_decode_turns_host.cpp include/ds41_decode_turns.hpp | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) $< -o $@
+
 ASAN_BINS := \
 	$(ASAN_BUILD)/test_tp2_layout_host \
 	$(ASAN_BUILD)/test_tp2_ring_host \
@@ -1900,6 +1906,7 @@ ASAN_BINS := \
 	$(ASAN_BUILD)/test_shared_prefill_host \
 	$(ASAN_BUILD)/test_ced_tail_rows_host \
 	$(ASAN_BUILD)/test_decode_share_host \
+	$(ASAN_BUILD)/test_decode_turns_host \
 	$(ASAN_BUILD)/test_tp2_w3_sched_spec_host \
 	$(ASAN_BUILD)/test_tp2_w4_kernels_roce_host \
 	$(ASAN_BUILD)/test_tp2_cold_shield_host \

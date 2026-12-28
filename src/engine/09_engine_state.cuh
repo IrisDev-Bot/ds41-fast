@@ -356,6 +356,7 @@ struct ds41_engine_t {
     bool     nvme_kv_tp2_decode_paused = false;
     uint64_t nvme_offload_step_seq = 0ULL;
     uint64_t tp2_subpass_rr_cursor[2] = {}; // stock and GLP steered requests take turns, each kind with its own
+    ds41::decode_turns::Turns decode_turns[2] = {}; // DS41_DECODE_TURNS, one rank only: also one for each kind
     // DS41_KV_VMM (default off): elastic CUDA VMM KV pool grow/shrink timing & terminal fault latch.
     bool startup_complete = false;
     bool kv_vmm_enabled = false;
