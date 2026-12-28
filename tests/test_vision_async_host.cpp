@@ -983,6 +983,9 @@ void test_engine_order() {
     in_order(api, {"conflicts_with_tp(vis_async_req, eng->vision_tp_enabled)", "--shard-vision", "fold_startup_agreement"});
     in_order(api, {"engine->vision_jobs.clear();", "engine->vision_encoder.release();"});
     // Parked prompts make room for an image on any number of ranks.
+    // What a refused image needed belongs to its request: a later one that fails for another reason must not use it.
+    in_order(api, {"static ds41_status_t ds41_engine_submit_internal(", "std::lock_guard<std::mutex> lk(engine->mu);", "engine->vision_refused_need_mib = 0u;",
+                   "engine->vision_refused_need_mib = floor_mib + need_mib;", "submit_images_make_room("});
     // The prefix of a request is on the list from the ask to the last submit.
     const char* put = "engine->vision_waiting_prefixes.put(params->request_id, prefix_slot, !images_fit_from(0),";
     // Images are asked for after the checks of the rows, so that nothing is encoded for a request that is refused then.

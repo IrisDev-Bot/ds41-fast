@@ -951,15 +951,14 @@ case "$script" in
         lines = [line for line in doc.splitlines() if line.startswith("DS41_ENV")]
         self.assertEqual(lines, ["DS41_ENV=(DS41_VISION_TP=1)", "DS41_ENV=(DS41_VISION_DP=1)",
                                  "DS41_ENV=(DS41_VISION_VIT_MMA=0)",
-                                 "DS41_ENV=(DS41_VISION_ASYNC=0)",
-                                 "DS41_ENV=(DS41_VISION_HOST_MIB=512)"])
+                                 "DS41_ENV=(DS41_VISION_ASYNC=0)"])
         self.assertEqual(self.invoke(config=lines[0] + "\n").count("DS41_VISION_TP=1 "), 4)
         self.assertNotIn("DS41_VISION_TP=", self.invoke())
         for script, ranks in ((START, 4), (START3, 3)):
             for line, name, val in ((lines[1], "DS41_VISION_DP", "1"),
                                     (lines[2], "DS41_VISION_VIT_MMA", "0"),
                                     (lines[3], "DS41_VISION_ASYNC", "0"),
-                                    (lines[4], "DS41_VISION_HOST_MIB", "512")):
+                                    ("DS41_ENV=(DS41_VISION_HOST_MIB=512)", "DS41_VISION_HOST_MIB", "512")):
                 out = self.invoke(script=script, config=line + "\n")
                 self.assertEqual(out.count(f"{name}={val} "), ranks)
                 self.assertEqual(out.count(" --vision "), ranks)
