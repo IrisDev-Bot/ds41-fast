@@ -865,6 +865,19 @@ impl OpenCall {
         self.sent.push_str(&piece);
         piece
     }
+
+    /// The output item; `value` is the input of a custom tool, else the arguments.
+    fn item(&self, id: &str, status: &str, value: String) -> JsonVal {
+        let (kind, key) = if self.custom { ("custom_tool_call", "input") } else { ("function_call", "arguments") };
+        obj([
+            ("id", s(id)),
+            ("type", s(kind)),
+            ("status", s(status)),
+            ("call_id", s(&*self.call_id)),
+            ("name", s(&*self.name)),
+            (key, s(value)),
+        ])
+    }
 }
 
 /// Builds output items from parser events and, for a stream, the matching SSE frames.
@@ -994,6 +1007,21 @@ impl Output {
         }
     }
 
+    /// The engine failed: what was sent so far gets its end, and a place in `output`. Cut arguments are no JSON, so nobody
+    /// can run such a call. The input of a custom tool is free text that a client might run at its `done`: it stays open.
+    fn close_failed(&mut self) {
+        match self.open.take() {
+            Some((id, Open::Call(call))) if !call.custom => {
+                let args = call.args.clone();
+                self.finish_item(call.item(&id, "incomplete", args));
+            }
+            open => {
+                self.open = open;
+                self.close_text("incomplete");
+            }
+        }
+    }
+
     fn apply(&mut self, event: StreamEvent) {
         if self.stopped || self.malformed {
             return;
@@ -1060,33 +1088,23 @@ impl Output {
             self.malformed = true;
             return;
         };
-        let common = |kind: &str, key: &'static str, value: String| {
-            obj([
-                ("id", s(&*id)),
-                ("type", s(kind)),
-                ("status", s("completed")),
-                ("call_id", s(&*call.call_id)),
-                ("name", s(&*call.name)),
-                (key, s(value)),
-            ])
-        };
-        let item = if call.custom {
+        let value = if call.custom {
             // The model may use another argument shape; pass it on as JSON text.
             let input = str_field(&args, "input").map_or_else(|| call.args.clone(), str::to_string);
             if let Some(rest) = input.strip_prefix(call.sent.as_str()).filter(|rest| !rest.is_empty()) {
                 self.part_event("response.custom_tool_call_input.delta", &id, format_args!("\"delta\":{}", js(rest)));
             }
             self.part_event("response.custom_tool_call_input.done", &id, format_args!("\"input\":{}", js(&input)));
-            common("custom_tool_call", "input", input)
+            input
         } else {
             self.part_event(
                 "response.function_call_arguments.done",
                 &id,
                 format_args!("\"name\":{},\"arguments\":{}", js(&call.name), js(&call.args)),
             );
-            common("function_call", "arguments", call.args.clone())
+            call.args.clone()
         };
-        self.finish_item(item);
+        self.finish_item(call.item(&id, "completed", value));
         self.stopped = self.single_call;
     }
 }
@@ -1404,7 +1422,7 @@ fn create<B: EngineBackend>(
             return Err(error("500 Internal Server Error", "server_error", None, Some(e.code()), &e.message()));
         }
         Err(e) => {
-            out.close_text("incomplete"); // what was sent so far gets its end, and a place in `output`
+            out.close_failed();
             let code = if matches!(e, GenerationError::GrammarFault) { e.code() } else { "server_error" };
             Status::Failed(code, e.message())
         }
