@@ -436,7 +436,8 @@ struct FilteredRedraw {
                 const auto& path = paths[static_cast<size_t>(t.path)];
                 const MaskedRow row = path.at(t.row);
                 const Sample& s = path.rows[t.row];
-                t.drawn = token_list::settle(lists(row), mask_of(t), race_of(row), *path.filter, {s.token_id, s.best_score, false}, kept);
+                const FilteredDraw first{s.token_id, s.best_score, false}; // with a name: nvcc 13.0 cannot parse it inside of the call
+                t.drawn = token_list::settle(lists(row), mask_of(t), race_of(row), *path.filter, first, kept);
             }
             for (size_t next = 0; next < todo.size();) {
                 MaskedRow rows[kMaxMaskedRows];
