@@ -25,7 +25,7 @@ part == "methods" && /^    bool broadcast_forward\(/               { on = 1; ++c
 part == "methods" && /^    bool broadcast_draft_dspark\(/          { on = 0 }
 part == "methods" && /^    bool broadcast_prompt_logprobs\(/       { on = 1; ++cuts }
 part == "methods" && /^    bool broadcast_block_verify\(/          { on = 0 }
-part == "methods" && /^    bool broadcast_vision_encode_roce_meta\(/ { on = 1; ++cuts }
+part == "methods" && /^    bool broadcast_vision_encode\(/ { on = 1; ++cuts }
 part == "methods" && /^    \/\/ DS41_VISION_DP: announce the image batch/ { on = 0 }
 part == "methods" && /^    bool broadcast_vision_chunk_roce_meta\(/ { on = 1; ++cuts }
 part == "methods" && /^#if defined\(DS41_RING_HAS_BCAST_ROOT0_BYTES\)/ { on = 0 }

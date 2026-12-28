@@ -110,6 +110,7 @@ constexpr size_t kSparknetSlotPayload = 4080u;
 class SimRing {
 public:
     explicit SimRing(size_t max_payload) : max_payload_(max_payload), slots_(ds41::ctrl::kRdmaCtrlRingSlots) {
+        for (Slot& s : slots_) s.pkt.reserve(max_payload_); // a real slot is there from the start
         CHECK(::pipe(notify_fds_) == 0);
         for (int fd : notify_fds_) {
             CHECK(::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL, 0) | O_NONBLOCK) == 0);
@@ -134,10 +135,9 @@ public:
             return false;
         }
         const auto* p = static_cast<const uint8_t*>(data);
-        std::vector<uint8_t> pkt(p, p + len);
-        const bool delivered = !fault || fault(seq, pkt);
         Slot& s = slots_[seq % ds41::ctrl::kRdmaCtrlRingSlots];
-        s.pkt = std::move(pkt);
+        s.pkt.assign(p, p + len);
+        const bool delivered = !fault || fault(seq, s.pkt);
         s.visible = Clock::now() + delay;
         if (delivered) {
             s.tag.store(uint64_t(seq) + 1u, std::memory_order_release);
@@ -294,8 +294,10 @@ public:
     void set_host_wait_ms(int64_t ms) noexcept { host_wait = std::chrono::milliseconds(ms / 50); }
     void roce_wake_all() noexcept {}
     ds41::vision_roce::VisionTransportState vision_roce_transport_state() const noexcept {
-        return ds41::vision_roce::VisionTransportState::Ready;
+        return patches_over_tcp ? ds41::vision_roce::VisionTransportState::Unavailable
+                                : ds41::vision_roce::VisionTransportState::Ready;
     }
+    bool patches_over_tcp = false;
     size_t vision_roce_chunk_cap_bytes() const noexcept { return size_t{12} << 20; }
 
     // Stands for the engine's CMD_TRUNCATE.
@@ -317,7 +319,6 @@ public:
     bool ring_bcast_root0_bytes(const void*, void*, size_t, size_t, int, uint32_t, void*) noexcept { return !poisoned_; }
     bool vision_allreduce_f32(float*, size_t, int, uint32_t) noexcept { return !poisoned_; }
     bool probe_ring_pending_nonpoisoning() noexcept { return !poisoned_; }
-    bool broadcast_vision_encode(uint32_t, uint32_t, uint32_t, const uint16_t*, uint32_t) { return false; } // over TCP
 
     // Test access.
     uint32_t short_cmd = 0u;
@@ -433,10 +434,10 @@ inline void abort_cluster_fatal_locked(ds41_engine_t* e) noexcept {
 
 using namespace engine;
 
-// The next allocation of this thread fails.
-static thread_local bool t_no_memory = false;
+// The allocation of this thread that fails: 1 is the next one, 0 none.
+static thread_local int t_no_memory = 0;
 void* operator new(size_t n) {
-    if (std::exchange(t_no_memory, false)) throw std::bad_alloc();
+    if (t_no_memory > 0 && --t_no_memory == 0) throw std::bad_alloc();
     if (void* p = std::malloc(n ? n : 1u)) return p;
     throw std::bad_alloc();
 }
@@ -2260,7 +2261,7 @@ void test_late_commands_without_tcp() {
                 CHECK(g.st == WorkerPollStatus::CmdPromptLogprobs && g.slot_id == 3 && g.flags == 1u && same_vec(g.tokens, targets));
             }
             vote_in_time(c);
-            CHECK(send_encode(c.head, 11u)); // its replies use TCP, see test_shared_encode_owes_replies()
+            CHECK(send_encode(c.head, 11u)); // its replies use TCP, see EncodeRanks
             for (auto& w : c.workers) CHECK(poll_worker(*w, 1000).st == WorkerPollStatus::CmdVisionEncode && w->worker_vis_encode_hdr_.encode_seq == 11u);
             vote_in_time(c);
         }
@@ -2269,16 +2270,18 @@ void test_late_commands_without_tcp() {
     std::printf("[PASS] commands of pictures, shared encodes and log probabilities, one at a time: 0 TCP bytes\n");
 }
 
-// A picture with a shared encode in a slot that kept a prefix, on four ranks, then `after_encode`. The sequence from the
-// command to the last reply, both guards, the rollback with its vote and the end of the submit are the engine's.
-ds41_status_t submit_shared_encode(engine::ds41_engine_t& eng, const std::function<void()>& after_encode) {
+// A picture with a shared encode on four ranks, then `after_encode`. The sequence from the command to the last reply, both
+// guards, the rollback with its vote and the end of the submit are the engine's. `kept`: the slot held a prefix, so the
+// rollback is an eviction. The allocation number `no_memory` fails.
+ds41_status_t submit_shared_encode(engine::ds41_engine_t& eng, bool kept, int no_memory = 0, const std::function<void()>& after_encode = {}) {
     using ds41_engine_t = engine::ds41_engine_t; // the names in the cut-out code
     using ClusterMesh = Mesh;
     ds41_engine_t* engine = &eng;
     const uint64_t bcast_epoch_start = engine->cluster.ctrl_broadcast_epoch();
-    const bool vis_sync_lost = false, adopted_parked = true;
+    const bool vis_sync_lost = false, adopted_parked = kept;
     const int32_t slot_id = 1;
     engine->slot_in_use[1] = 1u;
+    engine->rank0_vis_patch_bf16_host.assign(36u * size_t(ds41::vision::kVisionPatchDim), 0x3f80u);
     try {
 #include "prefill_ctrl_slot.inc"
 #include "prefill_ctrl_replies.inc"
@@ -2291,12 +2294,13 @@ ds41_status_t submit_shared_encode(engine::ds41_engine_t& eng, const std::functi
         const cudaStream_t vs = 0;
         const size_t i = 0u;
         const ds41::vision::VisionGrid1214 grid{6u, 6u};
-        const uint32_t patch_bytes = 36u * uint32_t(ds41::vision::kVisionPatchDim) * 2u;
+        const uint32_t patch_bytes = uint32_t(engine->rank0_vis_patch_bf16_host.size() * 2u);
         uint16_t* const d_patches = nullptr; uint16_t* const dst = nullptr;
         std::string enc_err;
         const auto vplan = ds41::vision_roce::plan_vision_roce_bcast_bytes_state(
             patch_bytes, engine->cluster.vision_roce_chunk_cap_bytes(), engine->cluster.vision_roce_transport_state());
-        CHECK(vplan.use_roce());
+        CHECK(vplan.use_roce() == !engine->cluster.patches_over_tcp && !vplan.is_fatal());
+        t_no_memory = no_memory;
 #include "prefill_ctrl_encode.inc"
         CHECK(!vs_guard.armed);
         if (after_encode) after_encode();
@@ -2307,68 +2311,110 @@ ds41_status_t submit_shared_encode(engine::ds41_engine_t& eng, const std::functi
     }
 }
 
+// Four ranks for submit_shared_encode(). The workers read, vote, answer an encode, rank 1 after `late`, and evict.
+struct EncodeRanks {
+    Cluster c{4, Cluster::Net::Sparknet, true};
+    SimVotes votes;
+    std::atomic<int> evictions{0};
+    std::atomic<bool> stop{false};
+    std::vector<std::thread> threads;
+    engine::ds41_engine_t head{c.head};
+
+    // rdma = false: no RDMA control channel. tcp_patches: no RDMA for pictures.
+    EncodeRanks(bool rdma, bool tcp_patches, std::chrono::milliseconds late = {}) {
+        c.head.rdma_ctrl_enabled_ = rdma;
+        c.head.patches_over_tcp = tcp_patches;
+        head.tp4_runtime.vote_all_ranks = ring_vote(c.head);
+        for (auto& wp : c.workers) {
+            wp->rdma_ctrl_enabled_ = rdma;
+            threads.emplace_back([this, tcp_patches, late, w = wp.get()] { work(*w, tcp_patches, late); });
+        }
+    }
+    ~EncodeRanks() {
+        stop.store(true);
+        for (auto& t : threads) t.join();
+    }
+    bool alive() const { return !c.head.poisoned_ && !head.fatal_faulted; }
+
+private:
+    std::function<bool(bool, bool*, bool)> ring_vote(Mesh& m) {
+        return [this, &m](bool yes, bool* all, bool) {
+            CHECK(yes);
+            *all = votes.wait(m.rank_, m.world_size_, m.host_wait.count() ? m.host_wait : std::chrono::milliseconds(2000));
+            return *all;
+        };
+    }
+    void work(Mesh& w, bool tcp_patches, std::chrono::milliseconds late) {
+        engine::ds41_engine_t e(w);
+        e.tp4_runtime.vote_all_ranks = ring_vote(w);
+        while (!stop.load()) {
+            const WorkerPollStatus st = poll_worker(w, 20).st;
+            if (st == WorkerPollStatus::Timeout) continue;
+            if (st == WorkerPollStatus::CmdVisionEncode) {
+                const auto hdr = w.worker_vis_encode_hdr_;
+                CHECK(((hdr.flags & ds41::vision_tp::kVisionEncodeFlagRoce) == 0u) == tcp_patches);
+                CHECK(!tcp_patches || w.worker_vis_encode_patches_bf16_ == std::vector<uint16_t>(hdr.patch_bytes / 2u, 0x3f80u));
+                if (!late_command_vote_locked(&e, tcp_patches)) return;
+                if (w.rank_ == 1) std::this_thread::sleep_for(late);
+                const auto ack = ds41::vision_tp::make_wire_vision_encode_ack(hdr, uint32_t(w.rank_), true);
+                (void)engine::send_all(w.rank0_ctrl_fd_, &ack, sizeof(ack));
+            } else if (st == WorkerPollStatus::CmdEvictParked) {
+                ++evictions;
+                CHECK(kv_vmm_evict_vote_locked(&e, true));
+            } else {
+                return; // the end of the session
+            }
+        }
+    }
+};
+
 // Rank 1 answers a shared encode late, and rank 0 has no memory for the text of that error. The rollback of the slot is an
 // eviction with a vote of its own. If that went out, it would mark the encode as answered, the client would get "too little
 // memory, try again", and the next picture would read the old reply. The session has to end instead.
 void test_shared_encode_owes_replies() {
-    enum class Case { InTime, Late, LateNoMemory, NoMemoryAfter };
-    for (const bool rdma : {true, false}) for (const Case k : {Case::InTime, Case::Late, Case::LateNoMemory, Case::NoMemoryAfter}) {
-        const bool late = k == Case::Late || k == Case::LateNoMemory;
-        Cluster c(4, Cluster::Net::Sparknet, true);
-        c.head.rdma_ctrl_enabled_ = rdma; // false: DS41_RDMA_CTRL=0
-        for (auto& w : c.workers) w->rdma_ctrl_enabled_ = rdma;
-        SimVotes votes;
-        std::atomic<int> evictions{0};
-        std::atomic<bool> stop{false};
-        engine::ds41_engine_t head(c.head);
-        const auto ring_vote = [&votes](Mesh& m) {
-            return [&votes, &m](bool yes, bool* all, bool) {
-                CHECK(yes);
-                *all = votes.wait(m.rank_, m.world_size_, m.host_wait.count() ? m.host_wait : std::chrono::milliseconds(2000));
-                return *all;
-            };
-        };
-        head.tp4_runtime.vote_all_ranks = ring_vote(c.head);
-        std::vector<std::thread> threads;
-        for (auto& wp : c.workers) threads.emplace_back([&, w = wp.get()] {
-            engine::ds41_engine_t e(*w);
-            e.tp4_runtime.vote_all_ranks = ring_vote(*w);
-            while (!stop.load()) {
-                const WorkerPollStatus st = poll_worker(*w, 20).st;
-                if (st == WorkerPollStatus::Timeout) continue;
-                if (st == WorkerPollStatus::CmdVisionEncode) {
-                    const auto hdr = w->worker_vis_encode_hdr_;
-                    if (!late_command_vote_locked(&e)) return;
-                    if (late && w->rank_ == 1) std::this_thread::sleep_for(std::chrono::milliseconds(500)); // the limit is 300
-                    const auto ack = ds41::vision_tp::make_wire_vision_encode_ack(hdr, uint32_t(w->rank_), true);
-                    (void)engine::send_all(w->rank0_ctrl_fd_, &ack, sizeof(ack));
-                } else if (st == WorkerPollStatus::CmdEvictParked) {
-                    ++evictions;
-                    CHECK(kv_vmm_evict_vote_locked(&e, true));
-                } else {
-                    return; // the end of the session
-                }
-            }
-        });
-        if (k == Case::LateNoMemory) head.vision_encoder.last_step = [] { t_no_memory = true; };
-        ds41_status_t st = DS41_OK;
-        const std::string log = stderr_of([&] {
-            st = submit_shared_encode(head, k == Case::NoMemoryAfter ? [] { throw std::bad_alloc(); } : std::function<void()>{});
-        });
-        CHECK(!t_no_memory);
-        if (late) {
-            CHECK(st == DS41_ERR_INTERNAL && c.head.poisoned_ && head.fatal_faulted && evictions == 0);
-            CHECK(times(log, "no acknowledgment (timeout") == (k == Case::Late ? 1 : 0));
-        } else {
-            CHECK(st == (k == Case::InTime ? DS41_OK : DS41_ERR_OOM_FLOOR));
-            CHECK(evictions == (k == Case::InTime ? 0 : 3) && head.slot_in_use[1] == (k == Case::InTime ? 1u : 0u));
-            CHECK(submit_shared_encode(head, {}) == DS41_OK); // the next picture reads its own replies
-            CHECK(!c.head.poisoned_ && !c.head.has_unsynced_broadcast() && !head.fatal_faulted);
+    for (const bool rdma : {true, false}) for (const bool tcp : {false, true}) for (const bool kept : {true, false}) {
+        for (const bool no_memory : {false, true}) {
+            EncodeRanks r(rdma, tcp, std::chrono::milliseconds(500)); // the limit is 300
+            if (no_memory) r.head.vision_encoder.last_step = [] { t_no_memory = 1; };
+            ds41_status_t st = DS41_OK;
+            const std::string log = stderr_of([&] { st = submit_shared_encode(r.head, kept); });
+            CHECK(t_no_memory == 0 && st == DS41_ERR_INTERNAL && r.c.head.poisoned_ && r.evictions == 0);
+            CHECK(times(log, "no acknowledgment (timeout") == (no_memory ? 0 : 1));
         }
-        stop.store(true);
-        for (auto& t : threads) t.join();
+        EncodeRanks r(rdma, tcp);
+        CHECK(submit_shared_encode(r.head, kept) == DS41_OK && r.evictions == 0 && r.head.slot_in_use[1] == 1u);
+        // All replies are in: too little memory after that costs only this request, and the next picture reads its own replies.
+        CHECK(submit_shared_encode(r.head, kept, 0, [] { throw std::bad_alloc(); }) == DS41_ERR_OOM_FLOOR);
+        CHECK(r.evictions == (kept ? 3 : 0) && r.head.slot_in_use[1] == 0u);
+        CHECK(submit_shared_encode(r.head, kept) == DS41_OK && r.alive() && !r.c.head.has_unsynced_broadcast());
     }
     std::printf("[PASS] a late reply to a shared encode ends the session, also without memory for the error, before any rollback\n");
+}
+
+// Each allocation of rank 0 between the command and the last reply fails once. Before the first byte the request alone fails.
+// After it the session ends. A session that has ended is never reported as "too little memory, try again".
+void test_shared_encode_without_memory() {
+    for (const bool rdma : {true, false}) for (const bool tcp : {false, true}) for (const bool kept : {true, false}) {
+        int failed = 0;
+        for (int k = 1;; ++k) {
+            EncodeRanks r(rdma, tcp);
+            const size_t sent = r.c.tcp_bytes();
+            const uint32_t posted = r.c.posted();
+            ds41_status_t st = DS41_OK;
+            (void)stderr_of([&] { st = submit_shared_encode(r.head, kept, k); });
+            if (std::exchange(t_no_memory, 0) > 0) { // there are fewer than k
+                CHECK(st == DS41_OK && r.alive());
+                break;
+            }
+            ++failed;
+            CHECK(st == (r.alive() ? DS41_ERR_OOM_FLOOR : DS41_ERR_INTERNAL));
+            CHECK(r.alive() || r.c.tcp_bytes() > sent || r.c.posted() > posted);
+            if (r.alive()) CHECK(submit_shared_encode(r.head, kept) == DS41_OK);
+            CHECK(k > 2 || r.alive()); // the two send buffers
+        }
+        CHECK(failed >= 2);
+    }
+    std::printf("[PASS] no memory for a shared encode: before the first byte only the request fails\n");
 }
 
 // A TCP command that nobody has confirmed (DS41_VISION_DP=1 with fewer pictures than ranks), or a full window: a picture must
@@ -2465,6 +2511,7 @@ int main() {
     test_picture_with_late_tcp();
     test_late_commands_without_tcp();
     test_shared_encode_owes_replies();
+    test_shared_encode_without_memory();
     test_picture_behind_tcp();
     test_two_pending_bursts();
     test_run_switch_and_split();
