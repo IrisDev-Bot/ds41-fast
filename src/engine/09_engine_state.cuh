@@ -507,6 +507,10 @@ struct ds41_engine_t {
     uint32_t                        worker_staged_vis_seq = 0u;
     bool                            worker_staged_vis_is_roce = false;
     std::chrono::steady_clock::time_point worker_staged_vis_tp{};
+    // For the log of a fault: when this rank last looked for a command, and how it got the last picture command.
+    std::chrono::steady_clock::time_point worker_poll_tp{};
+    int64_t worker_vis_away_ms = 0, worker_vis_poll_ms = 0;
+    bool    worker_vis_tcp = false;
 
     PrefillSliceRun slice;
 

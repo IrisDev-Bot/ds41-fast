@@ -14,7 +14,9 @@
 //      and lost, cut, repeated, swapped and damaged frames.
 //   6. A channel that was agreed and then failed: no burst, no message and no TCP byte after it, on either side,
 //      whatever was in flight. A channel that was never agreed still means TCP.
-//   7. A picture, a shared encode and the log probabilities of a prompt while TCP stands still on one worker (#80).
+//   7. A picture, a shared encode and the log probabilities of a prompt (#80): TCP that is later than the vote waits, votes
+//      that expire, a picture behind an unread TCP command, two bursts in the ring at once. The links, the transport of the
+//      votes and the GPU are simulated, and the replies of a shared encode are not sent.
 //   6. Pair runs: the split of a prompt, every pair of prompts up to 1M tokens against the v0.16.0 encoder, the
 //      bytes on each path, prompts that take turns, stop, skip pairs or reuse a slot, and broken commands.
 // ============================================================================
@@ -28,6 +30,7 @@
 #include "ds41_config.h"
 #include "ds41_ctrl_fastpath.hpp"
 #include "ds41_fork_wire.hpp"
+#include "ds41_gpu_direct_ring.hpp"
 #include "ds41_grammar_mask.hpp"
 #include "ds41_kv_layout.hpp"
 #include "ds41_kv_vmm.hpp"
@@ -44,6 +47,7 @@
 #include "ds41_startup_agree.hpp"
 #include "ds41_tp1_layer_major.hpp"
 #include "ds41_tp2_cold_shield.hpp"
+#include "ds41_vision_dp.hpp"
 #include "ds41_vision_roce_bcast.hpp"
 #include "ds41_vision_tp.hpp"
 
@@ -200,6 +204,7 @@ struct SimRoceLink {
     int try_poll_ctrl_recv(uint32_t seq, const uint8_t** p, size_t* n) { return health.ok() ? ring->poll(seq, p, n) : -1; }
     bool arm_ctrl_recv_notify() { return true; }
     void ack_ctrl_recv_events() { if (ring) ring->ack_notify(); }
+    bool is_poisoned() const { return !health.ok(); }
     int ctrl_comp_fd() const { return ring ? ring->comp_fd() : -1; }
 };
 } // namespace ds41::comm
@@ -230,7 +235,7 @@ public:
     Mesh(int rank, int world, bool on, bool multi_pair = false)
         : rank_(rank), world_size_(world), roce_prefill_ctrl_(on), multi_pair_cmd_(multi_pair) {
         peer_links_.resize(size_t(world));
-        worker_ctrl_fds_.assign(size_t(world), -1);
+        worker_ctrl_fds_.assign(size_t(ds41::kWorldSize), -1);
     }
 
     bool is_active() const noexcept { return connected_ && world_size_ > 1; }
@@ -274,7 +279,9 @@ public:
     }
 
     using ClusterMesh = Mesh; // the name in the cut-out code
-    void abort_after_vision_fault() noexcept { poisoned_ = true; }
+    // 1/50 of the real time.
+    void set_host_wait_ms(int64_t ms) noexcept { host_wait = std::chrono::milliseconds(ms / 50); }
+    void roce_wake_all() noexcept {}
     ds41::vision_roce::VisionTransportState vision_roce_transport_state() const noexcept {
         return ds41::vision_roce::VisionTransportState::Ready;
     }
@@ -288,16 +295,27 @@ public:
     }
 
 #include "prefill_ctrl_methods.inc"
+#include "prefill_ctrl_epoch.inc"
+#include "prefill_ctrl_fault.inc"
 
     // Test access.
     uint32_t short_cmd = 0u;
     size_t tcp_tx_bytes = 0u;
+    std::chrono::milliseconds host_wait{0}; // 0: the default of the transport
 
     struct Prof { uint64_t ctrl_bcast_calls = 0, ctrl_trunc_coalesced = 0; };
     int rank_;
     int world_size_;
     bool connected_ = true;
-    bool poisoned_ = false;
+    std::atomic<bool> poisoned_{false};
+    struct RingAlloc {
+        std::unique_ptr<ds41::comm::GpuDirectRingControl> ctrl;
+        bool is_allocated() const noexcept { return ctrl != nullptr; }
+        ds41::comm::GpuDirectRingControl* control_host() const noexcept { return ctrl.get(); }
+    } ring_alloc_;
+    struct RingProxy { void stop() noexcept {} } ring_proxy_;
+    std::mutex ring_fault_mu_;
+    bool ring_fault_logged_ = false, ring_direct_enabled_ = true, ring_ops_pending_ = false;
     bool worker_shutdown_ = false;
     std::atomic<bool> prof_active_{false};
     Prof* prof_ = nullptr;
@@ -308,7 +326,7 @@ public:
     bool rdma_ctrl_enabled_ = false; // agreed at startup
     uint64_t ctrl_broadcast_epoch_ = 0, ctrl_synced_epoch_ = 0;
     uint32_t rdma_tx_seq_ = 0u, unacked_rdma_ctrl_ = 0u;
-    bool tcp_barrier_needed_ = false, kv_vmm_enabled_ = false;
+    bool tcp_barrier_needed_ = false, last_cmd_tcp_ = false, kv_vmm_enabled_ = false;
     bool roce_prefill_ctrl_, roce_prefill_burst_logged_ = false;
     bool multi_pair_cmd_, multi_pair_logged_ = true; // no log lines here
     run::Sender pair_run_tx_{};
@@ -336,6 +354,14 @@ public:
     ds41::vision_roce::WireVisionRoceHeader worker_vis_roce_hdr_{}, worker_vis_encode_roce_hdr_{};
     ds41::vision_tp::WireVisionEncodeHeader worker_vis_encode_hdr_{};
 };
+
+// What late_command_vote_locked() needs of the engine.
+struct ds41_engine_t {
+    Mesh& cluster;
+    struct { uint32_t rank; } cfg;
+    struct { std::function<bool(bool, bool*, bool)> vote_all_ranks; } tp4_runtime;
+};
+#include "prefill_ctrl_vote.inc"
 } // namespace engine
 #undef DualRailRoceLink
 #undef DS41_HAS_SPARKNET
@@ -1958,7 +1984,8 @@ void test_pair_clock() {
 
 // ---- 7. TCP stands still -----------------------------------------------------------------------------------------
 
-// The network of DS41_PEERS between rank 0 and one worker: everything arrives `late` after it was sent.
+// The network of DS41_PEERS between rank 0 and one worker: everything arrives `late` after it was sent, the end of the
+// connection right behind the last bytes.
 class SlowTcp {
 public:
     SlowTcp(Mesh& worker, std::chrono::milliseconds late) : worker_(worker), late_(late), near_(worker.rank0_ctrl_fd_) {
@@ -1975,15 +2002,16 @@ public:
                 if (n <= 0) break;
                 const auto due = Clock::now() + late_;
                 while (Clock::now() < due && !stop_.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                CHECK(stop_.load() || engine::send_all(far_, buf.data(), size_t(n)));
+                if (!engine::send_all(far_, buf.data(), size_t(n))) break;
             }
+            ::shutdown(far_, SHUT_WR);
         });
     }
     ~SlowTcp() {
         stop_.store(true);
         thread_.join();
         ::close(far_);
-        ::close(worker_.rank0_ctrl_fd_);
+        if (worker_.rank0_ctrl_fd_ >= 0) ::close(worker_.rank0_ctrl_fd_);
         worker_.rank0_ctrl_fd_ = near_;
     }
 
@@ -1995,22 +2023,63 @@ private:
     std::thread thread_;
 };
 
-// The vote over the cables, as sparknet does it: each rank writes its vote to all others and waits until it has theirs. A rank
-// that gave up has still voted, so the late one finds all votes and goes on alone.
-struct SimVote {
-    std::array<std::atomic<bool>, 4> in{};
+// Stands for sparknet's roce_host_op(): each rank writes its vote to all others and then waits, for a limited time, until it
+// has theirs. A vote that was written stays, also when its rank has given up.
+struct SimVotes {
+    std::array<std::atomic<int>, 4> cast{};
     bool wait(int rank, int world, std::chrono::milliseconds limit) {
-        in[size_t(rank)].store(true);
+        const int n = ++cast[size_t(rank)];
         const auto end = Clock::now() + limit;
         for (;;) {
             bool all = true;
-            for (int r = 0; r < world; ++r) all = all && in[size_t(r)].load();
+            for (int r = 0; r < world; ++r) all = all && cast[size_t(r)].load() >= n;
             if (all) return true;
             if (Clock::now() >= end) return false;
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
     }
 };
+// The engine's late_command_vote_locked() on one rank.
+bool shipped_vote(Mesh& m, SimVotes& votes, bool tcp_picture = false) {
+    engine::ds41_engine_t e{m, {uint32_t(m.rank_)}, {}};
+    e.tp4_runtime.vote_all_ranks = [&](bool yes, bool* all, bool work_queued) {
+        CHECK(yes && work_queued && m.host_wait == std::chrono::milliseconds(tcp_picture ? 3600 : 600));
+        *all = votes.wait(m.rank_, m.world_size_, m.host_wait);
+        return *all;
+    };
+    const bool ok = late_command_vote_locked(&e, tcp_picture);
+    CHECK(m.host_wait.count() == 0);
+    return ok;
+}
+// All ranks vote and all are in time.
+void vote_in_time(Cluster& c, bool tcp_picture = false) {
+    SimVotes votes;
+    std::vector<std::thread> threads;
+    for (auto& w : c.workers) threads.emplace_back([&, w = w.get()] { CHECK(shipped_vote(*w, votes, tcp_picture)); });
+    CHECK(shipped_vote(c.head, votes, tcp_picture));
+    for (auto& t : threads) t.join();
+}
+
+std::string stderr_of(const std::function<void()>& fn) {
+    std::fflush(stderr);
+    std::FILE* tmp = std::tmpfile();
+    const int saved = ::dup(STDERR_FILENO);
+    CHECK(tmp && saved >= 0 && ::dup2(::fileno(tmp), STDERR_FILENO) >= 0);
+    fn();
+    std::fflush(stderr);
+    CHECK(::dup2(saved, STDERR_FILENO) >= 0);
+    ::close(saved);
+    std::string out;
+    std::rewind(tmp);
+    for (int ch = std::fgetc(tmp); ch != EOF; ch = std::fgetc(tmp)) out.push_back(char(ch));
+    std::fclose(tmp);
+    return out;
+}
+int times(const std::string& s, const std::string& what) {
+    int n = 0;
+    for (size_t p = s.find(what); p != std::string::npos; p = s.find(what, p + what.size())) ++n;
+    return n;
+}
 
 bool send_picture(Mesh& head, const std::vector<uint32_t>& pos, uint32_t seq) {
     const auto plan = ds41::vision_roce::plan_vision_roce_bcast_rows_state(
@@ -2019,86 +2088,136 @@ bool send_picture(Mesh& head, const std::vector<uint32_t>& pos, uint32_t seq) {
     CHECK(plan.use_roce());
     return head.broadcast_vision_chunk_roce_meta(pos.data(), uint32_t(pos.size()), seq, plan);
 }
+bool send_encode(Mesh& head, uint32_t seq) {
+    const auto plan = ds41::vision_roce::plan_vision_roce_bcast_rows_state(
+        36u, size_t(ds41::vision::kVisionPatchDim) * 2u, head.vision_roce_chunk_cap_bytes(),
+        ds41::vision_roce::VisionTransportState::Ready);
+    CHECK(plan.use_roce());
+    return head.broadcast_vision_encode_roce_meta(6u, 6u, seq, uint32_t(plan.total_bytes), plan);
+}
 
-// Which ranks pass the vote behind a picture when TCP is later than the limit of the vote on rank 1. Times: 1/50 of the real 30 s.
-std::array<bool, 4> picture_with_late_tcp(bool rdma_ctrl, size_t rows) {
-    using std::chrono::milliseconds;
+// A picture and its forward on four ranks. TCP to rank 1 is later than the vote waits. The commands, the vote with its limit,
+// the abort and the ring log are the engine's, the links and the doorbells of the GPU are not. Returns the log.
+std::string picture_with_late_tcp(bool rdma_ctrl, size_t rows, std::array<bool, 4>& done) {
     Cluster c(4, Cluster::Net::Sparknet, true);
-    if (!rdma_ctrl) {
-        c.head.rdma_ctrl_enabled_ = false;
-        for (auto& w : c.workers) w->rdma_ctrl_enabled_ = false;
+    constexpr uint64_t kOp = 1113859u;
+    std::vector<Mesh*> ranks{&c.head};
+    for (auto& w : c.workers) ranks.push_back(w.get());
+    for (Mesh* m : ranks) {
+        if (!rdma_ctrl) m->rdma_ctrl_enabled_ = false;
+        m->kv_vmm_enabled_ = true;
+        m->ring_alloc_.ctrl = std::make_unique<ds41::comm::GpuDirectRingControl>();
+        m->ring_alloc_.ctrl->initial_seq = kOp;
+        for (auto& slot : m->ring_alloc_.ctrl->slots) slot.gpu_ready_seq = kOp;
     }
-    SlowTcp slow(*c.workers[0], milliseconds(900));
+    const auto signal = [](Mesh& m) {
+        m.ring_alloc_.ctrl->slots[ds41::comm::ring_slot_index(kOp + 1u, kOp)].gpu_ready_seq = kOp + 1u;
+    };
     std::vector<uint32_t> pos(rows);
     for (size_t i = 0; i < rows; ++i) pos[i] = uint32_t(5u + i);
-    SimVote vote;
-    std::array<bool, 4> pass{};
-    std::vector<std::thread> threads;
-    for (int r = 1; r < 4; ++r) {
-        threads.emplace_back([&, r] {
-            Mesh& w = *c.workers[size_t(r - 1)];
-            const Got g = poll_worker(w, 5000);
-            CHECK(g.st == WorkerPollStatus::CmdVisionChunk && w.worker_vis_chunk_seq_ == 7u && w.worker_vis_roce_mode_ &&
-                  same_vec(w.worker_vis_positions_, pos));
-            pass[size_t(r)] = vote.wait(r, 4, milliseconds(600));
-        });
-    }
-    CHECK(send_picture(c.head, pos, 7u));
-    pass[0] = vote.wait(0, 4, milliseconds(600));
-    for (auto& t : threads) t.join();
-    return pass;
+    Fwd f = prefill(int(std::max<size_t>(rows, 222u)), true, 5u);
+    f.vis_seq = 7u;
+    const Got ref = v016_got(f);
+    SimVotes votes;
+    done.fill(false);
+    return stderr_of([&] {
+        SlowTcp slow(*c.workers[0], std::chrono::milliseconds(900));
+        std::vector<std::thread> threads;
+        for (int r = 1; r < 4; ++r) {
+            threads.emplace_back([&, r] {
+                Mesh& w = *ranks[size_t(r)];
+                CHECK(poll_worker(w, 5000).st == WorkerPollStatus::CmdVisionChunk && w.worker_vis_chunk_seq_ == 7u &&
+                      w.worker_vis_roce_mode_ && same_vec(w.worker_vis_positions_, pos) && w.last_cmd_tcp_ == !rdma_ctrl);
+                if (shipped_vote(w, votes)) {
+                    signal(w); // the broadcast of the rows
+                    done[size_t(r)] = same_got(poll_worker(w, 5000), ref) && shipped_vote(w, votes);
+                }
+                if (!done[size_t(r)]) w.abort_after_vision_fault();
+            });
+        }
+        CHECK(send_picture(c.head, pos, 7u));
+        if (shipped_vote(c.head, votes)) {
+            signal(c.head);
+            done[0] = broadcast(c.head, f) && shipped_vote(c.head, votes);
+        }
+        if (!done[0]) c.head.abort_after_vision_fault();
+        for (auto& t : threads) t.join();
+    });
 }
 
 void test_picture_with_late_tcp() {
-    // Without the RDMA control channel: what #80 shows. Only the late rank goes on, so its ring is one operation ahead.
-    CHECK((picture_with_late_tcp(false, 196u) == std::array<bool, 4>{false, true, false, false}));
+    std::array<bool, 4> done{};
+    // Without the RDMA control channel: the log of #80. The late rank passes the vote alone and rings one operation more.
+    const std::string log = picture_with_late_tcp(false, 196u, done);
+    CHECK((done == std::array<bool, 4>{}));
+    CHECK(times(log, "not every rank has the command of rank 0") == 3 && times(log, "rank=1: not every") == 0);
+    CHECK(times(log, "first fault: none (0)") == 4 && times(log, "last op signalled: 1113859\n") == 3);
+    CHECK(times(log, "rank=1 FATAL: ring poisoned, first fault: none (0), last op signalled: 1113860\n") == 1);
     for (const size_t rows : {size_t{1}, size_t{196}, size_t{4000}, size_t{16384}}) {
-        CHECK((picture_with_late_tcp(true, rows) == std::array<bool, 4>{true, true, true, true}));
+        const std::string ok = picture_with_late_tcp(true, rows, done);
+        CHECK(times(ok, "FATAL") == 0 && times(ok, "not every rank") == 0);
+        CHECK((done == std::array<bool, 4>{true, true, true, true}));
     }
-    std::printf("[PASS] a picture while TCP is later than the limit on one rank: all ranks go on\n");
+    std::printf("[PASS] TCP to one rank later than the vote waits: the log of #80 without RDMA control, no fault with it\n");
 }
 
-// Everything that belongs to a picture or to log probabilities stays off TCP, in order, on every kind of network.
+// One picture after the other, each step read and voted on before the next, as with the default settings.
 void test_late_commands_without_tcp() {
-    for (Cluster::Net net : {Cluster::Net::Sparknet, Cluster::Net::DualRail}) {
-        for (int world : {2, 3, 4}) {
-            Cluster c(world, net, true);
-            std::vector<uint32_t> pos(16384u);
-            for (size_t i = 0; i < pos.size(); ++i) pos[i] = uint32_t(i);
-            Fwd f = prefill(16384, true, 5u);
-            f.vis_seq = 9u;
-            const Got ref = v016_got(f);
-            const std::vector<int32_t> targets(f.tokens.begin(), f.tokens.begin() + 9000);
-            const auto plan = ds41::vision_roce::plan_vision_roce_bcast_rows_state(
-                36u, size_t(ds41::vision::kVisionPatchDim) * 2u, c.head.vision_roce_chunk_cap_bytes(),
-                ds41::vision_roce::VisionTransportState::Ready);
-            CHECK(plan.use_roce());
-            for (int round = 0; round < 40; ++round) { // more messages than the ring has slots
-                CHECK(send_picture(c.head, pos, 9u));
-                for (auto& w : c.workers) CHECK(poll_worker(*w, 1000).st == WorkerPollStatus::CmdVisionChunk && same_vec(w->worker_vis_positions_, pos));
-                c.head.note_collective_sync(); // the vote
-                CHECK(broadcast(c.head, f));
-                for (auto& w : c.workers) CHECK(same_got(poll_worker(*w, 1000), ref));
-                c.head.note_collective_sync();
-                CHECK(c.head.broadcast_prompt_logprobs(3, targets.data(), int(targets.size()), true, false));
-                for (auto& w : c.workers) {
-                    const Got g = poll_worker(*w, 1000);
-                    CHECK(g.st == WorkerPollStatus::CmdPromptLogprobs && g.slot_id == 3 && g.flags == 1u && same_vec(g.tokens, targets));
-                }
-                c.head.note_collective_sync();
-                CHECK(c.head.broadcast_vision_encode_roce_meta(6u, 6u, 11u, uint32_t(plan.total_bytes), plan));
-                for (auto& w : c.workers) CHECK(poll_worker(*w, 1000).st == WorkerPollStatus::CmdVisionEncode && w->worker_vis_encode_hdr_.encode_seq == 11u);
-                c.head.note_collective_sync();
+    struct Case { int world; Cluster::Net net; };
+    for (const Case& k : {Case{4, Cluster::Net::Sparknet}, Case{2, Cluster::Net::DualRail}, Case{3, Cluster::Net::DualRail}, Case{4, Cluster::Net::DualRail}}) {
+        Cluster c(k.world, k.net, true);
+        std::vector<uint32_t> pos(16384u);
+        for (size_t i = 0; i < pos.size(); ++i) pos[i] = uint32_t(i);
+        Fwd f = prefill(16384, true, 5u);
+        f.vis_seq = 9u;
+        const Got ref = v016_got(f);
+        const std::vector<int32_t> targets(f.tokens.begin(), f.tokens.begin() + 9000);
+        for (int round = 0; round < 20; ++round) { // more messages than the ring has slots
+            CHECK(send_picture(c.head, pos, 9u));
+            for (auto& w : c.workers) CHECK(poll_worker(*w, 1000).st == WorkerPollStatus::CmdVisionChunk && same_vec(w->worker_vis_positions_, pos));
+            vote_in_time(c);
+            CHECK(broadcast(c.head, f));
+            for (auto& w : c.workers) CHECK(same_got(poll_worker(*w, 1000), ref));
+            vote_in_time(c);
+            CHECK(c.head.broadcast_prompt_logprobs(3, targets.data(), int(targets.size()), true, false));
+            for (auto& w : c.workers) {
+                const Got g = poll_worker(*w, 1000);
+                CHECK(g.st == WorkerPollStatus::CmdPromptLogprobs && g.slot_id == 3 && g.flags == 1u && same_vec(g.tokens, targets));
             }
-            CHECK(c.tcp_bytes() == 0u && !c.overrun());
+            vote_in_time(c);
+            CHECK(send_encode(c.head, 11u)); // its replies use TCP, they are not in this test
+            for (auto& w : c.workers) CHECK(poll_worker(*w, 1000).st == WorkerPollStatus::CmdVisionEncode && w->worker_vis_encode_hdr_.encode_seq == 11u);
+            vote_in_time(c);
         }
+        CHECK(c.tcp_bytes() == 0u && !c.overrun() && !c.head.poisoned_);
     }
-    std::printf("[PASS] pictures, shared encodes and log probabilities: 0 TCP bytes\n");
+    std::printf("[PASS] commands of pictures, shared encodes and log probabilities, one at a time: 0 TCP bytes\n");
 }
 
-// A TCP command that nobody has confirmed, or a full window: a picture must not wait for an answer over TCP. It queues behind.
+// The vote frees the room in the control channel, but the command is not finished: a submit that runs out of memory before the
+// replies of a shared encode are read has to end the session, or the next encode would read them.
+void test_vote_does_not_finish_a_command() {
+    for (const bool tcp : {false, true}) {
+        Cluster c(4, Cluster::Net::Sparknet, true);
+        if (tcp) c.head.tcp_barrier_needed_ = true; // an earlier TCP command that nobody confirmed
+        const uint64_t start = c.head.ctrl_broadcast_epoch();
+        CHECK(!c.head.has_unsynced_broadcast());
+        CHECK(send_encode(c.head, 11u));
+        for (auto& w : c.workers) CHECK(poll_worker(*w, 1000).st == WorkerPollStatus::CmdVisionEncode && w->last_cmd_tcp_ == tcp);
+        vote_in_time(c);
+        CHECK(!c.head.rdma_ctrl_would_wait() && c.head.unacked_rdma_ctrl_ == 0u);
+        CHECK(c.head.ctrl_broadcast_epoch() != start && c.head.has_unsynced_broadcast()); // what the submit asks after bad_alloc
+        c.head.note_collective_sync(); // all replies are in
+        CHECK(!c.head.has_unsynced_broadcast());
+    }
+    std::printf("[PASS] the vote behind a shared encode leaves the command unfinished until its replies are in\n");
+}
+
+// A TCP command that nobody has confirmed (DS41_VISION_DP=1 with fewer pictures than ranks), or a full window: a picture must
+// not wait for an answer over TCP. It queues behind over TCP, and the forward after its vote uses the cables again.
 void test_picture_behind_tcp() {
-    for (const bool full : {false, true}) {
+    CHECK((!ds41::vision_dp::Plan{4u, 2u}.all_workers_report() && ds41::vision_dp::Plan{4u, 4u}.all_workers_report()));
+    for (const bool full : {false, true}) for (const bool vote_between : {false, true}) {
         Cluster c(4, Cluster::Net::Sparknet, true);
         const StepCmdHeader h{kCtrlMagic, CMD_PREFILL_RESUME, 1u, 0u, 0u};
         const int before = full ? int(ds41::ctrl::kRdmaCtrlCreditWindow) : 1;
@@ -2106,17 +2225,61 @@ void test_picture_behind_tcp() {
         const std::vector<uint32_t> pos(196u, 3u);
         Fwd f = prefill(222, true, 6u);
         f.vis_seq = 4u;
+        const auto read_picture = [&] {
+            for (auto& w : c.workers) {
+                for (int i = 0; i < before; ++i) CHECK(poll_worker(*w, 1000).st == WorkerPollStatus::CmdPrefillResume);
+                CHECK(poll_worker(*w, 1000).st == WorkerPollStatus::CmdVisionChunk && w->last_cmd_tcp_);
+            }
+        };
         const auto t0 = Clock::now();
-        CHECK(send_picture(c.head, pos, 4u) && broadcast(c.head, f)); // nobody reads yet
-        CHECK(Clock::now() - t0 < std::chrono::seconds(2));
-        for (auto& w : c.workers) {
-            for (int i = 0; i < before; ++i) CHECK(poll_worker(*w, 1000).st == WorkerPollStatus::CmdPrefillResume);
-            CHECK(poll_worker(*w, 1000).st == WorkerPollStatus::CmdVisionChunk);
-            CHECK(same_got(poll_worker(*w, 1000), v016_got(f)));
+        CHECK(send_picture(c.head, pos, 4u)); // nobody reads yet
+        if (vote_between) {
+            read_picture();
+            vote_in_time(c);
         }
-        CHECK(!c.head.poisoned_);
+        const size_t tcp = c.tcp_bytes();
+        CHECK(broadcast(c.head, f));
+        CHECK(Clock::now() - t0 < std::chrono::seconds(2) && (c.tcp_bytes() == tcp) == vote_between);
+        if (!vote_between) read_picture();
+        for (auto& w : c.workers) CHECK(same_got(poll_worker(*w, 1000), v016_got(f)) && w->last_cmd_tcp_ == !vote_between);
+        CHECK(!c.head.poisoned_ && !c.overrun());
     }
-    std::printf("[PASS] a picture behind an unread TCP command keeps its place\n");
+    std::printf("[PASS] a picture behind an unread TCP command or a full window: in order over TCP, its forward over the cables\n");
+}
+
+// Two commands in the ring at once, both bursts, from every position of the ring. The third does not fit and takes TCP.
+void test_two_pending_bursts() {
+    std::vector<uint32_t> pos(16384u);
+    for (size_t i = 0; i < pos.size(); ++i) pos[i] = uint32_t(3u * i);
+    const std::vector<uint32_t> few(196u, 3u);
+    Fwd f = prefill(16384, true, 8u);
+    f.vis_seq = 5u;
+    add_lookahead(f, 16384);
+    const Got ref = v016_got(f);
+    Cluster c(4, Cluster::Net::Sparknet, true);
+    const StepCmdHeader h{kCtrlMagic, CMD_PREFILL_RESUME, 1u, 0u, 0u};
+    for (uint32_t at = 0u; at < 64u; ++at) {
+        while (c.head.rdma_tx_seq_ % 64u != at) {
+            CHECK(c.head.broadcast_ctrl_packet(&h, sizeof(h)));
+            for (auto& w : c.workers) CHECK(poll_worker(*w, 1000).st == WorkerPollStatus::CmdPrefillResume);
+            c.head.note_collective_sync();
+        }
+        const size_t tcp = c.tcp_bytes();
+        const uint32_t first = c.head.rdma_tx_seq_;
+        CHECK(send_picture(c.head, pos, 5u) && c.head.rdma_tx_seq_ - first == 17u);
+        CHECK(broadcast(c.head, f) && c.head.rdma_tx_seq_ - first == 50u && c.tcp_bytes() == tcp);
+        CHECK(send_picture(c.head, few, 6u) && c.head.rdma_tx_seq_ - first == 50u && c.tcp_bytes() > tcp);
+        std::vector<std::thread> readers;
+        for (auto& wp : c.workers) readers.emplace_back([&, w = wp.get()] {
+            CHECK(poll_worker(*w, 1000).st == WorkerPollStatus::CmdVisionChunk && w->worker_vis_chunk_seq_ == 5u && same_vec(w->worker_vis_positions_, pos));
+            CHECK(same_got(poll_worker(*w, 1000), ref));
+            CHECK(poll_worker(*w, 1000).st == WorkerPollStatus::CmdVisionChunk && w->worker_vis_chunk_seq_ == 6u && same_vec(w->worker_vis_positions_, few));
+        });
+        for (auto& t : readers) t.join();
+        vote_in_time(c);
+    }
+    CHECK(!c.overrun() && !c.head.poisoned_);
+    std::printf("[PASS] a picture and its forward pending at once, 17 and 33 slots, from all 64 positions of the ring\n");
 }
 
 } // namespace
@@ -2143,7 +2306,9 @@ int main() {
     test_never_agreed_is_tcp();
     test_picture_with_late_tcp();
     test_late_commands_without_tcp();
+    test_vote_does_not_finish_a_command();
     test_picture_behind_tcp();
+    test_two_pending_bursts();
     test_run_switch_and_split();
     test_run_whole_prompts();
     test_run_random_schedule();
