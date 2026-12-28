@@ -612,7 +612,7 @@ When a prompt needs more context memory and a Spark cannot get it within 5&nbsp;
 
 If the second try fails too, the context memory does not grow for 30&nbsp;s. Running answers go on in that time, and prompts that fit into the memory that is already there are served as usual. For a longer one the server drops idle conversations from its prefix cache. If that is not enough, this one request gets HTTP 503 (529 on `/v1/messages`) with the text `try again in a minute`. After the 30&nbsp;s the server tries to grow again; it does not need a restart for that.
 
-An image on one or two Sparks can need the two tries twice. In the log these tries have the word `REJECTED` and 5000&nbsp;`ms` or more, followed by a line with `free memory may be in small pieces`. If they come back often, restart as described below. Three and four Sparks have much more free memory, so this should be rare there.
+An image can need the two tries twice. In the log these tries have the word `REJECTED` and 5000&nbsp;`ms` or more, followed by a line with `free memory may be in small pieces`. If they come back often, restart as described below. Three and four Sparks have much more free memory, so this should be rare there.
 
 If pauses remain, stop the server and run this on every node before the next start:
 
