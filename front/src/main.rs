@@ -12249,14 +12249,16 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         assert!(prompt(&body).unwrap().text.len() > 34 << 20);
         // Pictures may fill a larger one, text may not: it takes many times its size when it becomes tokens.
         assert!(limits::reserve_large(33 << 20));
-        assert!(parse_json(&format!("[\"{}\"]", "x".repeat(34 << 20))).err().unwrap().contains("more than 32 MiB of text"));
+        let one_text = |bytes: usize| parse_json(&format!("[\"{}\"]", "x".repeat(bytes)));
+        assert!(one_text(32 << 20).is_ok());
+        assert!(one_text((32 << 20) + 1).err().unwrap().contains("more than 32 MiB of text"));
         let chat = |mib: usize| {
             let text = "x".repeat(mib << 20);
             prompt(&format!(r#"{{"messages":[{{"role":"user","content":"{text}"}},{{"role":"user","content":"{text}"}}]}}"#))
         };
         assert!(chat(15).is_ok());
         assert!(chat(17).err().unwrap().contains("more than 32 MiB of text"));
-        let role = "r".repeat(33 << 20); // the longest text that is allowed, and more words around it
+        let role = "r".repeat(32 << 20); // the longest text that is allowed, and more words around it
         let error = anthropic_invalid_error(&format!("Unsupported role: {role}"));
         assert!(error.len() < 2000 && error.contains(r#""type":"invalid_request_error","message":"Unsupported role: rrr"#), "{error:.200}");
         limits::release_large();

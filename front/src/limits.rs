@@ -125,12 +125,17 @@ pub fn too_many_values() -> String {
 }
 
 /// The room above the default size is for pictures. Text takes many times its size when it becomes tokens. In a smaller request
-/// there is nothing to check. 1 MiB more for what the prompt adds to the text.
+/// there is nothing to check.
 pub fn check_text(bytes: usize) -> Result<(), String> {
-    if bytes > DEFAULT_BODY_BYTES + MIB && LARGE_REQUEST.with(|r| r.borrow().is_some()) {
+    if bytes > DEFAULT_BODY_BYTES && LARGE_REQUEST.with(|r| r.borrow().is_some()) {
         return Err(format!("more than {} MiB of text", DEFAULT_BODY_BYTES / MIB));
     }
     Ok(())
+}
+
+/// The same for a prompt, with 1 MiB more for what it adds to the text.
+pub fn check_prompt(bytes: usize) -> Result<(), String> {
+    check_text(bytes.saturating_sub(MIB))
 }
 
 /// The place for a request above the default size. There is one, and this thread keeps it until `release_large` or its end.
