@@ -8212,6 +8212,9 @@ fn handle_http_with_backend<B: EngineBackend>(
                 body
             )
         }
+        ("GET", "/metrics") if log_mode::off() => {
+            "HTTP/1.1 204 No Content\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n".to_owned()
+        }
         ("GET", "/metrics") => {
             let mut body = format_prometheus_with_limits(
                 &backend.metrics_snapshot(),
@@ -8230,6 +8233,7 @@ fn handle_http_with_backend<B: EngineBackend>(
             if let Some(fm) = backend.frontend_metrics_snapshot() {
                 body.push_str(&format_frontend_prometheus(&fm));
             }
+            let body = log_mode::exposition(body);
             format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
@@ -8867,7 +8871,10 @@ fn pre_think_ckpt_line(set: Option<&str>, tokenizer: &tokenizer1214::BpeTokenize
         .then(|| format!("{start} cannot speed up chats here: <think> and </think> are not {THINK_TOKEN_IDS:?} in this tokenizer"))
 }
 
+mod log_mode;
+
 fn main() {
+    let usage_output = log_mode::install().unwrap_or_else(|_| std::process::exit(2));
     let args: Vec<String> = std::env::args().collect();
     let cli = match parse_cli_args(&args) {
         Ok(c) => c,
@@ -9027,6 +9034,7 @@ fn main() {
     let listener = TcpListener::bind(&cli.bind_addr).expect("bind TCP listener");
     let _ = listener.set_nonblocking(true);
     let driver = Arc::new(EngineDriver::new_with_catalog(Arc::clone(&engine), model_catalog));
+    log_mode::start(usage_output, &driver).unwrap_or_else(|_| std::process::exit(2));
     let max_http_conns = max_http_connections(info.max_slots);
     let active_http_conns = Arc::new(AtomicUsize::new(0));
     let limits = responses::store().limits();
