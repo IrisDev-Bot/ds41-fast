@@ -689,6 +689,27 @@ void test_three_rank_prices() {
         const double was = static_cast<double>(old.floor_us(pos) - old.floor_us(0));
         assert(std::fabs(static_cast<double>(t.floor_us(pos) - t.floor_us(0)) - was * s.context) < 2.0);
     }
+    // What the length adds for one stream, in us at 8K, 16K, 32K, 64K and 128K. Two ranks are measured, the others keep the
+    // older estimate. The share of missing experts does not change it.
+    unsetenv("DS41_TP3_COST_SCALE");
+    unsetenv("DS41_TP2_COST_SCALE");
+    const int64_t adds[5][5] = {{}, {0, 37500, 72500, 127500, 232500}, {0, 0, 320, 320, 530},
+                                {0, 15000, 29000, 51000, 93000}, {0, 15000, 29000, 51000, 93000}};
+    for (int world = 1; world <= 4; ++world) {
+        for (const double p_cold : {0.0, 0.02, 0.10}) {
+            const bool offload = ds41::tp::uses_nvme_offload(world);
+            const auto cost = StaticSpecCostTable::from_env(offload ? tp3::offload_scale_from_env(world, true, p_cold) : tp3::from_env(world));
+            for (int i = 0; i < 5; ++i) {
+                assert(std::llabs(cost.floor_us(StaticSpecCostTable::kPositions[i]) - cost.floor_us(0) - adds[world][i]) <= 1);
+            }
+            assert(cost.floor_us(INT32_MAX) == cost.floor_us(131072));
+        }
+    }
+    // An own value is the whole price at that length, and the length never gets cheaper behind it.
+    setenv("DS41_C1_TREE_KV_FLOOR_32K_MS", "60", 1);
+    t = StaticSpecCostTable::from_env(tp3::offload_scale_from_env(2, true, 0.02));
+    assert(t.floor_us(32768) == 60000 && t.floor_us(131072) == 60000 && t.floor_us(16384) < 60000);
+    unsetenv("DS41_C1_TREE_KV_FLOOR_32K_MS");
     setenv("DS41_C1_TREE_FLOOR_MS", "31", 1);
     t = StaticSpecCostTable::from_env(s);
     assert(t.base_step_ms == 31.0 && t.per_row_ms == old.per_row_ms * s.more_rows);

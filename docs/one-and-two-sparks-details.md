@@ -210,6 +210,29 @@ The engine decides how many drafts to check from step times measured with one re
 
 With a temperature above 0 the step times alone gained nothing. Together with a better estimate of each draft (`DS41_SAMPLED_STREAM_PLAN=1`) prose got 2.0% faster on one Spark and 1.5% on two. The plan also corrects how often the second candidate of the draft model is right (`DS41_SAMPLED_SIBLING=1`), which made prose 2.4% faster on one Spark and 2.3% on two at temperature 0.7. At temperature 1 one Spark showed no clear difference, and two Sparks use the correction only below 0.95.
 
+### Draft length in a long conversation
+
+Two Sparks · on
+
+The planner of a single request also has a price for the length of the conversation. The older estimate said that a step gets much slower with it, so a further draft looked almost free and too many were checked. In fact the length costs next to nothing. Measured with v0.20.3 at 2,200&nbsp;MHz, 10,249 steps, compared at equal rows and equal missing experts:
+
+| Tokens so far | Extra time per step, older estimate | Measured |
+|---|---:|---:|
+| 12K | 11.25&nbsp;ms | -0.15&nbsp;ms |
+| 41K | 52.78&nbsp;ms | +0.32&nbsp;ms |
+| 128K | 139.50&nbsp;ms | +0.53&nbsp;ms |
+
+With the measured prices the planner checks fewer drafts, for prose at 128K 159 instead of 208 rows per 100 tokens. One request, own prompts, up to 448 tokens per answer, two starts each, the gain of both pairs:
+
+| Text | Temperature 1 | Temperature 0 |
+|---|---:|---:|
+| Prose at 128K | +2.7 and +3.7% | +1.4 and +2.5% |
+| Prose at 41K | +2.4 and +3.5% | +2.6 and +3.5% |
+| Thinking, 12K and more | +1.5 and +2.4% | not measured |
+| Code, 12K and more | +0.6 and +1.7% | 0.0 and +1.1% |
+
+All 440 answers were identical. Up to 8K nothing changes. The prices are constants from this measurement and hold for steps with one request. Other clocks were not measured; `DS41_C1_TREE_KV_FLOOR_16K_MS`, `_32K_MS`, `_64K_MS` and `_128K_MS` replace them, each with the whole time of a step without drafts at that length. They change the speed, never a token. One, three and four Sparks keep the older estimate until they are measured in the same way.
+
 ### Longer copies
 
 Two Sparks · `DS41_C1_PLD_MAX_K=8` · on
