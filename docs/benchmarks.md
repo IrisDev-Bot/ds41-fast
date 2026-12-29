@@ -99,9 +99,11 @@ How it works, and when a prefix is reused: [prefix caching](running.md#multi-tur
 
 ### Concurrent edits near the end of a cached prefix
 
-Run `python3 tools/bench_prefix_edits.py --port 8199` on a dedicated, freshly started loopback server with at least four slots and 60K context per stream. Compare two otherwise identical runs, first with `DS41_L20_CKPT=0` and then with [checkpoints](tuning.md#ds41_l20_ckpt) enabled on every rank. Set the same memory budget on each rank and record it alongside your results.
+Run `python3 tools/bench_prefix_edits.py --port 8199` on a dedicated, freshly started loopback server with at least four slots and 60K context per stream. Prefer eight slots so an early edit is less likely to evict a different seed. Compare two otherwise identical runs, first with `DS41_L20_CKPT=0` and then with [checkpoints](tuning.md#ds41_l20_ckpt) enabled on every rank. Set the same memory budget on each rank and record it alongside your results.
 
 Each group seeds four distinct synthetic prompts of roughly 54K tokens and issues two concurrent rounds of suffix edits. After three groups, a final edit revisits the first four prefixes. This exercises cache pressure without assuming any particular eviction order. The answer must contain the new number for every edit.
+
+Each phase includes `lanes` in order 0 to 3. Their suffixes have 0, 32, 200 and 375 repeated sentences. Lane 3 reaches beyond the 2,176-token checkpoint range and serves as a control. Compare its six edits separately from the other lanes. `zero_reuse` counts requests with no cached tokens. A warning means all 24 edits were cold. Even nonzero reuse alone does not establish a checkpoint hit.
 
 Compare first-text median and nearest-rank p95 for seeds, edits and revisits separately. Check the input and cached token counts and compare the output digest before interpreting a speedup. Repeat with matched warmup and alternate launch order. For four revisits the p95 is the maximum. The client rejects cached seeds, incorrect answers and unrelated token generation during a batch.
 

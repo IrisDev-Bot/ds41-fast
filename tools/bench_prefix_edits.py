@@ -6,9 +6,9 @@ import math
 import statistics
 import threading
 import argparse
-import http.client
 import json
-import time
+
+from bench_http import check, metrics, prepare, stream
 
 
 def options():
@@ -20,69 +20,6 @@ def options():
     if not 1 <= args.port <= 65535:
         parser.error("invalid port")
     return args
-
-
-def check(ok, message):
-    if not ok:
-        raise RuntimeError(message)
-
-
-def metrics(port):
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-    try:
-        conn.request("GET", "/metrics")
-        response = conn.getresponse()
-        check(response.status == 200, "cannot read engine counters")
-        values = {}
-        for line in response.read().decode().splitlines():
-            if line.startswith("ds41_") and "{" not in line:
-                name, value, *_ = line.split()
-                if value.isdecimal():
-                    values[name[5:]] = int(value)
-        check(values["active_slots"] == values["queue_depth"] == 0, "engine busy")
-        check(values["numerical_faults_total"] == 0, "numerical fault")
-        return values
-    finally:
-        conn.close()
-
-
-def stream(args, messages, limit):
-    body = dict(model=args.model, messages=messages, temperature=0, max_tokens=limit,
-                enable_thinking=False, reasoning_effort="none", stream=True,
-                stream_options={"include_usage": True},
-                chat_template_kwargs={"enable_thinking": False, "thinking": False})
-    payload = json.dumps(body)
-    conn = http.client.HTTPConnection("127.0.0.1", args.port, timeout=180)
-    marks, text, usage = [], [], {}
-    start = time.monotonic()
-    try:
-        conn.request("POST", "/v1/chat/completions", payload, {"Content-Type": "application/json"})
-        response = conn.getresponse()
-        check(response.status == 200, f"HTTP {response.status}")
-        for line in response:
-            if not line.startswith(b"data:"):
-                continue
-            data = line[5:].strip()
-            if data == b"[DONE]":
-                break
-            event = json.loads(data)
-            check("error" not in event, "stream error")
-            usage = event.get("usage") or usage
-            for choice in event.get("choices", []):
-                delta = choice.get("delta") or {}
-                check(not (delta.get("reasoning_content") or delta.get("reasoning")), "thinking on")
-                if delta.get("content"):
-                    marks.append(time.monotonic())
-                    text.append(delta["content"])
-                check(not delta.get("tool_calls"), "unexpected tool calls")
-        else:
-            raise RuntimeError("stream ended without [DONE]")
-    finally:
-        conn.close()
-    check(usage.get("completion_tokens") and marks, "incomplete stream")
-    return dict(start=start, end=time.monotonic(), marks=marks, text="".join(text),
-                tokens=usage["completion_tokens"],
-                prompt=usage["prompt_tokens"], cached=usage["prompt_tokens_details"]["cached_tokens"])
 
 
 def fixture(group, lane, turn):
@@ -104,8 +41,7 @@ def batch(args, group, turn):
 
     def one(pair):
         prompt, label = pair
-        gate.wait()
-        row = stream(args, [dict(role="user", content=prompt)], 24)
+        row = stream(args, prepare(args, prompt, 24), gate=gate)
         check(row["text"].strip().rstrip(".") == label, "wrong answer")
         check(50000 <= row["prompt"] <= 60000, "unexpected prompt length")
         check(0 <= row["cached"] <= row["prompt"], "invalid cache count")
@@ -125,6 +61,7 @@ def summarize(rows):
     times = sorted(r["marks"][0] - r["start"] for r in rows)
     return dict(n=len(times), median_s=round(statistics.median(times), 4),
                 p95_s=round(times[math.ceil(0.95 * len(times)) - 1], 4),
+                zero_reuse=sum(r["cached"] == 0 for r in rows),
                 cached_tokens=sum(r["cached"] for r in rows),
                 prompt_tokens=sum(r["prompt"] for r in rows))
 
@@ -138,7 +75,14 @@ def main(args):
             phases[("seed", "edit", "edit", "revisit")[turn]].extend(rows)
             for r in rows:
                 digest.update(hashlib.sha256(r["text"].encode()).digest())
-    return dict(digest=digest.hexdigest(), **{p: summarize(rows) for p, rows in phases.items()})
+    report = {phase: summarize(rows) for phase, rows in phases.items()}
+    for phase, rows in phases.items():
+        # pool.map preserves lane order in every four-request batch.
+        report[phase]["lanes"] = [summarize(rows[i::4]) for i in range(4)]
+    edits = report["edit"]
+    if edits["zero_reuse"] == edits["n"]:
+        report["warning"] = "No edits reused any tokens. This run measures cold prompts."
+    return dict(digest=digest.hexdigest(), **report)
 
 
 if __name__ == "__main__":

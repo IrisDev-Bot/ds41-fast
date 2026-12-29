@@ -30,8 +30,23 @@ class PrefixEdits(unittest.TestCase):
         with patch.object(bench, "batch", return_value=[sample(1)] * 4) as call:
             result = bench.main(ARGS)
         self.assertEqual([result[p]["n"] for p in ("seed", "edit", "revisit")], [12, 24, 4])
-        self.assertEqual(call.call_args.args[1:], (0, 3))
+        self.assertEqual([c.args[1:] for c in call.call_args_list],
+                         [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2),
+                          (2, 0), (2, 1), (2, 2), (0, 3)])
+        self.assertEqual(result["edit"]["zero_reuse"], 24)
+        self.assertIn("cold", result["warning"])
         self.assertNotIn("fixture", json.dumps(result))
+
+    def test_lane_control(self):
+        def batch(_, group, turn):
+            return [dict(sample(i + 1), cached=0 if turn == 0 or i == 3 else 50000) for i in range(4)]
+
+        with patch.object(bench, "batch", side_effect=batch):
+            result = bench.main(ARGS)
+        self.assertNotIn("warning", result)
+        self.assertEqual(result["edit"]["zero_reuse"], 6)
+        self.assertEqual([r["zero_reuse"] for r in result["edit"]["lanes"]], [0, 0, 0, 6])
+        self.assertEqual([r["median_s"] for r in result["edit"]["lanes"]], [1, 2, 3, 4])
 
     def test_slot_guard(self):
         with patch.object(bench, "metrics", return_value={"slots_total": 3}):
@@ -40,7 +55,9 @@ class PrefixEdits(unittest.TestCase):
 
     def test_mismatches(self):
         def check_batch(cached=0, label=True, total=4):
-            def fake(_, messages, limit):
+            def fake(_, payload, gate):
+                gate.wait()
+                messages = json.loads(payload)["messages"]
                 answer = messages[0]["content"].split("lot number is ")[1].split(".")[0]
                 return dict(sample(1), text=answer if label else "0", cached=cached)
             m = [dict(slots_total=4, emitted_tokens_total=0), dict(emitted_tokens_total=total)]
