@@ -2191,10 +2191,12 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 std::fprintf(stderr, "[ds41_engine] rank=%u/%u c1_opt_tree=1 (T=0 joint depth + sibling plan) greedy_long_drafts=%d\n",
                     cfg->rank, cfg->world_size, eng->c1_opt_tree_cfg.long_drafts ? 1 : 0);
             }
-            if (eng->c1_tree_cost_v2.enabled && eng->c1_tree_cost_v2.sampled_stream) {
+            if (eng->c1_tree_cost_v2.enabled && eng->c1_tree_cost_v2.sampled_stream &&
+                ds41::routing::eligible(eng->c1_routing_tree, eng->batch_invariant_exact, // as step_locked_tp4 decides for one chat
+                                        ds41::bverify::resolve_step_verify_mode(eng->spec_verify_policy, 1))) {
                 using Plan = ds41::c1::TreeCostV2Config;
                 char where[80] = "temperature above 0";
-                if (cfg->world_size == 4) {
+                if (tp_policy.plan_in_range) {
                     std::snprintf(where, sizeof where, "without thinking, temperature %.2f to %.2f", Plan::kFourPlanFrom, Plan::kFourPlanTo);
                 }
                 std::fprintf(stderr, "[ds41_engine] rank=%u/%u sampled_stream_plan=1 (one chat, %s, least depth 0) second_candidate=%d\n",

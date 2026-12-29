@@ -157,13 +157,13 @@ struct ActiveReq {
     ds41::c1::C1AdaptiveDepthState c1_adapt_state{};    // DS41_C1_ADAPT_DEPTH / DS41_C1_PLD (default 1) request-local state
     ds41::CensoredAcceptanceTracker accept_tracker{0.90f, 4.0f, 1.0f};
 
-    // Shared committed-token hook: feeds per-request SAM + PLD (or legacy copy_drafter when PLD is off).
-    // Must ONLY be called on real committed tokens (never rejected drafts, discarded forks, or quarantined output).
     // Between <think> (often the last token of the prompt) and </think>.
     int32_t think_mark = 0; // the last of the two that this request generated, 0 = none
     bool thinks() const {
         return (think_mark ? think_mark : prompt.empty() ? 0 : prompt.back()) == ds41::kThinkStartTokenId;
     }
+    // Shared committed-token hook: feeds per-request SAM + PLD (or legacy copy_drafter when PLD is off).
+    // Must ONLY be called on real committed tokens (never rejected drafts, discarded forks, or quarantined output).
     void on_committed_token(int32_t tok) {
         if (tok == ds41::kThinkStartTokenId || tok == ds41::kThinkEndTokenId) think_mark = tok;
         sam_prompt.flush(sam, prompt);

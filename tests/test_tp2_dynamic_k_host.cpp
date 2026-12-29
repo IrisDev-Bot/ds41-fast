@@ -694,6 +694,7 @@ void test_sampled_stream_plan() {
         }
         for (const float t : {0.1f, 0.7f, 0.95f, 1.0f, 1.5f}) CHECK(on.corrects_sibling(t) && !off.corrects_sibling(t));
         // Only at the temperatures known to gain, and not while the model thinks. One and two ranks: at all above 0.
+        for (int w = 1; w <= 4; ++w) CHECK(ds41::tp::tp_feature_policy(w).plan_in_range == (w == 4));
         const auto step = on.for_step(-1.0, 1, 1, false);
         for (const float t : {0.70f, 0.71f, 0.8f, 0.85f, 0.9f, 1.0f}) CHECK(step.plans_sampled(t, false) && !step.plans_sampled(t, true));
         for (const float t : {0.0f, 0.1f, 0.6f, 0.69f, 1.01f, 1.5f, NAN}) CHECK(!step.plans_sampled(t, false) && !step.plans_sampled(t, true));
@@ -840,7 +841,8 @@ void test_sampled_stream_plan() {
     CHECK(e12.find("if (!sampled_plan && engine->c1_c2t_calib_cfg.temp_eligible(") != std::string::npos);
     const std::string e01 = read_text_file("src/engine/01_request_state.cuh"); // every token of the answer passes here, also the first
     CHECK(e01.find("if (tok == ds41::kThinkStartTokenId || tok == ds41::kThinkEndTokenId) think_mark = tok;") != std::string::npos);
-    CHECK(read_text_file("src/engine/14_c_api.cuh").find("if (eng->c1_tree_cost_v2.enabled && eng->c1_tree_cost_v2.sampled_stream) {") != std::string::npos); // the start log says so
+    CHECK(read_text_file("src/engine/14_c_api.cuh").find("if (eng->c1_tree_cost_v2.enabled && eng->c1_tree_cost_v2.sampled_stream &&\n"
+        "                ds41::routing::eligible(eng->c1_routing_tree, eng->batch_invariant_exact,") != std::string::npos); // the start log says so
     // Next to other requests it plans at their prices from the first step on.
     CHECK(e12.find("if (step_tree_cost_v2.sampled_stream && !step_tree_cost_v2.stream_prices && renewal.steps == 0u &&") != std::string::npos);
     // DS41_GREEDY_LONG_DRAFTS asks for four drafts of the last step that held in a row, so a sibling does not count.
