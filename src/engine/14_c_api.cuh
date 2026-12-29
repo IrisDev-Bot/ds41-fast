@@ -2768,11 +2768,8 @@ static ds41_status_t ds41_engine_submit_internal(
             size_t avail_mib = 0u;
             if (read_proc_memavailable_mib(avail_mib)) {
                 const uint64_t floor_mib = ds41::resolve_min_free_ram_mib(engine->cfg.min_free_ram_mib);
-                // Budget GPU slab + 2x host staging + TCP sync buffer + 64 MiB headroom
-                size_t total_staging_bytes = vis_slab_bytes * 4u;
-                // The server itself will hold the rows that are not encoded yet. Each job checks what the encoder needs.
-                if (!have_data) total_staging_bytes += missing_vis_bytes(start);
-                size_t need_mib = (total_staging_bytes + 1048575u) / 1048576u + 64u;
+                // Each encoder job checks what the encoder needs.
+                size_t need_mib = ds41::vision_job::rows_need_mib(vis_slab_bytes, have_data ? 0u : missing_vis_bytes(start), engine->vision_async_enabled);
                 if (have_data && engine->vision_offload_lazy) {
                     bool needs_encode = false;
                     ds41::vision::VisionGrid1214 max_enc_grid{};

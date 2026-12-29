@@ -281,6 +281,11 @@ inline constexpr uint64_t kHeadroomMib = 64u; // as image admission in ds41_engi
 inline constexpr bool memory_fits(const MemoryView& m, size_t bytes) noexcept {
     return m.known && m.avail_mib >= m.floor_mib + kHeadroomMib + (bytes + 1048575u) / 1048576u;
 }
+// MiB above the floor that the images of a request need for their rows: the GPU slab, two copies on the host, the buffer for the
+// other ranks, and the headroom. `missing`: rows that are not encoded yet. With slices the server itself will hold them once more.
+inline constexpr size_t rows_need_mib(size_t rows, size_t missing, bool slices) noexcept {
+    return (rows * 4u + (slices ? missing : 0u) + 1048575u) / 1048576u + static_cast<size_t>(kHeadroomMib);
+}
 // May the buffers of the loaded encoder grow by `bytes` for a job that starts now? The headroom above is for the time
 // between the admission and this check, so only the floor counts here.
 inline constexpr bool growth_fits(const MemoryView& m, size_t bytes) noexcept {

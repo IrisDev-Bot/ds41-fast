@@ -292,6 +292,11 @@ void test_job_table() {
     const auto now = vj::Clock::now();
     const size_t mib = (vj::job_bytes(93u, 93u) + 1048575u) / 1048576u;
     assert(!vj::memory_fits({false, 1u << 20, 0u}, 1u)); // MemAvailable unknown = no memory
+    // Twelve full HD images. One of them is known, but its rows are gone: the engine asks for it and looks at the memory first, with all
+    // twelve missing. Without slices that look wants no more than the next one, which has all pixels.
+    constexpr size_t rows = 12u * 968u * 10240u;
+    static_assert(vj::rows_need_mib(rows, rows, false) == 518u && vj::rows_need_mib(rows, 0u, false) == 518u);
+    static_assert(vj::rows_need_mib(rows, rows, true) == 632u && vj::rows_need_mib(0u, 0u, true) == vj::kHeadroomMib);
     assert(vj::memory_fits({true, 8192u + 64u + mib, 8192u}, vj::job_bytes(93u, 93u)));
     assert(!vj::memory_fits({true, 8192u + 63u + mib, 8192u}, vj::job_bytes(93u, 93u)));
     // A loaded encoder that has to grow by 164 MiB for this picture, and one whose buffers are large enough.
@@ -1024,7 +1029,7 @@ void test_engine_order() {
     const char* put = "wait_with_prefix();";
     // Images are asked for after the checks of the rows, so that nothing is encoded for a request that is refused then.
     in_order(api, {"const auto admitted = [&]() -> ds41_status_t {", "if (have_data) return DS41_OK;", put, "return DS41_ERR_IMAGE_DATA;", "return admitted();",
-                   "outstanding vision slabs", "total_staging_bytes += missing_vis_bytes(start);", "engine->vision_refused_need_mib = floor_mib + need_mib;", put,
+                   "outstanding vision slabs", "rows_need_mib(vis_slab_bytes, have_data ? 0u : missing_vis_bytes(start), engine->vision_async_enabled);", "engine->vision_refused_need_mib = floor_mib + need_mib;", put,
                    "return DS41_ERR_OOM_FLOOR;", "return admitted();"});
     in_order(api, {"submit_images_make_room(", "engine->vision_waiting_prefixes.drop(params->request_id);", "std::exchange(engine->vision_refused_need_mib, 0u);",
                    "make_room_for_vision_locked(engine, need_mib, own_tokens);", "no_longer_waiting();", "ds41_status_t st = submit();", "round < 2;", "st = make_room(round == 0 ? 0u : prompt_len +", "st = submit();", "if (st != DS41_ERR_IMAGE_DATA) no_longer_waiting();"});
