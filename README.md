@@ -35,29 +35,22 @@ All of this is on by default. You can also [turn vision off](docs/vision.md#enab
 
 ## 📊 Performance
 
-**v0.20.4 → v0.21.0**, in tok/s, more is better. Default settings, vision on, CUDA 13.5.79 build, GPU clock capped at 2,200&nbsp;MHz. Three and four Sparks run in a cable ring. Some numbers come from an earlier build of v0.21.0 ([which](docs/benchmarks.md#against-v0204)).
+Default settings, vision on, CUDA 13.5.79 build, GPU clock capped at 2,200&nbsp;MHz. Speeds are in tok/s.
 
-[`speedbench`](https://github.com/knapcio/speedbench): one chat, and reading a new text
-
-| | Four Sparks | Three Sparks | Two Sparks | One Spark |
+| Test | TP=4 Switchless Ring | TP=3 Switchless Ring | TP=2 | TP=1 |
 | :--- | ---: | ---: | ---: | ---: |
-| **Average** | 111.3 → **111.5** | 86.6 → **86.7** | 56.7 → **56.8** | 21.7 → **22.2** |
-| Prose | 96.4 → **96.6** | 73.7 → **73.7** | 50.1 → **50.2** | 21.6 → **21.9** |
-| Code | 123.3 → **123.8** | 97.5 → **97.7** | 61.1 → **61.2** | 22.5 → **23.1** |
-| Structured | 125.9 → **126.1** | 96.5 → **96.4** | 63.0 → **63.1** | 23.9 → **24.4** |
-| Reading 32K tokens | 15,614 → **15,554** | 12,367 → **12,372** | 6,895 → **7,169** | – |
-| Reading 128K tokens | 16,132 → **16,256** | 12,968 → **12,999** | 7,533 → **7,861** | – |
+| One chat, average | 111.5 | 86.7 | 56.8 | 22.2 |
+| One chat, prose | 96.6 | 73.7 | 50.2 | 21.9 |
+| One chat, code | 123.8 | 97.7 | 61.2 | 23.1 |
+| One chat, structured | 126.1 | 96.4 | 63.1 | 24.4 |
+| 4 chats, all together | 174.0 | 134.0 | 90.8 | 30.0 |
+| 8 chats, all together | 230.0 | 177.9 | 120.2 | 33.1 |
+| Reading 32K tokens | 17,149 | 13,851 | 9,238 | 4,821† |
+| Reading 128K tokens | 18,441 | 14,782 | 9,896 | 5,312† |
 
-Measured the way [`sparkDash`](https://github.com/MiaAI-Lab/sparkDash) does it: several chats that write essays, all together, and reading a new text
+One chat is [`speedbench`](https://github.com/knapcio/speedbench) quick, 30 prompts of six kinds, with [`--effort high`](docs/benchmarks.md#speedbench-effort). The other rows are measured the way [`sparkDash`](https://github.com/MiaAI-Lab/sparkDash) does it, and reading is the length of the prompt divided by the time to the first token. †v0.20.0. Some numbers come from an earlier build of v0.21.0 ([which](docs/benchmarks.md#against-v0204)).
 
-| | Four Sparks | Three Sparks | Two Sparks | One Spark |
-| :--- | ---: | ---: | ---: | ---: |
-| 4 chats | 173.7 → **174.0** | 133.9 → **134.0** | 90.8 → **90.8** | 29.4 → **30.0** |
-| 8 chats | 229.7 → **230.0** | 177.9 → **177.9** | 120.0 → **120.2** | 32.4 → **33.1** |
-| Reading 32K tokens | 17,116 → **17,149** | 13,829 → **13,851** | 8,621 → **9,238** | 4,821† |
-| Reading 128K tokens | 18,485 → **18,441** | 14,774 → **14,782** | 9,184 → **9,896** | 5,312† |
-
-Reading is the length of the text divided by the time to the first token. The texts of the two programs differ, so compare only within a table. In reading, differences of up to 1% say nothing. †v0.20.0: with one Spark I timed the reading of v0.21.0 only with my own texts, and it did not clearly change. [More results and how they were measured](docs/benchmarks.md#against-v0204).
+[Old against new, and how it was measured](docs/benchmarks.md#against-v0204). TP=4 Switched has its numbers [on its page](docs/tp4.md#results).
 
 More: [benchmarks and methods](docs/benchmarks.md), and all results of each topology on its page.
 
