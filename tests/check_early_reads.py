@@ -5,9 +5,11 @@ Fails if a kernel that is launched before its predecessor has finished reads a b
 in front of its own wait. The compiler may move a __ldg over the wait, and also a plain read through a
 `const T* __restrict__` parameter. CUDA 13.0 and 13.5 have done that. Use prim::ld_awaited for such a read.
 
-It knows only the kernels and buffers listed in AWAITED. A pass says nothing about other kernels, about other
-buffers, about waits on a flag inside a kernel, or about a pointer that a kernel keeps in shared memory first
-(kv_win_cur in the split attention). A new overlapped kernel has to be added here by hand.
+It knows only the kernels and buffers listed in AWAITED. A pass says nothing about other kernels or other buffers.
+It cannot judge a wait by polling a counter or flag in memory, nor a pointer that a kernel keeps in shared memory
+first (kv_win_cur in the split attention). It trusts the "already waited" flag of the kernels in WAIT_ONCE. It does
+not know the launch order either: a listed buffer that an earlier kernel has long finished also counts.
+A new overlapped kernel has to be added here by hand.
 The buffers are named like the kernel's parameters; their offsets are computed from the headers.
 --all is for the whole library: every listed kernel has to be in it and has to read every listed buffer.
 """
@@ -93,9 +95,11 @@ AWAITED = {
 }
 # These wait at the first use, behind an "already waited" flag. The way around the wait is not followed.
 WAIT_ONCE = {
-    "z2b_mxfp8_decode_coop4_kernel", "z2b_mxfp8_decode_seq16_kernel",
+    "z2b_mxfp8_decode_seq16_kernel",
     "rt_moe_decode_w2_fast_p13c_kernel", "rt_moe_decode_w2_wormhole_p15o_kernel",
 }
+# Here only warp 0 waits in front of the reads, and only warp 0 reads. Both compare the same register.
+BY_WARP = {"z2b_mxfp8_decode_coop4_kernel"}
 
 FUNCTION = re.compile(r"Function :\s*(\S+)")
 LINE = re.compile(r"/\*([0-9a-f]{4,})\*/\s+(.*?)\s*;")
@@ -226,6 +230,15 @@ def address_arguments(code, effects, before, at, memo):
         user, register = todo.pop()
         if (user, register) not in memo:
             seen, stack, writers = set(before[user]), list(before[user]), []
+            guard, k = PREDICATE.match(code[user][1]), user
+            while guard and len(before[k]) == 1:  # a write under the same condition a few instructions earlier
+                k = before[k][0]
+                op, args = split(code[k][1])
+                if register in effects[k][0] and code[k][1].startswith(guard[0]):
+                    writers, stack = [k], []
+                    break
+                if op.startswith("BRA") or guard[0].strip("@! ") in args[:4]:
+                    break
             while stack:
                 k = stack.pop()
                 if register in effects[k][0]:
@@ -248,6 +261,66 @@ def address_arguments(code, effects, before, at, memo):
     return result
 
 
+COMPARE = re.compile(r"ISETP\.(NE|EQ|GE|GT|LT|LE)\.U32\.AND (P\d), PT, R(\d+)(?:\.reuse)?, (RZ|0x[0-9a-f]+), PT$")
+GUARD = re.compile(r"@(!?)(P\d) ")
+
+
+def threshold(text):
+    """(predicate, register, limit, True if the predicate says "register >= limit") of an unsigned comparison."""
+    m = COMPARE.match(text)
+    if not m or (m[1] in ("NE", "EQ") and m[4] != "RZ"):
+        return None
+    limit = (0 if m[4] == "RZ" else int(m[4], 16)) + (m[1] in ("NE", "EQ", "GT", "LE"))
+    return m[2], int(m[3]), limit, m[1] in ("NE", "GE", "GT")
+
+
+def before_wait_of(register, limit, tests, code, effects, after, waits):
+    """Instructions that can run before the wait in a thread, given that "register >= limit" has the same answer
+    each time until the register is written again."""
+    seen, reached = set(), set()
+    stack = [(0, None, frozenset())]  # instruction, is it above, (predicate, True if it says "above")
+    while stack:
+        state = stack.pop()
+        if state in seen:
+            continue
+        seen.add(state)
+        i, above, says = state
+        op, args = split(code[i][1])
+        guard = GUARD.match(code[i][1])
+        meaning = dict(says).get(guard[2]) if guard else None
+        # the answer for which the guarded instruction runs
+        runs_if = None if meaning is None else meaning != bool(guard[1])
+        runs = True if not guard else None if runs_if is None or above is None else runs_if == above
+        if runs is not False:
+            reached.add(i)
+        if i in waits and runs:
+            continue
+        if i in tests and tests[i][1:3] == (register, limit) and not guard:
+            says = frozenset({x for x in says if x[0] != tests[i][0]} | {(tests[i][0], tests[i][3])})
+        elif ("R", register) in effects[i][0] or (op.startswith("CS2R") and args[0] == f"R{register - 1}"):
+            above, says = None, frozenset()
+        elif not op.startswith("BRA"):
+            says = frozenset(x for x in says if x[0] not in args[:4])
+        for n, j in enumerate(after[i]):
+            value = above
+            if op.startswith("BRA") and runs_if is not None and len(after[i]) == 2:
+                taken = n == 0
+                if runs is not None and taken != runs:
+                    continue
+                value = runs_if == taken
+            stack.append((j, value, says))
+    return reached
+
+
+def before_wait_by_warp(code, effects, after, waits):
+    tests = {i: t for i, (_, text) in enumerate(code) if (t := threshold(text))}
+    asked = [t[1:3] for t in tests.values()]
+    # each answer holds on its own, so an instruction has to be in all of them
+    return sorted(set.intersection(set(range(len(code))), *(
+        before_wait_of(r, limit, tests, code, effects, after, waits)
+        for r, limit in set(asked) if asked.count((r, limit)) > 1)))
+
+
 def before_wait(code, after, before, wait_once):
     waits = {i for i, (_, text) in enumerate(code) if "ACQBULK" in text}
     only = {}
@@ -256,8 +329,14 @@ def before_wait(code, after, before, wait_once):
             first = w
             while len(before[first]) == 1 and len(after[before[first][0]]) == 1:
                 first = before[first][0]
+            # `if (!waited) { wait; waited = true; }`: the way around ends where the wait's own way goes on. Any other
+            # branch to a wait, such as "no rows: wait and leave", is no test of the flag, and both ways count.
+            on, i = set(), w
+            while len(after[i]) == 1 and after[i][0] not in on:
+                i = after[i][0]
+                on.add(i)
             for p in before[first]:
-                if len(after[p]) == 2:
+                if len(after[p]) == 2 and any(j in on for j in after[p] if j != first):
                     only[p] = [first]
     seen, stack = {0}, [0]
     while stack:
@@ -282,9 +361,11 @@ def main(argv):
         waits, early = before_wait(code, after, before, name in WAIT_ONCE)
         if not waits:
             continue
+        effects, memo = [effect(text) for _, text in code], {}
+        if name in BY_WARP:
+            early = before_wait_by_warp(code, effects, after, waits)
         kernels += 1
         found.add(name)
-        effects, memo = [effect(text) for _, text in code], {}
         early = set(early)
         for i, (_, text) in enumerate(code):
             if not LOAD.match(split(text)[0]) or (i not in early and not unread[name]):
