@@ -84,6 +84,7 @@ struct TpFeaturePolicy {
     bool long_core_l2pf   = false; // W in {2, 4}: 12 MB beside the attention core instead of 2 MB (DS41_ATTN_L2PF_MB)
     bool gap_l2pf_no_miss = false; // W = 1: DS41_GAP_L2PF behind the experts skips the layers with a missing expert
     bool roce_td_verbs    = false; // W = 2: thread-domain verbs without DS41_ROCE_TD_VERBS (ds41_roce_td_verbs.hpp)
+    bool plan_in_range    = false; // W = 4: DS41_SAMPLED_STREAM_PLAN only at some temperatures, without thinking (TreeCostV2Config)
     bool whole_mhc        = false; // W = 1: a prefill chunk has all rows on this rank for its mHC steps (DS41_PREFILL_MHC_W1)
     bool renamed_copies   = false; // W = 3: when no earlier text fits word for word, drafts from one with other names (SkeletonSamIndex)
     bool cancel_ends_now  = false; // W in {1, 2, 4}: a cancelled prompt ends in the step that saw it, not in the next one
@@ -116,6 +117,7 @@ constexpr TpFeaturePolicy tp_feature_policy(TpCapabilities c) noexcept {
     p.long_core_l2pf    = even;
     p.gap_l2pf_no_miss  = c.world_size == 1;
     p.roce_td_verbs     = two;
+    p.plan_in_range     = four;
     p.whole_mhc         = c.world_size == 1;
     p.renamed_copies    = c.world_size == 3; // costs more than it brings on the others, not measured on three
     p.cancel_ends_now   = eq_shares; // has not run on three ranks

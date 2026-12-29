@@ -59,6 +59,10 @@ Repairs, above all for long chats with pictures. Nothing in this version is mean
 
 **Upgrade:** stop all Sparks, replace the server **and** the library on all of them, renew `scripts/`, then start ([steps](docs/running.md#upgrading-to-v0204)). The packs and settings stay the same. Mixed versions refuse to start. On four Sparks the start now asks for 512&nbsp;MiB more free memory ([if it is refused](docs/running.md#upgrading-to-v0204)).
 
+**Added**
+
+- **Better plan for drafts on four Sparks (`DS41_SAMPLED_STREAM_PLAN=1`, off):** at temperatures from 0.70 to 1.0 and without thinking, one chat can plan its drafts with the better estimate that one and two Sparks already use. No speed measured yet. Same output.
+
 ## v0.20.3 — 2026-12-28
 
 All 30 answers matched those of v0.20.2 on one, two and four Sparks. Clients that send `reasoning_effort` in `chat_template_kwargs` can get other answers now (see Fixed). Unless a line says otherwise, speed is one chat over 30 prompts, with the GPU clock capped at 2,200&nbsp;MHz.
