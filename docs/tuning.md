@@ -40,6 +40,12 @@ These are the only settings normally configured per cluster. `DS41_HOSTS`, `DS41
 
 ---
 
+### Server usage totals
+
+Set `DS41_USAGE_LOG=1` to write one JSON line to stderr every 60 seconds from a separate thread on rank zero. These are cumulative totals for the whole server since startup, including the start script's test request. The fields are `prompt_tokens_total`, `emitted_tokens_total` and `prefix_reused_tokens_total`. Snapshots can differ slightly in time. Missing prefix statistics report zero. The emitted count currently excludes the optional next token returned by prompt logprobs with `max_tokens=1`.
+
+This switch leaves ordinary diagnostics and `/metrics` unchanged. It does not redact other output. Short runs or unavailable output sinks can produce no records.
+
 ## 2. Built-In Production Defaults (No Longer Needed in `cluster.conf`)
 
 **The shipped defaults are the production values.** Nothing here is left at a test or debug setting, and you do not need to enable anything to get the published performance. `test_default_flags_parity_host` checks the main ones when the variables are unset.
@@ -72,6 +78,7 @@ What a server does with none of these set (`0` also stands for unset, except whe
 | `DS41_PREFIX_XMODAL` | `1` | on | Reuse across text and image turns (with `--vision`) |
 | `DS41_PREFIX_CLASS_MIN_M` | `1025` | value | Smallest chunk that may continue a cached prefix |
 | `DS41_VISION_CACHE_MIB` | `256` | on | Image feature cache (with `--vision`) |
+| `DS41_USAGE_LOG` | `0` | opt-in | [Server usage totals](#server-usage-totals) once a minute |
 | `DS41_EARLY_PUBLISH` | `1` | on | First tokens leave before the rest of the step |
 | `DS41_FIRST_TOKEN_FIRST` | `1` | on | First tokens leave before the draft state learns the prompt |
 | `DS41_END_EARLY` | `1` | on | Finished streams are flushed first |

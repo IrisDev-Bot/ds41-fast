@@ -186,6 +186,7 @@ std::vector<Row> table() {
         {"DS41_PREFIX_CLASS_MIN_M", "1025", kValue, [] { return n(ds41::prefix_resume::class_min_override_from_env()); }},
         {"DS41_VISION_CACHE_MIB", "256", kOn, {}, "front/src/vision_cache.rs", "env_mib(\"DS41_VISION_CACHE_MIB\", 256)"},
         // Serving
+        {"DS41_USAGE_LOG", "0", kOptIn, {}, "front/src/usage.rs", R"(value == Some("1"))"},
         {"DS41_EARLY_PUBLISH", "1", kOn, [] { return b(ds41::early_publish::parse_env(std::getenv("DS41_EARLY_PUBLISH"))); }},
         {"DS41_FIRST_TOKEN_FIRST", "1", kOn, [] { return b(ds41::first_token::parse_env(std::getenv("DS41_FIRST_TOKEN_FIRST"))); }},
         {"DS41_END_EARLY", "1", kOn, [] { return b(ds41::parse_end_early_env()); }},

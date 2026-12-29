@@ -9216,6 +9216,8 @@ fn pre_think_ckpt_line(set: Option<&str>, tokenizer: &tokenizer1214::BpeTokenize
         .then(|| format!("{start} cannot speed up chats here: <think> and </think> are not {THINK_TOKEN_IDS:?} in this tokenizer"))
 }
 
+mod usage;
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let cli = match parse_cli_args(&args) {
@@ -9375,6 +9377,9 @@ fn main() {
     let listener = TcpListener::bind(&cli.bind_addr).expect("bind TCP listener");
     let _ = listener.set_nonblocking(true);
     let driver = Arc::new(EngineDriver::new_with_catalog(Arc::clone(&engine), model_catalog));
+    if usage::enabled(std::env::var("DS41_USAGE_LOG").ok().as_deref()) {
+        usage::start(&driver).expect("start usage reporter");
+    }
     let max_http_conns = max_http_connections(info.max_slots);
     let active_http_conns = Arc::new(AtomicUsize::new(0));
     let limits = responses::store().limits();
