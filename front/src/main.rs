@@ -218,7 +218,7 @@ fn resolve_openai_model(catalog: &ModelCatalog, root: &JsonVal) -> Result<Resolv
     catalog.resolve(req_model).map_err(|msg| {
         let body = format!(
             r#"{{"error":{{"message":"{}","type":"invalid_request_error","param":"model","code":"model_not_found"}}}}"#,
-            json_escape(&msg)
+            error_text(&msg)
         );
         http_json_error("404 Not Found", &body)
     })
@@ -234,7 +234,7 @@ fn resolve_anthropic_model(catalog: &ModelCatalog, root: &JsonVal) -> Result<Res
     catalog.resolve(req_model).map_err(|msg| {
         let body = format!(
             r#"{{"type":"error","error":{{"type":"not_found_error","message":"{}"}}}}"#,
-            json_escape(&msg)
+            error_text(&msg)
         );
         http_json_error("404 Not Found", &body)
     })
@@ -626,10 +626,10 @@ impl JsonVal {
         self.write_json("", &|n| n.to_string())
     }
 
-    /// Of each text only the first `most` bytes.
+    /// Of each text only the first `most` bytes. One that `error_text` has cut stays as it is.
     fn cut_texts(&mut self, most: usize) {
         match self {
-            JsonVal::Str(s) if s.len() > most => {
+            JsonVal::Str(s) if s.len() > most + "...".len() => {
                 s.truncate(dsml_parser::char_boundary_floor(s, most));
                 s.push_str("...");
             }
@@ -1498,10 +1498,23 @@ fn push_json_escaped(out: &mut String, s: &str) {
     }
 }
 
+/// Of an error text above this size, in bytes, the answer has only the beginning.
+const LONG_ERROR: usize = 8192;
+const ERROR_START: usize = 1024;
+
 fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 8);
     push_json_escaped(&mut out, s);
     out
+}
+
+/// A text for an error answer, escaped. It can repeat a part of the request, for example an unknown name. A long one is cut
+/// first, because its escapes can take six times as much memory.
+fn error_text(s: &str) -> String {
+    if s.len() <= LONG_ERROR {
+        return json_escape(s);
+    }
+    json_escape(&s[..dsml_parser::char_boundary_floor(s, ERROR_START)]) + "..."
 }
 
 fn json_bool_or(root: &JsonVal, key: &str, default: bool) -> bool {
@@ -1558,9 +1571,9 @@ fn json_seed_or(root: &JsonVal, default: u64) -> u64 {
 fn sampling_error(param: &str, message: &str, code: &str) -> String {
     let body = format!(
         r#"{{"error":{{"type":"invalid_request_error","param":"{}","code":"{}","message":"{}"}}}}"#,
-        json_escape(param),
+        error_text(param),
         json_escape(code),
-        json_escape(message),
+        error_text(message),
     );
     http_json_error("400 Bad Request", &body)
 }
@@ -1568,7 +1581,7 @@ fn sampling_error(param: &str, message: &str, code: &str) -> String {
 fn anthropic_invalid_error(message: &str) -> String {
     let body = format!(
         r#"{{"type":"error","error":{{"type":"invalid_request_error","message":"{}"}}}}"#,
-        json_escape(message)
+        error_text(message)
     );
     http_json_error("400 Bad Request", &body)
 }
@@ -1578,7 +1591,7 @@ fn image_error_anthropic(err: &str) -> String {
     if !vision::is_overload(err) {
         return anthropic_invalid_error(err);
     }
-    let msg = format!(r#"{{"type":"error","error":{{"type":"overloaded_error","message":"{}"}}}}"#, json_escape(err));
+    let msg = format!(r#"{{"type":"error","error":{{"type":"overloaded_error","message":"{}"}}}}"#, error_text(err));
     try_again("529 Overloaded", &msg)
 }
 
@@ -5567,12 +5580,20 @@ fn anthropic_thinking_config(root: &JsonVal) -> (bool, u32) {
     (true, 75)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The longest error that a test has caused, before `http_json_error` cuts it.
+    static LONGEST_ERROR: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn http_json_error(status: &str, body: &str) -> String {
-    // An error text can repeat a part of the request, for example an unknown role. Of a long one the beginning is enough.
-    let cut = (body.len() > 8192 && !status.starts_with('2')).then(|| {
+    #[cfg(test)]
+    LONGEST_ERROR.with(|longest| longest.set(longest.get().max(body.len())));
+    // The same as in `error_text`, for several texts that are long only together.
+    let cut = (body.len() > LONG_ERROR && !status.starts_with('2')).then(|| {
         let mut parser = JsonParser { left: usize::MAX, own: true, ..JsonParser::new(body) }; // the request may have used up its limits
         parser.parse_val(0).map_or(r#"{"error":"bad request"}"#.to_string(), |mut error| {
-            error.cut_texts(1024);
+            error.cut_texts(ERROR_START);
             error.to_json_string()
         })
     });
@@ -5714,7 +5735,7 @@ fn prepare_chat_with_vision_and_schema(
         }
     }
     let (mut msgs, images) = parse_chat_messages_until(root, vision_enabled, disconnected).map_err(|err| {
-        let msg = format!("{{\"error\":\"{}\"}}", json_escape(&err));
+        let msg = format!("{{\"error\":\"{}\"}}", error_text(&err));
         if vision::is_overload(&err) { try_again("503 Service Unavailable", &msg) } else { http_json_error("400 Bad Request", &msg) }
     })?;
     if let Some(schema) = &compiled_schema {
@@ -5743,7 +5764,7 @@ fn prepare_chat_with_vision_and_schema(
         params.reasoning_effort as u32,
     )
     .map_err(|err| {
-        let msg = format!("{{\"error\":\"{}\"}}", json_escape(&err));
+        let msg = format!("{{\"error\":\"{}\"}}", error_text(&err));
         http_json_error("400 Bad Request", &msg)
     })?;
     // A schema describes a whole answer, from its first token.
@@ -5911,7 +5932,7 @@ fn handle_parsed_chat<B: EngineBackend>(
                 ids
             }
             Err(err) => {
-                let msg = format!("{{\"error\":\"{}\"}}", json_escape(&err));
+                let msg = format!("{{\"error\":\"{}\"}}", error_text(&err));
                 return http_json_error("400 Bad Request", &msg);
             }
         }
@@ -6582,7 +6603,7 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
                 ids
             }
             Err(err) => {
-                let msg = format!("{{\"error\":\"{}\"}}", json_escape(&err));
+                let msg = format!("{{\"error\":\"{}\"}}", error_text(&err));
                 let resp = http_json_error("400 Bad Request", &msg);
                 let _ = tcp.write_all(resp.as_bytes());
                 return;
@@ -12289,6 +12310,38 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         assert!(limits::refused_client().is_none());
         drop(places);
         assert!(limits::refused_client().is_some());
+    }
+
+    #[test]
+    fn a_long_text_in_an_error_is_cut_before_it_is_escaped() {
+        assert_eq!(error_text(&"\u{1}".repeat(8192)).len(), 6 * 8192);
+        assert_eq!(error_text(&"\u{1}".repeat(8193)), "\\u0001".repeat(1024) + "...");
+        assert_eq!(error_text(&"\u{20AC}".repeat(3000)), "\u{20AC}".repeat(341) + "...");
+        let engine = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 4).unwrap());
+        let driver = EngineDriver::with_coalesce_us(engine, 0);
+        let (sent, long) = ("\\u0001".repeat(100_000), "\u{1}".repeat(100_000));
+        let ask = |path: &str, body: String| http_answer(&driver, path, &body, &|| false);
+        let dual = ModelCatalog::dual("a", "b");
+        let model = JsonVal::Obj(vec![("model".to_string(), JsonVal::Str(long.clone()))]);
+        let answers: [(&str, &dyn Fn() -> String); 9] = [
+            ("unknown name", &|| ask("/v1/responses", format!(r#"{{"input":"x","{sent}":1}}"#))),
+            ("unknown name inside", &|| ask("/v1/responses", format!(r#"{{"input":"x","stream_options":{{"{sent}":1}}}}"#))),
+            ("unknown item", &|| ask("/v1/responses", format!(r#"{{"input":[{{"type":"{sent}"}}]}}"#))),
+            ("chat role", &|| ask("/v1/chat/completions", format!(r#"{{"messages":[{{"role":"{sent}","content":"x"}}]}}"#))),
+            ("messages role", &|| ask("/v1/messages", format!(r#"{{"max_tokens":1,"messages":[{{"role":"{sent}","content":"x"}}]}}"#))),
+            ("chat model", &|| resolve_openai_model(&dual, &model).err().unwrap()),
+            ("messages model", &|| resolve_anthropic_model(&dual, &model).err().unwrap()),
+            ("chat setting", &|| sampling_error(&long, &long, "invalid_value")),
+            ("messages images", &|| image_error_anthropic(&long)),
+        ];
+        for (name, answer) in answers {
+            LONGEST_ERROR.with(|longest| longest.set(0));
+            let answer = answer();
+            let longest = LONGEST_ERROR.with(|longest| longest.get());
+            assert!(answer.starts_with("HTTP/1.1 40") && answer.contains(r"\u0001..."), "{name}: {answer:.300}");
+            assert!(longest < 20_000, "{name}: {longest} bytes");
+        }
+        driver.shutdown();
     }
 
     #[test]
