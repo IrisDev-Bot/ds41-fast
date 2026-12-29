@@ -7,6 +7,7 @@
 #include "ds41_tp2_expert_cache.hpp"
 #include "ds41_tp2_nvme_proxy.hpp"
 #include "ds41_tp2_one_w2.hpp"
+#include "ds41_tp_policy.hpp"
 #include "ds41_tp2_prefill_tma.hpp"
 #include "ds41_tp2_prefill_wave_lm.cuh"
 #include "ds41_tp2_split_moe.cuh"
@@ -474,7 +475,10 @@ void test_wiring() {
     const auto map = moe.find("tp2_launch_groups(M, d_num_active"), csr = moe.find("tp2_read_chunk_csr(d_num_active, chunk");
     CHECK(map != std::string::npos && csr != std::string::npos && map < csr && csr < moe.find("tp2_take_groups(layer_id, chunk)"));
     CHECK(moe.find("tp2_group_.on = false;") < map && has(moe, "(one_w2 && !tp2_group_.on)"));
-    CHECK(has(waves, "(tp2_group_ready_ ? 1ULL << 40 : 0ULL)"));
+    // A pass that can stop for a running answer keeps the plain order.
+    CHECK(has(moe, "const bool map = one_w2 && tp2_group_ready_ && prefill_slice_cuts_ == nullptr &&"));
+    for (int w = 1; w <= 4; ++w) CHECK(ds41::tp::tp_feature_policy(w).w2_row_table == ds41::w2_group::world_ok(w));
+    CHECK(has(waves, "(tp2_group_ready_ ? ds41::w2_group::agreement_tag() : 0ULL)"));
     CHECK(has(init, "DS41_PREFILL_W2_GROUP=1: ignored"));
 }
 
@@ -720,6 +724,9 @@ void test_w2_group_guard() {
     // Measured: the real layer with the most extra visits, and layers with an even spread.
     CHECK(wg::worth_it(12288 * 6, 195) && wg::worth_it(16384 * 6, 339) && !wg::worth_it(12288 * 6, 338));
     for (int extra = 1; extra <= 384; ++extra) CHECK(!wg::worth_it(12288 * 6, extra) || wg::worth_it(12288 * 6, extra - 1));
+    // From the first number of rows on that needs no counts, no count changes the answer, also at the largest chunk.
+    CHECK(!wg::always_worth_it(15900 * 6) && wg::always_worth_it(15901 * 6));
+    for (int rows = 15901; rows <= 18432; ++rows) for (const int extra : {0, 384}) CHECK(wg::worth_it(rows * 6, extra));
     int32_t bounds[3 * 384]{};
     const int32_t begin[] = {0, 200, 300}, mid[] = {129, 200, 428}, end[] = {200, 300, 429}; // 129 + 71, 0 + 100, 128 + 1
     for (int i = 0; i < 3; ++i) { bounds[i] = begin[i]; bounds[384 + i] = mid[i]; bounds[768 + i] = end[i]; }
