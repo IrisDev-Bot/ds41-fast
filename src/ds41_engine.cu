@@ -169,6 +169,7 @@ namespace ds41::runtime {
 extern thread_local bool (*prewarm_prefill_resources)(Ds41Tp4Runtime&, std::string*);
 }
 #define DS41_ENGINE_TU 1
+#include "ds41_phase_stats.hpp"
 #include "engine/01_request_state.cuh"
 namespace {
 #include "engine/02_comm_kernels.cuh"

@@ -225,6 +225,18 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
         engine->worker_vis_tcp = engine->cluster.last_worker_cmd_tcp();
     }
     if (engine->nvme_kv && ps != WorkerPollStatus::Timeout) engine->nvme_kv->writer.note_activity();
+    namespace phase = ds41::phase_stats;
+    auto kind = phase::Other;
+    if (ps == WorkerPollStatus::Timeout) kind = phase::Idle;
+    else if (ps == WorkerPollStatus::CmdDraftDspark) kind = phase::Draft;
+    else if (ps == WorkerPollStatus::CmdForward) {
+        const bool prefill = ds41::worker_is_prefill(prompt_total_len,
+            (fwd_flags & (2u | 4u | kFwdFlagLmHeadSliceTails)) != 0u);
+        kind = prefill ? phase::Prefill : phase::Forward;
+    } else if (ps == WorkerPollStatus::CmdPrefillResume) kind = phase::Prefill;
+    else if (ps == WorkerPollStatus::CmdVisionChunk || ps == WorkerPollStatus::CmdVisionEncode ||
+             ps == WorkerPollStatus::CmdVisionEncodeDp) kind = phase::Vision;
+    phase::Scope command_timer(engine->phase_stats, engine->cfg.rank, kind);
     switch (ps) {
         case WorkerPollStatus::Timeout:
             if (!flush_pending_async_checkpoint_locked(engine)) return DS41_ERR_INTERNAL;

@@ -735,6 +735,14 @@ Leave these unset in production. All are off by default except `DS41_DSPARK_K7_P
 | `DS41_CED_P42D_PERSIST_M32` | `0` | Persistent M32 CED W2 mode (empirically slower on GB10 cold prefill). |
 | `DS41_ENGRAM_DRAFT_PREFETCH_L14` | unset (auto) | Auto enables L14 draft prefetch for `C1` and disables for `C > 1`; leave unset unless testing. |
 
+### Aggregate rank timings
+
+Set `DS41_PHASE_STATS=1` on each process for a diagnostic run. The default is off. After at least 60 seconds of elapsed time, the next completed command emits cumulative count, total microseconds and peak microseconds per observed phase to stderr. A quiet engine need not emit a line. Poll timeouts do not count.
+
+Rank zero times the main step body. Worker ranks time draft, decode forward, prefill (including resumes), vision and other commands. These are host elapsed times including synchronization. Do not add the rank-zero duration to worker times or interpret a forward duration as GPU compute alone. Divide differences of total microseconds by differences of counts within one engine lifetime for an interval mean. Peak is cumulative.
+
+The counters contain no request fields. Other diagnostics can still write to stderr. On Unix the reporter skips output when the descriptor is already full or closed. This is a best-effort readiness check, and other writers can race it. Use a draining sink for stderr. Disable the flag before timing the normal serving configuration.
+
 ## 4. More about single settings
 
 The tables above link here. Each point goes on where the table stops.
