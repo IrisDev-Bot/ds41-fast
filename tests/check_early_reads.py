@@ -1,18 +1,25 @@
 #!/usr/bin/env python3
-"""cuobjdump -sass <binary> | python3 tests/check_early_reads.py [--all]
+"""cuobjdump -sass <binary> | python3 tests/check_early_reads.py [--all [13.5|13.0]]
 
 Fails if a kernel that is launched before its predecessor has finished reads a buffer of that predecessor
 in front of its own wait. The compiler may move a __ldg over the wait, and also a plain read through a
 `const T* __restrict__` parameter. CUDA 13.0 and 13.5 have done that. Use prim::ld_awaited for such a read.
 
-It knows only the kernels and buffers listed in AWAITED. A pass says nothing about other kernels or other buffers.
-It cannot judge a wait by polling a counter or flag in memory, nor a pointer that a kernel keeps in shared memory
-first (kv_win_cur in the split attention). It trusts the "already waited" flag of the kernels in WAIT_ONCE. It does
-not know the launch order either: a listed buffer that an earlier kernel has long finished also counts.
-A new overlapped kernel has to be added here by hand.
+A pass is no proof. It does not see:
+- buffers that are not listed in AWAITED or POLLED, and kernels without any wait for their predecessor;
+- a missing wait for cp.async inside a kernel. A cp.async that starts too early counts as a read;
+- whether a poll of a counter or flag in memory is right and stands in front of the read. Kernels in POLLED have to
+  read with inline asm, which the compiler does not move; that the poll comes first is not checked;
+- a read whose address it cannot follow: a pointer from shared memory (kv_win_cur in the split attention), from the
+  stack or from a table in memory. --all counts them;
+- whether the "already waited" flag of the kernels in WAIT_ONCE is right: any `if (x) wait;` counts as its test.
+It does not know the launch order: a listed buffer that an earlier kernel has long finished also counts.
+
 The buffers are named like the kernel's parameters; their offsets are computed from the headers.
---all is for the whole library: every listed kernel has to be in it and has to read every listed buffer.
+--all is for the whole library of one CUDA version. Then every listed kernel has to be in it and to read every listed
+buffer, a kernel with a wait has to be listed, and the numbers in LAST_RELEASE must not grow.
 """
+import functools
 import re
 import sys
 from pathlib import Path
@@ -21,12 +28,14 @@ ROOT = Path(__file__).resolve().parent.parent
 FIRST_ARG = 0x380
 SIZES = {"int": 4, "int32_t": 4, "uint32_t": 4, "unsigned": 4, "float": 4, "uint64_t": 8, "size_t": 8, "bool": 1}
 # Structs passed by value, aligned to 8: size and the pointer fields that AWAITED names as Struct.field.
-STRUCTS = {"Rows": (40, {"Rows.x_norms": 0}), "PackedBf16DeviceView": (56, {})}
+STRUCTS = {"Rows": (40, {"Rows.x_norms": 0}), "PackedBf16DeviceView": (56, {}),
+           "DsparkExpertWait": (112, {"Wait.d_state": 8})}
 
 ACT = ("A_fp8", "A_scale")
 EXPERT = ("x_fp8", "x_scale")
 ROUTE = ("expert_rows", "pair_rw", "expert_offs", "active_exp", "d_num_active")  # written by the router kernel
 W2 = ("act_fp8", "act_scale")
+RING = ("ctrl", "ds")  # the state of the ring, written by its previous kernel
 AWAITED = {
     "rt_linear_mxfp8_tc_decode_p12_kernel": ACT,
     "rt_fused_qkv_shard_mxfp8_p12_kernel": ACT,
@@ -92,7 +101,31 @@ AWAITED = {
     "rt_cert_int8_rescore_part_kernel": ("X", "surv_ids", "surv_masks", "n_surv"),
     "rt_cert_int8_rescore_final_kernel": ("part_score", "part_id"),
     "rt_lm_head_pack_arg_cands_kernel": ("scores", "ids"),
+    "dspark_moe_w2_compact_pdl_kernel": W2 + ("expert_offs", "active_exp", "d_num_active", "expert_rows", "pair_slot",
+                                              "sh_act_fp8", "sh_act_sc"),
+    "dspark_expert_wait_kernel": ("Wait.d_state", "active_exp", "num_active"),
+    "rt_capture_last_hidden_kernel": ("h4",),
+    "ds41_ring_unpack_bf16ag_fused_mhc_epilogue_kernel": RING + ("h4_in",),
+    "ds41_ring_unpack_bf16ag_fused_mhc_epilogue_mcta_kernel": RING + ("h4_in",),
+    "ds41_ring_wormhole_2wave_unpack_kernel": RING,
+    "ds41_ring_wormhole_2wave_wait_1warp_kernel": RING,
+    "ds41_ring_wormhole_begin_op_kernel": RING,
+    "ds41_ring_wormhole_unpack_reduce_kernel": RING,
+    "ds41_ring_wormhole_wait_waves_1warp_kernel": RING,
+    "qtail_submit_kernel": RING + ("tails",),
 }
+# These poll a counter for each expert and wait only at their end. The reads of these buffers have to be inline asm,
+# everywhere in the kernel. In the machine code that is .STRONG or .NA: a __ldg or a plain read has neither.
+POLLED = {"rt_moe_decode_w2_lpt_redasync_kernel": W2}
+# Kernels with a wait and nothing to check, and why.
+NOT_CHECKED = {
+    # Three Sparks. Reads the ring state in front of its wait on purpose: qtail_submit has finished by then, because
+    # the wq_b kernel in between releases this one only after its own wait. The wait at the end is for that wq_b.
+    "qtail_place_kernel",
+}
+# (copies of listed kernels without a wait, early loads whose address leads to no parameter) of the last release.
+# Copies without a wait are built on purpose. More of them can mean that a copy has lost its wait: look, then correct.
+LAST_RELEASE = {"13.5": (761, 1787), "13.0": (761, 1813)}  # v0.20.4
 # These wait at the first use, behind an "already waited" flag. The way around the wait is not followed.
 WAIT_ONCE = {
     "z2b_mxfp8_decode_seq16_kernel",
@@ -109,6 +142,12 @@ ARGUMENT = re.compile(r"c\[0x0\]\[(0x[0-9a-f]+)\]")
 LOAD = re.compile(r"(LDG|LD|LDGSTS)(\.|$)")
 NO_RESULT = ("ST", "BRA", "BRX", "JMP", "EXIT", "BAR", "MEMBAR", "LDGSTS", "CALL", "RET", "NOP", "BSSY", "BSYNC",
              "BREAK", "WARPSYNC", "ACQBULK", "PREEXIT", "KILL", "BPT", "YIELD", "CCTL", "PLOP", "UPLOP")
+
+
+@functools.lru_cache(None)
+def table_of_offsets():
+    sources = [p.read_text(errors="replace") for d in ("include", "src") for p in sorted((ROOT / d).rglob("*.cu*"))]
+    return {k: offsets(k, names, sources) for k, names in {**AWAITED, **POLLED}.items()}
 
 
 def offsets(kernel, names, sources):
@@ -142,28 +181,33 @@ def offsets(kernel, names, sources):
     sys.exit(f"FAIL {kernel}: no definition in the headers, correct AWAITED")
 
 
+@functools.lru_cache(None)
 def kernel_name(symbol):
     # A mangled name is its length and the name. In "N_129rt_..." the length is 29, the 1 belongs to the namespace.
     for m in re.finditer(r"\d+", symbol):
         for first in range(m.start(), m.end()):
             name = symbol[m.end():m.end() + int(symbol[first:m.end()])]
-            if name in AWAITED:
+            if name in AWAITED or name in POLLED or name in NOT_CHECKED:
                 return name
     return None
 
 
-def functions(lines):
-    name, code = None, []
+def functions(lines, strangers=None):
+    """The listed kernels in the listing. Symbols of others that wait go to strangers."""
+    name, code, symbol = None, [], None
     for line in lines:
         head = FUNCTION.search(line)
         if head:
             if name:
                 yield name, code
-            name, code = head[1] if kernel_name(head[1]) else None, []
+            symbol = head[1]
+            name, code = symbol if kernel_name(symbol) else None, []
         elif name:
             m = LINE.search(line)
             if m:
                 code.append((int(m[1], 16), m[2]))
+        elif strangers is not None and "ACQBULK" in line:
+            strangers.add(symbol)
     if name:
         yield name, code
 
@@ -217,6 +261,56 @@ def effect(text):
         tuple(int(x, 16) for x in ARGUMENT.findall(rest))
 
 
+@functools.lru_cache(None)
+def conditions(text):
+    """(condition of the instruction, condition of its jump, target, the predicates it may write) or None."""
+    guard = re.match(r"@(!?U?P\d) ", text)
+    op, args = split(text)
+    jump = args[0] if op.startswith("BRA") and args and re.fullmatch(r"!?U?P\d", args[0]) else None
+    target = int(args[-1], 16) if op.startswith("BRA") and args and args[-1].startswith("0x") else None
+    changed = "all" if "R2P" in op or "R2UP" in op else frozenset(a for a in args[:4] if re.fullmatch(r"U?P\d", a))
+    return guard and guard[1], jump, target, changed
+
+
+def opposite(condition):
+    return condition[1:] if condition[0] == "!" else "!" + condition
+
+
+def writers(code, effects, before, user, register):
+    """The writes that can have made the value of the register that the user reads.
+
+    known holds the conditions that are true on the way back: those of the user and of the jumps on it, until the
+    predicate is written. A write under a known condition has happened, one under its opposite has not, and one under
+    any other condition may have.
+    """
+    guard = conditions(code[user][1])[0]
+    found, seen, stack = set(), {}, [(user, frozenset([guard] if guard else []))]
+    while stack:
+        at, known = stack.pop()
+        for k in before[at]:
+            guard, jump, target, changed = conditions(code[k][1])
+            now = known
+            if target is not None and (guard or jump) and not (at == k + 1 and target == code[at][0]):
+                here = [c for c in (guard, jump) if c]
+                if at != k + 1:
+                    now = known.union(here)
+                elif len(here) == 1:
+                    now = known | {opposite(here[0])}
+                if any(opposite(c) in now for c in now):
+                    continue  # nobody goes this way
+            elif changed:  # before the test below: the instruction's own condition is the one from before
+                now = frozenset() if changed == "all" else frozenset(c for c in now if c.lstrip("!") not in changed)
+            if register in effects[k][0] and (not guard or opposite(guard) not in now):
+                found.add(k)
+                if not guard or guard in now:
+                    continue
+            if any(old <= now for old in seen.get(k, ())):
+                continue
+            seen.setdefault(k, []).append(now)
+            stack.append((k, now))
+    return found
+
+
 def address_arguments(code, effects, before, at, memo):
     """The kernel arguments that the address of the load can be computed from."""
     text = code[at][1]
@@ -229,27 +323,7 @@ def address_arguments(code, effects, before, at, memo):
     while todo:
         user, register = todo.pop()
         if (user, register) not in memo:
-            seen, stack, writers = set(before[user]), list(before[user]), []
-            guard, k = PREDICATE.match(code[user][1]), user
-            while guard and len(before[k]) == 1:  # a write under the same condition a few instructions earlier
-                k = before[k][0]
-                op, args = split(code[k][1])
-                if register in effects[k][0] and code[k][1].startswith(guard[0]):
-                    writers, stack = [k], []
-                    break
-                if op.startswith("BRA") or guard[0].strip("@! ") in args[:4]:
-                    break
-            while stack:
-                k = stack.pop()
-                if register in effects[k][0]:
-                    writers.append(k)
-                    if not code[k][1].startswith("@"):
-                        continue
-                for p in before[k]:
-                    if p not in seen:
-                        seen.add(p)
-                        stack.append(p)
-            memo[user, register] = writers
+            memo[user, register] = writers(code, effects, before, user, register)
         for k in memo[user, register]:
             written, read, arguments = effects[k]
             wide = len(written) > 1 and split(code[k][1])[0].startswith(("LDC", "ULDC"))
@@ -350,16 +424,30 @@ def before_wait(code, after, before, wait_once):
     return waits, sorted(seen)
 
 
+def grown(cuda, without, unfollowed):
+    """What to say if a number is larger than in the last release (without a version: larger than for both)."""
+    old = LAST_RELEASE.get(cuda) or tuple(map(max, *LAST_RELEASE.values()))
+    return [f"FAIL {now} {what}, {before} in the last release: look for the new ones, then correct LAST_RELEASE"
+            for now, before, what in ((without, old[0], "copies of listed kernels have no wait"),
+                                      (unfollowed, old[1], "early loads have an address that leads to no parameter"))
+            if now > before]
+
+
 def main(argv):
-    sources = [p.read_text(errors="replace") for d in ("include", "src") for p in sorted((ROOT / d).rglob("*.cu*"))]
-    table = {k: offsets(k, names, sources) for k, names in AWAITED.items()}
+    whole, cuda = argv[:1] == ["--all"], argv[1] if len(argv) == 2 else None
+    if argv and (not whole or len(argv) > 2 or (cuda and cuda not in LAST_RELEASE)):
+        sys.exit("usage: check_early_reads.py [--all [" + "|".join(LAST_RELEASE) + "]]")
+    table = table_of_offsets()
     unread = {k: set(at) for k, at in table.items()}
-    kernels, bad, found = 0, 0, set()
-    for symbol, code in functions(sys.stdin):
+    kernels, without, unfollowed, bad, found, strangers = 0, 0, 0, 0, set(), set()
+    for symbol, code in functions(sys.stdin, strangers):
         name = kernel_name(symbol)
+        if name in NOT_CHECKED:
+            continue
         after, before = flow(code)
         waits, early = before_wait(code, after, before, name in WAIT_ONCE)
         if not waits:
+            without += 1
             continue
         effects, memo = [effect(text) for _, text in code], {}
         if name in BY_WARP:
@@ -368,28 +456,37 @@ def main(argv):
         found.add(name)
         early = set(early)
         for i, (_, text) in enumerate(code):
-            if not LOAD.match(split(text)[0]) or (i not in early and not unread[name]):
+            op = split(text)[0]
+            if not LOAD.match(op) or (i not in early and not unread[name]):
                 continue
-            hit = address_arguments(code, effects, before, i, memo) & table[name].keys()
+            arguments = address_arguments(code, effects, before, i, memo)
+            hit = arguments & table[name].keys()
             unread[name] -= hit
             if i not in early:
                 continue
-            if hit:
+            unfollowed += not arguments
+            if hit and not (name in POLLED and {"STRONG", "NA"} & set(op.split("."))):
                 bad += 1
-                print(f"FAIL {symbol}: {', '.join(table[name][x] for x in sorted(hit))} read before the wait: "
-                      f"/*{code[i][0]:04x}*/ {code[i][1]}")
-    print(f"{kernels} overlapped copies of {len(found)} listed kernels ({len(AWAITED)} in the list), {bad} early reads")
-    missing = sorted(AWAITED.keys() - found)
+                print(f"FAIL {symbol}: {', '.join(table[name][x] for x in sorted(hit))} read "
+                      f"{'without inline asm' if name in POLLED else 'before the wait'}: /*{code[i][0]:04x}*/ {code[i][1]}")
+    print(f"{kernels} overlapped copies of {len(found)} listed kernels ({len(table)} in the list), {bad} early reads")
+    print(f"{without} copies of listed kernels without a wait, {unfollowed} early loads whose address leads to no parameter")
+    missing = sorted(table.keys() - found)
     if missing:
         print("not in this binary, or without a wait: " + ", ".join(missing))
-    if not kernels or (missing and "--all" in argv):
+    if not kernels or (missing and whole):
         print("FAIL listed kernels are missing, correct AWAITED")
         bad += 1
-    # A listed buffer that no copy of the kernel reads means a wrong offset: the check would be blind to it.
-    for name in sorted(found):
-        if unread[name] and "--all" in argv:
-            print(f"FAIL {name}: no read of {', '.join(table[name][x] for x in sorted(unread[name]))} found")
+    if whole:
+        for symbol in sorted(strangers):
+            print(f"FAIL {symbol} waits for its predecessor and is not in the list: add it to AWAITED")
+        # A listed buffer that no copy of the kernel reads means a wrong offset: the check would be blind to it.
+        blind = [f"FAIL {k}: no read of {', '.join(table[k][x] for x in sorted(unread[k]))} found"
+                 for k in sorted(found) if unread[k]]
+        for line in blind + grown(cuda, without, unfollowed):
+            print(line)
             bad += 1
+        bad += len(strangers)
     if bad:
         return 1
     print("PASS SASS: no listed buffer is read before the wait (other kernels and buffers are not checked)")

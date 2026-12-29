@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """tests/check_early_reads.py on real machine code: the two kernels that read before their wait must fail, and the
-same kernels after the repair must pass. early_reads.sass holds only the instructions that decide this. Hand-written listings test the kernels that wait
-only once or only in some threads."""
+same kernels after the repair must pass. early_reads.sass holds only the instructions that decide this. Hand-written
+listings test the kernels that wait only once, only in some threads or not at all, and writes under a condition."""
 import contextlib
 import io
 import re
@@ -88,4 +88,54 @@ for other in ("ISETP.NE.U32.AND P5, PT, R51, RZ, PT", "ISETP.GT.U32.AND P5, PT, 
     assert run(by_warp(other, "@P5"))[0] == 0, other
     assert run(by_warp(other, "@P5", READ))[0] == 1, "warp 0 reads before its wait"
     assert run(by_warp(other, "@!P5"))[0] == 1, "the other warps read before their wait"
-print("PASS early reads: both old kernels fail, both repaired kernels pass, reads in the body are found")
+    # The other warps are known only as long as R51 is the same.
+    changed = by_warp(other, "@P5")
+    at = next(i for i, x in enumerate(changed) if x.endswith("NOP ;") and i > 5)
+    changed[at] = changed[at].replace("NOP", "MOV R51, R9")
+    assert run(changed)[0] == 1, "R51 has changed, so the other warps may read before their wait"
+
+# An address that is written under conditions. The write in front of the read counts, unless it cannot have happened.
+P12 = "_ZN4ds4112decode_fused36rt_linear_mxfp8_tc_decode_p12_kernelILb1EEEvPKhS3_"
+OTHER, BUFFER_AT = "MOV R2, c[0x0][0x3f0]", "MOV R2, c[0x0][0x380]"  # an unlisted parameter and A_fp8
+
+
+def early(*code):
+    rc, out = run(listing(P12, code, ["ACQBULK", "EXIT"]))
+    assert rc == ("FAIL" in out), out
+    return rc == 1
+
+
+LOAD = "LDG.E.CONSTANT R4, desc[UR4][R2.64]"
+assert early(f"@P0 {OTHER}", f"@P1 {BUFFER_AT}", f"@P0 {LOAD}"), "the nearer write under another condition is skipped"
+assert not early(f"@P0 {OTHER}", f"@!P0 {BUFFER_AT}", f"@P0 {LOAD}")
+assert not early(BUFFER_AT, f"@P0 {OTHER}", f"@P0 {LOAD}")
+assert early(BUFFER_AT, f"@P0 {OTHER}", LOAD)
+for changes in ("ISETP.NE.AND P0, PT, R9, RZ, PT", "R2P PR, R9, 0x7f"):
+    assert early(BUFFER_AT, f"@P0 {OTHER}", changes, f"@P0 {LOAD}"), "P0 is another condition now"
+    assert early(OTHER, f"@!P0 {BUFFER_AT}", changes, f"@P0 {LOAD}"), "P0 is another condition now"
+assert early(BUFFER_AT, "@P0 LEA R2, P0, R8, R9, 0x2", f"@P0 {LOAD}"), "the write has changed its own condition"
+# Behind a jump its condition is known.
+assert not early(BUFFER_AT, f"@!P5 {OTHER}", "@!P5 BRA go", "EXIT", f"go: {LOAD}")
+assert early(BUFFER_AT, f"@P5 {OTHER}", "@!P5 BRA go", "EXIT", f"go: {LOAD}")
+assert not early(BUFFER_AT, f"@!UP0 {OTHER}", "BRA.U UP0, out", LOAD, "out: NOP")
+assert early(BUFFER_AT, f"@UP0 {OTHER}", "BRA.U UP0, out", LOAD, "out: NOP")
+
+# A kernel that polls: its reads have to be inline asm, wherever they are.
+POLL = "_ZN4ds4114decode_moe_lpt36rt_moe_decode_w2_lpt_redasync_kernelILi1EEEvPKhS3_"
+for load, rc in ((LOAD, 1), ("LDG.E.128 R4, desc[UR4][R2.64]", 1), ("LDG.E.128.STRONG.GPU R4, desc[UR4][R2.64]", 0),
+                 ("LDG.E.NA.128 R4, desc[UR4][R2.64]", 0)):
+    assert run(listing(POLL, [BUFFER_AT, load, "ACQBULK", "EXIT"]))[0] == rc, load
+
+# What the check cannot judge is at least counted.
+lost = listing(P12, [BUFFER_AT, LOAD, "EXIT"])
+lead_nowhere = listing(P12, ["LDG.E.CONSTANT R4, desc[UR4][R6.64]", "ACQBULK", "EXIT"])
+rc, out = run(lost + lead_nowhere)
+assert rc == 0 and "1 copies of listed kernels without a wait, 1 early loads whose address" in out, out
+for cuda, (without, unfollowed) in check.LAST_RELEASE.items():
+    assert without and unfollowed
+    assert not check.grown(cuda, without, unfollowed)
+    assert len(check.grown(cuda, without + 1, unfollowed)) == len(check.grown(cuda, without, unfollowed + 1)) == 1
+rc, out = run(listing("_Z14unknown_kernelPKf", [BUFFER_AT, "ACQBULK", "EXIT"]), "--all")
+assert rc == 1 and "_Z14unknown_kernelPKf waits for its predecessor and is not in the list" in out, out
+print("PASS early reads: both old kernels fail, both repaired kernels pass, reads in the body are found, "
+      "conditions are followed, what cannot be judged is counted")
