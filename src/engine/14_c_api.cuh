@@ -4717,6 +4717,7 @@ ds41_status_t ds41_engine_prompt_logprobs_ex(
                 return DS41_ERR_NUMERICAL_FAULT;
             }
             if (out_next_token_id) *out_next_token_id = last_tok;
+            if (out_next_token_id) ++engine->metrics.emitted_tokens_total;
             if (out_next_logprob) *out_next_logprob = last_lp;
             return DS41_OK;
         } catch (const std::bad_alloc&) {

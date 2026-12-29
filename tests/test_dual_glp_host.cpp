@@ -491,6 +491,24 @@ static void test_mock_engine_dual_glp_end_to_end() {
         // Prompt logprobs baseline
         REQUIRE(ds41_engine_prompt_logprobs_ex(
             eng, prompt, 12, nullptr, stock_ref_lp.data(), nullptr, nullptr, nullptr, nullptr) == DS41_OK);
+        ds41_metrics_t counts{};
+        REQUIRE(ds41_engine_metrics(eng, &counts) == DS41_OK);
+        REQUIRE(counts.emitted_tokens_total == stock_ref_tokens.size());
+        int32_t next = -1;
+        float lp = 0.0f;
+        auto cancel = [](void*) { return 1; };
+        REQUIRE(ds41_engine_prompt_logprobs_ex(
+            eng, prompt, 12, nullptr, stock_ref_lp.data(), &next, &lp, cancel, nullptr) == DS41_ERR_CANCELLED);
+        REQUIRE(ds41_engine_metrics(eng, &counts) == DS41_OK);
+        REQUIRE(counts.emitted_tokens_total == stock_ref_tokens.size());
+        REQUIRE(ds41_engine_prompt_logprobs_ex(
+            eng, prompt, 12, nullptr, stock_ref_lp.data(), &next, &lp, nullptr, nullptr) == DS41_OK);
+        REQUIRE(ds41_engine_metrics(eng, &counts) == DS41_OK);
+        REQUIRE(counts.emitted_tokens_total == stock_ref_tokens.size() + 1);
+        REQUIRE(ds41_engine_prompt_logprobs_ex(
+            eng, prompt, 12, nullptr, stock_ref_lp.data(), nullptr, &lp, nullptr, nullptr) == DS41_OK);
+        REQUIRE(ds41_engine_metrics(eng, &counts) == DS41_OK);
+        REQUIRE(counts.emitted_tokens_total == stock_ref_tokens.size() + 1);
         ds41_engine_destroy(eng);
     }
 
