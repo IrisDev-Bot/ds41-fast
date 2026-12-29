@@ -8,19 +8,17 @@ Version **v0.21.0** · [Changelog](CHANGELOG.md) · [Quick start](#-quick-start)
 
 ## 🧭 Pick your topology
 
-| Topology | You need | SparkIndex 2.3\* | One chat, average | One chat, prose | Reading 128K tokens |
-| :--- | :--- | ---: | ---: | ---: | ---: |
-| **[TP=4 Switched](docs/tp4.md)** (default) | 4 Sparks, 200G RoCE switch | **95.3** | 103.1&nbsp;tok/s | 89.7&nbsp;tok/s | 18,143&nbsp;tok/s |
-| **[TP=4 Switchless Ring](docs/switchless-ring.md)** | 4 Sparks, 4 cables, own build | **95.5** | 111.5&nbsp;tok/s | 96.6&nbsp;tok/s | 18,441&nbsp;tok/s |
-| **[TP=3 Switchless Ring](docs/tp3.md)** | 3 Sparks, 3 cables | **85.2** | 86.7&nbsp;tok/s | 73.7&nbsp;tok/s | 14,782&nbsp;tok/s |
-| **[TP=2](docs/tp2.md)** | 2 Sparks, 1 cable | **74.6** | 56.8&nbsp;tok/s | 50.2&nbsp;tok/s | 9,896&nbsp;tok/s |
-| **[TP=1](docs/tp1.md)** | 1 Spark | **62.3** | 22.2&nbsp;tok/s | 21.9&nbsp;tok/s | 5,312&nbsp;tok/s |
+| Topology | You need | One chat, average | One chat, prose | Reading 128K tokens |
+| :--- | :--- | ---: | ---: | ---: |
+| **[TP=4 Switched](docs/tp4.md)** (default) | 4 Sparks, 200G RoCE switch | 103.1&nbsp;tok/s | 89.7&nbsp;tok/s | 18,143&nbsp;tok/s |
+| **[TP=4 Switchless Ring](docs/switchless-ring.md)** | 4 Sparks, 4 cables, own build | 111.5&nbsp;tok/s | 96.6&nbsp;tok/s | 18,441&nbsp;tok/s |
+| **[TP=3 Switchless Ring](docs/tp3.md)** | 3 Sparks, 3 cables | 86.7&nbsp;tok/s | 73.7&nbsp;tok/s | 14,782&nbsp;tok/s |
+| **[TP=2](docs/tp2.md)** | 2 Sparks, 1 cable | 56.8&nbsp;tok/s | 50.2&nbsp;tok/s | 9,896&nbsp;tok/s |
+| **[TP=1](docs/tp1.md)** | 1 Spark | 22.2&nbsp;tok/s | 21.9&nbsp;tok/s | 5,312&nbsp;tok/s |
 
 TP is the number of Sparks that share the model. A pack of the weights only works for the number of Sparks it was made for.
 
 The speeds of TP=4 Switched are those of v0.15.0 (one chat: v0.14.0), the reading of TP=1 that of v0.20.0. All other speeds are [new](#-performance).
-
-\*Score of [SparkModelBench](https://github.com/enntity/sparkmodelbench). It moves when faster entries join the board. [Versions and dates](docs/benchmarks.md#sparkindex)
 
 ## ✨ What you get
 
