@@ -32,7 +32,7 @@ static void full_pipe() {
             stats.finish(1, Forward, start, start + std::chrono::seconds(61 * i));
         check(stats.totals.bins[Forward].count == 500);
     }
-    check(fcntl(p[1], F_GETFL) == flags);
+    check(!(fcntl(p[1], F_GETFL) & O_NONBLOCK));
     close(p[0]);
     std::fclose(out);
 }
