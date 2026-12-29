@@ -88,6 +88,7 @@ What a server does with none of these set (`0` also stands for unset, except whe
 | `DS41_PREFIX_XMODAL` | `1` | on | Reuse across text and image turns (with `--vision`) |
 | `DS41_PREFIX_CLASS_MIN_M` | `1025` | value | Smallest chunk that may continue a cached prefix |
 | `DS41_VISION_CACHE_MIB` | `256` | on | Image feature cache (with `--vision`) |
+| `DS41_LOG_MODE` | `unset` | value | Leave unset to preserve existing diagnostics and trace settings. See [Server logging modes](#server-logging-modes). |
 | `DS41_EARLY_PUBLISH` | `1` | on | First tokens leave before the rest of the step |
 | `DS41_FIRST_TOKEN_FIRST` | `1` | on | First tokens leave before the draft state learns the prompt |
 | `DS41_END_EARLY` | `1` | on | Finished streams are flushed first |

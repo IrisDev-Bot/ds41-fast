@@ -183,6 +183,7 @@ std::vector<Row> table() {
         {"DS41_PREFIX_CLASS_MIN_M", "1025", kValue, [] { return n(ds41::prefix_resume::class_min_override_from_env()); }},
         {"DS41_VISION_CACHE_MIB", "256", kOn, {}, "front/src/vision_cache.rs", "env_mib(\"DS41_VISION_CACHE_MIB\", 256)"},
         // Serving
+        {"DS41_LOG_MODE", "unset", kValue, {}, "front/src/log_mode.rs", "None => Ok(Mode::Inherit),"},
         {"DS41_EARLY_PUBLISH", "1", kOn, [] { return b(ds41::early_publish::parse_env(std::getenv("DS41_EARLY_PUBLISH"))); }},
         {"DS41_FIRST_TOKEN_FIRST", "1", kOn, [] { return b(ds41::first_token::parse_env(std::getenv("DS41_FIRST_TOKEN_FIRST"))); }},
         {"DS41_END_EARLY", "1", kOn, [] { return b(ds41::parse_end_early_env()); }},
@@ -727,7 +728,7 @@ void check_unlisted_test_switches(const std::vector<Row>& rows) {
     const std::set<std::string> not_switches = {
         "DS41_SPEC_VERIFY_MODE", "DS41_PROFILED_BUDGET", "DS41_PROFILED_BUDGET_MAX_C",
         "DS41_PROFILED_BUDGET_MAX_M", "DS41_PROFILED_BUDGET_TABLE", "DS41_C1_PIPE_ALLOW_DYNK",
-        "DS41_BENCH_TOKENIZER"};
+        "DS41_BENCH_TOKENIZER", "DS41_MODE_TEST_CHILD"};
     std::set<std::string> listed;
     for (const auto& r : rows) listed.insert(r.name);
     const std::regex var("\"(DS41_[A-Z0-9_]+)\"");
