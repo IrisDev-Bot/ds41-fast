@@ -8,6 +8,7 @@
 //   5. An expert whose own copy is still open keeps its slot
 //   6. Prompts read into positions of the same ring. Between prompts these get other memory, and never while a prompt has them
 //   7. Lent slots (DS41_TP2_WS_LOAN) come and go, and what they held goes to slots that the GPU may write
+//   8. Copies that nobody ever reports stop the server at the next miss, and it says so
 // ============================================================================
 
 #define DS41_TP4_RUNTIME_HOST_TP2_ONLY 1
@@ -16,11 +17,13 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <deque>
 #include <memory>
 #include <random>
 #include <set>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -28,6 +31,9 @@ namespace {
 using namespace tp2_sim;
 
 constexpr uint32_t kFirst = SimPool::kLayer, kLayers = 3u, kWritable = 2u;
+// How long the drive thread waits for the copies of the last request. They are made by a CPU thread here: on a machine that
+// swaps they once took longer than 2 s.
+constexpr uint32_t kCopiesWithinMs = 30000u;
 
 enum class Refuses { None, Misses, Prompts }; // the ring that does not take the memory of the slots
 
@@ -137,6 +143,9 @@ struct Rank {
     uint32_t                           gen    = 0u;
     int                                forget = -1; // this many copies of resident experts from now, one does not happen
     bool                               forgot = false;
+    bool                               unreported = false; // the copies of the next request end, but nobody says so
+    bool                               may_stop = false;   // the test expects a stop, no need to print why (nor with `forgot`)
+    uint32_t                           copies_within_ms;
     uint32_t                           into_cells = 0u; // copies
     std::vector<Tp2PromotionRecord>    parked;
     std::vector<Tp2PromotionRecord>    moved;     // of the last request: the experts that were copied while the drive read
@@ -221,8 +230,8 @@ struct Rank {
         return in(pool.writable) || in(pool.scrap);
     }
     explicit Rank(uint32_t writable, uint32_t ring = 4u, uint32_t loan = 0u, uint64_t behind_bytes = 0u, uint32_t overflow = 0u, Refuses refuses = Refuses::None,
-                  bool retain = false, bool whole = false)
-        : keep(retain), pool(true, options(writable, ring, overflow, refuses)) {
+                  bool retain = false, bool whole = false, uint32_t within_ms = kCopiesWithinMs)
+        : keep(retain), pool(true, options(writable, ring, overflow, refuses)), copies_within_ms(within_ms) {
         if (writable > 0u) {
             open_rings(refuses); // before the first experts are read, as the engine does
             CHECK(pool.cells.may_swap() == (refuses == Refuses::None));
@@ -267,7 +276,7 @@ struct Rank {
         db.reset();
         Tp2NvmeProxyConfig cfg{};
         cfg.pin_cpu            = -1;
-        cfg.promo_wait_ms      = 2000u;
+        cfg.promo_wait_ms      = copies_within_ms;
         cfg.lookahead_max      = 6u;
         cfg.history_max        = 0u;
         cfg.keep_guesses       = keep;
@@ -356,7 +365,23 @@ struct Rank {
         if (behind.joinable()) behind.join();
     }
 
-    // One request as the GPU makes it. False = the server has stopped. Nothing it read until then was wrong.
+    // Of the waits of the drive thread only the one for the copies has a limit of its own, all others belong to the reads.
+    const char* why() const {
+        if (pool.engine.is_faulted()) return "a read failed";
+        return proxy.fault_code() == NvmeFaultCode::Timeout ? "it waited too long for the copies of the last request"
+                                                            : "it refused, no wait ran out";
+    }
+    bool stopped(const char* where) {
+        if (may_stop || forgot) return false;
+        char numbers[1024];
+        proxy.fault_report(0u, /*inspect=*/true, numbers, sizeof(numbers));
+        std::fprintf(stderr, "the server stopped %s: %s (%s, limit for copies %u ms). %s\n", where, why(),
+                     fault_code_name(proxy.fault_code()), copies_within_ms, numbers);
+        return false;
+    }
+
+    // One request as the GPU makes it. False = the server has stopped, and unless that was expected it has printed why. Nothing it
+    // read until then was wrong.
     // `late_us` >= 0: it still computes and copies when this returns. `flags`: more of them.
     bool serve(uint32_t layer, const std::vector<uint16_t>& eids, bool early, int late_us = -1, uint32_t flags = 0u) {
         uint64_t seq  = 0u;
@@ -365,7 +390,7 @@ struct Rank {
         if (!proxy.submit_layer_ring_slot(layer, eids.data(), eids.size(), ++gen,
                                           DOORBELL_FLAG_ROLE_MAJOR_SPLIT | flags | (early ? DOORBELL_FLAG_EARLY_PROMOTE : 0u), &seq, &cold)) {
             catch_up();
-            return false;
+            return stopped("before the request");
         }
         const auto reads = [&](uint64_t n) {
             std::set<const uint8_t*> unique;
@@ -401,7 +426,7 @@ struct Rank {
         }
         while (db.load_done_seq_acquire() < seq) std::this_thread::yield();
         catch_up(); // a request with a miss is served only behind the copies of the last one, another one may be earlier
-        if (db.load_fault_acquire() != kTp2FaultNone) return false;
+        if (db.load_fault_acquire() != kTp2FaultNone) return stopped("in the request");
         reads(bytes);
         if (cold == 0u) return true;
         std::vector<std::pair<uint16_t, const uint8_t*>> in_use; // the kernels keep the pointers they have
@@ -428,7 +453,7 @@ struct Rank {
                 lk.lock();
                 owners.gpu.clear();
             }
-            proxy.release_layer_staging(layer, seq);
+            if (!std::exchange(unreported, false)) proxy.release_layer_staging(layer, seq);
         };
         if (late_us < 0) finish();
         else behind = std::thread(std::move(finish));
@@ -867,7 +892,7 @@ void test_lost_copy(uint32_t rounds, bool audit, bool ahead) {
         }
         lost += on.forgot ? 1u : 0u;
         stopped += ok ? 0u : 1u;
-        CHECK(ok || on.forgot);
+        CHECK(ok || (on.forgot && on.proxy.fault_code() != NvmeFaultCode::Timeout)); // the checks have found it, not a long wait
         for (uint32_t l = 0u; l < kLayers; ++l) on.check_layer(kFirst + l, false);
         on.stop();
         hits += on.proxy.stats().probation_hits;
@@ -875,6 +900,25 @@ void test_lost_copy(uint32_t rounds, bool audit, bool ahead) {
     CHECK(lost > 0u && stopped > 0u && (!audit || stopped == lost) && (!ahead || hits > 0u));
     std::printf("  a lost copy%s: %u of %u servers stopped, no wrong byte\n",
                 audit ? ", check at rest" : ahead ? ", with read-ahead" : "", stopped, lost);
+}
+
+// The long limit of the other tests hides nothing: a request whose copies are never reported stops the server at the next miss.
+void test_unreported_copies() {
+    Rank on(kWritable, 4u, 0u, 0u, 0u, Refuses::None, false, false, 200u);
+    for (uint16_t e = 20u; e < 28u; ++e) CHECK(on.serve(kFirst, {e}, true));
+    on.unreported = true;
+    CHECK(on.serve(kFirst, {100u}, true) && !on.unreported);
+    CHECK(on.serve(kFirst, {100u}, true)); // no miss: it needs nothing of the copies
+    const std::set<uint16_t> before = on.residents(kFirst);
+    const uint64_t           reads = on.written;
+    on.may_stop = true;
+    CHECK(!on.serve(kFirst, {200u}, true));
+    CHECK(on.proxy.fault_code() == NvmeFaultCode::Timeout && !on.pool.engine.is_faulted());
+    CHECK(std::strcmp(on.why(), "it waited too long for the copies of the last request") == 0);
+    CHECK(on.written == reads && on.residents(kFirst) == before && !on.table->load_hot_ptr_acquire(kFirst, 200u));
+    on.check_layer(kFirst, true);
+    on.stop();
+    std::printf("  copies that nobody reports: the server stopped at the next miss, nothing was read or moved\n");
 }
 
 // The same with a block that was read ahead: its position gets the cell of the expert whose copy is lost, and then the
@@ -911,6 +955,7 @@ void test_failed_read(uint32_t rounds, bool first_part) {
         Traffic t(2000u + r, 12u);
         for (uint32_t k = 0u; k < 12u; ++k) CHECK(on.serve(kFirst + k % kLayers, t.next(), true));
         on.proxy.wait_idle();
+        on.may_stop = true;
         std::atomic<uint32_t> left{static_cast<uint32_t>(1u + t.rng() % 30u)}; // commands of that part until one fails
         on.pool.file.on_read = [&](uint64_t off, uint32_t) {
             if (off == 0u || left == 0u || ((off - on.pool.file.data_offset) % on.bytes < on.w13) != first_part) return;
@@ -953,6 +998,7 @@ void test_takes_over_a_read(bool fails, bool keep = false) {
         return there();
     };
     on.hold               = true;
+    on.may_stop           = fails;
     on.pool.file.fail     = fails;
     const uint32_t guess  = 100u;
     const uint64_t before = on.written;
@@ -1221,6 +1267,7 @@ void test_decode_inside_a_prompt(int when, uint32_t flags, uint32_t own = 0u, Re
     begin();
     const uint8_t* const at = when > 0 ? prompts.stream.slot_ref(static_cast<int>(kFirst), 100u) : nullptr;
     const uint64_t before   = on.written;
+    on.may_stop = true;
     CHECK(!on.serve(kFirst, {60u}, true, -1, flags));
     CHECK(on.written == before && !on.table->load_cold_staging_ptr_acquire(kFirst, 60u));
     CHECK(on.db.load_fault_acquire() != kTp2FaultNone); // the server stops, and nothing has changed hands
@@ -1509,6 +1556,7 @@ int main(int argc, char** argv) {
     test_lost_copy(12u * scale, false, true);
     test_lost_copy(8u * scale, true, false);
     test_guess_after_lost_copy();
+    test_unreported_copies();
     test_failed_read(12u * scale, true);
     test_failed_read(12u * scale, false);
     test_takes_over_a_read(false);
