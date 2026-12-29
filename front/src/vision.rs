@@ -1175,6 +1175,24 @@ fn is_webp_magic(raw: &[u8]) -> bool {
     raw.len() >= 12 && &raw[..4] == b"RIFF" && &raw[8..12] == b"WEBP"
 }
 
+/// Colour channels that the frame header of a JPEG names. Only for the message about a picture that the decoder refused.
+fn jpeg_channels(raw: &[u8]) -> Option<u8> {
+    let mut i = 2;
+    while raw.starts_with(&[0xFF, 0xD8]) && *raw.get(i)? == 0xFF {
+        match *raw.get(i + 1)? {
+            0xFF => i += 1, // a fill byte
+            m @ 0xC0..=0xCF if !matches!(m, 0xC4 | 0xC8 | 0xCC) => return raw.get(i + 9).copied(),
+            0x01 | 0xD0..=0xDA => return None, // the pixels begin, or a marker that has no place here
+            _ => i += 2 + jpeg_segment_len(raw, i)?,
+        }
+    }
+    None
+}
+
+fn jpeg_segment_len(raw: &[u8], i: usize) -> Option<usize> {
+    Some(usize::from(u16::from_be_bytes([*raw.get(i + 2)?, *raw.get(i + 3)?])))
+}
+
 /// Width and height of PNG/JPEG/WebP bytes, within the limits. Only the header is read.
 fn image_size(raw: &[u8]) -> Result<(u32, u32), String> {
     if raw.is_empty() {
@@ -1197,6 +1215,9 @@ fn image_size(raw: &[u8]) -> Result<(u32, u32), String> {
         }
     };
     if info_ok == 0 || w <= 0 || h <= 0 {
+        if jpeg_channels(raw) == Some(4) {
+            return Err("JPEG with four colour channels (CMYK) is not supported, save the picture as RGB".to_string());
+        }
         return Err(if webp { "failed to parse WebP header" } else { "failed to parse PNG/JPEG header" }.to_string());
     }
     let wu = w as u32;
@@ -1960,6 +1981,29 @@ mod tests {
             s2 = (s2 + s1) % 65521;
         }
         (s2 << 16) | s1
+    }
+
+    #[test]
+    fn cmyk_jpeg_is_named_in_the_error() {
+        // The start of a JPEG as Pillow writes it in CMYK (320x200): Adobe segment, one quantization table, frame header.
+        let mut jpg = vec![0xFF, 0xD8, 0xFF, 0xEE, 0, 14];
+        jpg.extend_from_slice(b"Adobe\0d\0\0\0\0\0"); // transform 0: CMYK
+        jpg.extend_from_slice(&[0xFF, 0xDB, 0, 67, 0]);
+        jpg.extend_from_slice(&[1; 64]);
+        let frame = jpg.len();
+        jpg.extend_from_slice(&[0xFF, 0xFF, 0xC0, 0, 20, 8, 0, 200, 1, 64, 4]);
+        jpg.extend_from_slice(&[b'C', 0x11, 0, b'M', 0x11, 0, b'Y', 0x11, 0, b'K', 0x11, 0]);
+        assert_eq!(jpeg_channels(&jpg), Some(4));
+        assert!(decode_image_rgb(&jpg).unwrap_err().contains("CMYK"));
+        for cut in 0..jpg.len() {
+            assert!(!matches!(jpeg_channels(&jpg[..cut]), Some(n) if n != 4), "cut at {cut}");
+            assert!(decode_image_rgb(&jpg[..cut]).is_err());
+        }
+        jpg.truncate(frame); // without a frame header the old message stays
+        assert_eq!(jpeg_channels(&jpg), None);
+        assert_eq!(decode_image_rgb(&jpg).unwrap_err(), "failed to parse PNG/JPEG header");
+        assert_eq!(jpeg_channels(&[0xFF, 0xD8, 0xFF, 0xE0, 0, 0]), None); // a length of 0 cannot keep the loop in place
+        assert_eq!(jpeg_channels(b"\x89PNG\r\n\x1a\n"), None);
     }
 
     #[test]
