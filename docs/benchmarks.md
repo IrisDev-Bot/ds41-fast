@@ -29,10 +29,10 @@ To run them yourself, see [Qualify and measure](running.md#qualify-and-measure).
 
 Measured on 2026-12-29. Default settings, CUDA 13.5.79 build, vision on, GLP off, GPU clock capped at 2,200&nbsp;MHz, the same Sparks and the same questions for both versions.
 
-- **Writing, several chats and our own texts:** four starts each time, old, new, new, old. All answers at the same place were equal in all four. "No clear change" means that the two pairs disagree.
-- **`speedbench`, one chat:** version 0.3.0 quick, `--effort high`, 30 questions, geometric mean.
-- **Several chats as in `sparkDash`:** essays with thinking, temperature 1, 400 tokens per answer, time of the first token included.
-- **Reading with `sparkDash` and `speedbench longctx`:** one start of each version, so differences of up to 1% say nothing. The rate is the length of the prompt divided by the full time to the first token. The two programs use different texts.
+- **Writing, several chats and our own texts:** four starts count each time, old, new, new, old. The answers were equal in all four. "No clear change" means that the two pairs disagree.
+- **`speedbench`, one chat:** version 0.3.0 quick, `--effort high`, temperature 0, 30 questions, geometric mean.
+- **Several chats as in `sparkDash`:** essays with thinking, temperature 1, 400 tokens per answer, time of the first token included. Five rounds per start on four Sparks, three on two, two on one.
+- **Reading as in `sparkDash`, and with `speedbench longctx`:** one start of each version, so differences of up to 1% say nothing. The rate is the length of the prompt divided by the full time to the first token. For `sparkDash` it is the median of the single rates, for `speedbench` the median length divided by the median time. The two use different texts.
 
 ### Four Sparks in a cable ring
 
@@ -64,7 +64,7 @@ Several chats as in `sparkDash`, all together, tok/s:
 | 4 | 173.7 | **174.0** | +0.2% |
 | 8 | 229.7 | **230.0** | +0.1% |
 
-`sparkDash`, reading a new text, tok/s:
+Reading a new text as in `sparkDash`, tok/s:
 
 | Tokens | v0.20.4 | new | Difference |
 | :--- | ---: | ---: | ---: |
@@ -73,7 +73,7 @@ Several chats as in `sparkDash`, all together, tok/s:
 | 64K | 18,170 | **18,095** | −0.4% |
 | 128K | 18,485 | **18,441** | −0.2% |
 
-Our own texts, seconds to the first token, less is better. The new prompts are manual pages, the next turns are source code behind 16K tokens:
+Our own texts, median seconds to the first token, less is better. The new prompts are manual pages, the next turns are source code behind 16K tokens:
 
 | Prompt | v0.20.4 | new | Difference |
 | :--- | ---: | ---: | ---: |
@@ -84,11 +84,15 @@ Our own texts, seconds to the first token, less is better. The new prompts are m
 | Next turn, 100 tokens | 0.155 | **0.155** | no clear change |
 | Next turn, 300 tokens | 0.271 | **0.271** | no clear change |
 
-One chat that writes a list or a source file from its history once more with small changes: 277.6 → **278.6**&nbsp;tok/s (+0.4%).
+One chat that writes a list and a source file from its history once more with small changes, behind 40K tokens, at temperature 0 and without thinking: 277.6 → **278.6**&nbsp;tok/s (+0.4%). Most of such a text is copied, so it is much faster than new text.
 
-The libraries measured here are those of the release. Its server was repaired afterwards: a request with pictures that can never fit gets the right error message. Nothing else in it changed.
+The libraries measured here are those of the release. Its server was repaired afterwards: a request with pictures that can never fit gets the right error message.
 
-The control addresses (`DS41_PEERS`) were those of the Wi-Fi in both versions. The [cables](switchless-ring.md#wired-200g-control-plane-ds41_peers) are the better choice.
+In the runs for reading, our manual pages were read once more, with one start of each version: 1.7% slower with the new version at 32K tokens, 0.8% at 128K. The four starts in the table above show no clear change there.
+
+The four starts replace an earlier series, in which the memory of the Sparks had not been prepared equally. Nothing of it is mixed in.
+
+The control addresses (`DS41_PEERS`) were those of the Wi-Fi in both versions. We recommend [those of the cables](switchless-ring.md#wired-200g-control-plane-ds41_peers).
 
 ### Three Sparks in a cable ring
 
@@ -123,7 +127,7 @@ Several chats as in `sparkDash`, all together, tok/s:
 | 4 | 90.8 | **90.8** | no clear change |
 | 8 | 120.0 | **120.2** | +0.1% |
 
-`sparkDash`, reading a new text, tok/s:
+Reading a new text as in `sparkDash`, tok/s:
 
 | Tokens | v0.20.4 | new | Difference |
 | :--- | ---: | ---: | ---: |
@@ -131,7 +135,7 @@ Several chats as in `sparkDash`, all together, tok/s:
 | 32K | 8,621 | **9,238** | +7.2% |
 | 128K | 9,184 | **9,896** | +7.8% |
 
-Our own texts, seconds to the first token, less is better. The new prompts are manual pages, the next turns are source code behind 16K tokens:
+Our own texts, median seconds to the first token, less is better. The new prompts are manual pages, the next turns are source code behind 16K tokens:
 
 | Prompt | v0.20.4 | new | Difference |
 | :--- | ---: | ---: | ---: |
@@ -142,11 +146,11 @@ Our own texts, seconds to the first token, less is better. The new prompts are m
 | Next turn, 100 tokens | 0.462 | **0.464** | no clear change |
 | Next turn, 300 tokens | 0.915 | **0.918** | +0.3% |
 
-One chat that writes a list or a source file from its history once more with small changes: 134.5 → **134.6**&nbsp;tok/s (no clear change).
+One chat that writes a list and a source file from its history once more with small changes, behind 40K tokens, at temperature 0 and without thinking: 134.5 → **134.6**&nbsp;tok/s (no clear change). Most of such a text is copied, so it is much faster than new text.
 
-Measured with an earlier build of this version, except for the two tables on reading with `sparkDash` and `speedbench`, which ran with the libraries of the release. On two Sparks both builds make the same choices.
+Measured with an earlier build of this version, except for the two tables on reading as in `sparkDash` and with `speedbench`, which ran with the libraries of the release. On two Sparks the engine makes the same choices in both builds.
 
-The memory was sorted in all four starts that count. Two more starts of the new version were stopped before the first question and repeated, because the engine gave up sorting after 8&nbsp;s. The release waits up to 15&nbsp;s, which helps in most of these cases, but not in all.
+The memory was sorted in all four starts that count. Two more starts of the new version were stopped before the first question and repeated: getting the free memory took longer than the limit of 8&nbsp;s, so the engine did not sort it. The third try counted. The release waits up to 15&nbsp;s, which helps in most of these cases, but not in all.
 
 ### One Spark
 
@@ -171,7 +175,7 @@ Several chats as in `sparkDash`, all together, tok/s:
 
 [No results yet: reading with both programs on one Spark](#open-one-spark-prompt-reading)
 
-Our own texts, seconds to the first token, less is better. The new prompts are manual pages, the next turns are source code behind 16K tokens:
+Our own texts, median seconds to the first token, less is better. The new prompts are manual pages, the next turns are source code behind 16K tokens:
 
 | Prompt | v0.20.4 | new | Difference |
 | :--- | ---: | ---: | ---: |
@@ -182,9 +186,9 @@ Our own texts, seconds to the first token, less is better. The new prompts are m
 | Next turn, 100 tokens | 2.295 | **2.302** | no clear change |
 | Next turn, 300 tokens | 4.510 | **4.477** | −0.7% |
 
-Measured with an earlier build of this version. The release differs from it on one Spark in three points: it takes requests of up to 32&nbsp;MiB instead of 128, waits up to 15&nbsp;s instead of 8 for the free memory, and encodes pictures inside the request again. None of them plays a part in these questions.
+Measured with an earlier build of this version. The release differs from it on one Spark in three points: it takes requests of up to 32&nbsp;MiB instead of 128, waits up to 15&nbsp;s instead of 8 for the free memory, and encodes pictures inside the request again. None of them changes a choice of the engine in these questions.
 
-In the last of the four starts, one of v0.20.4, 0.6% fewer experts were in RAM, so the new version may look slightly too good in one of the two pairs. Two starts of the same version differed by up to 0.5% with one chat, 0.9% with 4 and 8 chats, 1.2% in reading long prompts and 1.5% in follow-ups. So only the gains in writing are clear.
+In the last of the four starts, one of v0.20.4, 0.6% fewer experts were in RAM, so the new version may look slightly too good in one of the two pairs. Two starts of the same version differed by up to 0.5% with one chat, 0.9% with 4 and 8 chats, 1.2% in reading new prompts of 32K and 128K tokens, and 1.5% in the next turn of 300 tokens. So only the gains in writing are clear.
 
 ## SparkIndex
 

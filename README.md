@@ -35,7 +35,7 @@ All of this is on by default. You can also [turn vision off](docs/vision.md#enab
 
 ## 📊 Performance
 
-**v0.20.4 → [this version](#open-version-number)**, in tok/s, more is better. Default settings, vision on, CUDA 13.5.79 build, GPU clock capped at 2,200&nbsp;MHz. Three and four Sparks run in a cable ring.
+**v0.20.4 → [this version](#open-version-number)**, in tok/s, more is better. Default settings, vision on, CUDA 13.5.79 build, GPU clock capped at 2,200&nbsp;MHz. Three and four Sparks run in a cable ring. Some numbers come from an earlier build of this version ([which](docs/benchmarks.md#against-v0204)).
 
 [`speedbench`](https://github.com/knapcio/speedbench): one chat, and reading a new text
 
@@ -48,7 +48,7 @@ All of this is on by default. You can also [turn vision off](docs/vision.md#enab
 | Reading 32K tokens | 15,614 → **15,554** | [open](#open-three-sparks) | 6,895 → **7,169** | [open](#open-one-spark-prompt-reading) |
 | Reading 128K tokens | 16,132 → **16,256** | [open](#open-three-sparks) | 7,533 → **7,861** | [open](#open-one-spark-prompt-reading) |
 
-[`sparkDash`](https://github.com/MiaAI-Lab/sparkDash): several chats that write essays, all together, and reading a new synthetic text
+Measured the way [`sparkDash`](https://github.com/MiaAI-Lab/sparkDash) does it: several chats that write essays, all together, and reading a new text
 
 | | Four Sparks | Three Sparks | Two Sparks | One Spark |
 | :--- | ---: | ---: | ---: | ---: |
@@ -57,7 +57,7 @@ All of this is on by default. You can also [turn vision off](docs/vision.md#enab
 | Reading 32K tokens | 17,116 → **17,149** | [open](#open-three-sparks) | 8,621 → **9,238** | [open](#open-one-spark-prompt-reading) |
 | Reading 128K tokens | 18,485 → **18,441** | [open](#open-three-sparks) | 9,184 → **9,896** | [open](#open-one-spark-prompt-reading) |
 
-Reading is the length of the text divided by the time to the first token. The texts of the two programs differ, so compare only within a table. Differences of less than 1% in reading say nothing. [All results and how they were measured](docs/benchmarks.md#against-v0204).
+Reading is the length of the text divided by the time to the first token. The texts of the two programs differ, so compare only within a table. In reading, differences of up to 1% say nothing. [More results and how they were measured](docs/benchmarks.md#against-v0204).
 
 More: [benchmarks and methods](docs/benchmarks.md), and all results of each topology on its page.
 
