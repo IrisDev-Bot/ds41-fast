@@ -7827,7 +7827,7 @@ private:
     // two outputs, and nobody asks for this there.
     template <class Launch>
     bool launch_direct_reduce_to_rows(Launch&& launch, const int32_t* d_rows, const uint16_t* d_out_bf16_b, int dst_row_stride, int band_cols) {
-        if (world_size_ != 2 || d_out_bf16_b != nullptr || dst_row_stride <= 0 || band_cols != ds41::comm::RingRowsFromTable::kBandCols) {
+        if (!tp_policy_.w2_row_table || d_out_bf16_b != nullptr || dst_row_stride <= 0 || band_cols != ds41::comm::RingRowsFromTable::kBandCols) {
             quiesce_and_poison_ring();
             return false;
         }

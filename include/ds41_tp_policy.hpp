@@ -80,6 +80,7 @@ struct TpFeaturePolicy {
     bool nvme_offload     = false; // W in {1, 2}
     bool lazy_vision      = false; // W in {1, 2}
     bool one_w2           = false; // W = 2: one W2 pass per prefill layer over all experts (DS41_TP2_PREFILL_ONE_W2)
+    bool w2_row_table     = false; // W = 2: a reduce of the ring that stores its rows by a table (DS41_PREFILL_W2_GROUP)
     bool default_z2b_mxfp8 = false; // W in {3, 4}
     bool long_core_l2pf   = false; // W in {2, 4}: 12 MB beside the attention core instead of 2 MB (DS41_ATTN_L2PF_MB)
     bool gap_l2pf_no_miss = false; // W = 1: DS41_GAP_L2PF behind the experts skips the layers with a missing expert
@@ -110,6 +111,7 @@ constexpr TpFeaturePolicy tp_feature_policy(TpCapabilities c) noexcept {
     p.nvme_offload      = uses_nvme_offload(c.world_size);
     p.lazy_vision       = uses_nvme_offload(c.world_size);
     p.one_w2            = two;
+    p.w2_row_table      = two;
     p.default_z2b_mxfp8 = (c.world_size == 3 || c.world_size == 4);
     p.long_core_l2pf    = even;
     p.gap_l2pf_no_miss  = c.world_size == 1;
