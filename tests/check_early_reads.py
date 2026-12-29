@@ -19,6 +19,7 @@ It does not know the launch order: a listed buffer that an earlier kernel has lo
 The buffers are named like the kernel's parameters; their offsets are computed from the headers.
 --all is for the whole library of one CUDA version. Then every listed kernel has to be in it and to read every listed
 buffer, a kernel with a wait has to be listed, and the numbers in LAST_RELEASE must not grow.
+Copies in REVIEWED do not count.
 
 To do:
 - --all should fail if an overlapped copy of the P12 kernel can release its successor before its own wait.
@@ -130,8 +131,17 @@ NOT_CHECKED = {
     "qtail_place_kernel",
 }
 # (copies of listed kernels without a wait, early loads whose address leads to no parameter) of the last release.
-# Copies without a wait are built on purpose. More of them can mean that a copy has lost its wait: look, then correct.
+# Copies without a wait are built on purpose. More of them can mean that a copy has lost its wait: look.
 LAST_RELEASE = {"13.5": (761, 1787), "13.0": (761, 1813)}  # v0.20.4
+# Copies without a wait that are newer than LAST_RELEASE and were read one by one: a part of their symbol and how many
+# there are. They do not count as grown, one more does. The next release puts them into LAST_RELEASE.
+REVIEWED = {
+    # The router kernel that corrects its scores and picks the experts of the next layer. It never overlaps: a copy with
+    # such a LAST object does not compile with a wait, and its only launcher returns an error if an overlapped start is
+    # asked for and has a plain launch otherwise. So the kernel that writes X_bf16 has finished; the part of the
+    # kernel that reads A_fp8 and A_scale is not launched. <8 rows, 16 rows> x <4, 5 blocks per SM>.
+    "rt_binv_cosched_shared_w1w3_plus_router_p17e_kernel": ("11router_pred8TilePick", 4),
+}
 # These wait at the first use, behind an "already waited" flag. The way around the wait is not followed.
 WAIT_ONCE = {
     "z2b_mxfp8_decode_seq16_kernel",
@@ -434,7 +444,7 @@ def before_wait(code, after, before, wait_once):
 def grown(cuda, without, unfollowed):
     """What to say if a number is larger than in the last release (without a version: larger than for both)."""
     old = LAST_RELEASE.get(cuda) or tuple(map(max, *LAST_RELEASE.values()))
-    return [f"FAIL {now} {what}, {before} in the last release: look for the new ones, then correct LAST_RELEASE"
+    return [f"FAIL {now} {what}, {before} in the last release: look for the new ones and read them, see REVIEWED"
             for now, before, what in ((without, old[0], "copies of listed kernels have no wait"),
                                       (unfollowed, old[1], "early loads have an address that leads to no parameter"))
             if now > before]
@@ -447,6 +457,7 @@ def main(argv):
     table = table_of_offsets()
     unread = {k: set(at) for k, at in table.items()}
     kernels, without, unfollowed, bad, found, strangers = 0, 0, 0, 0, set(), set()
+    reviewed = dict.fromkeys(REVIEWED, 0)
     for symbol, code in functions(sys.stdin, strangers):
         name = kernel_name(symbol)
         if name in NOT_CHECKED:
@@ -454,7 +465,11 @@ def main(argv):
         after, before = flow(code)
         waits, early = before_wait(code, after, before, name in WAIT_ONCE)
         if not waits:
-            without += 1
+            part, most = REVIEWED.get(name, ("", 0))
+            if reviewed.get(name, 0) < most and part in symbol:
+                reviewed[name] += 1
+            else:
+                without += 1
             continue
         effects, memo = [effect(text) for _, text in code], {}
         if name in BY_WARP:
@@ -477,6 +492,8 @@ def main(argv):
                 print(f"FAIL {symbol}: {', '.join(table[name][x] for x in sorted(hit))} read "
                       f"{'without inline asm' if name in POLLED else 'before the wait'}: /*{code[i][0]:04x}*/ {code[i][1]}")
     print(f"{kernels} overlapped copies of {len(found)} listed kernels ({len(table)} in the list), {bad} early reads")
+    if any(reviewed.values()):
+        print(f"{sum(reviewed.values())} copies without a wait that are in REVIEWED")
     print(f"{without} copies of listed kernels without a wait, {unfollowed} early loads whose address leads to no parameter")
     missing = sorted(table.keys() - found)
     if missing:

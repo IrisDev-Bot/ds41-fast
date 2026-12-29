@@ -139,6 +139,13 @@ for cuda, (without, unfollowed) in check.LAST_RELEASE.items():
     assert without and unfollowed
     assert not check.grown(cuda, without, unfollowed)
     assert len(check.grown(cuda, without + 1, unfollowed)) == len(check.grown(cuda, without, unfollowed + 1)) == 1
+# A copy in REVIEWED does not count, one more of them does, and so does another copy of the same kernel.
+ROUTER = "_ZN4ds4112decode_fused51rt_binv_cosched_shared_w1w3_plus_router_p17e_kernelILi8ELi16ELi2ELb0ELb0ELi%dELi8EJ%sEEEvPKhS5_"
+picks = sum((listing(ROUTER % (n, "NS_11router_pred8TilePickE"), ["EXIT"]) for n in range(5)), [])
+rc, out = run(picks + lead_nowhere)
+assert "4 copies without a wait that are in REVIEWED\n1 copies of listed kernels without a wait" in out, out
+rc, out = run(listing(ROUTER % (4, ""), ["EXIT"]) + lead_nowhere)
+assert "in REVIEWED" not in out and "\n1 copies of listed kernels without a wait" in out, out
 rc, out = run(listing("_Z14unknown_kernelPKf", [BUFFER_AT, "ACQBULK", "EXIT"]), "--all")
 assert rc == 1 and "_Z14unknown_kernelPKf waits for its predecessor and is not in the list" in out, out
 print("PASS early reads: both old kernels fail, both repaired kernels pass, reads in the body are found, "
