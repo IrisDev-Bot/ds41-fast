@@ -340,6 +340,17 @@ In chunks of 12,288 tokens and more, the engine runs the first two matrices of t
 
 Shorter prompts take the path of before. New text of 8K to 11K tokens took 0.2 to 0.7% longer with the pass, although a repeated 8K prompt would gain about 7%.
 
+### That pass in two halves of the rows
+
+Two Sparks · `DS41_PREFILL_W2_GROUP=1` · on
+
+The pass above reads the activations of all rows once per band of output columns, because only a narrow band fits into the L2 cache. With half the rows a band can be twice as wide, so the activations are read half as often. The price is that an expert with rows in both halves is read twice. So the rows are sorted first, and most rare experts then have all their rows in one half. A layer where this would not pay runs as before, and so does a prompt chunk that can pause for a running answer. Same output bits. Ordinary text, MEASURE_STARTS starts at 2,200&nbsp;MHz:
+
+| Prompt | Off | On | |
+| :--- | ---: | ---: | ---: |
+| 32K | MEASURE&nbsp;s | MEASURE&nbsp;s | MEASURE% |
+| 128K | MEASURE&nbsp;s | MEASURE&nbsp;s | MEASURE% |
+
 ### Prompt rows shared between two Sparks
 
 Two Sparks · `DS41_ENC_CQSP64=1` · on

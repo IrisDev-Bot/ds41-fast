@@ -659,9 +659,10 @@ std::vector<Row> table() {
              if (at(1) || !at(2) || at(3) || at(4)) return std::string("other");
              return b(env_min_rows() == kMinRowsDefault); }},
         {"DS41_PREFILL_SHARED_BEHIND_AG", "0", kOptIn, [] { return b(ds41::tp2_wave_lm::env_prefill_shared_behind_ag()); }},
-        {"DS41_PREFILL_W2_GROUP", "0", kOptIn, [] {
-             using namespace ds41::w2_group;
-             return world_ok(1) || !world_ok(2) || world_ok(3) || world_ok(4) ? std::string("other") : b(env_switch()); }},
+        {"DS41_PREFILL_W2_GROUP", "1", kOn, [] {
+             // On at two nodes only.
+             const auto at = [](int world) { return ds41::w2_group::env_switch(ds41::tp::tp_feature_policy(world).w2_groups); };
+             return at(1) || at(3) || at(4) ? std::string("other") : b(at(2)); }},
         {"DS41_TP2_PREFILL_W2_HINTS", "1", kOn, [] { return b(ds41::tp2_one_w2::env_hints()); }},
         {"DS41_CED_TAIL_ROWS", "0", kValue, [] {
              // On at two nodes only.

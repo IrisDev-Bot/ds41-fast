@@ -34,9 +34,12 @@ namespace ds41::w2_group {
 inline constexpr int kMaxGroups = 4;
 inline constexpr int kStrip     = 256; // rows of a rank that one block of the map kernels takes
 
-// DS41_PREFILL_W2_GROUP: 1 = on, everything else = off, the default. On two nodes only, see parse_switch().
-inline constexpr bool parse_switch(const char* raw) noexcept { return raw && raw[0] == '1' && raw[1] == '\0'; }
-inline bool env_switch() noexcept { return parse_switch(std::getenv("DS41_PREFILL_W2_GROUP")); }
+// DS41_PREFILL_W2_GROUP: 1 = on, everything else = off. Without it TpFeaturePolicy::w2_groups decides: on with two nodes,
+// the only number that has the groups.
+inline constexpr bool parse_switch(const char* raw, bool by_default) noexcept {
+    return raw && raw[0] ? raw[0] == '1' && raw[1] == '\0' : by_default;
+}
+inline bool env_switch(bool by_default) noexcept { return parse_switch(std::getenv("DS41_PREFILL_W2_GROUP"), by_default); }
 inline constexpr bool world_ok(int world) noexcept { return world == 2; }
 
 // `stride` rows of every rank, one rank after the other, from row `first` on.

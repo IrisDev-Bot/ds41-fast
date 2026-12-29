@@ -1699,8 +1699,9 @@ int main(int argc, char** argv) {
     }
     int checks = 0;
     unsigned seed = 1100;
+    constexpr unsigned kMinutes = 40; // width 2304 takes more than 15 beside another process
     std::signal(SIGALRM, [](int) {
-        constexpr char what[] = "FAIL: 15 minutes without an end, W2 waits for a ticket that nobody gives\n";
+        constexpr char what[] = "FAIL: 40 minutes without an end, W2 waits for a ticket that nobody gives\n";
         (void)!write(2, what, sizeof(what) - 1);
         _exit(1);
     });
@@ -1709,7 +1710,7 @@ int main(int argc, char** argv) {
             {"uniform", sample_weights(m, std::vector<double>(kE, 1.0), ++seed)}, {"zipf 1.2", zipf(m, 1.2, ++seed)},
             {"six + single rows", hot_six(m, 130)}};
         for (const auto& [name, tok] : routes) {
-            alarm(900);
+            alarm(kMinutes * 60);
             Chunk c(tok, ++seed);
             if (time) time_one_w2(rig, c, name);
             else checks += one_chunk(rig, c, name);
@@ -1718,7 +1719,7 @@ int main(int argc, char** argv) {
         std::printf("M=%5d: P43A + P24A equal to the scalar kernels on %zu routings\n", m, std::size(routes));
     }
     if (time) return 0;
-    alarm(900);
+    alarm(kMinutes * 60);
     const int full = std::min(g_max_m, 16384); // the most rows of a chunk among several
     // Two chunks of the largest size, then four that fit in the same tickets.
     const int m0 = w::kP43aMinM;
