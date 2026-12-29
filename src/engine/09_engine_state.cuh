@@ -115,6 +115,7 @@ struct PrefillSliceRun {
 };
 
 struct ds41_engine_t {
+    ds41::phase_stats::Counters phase_stats{};
     ds41_init_cfg_t cfg{};
     std::mutex mu;
     std::unordered_map<uint64_t, ActiveReq> reqs;

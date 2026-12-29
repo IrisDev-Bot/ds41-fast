@@ -907,6 +907,11 @@ $(BUILD)/test_prefill_slice_host: $(PREFILL_SLICE_HOST_DEPS) | $(BUILD)
 
 test-host: $(BUILD)/test_prefill_slice_host
 
+$(BUILD)/test_phase_stats_host: tests/test_phase_stats_host.cpp include/ds41_phase_stats.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) -pthread $< -o $@
+
+test-host: $(BUILD)/test_phase_stats_host
+
 PREFILL_SRTF_HOST_DEPS := tests/test_prefill_srtf_host.cpp src/engine/12_step_tp4.cuh include/ds41_sched.hpp include/ds41_prefix_resume.hpp include/ds41_kv_layout.hpp include/ds41_prefill_slice.hpp include/ds41_prefill_paired_32k.hpp include/ds41_prefill_w1w3_tiled.cuh include/ds41_prefill_pingpong.hpp include/ds41_tp_layout.hpp include/ds41_prefill_w2_direct_mr_plan.hpp include/ds41_prefill_w2_l2reuse_plan.hpp include/ds41_moe_w2_geom.hpp include/ds41_prefill_w2_reuse_policy.hpp include/ds41_config.h
 
 $(BUILD)/test_prefill_srtf_host: $(PREFILL_SRTF_HOST_DEPS) | $(BUILD)
@@ -1450,6 +1455,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_superbatch_host $(BUILD)/test_dspark
 	./$(BUILD)/test_l20_ckpt_host
 	./$(BUILD)/test_pre_think_ckpt_host
 	./$(BUILD)/test_prefill_slice_host
+	./$(BUILD)/test_phase_stats_host
 	./$(BUILD)/test_prefill_srtf_host
 	./$(BUILD)/test_staggered_c4_host
 	./$(BUILD)/test_engram_queue_lookahead_host
@@ -2344,7 +2350,7 @@ $(BUILD)/%.o: src/%.cu $(LIB_CUDA_HDRS) | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) -Xcompiler -fPIC -c $< -o $@
 
 $(BUILD)/ds41_tp4_runtime.o: $(wildcard src/runtime/*.cuh)
-$(BUILD)/ds41_engine.o: $(wildcard src/engine/*.cuh)
+$(BUILD)/ds41_engine.o: $(wildcard src/engine/*.cuh) include/ds41_phase_stats.hpp
 
 $(BUILD)/%.o: src/%.cpp $(LIB_CUDA_HDRS) | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) -Xcompiler -fPIC -c $< -o $@

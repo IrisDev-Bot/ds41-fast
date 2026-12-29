@@ -135,7 +135,11 @@ ds41_status_t step_locked_bringup(ds41_engine_t* engine, std::vector<ds41_step_t
 
 ds41_status_t step_locked(ds41_engine_t* engine, std::vector<ds41_step_token_t>& produced) {
     if (engine->use_tp4_runtime) {
-        return step_locked_tp4(engine, produced);
+        ds41::phase_stats::Timer timer;
+        if (engine->phase_stats.active && !engine->reqs.empty()) timer.begin(ds41::phase_stats::Step);
+        const auto status = step_locked_tp4(engine, produced);
+        timer.finish(engine->phase_stats, engine->cfg.rank, status == DS41_OK);
+        return status;
     }
     return step_locked_bringup(engine, produced);
 }
