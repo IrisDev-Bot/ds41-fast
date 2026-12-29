@@ -18,7 +18,7 @@ Version **v0.21.0** · [Changelog](CHANGELOG.md) · [Quick start](#-quick-start)
 
 TP is the number of Sparks that share the model. A pack of the weights only works for the number of Sparks it was made for.
 
-The speeds of TP=4 Switched are those of v0.15.0 (one chat: v0.14.0), the reading of TP=1 that of v0.20.0. All other speeds are [new](#-performance).
+The speeds of TP=4 Switched are those of v0.15.0 (one chat: v0.14.0), the reading of TP=1 that of v0.20.0. All other speeds are [new](#-performance), measured with the GPU clock capped at 2,200&nbsp;MHz.
 
 ## ✨ What you get
 
