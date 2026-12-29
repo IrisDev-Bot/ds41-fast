@@ -551,7 +551,7 @@ std::vector<Row> table() {
         {"DS41_STREAM_PRICES", "1", kOn, {}, "include/ds41_c1_tree_cost_v2.hpp",
          "parse_bool(\"DS41_STREAM_PRICES\", true)"},
         {"DS41_SAMPLED_STREAM_PLAN", "1", kOn, {}, "include/ds41_c1_tree_cost_v2.hpp",
-         "parse_bool(\"DS41_SAMPLED_STREAM_PLAN\", true)"},
+         "parse_bool(\"DS41_SAMPLED_STREAM_PLAN\", world != 4)"},
         {"DS41_SAMPLED_SIBLING", "1", kOn, {}, "include/ds41_c1_tree_cost_v2.hpp",
          "parse_bool(\"DS41_SAMPLED_SIBLING\", true)"},
         {"DS41_TP2_C1_PLANNER_DEPTH", "1", kOn, [] {

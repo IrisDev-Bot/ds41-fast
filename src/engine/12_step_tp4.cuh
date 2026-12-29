@@ -4531,11 +4531,11 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 const auto prices = static_cost.renewal_cost_us(dec_slots[0].base_pos, fork_cont_row_ms_eff);
                 const auto* ratio_cost = engine->c1_tree_ratio_plan ? &prices : nullptr;
                 const int32_t m_max = std::min<int32_t>(8, engine->max_prefill_chunk);
-                // DS41_SAMPLED_STREAM_PLAN: one sampled stream plans from the better estimate below at the prices of one
-                // stream. These weigh every row, so neither a least depth nor the cuts by confidence apply. The probe of
-                // the depth governor still checks its draft.
-                const bool sampled_plan = routing_step && step_tree_cost_v2.enabled && step_tree_cost_v2.stream_prices &&
-                                          r0_mut.params.temperature > 0.0f;
+                // DS41_SAMPLED_STREAM_PLAN: one sampled stream plans from the better estimate below, with offload at the
+                // prices of one stream. The prices weigh every row, so neither a least depth nor the cuts by confidence
+                // apply. The probe of the depth governor still checks its draft.
+                const bool sampled_plan = routing_step && step_tree_cost_v2.enabled &&
+                                          step_tree_cost_v2.plans_sampled(r0_mut.params.temperature, r0_mut.thinks());
                 const int32_t k_min_eff = std::min<int32_t>(dec_slots[0].k_slot,
                     !sampled_plan ? engine->c1_tree_min_k : is_tp2_probe(dec_slots[0]) ? 1 : 0);
                 // Feed frozen per-request OCO calibrated survival probabilities into renewal tree!

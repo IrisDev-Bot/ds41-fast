@@ -85,6 +85,7 @@ struct TpFeaturePolicy {
     bool long_core_l2pf   = false; // W in {2, 4}: 12 MB beside the attention core instead of 2 MB (DS41_ATTN_L2PF_MB)
     bool gap_l2pf_no_miss = false; // W = 1: DS41_GAP_L2PF behind the experts skips the layers with a missing expert
     bool roce_td_verbs    = false; // W = 2: thread-domain verbs without DS41_ROCE_TD_VERBS (ds41_roce_td_verbs.hpp)
+    bool plan_in_range    = false; // W = 4: DS41_SAMPLED_STREAM_PLAN only at some temperatures, without thinking (TreeCostV2Config)
     bool whole_mhc        = false; // W = 1: a prefill chunk has all rows on this rank for its mHC steps (DS41_PREFILL_MHC_W1)
     bool rotate_idle      = false; // W = 1: a rotated expert is copied while the GPU waits for a later layer (DS41_TP1_ROTATE_IDLE)
     bool shared_copy      = false; // W = 1: a shared prefill pass copies cold experts to scratch memory (DS41_PREFILL_SHARED_COPY)
@@ -120,6 +121,7 @@ constexpr TpFeaturePolicy tp_feature_policy(TpCapabilities c) noexcept {
     p.long_core_l2pf    = even;
     p.gap_l2pf_no_miss  = c.world_size == 1;
     p.roce_td_verbs     = two;
+    p.plan_in_range     = four;
     p.whole_mhc         = c.world_size == 1;
     p.rotate_idle       = c.world_size == 1;
     p.shared_copy       = c.world_size == 1;

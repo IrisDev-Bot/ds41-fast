@@ -2464,7 +2464,7 @@ test-grammar-redraw-gpu: $(BUILD)/test_grammar_redraw_gpu
 # MINV_ARGS, MINV_PACK, MINV_TOKENS and MINV_GLP are described in the test.
 .PHONY: test-prefill-m-invariance-gpu
 MINV_ARGS ?= 26166,30243 24097,-20992,26166,30243
-MINV_OBJS := $(BUILD)/ds41_tp4_runtime.o $(BUILD)/ds41_page_kinds.o $(BUILD)/pack_vmm_loader.o $(BUILD)/tp2_expert_offload.o $(BUILD)/ds41_glp.o
+MINV_OBJS := $(BUILD)/ds41_tp4_runtime.o $(BUILD)/ds41_page_kinds.o $(BUILD)/pack_vmm_loader.o $(BUILD)/tp2_expert_offload.o $(BUILD)/gb10_display_carveout.o $(BUILD)/ds41_glp.o
 $(BUILD)/test_prefill_m_invariance_gpu: tests/test_prefill_m_invariance_gpu.cu tests/test_ced_tail_gpu.cu tests/prefill_mock_agreement.hpp $(MINV_OBJS) $(LIB_CUDA_HDRS) | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) -DDS41_TEST_HOOKS=1 -Itests $< $(MINV_OBJS) -lcuda -lpthread -ldl -o $@
 

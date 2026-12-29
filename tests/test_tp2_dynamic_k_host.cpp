@@ -682,7 +682,56 @@ void test_sampled_stream_plan() {
         CHECK(!config(w, "1").sampled_stream && config(w, "1").digest_u64() == config(w, nullptr).digest_u64());
         unsetenv("DS41_STREAM_PRICES");
     }
-    for (const int w : {3, 4}) CHECK(!config(w, "1").sampled_stream && config(w, "1").digest_u64() == config(w, nullptr).digest_u64());
+    CHECK(!config(3, "1").sampled_stream && config(3, "1").digest_u64() == config(3, nullptr).digest_u64());
+    {   // Four ranks: off unless it is set, and then the same prices with the better plan, only for one sampled request.
+        const auto off = config(4, "0"), on = config(4, "1");
+        CHECK(!config(4, nullptr).sampled_stream && !off.sampled_stream && on.sampled_stream && on.sampled_sibling && !on.stream_prices);
+        CHECK(off.digest_u64() == 0xa7e8257f75ec951fULL && config(4, nullptr).digest_u64() == off.digest_u64()); // as released
+        CHECK(on.digest_u64() != off.digest_u64());
+        for (const bool greedy : {false, true}) for (const int live : {1, 2, 8}) for (const int before : {1, 2}) {
+            const auto a = on.for_step(-1.0, live, before, greedy), b = off.for_step(-1.0, live, before, greedy);
+            CHECK(same(a, b) && same(a, on) && !b.sampled_plan && a.sampled_plan == (!greedy && live == 1 && before == 1));
+            CHECK(a.digest_u64() == on.digest_u64()); // the step is no part of the agreement
+        }
+        for (const float t : {0.1f, 0.7f, 0.95f, 1.0f, 1.5f}) CHECK(on.corrects_sibling(t) && !off.corrects_sibling(t));
+        // Only at the temperatures known to gain, and not while the model thinks. One and two ranks: at all above 0.
+        for (int w = 1; w <= 4; ++w) CHECK(ds41::tp::tp_feature_policy(w).plan_in_range == (w == 4));
+        const auto step = on.for_step(-1.0, 1, 1, false);
+        for (const float t : {0.70f, 0.71f, 0.8f, 0.85f, 0.9f, 1.0f}) CHECK(step.plans_sampled(t, false) && !step.plans_sampled(t, true));
+        for (const float t : {0.0f, 0.1f, 0.6f, 0.69f, 1.01f, 1.5f, NAN}) CHECK(!step.plans_sampled(t, false) && !step.plans_sampled(t, true));
+        CHECK(!on.for_step(-1.0, 2, 2, false).plans_sampled(1.0f, false) && !off.for_step(-1.0, 1, 1, false).plans_sampled(1.0f, false));
+        for (const int w : {1, 2}) for (const bool thinking : {false, true}) {
+            const auto s = config(w, "1").for_step(0.02, 1, 1, false);
+            for (const float t : {0.01f, 0.6f, 1.0f, 1.5f}) CHECK(s.plans_sampled(t, thinking));
+            CHECK(!s.plans_sampled(0.0f, thinking) && !config(w, "1").for_step(0.02, 2, 2, false).plans_sampled(1.0f, thinking));
+        }
+
+        // Plans of an independent Python version of the same rule: random starts at temperature 1 and these prices.
+        const struct { double tokens_per_ms; float conf[5]; double p1[5], p2[5], p3[5]; int k, fork; } starts[] = {
+        {0.1163, {0.2359f, 0.2141f, 0.1937f, 0.3476f, 0.3228f}, {0.145, 0.2065, 0.2461, 0.2817, 0.086}, {0.2333, 0.3759, 0.1418, 0.1502, 0.0163}, {0.2333, 0.0099, 0.0666, 0.1502, 0.0163}, 0, -1},
+        {0.0851, {0.5903f, 0.3656f, 0.5347f, 0.6514f, 0.4264f}, {0.5651, 0.3741, 0.5142, 0.665, 0.5622}, {0.171, 0.4402, 0.0828, 0.1808, 0.417}, {0.1292, 0.1826, 0.0828, 0.1327, 0.012}, 1, 0},
+        {0.095, {0.3117f, 0.1923f, 0.066f, 0.0581f, 0.3411f}, {0.363, 0.3181, 0.3918, 0.2356, 0.4181}, {0.1625, 0.5378, 0.2632, 0.5515, 0.0178}, {0.1625, 0.0135, 0.263, 0.0487, 0.0144}, 1, -1},
+        {0.0466, {0.2809f, 0.2842f, 0.2081f, 0.2763f, 0.2057f}, {0.3792, 0.2226, 0.3288, 0.0855, 0.3015}, {0.0418, 0.7546, 0.0769, 0.5638, 0.2089}, {0.0418, 0.0033, 0.0769, 0.3198, 0.2089}, 2, 1},
+        {0.0383, {0.5774f, 0.6153f, 0.6849f, 0.4649f, 0.5148f}, {0.4512, 0.7844, 0.5421, 0.4466, 0.4838}, {0.126, 0.1721, 0.3854, 0.0081, 0.3225}, {0.0749, 0.0347, 0.0488, 0.0081, 0.0667}, 3, 0},
+        {0.1391, {0.7576f, 0.7645f, 0.6331f, 0.5827f, 0.5767f}, {0.8988, 0.5604, 0.7111, 0.8412, 0.7991}, {0.0621, 0.3045, 0.1092, 0.0735, 0.0663}, {0.0134, 0.0129, 0.0303, 0.0495, 0.0663}, 3, -1},
+        {0.0942, {0.6858f, 0.5331f, 0.581f, 0.7334f, 0.5719f}, {0.8459, 0.8132, 0.6125, 0.663, 0.5451}, {0.1344, 0.0551, 0.3484, 0.1547, 0.4189}, {0.0193, 0.0502, 0.0087, 0.0887, 0.0273}, 4, 2},
+        {0.0699, {0.8157f, 0.7678f, 0.7706f, 0.7078f, 0.7571f}, {0.788, 0.8765, 0.7888, 0.99, 0.99}, {0.0895, 0.0612, 0.0971, 0.0056, 0.0086}, {0.0036, 0.0145, 0.0331, 0.0028, 0.0002}, 5, -1},
+        {0.0827, {0.7405f, 0.7283f, 0.781f, 0.6f, 0.6918f}, {0.9018, 0.6485, 0.7293, 0.8461, 0.8084}, {0.0415, 0.2065, 0.1594, 0.0638, 0.1292}, {0.0415, 0.128, 0.0038, 0.0156, 0.0234}, 5, 1},
+        {0.0334, {0.8587f, 0.8488f, 0.6609f, 0.584f, 0.8668f}, {0.9365, 0.8838, 0.8969, 0.8088, 0.7725}, {0.0016, 0.0528, 0.0419, 0.0248, 0.1914}, {0.0016, 0.0476, 0.0419, 0.0248, 0.0084}, 5, 4},
+        };
+        for (const auto& s : starts) {
+            double p[5], q[5], r[5];
+            std::copy(s.p1, s.p1 + 5, p); std::copy(s.p2, s.p2 + 5, q); std::copy(s.p3, s.p3 + 5, r);
+            budget::blend_tree_probs(5, 1.0f, s.conf, p, q, r, step.corrects_sibling(1.0f));
+            ds41::routing::Planner planner{};
+            planner.prepare(5, p, q, r, ds41::joint_survival::Model{});
+            planner.budget  = {8, 1, 0};
+            planner.cost_v2 = step;
+            planner.hurdle  = ds41::top16_bayes::RenewalRate::from(static_cast<float>(s.tokens_per_ms * 1000.0), 1000000);
+            const auto plan = planner.plan({}, nullptr, false);
+            CHECK(plan.K == s.k && (plan.F ? plan.fork_depth[0] : -1) == s.fork);
+        }
+    }
 
     // The estimate: the first choice gets accept_probability(), the runner-ups keep their shares of the rest.
     SplitMix64 rng(20);
@@ -719,7 +768,7 @@ void test_sampled_stream_plan() {
         return ds41::sample_token_exact(z, kVocab, static_cast<uint64_t>(pos), {seed, 1.0f, 1.0f, 0});
     };
     int steps_on = 0, no_draft = 0, saved = 0, other_plan = 0, other_sibling = 0;
-    for (const int w : {1, 2}) for (uint64_t seed = 1; seed <= 40; ++seed) {
+    for (const int w : {1, 2, 4}) for (uint64_t seed = 1; seed <= 40; ++seed) {
         std::vector<int> plain;
         for (int prev = 0, pos = 0; pos < kTokens; ++pos) plain.push_back(prev = target(prev, pos, seed));
         std::vector<int> shape[3];
@@ -746,8 +795,8 @@ void test_sampled_stream_plan() {
                     q[j] = (1.0 - p[j]) * 0.5;
                     prev = draft[j];
                 }
-                const auto prices = base.for_step(0.06, 1, 1, false);
-                const bool sampled_plan = prices.stream_prices;
+                const auto prices = base.for_step(w == 4 ? -1.0 : 0.06, 1, 1, false);
+                const bool sampled_plan = prices.sampled_plan;
                 CHECK(sampled_plan == on);
                 // Corrected here at both sizes, also where the engine does not (two nodes from 0.95 on): the text may never depend on it.
                 if (sampled_plan) budget::blend_tree_probs(5, 1.0f, conf, p, q, r, arm == 2);
@@ -781,16 +830,20 @@ void test_sampled_stream_plan() {
         other_plan += shape[0] != shape[1];
         other_sibling += shape[1] != shape[2];
     }
-    CHECK(other_plan == 80 && other_sibling == 80 && no_draft > steps_on / 100 && saved > 0);
-    std::printf("  80 texts of %d tokens equal plain sampling; with the switch %d of %d steps check no draft, %d siblings used\n",
+    CHECK(other_plan == 120 && other_sibling == 120 && no_draft > steps_on / 100 && saved > 0);
+    std::printf("  120 texts of %d tokens equal plain sampling; with the switch %d of %d steps check no draft, %d siblings used\n",
                 kTokens, no_draft, steps_on, saved);
 
     // The engine: planned only for one sampled stream, no cut before the plan, and the probe of the governor keeps a draft.
     const std::string e12 = read_text_file("src/engine/12_step_tp4.cuh");
-    CHECK(e12.find("const bool sampled_plan = routing_step && step_tree_cost_v2.enabled && step_tree_cost_v2.stream_prices &&\n"
-                   "                                          r0_mut.params.temperature > 0.0f;") != std::string::npos);
+    CHECK(e12.find("const bool sampled_plan = routing_step && step_tree_cost_v2.enabled &&\n"
+                   "                                          step_tree_cost_v2.plans_sampled(r0_mut.params.temperature, r0_mut.thinks());") != std::string::npos);
     CHECK(e12.find("!sampled_plan ? engine->c1_tree_min_k : is_tp2_probe(dec_slots[0]) ? 1 : 0);") != std::string::npos);
     CHECK(e12.find("if (!sampled_plan && engine->c1_c2t_calib_cfg.temp_eligible(") != std::string::npos);
+    const std::string e01 = read_text_file("src/engine/01_request_state.cuh"); // every token of the answer passes here, also the first
+    CHECK(e01.find("if (tok == ds41::kThinkStartTokenId || tok == ds41::kThinkEndTokenId) think_mark = tok;") != std::string::npos);
+    CHECK(read_text_file("src/engine/14_c_api.cuh").find("if (eng->c1_tree_cost_v2.enabled && eng->c1_tree_cost_v2.sampled_stream &&\n"
+        "                ds41::routing::eligible(eng->c1_routing_tree, eng->batch_invariant_exact,") != std::string::npos); // the start log says so
     // Next to other requests it plans at their prices from the first step on.
     CHECK(e12.find("if (step_tree_cost_v2.sampled_stream && !step_tree_cost_v2.stream_prices && renewal.steps == 0u &&") != std::string::npos);
     // DS41_GREEDY_LONG_DRAFTS asks for four drafts of the last step that held in a row, so a sibling does not count.

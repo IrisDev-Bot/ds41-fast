@@ -300,7 +300,7 @@ mod tests {
         };
         let job = SubmitJob {
             params, prompt_ids: vec![0; tokens], images: Vec::new(), opts: Default::default(), grammar: None,
-            cancelled: Arc::default(), reply_rc, tok_tx: sync_channel(1).0, reserve: Arc::default(), queued_at: None,
+            cancelled: Arc::default(), reply_rc, tok_tx: crate::StepSender::new(Arc::default(), 1).0, reserve: Arc::default(), queued_at: None,
             arrived: Some(arrived), client: Client::default(),
         };
         (job, reply)
