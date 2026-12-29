@@ -79,6 +79,17 @@ Short prompts, 256 output tokens each, `T=0` (v0.12.0). The last column compares
 | 48 | 970.6&nbsp;tok/s | 630.8&nbsp;tok/s | 14/14 |
 | 64 | **1,063.3&nbsp;tok/s** | **730.0&nbsp;tok/s** | 16/16 |
 
+### Pauses when another prompt arrives
+
+Measure both sides of a prefill change. Running streams may pause less while the new requests wait longer for their first text.
+
+On a dedicated, freshly started server with at least 12 slots, run
+`python3 tools/bench_stream_pauses.py --port 8199 --case B`. It sends synthetic prompts to loopback. For this case, eight streams generate 384 tokens each. After ten nonempty text chunks per stream, two uncached prompts of about 65K tokens arrive together. Omit `--case B` to also exercise a single long prompt, staggered streams and shorter arrivals.
+
+- Pool consecutive nonempty text-chunk gaps from the original streams that overlap the arrival window. Include a crossing gap in full. The window ends at the later first text of the arrivals or the earliest last text of a resident, whichever comes first. Report truncated windows separately. A chunk may contain several tokens.
+- Compare the nearest-rank p95 and maximum gap, each arrival's time to first text, total output tokens per second and the output digest. Reproduce with the same model, warmup, input order and output caps. Repeat on fresh launches. The final replay checks the first arrival's answer and is excluded from throughput.
+- Vary `DS41_PREFILL_SLICE_GAP_MS` for long prompts. For a single prompt within the grace period, try `--case S` and compare [the separate maximum gap](tuning.md#ds41_prefill_slice_max_gap_ms). Keep the other controls fixed.
+
 ## Prefix caching
 
 Time to first token, against a cold prefill of the same prompt. The document rows are one run, the others the median of 3.
