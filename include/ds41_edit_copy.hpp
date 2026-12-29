@@ -261,6 +261,9 @@ private:
     void feed(Cursor& c, View& v, uint32_t p, bool real) const {
         if (!c.on) return;
         follow(c, v, p, real);
+        leave_number(c, v, p);
+    }
+    void leave_number(Cursor& c, const View& v, uint32_t p) const {
         if (!par_.gutter || v.at(p) != '\n') return;
         for (uint8_t i = 0; i < c.twins; ++i) c.twin[i] = behind_number(v, c.twin[i], p);
         const uint32_t h = behind_number(v, c.h, p);
@@ -813,6 +816,7 @@ private:
         put_cursor(cur_, v, end, at_best[0], best);
         cur_.twins = static_cast<uint8_t>(n - 1);
         std::copy(at_best + 1, at_best + n, cur_.twin);
+        leave_number(cur_, v, end - 1);
     }
 
     // --- draft -------------------------------------------------------------------------------------------------------
@@ -1186,6 +1190,7 @@ struct Config {
         const int chats = std::min(chats_from_env("DS41_EDIT_COPY_CHATS"), kMostChats);
         const char* g = std::getenv("DS41_EDIT_COPY_GUTTER");
         const bool gutter = g && std::strcmp(g, "1") == 0;
+        if (g && *g && !gutter && std::strcmp(g, "0") != 0) std::fprintf(stderr, "[ds41_engine] DS41_EDIT_COPY_GUTTER is neither 0 nor 1, the default stays\n");
         const char* v = std::getenv("DS41_EDIT_COPY");
         if (!v || !*v) return {kv_layout::kMaxCopyK, chats, gutter};
         char* end = nullptr;

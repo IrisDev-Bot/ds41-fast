@@ -16,6 +16,8 @@
 #include <utility>
 #include <vector>
 
+#include <unistd.h>
+
 static long g_room = -1; // so many more allocations succeed; negative: all
 static bool g_ran_out = false;
 void* operator new(std::size_t n) {
@@ -111,6 +113,10 @@ static void test_line_numbers() {
         std::vector<size_t> at{0}; // where the tokens begin
         for (const int32_t t : q.ids) at.push_back(at.back() + q.toy.tok[static_cast<size_t>(t)].size());
         for (size_t i = 0; i < q.ids.size(); ++i) {
+            if (at[i] == kCode[0].size() + nl.size()) { // without the switch the number comes first here
+                const std::string number = numbered({""}, from + 1, f.sep, f.width, f.fill, ""), x = q.text(q.e[0]->propose(15));
+                CHECK(!x.empty() && x.compare(0, std::min(x.size(), number.size()), number, 0, std::min(x.size(), number.size())) == 0, "'%s' from %d, off: '%s'", f.sep, from, x.c_str());
+            }
             for (const int ahead : {0, 1, 2}) {
                 const size_t j = i + static_cast<size_t>(ahead);
                 if (at[i] < kCode[0].size() + nl.size() || j >= q.ids.size()) continue;
@@ -140,6 +146,18 @@ static void test_line_numbers_kept() {
     CHECK(starts(next("7\t" + a + "8\t" + b, "x = \"" + a.substr(6)), "check the second"), "a line copied from its middle on");
     CHECK(starts(next("7\t" + a + "8\t        " + b, a), "        check"), "the spaces behind the number belong to the text");
     CHECK(starts(next("7\t8080: the first port\n8\t" + b, "8080: the first port\n"), "check the second"), "a number of the text with another separator");
+    { // the cursor is set by the token with the line break itself
+        int seen = 0;
+        for (size_t n = 4; n < a.size(); ++n) {
+            const std::string line = a.substr(a.size() - n), p = "7\t" + line + "8\t" + b;
+            Pair q(p, line);
+            for (size_t i = 0; i + 1 < q.ids.size(); ++i) q.append(q.ids[i]);
+            if (q.ids.empty() || q.e[1]->cursor().on) continue;
+            q.append(q.ids.back());
+            if (q.e[1]->cursor().on) { ++seen; CHECK(q.e[1]->cursor().h == p.find("check") && q.e[1]->cursor().ft == p.find("check"), "set at the line break of '%s': at %u", line.c_str(), q.e[1]->cursor().h); }
+        }
+        CHECK(seen > 0, "no line sets the cursor with its last token");
+    }
     // Is the space behind a colon one of the text? The first line of an answer often stands behind other text: `12: text` then.
     CHECK(starts(next("7:    " + a + "8:    " + b, "    " + a), "    check"), "the number and a colon, indented text");
     CHECK(starts(next("7:     " + a + "8:     " + b, "    " + a), "    check"), "the number, a colon and a space, indented text");
@@ -183,6 +201,14 @@ static void test_line_numbers_switch() {
     const auto at = [](const char* v) { v ? setenv("DS41_EDIT_COPY_GUTTER", v, 1) : unsetenv("DS41_EDIT_COPY_GUTTER"); bool on = true; for (int w = 1; w <= 4; ++w) on &= Config::from_env(w).gutter; unsetenv("DS41_EDIT_COPY_GUTTER"); return on; };
     for (const char* v : {static_cast<const char*>(nullptr), "", "0", "2", "yes"}) CHECK(!at(v), "off: %s", v ? v : "unset");
     CHECK(at("1") && !ds41::edit_copy::Params{}.gutter, "on with 1 only");
+    const auto logged = [&](const char* v) { // what the log says about a value
+        std::FILE* f = std::tmpfile(); std::fflush(stderr);
+        const int old = dup(2); dup2(fileno(f), 2); at(v); std::fflush(stderr); dup2(old, 2); close(old);
+        std::rewind(f); char s[4096]; const size_t n = std::fread(s, 1, sizeof s, f); std::fclose(f);
+        return std::string(s, n).find("DS41_EDIT_COPY_GUTTER is neither 0 nor 1") != std::string::npos;
+    };
+    CHECK(logged("2") && logged("yes") && logged("1 "), "a wrong value is not in the log");
+    CHECK(!logged(nullptr) && !logged("") && !logged("0") && !logged("1"), "a line in the log for a good value");
     setenv("DS41_EDIT_COPY", "12", 1); CHECK(at("1") && !at("0"), "with a number of tokens"); unsetenv("DS41_EDIT_COPY");
     std::ifstream f("src/engine/14_c_api.cuh");
     const std::string api((std::istreambuf_iterator<char>(f)), {});
