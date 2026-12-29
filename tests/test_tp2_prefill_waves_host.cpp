@@ -762,6 +762,10 @@ void test_wiring() {
     CHECK(has(fwd, "if (tp2_one_w2_for(M) && tp2_groups_for(M)) wire ^= ds41::w2_group::agreement_tag();"));
     // After a failed fence the GPU may still copy into the tables, so the end of the runtime passes its flag on.
     CHECK(has(init, "release_tp2_groups(preserve_gpu_bufs);") && !has(init, "release_tp2_groups()"));
+    CHECK(has(pair, "release_p32k_groups(preserve_gpu_bufs);"));
+    // Four ranks with the switch off send what they sent before: the switch is in a vote that was there, a new one comes only with it.
+    CHECK(has(pair, "kBootAgreeTag ^ 0x5A5A5A5A5A5A5A5AULL ^ group_tag);") && has(pair, "if (group_tag != 0ULL) init_p32k_groups();"));
+    for (const char* mem : {"d_p32k_group_mem_", "h_p32k_group_saved_"}) CHECK(has(pair, (std::string("ds41::w2_group::drop(") + mem + ", preserve_gpu_bufs, ").c_str()));
     for (const char* mem : {"d_tp2_group_mem_", "h_tp2_group_bounds_"}) CHECK(has(waves, (std::string("ds41::w2_group::drop(") + mem + ", preserve_gpu_bufs, ").c_str()));
     for (const bool keep : {false, true}) {
         int freed = 0, some = 0;
@@ -770,7 +774,8 @@ void test_wiring() {
         ds41::w2_group::drop(p, keep, [&](int*) { ++freed; }); // nothing is left to free
         CHECK(p == nullptr && freed == (keep ? 0 : 1));
     }
-    for (int w = 1; w <= 4; ++w) CHECK(ds41::tp::tp_feature_policy(w).w2_row_table == ds41::w2_group::world_ok(w));
+    for (int w = 1; w <= 4; ++w) CHECK(ds41::tp::tp_feature_policy(w).w2_row_table == ds41::w2_group::world_ok(w) &&
+                                     ds41::tp::tp_feature_policy(w).w2_row_parts == ds41::w2_group::pair_world_ok(w));
     // A rank without the tables turns off the groups of both, not the single pass.
     const size_t groups_vote = waves.find("cluster_vote_ranks(tp2_group_ready_, ds41::w2_group::agreement_tag())"),
                  pass_vote   = waves.find("cluster_vote_ranks(why == nullptr, tag)");
@@ -921,8 +926,8 @@ void test_w2_group_plan() {
     // The tables do not touch each other.
     std::vector<int32_t> mem(wg::Tables::bytes(16388) / 4u + 1u);
     const auto t = wg::Tables::in(mem.data(), 16388);
-    const int32_t* const order[] = {t.key, t.order, t.new_of, t.old_of, t.own, t.hist, t.bounds, t.row13, t.row2, reinterpret_cast<int32_t*>(t.rw)};
-    CHECK(t.key == mem.data() && std::is_sorted(std::begin(order), std::end(order)));
+    const int32_t* const order[] = {t.saved, t.key, t.order, t.new_of, t.old_of, t.own, t.hist, t.bounds, t.row13, t.row2, reinterpret_cast<int32_t*>(t.rw)};
+    CHECK(t.saved == mem.data() && std::is_sorted(std::begin(order), std::end(order)));
     CHECK(t.bounds - t.hist >= static_cast<ptrdiff_t>(2u * wg::Tables::strips(8194) * 384u) && t.row13 - t.bounds == 5 * 384);
     CHECK(t.slot + 16388u * 6u <= reinterpret_cast<uint8_t*>(mem.data() + mem.size()) && wg::Tables::bytes(18436) < (3u << 20));
 }
@@ -1020,6 +1025,62 @@ void test_w2_group_map() {
         }
     }
     CHECK(visits_apart < visits_mixed);
+}
+
+// Four ranks: the rows of a pair of chunks in four sets that are as large as its four parts.
+void test_w2_quarters() {
+    namespace wg = ds41::w2_group;
+    namespace ref = w2_group_reference;
+    const std::array<int, 4> parts{9216, 7168, 9216, 7168};
+    for (const int world : {1, 2, 3}) CHECK(wg::quarters(parts, world).world == 0);
+    CHECK(wg::quarters({9216, 7168, 9216, 7167}, 4).world == 0 && wg::quarters({9216, 7168, 0, 7168}, 4).world == 0); // padding, no part
+    CHECK(wg::quarters({9216, 7168, 7168, 9216}, 4).world == 0 && wg::quarters({9216, 7168, 9216, 9216}, 4).world == 0);
+    const auto l = wg::quarters(parts, 4);
+    CHECK(l.world == 4 && l.rows == 32768 && l.own == 8192 && l.places() == l.rows && l.n_from == 4 && l.n_to == 4);
+    int first = 0;
+    for (int g = 0; g < 4; ++g) {
+        CHECK(l.to[g].first == first && l.from[g].first == first && l.to[g].stride == parts[static_cast<size_t>(g)] / 4 && l.from[g].stride == l.to[g].stride);
+        first += parts[static_cast<size_t>(g)];
+    }
+    std::mt19937 rng(43);
+    for (const int kind : {0, 1, 2}) {
+        std::vector<std::array<int, 6>> rows(32768);
+        for (size_t r = 0; r < rows.size(); ++r) {
+            const unsigned topic = kind == 0 ? 0u : kind == 1 ? std::array<unsigned, 10>{0, 1, 1, 2, 2, 2, 3, 3, 3, 3}[rng() % 10u] : (r < 9216 ? 3u : static_cast<unsigned>(rng() % 3u));
+            const unsigned from = kind == 0 ? 0u : topic * 96u, n = kind == 0 ? 384u : 96u;
+            for (size_t s = 0; s < 6; ++s) do rows[r][s] = static_cast<int>(from + rng() % n);
+                while (std::find(rows[r].begin(), rows[r].begin() + static_cast<ptrdiff_t>(s), rows[r][s]) != rows[r].begin() + static_cast<ptrdiff_t>(s));
+        }
+        const auto c = csr_of(rows);
+        for (const int self : {0, 3}) {
+            int saved = 0;
+            const auto map = ref::make_quarters(l, c, self, -100000, &saved);
+            CHECK(ref::check_map(l, c, map, self).empty() && !ref::first_part_in_last_set(l, map));
+            CHECK((saved >= wg::kMinSavedVisits) == (kind == 1)); // only topics that were in every part save many visits
+            // Without the exchange the last set does have rows of the first part, and the check says so.
+            CHECK(ref::first_part_in_last_set(l, ref::sort_rows(l, c, self)));
+            // On a no every table is that of the pass without a map.
+            const auto same = ref::make_quarters(l, c, self, saved + 1);
+            CHECK(ref::check_map(l, c, same, self).empty() && same.row13 == c.rows && same.row2 == c.rows && same.rw == c.rw && same.slot == c.slot);
+            for (int i = 0; i < l.own; ++i) CHECK(same.own[static_cast<size_t>(i)] == i);
+            for (size_t i = 0; i < c.eids.size(); ++i) {
+                for (int g = 0; g < 4; ++g) {
+                    const auto from = c.rows.begin() + c.offs[i], to = c.rows.begin() + c.offs[i + 1];
+                    CHECK(same.bounds[static_cast<size_t>(g) * 384u + i] == std::lower_bound(from, to, l.from[g].first) - c.rows.begin());
+                }
+            }
+            // A row that is exchanged with one of another rank, and one of the first part that stays behind.
+            auto f = map;
+            std::swap(f.old_of[static_cast<size_t>(l.new_row(0, l.own - 1))], f.old_of[static_cast<size_t>(l.new_row(1, l.own - 1))]);
+            CHECK(ref::check_map(l, c, f, self) == "a row left its rank");
+            f = map;
+            f.old_of.back() = 0;
+            CHECK(ref::first_part_in_last_set(l, f));
+        }
+    }
+    std::vector<int32_t> mem(wg::Tables::bytes(32768) / 4u + 1u);
+    const auto t = wg::Tables::in(mem.data(), 32768);
+    CHECK(t.slot + 32768u * 6u <= reinterpret_cast<uint8_t*>(mem.data() + mem.size()) && t.bounds - t.hist >= static_cast<ptrdiff_t>(4u * wg::Tables::strips(8192) * 384u));
 }
 
 // The answer depends on the counts alone. It is no where the pass could lose: few rows, or experts that are all in both halves.
@@ -1233,6 +1294,7 @@ int main(int argc, char** argv) {
     test_w2_group_plan();
     test_w2_group_map();
     test_w2_group_guard();
+    test_w2_quarters();
     test_one_node_slots();
     test_tma_switch();
     test_slot_index();

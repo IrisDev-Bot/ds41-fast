@@ -2805,7 +2805,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 uint16_t* const dst = reinterpret_cast<uint16_t*>(sp_bf16_dst);
                 const int col0 = k.band * dmr_bcols;
                 if (grouped) {
-                    return comm_.w2_direct_mr_wait_reduce_to_rows(own, dst, tp2_group_tab_.own + k.own_row, k.plan->q_elems, H, dmr_bcols, col0,
+                    return comm_.w2_direct_mr_wait_reduce_to_rows(own, dst, {tp2_group_tab_.own + k.own_row, {}, {}}, k.plan->q_elems, H, dmr_bcols, col0,
                                                                   comm_stream_, seq_lag, band_slot);
                 }
                 return band_slot >= 0

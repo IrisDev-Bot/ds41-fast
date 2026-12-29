@@ -5437,6 +5437,10 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
             (paired_32k_unblocked_c1_ && disjoint_lq_ok ? 1ULL : 0ULL) |
             (disjoint_lq_ok ? 4ULL : 0ULL);
         extra_agree = ds41::paired_32k::fold_u64_fnv1a(extra_agree, w2_opt_tag);
+        p32k_group_ = p32k_groups_for(c0_transport_plan, c1_transport_plan,
+                                      {pp_sel1.split.a_tokens, pp_sel1.split.b_tokens, pp_sel2.split.a_tokens, pp_sel2.split.b_tokens},
+                                      disjoint_lq_ok);
+        extra_agree = ds41::paired_32k::fold_u64_fnv1a(extra_agree, p32k_group_.world != 0 ? 1ULL : 0ULL);
         const uint64_t w2_tag1 = reuse1.agreement(pp_sel1.split.a_tokens, pp_sel1.split.b_tokens);
         const uint64_t w2_tag2 = reuse2.agreement(pp_sel2.split.a_tokens, pp_sel2.split.b_tokens);
         agree_tag = ds41::paired_32k::step_agreement_tag(

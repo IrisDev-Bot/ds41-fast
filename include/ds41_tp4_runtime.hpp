@@ -2324,10 +2324,10 @@ struct Tp4CommHooks {
         size_t q_elems, int dst_row_stride, int band_cols, int band_col_base,
         int split_ma_sp, cudaStream_t stream, uint32_t band_slot
     )> w2_direct_mr_wait_reduce_band;
-    // DS41_PREFILL_W2_GROUP, two ranks: either of the two above, but row i of the output goes to row d_rows[i].
+    // DS41_PREFILL_W2_GROUP: either of the two above, but the rows go where `rows` says. Four ranks give `d_out_bf16` = the first part.
     // `band_slot` < 0 is the first one, which reads `seq_lag`.
     std::function<bool(
-        const float* d_local_q_f32, uint16_t* d_out_bf16, const int32_t* d_rows,
+        const float* d_local_q_f32, uint16_t* d_out_bf16, const ds41::w2_group::RowTable& rows,
         size_t q_elems, int dst_row_stride, int band_cols, int band_col_base,
         cudaStream_t stream, uint64_t seq_lag, int band_slot
     )> w2_direct_mr_wait_reduce_to_rows;
@@ -6036,6 +6036,17 @@ private:
     bool init_tp2_groups();
     void release_tp2_groups(bool preserve_gpu_bufs) noexcept;
     bool tp2_groups_for(int rows) const noexcept; // may a chunk of the single W2 pass sort its rows? Every rank finds the same
+    // The same in the paired 32K layer of four ranks.
+    void init_p32k_groups();
+    void release_p32k_groups(bool preserve_gpu_bufs) noexcept;
+    ds41::w2_group::Layout p32k_groups_for(const ds41::paired_32k::Paired32kChunkTransportPlan& c0,
+                                           const ds41::paired_32k::Paired32kChunkTransportPlan& c1,
+                                           const std::array<int, 4>& rows, bool disjoint_local_q) const noexcept;
+    bool                   p32k_group_ready_   = false;
+    void*                  d_p32k_group_mem_   = nullptr;
+    int32_t*               h_p32k_group_saved_ = nullptr; // pinned [encoder layers], only for DS41_PROFILE_PREFILL
+    ds41::w2_group::Tables p32k_group_tab_{};
+    ds41::w2_group::Layout p32k_group_{}; // of the running pair
     bool tp2_launch_groups(int rows, const int32_t* d_num_active, std::string* err_out);
     void tp2_take_groups(int layer, Tp2PrefillChunk& chunk) noexcept; // or not, if the counts promise nothing
     bool     tp2_group_ready_ = false;

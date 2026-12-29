@@ -4,6 +4,8 @@
 
 #include "ds41_prefill_w2_group.hpp"
 
+#include <climits>
+
 namespace ds41::w2_group {
 
 // The CSR of a layer: pair j of active expert i, j in [offs[i], offs[i + 1]).
@@ -98,6 +100,89 @@ static __global__ void rt_w2_group_place_kernel(Layout l, Tables t, int self) {
     if (rank == self) t.own[to] = i;
 }
 
+// quarters(): rows of the first part leave the last set, for the last rows of the set before that are not from it. One
+// block of 256 threads per rank.
+static __global__ void rt_w2_group_free_first_kernel(Layout l, Tables t, int self) {
+    constexpr int kWarps = kMaxTail / 32;
+    __shared__ int before[kWarps], late, spare;
+    __shared__ uint16_t pick[2][kMaxTail]; // places of a rank, last one first: in the last set, in the set before
+    const int rank = static_cast<int>(blockIdx.x), tid = static_cast<int>(threadIdx.x), lane = tid & 31;
+    const int last = l.to[3].stride, tail = last + l.to[2].stride;
+    const auto row_at = [&](int i) { return t.old_of[l.new_row(rank, i)]; };
+    for (int in = 0; in < 2; ++in) { // the last set, then the one before
+        const int from = in == 0 ? 0 : last, n = in == 0 ? last : tail - last;
+        if (tid < kWarps) before[tid] = 0;
+        __syncthreads();
+        for (int k = tid; k < n; k += kStrip) {
+            const bool hit = (row_at(l.own - 1 - from - k) < l.from[1].first) == (in == 0);
+            if (hit) atomicAdd(before + k / 32, 1);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int sum = 0;
+            for (int w = 0; w < kWarps; ++w) {
+                const int c = before[w];
+                before[w] = sum;
+                sum += c;
+            }
+            (in == 0 ? late : spare) = sum;
+        }
+        __syncthreads();
+        for (int base = 0; base < n; base += kStrip) {
+            const int  k = base + tid, place = l.own - 1 - from - k;
+            const bool hit = k < n && (row_at(place) < l.from[1].first) == (in == 0);
+            const uint32_t hits = __ballot_sync(0xffffffffu, hit);
+            if (hit) pick[in][before[k / 32] + __popc(hits & ((1u << lane) - 1u))] = static_cast<uint16_t>(place);
+        }
+        __syncthreads();
+    }
+    const int swaps = late < spare ? late : spare; // quarters() makes sure that `late` is the smaller one
+    for (int k = tid; k < swaps; k += kStrip) {
+        const int a = pick[0][k], b = pick[1][k], na = l.new_row(rank, a), nb = l.new_row(rank, b);
+        const int oa = t.old_of[na], ob = t.old_of[nb];
+        t.old_of[na] = ob;
+        t.new_of[ob] = na;
+        t.old_of[nb] = oa;
+        t.new_of[oa] = nb;
+        if (rank == self) {
+            const int i = t.own[a];
+            t.own[a] = t.own[b];
+            t.own[b] = i;
+        }
+    }
+}
+
+// quarters(): counts the visits before and after. One block per active expert.
+static __global__ void rt_w2_group_judge_kernel(Csr c, Layout l, Tables t) {
+    __shared__ uint32_t sets[2];
+    const int e = static_cast<int>(blockIdx.x), tid = static_cast<int>(threadIdx.x);
+    if (e >= *c.active) return;
+    if (tid < 2) sets[tid] = 0u;
+    __syncthreads();
+    uint32_t was = 0u, now = 0u;
+    for (int j = c.offs[e] + tid, hi = c.offs[e + 1]; j < hi; j += static_cast<int>(blockDim.x)) {
+        const int row = c.rows[j];
+        was |= 1u << Layout::range(l.from, l.n_from, row);
+        now |= 1u << l.group(t.new_of[row]);
+    }
+    if (was) {
+        atomicOr(sets, was);
+        atomicOr(sets + 1, now);
+    }
+    __syncthreads();
+    if (tid == 0) atomicAdd(t.saved, __popc(sets[0]) - __popc(sets[1]));
+}
+
+// quarters(): if that is not enough, every row goes back to its old place. The kernels behind it then do what they do
+// without a map, in the same order, and no launch depends on the answer.
+static __global__ void rt_w2_group_settle_kernel(Layout l, Tables t, int least) {
+    if (*t.saved >= least) return;
+    for (int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x); i < l.places(); i += static_cast<int>(gridDim.x * blockDim.x)) {
+        t.new_of[i] = t.old_of[i] = i;
+        if (i < l.own) t.own[i] = i;
+    }
+}
+
 // The pairs of an expert, group by group, in their old order within a group. One block per expert.
 static __global__ void rt_w2_group_pairs_kernel(Csr c, Layout l, Tables t) {
     constexpr int kWarps = kStrip / 32;
@@ -154,13 +239,19 @@ static __global__ void rt_w2_group_pairs_kernel(Csr c, Layout l, Tables t) {
 // The activations of the shared expert, `width` bytes and `width / 32` scales per row, in the new order.
 static __global__ void rt_w2_group_shared_kernel(
     const int32_t* __restrict__ old_of, const uint8_t* __restrict__ fp8, const uint8_t* __restrict__ scale,
-    uint8_t* __restrict__ to_fp8, uint8_t* __restrict__ to_scale, int places, int width
+    uint8_t* __restrict__ to_fp8, uint8_t* __restrict__ to_scale, int places, int width,
+    const uint8_t* __restrict__ fp8_b, const uint8_t* __restrict__ scale_b, int split // rows from `split` on are in here
 ) {
     const int per_row = static_cast<int>(blockDim.x) / 8, words = width / 16, halves = width / 64;
     const int row = static_cast<int>(blockIdx.x) * 8 + static_cast<int>(threadIdx.x) / per_row;
     if (row >= places) return;
-    const int old = old_of[row];
+    int old = old_of[row];
     if (old < 0) return; // padding: no launch reads it
+    if (old >= split) {
+        old -= split;
+        fp8   = fp8_b;
+        scale = scale_b;
+    }
     for (int k = static_cast<int>(threadIdx.x) % per_row; k < words; k += per_row) {
         reinterpret_cast<uint4*>(to_fp8)[static_cast<size_t>(row) * words + k] =
             reinterpret_cast<const uint4*>(fp8)[static_cast<size_t>(old) * words + k];
@@ -171,7 +262,8 @@ static __global__ void rt_w2_group_shared_kernel(
     }
 }
 
-inline cudaError_t launch_map(const Csr& c, const Layout& l, const Tables& t, int self, cudaStream_t stream) {
+// `least` > 0: the layout of quarters(), and the least number of saved visits.
+inline cudaError_t launch_map(const Csr& c, const Layout& l, const Tables& t, int self, cudaStream_t stream, int least = 0) {
     const int strips = l.world * static_cast<int>(Tables::strips(static_cast<size_t>(l.own)));
     static_assert((kNoKey & 0xff) * 0x01010101 == kNoKey);
     if (const cudaError_t e = cudaMemsetAsync(t.key, kNoKey & 0xff, static_cast<size_t>(l.places()) * sizeof(int32_t), stream)) return e;
@@ -179,14 +271,21 @@ inline cudaError_t launch_map(const Csr& c, const Layout& l, const Tables& t, in
     rt_w2_group_count_kernel<<<strips, kStrip, 0, stream>>>(l, t);
     rt_w2_group_scan_kernel<<<l.world, kNumRoutedExperts, 0, stream>>>(c, l, t);
     rt_w2_group_place_kernel<<<strips, kStrip, 0, stream>>>(l, t, self);
+    if (least > 0) {
+        if (const cudaError_t e = cudaMemsetAsync(t.saved, 0, sizeof(int32_t), stream)) return e;
+        rt_w2_group_free_first_kernel<<<l.world, kStrip, 0, stream>>>(l, t, self);
+        rt_w2_group_judge_kernel<<<kNumRoutedExperts, 256, 0, stream>>>(c, l, t);
+        rt_w2_group_settle_kernel<<<(l.places() + 255) / 256, 256, 0, stream>>>(l, t, least);
+    }
     rt_w2_group_pairs_kernel<<<kNumRoutedExperts, kStrip, 0, stream>>>(c, l, t);
     return cudaGetLastError();
 }
 
 inline cudaError_t launch_shared_rows(const Layout& l, const Tables& t, const uint8_t* fp8, const uint8_t* scale,
-                                      uint8_t* to_fp8, uint8_t* to_scale, int width, cudaStream_t stream) {
+                                      uint8_t* to_fp8, uint8_t* to_scale, int width, cudaStream_t stream,
+                                      const uint8_t* fp8_b = nullptr, const uint8_t* scale_b = nullptr, int split = INT_MAX) {
     if (width % 64 != 0) return cudaErrorInvalidValue;
-    rt_w2_group_shared_kernel<<<(l.places() + 7) / 8, 256, 0, stream>>>(t.old_of, fp8, scale, to_fp8, to_scale, l.places(), width);
+    rt_w2_group_shared_kernel<<<(l.places() + 7) / 8, 256, 0, stream>>>(t.old_of, fp8, scale, to_fp8, to_scale, l.places(), width, fp8_b, scale_b, split);
     return cudaGetLastError();
 }
 
