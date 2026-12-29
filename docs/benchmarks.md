@@ -97,6 +97,14 @@ Time to first token, against a cold prefill of the same prompt. The document row
 
 How it works, and when a prefix is reused: [prefix caching](running.md#multi-turn-prefix-caching). Quality results (RealMark, `qeval`, needles) are in [Quality](quality.md).
 
+### Concurrent edits near the end of a cached prefix
+
+Run `python3 tools/bench_prefix_edits.py --port 8199` on a dedicated, freshly started loopback server with at least four slots and 60K context per stream. Compare two otherwise identical runs, first with `DS41_L20_CKPT=0` and then with [checkpoints](tuning.md#ds41_l20_ckpt) enabled on every rank. Set the same memory budget on each rank and record it alongside your results.
+
+Each group seeds four distinct synthetic prompts of roughly 54K tokens and issues two concurrent rounds of suffix edits. After three groups, a final edit revisits the first four prefixes. This exercises cache pressure without assuming any particular eviction order. The answer must contain the new number for every edit.
+
+Compare first-text median and nearest-rank p95 for seeds, edits and revisits separately. Check the input and cached token counts and compare the output digest before interpreting a speedup. Repeat with matched warmup and alternate launch order. For four revisits the p95 is the maximum. The client rejects cached seeds, incorrect answers and unrelated token generation during a batch.
+
 ## How `sparkDash` measures
 
 - **Decode** uses prose, `temperature=1.0`, thinking on and `max_tokens=400`.
