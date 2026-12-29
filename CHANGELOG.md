@@ -13,6 +13,7 @@
 - **Vision takes WebP pictures, too** (issue&nbsp;#84 and PR&nbsp;#86, both by `@trevtravtrev`): lossy and lossless, with or without alpha. Of an animated file the model sees the first frame. The decoder is part of the server, so there is nothing to install, and the limits are the same as for PNG and JPEG.
 - **Better plan for drafts on four Sparks (`DS41_SAMPLED_STREAM_PLAN=1`, off):** at temperatures from 0.70 to 1.0 and without thinking, one chat can plan its drafts with the better estimate that one and two Sparks already use. No speed measured yet. Same output.
 - **Copied lines without line numbers (`DS41_EDIT_COPY_GUTTER=1`, off):** when a coding agent shows a file with line numbers, drafts for the edit leave the numbers out from the second line on. No speed measured yet. Same output.
+- **One and two Sparks, reading prompts:** one GPU kernel of the shared expert is about 5% faster when built with CUDA 13.3 or newer. What a whole prompt gains is not measured. Same output.
 - **Two Sparks, long prompts (`DS41_PREFILL_W2_GROUP=1`, off):** the last step of the experts takes its rows in two halves and reads less memory. Not yet measured on two Sparks. Same output.
 
 **Faster**
