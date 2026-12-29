@@ -10,8 +10,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <fstream>
-#include <iterator>
 #include <string>
 #include <utility>
 #include <vector>
@@ -670,12 +668,12 @@ struct OldPrices {
 };
 
 StaticSpecCostTable engine_prices(int world) {
-    return StaticSpecCostTable::from_env(ds41::tp::uses_nvme_offload(world) ? tp3::offload_scale_from_env(world, true, 0.02) : tp3::from_env(world));
+    return StaticSpecCostTable::from_env(ds41::tp::uses_nvme_offload(world) ? tp3::offload_scale_from_env(world) : tp3::from_env(world));
 }
 
 void test_long_prices() {
     const OldPrices old[] = {
-        {1, "1", 5.775, {81863, 119363, 154363, 209363, 314363}}, {1, "0", 1.75, {29000, 44000, 58000, 80000, 122000}},
+        {1, "1", 8.575, {91363, 128863, 163863, 218863, 323863}}, {1, "0", 1.75, {29000, 44000, 58000, 80000, 122000}},
         {2, "1", 3.325, {47413, 69913, 90913, 123913, 186913}},   {2, "0", 1.75, {29000, 44000, 58000, 80000, 122000}},
         {3, "1", 2.45, {34450, 56950, 77950, 110950, 173950}},    {3, "0", 1.75, {29000, 44000, 58000, 80000, 122000}},
         {4, "1", 1.75, {29000, 44000, 58000, 80000, 122000}},     {4, "0", 1.75, {29000, 44000, 58000, 80000, 122000}},
@@ -721,14 +719,15 @@ void test_long_prices() {
         for (int i = 0; i < 3; ++i) copies.observe_narrow(2, ms);
         assert(copies.choose(2, 131072, 8).copy_len == (ms > 100.0 ? 2 : 0));
     }
-    // The engine: what a request learns from its steps, and which steps the timing model learns from, stay with the older prices.
-    std::ifstream f("src/engine/12_step_tp4.cuh");
-    const std::string step{std::istreambuf_iterator<char>(f), {}};
-    const auto count = [&](const char* what) { int n = 0; for (size_t at = 0; (at = step.find(what, at)) != std::string::npos; ++at) ++n; return n; };
-    assert(count("return cost.step_ms(sds.rows(), 0, sds.base_pos);") == 1);
-    assert(count("const auto prices = cost.renewal_cost_us(primary.base_pos,") == 1);
-    assert(count("prices.floor_us(dec_slots[0].base_pos) == prices.floor_us(0)") == 1);
-    assert(count("plan_kv_us(") == 5 && count("plan_cost_us(") == 1);
+    // The ranks compare the planner's prices when they start: 60 and 61 ms at 32K are the same for the older prices, not for the planner.
+    const auto digest = [](const char* ms) {
+        setenv("DS41_C1_TREE_KV_FLOOR_32K_MS", ms, 1);
+        const auto cost = engine_prices(2);
+        assert(cost.floor_us(32768) == 69913);
+        return cost.tree_cost_digest(true, 1.2);
+    };
+    assert(digest("60") != digest("61") && digest("60") == digest("60"));
+    unsetenv("DS41_C1_TREE_KV_FLOOR_32K_MS");
 }
 
 void test_three_rank_prices() {

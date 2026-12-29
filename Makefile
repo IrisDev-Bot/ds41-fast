@@ -1343,6 +1343,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_superbatch_host $(BUILD)/test_dspark
 	./$(BUILD)/test_conc_unify_host
 	python3 -B tests/test_doc_links_host.py
 	python3 -B tests/test_early_reads_host.py
+	python3 -B tests/test_planner_prices_host.py
 	python3 -B tests/test_protocol_rev_host.py
 	python3 -B tests/test_vision_engram_order_host.py
 	sh tests/no_dev_switches.sh
