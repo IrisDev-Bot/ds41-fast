@@ -12,6 +12,7 @@
 - **A budget for the thinking:** `thinking_token_budget` in a chat request ends the thinking after so many tokens, so that `max_tokens` leaves room for the answer or a tool call ([how](docs/running.md#a-budget-for-the-thinking)). `thinking_budget_reached` in the answer says if it happened. Requests without it are as before. Asked for by `@Muwahhidun` ([#78](https://github.com/knapcio/ds41-fast/issues/78)).
 - **Vision takes WebP pictures, too** (issue&nbsp;#84 and PR&nbsp;#86, both by `@trevtravtrev`): lossy and lossless, with or without alpha. Of an animated file the model sees the first frame. The decoder is part of the server, so there is nothing to install, and the limits are the same as for PNG and JPEG.
 - **Better plan for drafts on four Sparks (`DS41_SAMPLED_STREAM_PLAN=1`, off):** at temperatures from 0.70 to 1.0 and without thinking, one chat can plan its drafts with the better estimate that one and two Sparks already use. No speed measured yet. Same output.
+- **Copied lines without line numbers (`DS41_EDIT_COPY_GUTTER=1`, off):** when a coding agent shows a file with line numbers, drafts for the edit leave the numbers out from the second line on. No speed measured yet. Same output.
 
 **Faster**
 
