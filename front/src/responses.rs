@@ -36,16 +36,25 @@ pub fn store() -> &'static ResponseStore {
 
 // ---- Errors: every fallible step returns a complete HTTP error response ----
 
-fn error(status: &str, kind: &str, param: Option<&str>, code: Option<&str>, message: &str) -> String {
+fn error_body(kind: &str, param: Option<&str>, code: Option<&str>, message: &str) -> String {
     let text = |v: &str| format!("\"{}\"", error_text(v));
     let quoted = |v: Option<&str>| v.map_or("null".to_string(), text);
-    let body = format!(
+    format!(
         "{{\"error\":{{\"message\":{},\"type\":\"{kind}\",\"param\":{},\"code\":{}}}}}",
         text(message),
         quoted(param),
         quoted(code)
-    );
+    )
+}
+
+fn error(status: &str, kind: &str, param: Option<&str>, code: Option<&str>, message: &str) -> String {
+    let body = error_body(kind, param, code, message);
     if status.starts_with("503") { crate::try_again(status, &body) } else { http_json_error(status, &body) }
+}
+
+fn error_retry_after(status: &str, kind: &str, param: Option<&str>, code: Option<&str>, message: &str, secs: u32) -> String {
+    let body = error_body(kind, param, code, message);
+    crate::try_again_after(status, &body, secs)
 }
 
 fn invalid(param: &str, message: &str) -> String {
@@ -1197,7 +1206,14 @@ fn submit_error(rc: i32) -> String {
             error("400 Bad Request", "invalid_request_error", None, None, "The engine rejected the request parameters")
         }
         ffi::DS41_ERR_ADMISSION | ffi::DS41_ERR_OOM_FLOOR => {
-            error("503 Service Unavailable", "server_error", None, Some("server_is_overloaded"), crate::refused_text(rc, "Engine busy or admission rejected"))
+            error_retry_after(
+                "503 Service Unavailable",
+                "server_error",
+                None,
+                Some("server_is_overloaded"),
+                crate::refused_text(rc, "Engine busy or admission rejected"),
+                crate::retry_after_secs(rc),
+            )
         }
         _ => error("500 Internal Server Error", "server_error", None, None, &format!("Engine submit failed (rc={rc})")),
     }

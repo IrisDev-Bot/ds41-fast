@@ -2788,9 +2788,27 @@ inline bool kv_vmm_apply_sync_locked(
                 static_cast<double>(pool->vmm_state().reserved_va_bytes()) / 1048576.0,
                 post_avail, grow_ms);
         } else {
+            const ds41::kv_vmm::MapDiag diag = pool ? pool->vmm_last_map_diag() : ds41::kv_vmm::MapDiag{};
+            char pre_buf[32];
+            if (diag.has_before) {
+                std::snprintf(pre_buf, sizeof(pre_buf), "%llu MiB", static_cast<unsigned long long>(diag.avail_before_mib));
+            } else {
+                std::snprintf(pre_buf, sizeof(pre_buf), "unknown");
+            }
+            char after_buf[48];
+            if (diag.has_after) {
+                std::snprintf(after_buf, sizeof(after_buf), ", mapped_avail=%llu MiB", static_cast<unsigned long long>(diag.avail_after_mib));
+            } else {
+                after_buf[0] = '\0';
+            }
             std::fprintf(stderr,
-                "[ds41_kv_vmm] rank=%u tx=%u grow +%zu slabs REJECTED (MemAvailable=%zu MiB, floor=%llu MiB, %.0f ms; all ranks rolled back)\n",
-                engine->cfg.rank, cmd.tx_id, slabs.size(), post_avail,
+                "[ds41_kv_vmm] rank=%u tx=%u grow +%zu slabs REJECTED (local=%s, pre_avail=%s, need=%llu MiB%s, post_rollback_avail=%zu MiB, floor=%llu MiB, %.0f ms; all ranks rolled back)\n",
+                engine->cfg.rank, cmd.tx_id, slabs.size(),
+                ds41::kv_vmm::map_reject_reason_str(diag.reason),
+                pre_buf,
+                static_cast<unsigned long long>(diag.need_mib),
+                after_buf,
+                post_avail,
                 static_cast<unsigned long long>(eff_floor_mib), grow_ms);
         }
         return true;

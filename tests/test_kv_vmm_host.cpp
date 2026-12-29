@@ -1965,6 +1965,104 @@ static void test_teardown_quarantine_and_transfer_buffer_preservation() {
     }
 }
 
+static void test_map_diag_reasons() {
+    REQ_CHECK(std::strcmp(map_reject_reason_str(MapRejectReason::kNone), "none") == 0);
+    REQ_CHECK(std::strcmp(map_reject_reason_str(MapRejectReason::kOk), "ok") == 0);
+    REQ_CHECK(std::strcmp(map_reject_reason_str(MapRejectReason::kFaulted), "faulted") == 0);
+    REQ_CHECK(std::strcmp(map_reject_reason_str(MapRejectReason::kMeminfoUnreadable), "meminfo_unreadable") == 0);
+    REQ_CHECK(std::strcmp(map_reject_reason_str(MapRejectReason::kPreFloor), "pre_floor") == 0);
+    REQ_CHECK(std::strcmp(map_reject_reason_str(MapRejectReason::kMapTimeout), "map_timeout") == 0);
+    REQ_CHECK(std::strcmp(map_reject_reason_str(MapRejectReason::kMapRejected), "map_rejected") == 0);
+    REQ_CHECK(std::strcmp(map_reject_reason_str(MapRejectReason::kMapFatal), "map_fatal") == 0);
+    REQ_CHECK(std::strcmp(map_reject_reason_str(MapRejectReason::kPostFloor), "post_floor") == 0);
+    REQ_CHECK(std::strcmp(map_reject_reason_str(MapRejectReason::kUnmapFatal), "unmap_fatal") == 0);
+
+    constexpr size_t kGran = size_t{2} << 20;
+    const size_t pbytes[1] = {size_t{2} << 20};
+    ElasticKvVmm vmm;
+    REQ_CHECK(vmm.init(8, 2, kGran, 1, pbytes)); // 4 slabs, 4 MiB each
+
+    struct SlowRollbackBackend final : FakeVmmBackend {
+        int unmap_sleep_ms = 0;
+        bool unmap_granule(int b, size_t g, size_t gran_bytes) override {
+            if (unmap_sleep_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(unmap_sleep_ms));
+            return FakeVmmBackend::unmap_granule(b, g, gran_bytes);
+        }
+    };
+    SlowRollbackBackend be;
+    be.init_from(vmm);
+
+    MapDiag diag{};
+    int drops = 0;
+    const auto drop_ok = [&]() { ++drops; return true; };
+    const auto unmap_ok = [&](const std::vector<int32_t>& s) { return vmm.unmap_slabs(s, be); };
+    const auto far = std::chrono::steady_clock::time_point::max();
+
+    // 1. Pre-map meminfo unreadable
+    {
+        auto mr = map_slabs_with_diag(vmm, be, {0}, 0u, 3584u, far,
+                                      [](uint64_t&) { return false; }, drop_ok, [&] { return unmap_ok({0}); }, diag);
+        REQ_CHECK(mr == MapResult::kRejectedClean);
+        REQ_CHECK(diag.reason == MapRejectReason::kMeminfoUnreadable && !diag.has_before && !diag.has_after && diag.need_mib > 0u);
+    }
+    // 2. Pre-map below floor
+    {
+        auto mr = map_slabs_with_diag(vmm, be, {0}, 0u, 3584u, far,
+                                      [](uint64_t& m) { m = 3586u; return true; }, drop_ok, [&] { return unmap_ok({0}); }, diag);
+        REQ_CHECK(mr == MapResult::kRejectedClean);
+        REQ_CHECK(diag.reason == MapRejectReason::kPreFloor && diag.has_before && diag.avail_before_mib == 3586u && !diag.has_after);
+    }
+    // 3. CUDA rejects BEFORE deadline, rollback finishes AFTER deadline -> MUST report kMapRejected (not kMapTimeout!)
+    {
+        be.fail_map_clean_after = be.map_calls + 1;
+        be.unmap_sleep_ms = 25;
+        const auto tight = std::chrono::steady_clock::now() + std::chrono::milliseconds(10);
+        const int drops_before = drops;
+        auto mr = map_slabs_with_diag(vmm, be, {0}, 0u, 3584u, tight,
+                                      [](uint64_t& m) { m = 10000u; return true; }, drop_ok, [&] { return unmap_ok({0}); }, diag);
+        be.fail_map_clean_after = -1;
+        be.unmap_sleep_ms = 0;
+        REQ_CHECK(mr == MapResult::kRejectedClean);
+        REQ_CHECK(diag.reason == MapRejectReason::kMapRejected && drops == drops_before + 1);
+    }
+    // 4. Genuine deadline expiration -> reports kMapTimeout and keeps held pages (does not call drop_ok)
+    {
+        const auto expired = std::chrono::steady_clock::now() - std::chrono::milliseconds(1);
+        const int drops_before = drops;
+        auto mr = map_slabs_with_diag(vmm, be, {0}, 0u, 3584u, expired,
+                                      [](uint64_t& m) { m = 10000u; return true; }, drop_ok, [&] { return unmap_ok({0}); }, diag);
+        REQ_CHECK(mr == MapResult::kRejectedClean);
+        REQ_CHECK(diag.reason == MapRejectReason::kMapTimeout && drops == drops_before);
+    }
+    // 5. Post-map MemAvailable drops below floor -> rolls back cleanly and preserves low mapped avail_after_mib
+    {
+        int reads = 0;
+        auto mr = map_slabs_with_diag(vmm, be, {0}, 0u, 3584u, far,
+                                      [&](uint64_t& m) { m = (reads++ == 0) ? 10000u : 3200u; return true; },
+                                      drop_ok, [&] { return unmap_ok({0}); }, diag);
+        REQ_CHECK(mr == MapResult::kRejectedClean && vmm.mapped_slabs() == 0);
+        REQ_CHECK(diag.reason == MapRejectReason::kPostFloor && diag.has_before && diag.avail_before_mib == 10000u &&
+                  diag.has_after && diag.avail_after_mib == 3200u);
+    }
+    // 6. Consecutive successful mapping clears stale failure reason & updates avail_after_mib cleanly
+    {
+        int reads = 0;
+        auto mr = map_slabs_with_diag(vmm, be, {0}, 0u, 3584u, far,
+                                      [&](uint64_t& m) { m = (reads++ == 0) ? 9000u : 8995u; return true; },
+                                      drop_ok, [&] { return unmap_ok({0}); }, diag);
+        REQ_CHECK(mr == MapResult::kOk && vmm.mapped_slabs() == 1);
+        REQ_CHECK(diag.reason == MapRejectReason::kOk && diag.has_before && diag.avail_before_mib == 9000u &&
+                  diag.has_after && diag.avail_after_mib == 8995u);
+    }
+    // 7. Subsequent pre-floor failure clears stale has_after / avail_after_mib from prior success!
+    {
+        auto mr = map_slabs_with_diag(vmm, be, {1}, 0u, 3584u, far,
+                                      [](uint64_t& m) { m = 3000u; return true; }, drop_ok, [&] { return unmap_ok({1}); }, diag);
+        REQ_CHECK(mr == MapResult::kRejectedClean);
+        REQ_CHECK(diag.reason == MapRejectReason::kPreFloor && !diag.has_after && diag.avail_after_mib == 0u);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1987,6 +2085,7 @@ int main() {
     test_ring_probe_votes();
     test_shrink_policy_pressure_and_active_reserve();
     test_teardown_quarantine_and_transfer_buffer_preservation();
+    test_map_diag_reasons();
     std::printf("PASS test_kv_vmm_host (%d checks)\n", g_checks);
     return 0;
 }

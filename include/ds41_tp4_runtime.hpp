@@ -1861,6 +1861,7 @@ public:
     void set_vmm_gpu_sync_lost() noexcept;
     const ds41::kv_vmm::Config& vmm_config() const noexcept { return vmm_cfg_; }
     const ds41::kv_vmm::ElasticKvVmm& vmm_state() const noexcept { return vmm_state_; }
+    const ds41::kv_vmm::MapDiag& vmm_last_map_diag() const noexcept { return vmm_last_map_diag_; }
     void set_vmm_auto_grow(bool on) noexcept { vmm_auto_grow_ = on; }
     void set_vmm_min_free_ram_mib(uint64_t mib) noexcept { vmm_min_free_ram_mib_ = mib; }
     ds41::kv_vmm::MapResult vmm_map_slabs(
@@ -1984,6 +1985,7 @@ private:
     size_t fixed_bytes_ = 0;
     ds41::kv_vmm::Config vmm_cfg_{};
     ds41::kv_vmm::ElasticKvVmm vmm_state_{};
+    ds41::kv_vmm::MapDiag vmm_last_map_diag_{};
     std::unique_ptr<CudaVmmState> vmm_cuda_;
 
     int free_mapped_pages_() const noexcept {

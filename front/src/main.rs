@@ -5672,8 +5672,16 @@ fn http_json_error(status: &str, body: &str) -> String {
 }
 
 /// The answer to a request that the server cannot take right now. Many clients wait as long as this says and try again.
+pub(crate) fn try_again_after(status: &str, body: &str, secs: u32) -> String {
+    http_json_error(status, body).replacen("\r\n", &format!("\r\nRetry-After: {secs}\r\n"), 1)
+}
+
+pub(crate) fn retry_after_secs(rc: i32) -> u32 {
+    if rc == ffi::DS41_ERR_OOM_FLOOR { 60 } else { 5 }
+}
+
 fn try_again(status: &str, body: &str) -> String {
-    http_json_error(status, body).replacen("\r\n", "\r\nRetry-After: 5\r\n", 1)
+    try_again_after(status, body, 5)
 }
 
 fn submit_error_openai(rc: i32, params: &ffi::Ds41ReqParams, prompt_len: usize) -> String {
@@ -5698,7 +5706,7 @@ fn submit_error_openai(rc: i32, params: &ffi::Ds41ReqParams, prompt_len: usize) 
     }
     if rc == ffi::DS41_ERR_ADMISSION || rc == ffi::DS41_ERR_OOM_FLOOR {
         let msg = format!(r#"{{"error":"{}"}}"#, refused_text(rc, "engine busy or admission rejected"));
-        return try_again("503 Service Unavailable", &msg);
+        return try_again_after("503 Service Unavailable", &msg, retry_after_secs(rc));
     }
     let msg = format!("{{\"error\":\"engine submit failed (rc={rc})\"}}");
     http_json_error("500 Internal Server Error", &msg)
@@ -6094,7 +6102,7 @@ fn submit_error_anthropic(submit_rc: i32) -> String {
             r#"{{"type":"error","error":{{"type":"overloaded_error","message":"{}"}}}}"#,
             refused_text(submit_rc, "engine busy")
         );
-        return try_again("529 Overloaded", &msg);
+        return try_again_after("529 Overloaded", &msg, retry_after_secs(submit_rc));
     }
     let detail = if submit_rc == ffi::DS41_ERR_INTERNAL {
         "internal engine error".to_string()
@@ -7737,7 +7745,7 @@ fn handle_completion_prompt_logprobs<B: EngineBackend>(
         }
         Err(GenerationError::EngineError(rc @ (ffi::DS41_ERR_ADMISSION | ffi::DS41_ERR_OOM_FLOOR))) => {
             let msg = format!(r#"{{"error":"{}"}}"#, refused_text(rc, "engine busy"));
-            return Some(try_again("503 Service Unavailable", &msg));
+            return Some(try_again_after("503 Service Unavailable", &msg, retry_after_secs(rc)));
         }
         Err(GenerationError::EngineError(ffi::DS41_ERR_INVALID_ARG)) => {
             return Some(sampling_error("prompt", "Invalid prompt tokens or length", "invalid_parameter"));
@@ -12618,6 +12626,10 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         let e_chat = submit_error_openai(ffi::DS41_ERR_OOM_FLOOR, &parse_anthropic_req_params(&parse_json("{}").unwrap(), 503, true, &mut Default::default()).unwrap(), 1);
         assert!(e_chat.starts_with("HTTP/1.1 503 Service Unavailable"), "{e_chat}");
         assert!(e_oom.contains("try again in a minute") && e_chat.contains("try again in a minute"), "{e_oom} {e_chat}");
+        assert!(e_oom.contains("\r\nRetry-After: 60\r\n") && e_chat.contains("\r\nRetry-After: 60\r\n"), "{e_oom} {e_chat}");
+        assert!(e_adm.contains("\r\nRetry-After: 5\r\n"), "{e_adm}");
+        let e_chat_adm = submit_error_openai(ffi::DS41_ERR_ADMISSION, &parse_anthropic_req_params(&parse_json("{}").unwrap(), 504, true, &mut Default::default()).unwrap(), 1);
+        assert!(e_chat_adm.starts_with("HTTP/1.1 503 Service Unavailable") && e_chat_adm.contains("\r\nRetry-After: 5\r\n"), "{e_chat_adm}");
         assert!(!e_adm.contains("try again"), "{e_adm}");
 
         // 3. Thinking block emitted in JSON and thinking_delta emitted in SSE when reasoning is non-empty
@@ -14153,9 +14165,9 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         assert_eq!(vision::outstanding_vision_host_bytes(), 0);
         let others = vision::VisionHostReservation::try_reserve(limits::DEFAULT_HOST_PATCH_BYTES).unwrap();
         let r = chat(&one);
-        assert!(r.starts_with("HTTP/1.1 503 ") && r.contains("try again") && r.contains("\r\nRetry-After: 5\r\n"), "{r}");
+        assert!(r.starts_with("HTTP/1.1 503 ") && r.contains("try again in a minute") && r.contains("\r\nRetry-After: 60\r\n"), "{r}");
         let r = handle_anthropic_messages(&engine, tok, &one, &|| false);
-        assert!(r.starts_with("HTTP/1.1 529 ") && r.contains("\r\nRetry-After: 5\r\n"), "{r}");
+        assert!(r.starts_with("HTTP/1.1 529 ") && r.contains("try again in a minute") && r.contains("\r\nRetry-After: 60\r\n"), "{r}");
         drop(others);
         assert!(chat(&one).starts_with("HTTP/1.1 200 "));
         assert!(chat(&body("never", 75)).starts_with("HTTP/1.1 200 "));
@@ -14871,7 +14883,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
                 assert!(r.starts_with("HTTP/1.1 400 ") && r.contains("need 258 MiB, the server takes 256 MiB at a time") && !r.contains("Retry-After"), "{r}");
             }
             for (r, status) in answers(20).iter().zip(["503", "529", "503"]) {
-                assert!(r.starts_with(&format!("HTTP/1.1 {status} ")) && r.contains("not enough free memory") && r.contains("\r\nRetry-After: "), "{r}");
+                assert!(r.starts_with(&format!("HTTP/1.1 {status} ")) && r.contains("not enough free memory") && r.contains("\r\nRetry-After: 60\r\n"), "{r}");
             }
         }
     }

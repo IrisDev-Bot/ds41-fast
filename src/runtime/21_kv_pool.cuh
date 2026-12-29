@@ -595,46 +595,37 @@ ds41::kv_vmm::MapResult Ds41KvPool::vmm_map_slabs(
     cudaStream_t stream,
     std::chrono::steady_clock::time_point until
 ) {
-    if (!vmm_enabled_ || !vmm_cuda_ || vmm_faulted_) return ds41::kv_vmm::MapResult::kFatal;
-    if (slabs.empty()) return ds41::kv_vmm::MapResult::kOk;
-
-    // 1. Pre-map MemAvailable check (fresh read; fail closed if /proc/meminfo unreadable).
-    uint64_t avail_before = 0ULL;
-    const bool has_before = kv_vmm_read_proc_memavailable_mib(avail_before);
-    const size_t need_bytes = vmm_state_.estimate_map_additional_bytes(slabs);
-    const size_t add_bytes  = need_bytes - std::min(need_bytes, vmm_cuda_->held.size() * vmm_state_.gran_bytes());
-    if (!ds41::kv_vmm::fits_mem_floor(avail_before, has_before, floor_mib, add_bytes)) {
-        return ds41::kv_vmm::MapResult::kRejectedClean;
+    if (!vmm_enabled_ || !vmm_cuda_ || vmm_faulted_) {
+        vmm_last_map_diag_ = ds41::kv_vmm::MapDiag{};
+        vmm_last_map_diag_.floor_mib = floor_mib;
+        vmm_last_map_diag_.reason = ds41::kv_vmm::MapRejectReason::kFaulted;
+        return ds41::kv_vmm::MapResult::kFatal;
     }
 
     const cudaStream_t s = (stream != nullptr) ? stream : stream_;
 #if defined(__linux__)
     vmm_cuda_->zero_stream = s;
 #endif
-    // 2. Three-phase map -> zero -> sync -> publish (allocation-free!).
     vmm_cuda_->keep_released = true;
-    ds41::kv_vmm::MapResult mr = vmm_state_.map_slabs(slabs, *vmm_cuda_, until);
+    const size_t held_bytes = vmm_cuda_->held.size() * vmm_state_.gran_bytes();
+    const ds41::kv_vmm::MapResult mr = ds41::kv_vmm::map_slabs_with_diag(
+        vmm_state_,
+        *vmm_cuda_,
+        slabs,
+        held_bytes,
+        floor_mib,
+        until,
+        [](uint64_t& mib) { return kv_vmm_read_proc_memavailable_mib(mib); },
+        [&]() {
+            vmm_cuda_->keep_released = false;
+            return vmm_cuda_->drop_held_pages();
+        },
+        [&]() { return vmm_unmap_slabs(slabs, s); },
+        vmm_last_map_diag_
+    );
     vmm_cuda_->keep_released = false;
-    // Out of time: the pages stay for the next try. Otherwise nothing is kept.
-    if ((mr != ds41::kv_vmm::MapResult::kRejectedClean || std::chrono::steady_clock::now() < until) && !vmm_cuda_->drop_held_pages()) {
-        mr = ds41::kv_vmm::MapResult::kFatal;
-    }
-    if (mr != ds41::kv_vmm::MapResult::kOk) {
-        if (mr == ds41::kv_vmm::MapResult::kFatal) vmm_faulted_ = true;
-        return mr;
-    }
-
-    // 3. Post-map MemAvailable verification BEFORE voting YES (guards against concurrent UMA allocations!).
-    uint64_t avail_after = 0ULL;
-    const bool has_after = kv_vmm_read_proc_memavailable_mib(avail_after);
-    if (!has_after || avail_after < floor_mib) {
-        if (!vmm_unmap_slabs(slabs, s)) {
-            vmm_faulted_ = true;
-            return ds41::kv_vmm::MapResult::kFatal;
-        }
-        return ds41::kv_vmm::MapResult::kRejectedClean;
-    }
-    return ds41::kv_vmm::MapResult::kOk;
+    if (mr == ds41::kv_vmm::MapResult::kFatal) vmm_faulted_ = true;
+    return mr;
 }
 
 size_t Ds41KvPool::vmm_hold_pages(size_t bytes) noexcept {

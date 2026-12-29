@@ -438,6 +438,45 @@ enum class MapResult : uint8_t {
     kFatal         = 2, // Failed with incomplete cleanup or stream sync fault (terminal!)
 };
 
+enum class MapRejectReason : uint8_t {
+    kNone              = 0,
+    kOk                = 1,
+    kFaulted           = 2,
+    kMeminfoUnreadable = 3,
+    kPreFloor          = 4,
+    kMapTimeout        = 5,
+    kMapRejected       = 6,
+    kMapFatal          = 7,
+    kPostFloor         = 8,
+    kUnmapFatal        = 9,
+};
+
+constexpr const char* map_reject_reason_str(MapRejectReason r) noexcept {
+    switch (r) {
+        case MapRejectReason::kOk:                return "ok";
+        case MapRejectReason::kFaulted:           return "faulted";
+        case MapRejectReason::kMeminfoUnreadable: return "meminfo_unreadable";
+        case MapRejectReason::kPreFloor:          return "pre_floor";
+        case MapRejectReason::kMapTimeout:        return "map_timeout";
+        case MapRejectReason::kMapRejected:       return "map_rejected";
+        case MapRejectReason::kMapFatal:          return "map_fatal";
+        case MapRejectReason::kPostFloor:         return "post_floor";
+        case MapRejectReason::kUnmapFatal:        return "unmap_fatal";
+        case MapRejectReason::kNone:
+        default:                                  return "none";
+    }
+}
+
+struct MapDiag {
+    uint64_t        avail_before_mib = 0ULL;
+    uint64_t        avail_after_mib  = 0ULL;
+    uint64_t        need_mib         = 0ULL;
+    uint64_t        floor_mib        = 0ULL;
+    bool            has_before       = false;
+    bool            has_after        = false;
+    MapRejectReason reason           = MapRejectReason::kNone;
+};
+
 // ============================================================================
 // ElasticKvVmm — Allocation-Free Transactional Slab/Granule State Machine
 // ============================================================================
@@ -744,7 +783,9 @@ public:
     // stream sync or physical rollback failed.
     // No page is asked for after `until`; what is mapped by then is rolled back (kRejectedClean).
     MapResult map_slabs(const std::vector<int32_t>& slabs, VmmBackend& backend,
-                        std::chrono::steady_clock::time_point until = std::chrono::steady_clock::time_point::max()) noexcept {
+                        std::chrono::steady_clock::time_point until = std::chrono::steady_clock::time_point::max(),
+                        bool* timed_out_out = nullptr) noexcept {
+        if (timed_out_out) *timed_out_out = false;
         if (!initialized_) return MapResult::kRejectedClean;
         if (slabs.empty()) return MapResult::kOk;
         if (slabs.size() > static_cast<size_t>(num_slabs_)) return MapResult::kRejectedClean;
@@ -797,7 +838,11 @@ public:
                         return rollback_unmapped_phase(/*must_sync_first=*/false);
                     }
                     if (refs[g] == 0u) {
-                        if (tx_newly_mapped_.size() >= tx_newly_mapped_.capacity() || std::chrono::steady_clock::now() >= until) {
+                        if (tx_newly_mapped_.size() >= tx_newly_mapped_.capacity()) {
+                            return rollback_unmapped_phase(/*must_sync_first=*/false);
+                        }
+                        if (std::chrono::steady_clock::now() >= until) {
+                            if (timed_out_out) *timed_out_out = true;
                             return rollback_unmapped_phase(/*must_sync_first=*/false);
                         }
                         const GranuleOpResult gr = backend.map_granule(b, g, gran_bytes_);
@@ -976,6 +1021,71 @@ private:
     bool gpu_sync_lost_ = false;
     bool quarantined_ = false;
 };
+
+// Shared 3-step slab-mapping flow with per-rank refusal diagnostics (pre-floor check, transactional
+// map with explicit deadline tracking, post-map floor check with rollback). Used by Ds41KvPool and
+// exercised directly by host fault-injection tests.
+template <typename ReadAvailFn, typename DropHeldFn, typename UnmapSlabsFn>
+MapResult map_slabs_with_diag(
+    ElasticKvVmm& state,
+    VmmBackend& backend,
+    const std::vector<int32_t>& slabs,
+    size_t held_bytes,
+    uint64_t floor_mib,
+    std::chrono::steady_clock::time_point until,
+    ReadAvailFn&& read_avail_mib,
+    DropHeldFn&& drop_held_pages,
+    UnmapSlabsFn&& unmap_slabs,
+    MapDiag& diag
+) {
+    diag = MapDiag{};
+    diag.floor_mib = floor_mib;
+    if (slabs.empty()) {
+        diag.reason = MapRejectReason::kOk;
+        return MapResult::kOk;
+    }
+
+    uint64_t avail_before = 0ULL;
+    const bool has_before = read_avail_mib(avail_before);
+    const size_t need_bytes = state.estimate_map_additional_bytes(slabs);
+    const size_t add_bytes  = need_bytes - std::min(need_bytes, held_bytes);
+    diag.avail_before_mib = avail_before;
+    diag.has_before       = has_before;
+    diag.need_mib         = estimate_required_mem_mib(add_bytes);
+    if (!fits_mem_floor(avail_before, has_before, floor_mib, add_bytes)) {
+        diag.reason = has_before ? MapRejectReason::kPreFloor : MapRejectReason::kMeminfoUnreadable;
+        return MapResult::kRejectedClean;
+    }
+
+    bool map_timed_out = false;
+    MapResult mr = state.map_slabs(slabs, backend, until, &map_timed_out);
+    if ((mr != MapResult::kRejectedClean || !map_timed_out) && !drop_held_pages()) {
+        mr = MapResult::kFatal;
+    }
+    if (mr != MapResult::kOk) {
+        if (mr == MapResult::kFatal) {
+            diag.reason = MapRejectReason::kMapFatal;
+        } else {
+            diag.reason = map_timed_out ? MapRejectReason::kMapTimeout : MapRejectReason::kMapRejected;
+        }
+        return mr;
+    }
+
+    uint64_t avail_after = 0ULL;
+    const bool has_after = read_avail_mib(avail_after);
+    diag.avail_after_mib = avail_after;
+    diag.has_after       = has_after;
+    if (!has_after || avail_after < floor_mib) {
+        if (!unmap_slabs()) {
+            diag.reason = MapRejectReason::kUnmapFatal;
+            return MapResult::kFatal;
+        }
+        diag.reason = has_after ? MapRejectReason::kPostFloor : MapRejectReason::kMeminfoUnreadable;
+        return MapResult::kRejectedClean;
+    }
+    diag.reason = MapRejectReason::kOk;
+    return MapResult::kOk;
+}
 
 // Rank 0 changes the pool on all ranks with one command for each growth, shrink, probe and eviction. Its tx_id only grows.
 // Behind the command the ranks vote on the ring, not over TCP: DS41_PEERS may be a Wi-Fi network, where one lost packet

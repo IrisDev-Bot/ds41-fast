@@ -1057,3 +1057,16 @@ fn json_in_the_arguments_of_a_large_request_is_counted() {
     crate::limits::release_large();
     assert!(answer.contains(" 200 "), "{:.300}", answer);
 }
+
+#[test]
+fn submit_error_retry_after_distinguishes_oom_floor_from_busy() {
+    let oom = super::submit_error(crate::ffi::DS41_ERR_OOM_FLOOR);
+    assert!(oom.starts_with("HTTP/1.1 503 Service Unavailable"), "{oom}");
+    assert!(oom.contains("\r\nRetry-After: 60\r\n"), "{oom}");
+    assert!(oom.contains("try again in a minute"), "{oom}");
+
+    let busy = super::submit_error(crate::ffi::DS41_ERR_ADMISSION);
+    assert!(busy.starts_with("HTTP/1.1 503 Service Unavailable"), "{busy}");
+    assert!(busy.contains("\r\nRetry-After: 5\r\n"), "{busy}");
+    assert!(!busy.contains("try again in a minute"), "{busy}");
+}
