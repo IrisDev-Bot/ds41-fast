@@ -218,7 +218,7 @@ It does the same for `DS41_TP3_ROUTER_RANK2`: the router alone on rank 2, and th
 
 ## Benchmarks
 
-**Newest numbers:** [this version against v0.20.4](benchmarks.md#against-v0204). The tables below are older.
+**Newest numbers:** [v0.21.0 against v0.20.4](benchmarks.md#against-v0204). The tables below are older.
 
 Three NVIDIA DGX Sparks in a switchless 200G RoCE ring, default settings, CUDA&nbsp;13.5.79 build, GPU clock capped at 2,200&nbsp;MHz, vision on. Each heading names its version.
 

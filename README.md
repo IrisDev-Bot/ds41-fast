@@ -4,7 +4,7 @@
 
 There is no framework underneath. A custom C++/CUDA engine runs the model, the Sparks talk to each other over 200G RoCE, and a small Rust server speaks the OpenAI and Anthropic APIs. One or two Sparks keep the most used experts in RAM and read the others from the SSD.
 
-Version **v0.20.4** · [Changelog](CHANGELOG.md) · [Quick start](#-quick-start) · [Docs](#-docs)
+Version **v0.21.0** · [Changelog](CHANGELOG.md) · [Quick start](#-quick-start) · [Docs](#-docs)
 
 ## 🧭 Pick your topology
 
@@ -35,7 +35,7 @@ All of this is on by default. You can also [turn vision off](docs/vision.md#enab
 
 ## 📊 Performance
 
-**v0.20.4 → [this version](#open-version-number)**, in tok/s, more is better. Default settings, vision on, CUDA 13.5.79 build, GPU clock capped at 2,200&nbsp;MHz. Three and four Sparks run in a cable ring. Some numbers come from an earlier build of this version ([which](docs/benchmarks.md#against-v0204)).
+**v0.20.4 → v0.21.0**, in tok/s, more is better. Default settings, vision on, CUDA 13.5.79 build, GPU clock capped at 2,200&nbsp;MHz. Three and four Sparks run in a cable ring. Some numbers come from an earlier build of v0.21.0 ([which](docs/benchmarks.md#against-v0204)).
 
 [`speedbench`](https://github.com/knapcio/speedbench): one chat, and reading a new text
 
@@ -57,7 +57,7 @@ Measured the way [`sparkDash`](https://github.com/MiaAI-Lab/sparkDash) does it: 
 | Reading 32K tokens | 17,116 → **17,149** | 13,829 → **13,851** | 8,621 → **9,238** | 4,821† |
 | Reading 128K tokens | 18,485 → **18,441** | 14,774 → **14,782** | 9,184 → **9,896** | 5,312† |
 
-Reading is the length of the text divided by the time to the first token. The texts of the two programs differ, so compare only within a table. In reading, differences of up to 1% say nothing. †v0.20.0: with one Spark I timed the reading of this version only with my own texts, and it did not clearly change. [More results and how they were measured](docs/benchmarks.md#against-v0204).
+Reading is the length of the text divided by the time to the first token. The texts of the two programs differ, so compare only within a table. In reading, differences of up to 1% say nothing. †v0.20.0: with one Spark I timed the reading of v0.21.0 only with my own texts, and it did not clearly change. [More results and how they were measured](docs/benchmarks.md#against-v0204).
 
 More: [benchmarks and methods](docs/benchmarks.md), and all results of each topology on its page.
 

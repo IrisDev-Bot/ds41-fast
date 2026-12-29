@@ -39,9 +39,9 @@ This guide builds the CUDA library and Rust frontend once, packs the model, and 
 
 **No repacking is needed.** Keep your existing packs and Engram tables. Only `ds41-serve` and `libds41_fast.so` change.
 
-**v0.20.4 has startup protocol revision 29, v0.20.3 has 28; v0.20.1 and v0.20.2 have 27. The version after v0.20.4 has 30.** Upgrade all ranks together: the launcher checks binary hashes across all nodes.
+**v0.21.0 has startup protocol revision 30, v0.20.4 has 29, v0.20.3 has 28; v0.20.1 and v0.20.2 have 27.** Upgrade all ranks together: the launcher checks binary hashes across all nodes.
 
-**Always update both files together, on every node.** Since v0.20.0 the server and the library refuse to run with one of v0.19.0 or older, and those of v0.20.4 with any older one. Two versions with the same number of the C interface, such as v0.18.0 and v0.19.0, can start together, and nothing says that they do not match. The launcher only compares each file across the nodes.
+**Always update both files together, on every node.** Since v0.20.0 the server and the library refuse to run with one of v0.19.0 or older, those of v0.20.4 and v0.21.0 with any older one. Two versions with the same number of the C interface, such as v0.18.0 and v0.19.0, can start together, and nothing says that they do not match. The launcher only compares each file across the nodes.
 
 1. Stop the cluster: `scripts/cluster_stop.sh --config cluster.conf`
 2. Check out the new release and run the [build step](#1-build-on-gb10) on rank 0 (four Sparks in a ring: rebuild with `SPARKNET_DIR`, see the [ring guide](switchless-ring.md#build)).
@@ -58,9 +58,9 @@ scripts/cluster_start.sh --config cluster.conf
 
 Native Vision (on by default since v0.10.1) binds the 266 vision tensors zero-copy from the `rank0.ds41` you already have; no repacking is needed. When upgrading from v0.10.0 to v0.10.1, update the launcher and `ds41-serve` together on all nodes (`libds41_fast.so` is unchanged).
 
-### Upgrading from v0.20.4 to the next version
+### Upgrading to v0.21.0
 
-The same steps as for v0.20.3 below. Both files are new, and they refuse to run with a server, a library or another Spark of v0.20.4 or older. Packs and settings stay as they are.
+The same steps as for v0.20.3 below. Both files are new, and v0.21.0 refuses to run with a server, a library or another Spark of an older version. Packs and settings stay as they are. Only `DS41_PROPCAL_ONLINE=1` no longer starts together with some values of `DS41_SPEC_VERIFY_MODE` ([changelog](../CHANGELOG.md), under "Fixed").
 
 **New defaults with two and four Sparks:** pictures are encoded beside the running answers, and a request may have 128&nbsp;MiB. To go back, add `DS41_VISION_ASYNC=0 DS41_HTTP_BODY_MIB=32` inside the parentheses of `DS41_ENV=( ... )` ([more](vision.md#images-without-a-decode-pause-ds41_vision_async)).
 

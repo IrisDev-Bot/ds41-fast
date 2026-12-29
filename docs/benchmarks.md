@@ -25,7 +25,7 @@ The tables on this page were not measured again for v0.15.0, so each one names i
 
 To run them yourself, see [Qualify and measure](running.md#qualify-and-measure).
 
-## <a id="against-v0204"></a>[This version](#open-version-number) against v0.20.4
+## <a id="against-v0204"></a>v0.21.0 against v0.20.4
 
 Measured on 2026-12-29. Default settings, CUDA 13.5.79 build, vision on, GLP off, GPU clock capped at 2,200&nbsp;MHz, the same Sparks and the same questions for both versions.
 
@@ -204,7 +204,7 @@ Our own texts, median seconds to the first token, less is better. The new prompt
 
 One chat that writes a list and a source file from its history once more with small changes, behind 40K tokens, at temperature 0 and without thinking: 134.5 → **134.6**&nbsp;tok/s (no clear change). Most of such a text is copied, so it is much faster than new text.
 
-Measured with an earlier build of this version, except for the two tables on reading as in `sparkDash` and with `speedbench`, which ran with the libraries of the release. On two Sparks the engine makes the same choices in both builds.
+Measured with an earlier build of v0.21.0, except for the two tables on reading as in `sparkDash` and with `speedbench`, which ran with the libraries of the release. On two Sparks the engine makes the same choices in both builds.
 
 The memory was sorted in all four starts that count. Two more starts of the new version were stopped before the first question and repeated: getting the free memory took longer than the limit of 8&nbsp;s, so the engine did not sort it. The third try counted. The release waits up to 15&nbsp;s, which helps in most of these cases, but not in all.
 
@@ -240,7 +240,7 @@ Our own texts, median seconds to the first token, less is better. The new prompt
 | Next turn, 100 tokens | 2.295 | **2.302** | no clear change |
 | Next turn, 300 tokens | 4.510 | **4.477** | −0.7% |
 
-Measured with an earlier build of this version. The release differs from it on one Spark in three points: it takes requests of up to 32&nbsp;MiB instead of 128, waits up to 15&nbsp;s instead of 8 for the free memory, and encodes pictures inside the request again. None of them changes a choice of the engine in these questions.
+Measured with an earlier build of v0.21.0. The release differs from it on one Spark in three points: it takes requests of up to 32&nbsp;MiB instead of 128, waits up to 15&nbsp;s instead of 8 for the free memory, and encodes pictures inside the request again. None of them changes a choice of the engine in these questions.
 
 In the last of the four starts, one of v0.20.4, 0.6% fewer experts were in RAM, so the new version may look slightly too good in one of the two pairs. Two starts of the same version differed by up to 0.5% with one chat, 0.9% with 4 and 8 chats, 1.2% in reading new prompts of 32K and 128K tokens, and 1.5% in the next turn of 300 tokens. So only the gains in writing are clear.
 
@@ -405,7 +405,7 @@ Run via `python3 -B -m sim.ds41sim calibrate` (12/12 pass):
 
 | Feature | Verdict | Delta | Notes |
 | :--- | :--- | ---: | :--- |
-| `chained_dspark_skeleton_sam_superblock` | **KEEP** | `+34.75%` | Breaks `block=5` ceiling on 1214 code and parallel tools. Not confirmed on real answers, removed after v0.20.4 except on three Sparks |
+| `chained_dspark_skeleton_sam_superblock` | **KEEP** | `+34.75%` | Breaks `block=5` ceiling on 1214 code and parallel tools. Not confirmed on real answers, removed in v0.21.0 except on three Sparks |
 | `certified_csa2_subpage_pruning_512k` | **KEEP** | `+16.57%` | Higham-certified `0/512` diffs at 512K context |
 | `confidence_row_auction_c16` | **KEEP** | `+16.18%` | Fixed `B=64` budget across 16 streams |
 | `interleaved_short_prefill_c16` | **KEEP** | `-79.90%` | C16 short-prompt p50 TTFT (`3092 -> 622 ms`) |

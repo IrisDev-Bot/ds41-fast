@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## v0.21.0 — 2026-12-29
+
+Faster long prompts with two Sparks, faster answers with one, larger requests and more new pictures with two and four, WebP pictures, and many repairs.
 
 **Added**
 
@@ -48,7 +50,7 @@
 
 **New settings:** most of them are off. What each one does and its default are in the [table of defaults](docs/tuning.md#shipped-defaults).
 
-**Upgrade:** stop all Sparks, replace the server **and** the library on all of them, renew `scripts/`, then start ([steps](docs/running.md#upgrading-from-v0204-to-the-next-version)). A Spark with this version and one with v0.20.4 or older refuse to start together. The packs stay the same, the settings too, except `DS41_PROPCAL_ONLINE=1` together with `block` or `c1_block` (see "Fixed"). Without a switch, two and four Sparks get the new limits for requests and pictures ([how to go back](docs/running.md#upgrading-from-v0204-to-the-next-version)).
+**Upgrade:** stop all Sparks, replace the server **and** the library on all of them, renew `scripts/`, then start ([steps](docs/running.md#upgrading-to-v0210)). A Spark with this version and one with v0.20.4 or older refuse to start together. The packs stay the same, the settings too, except `DS41_PROPCAL_ONLINE=1` together with `block` or `c1_block` (see "Fixed"). Without a switch, two and four Sparks get the new limits for requests and pictures ([how to go back](docs/running.md#upgrading-to-v0210)).
 
 ## v0.20.4 — 2026-12-28
 
