@@ -161,18 +161,61 @@ size_t room(size_t later, uint64_t keep_free_mib) {
     return free_mib <= taken ? 0u : static_cast<size_t>(((free_mib - taken) << 20) / (kPageBytes + kHandleBytes));
 }
 
-// Takes n pages with a handle each and finds their kinds. `later`: pages that the caller takes afterwards.
-std::vector<uint8_t> sorted_pages(Pages& mem, size_t n, size_t later, uint64_t keep_free_mib, page_sort::Report& r) {
-    need(n >= static_cast<size_t>(page_sort::kMinPages), "too few pages to sort", true);
+// Takes up to n pages with a handle each and finds their kinds. `min_pages`: fewest pages needed for hot weights and the stock
+// for take(). `later`: pages that the caller takes afterwards.
+std::vector<uint8_t> sorted_pages(Pages& mem, size_t n, size_t min_pages, size_t later, uint64_t keep_free_mib, page_sort::Report& r) {
+    const size_t floor_pages = std::max(min_pages, static_cast<size_t>(page_sort::kMinPages));
+    need(n >= floor_pages, "too few pages to sort", true);
+    const bool exact = g_steps_left.load() >= 0; // fault-injection tests count exact take steps
+    const auto start = std::chrono::steady_clock::now();
+    const auto late  = [&]() {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() > sort_memory::kTakeMs;
+    };
+    sort_memory::TakeCliffWatch cliff;
+    size_t taken = 0u;
     for (size_t i = 0; i < n; ++i) {
-        if (i % 256u == 0u) room_for(n - i + later, n - i, keep_free_mib);
+        if (i % sort_memory::kLookEvery == 0u) {
+            cliff.reset_window();
+            if (!exact && late()) {
+                if (i >= floor_pages && i * 10u >= n * 9u) {
+                    std::fprintf(stderr, "[ds41_pages] weights: %zu of %zu pages, time limit\n", i, n);
+                    break;
+                }
+                need(false, "taking the pages took too long", true);
+            }
+            if (!exact && i >= floor_pages && i * 10u >= n * 9u) {
+                const size_t step_n = std::min(sort_memory::kLookEvery, n - i);
+                const uint64_t need_mib = keep_free_mib + (((step_n + later) * kPageBytes + step_n * kHandleBytes) >> 20);
+                if (free_now() < need_mib) {
+                    std::fprintf(stderr, "[ds41_pages] weights: %zu of %zu pages, free memory limit\n", i, n);
+                    break;
+                }
+            } else {
+                room_for(n - i + later, n - i, keep_free_mib);
+            }
+        }
+        const auto t_create = std::chrono::steady_clock::now();
         need(mem.take(kPageBytes), "no memory");
+        const double create_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_create).count();
+        taken = i + 1u;
+        if (!exact && taken < n && cliff.observe(create_ms, taken, n, floor_pages)) {
+            std::fprintf(stderr, "[ds41_pages] weights: %zu of %zu pages, compaction cliff (%d slow creates, %.1f ms)\n",
+                         taken, n, cliff.slow_calls, cliff.slow_ms);
+            break;
+        }
+        if (!exact && taken < n && create_ms >= sort_memory::TakeCliffWatch::kSlowCreateMs && late()) {
+            if (taken >= floor_pages && taken * 10u >= n * 9u) {
+                std::fprintf(stderr, "[ds41_pages] weights: %zu of %zu pages, time limit\n", taken, n);
+                break;
+            }
+            need(false, "taking the pages took too long", true);
+        }
     }
-    std::vector<size_t> at(n);
+    std::vector<size_t> at(taken);
     std::iota(at.begin(), at.end(), size_t{0});
     need(mem.map(at), "no mapping");
-    std::vector<uint8_t> kind(n);
-    const bool ok = page_sort::sort_pages(mem.base(), n, kSortMs, kind.data(), &r);
+    std::vector<uint8_t> kind(taken);
+    const bool ok = page_sort::sort_pages(mem.base(), taken, kSortMs, kind.data(), &r);
     if (r.broken) mem.abandon(); // the GPU may still read
     need(mem.unmap(), "no way back");
     need(ok, r.why && *r.why ? r.why : "two kinds could not be shown", !r.call_failed);
@@ -230,7 +273,7 @@ void build(Pages& slab, const std::vector<int>& layer, const LayerBytes& later, 
     s.stock.reset();
     auto pool = std::make_unique<Pages>(on_this_gpu());
     page_sort::Report          r;
-    const std::vector<uint8_t> kind = sorted_pages(*pool, n, rest, keep_free_mib, r);
+    const std::vector<uint8_t> kind = sorted_pages(*pool, n, least, rest, keep_free_mib, r);
     Piles                      piles(kind, wanted);
     need(piles.enough(wanted), "too few pages of a known kind", true);
 
