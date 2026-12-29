@@ -8500,7 +8500,7 @@ fn handle_http_with_backend<B: EngineBackend>(
             let longest = max_len.saturating_sub(1).min(MAX_TOKENS_CAP as usize); // a prompt has at least one token
             let default = longest.min(DEFAULT_MAX_TOKENS as usize);
             let models: Vec<String> = std::iter::once(&catalog.primary_id).chain(&catalog.glp_id).map(|id| format!(
-                r#"{{"id":"{}","object":"model","owned_by":"ds41","max_model_len":{max_len},"max_output_tokens":{longest},"default_output_tokens":{default}}}"#,
+                r#"{{"id":"{}","object":"model","owned_by":"ds41","reasoning_effort_presets":[0,25,50,75,100],"max_model_len":{max_len},"max_output_tokens":{longest},"default_output_tokens":{default}}}"#,
                 json_escape(id),
             )).collect();
             let body = format!(r#"{{"object":"list","data":[{}]}}"#, models.join(","));
@@ -15411,7 +15411,35 @@ sys.stdout.buffer.write(out.tobytes())
         }
     }
 
+    #[test]
+    fn models_list_reasoning_effort_presets() {
+        let mut backend = ScriptedBackend::new(vec![]);
+        for (catalog, count) in [(ModelCatalog::single("base"), 1), (ModelCatalog::dual("base", "glp"), 2)] {
+            backend.catalog = catalog;
+            let reply = handle_http_with_backend(
+                &backend, default_fallback_tokenizer(), false, "GET /v1/models HTTP/1.1\r\n\r\n", &|| false,
+            );
+            assert!(reply.starts_with("HTTP/1.1 200 OK"), "{reply}");
+            let body = parse_json(reply.split_once("\r\n\r\n").unwrap().1).unwrap();
+            let models = body.get("data").unwrap().as_arr().unwrap();
+            assert_eq!(models.len(), count);
+            for model in models {
+                assert_eq!(model.get("reasoning_effort_presets").unwrap().to_json_string(), "[0,25,50,75,100]");
+            }
+        }
+
+        let mut prompts = std::collections::HashSet::new();
+        for effort in [0, 25, 50, 75, 100] {
+            let root = parse_json(&format!(
+                r#"{{"messages":[{{"role":"user","content":"Hi"}}],"reasoning_effort":{effort}}}"#
+            )).unwrap();
+            let (_, prompt, _) = prepare_chat(&root).unwrap();
+            assert!(prompts.insert(prompt.text), "duplicate prompt at effort {effort}");
+        }
+    }
+
     struct ScriptedBackend {
+        catalog: ModelCatalog,
         max_model_len: usize,
         steps: Mutex<Vec<Vec<StepResult>>>,
         prefix: Option<ffi::Ds41PrefixInfo>,
@@ -15423,6 +15451,7 @@ sys.stdout.buffer.write(out.tobytes())
     impl ScriptedBackend {
         fn new(streams: Vec<Vec<StepResult>>) -> Self {
             Self {
+                catalog: ModelCatalog::single(DEFAULT_MODEL_ID),
                 max_model_len: 4096,
                 steps: Mutex::new(streams),
                 prefix: None,
@@ -15467,6 +15496,10 @@ sys.stdout.buffer.write(out.tobytes())
     }
 
     impl EngineBackend for ScriptedBackend {
+        fn model_catalog(&self) -> ModelCatalog {
+            self.catalog.clone()
+        }
+
         fn budget_enabled(&self) -> bool {
             true
         }

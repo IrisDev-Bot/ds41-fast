@@ -473,7 +473,7 @@ Prompts are byte-identical, control tokens included, to the official DeepSeek-V4
 | `top_p`, `top_k`, `min_p` | Served exactly, also together ([order and speed](tuning.md#top_p-top_k-and-min_p)). `/v1/responses` takes only `top_p`. Without `temperature`, it is 1. At `temperature: 0` and for prompt scoring they change nothing. |
 | `frequency_penalty`, `presence_penalty`, `repetition_penalty` on `/v1/chat/completions` | Not supported: the fields are ignored |
 | `stream_options: {"include_usage": true}` | On `/v1/chat/completions` and `/v1/completions`: a stream ends with one more chunk that has the token usage and an empty `choices` list, as in the OpenAI API. Without it a stream has no usage |
-| `GET /v1/models` | Lists the model with `max_model_len`, `max_output_tokens` (the most that `max_tokens` can ask for) and `default_output_tokens` (used without `max_tokens`) |
+| `GET /v1/models` | Lists each model with `max_model_len`, `max_output_tokens` (the most that `max_tokens` can ask for), `default_output_tokens` (used without `max_tokens`) and `reasoning_effort_presets` (suggested values `[0,25,50,75,100]`, with `0` for thinking off) |
 | `POST /tokenize` | `{"prompt": "...", "add_special_tokens": false}` returns `tokens`, `count` and `max_model_len` |
 | `POST /detokenize` | `{"tokens": [...]}` returns the text as `prompt` |
 | `cache_salt` | String up to 4,096 bytes. Requests with different salts never share a cached prefix. Only for `/v1/chat/completions` and `/v1/completions` without images; HTTP `400` elsewhere |
