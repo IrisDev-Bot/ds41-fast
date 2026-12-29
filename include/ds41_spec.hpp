@@ -11,6 +11,7 @@
 #include <cstring>
 #include <limits>
 #include <type_traits>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -2879,6 +2880,7 @@ struct ParkedShareLink {
     int32_t  donor_slot   = -1;
     uint64_t donor_serial = 0ULL;
     int32_t  tokens       = 0;
+    bool     whole        = false; // the whole prompt came from the donor: a repeated question
 };
 
 class ParkedSlotPrefixManager {
@@ -2897,11 +2899,15 @@ public:
 
     struct ParkedSlot {
         int32_t slot_id = -1;
+        // Only with DS41_PREFIX_BRANCHES. arrival: a new chat that came when more than `tree_max_` states were parked. used: a
+        // later request started from its checkpoint. resume_end: a cancelled prompt can be replayed up to here.
+        bool arrival = false, used = false;
         uint64_t namespace_id = 0ULL;
         uint64_t salt_id = 0ULL; // exact per-request salt identifier (0 = default namespace)
         uint64_t lru_tick = 0;
         uint64_t serial = 0;  // unique per park_slot call
         int32_t kv_tokens = 0;
+        int32_t resume_end = 0;
         std::vector<int32_t> tokens;
         std::vector<CheckpointEntry> checkpoints;
         ShareLink share{};
@@ -2982,11 +2988,13 @@ public:
     }
 
     // DS41_PREFIX_CHAIN_MAX: members of `slot_id`'s lineage to evict so that at most `max_members`
-    // stay parked; oldest (LRU) first, never `slot_id` itself.
+    // stay parked; oldest (LRU) first, never `slot_id` itself. With DS41_PREFIX_BRANCHES only the conversation that ends in
+    // `slot_id` counts: the slot and the states it came from, up to a state with several parked children, which others use too.
     std::vector<int32_t> lineage_cap_victims(int32_t slot_id, int32_t max_members) const {
-        std::vector<int32_t> members = lineage(slot_id);
-        std::vector<int32_t> victims;
-        if (max_members <= 0 || static_cast<int32_t>(members.size()) <= max_members) return victims;
+        std::vector<int32_t> members, victims;
+        if (max_members <= 0) return victims;
+        members = branches_ ? conversation(slot_id) : lineage(slot_id);
+        if (static_cast<int32_t>(members.size()) <= max_members) return victims;
         std::sort(members.begin(), members.end(), [&](int32_t a, int32_t b) {
             const uint64_t ta = parked_.at(a).lru_tick, tb = parked_.at(b).lru_tick;
             return ta != tb ? ta < tb : a < b;
@@ -2999,6 +3007,26 @@ public:
         return victims;
     }
 
+    // `slot_id` and the states that it came from, newest first, up to a state with several parked children.
+    std::vector<int32_t> conversation(int32_t slot_id) const {
+        std::vector<int32_t> out;
+        if (!is_parked(slot_id)) return out;
+        for (int32_t s = slot_id;;) { // ends: a donor was parked before its child
+            out.push_back(s);
+            const ShareLink& up = parked_.at(s).share;
+            if (!link_live(up) || parked_children(up.donor_slot) > 1) return out;
+            // A replay well inside the donor starts another conversation.
+            if (usable_end(parked_.at(up.donor_slot)) - up.tokens > 2048) return out;
+            s = up.donor_slot;
+        }
+    }
+
+    int32_t parked_children(int32_t slot_id) const noexcept {
+        return static_cast<int32_t>(std::count_if(parked_.begin(), parked_.end(), [&](const auto& kv) {
+            return kv.second.share.donor_slot == slot_id && link_live(kv.second.share);
+        }));
+    }
+
     // Park serial of a parked slot (0 if not parked); identifies a donor for ShareLink.
     uint64_t parked_serial(int32_t slot_id) const noexcept {
         auto it = parked_.find(slot_id);
@@ -3008,7 +3036,10 @@ public:
     // Mark a parked slot as recently used (a non-consuming adoption read it).
     void touch(int32_t slot_id) noexcept {
         auto it = parked_.find(slot_id);
-        if (it != parked_.end()) it->second.lru_tick = ++lru_clock_;
+        if (it != parked_.end()) {
+            it->second.lru_tick = ++lru_clock_;
+            if (branches_) it->second.used = true;
+        }
     }
 
     void set_split_key(int32_t slot_id, uint64_t key) noexcept {
@@ -3049,7 +3080,8 @@ public:
         uint64_t namespace_id,
         uint64_t salt_id = 0ULL,
         bool allow_without_checkpoint = false,
-        ShareLink share = ShareLink{}
+        ShareLink share = ShareLink{},
+        int32_t resume_end = 0
     ) {
         if (slot_id < 0 || tokens.empty()) return false;
         const int32_t tok_sz = static_cast<int32_t>(tokens.size());
@@ -3074,7 +3106,12 @@ public:
         ps.lru_tick = ++lru_clock_;
         ps.serial = ++serial_clock_;
         ps.kv_tokens = tok_sz;
+        if (!branches_) share.whole = false;
         ps.share = share;
+        if (branches_) {
+            ps.resume_end = resume_end;
+            ps.arrival = tree_max_ >= 8u && parked_.size() > tree_max_ && share.donor_slot < 0;
+        }
         ps.tokens = std::move(tokens);
         ps.checkpoints = std::move(valid_ckpts);
         parked_[slot_id] = std::move(ps);
@@ -3214,7 +3251,7 @@ public:
     // used conversation goes first and the current one keeps its pages (evicting one member of
     // a share chain frees only its unshared pages). Inside the chosen lineage the oldest member
     // goes first. Without share links this is plain LRU by tick, then slot id.
-    int32_t select_lru_evict_slot(int32_t exclude_slot_id = -1) const {
+    int32_t select_lru_evict_slot_lineage(int32_t exclude_slot_id = -1) const {
         // Allocation-free fast path covering all production max_slots (<= 128 parked slots):
         // computes exact same connected-component lineage effective tick without heap allocs!
         // Note: use literal 128u in std::array<..., 128u> (not a function-local constexpr) so
@@ -3316,8 +3353,113 @@ public:
         return victim;
     }
 
+    // DS41_PREFIX_BRANCHES (default off): the rules for conversations with one beginning. Off = by lineage only, as in v0.20.3.
+    void set_branches(bool on) noexcept { branches_ = on; }
+    bool branches() const noexcept { return branches_; }
+
+    // Parked states of one tree (joined by live links, several conversations with one beginning) above which that tree gives
+    // way before other conversations do. 0 = no such limit.
+    void set_tree_max(size_t states) noexcept { tree_max_ = states; }
+
+    // Whether a prompt can replay from inside a parked state (DS41_PREFIX_RESUME).
+    void set_replay(bool on) noexcept { replay_ = on; }
+
+    // The parked slot to evict when somebody needs its place (-1 if none, never `exclude_slot_id`), with DS41_PREFIX_BRANCHES in
+    // this order:
+    // 1. The answer to a repeated question ("try again"), while the state it came from is there. It has read nothing itself, and
+    //    the next turn starts from that state, so it costs nothing.
+    // 2. What costs little to lose: a state that a later turn covers, a short one with others beside it, and one that looks like
+    //    a side question: at most 512 new tokens, asked right behind a turn that was not itself right behind another one.
+    // 3. A state that its only follow-up holds (that can be a side question, and then the next turn would still need the state),
+    //    and the common beginning of several conversations, from which one more may start. "Try again" or an edit of the last
+    //    message goes back to such a state. It replays about 5K tokens from the later one, less than another chat would lose.
+    //    Without replay (DS41_PREFIX_RESUME=0) it would read everything, so there the state stays with its conversation.
+    // 4. A conversation of a tree with more than `tree_max_` states: many helpers give way before an older chat does. Helpers
+    //    whose common beginning has gone are no tree any more and count as single conversations.
+    // 5. Any other conversation.
+    // Answers do not count as lost: no later prompt takes over the rows that an answer wrote, it reads them itself.
+    // While new helpers start from a recent state in a full cache, recent states of a tree within its limit are no 2 or 3.
+    // In 1 to 3 the least recently used state goes first, in 4 and 5 the least recently used conversation: a state is as recent
+    // as the newest one that came from it.
+    int32_t select_lru_evict_slot(int32_t exclude_slot_id = -1) const {
+        if (!branches_) return select_lru_evict_slot_lineage(exclude_slot_id);
+        EvictNode fixed[128]; // no heap allocation with up to 128 parked slots; an engine has at most 64
+        std::vector<EvictNode> more;
+        const size_t n_parked = parked_.size();
+        if (n_parked > 128u) more.resize(n_parked);
+        EvictNode* const v = n_parked > 128u ? more.data() : fixed;
+        size_t at = 0u;
+        for (const auto& kv : parked_) v[at++] = {&kv.second, 0u, 0u, 1u, kv.second.lru_tick, 0};
+        std::sort(v, v + n_parked, [](const EvictNode& a, const EvictNode& b) { return a.p->serial < b.p->serial; }); // donors first
+        for (size_t i = 0u; i < n_parked; ++i) {
+            const ShareLink& l = v[i].p->share;
+            v[i].donor = i; // itself: the first state of a tree
+            for (size_t d = 0u; l.tokens > 0 && d < i; ++d) {
+                if (v[d].p->serial == l.donor_serial && v[d].p->slot_id == l.donor_slot) v[i].donor = d;
+            }
+            // Sharing a small part of a long chat must not charge it for the whole tree.
+            if (v[i].donor != i && l.tokens < usable_end(*v[v[i].donor].p) / 4) v[i].donor = i;
+            if (v[i].donor != i) ++v[v[i].donor].children;
+        }
+        bool recent_fork = false;
+        for (size_t i = n_parked; i-- > 0u;) {
+            EvictNode &n = v[i], &d = v[n.donor];
+            if (n.donor == i) continue;
+            d.newest = std::max(d.newest, n.newest);
+            d.tree += n.tree;
+            const bool alone = d.children == 1u;
+            const int32_t from = n.p->share.tokens; // where its own part begins, rounded down to a page
+            const bool repeat = n.p->share.whole;
+            if (repeat) {
+                n.turn = 1;
+                continue;
+            }
+            const int32_t end = usable_end(*d.p);
+            if (end - from < 128) {
+                const uint64_t age = lru_clock_ - d.p->lru_tick;
+                if (d.p->arrival && age < 2 * tree_max_ && (!alone || age <= 1)) recent_fork = true;
+
+                // A short question immediately after a turn, outside a run of consecutive turns.
+                const int32_t own = usable_end(*n.p) - end, after = usable_end(*n.p) - d.p->kv_tokens;
+                const bool short_turn = (own > 0 && own <= 512) || (after > 0 && after <= 512);
+                const bool side = tree_max_ > 4u && !n.children && !n.p->used && short_turn &&
+                                  n.p->serial == d.p->serial + 1 && d.p->share.donor_serial + 1 != d.p->serial;
+                if (side || (!alone && usable_end(*n.p) - from <= kCheapTokens)) n.turn = 2;
+            }
+            if (d.turn != 2 && end - from <= 128) {
+                const bool last_step = alone && n.children == 0u;
+                if (!last_step || replay_) d.turn = last_step || (!alone && d.donor == n.donor) ? 3 : 2;
+            }
+        }
+        int32_t victim = -1;
+        std::tuple<int, uint64_t, uint64_t> best{};
+        for (size_t i = 0u; i < n_parked; ++i) {
+            EvictNode& n = v[i];
+            n.tree = v[n.donor].tree;
+            // Helpers arrive in a full cache: older chats go before recent checkpoints.
+            if (recent_fork && n.tree <= tree_max_ && n.turn > 1 && lru_clock_ - n.p->lru_tick < 2 * tree_max_) n.turn = 0;
+            const bool cheap = n.turn != 0;
+            if (!cheap) n.turn = tree_max_ > 0u && n.tree > tree_max_ ? 4 : 5;
+            const std::tuple<int, uint64_t, uint64_t> order{n.turn, cheap ? n.p->lru_tick : n.newest, n.p->lru_tick};
+            if (n.p->slot_id == exclude_slot_id || (victim >= 0 && order >= best)) continue;
+            victim = n.p->slot_id;
+            best = order;
+        }
+        return victim;
+    }
+
+    // With DS41_PREFIX_BRANCHES a child keeps its link: it still holds the pages that the evicted state had from its own donor.
     bool evict_slot(int32_t slot_id) {
-        return parked_.erase(slot_id) > 0u;
+        const auto it = parked_.find(slot_id);
+        if (it == parked_.end()) return false;
+        const ShareLink up = it->second.share;
+        const bool up_live = branches_ && link_live(up);
+        for (auto& kv : parked_) {
+            ShareLink& l = kv.second.share;
+            if (up_live && l.donor_slot == slot_id && link_live(l)) l = {up.donor_slot, up.donor_serial, std::min(l.tokens, up.tokens)};
+        }
+        parked_.erase(it);
+        return true;
     }
 
     int32_t parked_slot_kv_tokens(int32_t slot_id) const noexcept {
@@ -3326,10 +3468,29 @@ public:
     }
 
 private:
+    static constexpr int32_t kCheapTokens = 1024;
+    // A cancelled prefill can extend beyond its adopted prompt checkpoint.
+    static int32_t usable_end(const ParkedSlot& p) noexcept {
+        int32_t end = p.resume_end;
+        for (const CheckpointEntry& c : p.checkpoints) {
+            if (c.ckpt_id != 1) end = std::max(end, c.seq_len); // 1 = the end of the answer
+        }
+        return end > 0 ? end : p.kv_tokens;
+    }
+    struct EvictNode {
+        const ParkedSlot* p = nullptr;
+        size_t donor = 0u, children = 0u, tree = 1u; // tree: its size, complete at the first state
+        uint64_t newest = 0u;
+        int turn = 0;
+    };
+
     int32_t min_prefix_tokens_ = kDefaultMinPrefixTokens;
     uint64_t cache_namespace_id_ = 0ULL;
     uint64_t lru_clock_ = 0u;
     uint64_t serial_clock_ = 0u;
+    size_t tree_max_ = 0u;
+    bool replay_ = true;
+    bool branches_ = false;
     std::unordered_map<int32_t, ParkedSlot> parked_;
 };
 

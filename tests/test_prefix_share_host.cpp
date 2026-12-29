@@ -904,6 +904,168 @@ static void test_lineage_lru_and_cap() {
     REQUIRE(m.lineage(10) == (std::vector<int32_t>{10}));
 }
 
+// The same with DS41_PREFIX_BRANCHES.
+static void test_branches_and_cap() {
+    ParkedSlotPrefixManager m;
+    m.set_branches(true);
+    auto park = [&](int slot, int donor) {
+        ParkedSlotPrefixManager::ShareLink l{};
+        if (donor >= 0) l = {donor, m.parked_serial(donor), 3584}; // more than 1,024 tokens of its own
+        REQUIRE(m.park_slot(slot, std::vector<int32_t>(5000, slot), {{0, 5000}}, false, l));
+    };
+    park(10, -1);            // conversation X: 10 <- 11 <- 12 (chain), oldest root
+    park(20, -1);            // conversation Y: single slot, parked after X's root
+    park(11, 10);
+    park(12, 11);
+    REQUIRE(m.lineage(12) == (std::vector<int32_t>{10, 11, 12}));
+    REQUIRE(m.lineage(20) == (std::vector<int32_t>{20}));
+    // Plain LRU would take 10 (X's root, oldest tick) although X is the most recent lineage.
+    REQUIRE(m.select_lru_evict_slot() == 20);
+    REQUIRE(m.select_lru_evict_slot(20) == 10);   // then X, root first
+    m.touch(20);                                  // Y becomes the most recent lineage
+    REQUIRE(m.select_lru_evict_slot() == 10);
+    // Lineage cap: at most 2 members of X stay; the oldest goes, never the just-parked slot.
+    REQUIRE(m.lineage_cap_victims(12, 2) == (std::vector<int32_t>{10}));
+    REQUIRE(m.lineage_cap_victims(12, 3).empty());
+    REQUIRE(m.lineage_cap_victims(12, 0).empty());
+    m.touch(10);
+    m.touch(11);                                  // 12 is the oldest now: the slot itself is never a victim
+    REQUIRE(m.lineage_cap_victims(12, 1) == (std::vector<int32_t>{10, 11}));
+    REQUIRE(m.lineage_cap_victims(10, 1).empty()); // only what a slot came from; a slot that has just parked has no children
+    // 12 still holds the pages of 10 when 11 between them goes: one lineage, counted once, reached from both ends (faults).
+    const uint64_t before = m.total_parked_kv_tokens();
+    REQUIRE(m.evict_slot(11));
+    REQUIRE(m.lineage(12) == (std::vector<int32_t>{10, 12}) && m.lineage(10) == m.lineage(12));
+    REQUIRE(m.total_parked_kv_tokens() == before - (5000 - 3584));
+    // Without its first state, or taken over by a request, a donor leaves its children on their own.
+    REQUIRE(m.evict_slot(10));
+    REQUIRE(m.lineage(12) == (std::vector<int32_t>{12}));
+    park(13, 12);
+    REQUIRE(m.adopt_slot(12) && m.lineage(13) == (std::vector<int32_t>{13}));
+}
+
+// Who goes first: what a later state holds, a short side question, a state with one follow-up, a tree that is too large, and
+// then the conversation that was not used for the longest time.
+static void test_eviction_order() {
+    ParkedSlotPrefixManager m;
+    m.set_branches(true);
+    REQUIRE(m.select_lru_evict_slot() == -1);
+    auto park = [&](int slot, int donor, int own) { // `own` tokens behind all of the donor
+        ParkedSlotPrefixManager::ShareLink l{};
+        const int head = donor >= 0 ? m.parked(donor)->kv_tokens : 0;
+        if (donor >= 0) l = {donor, m.parked_serial(donor), head};
+        REQUIRE(m.park_slot(slot, std::vector<int32_t>(static_cast<size_t>(head + own), 1), {{0, head + own}}, false, l));
+    };
+    const auto order = [&] {
+        std::vector<int32_t> out;
+        for (int32_t v; (v = m.select_lru_evict_slot()) >= 0; m.evict_slot(v)) out.push_back(v);
+        return out;
+    };
+    using Order = std::vector<int32_t>;
+    // One conversation: the oldest first, as ever, with short and with long messages.
+    for (const int own : {300, 3000}) {
+        for (int s = 1; s <= 4; ++s) park(s, s - 1 > 0 ? s - 1 : -1, own);
+        REQUIRE((order() == Order{1, 2, 3, 4}));
+    }
+    // 3 is a side question between the turns 2 and 4: what 4 holds and the question go before the older chat 9.
+    park(9, -1, 5000);
+    park(1, -1, 5000);
+    park(2, 1, 300);
+    park(3, 2, 300);
+    park(4, 2, 2000);
+    m.touch(2); // the next turn started from it after the question
+    REQUIRE((order() == Order{1, 3, 2, 9, 4}));
+    // "Try again" goes back to 2. Without replay it would read all of it, so 2 stays with its chat and the older chat 9 goes first.
+    for (const bool replay : {false, true}) {
+        m.set_replay(replay);
+        park(9, -1, 5000);
+        park(1, -1, 4096);
+        park(2, 1, 256);
+        park(3, 2, 256);
+        REQUIRE((order() == (replay ? Order{1, 2, 9, 3} : Order{1, 9, 2, 3})));
+    }
+    // The common beginning 1 of two helpers stays longer than 2, which one of them has left behind.
+    park(1, -1, 5000);
+    park(2, 1, 3000);
+    park(3, 1, 3000);
+    park(4, 2, 300);
+    park(5, 4, 300);
+    REQUIRE((order() == Order{2, 1, 4, 3, 5}));
+    // A tree of three helpers gives way to the older chat when it is above the limit, and only then.
+    for (const size_t max : {3u, 2u}) {
+        m.set_tree_max(max);
+        park(9, -1, 5000);
+        park(1, -1, 5000);
+        for (int s = 2; s <= 4; ++s) park(s, 1, 3000);
+        REQUIRE(m.evict_slot(4) && m.evict_slot(1)); // the links end here: three single conversations
+        REQUIRE((order() == Order{9, 2, 3}));
+        park(9, -1, 5000);
+        park(1, -1, 5000);
+        m.set_tree_max(max);
+        for (int s = 2; s <= 3; ++s) park(s, 1, 3000);
+        REQUIRE(m.select_lru_evict_slot() == 1); // the beginning: both helpers hold it
+        REQUIRE(m.select_lru_evict_slot(1) == (max == 2u ? 2 : 9));
+        while (m.parked_count() > 0u) m.evict_slot(m.select_lru_evict_slot());
+    }
+}
+
+// A short question right behind a turn goes before the turn and before an older chat. It is no side question when it is longer,
+// when a later request started from it, or when the turn itself came right behind another one.
+static void test_side_question_goes_first() {
+    for (const int scene : {0, 1, 2, 3}) {
+        ParkedSlotPrefixManager m;
+        m.set_branches(true);
+        m.set_tree_max(8);
+        auto park = [&](int slot, int donor, int own) {
+            ParkedSlotPrefixManager::ShareLink l{};
+            const int head = donor >= 0 ? m.parked(donor)->kv_tokens : 0;
+            if (donor >= 0) l = {donor, m.parked_serial(donor), head};
+            REQUIRE(m.park_slot(slot, std::vector<int32_t>(static_cast<size_t>(head + own), 1), {{0, head + own}}, false, l));
+        };
+        park(9, -1, 5000);
+        if (scene == 3) park(1, -1, 5000);
+        park(2, scene == 3 ? 1 : -1, 5000);
+        park(3, 2, scene == 1 ? 513 : 512);
+        if (scene == 2) m.touch(3);
+        REQUIRE(m.select_lru_evict_slot() == (scene == 0 ? 3 : scene == 3 ? 1 : 2));
+    }
+}
+
+// The parked budget must never count less than the pages that the slots really hold, whatever parks, goes or is taken over.
+static void test_budget_covers_pages_of_branches() {
+    std::mt19937 rng(20261228);
+    for (int round = 0; round < 200; ++round) {
+        ParkedSlotPrefixManager m;
+        m.set_branches(round % 2 == 0);
+        std::map<int, std::vector<int>> pages; // per parked slot; one page = 128 tokens
+        int next_page = 0;
+        for (int op = 0; op < 120; ++op) {
+            const int slot = static_cast<int>(rng() % 16u);
+            if (pages.count(slot) != 0u) {
+                REQUIRE(rng() % 4u == 0u ? m.adopt_slot(slot) : m.evict_slot(slot));
+                pages.erase(slot);
+            }
+            ParkedSlotPrefixManager::ShareLink l{};
+            std::vector<int> mine;
+            if (!pages.empty() && rng() % 8u != 0u) {
+                const auto d = std::next(pages.begin(), static_cast<long>(rng() % pages.size()));
+                const size_t keep = 1u + rng() % d->second.size();
+                mine.assign(d->second.begin(), d->second.begin() + static_cast<long>(keep));
+                l = {d->first, m.parked_serial(d->first), static_cast<int32_t>(keep) * 128};
+                m.touch(d->first);
+            }
+            for (unsigned k = 3u + rng() % 9u; k > 0u; --k) mine.push_back(next_page++);
+            REQUIRE(m.park_slot(slot, std::vector<int32_t>(mine.size() * 128u, 1), {{0, 256}}, false, l));
+            pages[slot] = std::move(mine);
+            std::vector<int> held;
+            for (const auto& kv : pages) held.insert(held.end(), kv.second.begin(), kv.second.end());
+            std::sort(held.begin(), held.end());
+            held.erase(std::unique(held.begin(), held.end()), held.end());
+            REQUIRE(m.total_parked_kv_tokens() >= held.size() * 128u);
+        }
+    }
+}
+
 struct FakeSnap {
     std::vector<uint16_t> win_ring_bf16, taps_bf16, last_hidden_bf16, dspark_win_kv_bf16;
     std::vector<float> carry_ckv, carry_cscore;
@@ -980,6 +1142,10 @@ int main() {
     test_budget_without_adopted_donor();
     test_share_plan_recomputed_after_abandon();
     test_lineage_lru_and_cap();
+    test_branches_and_cap();
+    test_eviction_order();
+    test_side_question_goes_first();
+    test_budget_covers_pages_of_branches();
     test_snapshot_budget();
     test_startup_tag_park_vote();
     std::printf("test_prefix_share_host: OK\n");

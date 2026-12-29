@@ -2644,6 +2644,9 @@ inline bool evict_parked_slot_verified_lockstep_locked(ds41_engine_t* engine, in
 // least recently used lineages while the checkpoint snapshots exceed DS41_PREFIX_CKPT_HOST_MIB.
 // Returns false only if an eviction broadcast failed.
 inline bool enforce_parked_limits_locked(ds41_engine_t* engine, int32_t keep_slot) {
+    if (engine->parked_mgr.branches()) {
+        engine->parked_mgr.set_tree_max(ds41::prefix_limits::tree_max(engine->cfg.max_slots, engine->prefix_ckpt_host_budget));
+    }
     if (engine->prefix_chain_max > 0) {
         for (int32_t v : engine->parked_mgr.lineage_cap_victims(keep_slot, engine->prefix_chain_max)) {
             if (!evict_parked_slot_lockstep_locked(engine, v)) return false;

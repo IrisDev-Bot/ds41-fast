@@ -460,6 +460,8 @@ static void test_zero_heap_allocations_on_hot_tx_path() {
         // Lineage-aware LRU eviction selection MUST perform 0 heap allocations!
         const int32_t victim = pm.select_lru_evict_slot(/*exclude=*/-1);
         REQ_CHECK(victim == 3); // lineage {1,2} touched at tick 4 > slot 3 at tick 3!
+        pm.set_branches(true); // DS41_PREFIX_BRANCHES: neither does the other choice
+        REQ_CHECK(pm.select_lru_evict_slot(-1) >= 0);
 
         REQ_CHECK(guard.count() == 0ULL);
     }
