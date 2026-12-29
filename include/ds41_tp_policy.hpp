@@ -91,6 +91,7 @@ struct TpFeaturePolicy {
     bool rotate_idle      = false; // W = 1: a rotated expert is copied while the GPU waits for a later layer (DS41_TP1_ROTATE_IDLE)
     bool shared_copy      = false; // W = 1: a shared prefill pass copies cold experts to scratch memory (DS41_PREFILL_SHARED_COPY)
     bool renamed_copies   = false; // W = 3: when no earlier text fits word for word, drafts from one with other names (SkeletonSamIndex)
+    bool prefix_branches  = false; // W in {1, 2, 4}: DS41_PREFIX_BRANCHES, another choice of the cached states that go first
     bool cancel_ends_now  = false; // W in {1, 2, 4}: a cancelled prompt ends in the step that saw it, not in the next one
     bool picture_defaults = false; // W in {1, 2, 4}: images in slices by default, and more rows of new images if the RAM allows it
 
@@ -128,6 +129,7 @@ constexpr TpFeaturePolicy tp_feature_policy(TpCapabilities c) noexcept {
     p.rotate_idle       = c.world_size == 1;
     p.shared_copy       = c.world_size == 1;
     p.renamed_copies    = c.world_size == 3; // costs more than it brings on the others, not measured on three
+    p.prefix_branches   = eq_shares; // neither calculated nor run on three
     p.cancel_ends_now   = eq_shares; // has not run on three ranks
     p.picture_defaults  = eq_shares; // the same. Change it together with default_body_bytes() in front/src/limits.rs
     return p;

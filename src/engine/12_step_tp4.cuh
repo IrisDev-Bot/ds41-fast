@@ -86,7 +86,7 @@ ds41_status_t finish_request_tp4_locked(ds41_engine_t* engine, uint64_t id) {
                 std::vector<int32_t> toks(hist.begin(), hist.begin() + cur_seq);
                 parked_ok = engine->parked_mgr.park_slot_in_namespace(
                     slot, std::move(toks), dec.ckpts, r.cache_ns_id, r.cache_salt_id,
-                    dec.mode == cp::Mode::kResumeOnly, r.share_link);
+                    dec.mode == cp::Mode::kResumeOnly, r.share_link, dec.resume_horizon);
                 if (parked_ok && r.split_key != 0ULL) {
                     if (dec.mode == cp::Mode::kCheckpoints && cur_seq == static_cast<int32_t>(r.prompt.size())) {
                         engine->parked_mgr.set_split_key(slot, r.split_key);
@@ -147,6 +147,7 @@ ds41_status_t finish_request_tp4_locked(ds41_engine_t* engine, uint64_t id) {
          engine->parked_mgr.is_parked(it->second.share_link.donor_slot) &&
          engine->parked_mgr.parked_serial(it->second.share_link.donor_slot) == it->second.share_link.donor_serial)
             ? it->second.share_link.donor_slot : -1;
+    if (parked_ok) engine->parked_mgr.set_begun(slot, it->second.begun_serial);
     // DS41_PREFIX_INFLIGHT_SHARE: the same for a donor that was running when this request attached.
     // Still running: it serves nobody else and never parks. Parked since then: evict it.
     int32_t suspect_live_donor = -1;

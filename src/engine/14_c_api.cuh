@@ -279,6 +279,12 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                          eng->prefix_resume_level == 0 ? " (disabled: DS41_CED_PREFILL=0)" : "",
                          eng->prefix_resume_unsafe_shift > 0 ? " UNSAFE_SHIFT set: outputs WILL diverge (test only)" : "");
         }
+        eng->parked_mgr.set_replay(eng->prefix_resume_level > 0 && eng->batch_invariant_exact);
+        if (ds41::prefix_limits::branches_from_env()) {
+            const char* const why = ds41::prefix_limits::branches_refusal(tp_policy.prefix_branches, cfg->max_slots);
+            eng->parked_mgr.set_branches(why == nullptr);
+            if (cfg->rank == 0) std::fprintf(stderr, "[ds41_engine] DS41_PREFIX_BRANCHES=1%s%s\n", why ? " stays off: " : "", why ? why : "");
+        }
         // Same env on every rank (startup agreement); only rank 0 acts on it.
         eng->prefix_inflight_share_enabled =
             eng->prefix_resume_level > 0 && ds41::prefix_resume::inflight_share_enabled_from_env();
@@ -3889,6 +3895,7 @@ static ds41_status_t ds41_engine_submit_internal(
         r.cache_ns_id = req_ns_id;
         r.glp_active = req_glp_active;
         r.admit_serial = ++engine->admit_serial_clock;
+        r.begun_serial = engine->parked_mgr.last_serial();
         if (engine->prefix_split_enabled && ds41::prefix_split::is_internal(params->request_id)) {
             r.split_key = ds41::prefix_split::key_of(prompt_tokens, static_cast<int32_t>(prompt_len), req_ns_id, req_salt_id);
         }
@@ -3981,7 +3988,10 @@ static ds41_status_t ds41_engine_submit_internal(
             }
             // A shared child holds no snapshot of its own: the donor keeps the checkpoint.
             r.prompt_ckpt_len = (!shared_parked && park_match.ckpt_id == 0) ? park_match.hit_len : 0;
-            if (shared_parked) r.share_link = share_link_of_locked(engine, park_match.slot_id, park_match.hit_len);
+            if (shared_parked) {
+                r.share_link = share_link_of_locked(engine, park_match.slot_id, park_match.hit_len);
+                r.share_link.whole = engine->parked_mgr.branches() && park_match.exact_full_prompt;
+            }
             r.prefix_kind = park_match.exact_full_prompt ? DS41_PREFIX_KIND_EXACT : DS41_PREFIX_KIND_CKPT;
             r.prefix_reused = park_match.hit_len;
             // DS41_PREFIX_CANCEL_PARK: copied snapshots the adoption kept (status quo before this
