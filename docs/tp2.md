@@ -141,6 +141,8 @@ The server listens on `127.0.0.1:8199` of rank 0 only and has no authentication.
 
 ## Results
 
+**Newest numbers:** [this version against v0.20.4](benchmarks.md#against-v0204). The tables below are older.
+
 Measured on 2026-12-27 with one 200G cable and v0.20.0: default settings, CUDA 13.5.79 build, vision on, GLP off, GPU clock capped at 2,200&nbsp;MHz. After the start, 6.6&nbsp;GiB of memory were free on each Spark, and RAM held 273 of the 384 experts per layer on average.
 
 All published `speedbench` tables ran with reasoning effort 75: from v0.20.3 on, use `--effort high` to repeat them ([why](benchmarks.md#speedbench-effort)).

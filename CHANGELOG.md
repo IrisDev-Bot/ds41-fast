@@ -18,6 +18,7 @@
 
 **Faster**
 
+- **[All speeds against v0.20.4](docs/benchmarks.md#against-v0204)** with one, two, three and four Sparks.
 - **Two Sparks, long prompts:** the last step of the experts takes its rows in two halves and reads less memory. The first token comes about 4 to 5% earlier at 128K tokens. At 32K it is about 4% with source code. With English text it can be almost nothing: two of three prompts gained 0 to 1.5%, one about 4% ([measured](docs/one-and-two-sparks-details.md#that-pass-in-two-halves-of-the-rows)). Prompts below 12K tokens do not change. Same output, `DS41_PREFILL_W2_GROUP=0` turns it off.
 - **One Spark, one chat:** likely experts are read from the SSD a little earlier, so the drive has no pause in between. Prose is 1.3% faster, stories 1.2%, code 1.6%, and answers behind a prompt of 32K tokens 1.7%. The answers stay the same, [`DS41_OFFLOAD_READ_AHEAD_TAIL=0`](docs/tuning.md#ds41_offload_read_ahead_tail) turns it off.
 - **Four Sparks, `top_p`, `top_k` and `min_p`:** most tokens need no second read of the head ([`DS41_FILTER_PASS_LIST`](docs/tuning.md#ds41_filter_pass_list)). With `top_p` 0.95: +3.3, +1.6 and +3.0% with 1, 4 and 8 chats, measured with our own test texts. The answers stay the same. Update all nodes together: v0.20.4 or older on one of them is refused.
