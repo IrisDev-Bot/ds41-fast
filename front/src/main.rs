@@ -2590,7 +2590,7 @@ struct EngineDriver {
     max_model_len: usize,
     model_catalog: ModelCatalog,
     vision_enabled: bool,
-    // The driver can run encoder jobs between steps (DS41_VISION_ASYNC, on by default).
+    // The driver can run encoder jobs between steps (DS41_VISION_ASYNC).
     vision_async: bool,
     grammar_enabled: bool,
     budget_enabled: bool,

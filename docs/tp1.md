@@ -175,6 +175,7 @@ The defaults are good values for one Spark. `DS41_PORT`, `DS41_MAX_SLOTS`, `DS41
 | `DS41_TP2_IDLE_LOAD` | `1` | In a pause the server reads up to 16 experts per layer that the next prompt will probably need; `2` to `64` sets the number |
 | `DS41_VISION` | `1` | `0` turns images off. This saves no memory while nobody sends one: the encoder is loaded for the first image |
 | `DS41_TP2_VISION_OFFLOAD` | `1` | Loads the vision weights when an image arrives and drops them after `DS41_VISION_IDLE_UNLOAD_SEC` (`60`) seconds without one |
+| `DS41_VISION_ASYNC` | `0` | `1` encodes images in slices of about 40 ms between decode steps, so other chats do not wait for the whole image. Many new images in one request then [need more free memory](vision.md#images-without-a-decode-pause-ds41_vision_async) |
 | `DS41_MIN_FREE_MIB` | `3072` | The engine is stopped below this much free memory |
 | `DS41_ENGRAM_CACHE_MIB` | `384` | RAM cache for the Engram tables; `auto` uses 384&nbsp;MiB at most |
 | `DS41_PREFILL_CHUNK` | `16384` | Tokens per prompt chunk; `8192` needs less memory and is slower with long prompts |

@@ -356,7 +356,9 @@ std::vector<Row> table() {
         {"DS41_VISION_DP", "0", kOptIn, [] { return b(ds41::vision_dp::env_enabled()); }},
         {"DS41_VISION_VIT_MMA", "1", kOn, [] { return b(ds41::vision_vit_mma::env_enabled()); }},
         {"DS41_VISION_ASYNC", "1", kOn, [] {
-            return b(ds41::vision_job::effective(ds41::vision_job::env_setting(), true, true, false, false)); }},
+            // On at two and four nodes.
+            const auto on = [](int w) { return ds41::vision_job::effective(ds41::vision_job::env_setting(), ds41::tp::tp_feature_policy(w).picture_defaults, true, false, false); };
+            return on(1) || on(3) || on(4) != on(2) ? "other" : b(on(2)); }},
         {"DS41_VISION_ASYNC_QUANTUM_MS", "40", kValue, [] { return n(ds41::vision_job::env_quantum_ms()); }},
         {"DS41_VISION_STEP", "0", kOptIn, {}, "front/src/main.rs", "std::env::var(\"DS41_VISION_STEP\").as_deref() == Ok(\"1\")"},
         {"DS41_SYNC_OVERLAP_AUTOSEED", "0", kOptIn, [] { return b(ds41::sync_opt::env_sync_overlap_autoseed()); }},

@@ -92,7 +92,7 @@ void test_switches() {
         const bool alone = vision && !tp;
         for (const int world : {1, 2, 3, 4}) {
             const bool def = ds41::tp::tp_feature_policy(world).picture_defaults;
-            assert(def == (world != 3)); // three Sparks have not run it
+            assert(def == (world == 2 || world == 4)); // three Sparks have not run it, one has too little free RAM for it
             assert(vj::effective(Setting::Auto, def, vision, tp, dp) == (def && alone && !dp));
             assert(vj::effective(Setting::On, def, vision, tp, dp) == alone);
             assert(!vj::effective(Setting::Off, def, vision, tp, dp));
@@ -101,7 +101,7 @@ void test_switches() {
     // DS41_VISION_TP=1 and --shard-vision packs start as before: only a "1" of its own is refused beside them.
     assert(vj::conflicts_with_tp(Setting::On, true) && !vj::conflicts_with_tp(Setting::On, false));
     assert(!vj::conflicts_with_tp(Setting::Auto, true) && !vj::conflicts_with_tp(Setting::Off, true));
-    std::printf("[PASS] switches (on by default except with three Sparks, not beside TP or DP; quantum clamped to 8..100 ms, TP conflict)\n");
+    std::printf("[PASS] switches (on by default with two and four Sparks, not beside TP or DP; quantum clamped to 8..100 ms, TP conflict)\n");
 }
 
 void test_startup_agreement() {

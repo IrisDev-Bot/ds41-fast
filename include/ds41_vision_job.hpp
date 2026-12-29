@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// include/ds41_vision_job.hpp: sliced Vision on rank 0 (DS41_VISION_ASYNC, on by default).
+// include/ds41_vision_job.hpp: sliced Vision on rank 0 (DS41_VISION_ASYNC, on by default with two and four ranks).
 //
 // Zero-CUDA header (host-testable on macOS and Linux), the same for 1 to 4 ranks.
 //

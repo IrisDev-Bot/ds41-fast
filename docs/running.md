@@ -62,7 +62,7 @@ Native Vision (on by default since v0.10.1) binds the 266 vision tensors zero-co
 
 The same steps as for v0.20.3 below. Both files are new, and they refuse to run with a server, a library or another Spark of v0.20.4 or older. Packs and settings stay as they are.
 
-**New defaults:** on one, two and four Sparks pictures are encoded beside the running answers, and on two and four a request may have 128&nbsp;MiB. To go back, add `DS41_VISION_ASYNC=0 DS41_HTTP_BODY_MIB=32` inside the parentheses of `DS41_ENV=( ... )` ([more](vision.md#images-without-a-decode-pause-ds41_vision_async)).
+**New defaults with two and four Sparks:** pictures are encoded beside the running answers, and a request may have 128&nbsp;MiB. To go back, add `DS41_VISION_ASYNC=0 DS41_HTTP_BODY_MIB=32` inside the parentheses of `DS41_ENV=( ... )` ([more](vision.md#images-without-a-decode-pause-ds41_vision_async)).
 
 ### Upgrading to v0.20.4
 
