@@ -1970,6 +1970,9 @@ bool Ds41Tp4Runtime::init(
                      weights_->rank(), ds41::tp::features_off(tp_policy_).c_str(),
                      sharded_max_m_ > 0 ? "" : ", sharded QKV/Engram/DSpark projections (they need the GPU ring)");
     }
+    if (ds41::w2_group::env_switch() && !ds41::w2_group::world_ok(weights_->world_size())) {
+        std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_PREFILL_W2_GROUP=1: ignored, it is for two ranks\n", weights_->rank());
+    }
     if (ds41::cyclic4_ced::env_tp3_cyclic3_ced()) {
         // The ranks compare ced_cyclic4_on() at startup, so one that decides differently stops the start.
         std::fprintf(stderr, "[ds41_tp4] rank=%d %s=1: %s\n", weights_->rank(), ds41::cyclic4_ced::kTp3Cyclic3Env,
@@ -2812,7 +2815,9 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
                                               static_cast<uint64_t>(tp2_sweep_max_rows()),
                                               ds41::tp2_prefill_tma::env_pipe(offload_spec.inter_per_rank)) +
           (ds41::tp2_prefill_tma::join_from_env(weights_->world_size())
-               ? ds41::tp2_prefill_tma::join_bytes(static_cast<uint64_t>(tp2_sweep_max_rows())) : 0ULL)
+               ? ds41::tp2_prefill_tma::join_bytes(static_cast<uint64_t>(tp2_sweep_max_rows())) : 0ULL) +
+          (ds41::w2_group::env_switch() && ds41::w2_group::world_ok(weights_->world_size()) && tp_policy_.one_w2 && tp2_one_w2_min_m_ > 0
+               ? ds41::w2_group::Tables::bytes(static_cast<size_t>(cfg_.max_batch_tokens) + 4u) : 0ULL)
         : 0ULL;
     const char* env_eviction = std::getenv("DS41_TP2_EVICTION");
     ds41::tp2::EvictionPolicy eviction{};
@@ -3614,6 +3619,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
                          static_cast<unsigned long long>(tp2_pool_backing_.resident_slot_stride()));
         }
     }
+    tp2_group_ready_  = tp2_pf_tma_ready_ && init_tp2_groups();
     // It needs the slots of the stream, and the seed's reason not to run on Mode B holds here too.
     tp2_idle_.init(is_mode_a && tp2_pf_stream_.ready() && ds41::tp2::is_co_routed(eviction)
         ? ds41::tp2_idle::parse_per_layer(std::getenv("DS41_TP2_IDLE_LOAD"), weights_->world_size()) : 0u,
@@ -3844,6 +3850,7 @@ void Ds41Tp4Runtime::destroy_nvme_offload(bool preserve_gpu_bufs) noexcept {
     freep(d_tp2_join_expert_rows_);
     freep(d_tp2_join_pair_rw_);
     freep(d_tp2_join_pair_slot_);
+    release_tp2_groups(preserve_gpu_bufs);
 
     tp2_doorbell_dev_ = nullptr;
     freeh(tp2_doorbell_host_);

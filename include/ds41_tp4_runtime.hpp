@@ -43,6 +43,7 @@
 #include "ds41_tp2_nvme_uring.hpp"
 #include "ds41_tp2_prefill_tma.hpp"
 #include "ds41_tp2_one_w2.hpp"
+#include "ds41_prefill_w2_group.hpp"
 #include "ds41_tp1_layer_major.hpp"
 #include "ds41_tp2_idle_load.hpp"
 #include "ds41_tp2_ws_loan.hpp"
@@ -2323,6 +2324,13 @@ struct Tp4CommHooks {
         size_t q_elems, int dst_row_stride, int band_cols, int band_col_base,
         int split_ma_sp, cudaStream_t stream, uint32_t band_slot
     )> w2_direct_mr_wait_reduce_band;
+    // DS41_PREFILL_W2_GROUP, two ranks: either of the two above, but row i of the output goes to row d_rows[i].
+    // `band_slot` < 0 is the first one, which reads `seq_lag`.
+    std::function<bool(
+        const float* d_local_q_f32, uint16_t* d_out_bf16, const int32_t* d_rows,
+        size_t q_elems, int dst_row_stride, int band_cols, int band_col_base,
+        cudaStream_t stream, uint64_t seq_lag, int band_slot
+    )> w2_direct_mr_wait_reduce_to_rows;
 
     // Fused Direct-MR Piggyback Certified 0-ULP CDFP-16 W2 Hooks (opt-in DS41_W2_DIRECT_MR_CDFP16=1).
     // Enabled ONLY when all 4 ranks agree on kClusterCapW2DirectMrCdfp16 & P16lDirectMrWorkspace is ready.
@@ -5953,6 +5961,7 @@ private:
         std::array<int32_t, kNumRoutedExperts>     active_exp{};  // ascending expert IDs
         std::array<int32_t, kNumRoutedExperts + 1> expert_offs{}; // first pair of each active expert
         const ds41::tp2_prefill_tma::JoinedRows* joined = nullptr; // the rows of several chunks, see tp2_join_chunks()
+        const ds41::w2_group::Tables* grouped = nullptr; // DS41_PREFILL_W2_GROUP: the pairs of an expert in another order
     };
     // The layer-major encoder has two chunks of one prompt at W=2 and up to eight at W=1, a shared pass one chunk of up
     // to eight prompts.
@@ -6023,6 +6032,21 @@ private:
         bool                                      in_rows = false; // the waves ran W2 too, the output is in d_shared_out_
     } tp2_w2_layer_;
     bool  tp2_w2_short_ = false;  // a layer had no room, which the log tells once
+    // DS41_PREFILL_W2_GROUP (include/ds41_prefill_w2_group.hpp), for the single W2 pass only.
+    bool init_tp2_groups();
+    void release_tp2_groups(bool preserve_gpu_bufs) noexcept;
+    bool tp2_groups_for(int rows) const noexcept; // may a chunk of the single W2 pass sort its rows? Every rank finds the same
+    bool tp2_launch_groups(int rows, const int32_t* d_num_active, std::string* err_out);
+    void tp2_take_groups(int layer, Tp2PrefillChunk& chunk) noexcept; // or not, if the counts promise nothing
+    bool     tp2_group_ready_ = false;
+    void*    d_tp2_group_mem_ = nullptr;
+    int32_t* h_tp2_group_bounds_ = nullptr; // pinned [3 * experts]
+    ds41::w2_group::Tables tp2_group_tab_{};
+    struct {                                // of the running layer
+        bool                    on = false;
+        bool                    counted = false; // the guard has the counts of the map
+        ds41::w2_group::Halves  halves{};
+    } tp2_group_;
     bool init_tp2_prefill_tma(const std::array<uint32_t, ds41::tp2::kNumLayers>& caps);
     bool init_tp2_join();
     // W2 tickets for the rows of one sweep. The chunks lie one after the other.

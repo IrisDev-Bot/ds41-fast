@@ -107,6 +107,7 @@
 #include "ds41_tp2_expert_cache.hpp"
 #include "ds41_tp1_drive_cells.hpp"
 #include "ds41_tp2_one_w2.hpp"
+#include "ds41_prefill_w2_group.hpp"
 #include "ds41_tp_policy.hpp"
 #include "ds41_tp2_prefill_tma.hpp"
 #include "ds41_tp2_idle_load.hpp"
@@ -658,6 +659,9 @@ std::vector<Row> table() {
              if (at(1) || !at(2) || at(3) || at(4)) return std::string("other");
              return b(env_min_rows() == kMinRowsDefault); }},
         {"DS41_PREFILL_SHARED_BEHIND_AG", "0", kOptIn, [] { return b(ds41::tp2_wave_lm::env_prefill_shared_behind_ag()); }},
+        {"DS41_PREFILL_W2_GROUP", "0", kOptIn, [] {
+             using namespace ds41::w2_group;
+             return world_ok(1) || !world_ok(2) || world_ok(3) || world_ok(4) ? std::string("other") : b(env_switch()); }},
         {"DS41_TP2_PREFILL_W2_HINTS", "1", kOn, [] { return b(ds41::tp2_one_w2::env_hints()); }},
         {"DS41_CED_TAIL_ROWS", "0", kValue, [] {
              // On at two nodes only.

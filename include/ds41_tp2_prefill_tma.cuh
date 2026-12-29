@@ -247,6 +247,7 @@ struct Tp2RowsToBand {
     const ds41::comm::GpuRingDevState* ring;
     uint32_t     desc_idx;
     float*       own;
+    const int32_t* old_of = nullptr; // DS41_PREFILL_W2_GROUP: the row of `rows` that is row r of the band, null = r
 };
 static __global__ void rt_tp2_rows_to_band_kernel(Tp2RowsToBand b) {
     const ds41::comm::GpuRingDirectTxSlot& tx = b.ring->direct_tx_slot[b.desc_idx % ds41::comm::kGpuDirectRingSlots];
@@ -257,7 +258,8 @@ static __global__ void rt_tp2_rows_to_band_kernel(Tp2RowsToBand b) {
         const auto to = ds41::prefill_p16b::w2_direct_mr_map_token_for<2>(
             r, static_cast<int>(tx.self_rank), b.q_rows, b.band_cols, b.col_in_band, 0, 0, 0, -1);
         if (to.peer_k >= 0 && !tx_base) continue;
-        const float4* const src = reinterpret_cast<const float4*>(b.rows + static_cast<size_t>(r) * kHiddenSize + b.col0);
+        const float4* const src = reinterpret_cast<const float4*>(
+            b.rows + static_cast<size_t>(b.old_of ? b.old_of[r] : r) * kHiddenSize + b.col0);
         float4* const dst = reinterpret_cast<float4*>(
             (to.peer_k < 0 ? b.own : tx_base + static_cast<size_t>(to.peer_k) * q_elems) + to.elem_off);
         for (int c = static_cast<int>(threadIdx.x); c < b.cols / 4; c += static_cast<int>(blockDim.x)) {

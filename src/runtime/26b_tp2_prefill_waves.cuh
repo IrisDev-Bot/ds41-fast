@@ -377,9 +377,9 @@ bool Ds41Tp4Runtime::tp2_launch_wave(const Tp2PrefillChunk& c, int s, int ei_beg
     w.out         = c.out;
     w.M           = c.M;
     w.inter       = I_rank;
-    w.expert_rows = c.joined ? d_tp2_join_expert_rows_ : d_expert_rows_;
-    w.pair_rw     = c.joined ? d_tp2_join_pair_rw_ : d_pair_rw_;
-    w.pair_slot   = c.joined ? d_tp2_join_pair_slot_ : d_pair_slot_;
+    w.expert_rows = c.joined ? d_tp2_join_expert_rows_ : c.grouped ? c.grouped->row13 : d_expert_rows_;
+    w.pair_rw     = c.joined ? d_tp2_join_pair_rw_ : c.grouped ? c.grouped->rw : d_pair_rw_;
+    w.pair_slot   = c.joined ? d_tp2_join_pair_slot_ : c.grouped ? c.grouped->slot : d_pair_slot_;
     w.expert_offs = offs;
     w.active_exp  = act;
     w.num_active  = d_num;
@@ -482,13 +482,15 @@ bool Ds41Tp4Runtime::agree_tp2_one_w2(std::string* err_out) {
     else if (!shared_in_bands()) why = "the shared expert cannot be part of W2";
     else if (static_cast<int>(tp2_prefill_seed_max_) > held) why = "too few prefill slots";
     else if (!ow::room_for_all(tp2_w2_stash(max_rows).capacity(), tp2_min_residents_)) why = "too few resident experts";
-    const uint64_t tag = 0x4f4e4557320000ULL ^ static_cast<uint64_t>(min_rows);
+    // With DS41_PREFILL_W2_GROUP the rows travel in another order, so it is part of what the ranks agree on.
+    const uint64_t tag = 0x4f4e4557320000ULL ^ static_cast<uint64_t>(min_rows) ^ (tp2_group_ready_ ? ds41::w2_group::agreement_tag() : 0ULL);
     const auto vote = cluster_vote_ranks(why == nullptr, tag);
     if (!vote.transport_ok) {
         if (err_out) *err_out = "DS41_TP2_PREFILL_ONE_W2: the vote of the ranks failed";
         return false;
     }
     tp2_one_w2_ = vote.accepted ? OneW2::On : OneW2::Off;
+    if (!vote.accepted) release_tp2_groups(/*preserve_gpu_bufs=*/false); // no pass will need the tables
     if (min_rows > 0) {
         std::fprintf(stderr, "[ds41_tp2] rank=%d one W2 pass per prefill layer: %s%s, at most %d cold experts in a layer, room for %d copies, "
                      "%d experts keep their slot, from %d rows\n",
@@ -496,6 +498,68 @@ bool Ds41Tp4Runtime::agree_tp2_one_w2(std::string* err_out) {
                      kNumRoutedExperts - tp2_min_residents_, tp2_w2_stash(max_rows).capacity(), held, min_rows);
     }
     return true;
+}
+
+// The tables of DS41_PREFILL_W2_GROUP.
+bool Ds41Tp4Runtime::init_tp2_groups() {
+    namespace wg = ds41::w2_group;
+    if (!wg::env_switch() || !wg::world_ok(weights_->world_size())) return false; // init() has told the other nodes
+    const auto off = [&](const char* why) {
+        std::fprintf(stderr, "[ds41_tp2] rank=%d DS41_PREFILL_W2_GROUP=1 is off, %s\n", weights_->rank(), why);
+        return false;
+    };
+    if (!tp_policy_.one_w2 || tp2_one_w2_min_m_ <= 0) return off("it needs DS41_TP2_PREFILL_ONE_W2");
+    if (!comm_.w2_direct_mr_wait_reduce_to_rows) return off("the ring cannot store rows in another order");
+    const size_t places = static_cast<size_t>(cfg_.max_batch_tokens) + 4u; // with the padding of the last rank
+    if (cudaMalloc(&d_tp2_group_mem_, wg::Tables::bytes(places)) != cudaSuccess ||
+        cudaHostAlloc(reinterpret_cast<void**>(&h_tp2_group_bounds_), 3u * kNumRoutedExperts * sizeof(int32_t),
+                      cudaHostAllocDefault) != cudaSuccess) {
+        (void)cudaGetLastError();
+        release_tp2_groups(/*preserve_gpu_bufs=*/false);
+        return off("its tables could not be allocated");
+    }
+    tp2_group_tab_ = wg::Tables::in(d_tp2_group_mem_, places);
+    std::fprintf(stderr, "[ds41_tp2] rank=%d W2 of long prefill chunks in two groups of rows, tables of %.1f MB\n", weights_->rank(),
+                 static_cast<double>(wg::Tables::bytes(places)) * 1e-6);
+    return true;
+}
+
+void Ds41Tp4Runtime::release_tp2_groups(bool preserve_gpu_bufs) noexcept {
+    tp2_group_ready_ = false;
+    tp2_group_       = {};
+    tp2_group_tab_   = {};
+    ds41::w2_group::drop(d_tp2_group_mem_, preserve_gpu_bufs, [](void* p) { (void)cudaFree(p); });
+    ds41::w2_group::drop(h_tp2_group_bounds_, preserve_gpu_bufs, [](void* p) { (void)cudaFreeHost(p); });
+}
+
+// Not in a pass that can stop for a running answer: rank 0 picks the stops by the layer times of earlier ones. All ranks have
+// the pointer or none, from the command that starts the pass, also when it goes on without a further stop.
+bool Ds41Tp4Runtime::tp2_groups_for(int rows) const noexcept {
+    return tp2_group_ready_ && prefill_slice_cuts_ == nullptr && ds41::w2_group::worth_it(rows * kTopK, 0);
+}
+
+// Queues the map of the chunk and the copy of its counts, unless the guard says yes to any count and there is no time line
+// that shows them. Without a plan for this number of rows it does nothing, on both ranks alike.
+bool Ds41Tp4Runtime::tp2_launch_groups(int rows, const int32_t* d_num_active, std::string* err_out) {
+    namespace wg = ds41::w2_group;
+    tp2_group_.halves = wg::plan_halves(rows, kHiddenSize, comm_.w2_direct_mr_max_q_bytes, weights_->world_size(), kMaxSpW2Bands);
+    if (!tp2_group_.halves.valid) return true;
+    const wg::Csr csr{d_expert_offs_, d_active_exp_, d_num_active, d_expert_rows_, d_pair_rw_, d_pair_slot_};
+    tp2_group_.counted = !wg::always_worth_it(rows * kTopK) || tp2_wave_trace_ != nullptr;
+    return check_cuda(wg::launch_map(csr, tp2_group_.halves.layout, tp2_group_tab_, weights_->rank(), stream_), "W2 group map", err_out) &&
+           (!tp2_group_.counted ||
+            check_cuda(cudaMemcpyAsync(h_tp2_group_bounds_, tp2_group_tab_.bounds, 3u * kNumRoutedExperts * sizeof(int32_t),
+                                       cudaMemcpyDeviceToHost, stream_), "W2 group counts", err_out));
+}
+
+// `stream_` is idle, so the counts are here. Both ranks have the same routing, hence the same map, counts and answer.
+void Ds41Tp4Runtime::tp2_take_groups(int layer, Tp2PrefillChunk& chunk) noexcept {
+    namespace wg = ds41::w2_group;
+    if (!tp2_group_.halves.valid) return;
+    const int extra = tp2_group_.counted ? wg::count_reads(h_tp2_group_bounds_, 2, chunk.n_act).visits - chunk.n_act : -1;
+    tp2_group_.on = !tp2_group_.counted || wg::worth_it(chunk.M * kTopK, extra);
+    chunk.grouped = tp2_group_.on ? &tp2_group_tab_ : nullptr;
+    tp2_trace('G', layer, tp2_group_.on ? 1 : 0, 0, extra, true);
 }
 
 bool Ds41Tp4Runtime::tp2_one_w2_for(int rows) const noexcept {

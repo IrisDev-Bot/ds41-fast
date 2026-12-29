@@ -2139,6 +2139,8 @@ bool Ds41Tp4Runtime::forward_tokens(
         if (ds41::moe_w2::p13c_only(inter_sb, kHiddenSize) && tile_moe_ready_) {
             wire ^= 0x54494c4500000000ULL;
         }
+        // A rank that sorts its rows and one that does not would add foreign rows, and the ring would not notice.
+        if (tp2_one_w2_for(M) && tp2_groups_for(M)) wire ^= ds41::w2_group::agreement_tag();
         if (ds41::prefill_p24a::env_w2_decoupled_tx_unified()) {
             const int sb_dec_mode = ds41::prefill_p24a::env_w2_decoupled_tx_mode();
             const uint32_t sb_rslots = comm_.w2_direct_mr_ring_slots;

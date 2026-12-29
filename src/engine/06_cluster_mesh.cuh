@@ -1692,6 +1692,23 @@ public:
                             d_local_q_f32, d_out_bf16, d_out_bf16_b, q_elems,
                             dst_row_stride, band_cols, band_col_base, split_ma_sp, stream, seq_lag);
                     };
+                    hooks.w2_direct_mr_wait_reduce_to_rows = [this](
+                        const float* d_local_q_f32, uint16_t* d_out_bf16, const int32_t* d_rows,
+                        size_t q_elems, int dst_row_stride, int band_cols, int band_col_base,
+                        cudaStream_t stream, uint64_t seq_lag, int band_slot
+                    ) -> bool {
+                        if (!d_rows) return false;
+                        if (band_slot < 0) {
+                            return this->ring_w2_direct_mr_wait_reduce(d_local_q_f32, d_out_bf16, nullptr, q_elems,
+                                dst_row_stride, band_cols, band_col_base, 0, stream, seq_lag, d_rows);
+                        }
+#if defined(DS41_RING_HAS_W2_DECOUPLED_TX)
+                        return this->ring_w2_direct_mr_wait_reduce_band(d_local_q_f32, d_out_bf16, nullptr, q_elems,
+                            dst_row_stride, band_cols, band_col_base, 0, stream, static_cast<uint32_t>(band_slot), d_rows);
+#else
+                        return false;
+#endif
+                    };
 #if defined(DS41_RING_HAS_W2_DECOUPLED_TX)
                     hooks.w2_direct_mr_signal_tx_decoupled = [this](
                         size_t q_elems, cudaStream_t stream, uint32_t desc_idx, uint32_t band_slot
@@ -7862,10 +7879,22 @@ private:
         return true;
     }
 
+    // The reduce that stores row i of its output at row d_rows[i]. Two ranks only: the others have a reduce of their own or
+    // two outputs, and nobody asks for this there.
+    template <class Launch>
+    bool launch_direct_reduce_to_rows(Launch&& launch, const int32_t* d_rows, const uint16_t* d_out_bf16_b, int dst_row_stride, int band_cols) {
+        if (!tp_policy_.w2_row_table || d_out_bf16_b != nullptr || dst_row_stride <= 0 || band_cols != ds41::comm::RingRowsFromTable::kBandCols) {
+            quiesce_and_poison_ring();
+            return false;
+        }
+        launch(std::integral_constant<int, 2>{}, ds41::comm::RingRowsFromTable{d_rows});
+        return true;
+    }
+
     bool ring_w2_direct_mr_wait_reduce(
         const float* d_local_q_f32, uint16_t* d_out_bf16, uint16_t* d_out_bf16_b,
         size_t q_elems, int dst_row_stride, int band_cols, int band_col_base,
-        int split_ma_sp, cudaStream_t stream, uint64_t seq_lag = 0ull
+        int split_ma_sp, cudaStream_t stream, uint64_t seq_lag = 0ull, const int32_t* d_rows = nullptr
     ) {
         if (q_elems == 0u) return true;
         if (!ds41::tp::ring_world(world_size_) || !d_local_q_f32 || !d_out_bf16) return false;
@@ -7891,7 +7920,15 @@ private:
             quiesce_and_poison_ring();
             return false;
         }
-        if (ring4_paired_rs(q_elems)) {
+        if (d_rows != nullptr) {
+            if (!launch_direct_reduce_to_rows([&](auto w, auto rows) {
+                    ds41::comm::ds41_ring_reduce_rs_f32_to_bf16_direct_kernel<decltype(w)::value, decltype(rows)><<<red_blocks, 256, 0, stream>>>(
+                        d_ctrl, d_local_q_f32, reinterpret_cast<__nv_bfloat16*>(d_out_bf16), nullptr, static_cast<uint64_t>(q_elems),
+                        dst_row_stride, band_cols, band_col_base, 0, seq_lag, d_ds, rows);
+                }, d_rows, d_out_bf16_b, dst_row_stride, band_cols)) {
+                return false;
+            }
+        } else if (ring4_paired_rs(q_elems)) {
             ds41::comm::ds41_ring4_paired_reduce_kernel<<<red_blocks, 256, 0, stream>>>(
                 d_local_q_f32,
                 reinterpret_cast<__nv_bfloat16*>(d_out_bf16),
@@ -7955,7 +7992,7 @@ private:
     bool ring_w2_direct_mr_wait_reduce_band(
         const float* d_local_q_f32, uint16_t* d_out_bf16, uint16_t* d_out_bf16_b,
         size_t q_elems, int dst_row_stride, int band_cols, int band_col_base,
-        int split_ma_sp, cudaStream_t stream, uint32_t band_slot
+        int split_ma_sp, cudaStream_t stream, uint32_t band_slot, const int32_t* d_rows = nullptr
     ) {
         if (q_elems == 0u) return true;
         if (!ds41::tp::ring_world(world_size_) || !d_local_q_f32 || !d_out_bf16) return false;
@@ -7988,7 +8025,15 @@ private:
             quiesce_and_poison_ring();
             return false;
         }
-        if (ring4_paired_rs(q_elems)) {
+        if (d_rows != nullptr) {
+            if (!launch_direct_reduce_to_rows([&](auto w, auto rows) {
+                    ds41::comm::ds41_ring_reduce_rs_f32_to_bf16_direct_band_kernel<decltype(w)::value, decltype(rows)><<<red_blocks, 256, 0, stream>>>(
+                        d_local_q_f32, reinterpret_cast<__nv_bfloat16*>(d_out_bf16), nullptr, static_cast<uint64_t>(q_elems),
+                        dst_row_stride, band_cols, band_col_base, 0, d_ds, band_slot, rows);
+                }, d_rows, d_out_bf16_b, dst_row_stride, band_cols)) {
+                return false;
+            }
+        } else if (ring4_paired_rs(q_elems)) {
             ds41::comm::ds41_ring4_paired_reduce_kernel<<<red_blocks, 256, 0, stream>>>(
                 d_local_q_f32,
                 reinterpret_cast<__nv_bfloat16*>(d_out_bf16),
