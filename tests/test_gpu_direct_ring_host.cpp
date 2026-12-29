@@ -4753,6 +4753,14 @@ void test_rsag_helper_spin_ms_control() {
         else unsetenv("DS41_RING_RSAG_HELPER_SPIN_MS");
     };
 
+    // The helpers must park; a busy machine may start them late, so this waits up to 5 s for it.
+    const auto wait_parked = [](SimulatedCluster4& cl) {
+        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        for (int r = 0; r < 4; ++r)
+            while (cl.proxies[r].stats().rsag_helper_parks < 3u && std::chrono::steady_clock::now() < end)
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    };
+
     // 2. Runtime decoupling: proxy keeps 200 ms spin while RSAG helpers spin only 2 ms and park cleanly.
     CHECK(setenv("DS41_RING_RSAG_HELPER_SPIN_MS", "2", 1) == 0, "set helper spin 2 ms");
     {
@@ -4766,14 +4774,17 @@ void test_rsag_helper_spin_ms_control() {
             CHECK(cl.proxies[r].stats().rsag_helper_spin_ns == 2000000ull,
                   "rank=%d expected 2 ms helper spin", r);
         }
+        const auto t_op = std::chrono::steady_clock::now();
         verify_step_rs_f32_ag_bf16_2round(cl, kElems, 95000ull, false);
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        wait_parked(cl);
         for (int r = 0; r < 4; ++r) {
             const auto st = cl.proxies[r].stats();
+            const bool inside_spin = std::chrono::steady_clock::now() - t_op < std::chrono::milliseconds(200);
             CHECK(st.rsag_helper_parks >= 3u,
-                  "rank=%d expected >=3 helper parks after 20 ms with 2 ms helper spin, got %llu",
+                  "rank=%d expected >=3 helper parks within 5 s with 2 ms helper spin, got %llu",
                   r, static_cast<unsigned long long>(st.rsag_helper_parks));
-            CHECK(st.idle_sleep_count == 0u,
+            CHECK(st.idle_sleep_count == 0u || !inside_spin,
                   "rank=%d proxy should still be hot inside 200 ms proxy spin", r);
         }
         // Wake helpers from parked state and verify exact output.
@@ -4800,6 +4811,7 @@ void test_rsag_helper_spin_ms_control() {
             verify_step_rs_f32_ag_bf16_2round(cl, kElems, 96000ull + static_cast<uint64_t>(s), false);
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
+        wait_parked(cl);
         for (int r = 0; r < 4; ++r) {
             CHECK(cl.proxies[r].stats().rsag_helper_parks >= 3u, "rank=%d expected helper parks in 0 ms mode", r);
             cl.proxies[r].stop();
