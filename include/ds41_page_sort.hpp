@@ -44,7 +44,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <limits>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -55,6 +57,8 @@ inline constexpr uint8_t kUnknown   = 0;
 
 inline constexpr int kSeedA      = 32;    // 32 x 64 pairs, about 35 ms
 inline constexpr int kSeedB      = 64;
+inline constexpr int kPauses     = 2;     // looks for the first references after a pause
+inline constexpr double kPauseMs = 300.0; // that long, for a disturbance to pass
 inline constexpr int kMinPages   = 1024;  // below that sorting is not worth it
 inline constexpr int kMinRefs    = 8;     // of a kind. 8 pairs of pages are 32 MiB, more than the L2 holds
 inline constexpr int kMinKnown   = 16;    // of a kind, known pages of an earlier call
@@ -88,6 +92,7 @@ struct Report {
     double      ms        = 0.0;
     int         tests     = 0;
     int         again     = 0;            // tests after the first pass
+    int         pauses    = 0;            // before the first references were found, or not
     bool        one_kind  = false;        // practically all pages are of one kind, nothing to sort
     bool        broken    = false;        // the GPU did not say that it is done with the pages, or did not take memory back: end the process, do not unmap or free the pages
     const char* why       = "";           // why there are no kinds, empty if there are
@@ -180,14 +185,15 @@ inline TwoHumps fit_two_humps(const std::vector<float>& x) {
 
 // `measure(pages, tests, pages_per_test, us)`: reads the pages of each test together, writes its time and
 // returns false after an error. `elapsed_ms()`: time since the start. The limit is looked at between launches of 4,096
-// tests, about 70 ms each, so a call can end that much later.
+// tests, about 70 ms each, so a call can end that much later. `pause(ms)` waits, tests put their own clock there.
 template <class Measure, class Elapsed>
 class PageSorter {
 public:
     // known[k]: numbers of pages of kind k + 1. A known page that is one of the n_pages has the number that it has there, others
     // have numbers from n_pages on, and only `measure` knows where they are.
-    PageSorter(Measure& measure, Elapsed& elapsed_ms, size_t n_pages, double limit_ms, const std::vector<uint32_t>* known = nullptr, uint64_t seed = 0)
-        : measure_(measure), elapsed_(elapsed_ms), n_(n_pages), limit_(limit_ms - kCheckMs), known_(known != nullptr) {
+    PageSorter(Measure& measure, Elapsed& elapsed_ms, size_t n_pages, double limit_ms, const std::vector<uint32_t>* known = nullptr, uint64_t seed = 0,
+               std::function<void(double)> pause = [](double ms) { std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(ms)); })
+        : measure_(measure), elapsed_(elapsed_ms), pause_(std::move(pause)), n_(n_pages), limit_(limit_ms - kCheckMs), known_(known != nullptr) {
         state_ += seed * 2; // stays odd
         if (known) for (int k = 0; k < 2; ++k) ref_[k] = known[k];
     }
@@ -196,7 +202,7 @@ public:
         bool ok = sort(kinds, r);
         if (!ok) {
             std::fill(kinds, kinds + n_, kUnknown);
-            if (!error_ && !known_ && elapsed_() < limit_ + kCheckMs && one_kind(r)) { std::fill(kinds, kinds + n_, uint8_t(1)); ok = true; }
+            if (r.one_kind || (!error_ && !known_ && elapsed_() < limit_ + kCheckMs && one_kind(r))) { std::fill(kinds, kinds + n_, uint8_t(1)); ok = true; }
         }
         r.pages[0] = r.pages[1] = r.pages[2] = 0;
         for (size_t i = 0; i < n_; ++i) ++r.pages[kinds[i]];
@@ -490,7 +496,15 @@ private:
         } else {
             const char* why = find_references(r);
             if (why && !error_ && elapsed_() < limit_) why = find_references(r); // once more with other pages, the first ones may have been read at a bad moment
-            if (why) return fail(r, why);
+            // Twice nothing: one kind only, or something disturbs the memory for longer than two looks take (0.1 s). Seen in 2 of 58 starts.
+            while (why && !error_ && r.pauses < kPauses && elapsed_() + kPauseMs < limit_) {
+                if (one_kind(r)) return false; // run() takes that answer
+                if (error_) break;
+                pause_(kPauseMs);
+                ++r.pauses;
+                why = find_references(r);
+            }
+            if (why) return fail(r, error_ ? "a kernel failed" : why);
             if (ref_[0].size() < ref_[1].size()) std::swap(ref_[0], ref_[1]); // kind 1 is the one with more references
         }
         std::vector<double> odds(n_, 0.0);                                             // log of (kind 1 : kind 2)
@@ -681,6 +695,7 @@ private:
 
     Measure& measure_;
     Elapsed& elapsed_;
+    std::function<void(double)> pause_;
     size_t   n_;
     double   limit_;
     bool     known_;

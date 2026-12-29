@@ -19,7 +19,7 @@ struct Memory {
     std::vector<int> kind;
     std::mt19937 rng{7};
     double noise = 0.16, offset = 0.05, drift = 0.3, gap = 1.4, tail = 0.08, fail_after = 1e30, whole = 1.0; // whole: slower everywhere
-    double cold = 0.0, now_ms = 0.0;
+    double cold = 0.0, now_ms = 0.0, busy_until = 0.0; // until then something else uses the memory: the kinds do not show
     long long test = 0;
     std::vector<long long> last; // test that read the page last
     std::vector<float> own;
@@ -43,7 +43,7 @@ struct Memory {
             for (int k = 0; k < per; ++k) { REQUIRE(pages[t * per + k] < kind.size()); ones += kind[pages[t * per + k]]; extra += (per == 2 ? offset * own[pages[t * per + k]] : 0.0) + age(pages[t * per + k]); }
             const double q = static_cast<double>(ones) / per, mixed = 1.0 - std::pow(std::fabs(2.0 * q - 1.0), 3.0);
             const double slow = 8.15 * per * (1.0 + gap / 16.3 * mixed), delta = slow - 8.15 * per + (whole - 1.0) * 8.15 * per;
-            us[t] = static_cast<float>(8.15 * per + extra + noise * g(rng) * std::sqrt(per / 2.0) +
+            us[t] = static_cast<float>(8.15 * per + extra + (now_ms < busy_until ? 1.0 : noise) * g(rng) * std::sqrt(per / 2.0) + (now_ms < busy_until ? 0.6 * per : 0.0) +
                                        (per == 2 && u(rng) < tail ? 1.1 * u(rng) : 0.0) + drift * std::sin(now_ms / 300.0) * per / 2.0 + (u(rng) < (t % 1500 < 128 ? 0.25 : 0.001) ? 3.0 + 27.0 * u(rng) : 0.0));
             d[static_cast<size_t>(t) + 1] = delta;
             now_ms += (us[t] + delta) * 1e-3;
@@ -62,14 +62,14 @@ static Result run(Memory& m, double limit) {
     auto elapsed = [&m]() { return m.now_ms; };
     std::vector<uint8_t> k(m.kind.size(), 9);
     Result x{};
-    pk::PageSorter<Memory, decltype(elapsed)> s(m, elapsed, k.size(), limit);
+    pk::PageSorter<Memory, decltype(elapsed)> s(m, elapsed, k.size(), limit, nullptr, 0, [&m](double ms) { m.now_ms += ms; });
     x.ok = s.run(k.data(), x.r);
     size_t same = 0, known = 0;
     for (size_t i = 0; i < k.size(); ++i) { REQUIRE(k[i] <= 2); if (k[i]) { ++known; same += (k[i] == 1) == (m.kind[i] == 1); } }
     x.known = static_cast<double>(known) / static_cast<double>(k.size());
     x.right = known ? static_cast<double>(std::max(same, known - same)) / static_cast<double>(known) : 0.0;
     char line[512]; pk::print_line(line, sizeof line, x.r, x.ok);
-    std::printf("%s\n    right %.2f %% of %.2f %% known, %d tests, %d again\n", line, 100 * x.right, 100 * x.known, x.r.tests, x.r.again);
+    std::printf("%s\n    right %.2f %% of %.2f %% known, %d tests, %d again, %d pauses\n", line, 100 * x.right, 100 * x.known, x.r.tests, x.r.again, x.r.pauses);
     REQUIRE(x.ok || known == 0);
     REQUIRE(x.ok == (x.r.why[0] == 0));
     return x;
@@ -94,6 +94,14 @@ int main() {
         const auto x = run(m, 8000);
         REQUIRE(x.ok && x.right > 0.985 && x.known > 0.98);
     }
+    // Something disturbs the memory when the sorting begins. It looks again after a pause, twice, and only if there is time.
+    for (const double busy : {30.0, 200.0, 500.0, 1e9}) for (unsigned seed = 0; seed < 5; ++seed) {
+        Memory m(51200, 0.5, 0.1); m.busy_until = busy; m.rng.seed(900 + seed);
+        const auto x = run(m, 8000);
+        REQUIRE(busy < 1e8 ? x.ok && x.right > 0.99 && x.known > 0.98 && !x.r.one_kind : !x.ok && x.r.ms < 1000);
+        REQUIRE(x.r.pauses == (busy < 100 ? 0 : busy < 300 ? 1 : 2));
+    }
+    { Memory m(51200, 0.5, 0.1); m.busy_until = 1e9; const auto x = run(m, 350); REQUIRE(!x.ok && x.r.pauses == 0 && x.r.ms < 350); }
     // Few pages of one kind, without that; and hardly more pages than references, with it.
     for (const double share : {0.12, 0.88}) {
         int ok = 0;
@@ -111,7 +119,7 @@ int main() {
     for (const double whole : {1.0, 1.09}) for (const double gap : {0.0, 1.4}) {
         Memory m(51200, gap > 0.0 ? 1.0 : 0.5, 0.0); m.gap = gap; m.whole = whole;
         const auto x = run(m, 3000);
-        REQUIRE(x.r.ms < 120 && x.ok == (whole == 1.0) && x.r.one_kind == x.ok && x.r.pages[x.ok ? 1 : 0] == 51200);
+        REQUIRE(x.r.ms < (whole == 1.0 ? 120 : 900) && x.r.pauses == (whole == 1.0 ? 0 : pk::kPauses) && x.ok == (whole == 1.0) && x.r.one_kind == x.ok && x.r.pages[x.ok ? 1 : 0] == 51200);
     }
     { Memory m(8192, 0.03, 0.0); const auto x = run(m, 3000); REQUIRE(x.ok && x.right > 0.95); } // 3 % of the other kind: either answer is fine
     for (int seed = 0; seed < 200; ++seed) { // never two kinds out of noise
