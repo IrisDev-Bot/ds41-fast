@@ -25,6 +25,7 @@
 **Fixed**
 
 - **A resend right after a cancel** is no longer refused when all places are taken: it waits until the cancelled request has left its place. v0.20.3 and v0.20.4 had this fault, too.
+- **A JPEG in CMYK colours** gets an error that says so and asks for RGB.
 - **An idle server drops stored conversations for a new picture** also with `DS41_VISION_ASYNC=1`.
 - **A damaged token in a draft** ends only its own request, with a [numerical fault](docs/running.md#numerical-faults), and no longer the engine.
 - **Two reads that came before their wait:** with `DS41_P41B_DENSE=0` (not the default) and up to 8 tokens in a step, a kernel could read numbers that were not finished yet, and results were wrong. The other place is on the default path, but there the numbers were always ready.
