@@ -1,6 +1,7 @@
 #include "ds41_c1_routing_tree.hpp"
 #include "ds41_c1_tree_cost_v2.hpp"
 #include "ds41_request_spec_state.hpp"
+#include "ds41_spec.hpp"
 #include "ds41_tp_policy.hpp"
 
 #include <algorithm>
@@ -9,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -139,6 +141,11 @@ ds41::ytree_p28a::YTreePlan brute_force_plan_v2(
 void clear_v2_env() noexcept {
     const char* keys[] = {
         "DS41_C1_TREE_COST_V2",
+        "DS41_C1_TREE_FLOOR_MS",
+        "DS41_C1_TREE_KV_FLOOR_16K_MS",
+        "DS41_C1_TREE_KV_FLOOR_32K_MS",
+        "DS41_C1_TREE_KV_FLOOR_64K_MS",
+        "DS41_C1_TREE_KV_FLOOR_128K_MS",
         "DS41_C1_TREE_V2_SIBLING_MS",
         "DS41_C1_TREE_V2_CONT_MS",
         "DS41_C1_TREE_V2_CLOSED_LOOP",
@@ -689,27 +696,56 @@ void test_three_rank_prices() {
         const double was = static_cast<double>(old.floor_us(pos) - old.floor_us(0));
         assert(std::fabs(static_cast<double>(t.floor_us(pos) - t.floor_us(0)) - was * s.context) < 2.0);
     }
-    // What the length adds for one stream, in us at 8K, 16K, 32K, 64K and 128K. Two ranks are measured, the others keep the
-    // older estimate. The share of missing experts does not change it.
-    unsetenv("DS41_TP3_COST_SCALE");
-    unsetenv("DS41_TP2_COST_SCALE");
-    const int64_t adds[5][5] = {{}, {0, 37500, 72500, 127500, 232500}, {0, 0, 320, 320, 530},
-                                {0, 15000, 29000, 51000, 93000}, {0, 15000, 29000, 51000, 93000}};
-    for (int world = 1; world <= 4; ++world) {
-        for (const double p_cold : {0.0, 0.02, 0.10}) {
+    // What the length adds. The older estimate in its own arithmetic, for every step on one, three and four ranks and for steps with
+    // several streams on two: equal to the bit. For one stream on two ranks the measured values.
+    for (const char* scaled : {"0", "1"}) {
+        setenv("DS41_TP3_COST_SCALE", scaled, 1);
+        setenv("DS41_TP2_COST_SCALE", scaled, 1);
+        for (int world = 1; world <= 4; ++world) {
             const bool offload = ds41::tp::uses_nvme_offload(world);
-            const auto cost = StaticSpecCostTable::from_env(offload ? tp3::offload_scale_from_env(world, true, p_cold) : tp3::from_env(world));
-            for (int i = 0; i < 5; ++i) {
-                assert(std::llabs(cost.floor_us(StaticSpecCostTable::kPositions[i]) - cost.floor_us(0) - adds[world][i]) <= 1);
+            for (const double p_cold : {0.0, 0.02, 0.10, 0.50}) {
+                const auto scale = offload ? tp3::offload_scale_from_env(world, true, p_cold) : tp3::from_env(world);
+                const auto cost = StaticSpecCostTable::from_env(scale);
+                auto older = cost;
+                int64_t before[] = {44000, 58000, 80000, 122000};
+                for (int i = 0; i < 4; ++i) {
+                    older.long_floor_us[i] = std::llround((cost.base_step_ms + (before[i] / 1000.0 - 29.0) * scale.context) * 1000.0);
+                }
+                for (int32_t pos = 0; pos <= 1 << 18; pos += 1021) {
+                    assert(cost.floor_us(pos, true) == older.floor_us(pos));
+                    assert(cost.step_ms(3, 0, pos, 2) == older.step_ms(3, 0, pos));
+                    assert(world == 2 || cost.floor_us(pos) == older.floor_us(pos));
+                }
+                for (int32_t pos : StaticSpecCostTable::kPositions) assert(cost.floor_us(pos, true) == older.floor_us(pos));
             }
-            assert(cost.floor_us(INT32_MAX) == cost.floor_us(131072));
         }
     }
-    // An own value is the whole price at that length, and the length never gets cheaper behind it.
+    unsetenv("DS41_TP3_COST_SCALE");
+    unsetenv("DS41_TP2_COST_SCALE");
+    const auto two = StaticSpecCostTable::from_env(tp3::offload_scale_from_env(2, true, 0.02));
+    const std::pair<int32_t, int64_t> adds[] = {{0, 0}, {8192, 0}, {16384, 0}, {24576, 160}, {32768, 320}, {65536, 320}, {98304, 425}, {131072, 530}, {INT32_MAX, 530}};
+    for (const auto& [pos, us] : adds) assert(two.floor_us(pos) - two.floor_us(0) == us);
+
+    // Two chats at 128K, a copy that failed, three steps with drafts: what the copy policy learns in steps with several streams still
+    // comes from the older estimate, so it takes the next copy as before. With the price for one stream it would not.
+    for (const size_t streams : {size_t{2}, size_t{1}}) {
+        ds41::AdaptiveWideCopyPolicy copies;
+        copies.observe_wide(2, 0);
+        for (int i = 0; i < 3; ++i) copies.observe_narrow(2, two.step_ms(3, 0, 131072, streams));
+        assert(copies.choose(2, 131072, 8).copy_len == (streams > 1 ? 2 : 0));
+    }
+
+    // An own value replaces the fixed part of the step at that length, for one and for several streams, and is raised to the point before it.
     setenv("DS41_C1_TREE_KV_FLOOR_32K_MS", "60", 1);
     t = StaticSpecCostTable::from_env(tp3::offload_scale_from_env(2, true, 0.02));
     assert(t.floor_us(32768) == 60000 && t.floor_us(131072) == 60000 && t.floor_us(16384) < 60000);
+    assert(t.floor_us(32768, true) == std::max<int64_t>(60000, t.floor_us(16384, true)));
     unsetenv("DS41_C1_TREE_KV_FLOOR_32K_MS");
+    // No step down behind 8K when the fixed part is no whole number of microseconds.
+    setenv("DS41_C1_TREE_FLOOR_MS", "47.4134", 1);
+    t = StaticSpecCostTable::from_env(tp3::offload_scale_from_env(2, true, 0.02));
+    assert(t.step_ms(1, 0, 8193) >= t.step_ms(1, 0, 8192));
+    unsetenv("DS41_C1_TREE_FLOOR_MS");
     setenv("DS41_C1_TREE_FLOOR_MS", "31", 1);
     t = StaticSpecCostTable::from_env(s);
     assert(t.base_step_ms == 31.0 && t.per_row_ms == old.per_row_ms * s.more_rows);

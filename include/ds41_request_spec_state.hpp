@@ -31,6 +31,7 @@
 #include "ds41_tage_ras.hpp"
 #include "ds41_top16_bayes_weights.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -57,11 +58,16 @@ struct StaticSpecCostTable {
     double draft_per_k_ms = 0.25;
 
     static constexpr int32_t kPositions[5] = {8192, 16384, 32768, 65536, 131072};
-    int64_t long_floor_us[4]; // base_step_ms and what the length adds
+    int64_t long_floor_us[4];    // base_step_ms and what the length adds
+    int64_t several_floor_us[4]; // the same for a step that holds several streams: the older estimate
 
-    StaticSpecCostTable() noexcept { set_long(tp3_cost::Scale{}.long_ms); }
-    void set_long(const tp3_cost::LongMs& add) noexcept {
-        for (int i = 0; i < 4; ++i) long_floor_us[i] = std::llround((base_step_ms + add.at[i]) * 1000.0);
+    StaticSpecCostTable() noexcept { set_long({}); }
+    void set_long(const tp3_cost::Scale& scale) noexcept {
+        const auto older = scale.older_long_ms();
+        for (int i = 0; i < 4; ++i) {
+            long_floor_us[i]    = std::llround((base_step_ms + scale.long_ms.at[i]) * 1000.0);
+            several_floor_us[i] = std::llround((base_step_ms + older.at[i]) * 1000.0);
+        }
     }
 
     static StaticSpecCostTable from_env(const tp3_cost::Scale& scale = {}) noexcept {
@@ -71,7 +77,7 @@ struct StaticSpecCostTable {
             tbl.base_step_ms  = (kDefaultFloorMs + kDefaultRowMs) * scale.first_row - tbl.per_row_ms;
             tbl.fork_row_ms  *= scale.expert;
         }
-        tbl.set_long(scale.long_ms);
+        tbl.set_long(scale);
         auto parse_env = [](const char* name, double lo, double hi, double& dst) noexcept {
             if (const char* v = std::getenv(name); v && v[0] != '\0') {
                 char* end = nullptr;
@@ -88,22 +94,25 @@ struct StaticSpecCostTable {
             "DS41_C1_TREE_KV_FLOOR_16K_MS", "DS41_C1_TREE_KV_FLOOR_32K_MS",
             "DS41_C1_TREE_KV_FLOOR_64K_MS", "DS41_C1_TREE_KV_FLOOR_128K_MS"
         };
-        int64_t prev = std::llround(tbl.base_step_ms * 1000.0);
-        for (int i = 0; i < 4; ++i) {
-            double ms = tbl.long_floor_us[i] / 1000.0;
-            parse_env(names[i], 1.0, 1000.0, ms);
-            // Preserve a nondecreasing curve even with partial overrides.
-            const int64_t us = std::llround(ms * 1000.0);
-            tbl.long_floor_us[i] = prev = (us < prev) ? prev : us;
+        for (int64_t* floors : {tbl.long_floor_us, tbl.several_floor_us}) {
+            int64_t prev = std::llround(tbl.base_step_ms * 1000.0);
+            for (int i = 0; i < 4; ++i) {
+                double ms = floors[i] / 1000.0;
+                parse_env(names[i], 1.0, 1000.0, ms);
+                // Preserve a nondecreasing curve even with partial overrides.
+                const int64_t us = std::llround(ms * 1000.0);
+                floors[i] = prev = (us < prev) ? prev : us;
+            }
         }
         return tbl;
     }
 
-    int64_t floor_us(int32_t kv_pos) const noexcept {
+    int64_t floor_us(int32_t kv_pos, bool several = false) const noexcept {
+        const int64_t* floors = several ? several_floor_us : long_floor_us;
         int64_t left = std::llround(base_step_ms * 1000.0);
         if (kv_pos <= kPositions[0]) return left;
         for (int i = 0; i < 4; ++i) {
-            const int64_t right = long_floor_us[i];
+            const int64_t right = floors[i];
             if (kv_pos <= kPositions[i + 1]) {
                 const int64_t width = kPositions[i + 1] - kPositions[i];
                 const int64_t offset = kv_pos - kPositions[i];
@@ -128,6 +137,7 @@ struct StaticSpecCostTable {
         for (int32_t pos : kPositions) {
             mix(pos);
             mix(floor_us(pos));
+            mix(floor_us(pos, true));
         }
         const auto cost = renewal_cost_us(0, cont_row_ms);
         mix(cost.primary_us);
@@ -136,10 +146,11 @@ struct StaticSpecCostTable {
         return h;
     }
 
-    double step_ms(int32_t primary_rows, int32_t fork_rows = 0, int32_t kv_pos = 0) const noexcept {
+    // streams: how many the step holds.
+    double step_ms(int32_t primary_rows, int32_t fork_rows = 0, int32_t kv_pos = 0, size_t streams = 1) const noexcept {
         const int32_t eff_p = (primary_rows > 0) ? primary_rows : 0;
         const int32_t eff_f = (fork_rows > 0) ? fork_rows : 0;
-        return (kv_pos <= kPositions[0] ? base_step_ms : floor_us(kv_pos) / 1000.0)
+        return (kv_pos <= kPositions[0] ? base_step_ms : std::max(base_step_ms, floor_us(kv_pos, streams > 1) / 1000.0))
              + per_row_ms  * static_cast<double>(eff_p)
              + fork_row_ms * static_cast<double>(eff_f);
     }

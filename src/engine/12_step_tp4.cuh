@@ -6519,7 +6519,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     if (!binv_exact) return est_step_ms_narrow;
                     if (is_fork_slot0) return fork_step_ms;
                     const auto& cost = prose_step ? policy.cost : r.spec_state.static_cost;
-                    return cost.step_ms(sds.rows(), 0, sds.base_pos);
+                    return cost.step_ms(sds.rows(), 0, sds.base_pos, dec_slots.size());
                 };
 
                 // Snapshot committed prefix tail BEFORE appending newly verified tokens (for SpecMemory!)
@@ -7443,7 +7443,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     const double wall_ms = StepProfileStats::ms_since(t_c1_step0);
                     if (std::isfinite(wall_ms) && wall_ms >= 5.0 && wall_ms <= 500.0) {
                         obs_ms = wall_ms;
-                        if (exec_f == 0 && exec_fork_rows == 0 && tree_v2_kv_delta_us == 0) {
+                        if (exec_f == 0 && exec_fork_rows == 0 &&
+                            dec_slots[0].base_pos <= ds41::StaticSpecCostTable::kPositions[0]) {
                             (void)engine->c1_tree_plant_id.observe_primary_step(
                                 primary_rows_m, wall_ms, step_tree_cost_v2.plant_alpha);
                         }

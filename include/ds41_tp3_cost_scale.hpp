@@ -44,6 +44,11 @@ struct Scale {
     double expert    = 1.0; // an extra routed expert, and so a sibling or continuation row
     double context   = 1.0; // what a longer KV cache adds, for the planner of several streams
     LongMs long_ms   = kLongMs[4]; // the same for one stream, in ms, not scaled
+    // The older estimate on the same scale, for steps with several streams, where the measured prices have not been tried yet.
+    constexpr LongMs older_long_ms() const noexcept {
+        const auto& o = kLongMs[4].at;
+        return {{o[0] * context, o[1] * context, o[2] * context, o[3] * context}};
+    }
 
     constexpr bool on() const noexcept { return first_row != 1.0; }
     constexpr double step(double ms, double one_row_ms) const noexcept {
