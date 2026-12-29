@@ -6005,6 +6005,7 @@ private:
     bool  tp2_w2_short_ = false;  // a layer had no room, which the log tells once
     // DS41_PREFILL_W2_GROUP (include/ds41_prefill_w2_group.hpp), for the single W2 pass only.
     bool init_tp2_groups();
+    void release_tp2_groups() noexcept;
     bool tp2_launch_groups(int rows, const int32_t* d_num_active, std::string* err_out);
     void tp2_take_groups(int layer, Tp2PrefillChunk& chunk) noexcept; // or not, if the counts promise nothing
     bool     tp2_group_ready_ = false;
@@ -6013,6 +6014,7 @@ private:
     ds41::w2_group::Tables tp2_group_tab_{};
     struct {                                // of the running layer
         bool                    on = false;
+        bool                    counted = false; // the guard has the counts of the map
         ds41::w2_group::Halves  halves{};
     } tp2_group_;
     bool init_tp2_prefill_tma(const std::array<uint32_t, ds41::tp2::kNumLayers>& caps);

@@ -2774,7 +2774,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
                                               ds41::tp2_prefill_tma::env_pipe(offload_spec.inter_per_rank)) +
           (ds41::tp2_prefill_tma::join_from_env(weights_->world_size())
                ? ds41::tp2_prefill_tma::join_bytes(static_cast<uint64_t>(tp2_sweep_max_rows())) : 0ULL) +
-          (ds41::w2_group::env_switch() && ds41::w2_group::world_ok(weights_->world_size())
+          (ds41::w2_group::env_switch() && ds41::w2_group::world_ok(weights_->world_size()) && tp_policy_.one_w2 && tp2_one_w2_min_m_ > 0
                ? ds41::w2_group::Tables::bytes(static_cast<size_t>(cfg_.max_batch_tokens) + 4u) : 0ULL)
         : 0ULL;
     const char* env_eviction = std::getenv("DS41_TP2_EVICTION");
@@ -3759,11 +3759,7 @@ void Ds41Tp4Runtime::destroy_nvme_offload(bool preserve_gpu_bufs) noexcept {
     freep(d_tp2_join_expert_rows_);
     freep(d_tp2_join_pair_rw_);
     freep(d_tp2_join_pair_slot_);
-    tp2_group_ready_ = false;
-    tp2_group_.on    = false;
-    tp2_group_tab_   = {};
-    freep(d_tp2_group_mem_);
-    freeh(h_tp2_group_bounds_);
+    release_tp2_groups();
 
     tp2_doorbell_dev_ = nullptr;
     freeh(tp2_doorbell_host_);

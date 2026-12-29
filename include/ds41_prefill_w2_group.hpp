@@ -160,15 +160,26 @@ inline Reads count_reads(const int32_t* bounds, int groups, int active) noexcept
     return r;
 }
 
-// Does the pass in groups take less time? Microseconds on one GB10 with two ranks' width, fitted to 160 real layers of 12288
+// Does the pass in groups take less time? Times of one GB10 with two ranks' width, fitted to 160 real layers of 12288
 // and 16384 rows. Only the cost of a visit is higher than in that fit (11.4), as made-up layers with an even spread show it:
 // more than about 280 extra visits at 12288 rows lose time.
 // The map is the same on both ranks, and so are the counts and the answer.
-inline constexpr double kPairGainUs  = 0.0622; // the activations of a pair are read half as often
-inline constexpr double kVisitCostUs = 13.5;   // one more expert to read
-inline constexpr double kFixedCostUs = 750.0;  // the map, the shared rows and the scattered store of the reduce
+inline constexpr int64_t kPairGain  = 622;       // x 0.1 ns: the activations of a pair are read half as often
+inline constexpr int64_t kVisitCost = 135'000;   // one more expert to read
+inline constexpr int64_t kFixedCost = 7'500'000; // the map, the shared rows and the scattered store of the reduce
 inline constexpr bool worth_it(int pairs, int extra_visits) noexcept {
-    return kPairGainUs * pairs - kVisitCostUs * extra_visits - kFixedCostUs > 0.0;
+    return kPairGain * pairs - kVisitCost * extra_visits - kFixedCost > 0;
+}
+// Every expert in both groups would still pay (from 15901 rows): nobody has to count.
+inline constexpr bool always_worth_it(int pairs) noexcept { return worth_it(pairs, kNumRoutedExperts); }
+
+// The ranks have to order the rows alike, and the ring would not notice if they did not. So this is part of what they
+// agree on. Raise the number when the map or the order of the packets changes.
+inline constexpr uint64_t kMapRevision = 1;
+inline constexpr uint64_t agreement_tag() noexcept {
+    uint64_t h = 14695981039346656037ull;
+    for (const uint64_t v : {kMapRevision, uint64_t(kPairGain), uint64_t(kVisitCost), uint64_t(kFixedCost)}) h = (h ^ v) * 1099511628211ull;
+    return h;
 }
 
 // The tables of one pass in one block of memory.

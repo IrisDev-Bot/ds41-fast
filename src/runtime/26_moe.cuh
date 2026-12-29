@@ -604,8 +604,10 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
         Tp2PrefillChunk chunk{d_act_fp8, d_act_scale, run_shared || one_w2 ? d_shared_out_ : nullptr, d_moe_out, M};
         tp2_trace('A', layer_id, 0, 0, M, true);
         tp2_group_.on = false;
-        // The map needs the CSR only, and the wait for the CSR brings its counts along.
-        const bool map = one_w2 && tp2_group_ready_ && ds41::w2_group::worth_it(M * kTopK, 0);
+        // The map needs the CSR only, and the wait for the CSR brings its counts along. Not in a pass that can stop for a
+        // running answer: rank 0 picks the stops by the layer times of earlier ones. All ranks have the pointer or none,
+        // from the command that starts the pass, also when it goes on without a further stop.
+        const bool map = one_w2 && tp2_group_ready_ && prefill_slice_cuts_ == nullptr && ds41::w2_group::worth_it(M * kTopK, 0);
         if ((map && !tp2_launch_groups(M, d_num_active, err_out)) || !tp2_read_chunk_csr(d_num_active, chunk, err_out)) {
             (void)drain_tp2_pf_prestream();
             return false;
