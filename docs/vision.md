@@ -232,13 +232,13 @@ These requests have a limit of their own: 256 MiB together, and up to 2 GiB if e
 An agent sends all files of a chat again in every turn. With two and four Sparks the server takes requests up to 128&nbsp;MiB, about 96&nbsp;MiB of files or 60 screenshots of 1.5&nbsp;MB. With one and three the default is 32&nbsp;MiB, about 16 such screenshots. `DS41_HTTP_BODY_MIB` sets it, from `1` to `256`.
 
 - **Above 32&nbsp;MiB** a request needs twice its size in free RAM above `DS41_MIN_FREE_MIB` + 512, and 568&nbsp;MiB beside it for two picture decoders. The RAM is taken only when such a request comes. If it is not there, the answer is a `413` with the numbers. Expect that once stored conversations fill the RAM: none is dropped for the size of a request. Send fewer or smaller files then. On one Spark the experts fill the RAM, so raising the limit there brings little. New images need room of their own, by their number and size in pixels ([what an image needs](#guardrails--limits)): 12 of full HD in a request of 46&nbsp;MiB got a `503` there although nothing else ran.
-- One such request is read at a time. The next one gets a `503` with `Retry-After`. It has 30&nbsp;seconds to arrive and one more for each MiB that is there, so 8&nbsp;Mbit/s are enough.
+- One such request is read at a time. The next one gets a `503` with `Retry-After`. It has 30&nbsp;seconds to arrive and one more for each MiB that is there, so about 9&nbsp;Mbit/s are enough.
 - The room is for pictures: at most 32&nbsp;MiB of text (33&nbsp;MiB with what the chat format adds) and 500,000 JSON values, else a `400`. The conversation behind a `previous_response_id` does not count. With 15&nbsp;million such values in it, reading took 1&nbsp;GiB. Smaller requests are read as before.
 - A client that is still sending when it gets a `413` or `503` usually sees the answer, but not always: the server reads on for 5&nbsp;seconds, for up to 8 such clients at once.
 
 ### The memory for pixels
 
-New images wait with their pixels, 256&nbsp;MiB for all requests together. The images of one request take turns, so it matters only for many requests at once and with `DS41_VISION_ASYNC=0`, the default on one and three Sparks. Then one request can bring 13 new full HD images, not the 27 of the table above. The first Spark can take more, up to 1,024.
+New images wait with their pixels, 256&nbsp;MiB for all requests together. The images of one request take turns. But 13 new full HD images fill this memory, and until some of them are encoded, another request with new images can get a `503` or `529`. With `DS41_VISION_ASYNC=0`, the default on one and three Sparks, 13 is also the most that one request can bring, not the 27 of the table above. The first Spark can take more, up to 1,024.
 
 Add `DS41_VISION_HOST_MIB=512` **inside** the parentheses of your `DS41_ENV=( ... )` in `cluster.conf`. A second `DS41_ENV=` line would replace all your other settings.
 
