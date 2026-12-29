@@ -11,13 +11,19 @@ A pass is no proof. It does not see:
 - whether a poll of a counter or flag in memory is right and stands in front of the read. Kernels in POLLED have to
   read with inline asm, which the compiler does not move; that the poll comes first is not checked;
 - a read whose address it cannot follow: a pointer from shared memory (kv_win_cur in the split attention), from the
-  stack or from a table in memory. --all counts them;
+  stack or from a table in memory. --all counts them, but not if a parameter is part of the address as well: a pointer
+  from shared memory plus an index from a parameter is neither counted nor reported;
 - whether the "already waited" flag of the kernels in WAIT_ONCE is right: any `if (x) wait;` counts as its test.
 It does not know the launch order: a listed buffer that an earlier kernel has long finished also counts.
 
 The buffers are named like the kernel's parameters; their offsets are computed from the headers.
 --all is for the whole library of one CUDA version. Then every listed kernel has to be in it and to read every listed
 buffer, a kernel with a wait has to be listed, and the numbers in LAST_RELEASE must not grow.
+
+To do:
+- --all should fail if an overlapped copy of the P12 kernel can release its successor before its own wait.
+  qtail_place_kernel relies on that order (see NOT_CHECKED);
+- LAST_RELEASE should hold the numbers of each kernel, not the sum: one that grows can hide behind one that shrinks.
 """
 import functools
 import re
@@ -374,7 +380,8 @@ def before_wait_of(register, limit, tests, code, effects, after, waits):
         elif ("R", register) in effects[i][0] or (op.startswith("CS2R") and args[0] == f"R{register - 1}"):
             above, says = None, frozenset()
         elif not op.startswith("BRA"):
-            says = frozenset(x for x in says if x[0] not in args[:4])
+            changed = conditions(code[i][1])[3]
+            says = frozenset() if changed == "all" else frozenset(x for x in says if x[0] not in changed)
         for n, j in enumerate(after[i]):
             value = above
             if op.startswith("BRA") and runs_if is not None and len(after[i]) == 2:
