@@ -12,13 +12,13 @@ Version **v0.20.4** · [Changelog](CHANGELOG.md) · [Quick start](#-quick-start)
 | :--- | :--- | ---: | ---: | ---: | ---: |
 | **[TP=4 Switched](docs/tp4.md)** (default) | 4 Sparks, 200G RoCE switch | **95.3** | 103.1&nbsp;tok/s | 89.7&nbsp;tok/s | 18,143&nbsp;tok/s |
 | **[TP=4 Switchless Ring](docs/switchless-ring.md)** | 4 Sparks, 4 cables, own build | **95.5** | 111.5&nbsp;tok/s | 96.6&nbsp;tok/s | 18,441&nbsp;tok/s |
-| **[TP=3 Switchless Ring](docs/tp3.md)** | 3 Sparks, 3 cables | **85.2** | [open](#open-three-sparks) | [open](#open-three-sparks) | [open](#open-three-sparks) |
+| **[TP=3 Switchless Ring](docs/tp3.md)** | 3 Sparks, 3 cables | **85.2** | 86.7&nbsp;tok/s | 73.7&nbsp;tok/s | 14,782&nbsp;tok/s |
 | **[TP=2](docs/tp2.md)** | 2 Sparks, 1 cable | **74.6** | 56.8&nbsp;tok/s | 50.2&nbsp;tok/s | 9,896&nbsp;tok/s |
-| **[TP=1](docs/tp1.md)** | 1 Spark | **62.3** | 22.2&nbsp;tok/s | 21.9&nbsp;tok/s | [open](#open-one-spark-prompt-reading) |
+| **[TP=1](docs/tp1.md)** | 1 Spark | **62.3** | 22.2&nbsp;tok/s | 21.9&nbsp;tok/s | 5,312&nbsp;tok/s |
 
 TP is the number of Sparks that share the model. A pack of the weights only works for the number of Sparks it was made for.
 
-The speeds of TP=4 Switched are those of v0.15.0 (one stream: v0.14.0), all others are [new](#-performance).
+The speeds of TP=4 Switched are those of v0.15.0 (one stream: v0.14.0), the prefill of TP=1 that of v0.20.0. All others are [new](#-performance).
 
 \*Score of [SparkModelBench](https://github.com/enntity/sparkmodelbench). It moves when faster entries join the board. [Versions and dates](docs/benchmarks.md#sparkindex)
 
@@ -41,23 +41,23 @@ All of this is on by default. You can also [turn vision off](docs/vision.md#enab
 
 | | Four Sparks | Three Sparks | Two Sparks | One Spark |
 | :--- | ---: | ---: | ---: | ---: |
-| **Average** | 111.3 → **111.5** | [open](#open-three-sparks) | 56.7 → **56.8** | 21.7 → **22.2** |
-| Prose | 96.4 → **96.6** | [open](#open-three-sparks) | 50.1 → **50.2** | 21.6 → **21.9** |
-| Code | 123.3 → **123.8** | [open](#open-three-sparks) | 61.1 → **61.2** | 22.5 → **23.1** |
-| Structured | 125.9 → **126.1** | [open](#open-three-sparks) | 63.0 → **63.1** | 23.9 → **24.4** |
-| Reading 32K tokens | 15,614 → **15,554** | [open](#open-three-sparks) | 6,895 → **7,169** | [open](#open-one-spark-prompt-reading) |
-| Reading 128K tokens | 16,132 → **16,256** | [open](#open-three-sparks) | 7,533 → **7,861** | [open](#open-one-spark-prompt-reading) |
+| **Average** | 111.3 → **111.5** | 86.6 → **86.7** | 56.7 → **56.8** | 21.7 → **22.2** |
+| Prose | 96.4 → **96.6** | 73.7 → **73.7** | 50.1 → **50.2** | 21.6 → **21.9** |
+| Code | 123.3 → **123.8** | 97.5 → **97.7** | 61.1 → **61.2** | 22.5 → **23.1** |
+| Structured | 125.9 → **126.1** | 96.5 → **96.4** | 63.0 → **63.1** | 23.9 → **24.4** |
+| Reading 32K tokens | 15,614 → **15,554** | 12,367 → **12,372** | 6,895 → **7,169** | – |
+| Reading 128K tokens | 16,132 → **16,256** | 12,968 → **12,999** | 7,533 → **7,861** | – |
 
 Measured the way [`sparkDash`](https://github.com/MiaAI-Lab/sparkDash) does it: several chats that write essays, all together, and reading a new text
 
 | | Four Sparks | Three Sparks | Two Sparks | One Spark |
 | :--- | ---: | ---: | ---: | ---: |
-| 4 chats | 173.7 → **174.0** | [open](#open-three-sparks) | 90.8 → **90.8** | 29.4 → **30.0** |
-| 8 chats | 229.7 → **230.0** | [open](#open-three-sparks) | 120.0 → **120.2** | 32.4 → **33.1** |
-| Reading 32K tokens | 17,116 → **17,149** | [open](#open-three-sparks) | 8,621 → **9,238** | [open](#open-one-spark-prompt-reading) |
-| Reading 128K tokens | 18,485 → **18,441** | [open](#open-three-sparks) | 9,184 → **9,896** | [open](#open-one-spark-prompt-reading) |
+| 4 chats | 173.7 → **174.0** | 133.9 → **134.0** | 90.8 → **90.8** | 29.4 → **30.0** |
+| 8 chats | 229.7 → **230.0** | 177.9 → **177.9** | 120.0 → **120.2** | 32.4 → **33.1** |
+| Reading 32K tokens | 17,116 → **17,149** | 13,829 → **13,851** | 8,621 → **9,238** | 4,821† |
+| Reading 128K tokens | 18,485 → **18,441** | 14,774 → **14,782** | 9,184 → **9,896** | 5,312† |
 
-Reading is the length of the text divided by the time to the first token. The texts of the two programs differ, so compare only within a table. In reading, differences of up to 1% say nothing. [More results and how they were measured](docs/benchmarks.md#against-v0204).
+Reading is the length of the text divided by the time to the first token. The texts of the two programs differ, so compare only within a table. In reading, differences of up to 1% say nothing. †v0.20.0: with one Spark I timed the reading of this version only with my own texts, and it did not clearly change. [More results and how they were measured](docs/benchmarks.md#against-v0204).
 
 More: [benchmarks and methods](docs/benchmarks.md), and all results of each topology on its page.
 
