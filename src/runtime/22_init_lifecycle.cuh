@@ -3553,7 +3553,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         pcfg.enable_role_major_pipeline, is_mode_a, weights_->world_size(), std::getenv("DS41_TP2_EARLY_PROMOTE"),
         tp2_promo_in_wait_ != 0);
     const char* idle = std::getenv("DS41_TP1_ROTATE_IDLE");
-    tp2_rotate_idle_ = weights_->world_size() == 1 && idle && std::strcmp(idle, "1") == 0 &&
+    tp2_rotate_idle_ = tp_policy_.rotate_idle && idle && std::strcmp(idle, "1") == 0 &&
         tp2_drive_cells_ && tp2_drive_cells_.may_swap() && !pcfg.movers_behind_bytes &&
         (tp2_decode_doorbell_flags_ & ds41::tp2::kTp2DoorbellFlagEarlyPromote) != 0u;
     if (tp2_rotate_idle_ && pcfg.keep_guesses) { // both leave experts in the cells of the misses
@@ -3597,7 +3597,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     }
 
     tp2_pf_tma_ready_ = init_tp2_prefill_tma(caps);
-    if (weights_->world_size() == 1 && ds41::parse_bool_with_default(std::getenv("DS41_PREFILL_SHARED_COPY"), false)) {
+    if (tp_policy_.shared_copy && ds41::parse_bool_with_default(std::getenv("DS41_PREFILL_SHARED_COPY"), false)) {
         std::vector<uint8_t*> refs;
         ds41::tp2_ws::Owner full;
         full.large = 1; // as in a shared pass

@@ -934,7 +934,7 @@ void shared_copy() {
         std::vector<std::vector<float>> expected;
         for (Chunk* ch : chunks) expected.push_back(ch->out.get());
         slots.copy_packed.fill(0x7f);
-        rig.joined_sweep(chunks, on, true, form, m * 6, true, refs);
+        rig.joined_sweep(chunks, on, true, form, m * 6, true, /*block=*/false, /*ms=*/nullptr, refs);
         for (size_t s = 0; s < chunks.size(); ++s) chunks[s]->out.compare(expected[s], "shared copy");
         std::vector<uint8_t> guard(kPacked);
         for (auto* p : {loan.front(), loan.back()}) {

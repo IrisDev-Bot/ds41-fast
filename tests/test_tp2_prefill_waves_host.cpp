@@ -465,6 +465,8 @@ void test_resident_w13() {
     CHECK(wl::early_w13_agreed(votes) == 300 && !wl::early_w13_agreed(split));
     CHECK(!wl::early_w13_agreed(nullptr) && !wl::early_w13_agreed(off));
     for (int world : {1, 2, 3, 4}) CHECK(ds41::tp::tp_feature_policy(world).short_last_chunk == (world == 2));
+    for (int world : {1, 2, 3, 4}) CHECK(ds41::tp::tp_feature_policy(world).rotate_idle == (world == 1) &&
+                                         ds41::tp::tp_feature_policy(world).shared_copy == (world == 1));
     { // two nodes with other values do not start, and nothing changes while both are off
         const uint64_t seed = wl::prefill_seed_startup_tag(16u, 24u, false);
         std::vector<uint64_t> tags;
