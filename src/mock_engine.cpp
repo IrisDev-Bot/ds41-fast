@@ -392,6 +392,7 @@ ds41_status_t ds41_engine_prompt_logprobs_ex(
             out_logprobs[i] = -0.75f - bucket + glp_lp_delta;
         }
         if (out_next_token_id) *out_next_token_id = 32 + static_cast<int32_t>((prompt_len + static_cast<size_t>(glp_tok_shift)) % 90u);
+        if (out_next_token_id) ++engine->metrics.emitted_tokens_total;
         if (out_next_logprob) *out_next_logprob = -0.42f + glp_lp_delta;
         return DS41_OK;
     } catch (const std::bad_alloc&) {
