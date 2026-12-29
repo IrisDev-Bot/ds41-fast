@@ -11,6 +11,7 @@
 - **A waiting list instead of "engine busy", off by default:** with `DS41_WAITLIST=64`, up to 64 requests wait for a free slot instead of getting HTTP 503 or 529 at once ([how it works](docs/running.md#when-all-slots-are-busy)). Tested on one Spark: 24 of 24 waiting requests got their answer. A client that leaves while it waits is tested without hardware only. Thanks to `@trevtravtrev` for the idea ([PR #77](https://github.com/knapcio/ds41-fast/pull/77)).
 - **A budget for the thinking:** `thinking_token_budget` in a chat request ends the thinking after so many tokens, so that `max_tokens` leaves room for the answer or a tool call ([how](docs/running.md#a-budget-for-the-thinking)). `thinking_budget_reached` in the answer says if it happened. Requests without it are as before. Asked for by `@Muwahhidun` ([#78](https://github.com/knapcio/ds41-fast/issues/78)).
 - **Vision takes WebP pictures, too** (issue&nbsp;#84 and PR&nbsp;#86, both by `@trevtravtrev`): lossy and lossless, with or without alpha. Of an animated file the model sees the first frame. The decoder is part of the server, so there is nothing to install, and the limits are the same as for PNG and JPEG.
+- **Better plan for drafts on four Sparks (`DS41_SAMPLED_STREAM_PLAN=1`, off):** at temperatures from 0.70 to 1.0 and without thinking, one chat can plan its drafts with the better estimate that one and two Sparks already use. No speed measured yet. Same output.
 
 **Faster**
 
@@ -58,10 +59,6 @@ Repairs, above all for long chats with pictures. Nothing in this version is mean
 - **`/v1/messages`** counts the thinking in `usage.output_tokens_details.thinking_tokens`, as Anthropic's API does. It counts the first thinking section of an answer, up to `</think>`. Thanks to Julien Malka, `@JulienMalka` ([#83](https://github.com/knapcio/ds41-fast/pull/83)).
 
 **Upgrade:** stop all Sparks, replace the server **and** the library on all of them, renew `scripts/`, then start ([steps](docs/running.md#upgrading-to-v0204)). The packs and settings stay the same. Mixed versions refuse to start. On four Sparks the start now asks for 512&nbsp;MiB more free memory ([if it is refused](docs/running.md#upgrading-to-v0204)).
-
-**Added**
-
-- **Better plan for drafts on four Sparks (`DS41_SAMPLED_STREAM_PLAN=1`, off):** at temperatures from 0.70 to 1.0 and without thinking, one chat can plan its drafts with the better estimate that one and two Sparks already use. No speed measured yet. Same output.
 
 ## v0.20.3 — 2026-12-28
 
