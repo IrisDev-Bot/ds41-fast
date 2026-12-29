@@ -650,6 +650,17 @@ Use `ibv_devinfo` to check the devices and port state. Match the GID index to th
 
 The launcher defaults to a preflight and watchdog floor of 3072 MiB available RAM. It also attempts optional cache dropping (`drop_caches=3`) and memory compaction (`compact_memory=1`) before launch so more contiguous 2 MiB GPU blocks are available on long-uptime nodes. Set `DS41_PREBOOT_COMPACT=0` to skip that step.
 
+### Swap
+
+When free memory gets low, Linux moves memory of quiet programs to the SSD. With `vm.swappiness=0` it drops its copies of files first and hardly ever swaps. If memory really runs out, it may then end a program sooner. I recommend this for every number of Sparks, but it is not required:
+
+```bash
+sudo sysctl vm.swappiness=0                                                  # until the next restart of the machine
+echo 'vm.swappiness = 0' | sudo tee /etc/sysctl.d/90-ds41-swappiness.conf    # also after a restart
+```
+
+It saves writes to the SSD. In one test that filled the memory on purpose, two Sparks with the value 60 wrote 1.7&nbsp;GB each, and two with 0 wrote 0.02&nbsp;GB each. Expect less in a normal start. I have not measured that answers get faster. The launcher never changes this setting. To go back, delete the file and set the old value (often 60).
+
 ### Long pauses
 
 The GPU driver asks Linux for memory in pages of 2&nbsp;MiB. After days of use, free memory can be cut into smaller pieces. Linux then has to compact memory for every such page, which takes from a tenth of a second to several seconds, and answers and prompts pause meanwhile. `MemAvailable` looks normal. Two signs show it: `sudo journalctl -k | grep NV_ERR_NO_MEMORY` lists many lines from the time of the pause, and lines with `grow +` in the log of the engine end with thousands of `ms` instead of a few.

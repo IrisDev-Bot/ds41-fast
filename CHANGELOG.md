@@ -43,6 +43,8 @@
 - **Clients that leave during a long scoring** (`prompt_logprobs`) left their prompts and pictures in memory until it ended. Now they go at once, except pictures that are just being read and requests on the waiting list.
 - **Stop sequences** may have 64&nbsp;KiB together. Above that a request gets HTTP&nbsp;400. Before, only the size of the request limited them, and each running answer kept them twice.
 
+**Recommended:** `vm.swappiness=0` on every Spark, so that Linux writes less to the SSD ([how](docs/running.md#swap)). `scripts/fleet-doctor.py` shows the value.
+
 **New settings:** most of them are off. What each one does and its default are in the [table of defaults](docs/tuning.md#shipped-defaults).
 
 **Upgrade:** stop all Sparks, replace the server **and** the library on all of them, renew `scripts/`, then start ([steps](docs/running.md#upgrading-from-v0204-to-the-next-version)). A Spark with this version and one with v0.20.4 or older refuse to start together. The packs stay the same, the settings too, except `DS41_PROPCAL_ONLINE=1` together with `block` or `c1_block` (see "Fixed"). Without a switch, two and four Sparks get the new limits for requests and pictures ([how to go back](docs/running.md#upgrading-from-v0204-to-the-next-version)).

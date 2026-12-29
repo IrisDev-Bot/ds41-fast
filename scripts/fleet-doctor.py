@@ -16,6 +16,7 @@ Checks:
   5. Pack & DS41EXPB expert-pack presence and header magic / layout validation
   6. Critical DS41_* runtime environment snapshot & deterministic parity digest
   7. MemTotal and Kexec HandOver (KHO): memory that the kernel keeps for itself. Only warns
+  8. vm.swappiness: 0 is recommended (fewer writes to the SSD). Only a note, never a warning
 """
 
 from __future__ import annotations
@@ -185,6 +186,17 @@ def check_watermark_boost(sysctl_path: Path) -> Dict[str, Any]:
             else f"vm.watermark_boost_factor={val} (recommend 0 via sysctl -w vm.watermark_boost_factor=0)"
         ),
     }
+
+
+def check_swappiness(sysctl_path: Path) -> Dict[str, Any]:
+    """Only a note: another value costs writes to the SSD, and no server fails because of it."""
+    name = "vm_swappiness"
+    try:
+        val = int(sysctl_path.read_text(encoding="utf-8", errors="replace").strip())
+    except (OSError, ValueError):
+        return {"name": name, "status": "skip", "detail": f"{sysctl_path} not readable"}
+    note = "" if val == 0 else " (note: 0 writes less to the SSD: sudo sysctl vm.swappiness=0)"
+    return {"name": name, "status": "pass", "value": val, "detail": f"vm.swappiness={val}{note}"}
 
 
 def check_roce_mtu(
@@ -397,6 +409,7 @@ def run_doctor(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
         check_mem_available(Path(args.meminfo), min_free),
         check_kernel_reserve(Path(args.meminfo), Path(args.osrelease), Path(args.cmdline), Path(args.boot_dir)),
         check_watermark_boost(Path(args.watermark_boost_path)),
+        check_swappiness(Path(args.swappiness_path)),
         *([check_roce_mtu(Path(args.sys_net), args.roce_ifaces, args.expected_mtu),
            check_roce_counters(Path(args.sys_ib))] if cable else []),
         check_pack_presence(Path(args.pack_dir) if args.pack_dir else None, args.rank, args.world_size),
@@ -425,6 +438,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--cmdline", type=str, default="/proc/cmdline")
     p.add_argument("--boot-dir", type=str, default="/boot", help="Directory with config-<kernel release>")
     p.add_argument("--watermark-boost-path", type=str, default="/proc/sys/vm/watermark_boost_factor")
+    p.add_argument("--swappiness-path", type=str, default="/proc/sys/vm/swappiness")
     p.add_argument("--sys-net", type=str, default="/sys/class/net")
     p.add_argument("--sys-ib", type=str, default="/sys/class/infiniband")
     p.add_argument("--strict", action="store_true", help="Exit 2 on warnings")

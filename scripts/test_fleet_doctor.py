@@ -77,6 +77,29 @@ class KernelReserveTest(unittest.TestCase):
         self.assertEqual((rc, check["status"]), (0, "skip"))
 
 
+class SwappinessTest(unittest.TestCase):
+    def test_only_a_note(self):
+        """Another value than 0 is named, but it is no warning: --strict must not stop because of it."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "meminfo").write_text(f"MemTotal:       {SPARK_KB} kB\nMemAvailable:   100000000 kB\n")
+            for content, status, note in (("0\n", "pass", False), ("60\n", "pass", True), ("x\n", "skip", False),
+                                          (None, "skip", False)):
+                path = root / "swappiness"
+                path.unlink(missing_ok=True)
+                if content is not None:
+                    path.write_text(content)
+                res = subprocess.run(
+                    [sys.executable, "-B", DOCTOR, "--json", "--strict", "--world-size", "1", "--meminfo", root / "meminfo",
+                     "--osrelease", root / "none", "--cmdline", root / "none", "--boot-dir", root,
+                     "--watermark-boost-path", root / "none", "--swappiness-path", path],
+                    capture_output=True, text=True, timeout=15)
+                with self.subTest(content):
+                    self.assertEqual((res.returncode, res.stderr), (0, ""))
+                    check, = [c for c in json.loads(res.stdout)["checks"] if c["name"] == "vm_swappiness"]
+                    self.assertEqual((check["status"], "vm.swappiness=0)" in check["detail"]), (status, note), check)
+
+
 class NumberOfSparksTest(unittest.TestCase):
     def failed(self, sparks, mib, ports=(), args=()):
         """The checks that fail with this much free memory and these network ports (name, MTU)."""
