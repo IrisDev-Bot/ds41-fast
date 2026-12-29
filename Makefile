@@ -2273,7 +2273,7 @@ test-tp2-combine-tx-gpu: $(BUILD)/test_tp2_combine_tx_gpu
 # Routed experts of one decode step at the widths of one and two ranks, from a pool larger than the L2: the bytes of every
 # variant and the time of 40 layers. No model needed. SPLIT_MOE_ARGS="--width 2304 --rows 3 --experts 13".
 .PHONY: bench-split-moe-decode-gpu
-$(BUILD)/test_page_sort_host: tests/test_page_sort_host.cpp include/ds41_page_sort.hpp | $(BUILD)
+$(BUILD)/test_page_sort_host: tests/test_page_sort_host.cpp include/ds41_page_sort.hpp include/ds41_sort_take_policy.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 .PHONY: test-page-sort-host bench-page-sort-gpu
@@ -2281,7 +2281,7 @@ test-page-sort-host: $(BUILD)/test_page_sort_host
 	./$(BUILD)/test_page_sort_host
 test-host: test-page-sort-host
 
-PAGE_SORT_HDRS := include/ds41_page_sort.hpp include/ds41_page_sort.cuh include/ds41_sort_memory.cuh
+PAGE_SORT_HDRS := include/ds41_page_sort.hpp include/ds41_page_sort.cuh include/ds41_sort_memory.cuh include/ds41_sort_take_policy.hpp
 $(BUILD)/bench_page_sort_gpu: tests/bench_page_sort_gpu.cu tests/page_sort_bench.cuh $(PAGE_SORT_HDRS) | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) $< -lcuda -o $@
 

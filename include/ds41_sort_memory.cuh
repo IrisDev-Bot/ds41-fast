@@ -16,6 +16,7 @@
 // ============================================================================
 
 #include "ds41_page_sort.cuh"
+#include "ds41_sort_take_policy.hpp"
 
 #include <cuda.h>
 
@@ -84,19 +85,28 @@ public:
         handles_.reserve(most);
         if (cuMemAddressReserve(&base_, most * page_sort::kPageBytes, page_sort::kPageBytes, 0, 0) != CUDA_SUCCESS) return no();
         reserved_ = most * page_sort::kPageBytes;
+        TakeCliffWatch cliff;
         while (handles_.size() < most) {
             if (handles_.size() % kLookEvery == 0) { // with access given first: page and access tables cost 3 % on top
                 if (!open_to_gpu(dev)) return no();
+                cliff.reset_window();
                 if (available_bytes() < floor + std::min(kLookEvery, most - handles_.size()) * (page_sort::kPageBytes + kTableBytes)) break;
                 if (late()) { std::fprintf(stderr, "[ds41_pages] %zu of %zu pages, time limit\n", handles_.size(), most); break; } // the last pages of memory in small pieces take longest
             }
+            const auto t_create = std::chrono::steady_clock::now();
             CUmemGenericAllocationHandle h = 0;
             const CUresult e = cuMemCreate(&h, page_sort::kPageBytes, &prop, 0);
+            const double create_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_create).count();
             if (e == CUDA_ERROR_OUT_OF_MEMORY) { failed_ = true; break; } // nine tenths are enough, also at the limit
             if (e != CUDA_SUCCESS) return no();
             handles_.push_back(h);
             if (cuMemMap(base_ + mapped_, page_sort::kPageBytes, 0, h, 0) != CUDA_SUCCESS) return no();
             mapped_ += page_sort::kPageBytes;
+            if (cliff.observe(create_ms, handles_.size(), most, static_cast<size_t>(page_sort::kMinPages))) {
+                std::fprintf(stderr, "[ds41_pages] %zu of %zu pages, compaction cliff (%d slow creates, %.1f ms)\n",
+                             handles_.size(), most, cliff.slow_calls, cliff.slow_ms);
+                break;
+            }
         }
         if (!open_to_gpu(dev)) return no();
         if (handles_.size() * 10 >= most * 9) return "";

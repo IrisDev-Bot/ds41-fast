@@ -7,6 +7,7 @@
 // `cold`: some machines (seen with kernel 7.0 and driver 580) take 1.1 us longer for a page that was not read within the last
 // 6,000 tests, and less of it from 2,000 tests on. There a page that comes back all the time looks like another kind.
 #include "ds41_page_sort.hpp"
+#include "ds41_sort_take_policy.hpp"
 
 #include <cstdlib>
 #include <random>
@@ -225,6 +226,49 @@ int main() {
         size_t known = 0, same = 0;
         for (size_t i = 0; i < k.size(); ++i) if (k[i]) { ++known; same += (k[i] == 1) == (m.kind[i] == 1); }
         REQUIRE(ok ? std::max(same, known - same) > known * 95 / 100 : known == 0);
+    }
+    { // TakeCliffWatch: stops on sustained kernel compaction cliff once >= 9/10 of pages are held,
+      // but ignores normal pool/order-9 calls, isolated OS preemption pauses, and stalls below 9/10.
+        ds41::sort_memory::TakeCliffWatch w;
+        const size_t most = 50000;
+        // Normal pool & order-9 allocations across multiple windows never trigger.
+        for (size_t i = 1; i <= most; ++i) {
+            if ((i - 1) % 64 == 0) w.reset_window();
+            REQUIRE(!w.observe(i < 48000 ? 0.02 : 0.05, i, most));
+        }
+        // Single long OS preemption pause (500 ms) at 95% must NOT trigger.
+        w.reset_window();
+        REQUIRE(!w.observe(500.0, 47500, most));
+        REQUIRE(!w.observe(0.02, 47501, most));
+        // Sustained compaction cliff below 9/10 (89%) must NOT trigger early stop.
+        w.reset_window();
+        for (int k = 0; k < 20; ++k) REQUIRE(!w.observe(30.0, 44500 + static_cast<size_t>(k), most));
+        // Sustained compaction cliff at >= 9/10 (98%) triggers on the 5th 30 ms create (150 ms).
+        w.reset_window();
+        for (int k = 0; k < 4; ++k) REQUIRE(!w.observe(30.0, 49000 + static_cast<size_t>(k), most, pk::kMinPages));
+        REQUIRE(w.observe(30.0, 49004, most, pk::kMinPages));
+        // Exact boundaries: one page below 90% must not stop; exactly 90% with 4 calls totaling 150 ms must stop.
+        w.reset_window();
+        for (int k = 0; k < 4; ++k) REQUIRE(!w.observe(40.0, 44999, most, pk::kMinPages));
+        w.reset_window();
+        for (int k = 0; k < 3; ++k) REQUIRE(!w.observe(37.5, 45000, most, pk::kMinPages));
+        REQUIRE(w.observe(37.5, 45000, most, pk::kMinPages));
+        // Small allocation (most == kMinPages) must not stop below kMinPages even at >= 90%.
+        w.reset_window();
+        for (int k = 0; k < 5; ++k) REQUIRE(!w.observe(35.0, static_cast<size_t>(pk::kMinPages) - 1, static_cast<size_t>(pk::kMinPages), pk::kMinPages));
+        // Slow calls split across a window reset do not accumulate.
+        w.reset_window();
+        for (int k = 0; k < 3; ++k) REQUIRE(!w.observe(60.0, 49000 + static_cast<size_t>(k), most, pk::kMinPages));
+        w.reset_window();
+        for (int k = 0; k < 3; ++k) REQUIRE(!w.observe(60.0, 49064 + static_cast<size_t>(k), most, pk::kMinPages));
+        // Intermittent cliff (slow pages interleaved with fast pages in one 64-page window) still triggers.
+        w.reset_window();
+        bool stopped = false;
+        for (int k = 0; k < 64 && !stopped; ++k) {
+            const double ms = (k % 3 == 0) ? 25.0 : 0.05;
+            stopped = w.observe(ms, 49100 + static_cast<size_t>(k), most, pk::kMinPages);
+        }
+        REQUIRE(stopped);
     }
     std::printf("PASS page sorting on simulated memory\n");
 }
