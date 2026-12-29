@@ -26,7 +26,7 @@
 
 **Fixed**
 
-- **One and two Sparks, a slower server after some starts:** when it took longer than 8&nbsp;s to get the free memory, `DS41_PAGE_KINDS` left the experts in unsorted memory, and each step took 0.7 to 1.8% longer until the next start. That was 8 of 54 starts on one Spark and 3 of 66 on two. The limit is 15&nbsp;s now. Such a start may take up to 7&nbsp;s longer.
+- **One and two Sparks, a slower server after some starts:** when it took longer than 8&nbsp;s to get the free memory, `DS41_PAGE_KINDS` left the experts in unsorted memory, and each step took 0.7 to 1.8% longer until the next start. That was 8 of 54 starts on one Spark and 3 of 66 on two. The limit is 15&nbsp;s now. Such a start may take about 10&nbsp;s longer.
 - **A resend right after a cancel** is no longer refused when all places are taken: it waits until the cancelled request has left its place. v0.20.3 and v0.20.4 had this fault, too.
 - **A JPEG in CMYK colours** gets an error that says so and asks for RGB.
 - **An idle server drops stored conversations for a new picture** also with `DS41_VISION_ASYNC=1`.

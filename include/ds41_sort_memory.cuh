@@ -58,8 +58,8 @@ inline size_t available_bytes() {
 inline constexpr size_t kSpareBytes = size_t{1} << 30; // not taken either: the sorting itself, what others need meanwhile
 inline constexpr size_t kTableBytes = 60000;             // what the driver needs for every page of its own, measured with 595 on DGX OS 7
 inline constexpr size_t kLookEvery  = 64;                // pages between two looks at the free memory
-inline constexpr double kTakeMs     = 15000.0;           // longest time to take the pages. 90 GiB need 2,000, but 11 of 120 starts on one and two nodes needed 8,100 to
-                                                         // 10,200 with nearly all pages taken, and at 8,000 it gave them back unsorted
+inline constexpr double kTakeMs     = 15000.0;           // longest time to take the pages. 90 GiB need 2,000, but 11 of 120 starts on one and two nodes were stopped after 8,100 to
+                                                         // 10,200 (the limit was 8,000) with nearly all pages taken, and gave them back unsorted
 
 // Pages of 2 MiB, mapped one after the other in one address range. What could not be given back stays noted.
 class Pages {
