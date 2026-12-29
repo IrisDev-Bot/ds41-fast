@@ -207,12 +207,16 @@ struct Cursor {
 // ---- Time --------------------------------------------------------------------------------------------------
 
 // Nanoseconds per unit of work: query-key pairs (over all 16 heads) for AttnRows, patches for everything else.
-// Rank-0 wall clock only: it moves the cuts, never a bit of the result. The attention rate is the scalar kernel,
-// 262 ms per layer at 8,649 patches. A faster kernel needs no change here: the first job runs in units that are
-// too small, and later ones are cut with the measured rate. The other rates are estimates.
+// Rank-0 wall clock only: it moves the cuts, never a bit of the result. The attention rate starts with the one of the
+// kernel in use, because a job keeps the cuts it starts with: from the scalar rate, the first full HD image after a
+// start ran in 1,154 units instead of 130 and took 0.16 s longer. The other rates are estimates.
 class CostModel {
 public:
-    static constexpr std::array<double, kUnitKinds> kStart{150.0, 250.0, 3.5, 80.0, 450.0, 450.0};
+    static constexpr double kAttnScalar = 3.5; // 262 ms per layer at 8,649 patches
+    static constexpr double kAttnTensor = 0.1; // DS41_VISION_VIT_MMA: 6.7 ms per layer, and 0.16 ms per unit
+    static constexpr std::array<double, kUnitKinds> kStart{150.0, 250.0, kAttnScalar, 80.0, 450.0, 450.0};
+
+    explicit CostModel(double attn_ns = kAttnScalar) noexcept { ns_[size_t(UnitKind::AttnRows)] = attn_ns; }
 
     double attn_ns_per_pair() const noexcept { return ns_[size_t(UnitKind::AttnRows)]; }
     double predict_ms(const UnitPlan& p, const Unit& u) const noexcept { return ns_[size_t(u.kind)] * work(p, u) * 1e-6; }

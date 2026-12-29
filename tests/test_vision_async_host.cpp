@@ -253,7 +253,31 @@ void test_quantum_turn_cost() {
     assert(cost.attn_ns_per_pair() == before);
     cost.note(first, first.at(2u), 1e12); // one stall
     assert(cost.attn_ns_per_pair() <= before + 0.25 * 8.0 * 3.5);
-    std::printf("[PASS] quantum, turns with prefill, learned unit cost\n");
+    // The shipped kernel, 0.0894 ns per pair and 0.156 ms per unit, on every grid from 1,084 patches, the smallest that the
+    // front end sends (a strip of 542x2). An image has at most two attention units per layer as the first and the second
+    // one after a start, and the largest square after them at most three. From the scalar rate, full HD began with 33.
+    const auto encode = [](vj::CostModel& c, uint32_t h, uint32_t w) {
+        const vj::UnitPlan p = vj::sliced_plan(h, w, c.attn_ns_per_pair());
+        for (uint32_t i = 0u; i < p.count(); ++i) {
+            const vj::Unit u = p.at(i);
+            if (u.kind != vj::UnitKind::AttnRows) continue;
+            const double ms = 0.156 + 0.0894e-6 * (u.q_end - u.q_begin) * p.patches();
+            assert(ms <= vj::kUnitTargetMs);
+            c.note(p, u, ms);
+        }
+        return p.attn_units();
+    };
+    uint32_t sizes = 0u;
+    for (uint32_t h = 1u; h <= 3069u; ++h) {
+        for (uint32_t w = (1084u + h - 1u) / h; vj::valid_grid(h, w); ++w, ++sizes) {
+            vj::CostModel c(vj::CostModel::kAttnTensor);
+            assert(encode(c, h, w) <= 2u && encode(c, h, w) <= 2u && encode(c, 93u, 93u) <= 3u && encode(c, 93u, 93u) <= 2u);
+        }
+    }
+    assert(sizes > 10000u);
+    vj::CostModel tensor(vj::CostModel::kAttnTensor), scalar;
+    assert(encode(tensor, 69u, 122u) == 1u && encode(scalar, 69u, 122u) == 33u);
+    std::printf("[PASS] quantum, turns with prefill, learned unit cost, first image of %u sizes\n", sizes);
 }
 
 // Three and four nodes: images, short prompts and one long prompt wait all the time. An image step sees an empty queue.
@@ -1012,6 +1036,7 @@ void test_engine_order() {
              {"if (vision_step) {", "hold_prefill = true;", "pf_order.no_turn = true;", "publish_early_locked(engine", "run_vision_quantum_locked(engine)",
               "ds41::plan_interleaved_prefill(", "&engine->prefill_fairness,", "pf_order);"});
     const std::string api = source("src/engine/14_c_api.cuh");
+    in_order(api, {"set_vit_mma(eng->vision_vit_mma)", "eng->vision_job_cost = VisionCost(eng->vision_vit_mma ? VisionCost::kAttnTensor : VisionCost::kAttnScalar)"});
     in_order(api, {"conflicts_with_tp(ds41::vision_job::env_setting(), ds41::vision_tp::env_vision_tp())", "DS41_ERR_INVALID_ARG"});
     in_order(api, {"conflicts_with_tp(vis_async_req, eng->vision_tp_enabled)", "--shard-vision", "fold_startup_agreement"});
     in_order(api, {"engine->vision_jobs.clear();", "engine->vision_encoder.release();"});

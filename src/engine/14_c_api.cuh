@@ -910,6 +910,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 // Same kernel on any number of ranks: rank-0 vision, DS41_VISION_DP, DS41_VISION_TP, and DS41_VISION_ASYNC.
                 eng->vision_vit_mma = ds41::vision_vit_mma::env_enabled();
                 eng->vision_encoder.set_vit_mma(eng->vision_vit_mma);
+                using VisionCost = ds41::vision_job::CostModel;
+                eng->vision_job_cost = VisionCost(eng->vision_vit_mma ? VisionCost::kAttnTensor : VisionCost::kAttnScalar);
                 if (eng->vision_vit_mma && cfg->rank == 0) {
                     std::fprintf(stderr, "[ds41_engine] rank=0 tensor-core ViT attention ON (DS41_VISION_VIT_MMA=1)\n");
                 }
