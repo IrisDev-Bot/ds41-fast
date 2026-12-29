@@ -8,7 +8,7 @@ Version **v0.21.0** · [Changelog](CHANGELOG.md) · [Quick start](#-quick-start)
 
 ## 🧭 Pick your topology
 
-| Topology | You need | SparkIndex 2.3\* | One stream, average | One stream, prose | Prefill, 128K |
+| Topology | You need | SparkIndex 2.3\* | One chat, average | One chat, prose | Reading 128K tokens |
 | :--- | :--- | ---: | ---: | ---: | ---: |
 | **[TP=4 Switched](docs/tp4.md)** (default) | 4 Sparks, 200G RoCE switch | **95.3** | 103.1&nbsp;tok/s | 89.7&nbsp;tok/s | 18,143&nbsp;tok/s |
 | **[TP=4 Switchless Ring](docs/switchless-ring.md)** | 4 Sparks, 4 cables, own build | **95.5** | 111.5&nbsp;tok/s | 96.6&nbsp;tok/s | 18,441&nbsp;tok/s |
@@ -18,14 +18,14 @@ Version **v0.21.0** · [Changelog](CHANGELOG.md) · [Quick start](#-quick-start)
 
 TP is the number of Sparks that share the model. A pack of the weights only works for the number of Sparks it was made for.
 
-The speeds of TP=4 Switched are those of v0.15.0 (one stream: v0.14.0), the prefill of TP=1 that of v0.20.0. All others are [new](#-performance).
+The speeds of TP=4 Switched are those of v0.15.0 (one chat: v0.14.0), the reading of TP=1 that of v0.20.0. All other speeds are [new](#-performance).
 
 \*Score of [SparkModelBench](https://github.com/enntity/sparkmodelbench). It moves when faster entries join the board. [Versions and dates](docs/benchmarks.md#sparkindex)
 
 ## ✨ What you get
 
 - **Lossless:** original weights, and the same output alone or under load ([what that covers](docs/quality.md))
-- **Fast:** 111.5&nbsp;tok/s for one chat and 230.0&nbsp;tok/s for eight chats together on four Sparks
+- **Fast:** 111.5&nbsp;tok/s for one chat and 230.0&nbsp;tok/s for eight chats together, on four Sparks in a cable ring
 - **Long context:** up to 1M tokens per request and 128K tokens per answer
 - **Prefix caching:** a short new turn on a 64K chat gets its first token after 0.6 instead of 4.2&nbsp;s (four Sparks)
 - **Vision:** PNG, JPEG and WebP, up to 1,024 images in a conversation, nothing extra to download

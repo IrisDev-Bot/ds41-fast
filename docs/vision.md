@@ -122,6 +122,14 @@ DS41_ENV=(DS41_VISION_ASYNC=0)
 ```
 
 - **What changes for running streams:** while an image is encoded, each engine step takes about `DS41_VISION_ASYNC_QUANTUM_MS` longer (default `40`, allowed 8–100). The image itself takes longer when other streams run, because it only gets that share of each step. Without images nothing changes.
+- **Measured** with four new full HD images beside a chat that was writing (median of three requests, one start with `0` and one with `1`):
+
+  | | Longest pause of the chat, `0` → `1` | First word about the images, `0` → `1` |
+  | :--- | ---: | ---: |
+  | Four Sparks | 1.99 → 0.57&nbsp;s | 2.15 → 3.30&nbsp;s |
+  | Two Sparks | 1.56 → 0.23&nbsp;s | 4.44 → 6.33&nbsp;s |
+
+- **The first image after a start** takes up to 0.2&nbsp;s longer than with `0`, later ones do not.
 - **One and two Sparks** load the encoder with the first image, and again after a minute without images. Running streams wait for that, about 0.6 s.
 - **Same features:** the slices are ranges of attention query rows. A query row reads all keys and values but no other query row, so the cuts change no bit. The host test compares the bytes on a small CPU model, and `make test-vision-gpu VISION_PACK=<pack_dir>/vision_1214.ds41` compares them for the real encoder.
 - **Prefill:** a step runs an image slice or a prefill chunk, never both. While both wait they take turns.

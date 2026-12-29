@@ -29,7 +29,7 @@ To run them yourself, see [Qualify and measure](running.md#qualify-and-measure).
 
 Measured on 2026-12-29. Default settings, CUDA 13.5.79 build, vision on, GLP off, GPU clock capped at 2,200&nbsp;MHz, the same Sparks and the same questions for both versions.
 
-- **Writing, several chats and our own texts:** four starts count each time, old, new, new, old. The answers were equal in all four. "No clear change" means that the two pairs disagree.
+- **Writing, several chats and our own texts:** four starts count each time, old, new, new, old. The answers were equal in all four. "No clear change" means that the two pairs (starts 1 and 2, starts 3 and 4) disagree.
 - **`speedbench`, one chat:** version 0.3.0 quick, `--effort high`, temperature 0, 30 questions, geometric mean.
 - **Several chats as in `sparkDash`:** essays with thinking, temperature 1, 400 tokens per answer, time of the first token included. Five rounds per start on four Sparks, four on three, three on two, two on one.
 - **Reading as in `sparkDash`, and with `speedbench longctx`:** one start of each version, so differences of up to 1% say nothing. The rate is the length of the prompt divided by the full time to the first token. For `sparkDash` it is the median of the single rates, for `speedbench` the median length divided by the median time. The two use different texts. Not done on one Spark.
@@ -84,7 +84,7 @@ Our own texts, median seconds to the first token, less is better. The new prompt
 | Next turn, 100 tokens | 0.155 | **0.155** | no clear change |
 | Next turn, 300 tokens | 0.271 | **0.271** | no clear change |
 
-One chat that writes a list and a source file from its history once more with small changes, behind 40K tokens, at temperature 0 and without thinking: 277.6 → **278.6**&nbsp;tok/s (+0.4%). Most of such a text is copied, so it is much faster than new text.
+One chat that writes a list and a source file from its history once more with small changes, after 40K tokens of conversation, at temperature 0 and without thinking: 277.6 → **278.6**&nbsp;tok/s (+0.4%). Most of such a text is copied, so it is much faster than new text.
 
 The libraries measured here are those of the release. Its server was repaired afterwards: a request with pictures that can never fit gets the right error message.
 
@@ -142,11 +142,11 @@ Our own texts, median seconds to the first token, less is better. The new prompt
 | Next turn, 100 tokens | 0.192 | **0.193** | no clear change |
 | Next turn, 300 tokens | 0.335 | **0.336** | no clear change |
 
-One chat that writes a list and a source file from its history once more with small changes, behind 40K tokens, at temperature 0 and without thinking: 215.3 → **215.2**&nbsp;tok/s (no clear change). Most of such a text is copied, so it is much faster than new text.
+One chat that writes a list and a source file from its history once more with small changes, after 40K tokens of conversation, at temperature 0 and without thinking: 215.3 → **215.2**&nbsp;tok/s (no clear change). Most of such a text is copied, so it is much faster than new text.
 
 The libraries measured here are those of the release. Its server was repaired afterwards: a request with pictures that can never fit gets the right error message.
 
-Three Sparks keep the speed settings of v0.20.4, so no gain was expected. When four agents worked at the same time, the first token of their short turns came 0.5% later with the new version, in both pairs: 0.311 → 0.313&nbsp;s.
+Three Sparks keep the speed settings of v0.20.4, so no gain was expected. When four agents worked at the same time, the first token of their short turns came later with the new version in both pairs, by 0.5% on average: 0.311 → 0.313&nbsp;s.
 
 One more start of the new version was stopped before its first question and repeated, because the experts were read from RAM at 241&nbsp;GB/s. The test asks for at least 242.
 
@@ -202,11 +202,11 @@ Our own texts, median seconds to the first token, less is better. The new prompt
 | Next turn, 100 tokens | 0.462 | **0.464** | no clear change |
 | Next turn, 300 tokens | 0.915 | **0.918** | +0.3% |
 
-One chat that writes a list and a source file from its history once more with small changes, behind 40K tokens, at temperature 0 and without thinking: 134.5 → **134.6**&nbsp;tok/s (no clear change). Most of such a text is copied, so it is much faster than new text.
+One chat that writes a list and a source file from its history once more with small changes, after 40K tokens of conversation, at temperature 0 and without thinking: 134.5 → **134.6**&nbsp;tok/s (no clear change). Most of such a text is copied, so it is much faster than new text.
 
 Measured with an earlier build of v0.21.0, except for the two tables on reading as in `sparkDash` and with `speedbench`, which ran with the libraries of the release. On two Sparks the engine makes the same choices in both builds.
 
-The memory was sorted in all four starts that count. Two more starts of the new version were stopped before the first question and repeated: getting the free memory took longer than the limit of 8&nbsp;s, so the engine did not sort it. The third try counted. The release waits up to 15&nbsp;s, which helps in most of these cases, but not in all.
+The memory was sorted in all four starts that count. Two more starts of the new version were stopped before the first question and repeated: getting the free memory took longer than the limit of 8&nbsp;s, so the engine did not sort it. The third try counted, one more than I had planned. The release waits up to 15&nbsp;s, which helps in most of these cases, but not in all.
 
 ### One Spark
 
