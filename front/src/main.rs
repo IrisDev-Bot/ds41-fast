@@ -47,8 +47,11 @@ const THINK_TOKEN_IDS: (i32, i32) = (128_821, 128_822);
 const VOCAB_SIZE: i32 = 129_280;
 const MAX_CACHE_SALT_BYTES: usize = 4096;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
-// Allow a normal 256-step burst without coupling engine progress to HTTP scheduling.
+// Allow a normal 256-step burst without coupling engine progress to HTTP scheduling. Only for streams, see `StepSender`.
 const MAX_PENDING_BATCHES: usize = 256;
+/// In place of a status of the engine: the server stopped a stream whose client reads too slowly.
+const SLOW_CLIENT: i32 = -100;
+static SLOW_CLIENTS: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(unix)]
 mod posix_shutdown {
@@ -1962,6 +1965,42 @@ impl std::ops::Deref for StepBatch {
 
 type StepResult = Result<StepBatch, i32>;
 
+/// The driver's end of the queue of one request. It never waits for the reader.
+struct StepSender {
+    tx: mpsc::Sender<StepResult>,
+    reserve: Arc<pace::Reserve>,
+    max_unread: usize,
+}
+
+impl StepSender {
+    fn new(reserve: Arc<pace::Reserve>, max_unread: usize) -> (Self, Receiver<StepResult>) {
+        let (tx, rx) = mpsc::channel();
+        (Self { tx, reserve, max_unread }, rx)
+    }
+
+    /// False: nobody reads any more, or the client of a stream reads too slowly; then its handler gets `SLOW_CLIENT` behind the
+    /// queue. Without a stream no client holds up the reader. If it falls behind, the queue grows, at most to `max_tokens`.
+    fn send(&self, req_id: u64, batch: StepBatch) -> bool {
+        if self.reserve.unread_of_stream() >= self.max_unread {
+            SLOW_CLIENTS.fetch_add(1, Ordering::Relaxed);
+            eprintln!("ds41-serve: request {req_id} stopped: its client reads too slowly, {} steps of the answer are waiting", self.max_unread);
+            self.fail(SLOW_CLIENT);
+            return false;
+        }
+        self.send_last(batch)
+    }
+
+    /// The end of an answer always has room.
+    fn send_last(&self, batch: StepBatch) -> bool {
+        self.reserve.sent();
+        self.tx.send(Ok(batch)).is_ok()
+    }
+
+    fn fail(&self, rc: i32) {
+        let _ = self.tx.send(Err(rc));
+    }
+}
+
 /// Admission result sent back by the driver thread: the engine status plus, on success, the
 /// prefix-cache outcome read right after submit (before any step can finish the request).
 /// The prompt and images come back too: for a retry with the pixels the engine asked for, and so
@@ -2101,7 +2140,7 @@ struct SubmitJob {
     grammar: Option<think_budget::Constraint>,
     cancelled: Arc<AtomicBool>,
     reply_rc: SyncSender<SubmitReply>,
-    tok_tx: SyncSender<StepResult>,
+    tok_tx: StepSender,
     reserve: Arc<pace::Reserve>,
     queued_at: Option<Instant>,
     /// When the request came. `None` = never in the waiting list.
@@ -2920,7 +2959,7 @@ impl EngineDriver {
         let reserve = Arc::new(pace::Reserve::default());
         let cancelled = Arc::new(AtomicBool::new(false));
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        let (tok_tx, tok_rx) = mpsc::sync_channel(MAX_PENDING_BATCHES);
+        let (tok_tx, tok_rx) = StepSender::new(Arc::clone(&reserve), MAX_PENDING_BATCHES);
         let job = SubmitJob {
             params: clone_req_params(params),
             prompt_ids,
@@ -3135,12 +3174,12 @@ impl Drop for EngineDriver {
     }
 }
 
-// Never block the shared driver on a reader. On overflow or disconnect, drop
+// Never block the shared driver on a reader. If its client is too slow or gone, drop
 // only this sender and reap its slot. A missing terminal batch is an error at
 // the receiver, never a successful truncated completion.
 fn dispatch_step(
     engine: &ffi::LoadedEngine,
-    active: &mut HashMap<u64, SyncSender<StepResult>>,
+    active: &mut HashMap<u64, StepSender>,
     draining: &mut HashSet<u64>,
     req_id: u64,
     batch: StepBatch,
@@ -3148,12 +3187,12 @@ fn dispatch_step(
     if batch.iter().any(|t| t.is_finished != 0) {
         draining.remove(&req_id);
         if let Some(tx) = active.remove(&req_id) {
-            let _ = tx.try_send(Ok(batch));
+            tx.send_last(batch);
         }
         return None;
     }
     if let Some(tx) = active.get(&req_id) {
-        if tx.try_send(Ok(batch)).is_ok() {
+        if tx.send(req_id, batch) {
             return None;
         }
     }
@@ -3164,7 +3203,7 @@ fn dispatch_step(
 // Returns `Some(DS41_ERR_INTERNAL)` if cancellation reports a terminal engine/mesh fault.
 fn reap_unreachable(
     engine: &ffi::LoadedEngine,
-    active: &mut HashMap<u64, SyncSender<StepResult>>,
+    active: &mut HashMap<u64, StepSender>,
     draining: &mut HashSet<u64>,
     req_id: u64,
 ) -> Option<i32> {
@@ -3203,7 +3242,7 @@ impl MetricsCache {
 // Forward tokens the engine publishes while a step is still running. Returns the requests whose
 // reader is gone: the engine is locked here, so the caller cancels them once the step returns.
 fn send_early(
-    active: &HashMap<u64, SyncSender<StepResult>>,
+    active: &HashMap<u64, StepSender>,
     ledger: &mut pace::Ledger,
     tokens: &[ffi::Ds41StepToken],
     failed: &mut Vec<u64>,
@@ -3213,7 +3252,7 @@ fn send_early(
         let sent = !failed.contains(&t.request_id)
             && active
                 .get(&t.request_id)
-                .is_some_and(|tx| tx.try_send(Ok(StepBatch::from_slice(std::slice::from_ref(t)))).is_ok());
+                .is_some_and(|tx| tx.send(t.request_id, StepBatch::from_slice(std::slice::from_ref(t))));
         if !sent && !failed.contains(&t.request_id) {
             failed.push(t.request_id);
         }
@@ -3231,7 +3270,7 @@ fn driver_loop(
     mut ledger: pace::Ledger,
     waiting: waitlist::WaitList,
 ) {
-    let mut active_senders: HashMap<u64, SyncSender<StepResult>> = HashMap::new();
+    let mut active_senders: HashMap<u64, StepSender> = HashMap::new();
     let mut draining_cancels: HashSet<u64> = HashSet::new();
     let mut out_buf = vec![ffi::Ds41StepToken::default(); 2048];
     let mut zero_drain_streak: usize = 0;
@@ -3246,7 +3285,7 @@ fn driver_loop(
     // immediately returns HTTP 503 AND every current, queued, active, and future request
     // receives its error reply BEFORE `engine.cancel()` / `engine.abort_all()` / `metrics()`!
     let publish_terminal_fault = |rc: i32,
-                                  active_senders: &mut HashMap<u64, SyncSender<StepResult>>,
+                                  active_senders: &mut HashMap<u64, StepSender>,
                                   draining_cancels: &mut HashSet<u64>,
                                   faulted_rc: &mut Option<i32>,
                                   idle_tick: &mut Option<Duration>,
@@ -3278,7 +3317,7 @@ fn driver_loop(
         }
         let mut cancel_active = Vec::with_capacity(active_senders.len());
         for (aid, tx) in active_senders.drain() {
-            let _ = tx.try_send(Err(rc));
+            tx.fail(rc);
             cancel_active.push(aid);
         }
         let cancel_draining: Vec<u64> = draining_cancels.drain().collect();
@@ -3295,7 +3334,7 @@ fn driver_loop(
         cached_metrics.refresh(&engine);
     };
     let latch_terminal_fault = |rc: i32,
-                                active_senders: &mut HashMap<u64, SyncSender<StepResult>>,
+                                active_senders: &mut HashMap<u64, StepSender>,
                                 draining_cancels: &mut HashSet<u64>,
                                 faulted_rc: &mut Option<i32>,
                                 idle_tick: &mut Option<Duration>,
@@ -3418,7 +3457,7 @@ fn driver_loop(
             }
             for (req_id, tx) in active_senders.drain() {
                 let _ = engine.cancel(req_id);
-                let _ = tx.try_send(Err(-6));
+                tx.fail(-6);
             }
             break;
         }
@@ -4769,6 +4808,7 @@ impl GenerationError {
     /// Stable error code in OpenAI-style error objects.
     fn code(&self) -> &'static str {
         match self {
+            Self::EngineError(SLOW_CLIENT) => "client_too_slow",
             Self::EngineError(_) => "engine_error",
             Self::TimedOut => "timeout",
             Self::Disconnected => "disconnected",
@@ -4789,6 +4829,7 @@ impl GenerationError {
             Self::GrammarFault => {
                 "grammar fault: constrained decoding failed or hit an empty token mask; the request was stopped".to_string()
             }
+            Self::EngineError(SLOW_CLIENT) => "the client did not read the answer fast enough; the request was stopped".to_string(),
             Self::EngineError(rc) => format!("engine step failed (rc={rc})"),
             Self::TimedOut => "generation timed out before completion".to_string(),
             Self::Cancelled => "generation cancelled".to_string(),
@@ -6264,7 +6305,8 @@ fn format_prometheus_with_limits(m: &ffi::Ds41Metrics, limits: EngineLimits) -> 
          # TYPE ds41_queue_depth gauge\nds41_queue_depth {}\n\
          # TYPE ds41_kv_used_tokens gauge\nds41_kv_used_tokens {}\n\
          # TYPE ds41_kv_pool_tokens gauge\nds41_kv_pool_tokens {}\n\
-         # TYPE ds41_numerical_faults_total counter\nds41_numerical_faults_total {}\n",
+         # TYPE ds41_numerical_faults_total counter\nds41_numerical_faults_total {}\n\
+         # TYPE ds41_slow_clients_total counter\nds41_slow_clients_total {}\n",
         m.steps_total,
         m.draft_tokens_total,
         m.accepted_tokens_total,
@@ -6281,6 +6323,7 @@ fn format_prometheus_with_limits(m: &ffi::Ds41Metrics, limits: EngineLimits) -> 
         m.kv_used_tokens,
         limits.kv_pool_tokens,
         NUMERICAL_FAULTS.load(Ordering::Relaxed),
+        SLOW_CLIENTS.load(Ordering::Relaxed),
     )
 }
 
@@ -9917,32 +9960,102 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         assert_eq!(driver.metrics().emitted_tokens_total, 0);
     }
 
+    /// Lets the engine work with the first bytes of the answer, and takes them only when it is done with the request.
+    struct SlowClient<'a>(&'a EngineDriver, &'a ffi::LoadedEngine, Vec<u8>);
+
+    impl Write for SlowClient<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.2.is_empty() {
+                wait_for("the request in the metrics", || self.0.metrics().active_slots == 1);
+                self.1.mock_steps(u32::MAX);
+                wait_for("the end of the request", || self.0.metrics().active_slots == 0);
+            }
+            self.2.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn only_a_stream_can_be_too_slow() {
+        let engine = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 1).unwrap());
+        let driver = EngineDriver::with_coalesce_us(Arc::clone(&engine), 0);
+        for (path, member) in [("/v1/chat/completions", "max_tokens"), ("/v1/messages", "max_tokens"), ("/v1/responses", "max_output_tokens"), ("/v1/completions", "max_tokens")] {
+            let text = match path { "/v1/responses" => r#""input":"x""#, "/v1/completions" => r#""prompt":"x""#, _ => r#""messages":[{"role":"user","content":"x"}]"# };
+            let body = |stream: bool| http_post(path, &format!(r#"{{{text},"stream":{stream},"temperature":0,"{member}":1000}}"#));
+            // Nobody can read this answer slowly: its reader comes back late, and finds all of it.
+            let start = driver.metrics().emitted_tokens_total;
+            let mut out = Vec::new();
+            let late = || {
+                wait_for("the whole answer", || driver.metrics().emitted_tokens_total >= start + 1000);
+                false
+            };
+            serve_owned_http_request(&driver, default_fallback_tokenizer(), false, body(false), &mut out, &late);
+            let answer = String::from_utf8(out).unwrap();
+            assert!(answer.starts_with("HTTP/1.1 200 OK") && answer.contains(r#"_tokens":1000"#), "{path}: {answer:.300}");
+            // The client of a stream can.
+            engine.mock_steps(0);
+            let before = SLOW_CLIENTS.load(Ordering::Relaxed);
+            let mut client = SlowClient(&driver, &engine, Vec::new());
+            serve_owned_http_request(&driver, default_fallback_tokenizer(), false, body(true), &mut client, &|| false);
+            let answer = String::from_utf8(client.2).unwrap();
+            assert!(answer.starts_with("HTTP/1.1 200 OK"), "{path}: {answer:.300}");
+            assert!(answer.contains("the client did not read the answer fast enough") && !answer.contains("engine step failed"), "{path}: {answer:.300}");
+            assert!(!answer.contains("[DONE]"), "{path}");
+            assert!(SLOW_CLIENTS.load(Ordering::Relaxed) > before);
+            assert!(driver.is_healthy());
+        }
+        let metrics = format_prometheus(&ffi::Ds41Metrics::default());
+        assert!(metrics.contains("# TYPE ds41_slow_clients_total counter\nds41_slow_clients_total "), "{metrics}");
+    }
+
+    #[test]
+    fn a_full_queue_stops_a_stream_and_grows_for_others() {
+        let batch = || StepBatch::from_slice(&[ffi::Ds41StepToken { request_id: 1, token_id: 7, ..Default::default() }]);
+        let soon = Duration::from_secs(5);
+        for enabled in [false, true] {
+            let pacer = |reserve: &Arc<pace::Reserve>| pace::Pacer::new(pace::Hub::new(enabled, 250, 2048), Arc::clone(reserve));
+            let reserve = pace::Reserve::of_stream();
+            let (tx, rx) = StepSender::new(Arc::clone(&reserve), 2);
+            let mut reader = pacer(&reserve);
+            assert!(tx.send(1, batch()) && tx.send(1, batch()));
+            assert_eq!(reader.recv_timeout(&rx, soon).unwrap().unwrap().len(), 1);
+            assert!(tx.send(1, batch()), "one was read");
+            assert!(!tx.send(1, batch()));
+            drop(tx);
+            assert!((0..2).all(|_| reader.recv_timeout(&rx, soon).unwrap().is_ok()));
+            assert_eq!(reader.recv_timeout(&rx, soon).unwrap().err(), Some(SLOW_CLIENT));
+
+            let reserve = Arc::default();
+            let (tx, rx) = StepSender::new(Arc::clone(&reserve), 2);
+            let mut reader = pacer(&reserve);
+            assert!((0..1000).all(|_| tx.send(1, batch())));
+            assert!((0..1000).all(|_| reader.recv_timeout(&rx, soon).unwrap().is_ok()));
+            drop(rx);
+            assert!(!tx.send(1, batch()), "nobody reads any more");
+        }
+    }
+
     #[test]
     fn failed_sse_ends_with_json_error_without_done() {
         let engine = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 1).unwrap());
-        let driver = EngineDriver::with_coalesce_us(engine, 0);
+        let driver = EngineDriver::with_coalesce_us(Arc::clone(&engine), 0);
         let req = concat!(
             "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n",
             r#"{"messages":[{"role":"user","content":"Hi"}],"stream":true,"temperature":0,"max_tokens":4096}"#,
         );
-        // Stall the receiver until the driver drops its overflowing queue.
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let stalled = || {
-            while driver.metrics().emitted_tokens_total <= MAX_PENDING_BATCHES as u64 {
-                assert!(Instant::now() < deadline);
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            false
-        };
-        let mut out = Vec::new();
-        assert!(try_serve_openai_chat_live(&driver, default_fallback_tokenizer(), req, &mut out, &stalled));
-        let response = String::from_utf8(out).unwrap();
+        engine.mock_steps(0);
+        let mut client = SlowClient(&driver, &engine, Vec::new());
+        assert!(try_serve_openai_chat_live(&driver, default_fallback_tokenizer(), req, &mut client, &|| false));
+        let response = String::from_utf8(client.2).unwrap();
         assert!(response.starts_with("HTTP/1.1 200 OK"));
         assert!(!response.contains("[DONE]"));
         assert!(!response.contains(r#""finish_reason":"cancelled""#));
         let (_, data) = response.split_once("event: error\ndata: ").unwrap();
         let error = parse_json(data).unwrap();
-        assert_eq!(error.get("error").unwrap().get("code").unwrap().as_str(), Some("engine_error"));
+        assert_eq!(error.get("error").unwrap().get("code").unwrap().as_str(), Some("client_too_slow"));
 
         let mut timeout = Vec::new();
         write_sse_error(&mut timeout, GenerationError::TimedOut);
@@ -11024,12 +11137,15 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     #[test]
     fn unread_queue_cancels_only_its_request_and_releases_slot() {
         let eng = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 2).unwrap());
-        let driver = EngineDriver::with_coalesce_us(eng, 0);
+        eng.mock_steps(0);
+        let driver = EngineDriver::with_coalesce_us(Arc::clone(&eng), 0);
         let mut params = parse_chat_req_params(
             &parse_json(r#"{"temperature":0,"max_tokens":32768}"#).unwrap(),
             NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed),
         ).unwrap();
-        let stalled = driver.submit(&params, vec![0, 5, 6]).unwrap();
+        let (stalled, _, pacer) = driver.submit_vl_with_prefix(&params, vec![0, 5, 6], Vec::new(), None).unwrap();
+        pacer.set_streaming();
+        eng.mock_steps(u32::MAX);
         params.request_id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
         params.max_tokens = 8;
         let healthy = driver.submit_request(&params, vec![0, 7]).unwrap();
@@ -11040,7 +11156,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             assert!(Instant::now() < deadline, "stalled stream retained a slot");
             std::thread::sleep(Duration::from_millis(1));
         }
-        assert_eq!(stalled.try_iter().count(), MAX_PENDING_BATCHES);
+        assert_eq!(stalled.try_iter().filter(|r| r.is_ok()).count(), MAX_PENDING_BATCHES);
         assert_eq!(driver.metrics().emitted_tokens_total, MAX_PENDING_BATCHES as u64 + 1 + 8);
         assert!(driver.is_healthy());
     }
@@ -11370,10 +11486,10 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     #[test]
     fn test_send_early_reports_unreachable_readers_once() {
         let tok = |id: u64| ffi::Ds41StepToken { request_id: id, token_id: 7, ..Default::default() };
-        let mut active: HashMap<u64, SyncSender<StepResult>> = HashMap::new();
-        let (tx_ok, rx_ok) = mpsc::sync_channel::<StepResult>(4);
-        let (tx_gone, rx_gone) = mpsc::sync_channel::<StepResult>(4);
-        let (tx_full, _rx_full) = mpsc::sync_channel::<StepResult>(0);
+        let mut active: HashMap<u64, StepSender> = HashMap::new();
+        let (tx_ok, rx_ok) = StepSender::new(Arc::default(), 4);
+        let (tx_gone, rx_gone) = StepSender::new(Arc::default(), 4);
+        let (tx_full, _rx_full) = StepSender::new(pace::Reserve::of_stream(), 0);
         drop(rx_gone);
         active.insert(1, tx_ok);
         active.insert(2, tx_gone);
@@ -16783,7 +16899,7 @@ sys.stdout.buffer.write(out.tobytes())
         params.request_id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
         params.max_tokens = 4;
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        let (tok_tx, tok_rx) = mpsc::sync_channel(MAX_PENDING_BATCHES);
+        let (tok_tx, tok_rx) = StepSender::new(Arc::default(), MAX_PENDING_BATCHES);
         {
             let mut g = driver.inbox.inbox.lock().unwrap();
             g.cancels.push_back(first_id);
