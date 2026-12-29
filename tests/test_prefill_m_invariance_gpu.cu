@@ -1266,6 +1266,7 @@ int compare_short(Rig& rig, const std::vector<int>& lens) {
     rig.prewarm();
     rig.engram_quarters = true;
     CHECK_TRUE(rig.rts[0].l20_ckpt_active(), "short: needs DS41_L20_CKPT=1");
+    for (auto& rt : rig.rts) CHECK_TRUE(rt.keep_dspark_seed_rows(), "short: no room for the rows of the draft model");
     TurnBase base;
     std::string log;
     CHECK_TRUE(!lens.empty(), "short: missing row count");
