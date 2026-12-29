@@ -32,13 +32,13 @@ inline bool branches_from_env() noexcept {
     return e && std::strtol(e, nullptr, 10) == 1;
 }
 
-// Below this many slots DS41_PREFIX_BRANCHES brings almost nothing and some chats lose more, so it stays off.
-inline constexpr uint32_t kBranchesMinSlots = 9;
+// Below this many slots DS41_PREFIX_BRANCHES brings less and some groups of chats read more than without it, so it stays off.
+inline constexpr uint32_t kBranchesMinSlots = 16;
 
 // Why DS41_PREFIX_BRANCHES=1 stays off here, nullptr if it runs. `ported`: TpFeaturePolicy::prefix_branches.
 inline const char* branches_refusal(bool ported, uint32_t max_slots) noexcept {
     if (!ported) return "not made for this number of nodes";
-    return max_slots < kBranchesMinSlots ? "it needs DS41_MAX_SLOTS=9 or more" : nullptr;
+    return max_slots < kBranchesMinSlots ? "it needs DS41_MAX_SLOTS=16 or more" : nullptr;
 }
 
 inline uint64_t ckpt_host_budget_from_env() noexcept {

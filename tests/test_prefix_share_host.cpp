@@ -1055,10 +1055,13 @@ static void test_eviction_order() {
     }
 }
 
-// A short question right behind a turn goes before the turn and before an older chat. It is no side question when it is longer,
-// when a later request started from it, or when the turn itself came right behind another one.
+// A question right behind a turn goes before the turn and before an older chat. In a chat that has gone on before it may be of
+// any length, behind a first turn only short: that can be a helper. It is no side question when a later request started from
+// it, or when the turn itself came right behind another one.
 static void test_side_question_goes_first() {
-    for (const int scene : {0, 1, 2, 3}) {
+    struct Scene { bool in_chat, between; int own; bool used; int victim; };
+    for (const Scene& c : {Scene{false, false, 512, false, 3}, {false, false, 513, false, 2}, {false, false, 512, true, 2}, {true, false, 512, false, 2},
+                           {true, true, 512, false, 3}, {true, true, 3000, false, 3}, {true, true, 3000, true, 2}}) {
         ParkedSlotPrefixManager m;
         m.set_branches(true);
         m.set_tree_max(8);
@@ -1069,11 +1072,43 @@ static void test_side_question_goes_first() {
             REQUIRE(m.park_slot(slot, std::vector<int32_t>(static_cast<size_t>(head + own), 1), {{0, head + own}}, false, l));
         };
         park(9, -1, 5000);
-        if (scene == 3) park(1, -1, 5000);
-        park(2, scene == 3 ? 1 : -1, 5000);
-        park(3, 2, scene == 1 ? 513 : 512);
-        if (scene == 2) m.touch(3);
-        REQUIRE(m.select_lru_evict_slot() == (scene == 0 ? 3 : scene == 3 ? 1 : 2));
+        if (c.in_chat) park(1, -1, 5000);
+        if (c.between) park(8, -1, 5000);
+        park(2, c.in_chat ? 1 : -1, 5000);
+        park(3, 2, c.own);
+        if (c.used) m.touch(3);
+        if (c.in_chat) REQUIRE(m.select_lru_evict_slot() == 1); // 2 covers it
+        REQUIRE(m.select_lru_evict_slot(c.in_chat ? 1 : -1) == c.victim);
+    }
+}
+
+// A chat that went on from a turn without one of its children: that one was a side question, however long. The same behind a
+// first turn can be two helpers, and both stay.
+static void test_chat_goes_on_without_a_side_question() {
+    for (const bool in_chat : {false, true}) for (const bool thinks : {false, true}) for (const bool used : {false, true}) {
+        ParkedSlotPrefixManager m;
+        m.set_branches(true);
+        m.set_tree_max(8);
+        auto park = [&](int slot, int donor, int own) {
+            ParkedSlotPrefixManager::ShareLink l{};
+            const int head = donor >= 0 ? m.parked(donor)->kv_tokens : 0; // a multiple of 128
+            if (donor >= 0) l = {donor, m.parked_serial(donor), head - (thinks ? 128 : 0)}; // the page with the last token is not shared
+            REQUIRE(m.park_slot(slot, std::vector<int32_t>(static_cast<size_t>(head + own), 1), {{0, head + own}}, false, l));
+        };
+        park(9, -1, 5120);
+        if (in_chat) park(1, -1, 5120);
+        park(2, in_chat ? 1 : -1, 5120);
+        park(8, -1, 5120);
+        park(3, 2, 2560);
+        if (used) m.touch(3);
+        m.touch(2);
+        park(4, 2, 2560);
+        if (in_chat) {
+            REQUIRE(m.select_lru_evict_slot() == 1); // 2 covers it, and it is older
+            REQUIRE(m.select_lru_evict_slot(1) == (used ? 2 : 3));
+            continue;
+        }
+        for (const int slot : {2, 9, 8, 3, 4}) REQUIRE(m.select_lru_evict_slot() == slot && m.evict_slot(slot)); // the beginning, then by age
     }
 }
 
@@ -1192,6 +1227,7 @@ int main() {
     test_branches_and_cap();
     test_eviction_order();
     test_side_question_goes_first();
+    test_chat_goes_on_without_a_side_question();
     test_budget_covers_pages_of_branches();
     test_snapshot_budget();
     test_startup_tag_park_vote();

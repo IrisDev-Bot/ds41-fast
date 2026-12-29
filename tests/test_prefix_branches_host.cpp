@@ -351,7 +351,7 @@ static void test_turn_behind_repeat(uint32_t slots, int before, int32_t helper, 
 
 // An edited last question, answered with a single token. It has read rows of its own and is no repeat: the older question goes first.
 static void test_edit_with_one_token() {
-    Pool p(9, 256, 4);
+    Pool p(16, 256, 4);
     const Tokens chat = text(24064, 1);
     p.finish(p.attach(add(chat, 512, 2)));
     const Tokens edit = add(chat, 512, 3);
@@ -364,7 +364,7 @@ static void test_edit_with_one_token() {
 
 // The same with a long last message. It has no checkpoint at its prompt end either, but it is no repeat and does not go first.
 static void test_long_message_with_one_token() {
-    Pool p(9, 256, 5);
+    Pool p(16, 256, 5);
     p.finish(p.attach(text(6000, 5)));
     const Tokens chat = add(p.finish(p.attach(text(6000, 1))), 30000, 2);
     p.finish(p.attach(chat), 0);
@@ -375,7 +375,7 @@ static void test_long_message_with_one_token() {
 // A question, asked again, then edited. The edit replays from the newer of the two states, which has to stay for that. The other
 // one is not thrown out for it: only that one can answer the question once more without reading.
 static void test_edit_behind_repeat() {
-    Pool p(9, 256, 6);
+    Pool p(16, 256, 6);
     for (int k = 0; k < 4; ++k) p.finish(p.attach(text(6000, 500 + k)));
     const Tokens question = text(20000, 1);
     p.finish(p.attach(question));
@@ -394,7 +394,7 @@ static void test_edit_behind_repeat() {
 // reads the last answer itself in any case.
 static void test_long_answers() {
     for (const bool side : {false, true}) {
-        Pool p(9, 256, 6);
+        Pool p(16, 256, 6);
         const Tokens idle = add(p.finish(p.attach(text(20000, 1))), 300, 2);
         Tokens chat = p.finish(p.attach(text(20000, 3)), side ? 32 : 3000);
         if (side) p.finish(p.attach(add(chat, 200, 4)), 3000);
@@ -406,7 +406,7 @@ static void test_long_answers() {
 
 // A repeated question with a long answer gives nothing back but costs nothing either: it goes before a newer chat loses its question.
 static void test_long_repeat() {
-    Pool p(9, 256, 5);
+    Pool p(16, 256, 5);
     const Tokens older = text(6000, 1), newer = text(24576, 2);
     p.finish(p.attach(older));
     p.finish(p.attach(older), 1200);
@@ -511,7 +511,7 @@ static void test_off_is_the_released_order() {
 static void test_cancel_horizon() {
     namespace cp = ds41::prefix_cancel_park;
     for (bool fault : {false, true}) {
-        Pool p(9, 256, 6);
+        Pool p(16, 256, 6);
         p.finish(p.attach(text(2048, 1)));
         const Tokens prompt = text(73728, 2);
         cp::Inputs in{};
@@ -547,7 +547,7 @@ static void test_short_common_part(uint32_t slots, uint64_t mib, uint32_t left) 
 
 static void test_edited_repeat() {
     for (bool fault : {false, true}) {
-        Pool p(9, 256, 6);
+        Pool p(16, 256, 6);
         const Tokens q = text(24576, 1);
         const Tokens next = add(p.finish(p.attach(q)), 300, 2);
         auto retry = p.attach(q);
@@ -565,7 +565,7 @@ static void test_edited_repeat() {
 }
 
 static void test_edit_with_sibling() {
-    Pool p(9, 256, 6);
+    Pool p(16, 256, 6);
     const Tokens chat = text(24064, 1);
     p.finish(p.attach(add(chat, 512, 2)));
     p.finish(p.attach(add(Tokens(chat.begin(), chat.begin() + 8192), 4096, 3)));
@@ -580,11 +580,11 @@ static void test_controls() {
     namespace limits = ds41::prefix_limits;
     unsetenv("DS41_PREFIX_BRANCHES");
     REQUIRE(!limits::branches_from_env());
-    // One, two and four nodes, from nine slots on.
+    // One, two and four nodes, from 16 slots on.
     for (const int world : {1, 2, 3, 4}) {
         const bool ported = ds41::tp::tp_feature_policy(world).prefix_branches;
-        for (const uint32_t slots : {1u, 4u, 8u, 9u, 16u, 64u}) {
-            REQUIRE((limits::branches_refusal(ported, slots) == nullptr) == (world != 3 && slots >= 9u));
+        for (const uint32_t slots : {1u, 8u, 9u, 15u, 16u, 64u}) {
+            REQUIRE((limits::branches_refusal(ported, slots) == nullptr) == (world != 3 && slots >= 16u));
         }
     }
     for (bool on : {false, true}) {
@@ -660,7 +660,7 @@ int main() {
     test_controls();
     test_late_helpers();
     test_cancel_horizon();
-    test_short_common_part(9, 32, 6); // slots are missing
+    test_short_common_part(16, 32, 6); // slots are missing
     test_short_common_part(16, 32, 0); // checkpoint memory is missing
     test_edited_repeat();
     test_edit_with_sibling();
@@ -669,7 +669,7 @@ int main() {
     test_long_repeat();
     test_edit_behind_repeat();
     test_long_answers();
-    test_small(9, 256, 6);
+    test_small(16, 256, 6);
     test_small(16, 32, 0);
     std::printf("test_prefix_branches_host: OK\n");
     return 0;

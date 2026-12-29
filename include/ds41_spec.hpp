@@ -3368,8 +3368,9 @@ public:
     // this order:
     // 1. The answer to a repeated question ("try again"), while the state it came from is there. It has read nothing itself, and
     //    the next turn starts from that state, so it costs nothing.
-    // 2. What costs little to lose: a state that a later turn covers, a short one with others beside it, and one that looks like
-    //    a side question: at most 512 new tokens, asked right behind a turn that was not itself right behind another one.
+    // 2. What costs little to lose: a state that a later turn covers, a short one with others beside it, and a side
+    //    question. That is one that the chat went on without, or one asked right behind a turn that was not itself right behind
+    //    another one. For the first turn of a tree, where helpers may begin, only the second counts, with at most 512 new tokens.
     // 3. A state that its only follow-up holds (that can be a side question, and then the next turn would still need the state),
     //    and the common beginning of several conversations, from which one more may start. "Try again" or an edit of the last
     //    message goes back to such a state. It replays about 5K tokens from the later one, less than another chat would lose.
@@ -3415,16 +3416,19 @@ public:
                 continue;
             }
             const int32_t end = usable_end(*d.p);
-            if (end - from < 128) {
+            if (end - from <= 128) { // 128: a thinking chat goes on from one token before the end of the prompt
                 const uint64_t age = lru_clock_ - d.p->lru_tick;
                 if (d.p->arrival && age < 2 * tree_max_ && (!alone || age <= 1)) recent_fork = true;
 
-                // A short question immediately after a turn, outside a run of consecutive turns.
+                // The children come newest first: a leaf behind another child is one that the chat went on without.
+                const bool in_chat = d.donor != n.donor, leaf = n.children == 0u && !n.p->used;
+                const bool passed = in_chat && leaf && d.turn != 0;
+                // A question immediately after a turn, outside a run of consecutive turns.
                 const int32_t own = usable_end(*n.p) - end, after = usable_end(*n.p) - d.p->kv_tokens;
                 const bool short_turn = (own > 0 && own <= 512) || (after > 0 && after <= 512);
-                const bool side = tree_max_ > 4u && !n.children && !n.p->used && short_turn &&
+                const bool side = tree_max_ > 4u && leaf && (in_chat || short_turn) &&
                                   n.p->serial == d.p->serial + 1 && d.p->share.donor_serial + 1 != d.p->serial;
-                if (side || (!alone && usable_end(*n.p) - from <= kCheapTokens)) n.turn = 2;
+                if (side || passed || (!alone && usable_end(*n.p) - from <= kCheapTokens)) n.turn = 2;
             }
             if (d.turn != 2 && end - from <= 128) {
                 const bool last_step = alone && n.children == 0u;
