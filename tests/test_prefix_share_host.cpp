@@ -1120,33 +1120,74 @@ static void test_chat_goes_on_without_a_side_question() {
     }
 }
 
-// A question that ran at the same time as the next turn. Until the chat goes on from one of the two, both stay, however short. Then
-// the other one goes before everything else, whichever ended first, and also when the turn that both came from has left.
-static void test_question_beside_a_turn() {
-    for (const bool together : {false, true}) for (const int own : {384, 2560}) for (const bool left : {false, true}) for (const int next : {3, 4}) {
+// Two requests from one turn of a chat: the next turn and a question for a title, or two helpers. If they ran at the same time, or if
+// a short one came after a long one, both stay until the chat goes on from one of them. Then a short other one goes before
+// everything else, and a long one after the older turns, but before an older chat. Also when the turn they came from has left.
+static void test_two_requests_from_one_turn() {
+    struct Scene { int older, newer; bool together, both_stay; };
+    for (const Scene& c : {Scene{384, 384, true, true}, {512, 512, true, true}, {2560, 2560, true, true}, {30080, 30080, true, true}, {300, 20096, true, true},
+                           {20096, 300, false, true}, {20096, 513, false, false}, {2560, 2560, false, false}, {300, 20096, false, false}, {300, 300, false, false}})
+    for (const bool left : {false, true}) for (const int next : {3, 4}) {
         ParkedSlotPrefixManager m;
         m.set_branches(true);
         m.set_tree_max(8);
         auto park = [&](int slot, int donor, int more, uint64_t begun) {
             ParkedSlotPrefixManager::ShareLink l{};
-            const int head = donor >= 0 ? m.parked(donor)->kv_tokens : 0;
+            const int head = donor >= 0 ? m.parked(donor)->kv_tokens / 128 * 128 : 0;
             if (donor >= 0) l = {donor, m.parked_serial(donor), head};
             REQUIRE(m.park_slot(slot, std::vector<int32_t>(static_cast<size_t>(head + more), 1), {{0, head + more}}, false, l));
             m.set_begun(slot, begun);
         };
-        park(9, -1, 5120, m.last_serial());
+        const auto order = [&](std::initializer_list<int> want) {
+            for (const int slot : want) REQUIRE(m.select_lru_evict_slot() == slot && m.evict_slot(slot));
+        };
+        park(9, -1, 51200, m.last_serial());
         for (const int turn : {0, 1, 2}) park(turn, turn - 1, 5120, m.last_serial());
-        park(8, -1, 5120, m.last_serial());
         const uint64_t begun = m.last_serial();
         m.touch(2);
-        park(3, 2, own, begun);
-        park(4, 2, own, together ? begun : m.last_serial());
-        if (left) REQUIRE(m.evict_slot(2) && m.evict_slot(0) && m.select_lru_evict_slot(1) == (together ? 9 : 3));
-        else for (const int covered : {0, 1}) REQUIRE(m.select_lru_evict_slot() == covered && m.evict_slot(covered)); // by later turns
-        if (!left) REQUIRE(m.select_lru_evict_slot() == (together ? 2 : 3) && m.select_lru_evict_slot(2) == (together ? 9 : 3));
-        m.touch(next);
-        park(5, next, 2560, m.last_serial());
-        if (together) REQUIRE(m.select_lru_evict_slot() == 7 - next);
+        park(3, 2, c.older, begun);
+        park(4, 2, c.newer, c.together ? begun : m.last_serial());
+        if (left) REQUIRE(m.evict_slot(2));
+        if (left && c.both_stay && !c.together) continue; // their sizes now count from turn 1, so none of them is short any more
+        const int turn = left ? 1 : 2, other = 7 - next;
+        ParkedSlotPrefixManager before = m; // the chat has not gone on yet
+        for (int slot = 0; slot < turn; ++slot) REQUIRE(before.evict_slot(slot));
+        REQUIRE(before.select_lru_evict_slot(turn) == (c.both_stay ? 9 : 3));
+        if (!c.both_stay) continue;
+        m.touch(next); // the next request starts from it
+        const bool is_short = !left && (other == 3 ? c.older : c.newer) <= 512;
+        if (is_short) order({other});
+        for (int slot = 0; slot < turn; ++slot) order({slot});
+        if (!is_short) order({other});
+        order({turn, 9});
+    }
+}
+
+// The chat went on from 3, and then the message behind 2 was edited. The new answer 4 is the chat now, however short.
+static void test_edit_after_the_chat_went_on() {
+    for (const int own : {256, 2560}) {
+        ParkedSlotPrefixManager m;
+        m.set_branches(true);
+        m.set_tree_max(8);
+        auto park = [&](int slot, int donor, int more) {
+            ParkedSlotPrefixManager::ShareLink l{};
+            const int head = donor >= 0 ? m.parked(donor)->kv_tokens : 0;
+            if (donor >= 0) l = {donor, m.parked_serial(donor), head};
+            const uint64_t begun = m.last_serial();
+            if (donor >= 0) m.touch(donor);
+            REQUIRE(m.park_slot(slot, std::vector<int32_t>(static_cast<size_t>(head + more), 1), {{0, head + more}}, false, l));
+            m.set_begun(slot, begun);
+        };
+        park(1, -1, 5120);
+        park(2, 1, 5120);
+        park(3, 2, 5120);
+        park(5, 3, 5120);
+        park(9, -1, 5120);
+        park(4, 2, own);
+        for (size_t left = m.parked_count(); left > 0u; --left) {
+            const int32_t v = m.select_lru_evict_slot();
+            REQUIRE((v == 4) == (left == 1u) && m.evict_slot(v)); // 4 goes last
+        }
     }
 }
 
@@ -1266,7 +1307,8 @@ int main() {
     test_eviction_order();
     test_side_question_goes_first();
     test_chat_goes_on_without_a_side_question();
-    test_question_beside_a_turn();
+    test_two_requests_from_one_turn();
+    test_edit_after_the_chat_went_on();
     test_budget_covers_pages_of_branches();
     test_snapshot_budget();
     test_startup_tag_park_vote();

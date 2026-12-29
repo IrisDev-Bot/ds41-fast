@@ -322,7 +322,11 @@ $(BUILD)/gen/parked_limits.inc: src/engine/10_step_common.cuh tests/extract_meth
 	python3 -B tests/extract_methods.py $< $@ 'inline uint64_t ckpt_host_bytes_total(' 'inline void trim_idle_ckpt_buffers_locked(' \
 		'inline bool enforce_parked_limits_locked('
 
-PREFIX_BRANCHES_DEPS := tests/test_prefix_branches_host.cpp tests/prefix_requests.inc include/ds41_prefix_cancel_park.hpp $(BUILD)/gen/parked_limits.inc include/ds41_prefix_limits.hpp include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_spec.hpp include/ds41_tp_policy.hpp include/ds41_tp_layout.hpp include/ds41_moe_w2_geom.hpp include/ds41_nvme_offload_spec.hpp include/ds41_config.h
+$(BUILD)/gen/submit_notes/whole.inc: src/engine/14_c_api.cuh tests/extract_methods.py | $(BUILD)
+	@mkdir -p $(@D)
+	python3 -B tests/extract_methods.py --each $< $(@D) begun_serial 'r.begun_serial =' whole 'r.share_link.whole ='
+
+PREFIX_BRANCHES_DEPS := tests/test_prefix_branches_host.cpp $(BUILD)/gen/submit_notes/whole.inc tests/prefix_requests.inc include/ds41_prefix_cancel_park.hpp $(BUILD)/gen/parked_limits.inc include/ds41_prefix_limits.hpp include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_spec.hpp include/ds41_tp_policy.hpp include/ds41_tp_layout.hpp include/ds41_moe_w2_geom.hpp include/ds41_nvme_offload_spec.hpp include/ds41_config.h
 
 $(BUILD)/test_prefix_branches_host: $(PREFIX_BRANCHES_DEPS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) -I$(BUILD)/gen $< -o $@

@@ -3379,8 +3379,8 @@ public:
     // The parked slot to evict when somebody needs its place (-1 if none, never `exclude_slot_id`), with DS41_PREFIX_BRANCHES in
     // this order:
     // 1. The answer to a repeated question ("try again"), while the state it came from is there. It has read nothing itself, and
-    //    the next turn starts from that state, so it costs nothing. The same place has a side question that ran beside a turn,
-    //    once the chat has gone on from that turn.
+    //    the next turn starts from that state, so it costs nothing. The same place has a side question of
+    //    at most 512 new tokens beside a turn, once the chat has gone on from that turn.
     // 2. What costs little to lose: a state that a later turn covers, a short one with others beside it, and a side question.
     //    That is one that the chat went on without, or one of at most 512 new tokens, asked right behind a turn that was not
     //    itself right behind another one. A longer one there can be the result of a tool: it stays, and so does its turn.
@@ -3441,21 +3441,29 @@ public:
 
                 // A chat that has gone on before keeps the link to its older turn, even when that one has left.
                 const bool in_chat = d.p->share.donor_slot >= 0, leaf = n.children == 0u && !n.p->used;
+                const auto is_short = [&](const EvictNode& x) { // at most 512 new tokens
+                    const int32_t own = usable_end(*x.p) - end, after = usable_end(*x.p) - d.p->kv_tokens;
+                    return (own > 0 && own <= 512) || (after > 0 && after <= 512);
+                };
                 // Two requests came from this turn, and the children come newest first. If one began after the other had ended, the
-                // chat went on without the older one. If they ran at the same time (the next turn and a question for a title),
-                // nobody knows which one is the chat. Both stay until a later turn starts from one of them; then the other goes.
+                // chat went on without the older one. But nobody knows which one is the chat if they ran at the same time (the next
+                // turn and a question for a title, or two helpers), or if a short one came after a long one (the question had to
+                // wait for a slot). Then both stay until a later turn starts from one of them. After that the other one goes: a
+                // short one before all others, a long one, which can be a helper, as a state that costs little.
                 EvictNode* const m = in_chat && d.children == 2u && d.newer != 0u ? &v[d.newer] : nullptr;
-                const bool together = m != nullptr && m->p->share.begun < n.p->serial, passed = m != nullptr && !together && leaf;
+                const bool together = m != nullptr && (m->p->share.begun < n.p->serial || (is_short(*m) && !is_short(n)));
+                const bool passed = m != nullptr && !together && leaf;
                 if (together) {
                     const bool m_leaf = m->children == 0u && !m->p->used;
-                    if (leaf != m_leaf) (leaf ? n : *m).turn = 1;
-                    else if (leaf) m->turn = 0;
+                    EvictNode &other = leaf ? n : *m, &chat = leaf ? *m : n;
+                    // A state that came after the chat had gone on can be the answer to an edited message: it stays.
+                    if (leaf != m_leaf && chat.newest > other.p->lru_tick) other.turn = is_short(other) ? 1 : 2;
+                    else if (leaf || m_leaf) m->turn = 0;
                 }
                 d.newer = i;
                 // Asked immediately after a turn, outside a run of consecutive turns.
                 const bool at_once = leaf && n.p->serial == d.p->serial + 1 && d.p->share.donor_serial + 1 != d.p->serial;
-                const int32_t own = usable_end(*n.p) - end, after = usable_end(*n.p) - d.p->kv_tokens;
-                const bool short_turn = (own > 0 && own <= 512) || (after > 0 && after <= 512);
+                const bool short_turn = is_short(n);
                 // Nobody knows yet if a long one is a side question or the result of a tool, so it keeps itself and its turn.
                 if (at_once && !short_turn && alone && in_chat) continue;
                 const bool side = tree_max_ > 4u && at_once && short_turn;
