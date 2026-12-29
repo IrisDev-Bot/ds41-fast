@@ -137,7 +137,7 @@ constexpr TpFeaturePolicy tp_feature_policy(TpCapabilities c) noexcept {
     p.renamed_copies    = c.world_size == 3; // costs more than it brings on the others, not measured on three
     p.prefix_branches   = eq_shares; // neither calculated nor run on three
     p.cancel_ends_now   = eq_shares; // has not run on three ranks
-    p.picture_defaults  = eq_shares; // the same. Change it together with default_body_bytes() in front/src/limits.rs
+    p.picture_defaults  = eq_shares; // the same. Requests above 32 MiB: only W in {2, 4}, default_body_bytes() in front/src/limits.rs
     return p;
 }
 constexpr TpFeaturePolicy tp_feature_policy(int world_size) noexcept { return tp_feature_policy(TpCapabilities{world_size, 0}); }

@@ -198,7 +198,7 @@ To check, send four batches of eight images twice in the same order. Change the 
 | Input image size | `32 MP`, max side `16,384` | Frontend (`192 MiB` decoder budget) |
 | Tokens per image span | `1,024` | Grid planner + engine |
 | Tokens of its new images | `26,214` to `131,072`, by free RAM; three Sparks `26,214` | Frontend + engine |
-| HTTP request | `128 MiB`, about 96 MiB of image files ([needs free RAM](#the-size-of-a-request)); three Sparks `32 MiB` | Frontend |
+| HTTP request | `128 MiB`, about 96 MiB of image files ([needs free RAM](#the-size-of-a-request)); one and three Sparks `32 MiB` | Frontend |
 | ViT grid side | `3,072` (max `16,384` patches) | Frontend + engine |
 | Concurrent image decodes | `2` | Frontend, held through decode and resize |
 | Outstanding vision buffers | `256 MiB` to `2 GiB` of features in the engine, by free RAM; `256` to `1,024 MiB` of pixels in the frontend (`DS41_VISION_HOST_MIB`) | Frontend + engine |
@@ -229,9 +229,9 @@ These requests have a limit of their own: 256 MiB together, and up to 2 GiB if e
 
 ### The size of a request
 
-An agent sends all files of a chat again in every turn. The server takes requests up to 128&nbsp;MiB, about 96&nbsp;MiB of files or 60 screenshots of 1.5&nbsp;MB (`DS41_HTTP_BODY_MIB`, `1` to `256`). With three Sparks the default is 32&nbsp;MiB.
+An agent sends all files of a chat again in every turn. With two and four Sparks the server takes requests up to 128&nbsp;MiB, about 96&nbsp;MiB of files or 60 screenshots of 1.5&nbsp;MB. With one and three the default is 32&nbsp;MiB, about 16 such screenshots. `DS41_HTTP_BODY_MIB` sets it, from `1` to `256`.
 
-- **Above 32&nbsp;MiB** a request needs twice its size in free RAM above `DS41_MIN_FREE_MIB` + 512, and 568&nbsp;MiB beside it for two picture decoders. The RAM is taken only when such a request comes. If it is not there, the answer is a `413` with the numbers. Expect that on one Spark, where the experts fill the RAM, and on any number of them once stored conversations do: none is dropped for the size of a request. Send fewer or smaller files then.
+- **Above 32&nbsp;MiB** a request needs twice its size in free RAM above `DS41_MIN_FREE_MIB` + 512, and 568&nbsp;MiB beside it for two picture decoders. The RAM is taken only when such a request comes. If it is not there, the answer is a `413` with the numbers. Expect that once stored conversations fill the RAM: none is dropped for the size of a request. Send fewer or smaller files then. On one Spark the experts fill the RAM, so raising the limit there brings little. New images need room of their own, by their number and size in pixels ([what an image needs](#guardrails--limits)): 12 of full HD in a request of 46&nbsp;MiB got a `503` there although nothing else ran.
 - One such request is read at a time. The next one gets a `503` with `Retry-After`. It has 30&nbsp;seconds to arrive and one more for each MiB that is there, so 8&nbsp;Mbit/s are enough.
 - The room is for pictures: at most 32&nbsp;MiB of text (33&nbsp;MiB with what the chat format adds) and 500,000 JSON values, else a `400`. The conversation behind a `previous_response_id` does not count. With 15&nbsp;million such values in it, reading took 1&nbsp;GiB. Smaller requests are read as before.
 - A client that is still sending when it gets a `413` or `503` usually sees the answer, but not always: the server reads on for 5&nbsp;seconds, for up to 8 such clients at once.

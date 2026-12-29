@@ -16,9 +16,9 @@ pub const SMALL_BODY_BYTES: usize = 32 * MIB;
 /// to about 250 in memory.
 pub const MAX_VALUES: usize = 500_000;
 
-/// Larger requests have not run on three Sparks. Change it together with `picture_defaults` in include/ds41_tp_policy.hpp.
+/// Larger requests have not run on three Sparks. On one Spark the experts leave too little RAM for them.
 fn default_body_bytes(world_size: u32) -> usize {
-    if world_size == 3 { SMALL_BODY_BYTES } else { DEFAULT_BODY_BYTES }
+    if matches!(world_size, 1 | 3) { SMALL_BODY_BYTES } else { DEFAULT_BODY_BYTES }
 }
 
 static HOST_PATCH_BYTES: AtomicUsize = AtomicUsize::new(DEFAULT_HOST_PATCH_BYTES);
@@ -231,7 +231,7 @@ mod tests {
     fn limits_have_a_range_and_need_free_ram() {
         let default = Limits { host_patch_bytes: 256 * MIB, body_bytes: 128 * MIB };
         for world_size in 1..=4 {
-            let body_bytes = if world_size == 3 { 32 * MIB } else { 128 * MIB };
+            let body_bytes = if world_size == 2 || world_size == 4 { 128 * MIB } else { 32 * MIB };
             assert_eq!(Limits::parse(world_size, |_| None), Ok(Limits { body_bytes, ..default }));
             assert_eq!(Limits::parse(world_size, |_| Some("256".to_string())).unwrap().body_bytes, 256 * MIB);
         }

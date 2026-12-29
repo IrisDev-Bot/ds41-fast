@@ -4,7 +4,7 @@
 
 **Added**
 
-- **Larger requests with one, two and four Sparks:** up to 128&nbsp;MiB instead of 32, about 60 screenshots of 1.5&nbsp;MB, if the RAM is free when one comes ([limits](docs/vision.md#the-size-of-a-request)). `DS41_HTTP_BODY_MIB` sets another size. A client that is still sending now usually gets the `413`, too; before, the connection was often cut.
+- **Larger requests with two and four Sparks:** up to 128&nbsp;MiB instead of 32, about 60 screenshots of 1.5&nbsp;MB, if the RAM is free when one comes ([limits](docs/vision.md#the-size-of-a-request)). One Spark keeps 32&nbsp;MiB, because the experts leave too little RAM for more. `DS41_HTTP_BODY_MIB` sets another size. A client that is still sending now usually gets the `413`, too; before, the connection was often cut.
 - **More new pictures in one request with one, two and four Sparks**, for example all of a chat after a restart: they are encoded one after another, so their pixels no longer add up, and with enough free RAM their tokens may be up to 131,072 instead of 26,214 ([limits](docs/vision.md#guardrails--limits)). Other answers go on meanwhile (`DS41_VISION_ASYNC`, now on by default there). The memory for pixels can be raised with `DS41_VISION_HOST_MIB`. Asked for by `@Muwahhidun` ([#79](https://github.com/knapcio/ds41-fast/issues/79)).
 - **Three Sparks keep the old values** for both, 32&nbsp;MiB and 26,214 tokens, and `DS41_VISION_ASYNC` stays off, because the new ones have not run there yet.
 - **`/v1/models`** also shows `max_output_tokens` and `default_output_tokens` ([#78](https://github.com/knapcio/ds41-fast/issues/78)).

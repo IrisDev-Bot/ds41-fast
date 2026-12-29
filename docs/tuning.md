@@ -25,7 +25,7 @@ These are the only settings normally configured per cluster. `DS41_HOSTS`, `DS41
 | `DS41_WAITLIST` | `0` (not in the example) | In `DS41_ENV`: how many requests may wait for a free slot instead of getting HTTP 503 or 529 ([details](running.md#when-all-slots-are-busy)). |
 | `DS41_PREBOOT_COMPACT` | `1` | Non-fatal pre-launch `compact_memory` pass (`0` to skip). |
 | `DS41_VISION_HOST_MIB` | `256` (not in the example) | In `DS41_ENV`: host memory for the pixels of new images, `256` to `1024` MiB, first Spark only ([vision.md](vision.md#the-memory-for-pixels)). |
-| `DS41_HTTP_BODY_MIB` | `128`, three Sparks `32` (not in the example) | In `DS41_ENV`: largest HTTP request, `1` to `256` MiB, first Spark only ([vision.md](vision.md#the-size-of-a-request)). |
+| `DS41_HTTP_BODY_MIB` | `128` with two and four Sparks, `32` with one and three (not in the example) | In `DS41_ENV`: largest HTTP request, `1` to `256` MiB, first Spark only ([vision.md](vision.md#the-size-of-a-request)). |
 | `DS41_VERIFY_ENGRAM` | `1` (not in the example) | Before a start, each node compares its two Engram tables with the SHA-256 in `engram_manifest.json` in the pack directory. The engine cannot notice two swapped tables of the same size, and they would change the output. [More](#ds41_verify_engram) |
 
 ### Operational `DS41_ENV` overrides in `cluster.conf.example`
