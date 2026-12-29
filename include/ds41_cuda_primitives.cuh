@@ -40,6 +40,14 @@
 #define DS41_HAS_PTX92_DEQUANT 0
 #endif
 
+// In front of a kernel: the compiler optimizes its tensor-core code for throughput, with the same results. Most
+// kernels get slower or spill registers with it, so time each one before using it. Older versions ignore it.
+#if __CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 3)
+#define DS41_MMA_THROUGHPUT _Pragma("nv_mma_throughput")
+#else
+#define DS41_MMA_THROUGHPUT
+#endif
+
 namespace ds41::prim {
 
 // ----------------------------------------------------------------------------
