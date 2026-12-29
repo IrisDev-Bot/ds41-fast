@@ -771,7 +771,14 @@ void test_wiring() {
         CHECK(p == nullptr && freed == (keep ? 0 : 1));
     }
     for (int w = 1; w <= 4; ++w) CHECK(ds41::tp::tp_feature_policy(w).w2_row_table == ds41::w2_group::world_ok(w));
-    CHECK(has(waves, "(tp2_group_ready_ ? ds41::w2_group::agreement_tag() : 0ULL)"));
+    // A rank without the tables turns off the groups of both, not the single pass.
+    const size_t groups_vote = waves.find("cluster_vote_ranks(tp2_group_ready_, ds41::w2_group::agreement_tag())"),
+                 pass_vote   = waves.find("cluster_vote_ranks(why == nullptr, tag)");
+    CHECK(groups_vote < pass_vote && pass_vote != std::string::npos);
+    const std::string between = waves.substr(groups_vote, pass_vote - groups_vote);
+    CHECK(has(between, "if (groups.transport_ok && !groups.accepted && tp2_group_ready_) {") && has(between, "release_tp2_groups("));
+    CHECK(has(waves, "if (!wg::env_switch(tp_policy_.w2_groups) ||") &&
+          has(init, "(ds41::w2_group::env_switch(tp_policy_.w2_groups) && ds41::w2_group::world_ok("));
     CHECK(has(init, "DS41_PREFILL_W2_GROUP=1: ignored"));
 }
 
@@ -871,8 +878,13 @@ void test_one_w2_pass() {
 // DS41_PREFILL_W2_GROUP: the switch, the two halves of a chunk and their packets.
 void test_w2_group_plan() {
     namespace wg = ds41::w2_group;
-    for (const char* v : {static_cast<const char*>(nullptr), "", "0", "2", "x", "01", "1 "}) CHECK(!wg::parse_switch(v));
-    CHECK(wg::parse_switch("1"));
+    for (const bool on : {false, true}) {
+        for (const char* v : {static_cast<const char*>(nullptr), ""}) CHECK(wg::parse_switch(v, on) == on);
+        for (const char* v : {"0", "2", "x", "01", "1 "}) CHECK(!wg::parse_switch(v, on));
+        CHECK(wg::parse_switch("1", on));
+    }
+    // Two nodes only, and no other number is told that it ignores a switch nobody set.
+    for (int w = 1; w <= 4; ++w) CHECK(ds41::tp::tp_feature_policy(w).w2_groups == (w == 2) && wg::world_ok(w) == (w == 2));
     CHECK(!wg::world_ok(1) && wg::world_ok(2) && !wg::world_ok(3) && !wg::world_ok(4));
     const auto plan = [](int rows, int world = 2, int packets = 20) { return wg::plan_halves(rows, 5120, 12u << 20, world, packets); };
     for (const int world : {1, 3, 4}) CHECK(!plan(16384, world).valid);

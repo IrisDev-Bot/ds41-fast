@@ -482,9 +482,15 @@ bool Ds41Tp4Runtime::agree_tp2_one_w2(std::string* err_out) {
     else if (!shared_in_bands()) why = "the shared expert cannot be part of W2";
     else if (static_cast<int>(tp2_prefill_seed_max_) > held) why = "too few prefill slots";
     else if (!ow::room_for_all(tp2_w2_stash(max_rows).capacity(), tp2_min_residents_)) why = "too few resident experts";
-    // With DS41_PREFILL_W2_GROUP the rows travel in another order, so it is part of what the ranks agree on.
-    const uint64_t tag = 0x4f4e4557320000ULL ^ static_cast<uint64_t>(min_rows) ^ (tp2_group_ready_ ? ds41::w2_group::agreement_tag() : 0ULL);
-    const auto vote = cluster_vote_ranks(why == nullptr, tag);
+    // With DS41_PREFILL_W2_GROUP the rows travel in another order, so all ranks have the tables or none uses them. A vote of
+    // its own, always: a rank without them must not cost the single pass.
+    const auto groups = cluster_vote_ranks(tp2_group_ready_, ds41::w2_group::agreement_tag());
+    if (groups.transport_ok && !groups.accepted && tp2_group_ready_) {
+        std::fprintf(stderr, "[ds41_tp2] rank=%d W2 in groups of rows (DS41_PREFILL_W2_GROUP) is off, the other rank cannot\n", weights_->rank());
+        release_tp2_groups(/*preserve_gpu_bufs=*/false);
+    }
+    const uint64_t tag = 0x4f4e4557320000ULL ^ static_cast<uint64_t>(min_rows);
+    const auto vote = groups.transport_ok ? cluster_vote_ranks(why == nullptr, tag) : groups;
     if (!vote.transport_ok) {
         if (err_out) *err_out = "DS41_TP2_PREFILL_ONE_W2: the vote of the ranks failed";
         return false;
@@ -503,9 +509,9 @@ bool Ds41Tp4Runtime::agree_tp2_one_w2(std::string* err_out) {
 // The tables of DS41_PREFILL_W2_GROUP.
 bool Ds41Tp4Runtime::init_tp2_groups() {
     namespace wg = ds41::w2_group;
-    if (!wg::env_switch() || !wg::world_ok(weights_->world_size())) return false; // init() has told the other nodes
+    if (!wg::env_switch(tp_policy_.w2_groups) || !wg::world_ok(weights_->world_size())) return false; // init() has told the other nodes
     const auto off = [&](const char* why) {
-        std::fprintf(stderr, "[ds41_tp2] rank=%d DS41_PREFILL_W2_GROUP=1 is off, %s\n", weights_->rank(), why);
+        std::fprintf(stderr, "[ds41_tp2] rank=%d W2 in groups of rows (DS41_PREFILL_W2_GROUP) is off, %s\n", weights_->rank(), why);
         return false;
     };
     if (!tp_policy_.one_w2 || tp2_one_w2_min_m_ <= 0) return off("it needs DS41_TP2_PREFILL_ONE_W2");
