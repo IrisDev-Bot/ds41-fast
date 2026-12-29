@@ -1114,6 +1114,7 @@ TP2_HOST_BINS := \
 	$(BUILD)/test_tp2_prefill_1sweep_host \
 	$(BUILD)/test_tp2_prefill_waves_host \
 	$(BUILD)/test_tp2_prefill_stream_host \
+	$(BUILD)/test_tp2_early_fault_host \
 	$(BUILD)/test_tp2_expert_cache_host \
 	$(BUILD)/test_tp1_rotate_model_host \
 	$(BUILD)/test_tp1_rotate_model_211_host \
@@ -1225,6 +1226,43 @@ $(BUILD)/test_tp2_prefill_1sweep_host: tests/test_tp2_prefill_1sweep_host.cpp in
 
 $(BUILD)/test_tp2_prefill_stream_host: tests/test_tp2_prefill_stream_host.cpp $(BUILD)/host/src/tp2_expert_offload.o include/ds41_tp2_prefill_stream.hpp include/ds41_tp2_idle_load.hpp include/ds41_tp2_expert_cache.hpp include/ds41_tp2_compact_slot.hpp include/ds41_tp2_prefill_wave_lm.cuh include/ds41_tp2_nvme_uring.hpp include/ds41_tp2_split_moe.cuh include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread $< $(BUILD)/host/src/tp2_expert_offload.o -o $@
+
+# The prefill sweep, its caller, the expert stream and the vote behind a pass, cut out of the CUDA unit for a drive that fails under the
+# early W1/W3 work. sed puts in the faults that the test turns on with planted(k); every one of them must have found its place. The reader
+# thread of the stream takes turns with the sweep here. With the thread next_wave() looks at failed_ after every turn, so it does here too.
+EARLY_FAULT_GEN := $(BUILD)/gen/early_fault
+EARLY_FAULT_CUT := src/runtime/26b_tp2_prefill_waves.cuh src/runtime/26_moe.cuh src/runtime/27_layer_forward.cuh src/runtime/35_slot_state.cuh src/runtime/01_device_primitives.cuh src/engine/10_step_common.cuh src/engine/06_cluster_mesh.cuh include/ds41_tp4_runtime.hpp include/ds41_tp2_prefill_tma.cuh include/ds41_tp2_prefill_stream.hpp
+$(EARLY_FAULT_GEN)/runtime.inc: $(EARLY_FAULT_CUT) tests/extract_methods.py | $(BUILD)
+	@mkdir -p $(@D)
+	python3 -B tests/extract_methods.py --launches src/runtime/26b_tp2_prefill_waves.cuh $(@D)/sweep.tmp 'bool Ds41Tp4Runtime::drain_tp2_pf_prestream(' \
+		'bool Ds41Tp4Runtime::finish_tp2_prefill_reads(' 'bool Ds41Tp4Runtime::tp2_start_bank_read(' 'std::array<bool, kNumRoutedExperts> Ds41Tp4Runtime::tp2_resident_mask(' \
+		'bool Ds41Tp4Runtime::tp2_read_chunk_csr(' 'bool Ds41Tp4Runtime::tp2_bind_wave(' 'bool Ds41Tp4Runtime::tp2_launch_wave(' \
+		'bool Ds41Tp4Runtime::tp2_seeds_from(' 'void Ds41Tp4Runtime::tp2_begin_seed_chunk(' 'bool Ds41Tp4Runtime::tp2_admit_seed(' \
+		'void Ds41Tp4Runtime::tp2_stream_guess(' 'bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep('
+	python3 -B tests/extract_methods.py src/runtime/26_moe.cuh $(@D)/poison.tmp 'void Ds41Tp4Runtime::poison_nvme_offload()'
+	python3 -B tests/extract_methods.py src/runtime/26_moe.cuh $(@D)/sweep_caller.inc 'if (use_eid_wave) {'
+	python3 -B tests/extract_methods.py src/runtime/27_layer_forward.cuh $(@D)/promo.inc 'bool Ds41Tp4Runtime::join_tp2_promo('
+	python3 -B tests/extract_methods.py src/runtime/35_slot_state.cuh $(@D)/vote.inc 'bool Ds41Tp4Runtime::vote_all_ranks('
+	python3 -B tests/extract_methods.py src/runtime/01_device_primitives.cuh $(@D)/cuda.inc \
+		'inline cudaError_t& ds41_tls_cublaslt_fatal(' 'inline cudaError_t ds41_consume_cublaslt_fatal(' 'inline bool check_cuda('
+	python3 -B tests/extract_methods.py src/engine/10_step_common.cuh $(@D)/step_vote.tmp 'inline bool nvme_offload_fault_vote_locked('
+	python3 -B tests/extract_methods.py src/engine/06_cluster_mesh.cuh $(@D)/mesh_vote.inc 'bool vote_bool_all_ranks('
+	python3 -B tests/extract_methods.py --each include/ds41_tp4_runtime.hpp $(@D) check_faulted 'inline bool check_tp2_faulted(' \
+		chunk 'struct Tp2PrefillChunk {' is_faulted 'bool nvme_offload_is_faulted() const'
+	python3 -B tests/extract_methods.py include/ds41_tp2_prefill_tma.cuh $(@D)/wave_launch.inc 'struct Tp2WaveLaunch {'
+	python3 -B tests/extract_methods.py include/ds41_tp2_prefill_stream.hpp $(@D)/stream.tmp 'class PrefillStream {'
+	sed -e 's/pump_locked(); \/\/ host tests/{ pump_locked(); if (failed_) continue; } \/\/ in turns, as with the thread/' -e 's/s\.wave <= done_)/s.wave <= (planted(4) ? launched_ : done_))/' -e 's/if (!r\.ok || fail_next_)/if ((!r.ok \&\& !planted(5)) || fail_next_)/' $(@D)/stream.tmp > $(@D)/stream.inc
+	sed 's/if (comm_\.abort_transport) {/if (planted(3)) {\n    } else if (comm_.abort_transport) {/' $(@D)/poison.tmp > $(@D)/poison.inc
+	sed 's/if (!vote_ok || !all_ok || /if ((!planted(6) \&\& (!vote_ok || !all_ok)) || /' $(@D)/step_vote.tmp > $(@D)/step_vote.inc
+	sed -e 's/if (early && cudaStreamSync/if (early \&\& !planted(1) \&\& cudaStreamSync/' -e 's/if (n == 0u) return fail(/if (n == 0u \&\& planted(2)) break; else if (n == 0u) return fail(/' \
+		-e 's/w13_map && !with_w2 ? h_tp2_pf_num_active_ :/w13_map \&\& !with_w2 ? (planted(7) ? h_tp2_pf_num_sub_ + kTp2MaxWaveLaunches * (bank ^ 1) : h_tp2_pf_num_active_) :/' $(@D)/sweep.tmp > $@.new
+	@grep -q 'in turns, as with the thread' $(@D)/stream.inc || { echo "next_wave() has no line for host tests"; exit 1; }
+	@for k in 1 2 3 4 5 6 7; do test "$$(cat $@.new $(@D)/stream.inc $(@D)/poison.inc $(@D)/step_vote.inc | grep -c "planted($$k)")" = 1 || { echo "planted fault $$k has no single place"; exit 1; }; done
+	mv $@.new $@
+
+EARLY_FAULT_DEPS := tests/test_tp2_early_fault_host.cpp $(EARLY_FAULT_GEN)/runtime.inc include/ds41_prefill_w1w3_pipe.cuh include/ds41_prefill_w1w3_tiled.cuh include/ds41_prefill_w2_direct_mr_plan.hpp include/ds41_prefill_w2_group.hpp include/ds41_sync_opt.hpp include/ds41_tp2_compact_slot.hpp include/ds41_tp2_expert_cache.hpp include/ds41_tp2_idle_load.hpp include/ds41_tp2_nvme_proxy.hpp include/ds41_tp2_nvme_uring.hpp include/ds41_tp2_one_w2.hpp include/ds41_tp2_prefill_tma.hpp include/ds41_tp2_prefill_wave_lm.cuh include/ds41_tp2_split_moe.cuh include/ds41_tp2_ws_loan.hpp include/ds41_config.h
+$(BUILD)/test_tp2_early_fault_host: $(EARLY_FAULT_DEPS) $(BUILD)/host/src/tp2_expert_offload.o | $(BUILD)
+	$(CXX) $(CXXFLAGS) -pthread -I$(EARLY_FAULT_GEN) $< $(BUILD)/host/src/tp2_expert_offload.o -o $@
 
 $(BUILD)/test_tp2_prefill_waves_host: tests/test_tp2_prefill_waves_host.cpp tests/w2_group_reference.hpp include/ds41_prefill_w2_group.hpp $(BUILD)/host/src/tp2_expert_offload.o include/ds41_tp2_one_w2.hpp include/ds41_prefill_w2_direct_mr_plan.hpp include/ds41_tp2_prefill_tma.hpp include/ds41_tp2_compact_slot.hpp include/ds41_prefill_w1w3_tiled.cuh include/ds41_tp2_prefill_wave_lm.cuh include/ds41_tp2_prefill_stream.hpp include/ds41_tp2_nvme_proxy.hpp include/ds41_tp2_expert_cache.hpp include/ds41_tp2_split_moe.cuh include/ds41_tp2_doorbell_abi.hpp include/ds41_prefix_resume.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread $< $(BUILD)/host/src/tp2_expert_offload.o -o $@
