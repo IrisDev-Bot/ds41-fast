@@ -365,6 +365,8 @@ static void test_full_encoder_with_pack(const char* pack_path, bool step = false
     }
 
     // 2. Zero-copy bind directly from PackVmmLoader (0 extra MiB weight slab!) + reserve_max_workspace()!
+    // By default the loader leaves the picture weights of a pack for one node on the drive. Here they have to be in memory.
+    assert(setenv("DS41_TP2_VISION_OFFLOAD", "0", 1) == 0);
     ds41::pack::PackVmmLoader vmm;
     assert(vmm.load_file(pack_path, /*use_o_direct=*/false));
     assert(pack_has_all_vision_tensors(vmm, &err));
