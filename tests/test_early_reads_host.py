@@ -75,9 +75,10 @@ def by_flag(early):
                    READ, ["@P1 BRA loop", "EXIT"])
 
 
-def by_warp(says_other, reads, early=()):
+def by_warp(says_other, reads, early=(), between=()):
     # Warp 0 waits first, the others wait at the end. says_other: true for the other warps.
-    return listing(WARP, LEAVE, [says_other, "@P5 BRA go", *early, "ACQBULK", "go: NOP", says_other, f"{reads} BRA end"],
+    return listing(WARP, LEAVE, [says_other, "@P5 BRA go", *early, "ACQBULK", "go: NOP", says_other, *between,
+                                  f"{reads} BRA end"],
                    READ, ["end: NOP", says_other, "@!P5 BRA out", "ACQBULK", "out: EXIT"])
 
 
@@ -88,6 +89,9 @@ for other in ("ISETP.NE.U32.AND P5, PT, R51, RZ, PT", "ISETP.GT.U32.AND P5, PT, 
     assert run(by_warp(other, "@P5"))[0] == 0, other
     assert run(by_warp(other, "@P5", READ))[0] == 1, "warp 0 reads before its wait"
     assert run(by_warp(other, "@!P5"))[0] == 1, "the other warps read before their wait"
+    for changes in ("R2P PR, R9, 0x7f", "ISETP.NE.AND P5, PT, R9, RZ, PT"):
+        assert run(by_warp(other, "@P5", between=[changes]))[0] == 1, f"P5 says something else after {changes}"
+    assert run(by_warp(other, "@P5", between=["ISETP.NE.AND P4, PT, R9, RZ, PT"]))[0] == 0, "P5 is still the same"
     # The other warps are known only as long as R51 is the same.
     changed = by_warp(other, "@P5")
     at = next(i for i, x in enumerate(changed) if x.endswith("NOP ;") and i > 5)
