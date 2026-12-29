@@ -210,33 +210,6 @@ The engine decides how many drafts to check from step times measured with one re
 
 With a temperature above 0 the step times alone gained nothing. Together with a better estimate of each draft (`DS41_SAMPLED_STREAM_PLAN=1`) prose got 2.0% faster on one Spark and 1.5% on two. The plan also corrects how often the second candidate of the draft model is right (`DS41_SAMPLED_SIBLING=1`), which made prose 2.4% faster on one Spark and 2.3% on two at temperature 0.7. At temperature 1 one Spark showed no clear difference, and two Sparks use the correction only below 0.95.
 
-### Draft length in a long conversation
-
-Two Sparks · on
-
-The planner of a single request also has a price for the length of the conversation. The older estimate said that a step gets much slower with it, so a further draft looked almost free and too many were checked. In fact the length costs next to nothing. Measured with v0.20.3 at 2,200&nbsp;MHz, 10,249 steps, compared at equal rows and equal missing experts:
-
-| Tokens so far | Extra time per step, older estimate | Measured |
-|---|---:|---:|
-| 12K | 11.25&nbsp;ms | -0.15&nbsp;ms |
-| 41K | 52.78&nbsp;ms | +0.32&nbsp;ms |
-| 128K | 139.50&nbsp;ms | +0.53&nbsp;ms |
-
-The planner uses a curve through these points: nothing up to 16K, 0.32&nbsp;ms at 32K and 64K, 0.53&nbsp;ms at 128K, straight lines between them, and the value of 128K beyond. The -0.15&nbsp;ms is within the noise and counts as 0.
-
-With the measured prices the planner checks fewer drafts, for prose at 128K 159 instead of 208 rows per 100 tokens. One request, own prompts, up to 448 tokens per answer, two starts each, the gain of both pairs:
-
-| Text | Temperature 1 | Temperature 0 |
-|---|---:|---:|
-| Prose at 128K | +2.7 and +3.7% | +1.4 and +2.5% |
-| Prose at 41K | +2.4 and +3.5% | +2.6 and +3.5% |
-| Thinking, 12K and more | +1.5 and +2.4% | not measured |
-| Code, 12K and more | +0.6 and +1.7% | 0.0 and +1.1% |
-
-All 440 answers of this test were identical. That is no promise for every setting: only with the defaults `DS41_SPEC_VERIFY_MODE=gumbel` and `DS41_BATCH_INVARIANT_EXACT=1` does a seed always give the same text, whatever is drafted. Up to 8K nothing changes. The prices are constants from this measurement, at one clock. Only the planner uses them, in steps with one request. Steps with several requests keep the older prices, for their plans and for their copies, and so do one, three and four Sparks, until they are measured in the same way. What a request learned while it was alone, how often its drafts and copies are right, can still carry over into later steps with others, and there it can change how many drafts are checked.
-
-`DS41_C1_TREE_KV_FLOOR_16K_MS`, `_32K_MS`, `_64K_MS` and `_128K_MS` replace the price at that length. The number is the fixed part of a step, before the time of its rows, not a whole step: 47.41 on two Sparks plus what the length adds. If a step at 64K takes 5&nbsp;ms longer than a short one, set `DS41_C1_TREE_KV_FLOOR_64K_MS=52.41`. A value below that of the shorter length is raised to it. They also replace the older estimate where it is still used.
-
 ### Longer copies
 
 Two Sparks · `DS41_C1_PLD_MAX_K=8` · on

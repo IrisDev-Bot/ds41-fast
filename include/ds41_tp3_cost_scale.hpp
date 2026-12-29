@@ -20,30 +20,11 @@
 
 namespace ds41::tp3_cost {
 
-// What a longer KV cache adds to a step for the planner of ONE stream, in ms, at 16K, 32K, 64K and 128K tokens, by the number
-// of ranks. Nothing up to 8K. Between two lengths it goes in a straight line, behind 128K the last value stays.
-//   Two ranks: measured on 28 December 2026 with v0.20.3 at 2,200 MHz. 10,249 whole steps after 2K, 12K, 41K and 128K tokens,
-//   compared at equal rows, forks and experts from the drive: -0.15, +0.32 and +0.53 ms. The value at 41K stands for 32K and
-//   64K, twice the value at 12K for 16K, never below 0 and never less for a longer cache. Only step times went in, not which
-//   drafts were accepted.
-//   One, three and four ranks: the older estimate, not measured yet.
-struct LongMs {
-    double at[4];
-};
-inline constexpr LongMs kLongMs[] = {
-    {},
-    {{37.5, 72.5, 127.5, 232.5}}, // one rank
-    {{0.0, 0.32, 0.32, 0.53}},    // two
-    {{15.0, 29.0, 51.0, 93.0}},   // three
-    {{15.0, 29.0, 51.0, 93.0}},   // four
-};
-
 struct Scale {
     double first_row = 1.0; // a step that verifies one row
     double more_rows = 1.0; // what each further row adds
     double expert    = 1.0; // an extra routed expert, and so a sibling or continuation row
     double context   = 1.0; // what a longer KV cache adds
-    LongMs long_ms   = kLongMs[4]; // the same for the planner of one stream, in ms, not scaled
 
     constexpr bool on() const noexcept { return first_row != 1.0; }
     constexpr double step(double ms, double one_row_ms) const noexcept {
@@ -51,7 +32,7 @@ struct Scale {
     }
 };
 
-inline constexpr Scale kThreeRanks{1.2, 1.4, 4.0 / 3.0, 1.5, {{22.5, 43.5, 76.5, 139.5}}};
+inline constexpr Scale kThreeRanks{1.2, 1.4, 4.0 / 3.0, 1.5};
 
 // What the planner of ONE stream expects a step to cost on three ranks, by its number of rows, in ms. From two starts on three
 // Sparks at 2,200 MHz, 26 December 2026: whole steps without a fork and without graph work, 280 to 3,200 for each number of
@@ -92,12 +73,11 @@ struct OffloadScale {
 
 inline constexpr double one_rank_factor(double two_ranks) noexcept { return 1.0 + 3.0 * (two_ranks - 1.0); }
 
-inline constexpr OffloadScale kTwoRankOffload{{1.55, 1.50, 1.50, 1.50, kLongMs[2]}, 5.0, 20.0, 18.0, 0.02};
+inline constexpr OffloadScale kTwoRankOffload{{1.55, 1.50, 1.50, 1.50}, 5.0, 20.0, 18.0, 0.02};
 // 130 of 384 resident experts miss about three times as often as 267 (Zipf exponent 1.3, which gives
 // the 2% of two ranks).
 inline constexpr OffloadScale kOneRankOffload{
-    {one_rank_factor(1.55), one_rank_factor(1.50), one_rank_factor(1.50), one_rank_factor(1.50),
-     kLongMs[1]},
+    {one_rank_factor(1.55), one_rank_factor(1.50), one_rank_factor(1.50), one_rank_factor(1.50)},
     10.0, 40.0, 36.0, 0.06};
 
 inline constexpr const OffloadScale& offload_scale(int world_size) noexcept {
@@ -111,8 +91,8 @@ inline constexpr const OffloadScale& offload_scale(int world_size) noexcept {
 //   One rank,  p_cold = 0.06:  M=1 ~75.6 ms, further row ~18.6 ms, sibling ~12.2 ms
 // The planners of several requests keep the table above, they have not been timed again. DS41_STREAM_PRICES=0 gives it
 // back to one stream too, together with the dead-row limit (DS41_TP2_DEAD_ROWS_TAU).
-inline constexpr OffloadScale kTwoRankStream{{1.68, 2.45, 2.10, 1.50, kLongMs[2]}, 5.0, 20.0, 18.0, 0.02};
-inline constexpr OffloadScale kOneRankStream{{3.00, 7.00, 4.70, 2.50, kLongMs[1]}, 10.0, 40.0, 36.0, 0.06};
+inline constexpr OffloadScale kTwoRankStream{{1.68, 2.45, 2.10, 1.50}, 5.0, 20.0, 18.0, 0.02};
+inline constexpr OffloadScale kOneRankStream{{3.00, 7.00, 4.70, 2.50}, 10.0, 40.0, 36.0, 0.06};
 
 inline constexpr const OffloadScale& stream_scale(int world_size) noexcept {
     return world_size == 1 ? kOneRankStream : kTwoRankStream;
@@ -125,7 +105,6 @@ inline Scale scale_at(const OffloadScale& o, double p_cold) noexcept {
         o.ram.more_rows + o.more_rows_per_miss * pc,
         o.ram.expert + o.expert_per_miss * pc,
         o.ram.context,
-        o.ram.long_ms,
     };
 }
 
@@ -162,10 +141,7 @@ inline Scale tp2_scale_from_env(int world_size, bool offload = true, double p_co
 
 inline Scale from_env(int world) noexcept {
     const char* v = std::getenv("DS41_TP3_COST_SCALE");
-    if (world != 3) return Scale{};
-    Scale three{};
-    three.long_ms = kLongMs[3];
-    return v && std::strcmp(v, "1") == 0 ? kThreeRanks : three;
+    return world == 3 && v && std::strcmp(v, "1") == 0 ? kThreeRanks : Scale{};
 }
 
 // DS41_C1_K8_UNLOCK_TP3 (default on, two or three ranks): lets a single stream verify eight drafts.

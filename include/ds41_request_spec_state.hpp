@@ -58,10 +58,6 @@ struct StaticSpecCostTable {
 
     static constexpr int32_t kPositions[5] = {8192, 16384, 32768, 65536, 131072};
     int64_t long_floor_us[4] = {44000, 58000, 80000, 122000};
-    // The same for the planner of one request, with the measured prices (tp3_cost::kLongMs). Only the choice of its drafts reads
-    // it. What a request learns for all steps, such as the rate that the copy policy compares with, stays with long_floor_us:
-    // two prices there would make the copies depend on who else was in the batch.
-    int64_t plan_floor_us[4] = {44000, 58000, 80000, 122000};
 
     static StaticSpecCostTable from_env(const tp3_cost::Scale& scale = {}) noexcept {
         StaticSpecCostTable tbl{};
@@ -74,7 +70,6 @@ struct StaticSpecCostTable {
                 us = std::llround((tbl.base_step_ms + (us / 1000.0 - four_rank_floor) * scale.context) * 1000.0);
             }
         }
-        for (int i = 0; i < 4; ++i) tbl.plan_floor_us[i] = std::llround((tbl.base_step_ms + scale.long_ms.at[i]) * 1000.0);
         auto parse_env = [](const char* name, double lo, double hi, double& dst) noexcept {
             if (const char* v = std::getenv(name); v && v[0] != '\0') {
                 char* end = nullptr;
@@ -91,34 +86,22 @@ struct StaticSpecCostTable {
             "DS41_C1_TREE_KV_FLOOR_16K_MS", "DS41_C1_TREE_KV_FLOOR_32K_MS",
             "DS41_C1_TREE_KV_FLOOR_64K_MS", "DS41_C1_TREE_KV_FLOOR_128K_MS"
         };
-        for (int64_t* floors : {tbl.long_floor_us, tbl.plan_floor_us}) {
-            int64_t prev = std::llround(tbl.base_step_ms * 1000.0);
-            for (int i = 0; i < 4; ++i) {
-                double ms = floors[i] / 1000.0;
-                parse_env(names[i], 1.0, 1000.0, ms);
-                // Preserve a nondecreasing curve even with partial overrides.
-                const int64_t us = std::llround(ms * 1000.0);
-                floors[i] = prev = (us < prev) ? prev : us;
-            }
+        int64_t prev = std::llround(tbl.base_step_ms * 1000.0);
+        for (int i = 0; i < 4; ++i) {
+            double ms = tbl.long_floor_us[i] / 1000.0;
+            parse_env(names[i], 1.0, 1000.0, ms);
+            // Preserve a nondecreasing curve even with partial overrides.
+            const int64_t us = std::llround(ms * 1000.0);
+            tbl.long_floor_us[i] = prev = (us < prev) ? prev : us;
         }
         return tbl;
     }
 
-    int64_t floor_us(int32_t kv_pos) const noexcept { return curve_us(long_floor_us, kv_pos); }
-
-    // For the planner of one request: what the length adds to a step, and the prices with it.
-    int64_t plan_kv_us(int32_t kv_pos) const noexcept { return curve_us(plan_floor_us, kv_pos) - curve_us(plan_floor_us, 0); }
-    top16_bayes::RenewalCostUs plan_cost_us(int32_t kv_pos, double cont_row_ms) const noexcept {
-        auto cost = renewal_cost_us(kv_pos, cont_row_ms);
-        cost.floor_us = curve_us(plan_floor_us, kv_pos);
-        return cost;
-    }
-
-    int64_t curve_us(const int64_t (&floors)[4], int32_t kv_pos) const noexcept {
+    int64_t floor_us(int32_t kv_pos) const noexcept {
         int64_t left = std::llround(base_step_ms * 1000.0);
         if (kv_pos <= kPositions[0]) return left;
         for (int i = 0; i < 4; ++i) {
-            const int64_t right = floors[i];
+            const int64_t right = long_floor_us[i];
             if (kv_pos <= kPositions[i + 1]) {
                 const int64_t width = kPositions[i + 1] - kPositions[i];
                 const int64_t offset = kv_pos - kPositions[i];
@@ -143,7 +126,6 @@ struct StaticSpecCostTable {
         for (int32_t pos : kPositions) {
             mix(pos);
             mix(floor_us(pos));
-            mix(plan_kv_us(pos));
         }
         const auto cost = renewal_cost_us(0, cont_row_ms);
         mix(cost.primary_us);
