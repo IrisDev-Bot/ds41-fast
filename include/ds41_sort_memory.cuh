@@ -88,7 +88,7 @@ public:
             if (handles_.size() % kLookEvery == 0) { // with access given first: page and access tables cost 3 % on top
                 if (!open_to_gpu(dev)) return no();
                 if (available_bytes() < floor + std::min(kLookEvery, most - handles_.size()) * (page_sort::kPageBytes + kTableBytes)) break;
-                if (late()) break; // the last pages of memory in small pieces take longest
+                if (late()) { std::fprintf(stderr, "[ds41_pages] %zu of %zu pages, time limit\n", handles_.size(), most); break; } // the last pages of memory in small pieces take longest
             }
             CUmemGenericAllocationHandle h = 0;
             const CUresult e = cuMemCreate(&h, page_sort::kPageBytes, &prop, 0);
