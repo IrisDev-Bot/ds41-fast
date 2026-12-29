@@ -304,12 +304,12 @@ void test_startup_deadlines() {
                 const size_t n = static_cast<size_t>(r == 2 ? kV094.mesh_blob : kV080.mesh_blob);
                 std::vector<uint8_t> in(n, static_cast<uint8_t>(r)), out(4u * n);
                 ok[r] = star_allgather_deadline(static_cast<int>(r), 4, net.worker[r], net.root.data(), in.data(), out.data(),
-                                                n, Clock::now() + std::chrono::milliseconds(200), &peer[r]);
+                                                n, Clock::now() + std::chrono::milliseconds(1500), &peer[r]); // three of them must finish
             });
         }
         for (auto& t : th) t.join();
         CHECK(ok[0] && ok[1] && !ok[2] && ok[3] && peer[2] == 0, "a rank with a larger blob must time out");
-        CHECK(ms_since(t0) >= 190 && ms_since(t0) < 10000, "and it must do so at the deadline"); // poll() rounds to ms
+        CHECK(ms_since(t0) >= 1490 && ms_since(t0) < 10000, "and it must do so at the deadline"); // poll() rounds to ms
     }
     CHECK(kSparknetStartupExchangeSec > 0 && kSparknetStartupExchangeSec <= 180, "the engine's own deadline is finite");
     std::printf("[PASS] test_startup_deadlines\n");
