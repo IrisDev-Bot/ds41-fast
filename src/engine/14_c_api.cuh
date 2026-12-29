@@ -2713,6 +2713,11 @@ static ds41_status_t ds41_engine_submit_internal(
         // needed image has pixel data. Runs before any slot mutation or ViT encoding, and again if
         // a planned reuse fell back to an earlier start.
         auto admit_images = [&](int32_t start, int32_t prefix_slot) -> ds41_status_t {
+            // The request comes back with its images and needs the prefix then.
+            const auto wait_with_prefix = [&] {
+                engine->vision_waiting_prefixes.put(params->request_id, prefix_slot, !images_fit_from(0), std::chrono::steady_clock::now());
+                engine->parked_mgr.expect_use(prefix_slot);
+            };
             bool have_data = true;
             for (size_t i = 0u; i < num_images; ++i) {
                 images[i].result = image_needed(i, start) ? 0u : DS41_IMAGE_SKIPPED;
@@ -2732,7 +2737,7 @@ static ds41_status_t ds41_engine_submit_internal(
             const auto admitted = [&]() -> ds41_status_t {
                 if (have_data) return DS41_OK;
                 // An encoder job for an image may have to make room, but not with the prefix of this request.
-                engine->vision_waiting_prefixes.put(params->request_id, prefix_slot, !images_fit_from(0), std::chrono::steady_clock::now());
+                wait_with_prefix();
                 return DS41_ERR_IMAGE_DATA;
             };
             // DS41_VISION_ASYNC: the encoder workspace holds a half-encoded image that this one would overwrite.
@@ -2790,7 +2795,7 @@ static ds41_status_t ds41_engine_submit_internal(
                 }
                 if (avail_mib < floor_mib + need_mib) {
                     engine->vision_refused_need_mib = floor_mib + need_mib;
-                    engine->vision_waiting_prefixes.put(params->request_id, prefix_slot, !images_fit_from(0), std::chrono::steady_clock::now());
+                    wait_with_prefix();
                     std::fprintf(stderr,
                         "[ds41_engine] submit_vl rejected req=%llu: MemAvailable=%zu MiB < floor(%llu)+need(%zu) MiB\n",
                         static_cast<unsigned long long>(params->request_id),

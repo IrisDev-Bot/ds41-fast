@@ -463,6 +463,29 @@ void test_waiting_prefixes_stay() {
     assert(w.slots(false, now) == std::vector<int32_t>{6} && w.slots(true, now).empty());
     for (uint64_t r = 0u; r < vj::WaitingPrefixes::kMax; ++r) w.put(100u + r, static_cast<int32_t>(r), true, now);
     assert(w.slots(false, now).size() == vj::WaitingPrefixes::kMax && w.slots(false, now).front() == 0);
+    // DS41_PREFIX_BRANCHES: a chat's last turn is short and came right behind another one, so it looks like a side question. While
+    // a request with an image waits for it, a text request that needs a slot takes another state. Without the switch: no change.
+    for (const bool on : {false, true}) {
+        int32_t victim[2];
+        for (const bool waits : {false, true}) {
+            ds41::ParkedSlotPrefixManager m;
+            m.set_branches(on);
+            m.set_tree_max(8);
+            const auto park = [&](int32_t slot, int32_t donor, int32_t tokens) {
+                ds41::ParkedSlotPrefixManager::ShareLink l{};
+                if (donor >= 0) l = {donor, m.parked_serial(donor), m.parked_slot_kv_tokens(donor)};
+                assert(m.park_slot(slot, std::vector<int32_t>(static_cast<size_t>(tokens), 1), {{0, tokens}}, false, l));
+            };
+            park(0, -1, 2560);
+            park(9, -1, 2560);
+            park(1, 0, 5120);
+            park(2, 1, 5376);
+            assert(m.evict_slot(0));
+            if (waits) m.expect_use(on ? 2 : 9);
+            victim[waits] = m.select_lru_evict_slot(1);
+        }
+        assert(victim[0] == (on ? 2 : 9) && victim[1] == 9);
+    }
     std::printf("[PASS] the prefixes of waiting requests stay parked\n");
 }
 
@@ -987,6 +1010,9 @@ void test_engine_order() {
     in_order(api, {"conflicts_with_tp(ds41::vision_job::env_setting(), ds41::vision_tp::env_vision_tp())", "DS41_ERR_INVALID_ARG"});
     in_order(api, {"conflicts_with_tp(vis_async_req, eng->vision_tp_enabled)", "--shard-vision", "fold_startup_agreement"});
     in_order(api, {"engine->vision_jobs.clear();", "engine->vision_encoder.release();"});
+    in_order(api, {"const auto wait_with_prefix = [&] {", "engine->vision_waiting_prefixes.put(params->request_id, prefix_slot, !images_fit_from(0),",
+                   "engine->parked_mgr.expect_use(prefix_slot);", "};"});
+    assert(api.find("vision_waiting_prefixes.put(") == api.rfind("vision_waiting_prefixes.put("));
     // Both defaults follow the number of Sparks.
     in_order(api, {"ds41::vision_job::effective(", ".picture_defaults,", "eng->vision_enabled, eng->vision_tp_enabled, eng->vision_dp_enabled);", ".picture_defaults) {",
                    "eng->vision_row_limit_bytes = ds41::vision::vision_row_limit("});
@@ -995,7 +1021,7 @@ void test_engine_order() {
     in_order(api, {"static ds41_status_t ds41_engine_submit_internal(", "std::lock_guard<std::mutex> lk(engine->mu);", "engine->vision_refused_need_mib = 0u;",
                    "engine->vision_refused_need_mib = floor_mib + need_mib;", "submit_images_make_room("});
     // The prefix of a request is on the list from the ask to the last submit.
-    const char* put = "engine->vision_waiting_prefixes.put(params->request_id, prefix_slot, !images_fit_from(0),";
+    const char* put = "wait_with_prefix();";
     // Images are asked for after the checks of the rows, so that nothing is encoded for a request that is refused then.
     in_order(api, {"const auto admitted = [&]() -> ds41_status_t {", "if (have_data) return DS41_OK;", put, "return DS41_ERR_IMAGE_DATA;", "return admitted();",
                    "outstanding vision slabs", "total_staging_bytes += missing_vis_bytes(start);", "engine->vision_refused_need_mib = floor_mib + need_mib;", put,

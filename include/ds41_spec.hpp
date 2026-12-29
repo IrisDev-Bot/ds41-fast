@@ -3051,6 +3051,12 @@ public:
         }
     }
 
+    // A request that waits for its images will start from this state. With DS41_PREFIX_BRANCHES it counts as used from now on, so
+    // that nobody who needs a slot takes it for a side question. Without the switch nothing changes.
+    void expect_use(int32_t slot_id) noexcept {
+        if (branches_) touch(slot_id);
+    }
+
     void set_split_key(int32_t slot_id, uint64_t key) noexcept {
         auto it = parked_.find(slot_id);
         if (it != parked_.end()) it->second.split_key = key;
