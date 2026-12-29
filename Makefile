@@ -1395,246 +1395,258 @@ test-host: $(BUILD)/test_c1_ttft_nonmoe_host $(BUILD)/test_prefill_xray_host
 test-host: $(BUILD)/test_c1_decode_host $(BUILD)/test_prefill_overlap_host
 test-host: $(BUILD)/test_dsbody_host $(BUILD)/test_packed_only_kv_host $(BUILD)/test_b2_adapter_host $(BUILD)/test_dual_mb_w2_host $(BUILD)/test_longctx_shared_idx_host
 test-host: $(BUILD)/test_prefix_resume_host $(BUILD)/test_prefix_cancel_park_host $(BUILD)/test_reuse_cost_host $(BUILD)/test_prefix_split_host $(BUILD)/test_prefix_share_host $(BUILD)/test_prefix_branches_host $(BUILD)/test_prefix_inflight_host $(BUILD)/test_prefix_gate_host $(BUILD)/test_prefix_micro_cont_host $(BUILD)/test_l20_ckpt_host $(BUILD)/test_pre_think_ckpt_host $(BUILD)/test_prefill_thresholds_host $(BUILD)/test_prefix_image_host
+TEST_JOBS ?= 1
+# Background-thread timer/scheduling tests from TP1_HOST_BINS / TP2_HOST_BINS
+# run in SERIAL_HOST_TESTS after the parallel pool to avoid 4-core starvation.
+SERIAL_TP_NAMES := test_tp2_w2_nvme_engram_host test_tp2_lookahead_host test_tp2_nvme_proxy_host test_tp2_nvme_uring_host test_tp2_prefill_stream_host test_dspark_expert_store_host test_tp1_rotate_proxy_host
+HOST_TESTS = $(filter-out $(addprefix $(BUILD)/,$(SERIAL_TP_NAMES)),$(TP1_HOST_BINS) $(TP2_HOST_BINS))
+HOST_TESTS += ./$(BUILD)/test_shortlist_cdfp16_host
+HOST_TESTS += ./$(BUILD)/test_conc_unify_host
+HOST_TESTS += 'python3 -B tests/test_doc_links_host.py'
+HOST_TESTS += 'python3 -B tests/test_early_reads_host.py'
+HOST_TESTS += 'python3 -B tests/test_protocol_rev_host.py'
+HOST_TESTS += 'python3 -B tests/test_vision_engram_order_host.py'
+HOST_TESTS += 'sh tests/no_dev_switches.sh'
+HOST_TESTS += 'bash tests/test_drive_memlock.sh'
+HOST_TESTS += ./$(BUILD)/test_tp_layout_host
+HOST_TESTS += ./$(BUILD)/test_tp3_moe_2wave_host
+HOST_TESTS += ./$(BUILD)/test_tp3_vision_roce_host
+HOST_TESTS += ./$(BUILD)/test_ring_wire_trace_host
+HOST_TESTS += ./$(BUILD)/test_ring4_paired_rs_host
+HOST_TESTS += ./$(BUILD)/test_moe_w2_geom_host
+HOST_TESTS += ./$(BUILD)/test_tp3_routing_host
+HOST_TESTS += 'python3 -B tests/test_tp3_offsets_host.py'
+HOST_TESTS += ./$(BUILD)/test_tp3_shard_oracle_host
+HOST_TESTS += ./$(BUILD)/test_tp3_split_prefill_host
+HOST_TESTS += ./$(BUILD)/test_tp3_rank2_host
+HOST_TESTS += ./$(BUILD)/test_tp3_cyclic3_ced_host
+HOST_TESTS += 'python3 -B tests/test_tp3_oracle_packs_host.py $(BUILD)/test_tp3_shard_oracle_host'
+HOST_TESTS += ./$(BUILD)/test_dspark_k7_protect_host
+HOST_TESTS += ./$(BUILD)/test_core
+HOST_TESTS += ./$(BUILD)/test_pack
+HOST_TESTS += ./$(BUILD)/test_engram_read_rings_host
+HOST_TESTS += ./$(BUILD)/test_engram_stall_host
+HOST_TESTS += ./$(BUILD)/test_engram_draft_lanes_host
+HOST_TESTS += ./$(BUILD)/test_engram_hot_cache
+HOST_TESTS += ./$(BUILD)/test_glp_and_embed_host
+HOST_TESTS += ./$(BUILD)/test_dual_glp_host
+HOST_TESTS += ./$(BUILD)/test_startup_agree_host
+HOST_TESTS += ./$(BUILD)/test_spec_oracle_host
+HOST_TESTS += ./$(BUILD)/test_roce_bf16ag_exact
+HOST_TESTS += ./$(BUILD)/test_spec_and_park
+HOST_TESTS += ./$(BUILD)/test_ring4_ag_host
+HOST_TESTS += ./$(BUILD)/test_direct_graph_host
+HOST_TESTS += ./$(BUILD)/test_sp_prefill_exact_host
+HOST_TESTS += ./$(BUILD)/test_block_verify_exact
+HOST_TESTS += ./$(BUILD)/test_superbatch_host
+HOST_TESTS += ./$(BUILD)/test_batch_prefill_host
+HOST_TESTS += ./$(BUILD)/test_prefill_sam_host
+HOST_TESTS += ./$(BUILD)/test_prefix_resume_host
+HOST_TESTS += 'sh tests/test_prefix_resume_build.sh'
+HOST_TESTS += ./$(BUILD)/test_prefix_cancel_park_host
+HOST_TESTS += ./$(BUILD)/test_reuse_cost_host
+HOST_TESTS += ./$(BUILD)/test_prefix_split_host
+HOST_TESTS += ./$(BUILD)/test_prefix_share_host
+HOST_TESTS += ./$(BUILD)/test_prefix_branches_host
+HOST_TESTS += ./$(BUILD)/test_prefix_inflight_host
+HOST_TESTS += ./$(BUILD)/test_prefix_gate_host
+HOST_TESTS += ./$(BUILD)/test_prefix_micro_cont_host
+HOST_TESTS += ./$(BUILD)/test_l20_ckpt_host
+HOST_TESTS += ./$(BUILD)/test_pre_think_ckpt_host
+HOST_TESTS += ./$(BUILD)/test_prefill_slice_host
+HOST_TESTS += ./$(BUILD)/test_phase_stats_host
+HOST_TESTS += ./$(BUILD)/test_prefill_srtf_host
+HOST_TESTS += ./$(BUILD)/test_staggered_c4_host
+HOST_TESTS += ./$(BUILD)/test_engram_queue_lookahead_host
+HOST_TESTS += ./$(BUILD)/test_prefill_thresholds_host
+HOST_TESTS += ./$(BUILD)/test_prefix_image_host
+HOST_TESTS += ./$(BUILD)/test_spec_fork_exact
+HOST_TESTS += ./$(BUILD)/test_sha256_host
+HOST_TESTS += ./$(BUILD)/test_kv_nvme_l2_host
+HOST_TESTS += ./$(BUILD)/test_nvme_kv_host
+HOST_TESTS += ./$(BUILD)/test_kv_vmm_host
+HOST_TESTS += ./$(BUILD)/test_json_grammar_spec_host
+HOST_TESTS += ./$(BUILD)/test_spec_memory_host
+HOST_TESTS += ./$(BUILD)/test_z2b_mxfp8_host
+HOST_TESTS += ./$(BUILD)/test_prefill_pingpong_host
+HOST_TESTS += ./$(BUILD)/test_fp4_e2m1_midpoints_host
+HOST_TESTS += ./$(BUILD)/test_c1_dinkelbach_host
+HOST_TESTS += ./$(BUILD)/test_c1_tree_cost_v2_host
+HOST_TESTS += ./$(BUILD)/test_prompt_lookup_host
+HOST_TESTS += ./$(BUILD)/test_edit_copy_host
+HOST_TESTS += ./$(BUILD)/test_copy_step_host
+HOST_TESTS += ./$(BUILD)/test_draft_end_host
+HOST_TESTS += ./$(BUILD)/test_spec_trace_host
+HOST_TESTS += ./$(BUILD)/test_c1_adaptive_depth_host
+HOST_TESTS += ./$(BUILD)/test_stochastic_sam_host
+HOST_TESTS += ./$(BUILD)/test_cdfp16_rs_host
+HOST_TESTS += ./$(BUILD)/test_tage_ras_host
+HOST_TESTS += ./$(BUILD)/test_hfd_fastweights_host
+HOST_TESTS += ./$(BUILD)/test_cqsp64_enc_host
+HOST_TESTS += ./$(BUILD)/test_cdfp16_roce_wire_host
+HOST_TESTS += ./$(BUILD)/test_ot_fork_and_smdp_host
+HOST_TESTS += ./$(BUILD)/test_pb_cert_bv_host
+HOST_TESTS += ./$(BUILD)/test_lossless_invariants_host
+HOST_TESTS += ./$(BUILD)/test_wormhole_roce_host
+HOST_TESTS += ./$(BUILD)/test_cyclic4_ced_host
+HOST_TESTS += ./$(BUILD)/test_causal_refiner_host
+HOST_TESTS += ./$(BUILD)/test_straggler_sync_host
+HOST_TESTS += ./$(BUILD)/test_profiled_budget_host
+HOST_TESTS += ./$(BUILD)/test_w2_direct_mr_host
+HOST_TESTS += ./$(BUILD)/test_wave1_clairvoyant_host
+HOST_TESTS += ./$(BUILD)/test_lpt_moe_host
+HOST_TESTS += ./$(BUILD)/test_csa2_indexer_host
+HOST_TESTS += ./$(BUILD)/test_asym_bayes_host
+HOST_TESTS += ./$(BUILD)/test_tma_policy_host
+HOST_TESTS += ./$(BUILD)/test_direct_mr_cdfp16_host
+HOST_TESTS += ./$(BUILD)/test_decode_latency_host
+HOST_TESTS += ./$(BUILD)/test_f2_tree_host
+HOST_TESTS += ./$(BUILD)/test_ced_tail_layers_host
+HOST_TESTS += ./$(BUILD)/test_multiuser_host
+HOST_TESTS += ./$(BUILD)/test_attn_swa_host
+HOST_TESTS += ./$(BUILD)/test_binv_roush_host
+HOST_TESTS += ./$(BUILD)/test_mhc_host
+HOST_TESTS += ./$(BUILD)/test_mhc_side_stream_host
+HOST_TESTS += ./$(BUILD)/test_mhc_sharded_host
+HOST_TESTS += ./$(BUILD)/test_oddm_host
+HOST_TESTS += ./$(BUILD)/test_cert_head_host
+HOST_TESTS += ./$(BUILD)/test_dspark_body_host
+HOST_TESTS += ./$(BUILD)/test_direct_mr_lpt_host
+HOST_TESTS += ./$(BUILD)/test_ced_engram_hybrid_host
+HOST_TESTS += ./$(BUILD)/test_sparse_ot_fork_host
+HOST_TESTS += ./$(BUILD)/test_graph_snap_host
+HOST_TESTS += ./$(BUILD)/test_pbcert_reqstate_host
+HOST_TESTS += ./$(BUILD)/test_propcal_qmix_host
+HOST_TESTS += ./$(BUILD)/test_moe_tma_policy_host
+HOST_TESTS += ./$(BUILD)/test_cqsp64_policy_host
+HOST_TESTS += ./$(BUILD)/test_res16_adapter_host
+HOST_TESTS += ./$(BUILD)/test_ced_engram_host
+HOST_TESTS += ./$(BUILD)/test_c16_cliff_host
+HOST_TESTS += ./$(BUILD)/test_dspark_diet_host
+HOST_TESTS += ./$(BUILD)/test_dspark_m3_pdl_host
+HOST_TESTS += ./$(BUILD)/test_mode4_w2_agb_host
+HOST_TESTS += ./$(BUILD)/test_prefill_mhc_host
+HOST_TESTS += ./$(BUILD)/test_prefill_dense_persist_host
+HOST_TESTS += ./$(BUILD)/test_l2pf_router_host
+HOST_TESTS += ./$(BUILD)/test_pf4k_odd_host
+HOST_TESTS += ./$(BUILD)/test_tree_trc2_r16b_host
+HOST_TESTS += ./$(BUILD)/test_toprace_wpr2_host
+HOST_TESTS += ./$(BUILD)/test_w2_prefill_host
+HOST_TESTS += ./$(BUILD)/test_ced_tail_host
+HOST_TESTS += ./$(BUILD)/test_prefill_opt_host
+HOST_TESTS += ./$(BUILD)/test_oco_sam_hfd_host
+HOST_TESTS += ./$(BUILD)/test_w1w3_engram_host
+HOST_TESTS += ./$(BUILD)/test_engram_sp_dedup_host
+HOST_TESTS += ./$(BUILD)/test_trc2_microcal_host
+HOST_TESTS += ./$(BUILD)/test_moe_tetris_host
+HOST_TESTS += ./$(BUILD)/test_decode_z2b_moe_host
+HOST_TESTS += ./$(BUILD)/test_predraft_ctrl_host
+HOST_TESTS += ./$(BUILD)/test_dspark_adapt_blk_host
+HOST_TESTS += ./$(BUILD)/test_ytree_cont_host
+HOST_TESTS += ./$(BUILD)/test_corpus_suffix_host
+HOST_TESTS += ./$(BUILD)/test_longctx_renewal_tree_host
+HOST_TESTS += ./$(BUILD)/test_joint_survival_host
+HOST_TESTS += ./$(BUILD)/test_split_overlap_qgrp_host
+HOST_TESTS += ./$(BUILD)/test_pdl_moe_redasync_host
+HOST_TESTS += ./$(BUILD)/test_rescue_zerounpack_host
+HOST_TESTS += ./$(BUILD)/test_prefill_work_split_host
+HOST_TESTS += ./$(BUILD)/test_c4c16_draft_graph_host
+HOST_TESTS += ./$(BUILD)/test_csa2_groups_host
+HOST_TESTS += ./$(BUILD)/test_dsbody_host
+HOST_TESTS += ./$(BUILD)/test_packed_only_kv_host
+HOST_TESTS += ./$(BUILD)/test_b2_adapter_host
+HOST_TESTS += ./$(BUILD)/test_b2_spec_cal_host
+HOST_TESTS += ./$(BUILD)/test_dual_mb_w2_host
+HOST_TESTS += ./$(BUILD)/test_longctx_shared_idx_host
+HOST_TESTS += ./$(BUILD)/test_longctx_radix_host
+HOST_TESTS += ./$(BUILD)/test_c1_decode_host
+HOST_TESTS += ./$(BUILD)/test_prefill_overlap_host
+HOST_TESTS += ./$(BUILD)/test_c1_ttft_nonmoe_host
+HOST_TESTS += ./$(BUILD)/test_c1_ttft_host
+HOST_TESTS += ./$(BUILD)/test_prefill_xray_host
+HOST_TESTS += ./$(BUILD)/test_prefill_17k_host
+HOST_TESTS += ./$(BUILD)/test_dense_dspark_host
+HOST_TESTS += ./$(BUILD)/test_decode_ar_wo_host
+HOST_TESTS += ./$(BUILD)/test_prewarm_select_host
+HOST_TESTS += 'python3 -B pack/export_engram_hash_1214.py --self-test --host-test ./$(BUILD)/test_engram_exact_host'
+HOST_TESTS += ./$(BUILD)/test_pbc_expert_tree_host
+HOST_TESTS += ./$(BUILD)/test_iso_c64_host
+HOST_TESTS += ./$(BUILD)/test_resw2_host
+HOST_TESTS += ./$(BUILD)/test_prefill_18k_host
+HOST_TESTS += ./$(BUILD)/test_prefill_launchers_host
+HOST_TESTS += ./$(BUILD)/test_paired_32k_w1w3_host
+HOST_TESTS += ./$(BUILD)/test_engram_p32k_double_buf_host
+HOST_TESTS += ./$(BUILD)/test_ced_w2_host
+HOST_TESTS += 'DS41_P41B_DENSE=0 ./$(BUILD)/test_dense_gemv_host'
+HOST_TESTS += 'DS41_P41B_DENSE=1 ./$(BUILD)/test_dense_gemv_host'
+HOST_TESTS += 'DS41_P41B_DENSE=2 ./$(BUILD)/test_dense_gemv_host'
+HOST_TESTS += ./$(BUILD)/test_dspark_lmhead_host
+HOST_TESTS += ./$(BUILD)/test_lmhead_g16_host
+HOST_TESTS += ./$(BUILD)/test_dspark_head_g16_host
+HOST_TESTS += ./$(BUILD)/test_draft_vocab_host
+HOST_TESTS += ./$(BUILD)/test_token_filter_host
+HOST_TESTS += ./$(BUILD)/test_token_list_host
+HOST_TESTS += ./$(BUILD)/test_checked_tokens_host
+HOST_TESTS += ./$(BUILD)/test_attn_router_host
+HOST_TESTS += ./$(BUILD)/test_ring_wait_host
+HOST_TESTS += ./$(BUILD)/test_l2pf_windows_host
+HOST_TESTS += ./$(BUILD)/test_page_kinds_host
+HOST_TESTS += ./$(BUILD)/test_pack_ahead_host
+HOST_TESTS += ./$(BUILD)/test_page_sort_host
+HOST_TESTS += ./$(BUILD)/test_m32_fast_host
+HOST_TESTS += ./$(BUILD)/test_m192_fast_host
+HOST_TESTS += ./$(BUILD)/test_decode_evict_first_host
+HOST_TESTS += ./$(BUILD)/test_force_prefill_fast_host
+HOST_TESTS += ./$(BUILD)/test_early_publish_host
+HOST_TESTS += ./$(BUILD)/test_down_line_host
+HOST_TESTS += ./$(BUILD)/test_small_switches_host
+HOST_TESTS += ./$(BUILD)/test_first_token_host
+HOST_TESTS += ./$(BUILD)/test_early_work_host
+HOST_TESTS += ./$(BUILD)/test_tree_budget_120_host
+HOST_TESTS += ./$(BUILD)/test_moe_cut_host
+HOST_TESTS += ./$(BUILD)/test_gpu_pipeline_host
+HOST_TESTS += ./$(BUILD)/test_numeric_guard_host
+HOST_TESTS += ./$(BUILD)/test_f4_ytree_host
+HOST_TESTS += ./$(BUILD)/test_vision_host
+HOST_TESTS += ./$(BUILD)/test_vision_tp_host
+HOST_TESTS += ./$(BUILD)/test_vision_vit_mma_host
+HOST_TESTS += ./$(BUILD)/test_vision_async_host
+HOST_TESTS += ./$(BUILD)/test_vision_roce_bcast_host
+HOST_TESTS += ./$(BUILD)/test_sync_a4_a6_a7_a8_host
+HOST_TESTS += ./$(BUILD)/test_default_flags_parity_host
+HOST_TESTS += ./$(BUILD)/test_w4_wpr_dualconf_host
+HOST_TESTS += ./$(BUILD)/test_c2t_calibrator_host
+HOST_TESTS += ./$(BUILD)/test_c1_opt_tree_host
+HOST_TESTS += ./$(BUILD)/test_shipped_defaults_host
+HOST_TESTS += ./$(BUILD)/test_w4_swa_boundary_host
+HOST_TESTS += ./$(BUILD)/test_wfet_gumbel_host
+HOST_TESTS += ./$(BUILD)/test_sparknet_config_host
+HOST_TESTS += ./$(BUILD)/test_ring4_hardening_host
+HOST_TESTS += ./$(BUILD)/test_ring_fault_latch_host
+HOST_TESTS += ./$(BUILD)/test_scratch_arena_host
+HOST_TESTS += ./$(BUILD)/test_multislot_sync_a1_a3_host
+HOST_TESTS += 'python3 -B scripts/rebalance_engram_shards.py --self-test'
+HOST_TESTS += 'for s in scripts/cluster*.sh; do bash -n "$$s" || exit 1; done'
+HOST_TESTS += 'python3 -B scripts/test_cluster_4x.py'
+HOST_TESTS += 'python3 -B scripts/test_fleet_doctor.py'
+HOST_TESTS += 'python3 -B scripts/test_run_tests_parallel.py'
+
+# Multi-thread real-time scheduling/timer tests and shell wrappers sharing a
+# test binary run serially after the parallel pool to avoid CPU contention.
+SERIAL_HOST_TESTS = $(filter $(addprefix $(BUILD)/,$(SERIAL_TP_NAMES)),$(TP1_HOST_BINS) $(TP2_HOST_BINS))
+SERIAL_HOST_TESTS += ./$(BUILD)/test_gpu_direct_ring_host
+SERIAL_HOST_TESTS += ./$(BUILD)/test_parallel_rsag_host
+SERIAL_HOST_TESTS += ./$(BUILD)/test_ring3_host
+SERIAL_HOST_TESTS += ./$(BUILD)/test_ring4_opt_host
+SERIAL_HOST_TESTS += ./$(BUILD)/test_engram_uring_host
+SERIAL_HOST_TESTS += ./$(BUILD)/test_prefill_ctrl_host
+SERIAL_HOST_TESTS += ./$(BUILD)/test_startup_sockets_host
+SERIAL_HOST_TESTS += ./$(BUILD)/test_flashoverlap_w2_decoupled_host
+SERIAL_HOST_TESTS += './tests/test_nvme_kv_ctl.sh $(BUILD)/test_nvme_kv_host'
+
 test-host: $(BUILD)/test_core $(BUILD)/test_superbatch_host $(BUILD)/test_dspark_adapt_blk_host $(BUILD)/test_pack $(BUILD)/test_engram_uring_host $(BUILD)/test_engram_read_rings_host $(BUILD)/test_engram_hot_cache $(BUILD)/test_glp_and_embed_host $(BUILD)/test_startup_agree_host $(BUILD)/test_spec_oracle_host $(BUILD)/test_roce_bf16ag_exact $(BUILD)/test_spec_and_park $(BUILD)/test_gpu_direct_ring_host $(BUILD)/test_direct_graph_host $(BUILD)/test_sp_prefill_exact_host $(BUILD)/test_block_verify_exact $(BUILD)/test_batch_prefill_host $(BUILD)/test_prefill_sam_host $(BUILD)/test_spec_fork_exact $(BUILD)/test_kv_nvme_l2_host $(BUILD)/test_spec_memory_host $(BUILD)/test_z2b_mxfp8_host $(BUILD)/test_prefill_pingpong_host $(BUILD)/test_fp4_e2m1_midpoints_host $(BUILD)/test_c1_dinkelbach_host $(BUILD)/test_stochastic_sam_host $(BUILD)/test_cdfp16_rs_host $(BUILD)/test_tage_ras_host $(BUILD)/test_hfd_fastweights_host $(BUILD)/test_cqsp64_enc_host $(BUILD)/test_cdfp16_roce_wire_host $(BUILD)/test_ot_fork_and_smdp_host $(BUILD)/test_pb_cert_bv_host $(BUILD)/test_lossless_invariants_host $(BUILD)/test_wormhole_roce_host $(BUILD)/test_cyclic4_ced_host $(BUILD)/test_causal_refiner_host $(BUILD)/test_straggler_sync_host $(BUILD)/test_profiled_budget_host $(BUILD)/test_w2_direct_mr_host $(BUILD)/test_wave1_clairvoyant_host $(BUILD)/test_lpt_moe_host $(BUILD)/test_csa2_indexer_host $(BUILD)/test_asym_bayes_host $(BUILD)/test_tma_policy_host $(BUILD)/test_direct_mr_cdfp16_host $(BUILD)/test_decode_latency_host $(BUILD)/test_f2_tree_host $(BUILD)/test_ced_tail_layers_host $(BUILD)/test_multiuser_host $(BUILD)/test_attn_swa_host $(BUILD)/test_binv_roush_host $(BUILD)/test_mhc_host $(BUILD)/test_mhc_side_stream_host $(BUILD)/test_mhc_sharded_host $(BUILD)/test_oddm_host $(BUILD)/test_cert_head_host $(BUILD)/test_dspark_body_host $(BUILD)/test_direct_mr_lpt_host $(BUILD)/test_ced_engram_hybrid_host $(BUILD)/test_sparse_ot_fork_host $(BUILD)/test_graph_snap_host $(BUILD)/test_pbcert_reqstate_host $(BUILD)/test_propcal_qmix_host $(BUILD)/test_moe_tma_policy_host $(BUILD)/test_cqsp64_policy_host $(BUILD)/test_res16_adapter_host $(BUILD)/test_ced_engram_host $(BUILD)/test_c16_cliff_host $(BUILD)/test_dspark_diet_host $(BUILD)/test_mode4_w2_agb_host $(BUILD)/test_prefill_mhc_host $(BUILD)/test_l2pf_router_host $(BUILD)/test_pf4k_odd_host $(BUILD)/test_tree_trc2_r16b_host $(BUILD)/test_toprace_wpr2_host $(BUILD)/test_w2_prefill_host $(BUILD)/test_ced_tail_host $(BUILD)/test_prefill_opt_host $(BUILD)/test_w1w3_engram_host $(BUILD)/test_oco_sam_hfd_host $(BUILD)/test_trc2_microcal_host $(BUILD)/test_moe_tetris_host $(BUILD)/test_decode_z2b_moe_host $(BUILD)/test_predraft_ctrl_host $(BUILD)/test_ytree_cont_host $(BUILD)/test_corpus_suffix_host $(BUILD)/test_longctx_renewal_tree_host $(BUILD)/test_parallel_rsag_host $(BUILD)/test_joint_survival_host $(BUILD)/test_split_overlap_qgrp_host $(BUILD)/test_pdl_moe_redasync_host $(BUILD)/test_rescue_zerounpack_host $(BUILD)/test_prefill_work_split_host $(BUILD)/test_c4c16_draft_graph_host $(BUILD)/libds41_mock.$(SHLIB_EXT)
-	./$(BUILD)/test_shortlist_cdfp16_host
-	./$(BUILD)/test_conc_unify_host
-	python3 -B tests/test_doc_links_host.py
-	python3 -B tests/test_early_reads_host.py
-	python3 -B tests/test_protocol_rev_host.py
-	python3 -B tests/test_vision_engram_order_host.py
-	sh tests/no_dev_switches.sh
-	bash tests/test_drive_memlock.sh
-	./$(BUILD)/test_tp_layout_host
-	@for bin in $(TP1_HOST_BINS) $(TP2_HOST_BINS); do echo "==> $$bin"; "$$bin" || exit 1; done
-	./$(BUILD)/test_ring3_host
-	./$(BUILD)/test_tp3_moe_2wave_host
-	./$(BUILD)/test_tp3_vision_roce_host
-	./$(BUILD)/test_ring_wire_trace_host
-	./$(BUILD)/test_ring4_paired_rs_host
-	./$(BUILD)/test_ring4_opt_host
-	./$(BUILD)/test_moe_w2_geom_host
-	./$(BUILD)/test_tp3_routing_host
-	python3 -B tests/test_tp3_offsets_host.py
-	./$(BUILD)/test_tp3_shard_oracle_host
-	./$(BUILD)/test_tp3_split_prefill_host
-	./$(BUILD)/test_tp3_rank2_host
-	./$(BUILD)/test_tp3_cyclic3_ced_host
-	python3 -B tests/test_tp3_oracle_packs_host.py $(BUILD)/test_tp3_shard_oracle_host
-	./$(BUILD)/test_dspark_k7_protect_host
-	./$(BUILD)/test_core
-	./$(BUILD)/test_pack
-	./$(BUILD)/test_engram_uring_host
-	./$(BUILD)/test_engram_read_rings_host
-	./$(BUILD)/test_engram_stall_host
-	./$(BUILD)/test_engram_draft_lanes_host
-	./$(BUILD)/test_engram_hot_cache
-	./$(BUILD)/test_glp_and_embed_host
-	./$(BUILD)/test_dual_glp_host
-	./$(BUILD)/test_startup_agree_host
-	./$(BUILD)/test_spec_oracle_host
-	./$(BUILD)/test_roce_bf16ag_exact
-	./$(BUILD)/test_spec_and_park
-	./$(BUILD)/test_gpu_direct_ring_host
-	./$(BUILD)/test_ring4_ag_host
-	./$(BUILD)/test_direct_graph_host
-	./$(BUILD)/test_sp_prefill_exact_host
-	./$(BUILD)/test_block_verify_exact
-	./$(BUILD)/test_superbatch_host
-	./$(BUILD)/test_batch_prefill_host
-	./$(BUILD)/test_prefill_sam_host
-	./$(BUILD)/test_prefix_resume_host
-	sh tests/test_prefix_resume_build.sh
-	./$(BUILD)/test_prefix_cancel_park_host
-	./$(BUILD)/test_reuse_cost_host
-	./$(BUILD)/test_prefix_split_host
-	./$(BUILD)/test_prefix_share_host
-	./$(BUILD)/test_prefix_branches_host
-	./$(BUILD)/test_prefix_inflight_host
-	./$(BUILD)/test_prefix_gate_host
-	./$(BUILD)/test_prefix_micro_cont_host
-	./$(BUILD)/test_l20_ckpt_host
-	./$(BUILD)/test_pre_think_ckpt_host
-	./$(BUILD)/test_prefill_slice_host
-	./$(BUILD)/test_phase_stats_host
-	./$(BUILD)/test_prefill_srtf_host
-	./$(BUILD)/test_staggered_c4_host
-	./$(BUILD)/test_engram_queue_lookahead_host
-	./$(BUILD)/test_prefill_thresholds_host
-	./$(BUILD)/test_prefix_image_host
-	./$(BUILD)/test_spec_fork_exact
-	./$(BUILD)/test_sha256_host
-	./$(BUILD)/test_kv_nvme_l2_host
-	./$(BUILD)/test_nvme_kv_host
-	./$(BUILD)/test_kv_vmm_host
-	./$(BUILD)/test_json_grammar_spec_host
-	./tests/test_nvme_kv_ctl.sh $(BUILD)/test_nvme_kv_host
-	./$(BUILD)/test_spec_memory_host
-	./$(BUILD)/test_z2b_mxfp8_host
-	./$(BUILD)/test_prefill_pingpong_host
-	./$(BUILD)/test_fp4_e2m1_midpoints_host
-	./$(BUILD)/test_c1_dinkelbach_host
-	./$(BUILD)/test_c1_tree_cost_v2_host
-	./$(BUILD)/test_prompt_lookup_host
-	./$(BUILD)/test_edit_copy_host
-	./$(BUILD)/test_copy_step_host
-	./$(BUILD)/test_draft_end_host
-	./$(BUILD)/test_spec_trace_host
-	./$(BUILD)/test_c1_adaptive_depth_host
-	./$(BUILD)/test_stochastic_sam_host
-	./$(BUILD)/test_cdfp16_rs_host
-	./$(BUILD)/test_tage_ras_host
-	./$(BUILD)/test_hfd_fastweights_host
-	./$(BUILD)/test_cqsp64_enc_host
-	./$(BUILD)/test_cdfp16_roce_wire_host
-	./$(BUILD)/test_ot_fork_and_smdp_host
-	./$(BUILD)/test_pb_cert_bv_host
-	./$(BUILD)/test_lossless_invariants_host
-	./$(BUILD)/test_wormhole_roce_host
-	./$(BUILD)/test_cyclic4_ced_host
-	./$(BUILD)/test_causal_refiner_host
-	./$(BUILD)/test_straggler_sync_host
-	./$(BUILD)/test_profiled_budget_host
-	./$(BUILD)/test_w2_direct_mr_host
-	./$(BUILD)/test_wave1_clairvoyant_host
-	./$(BUILD)/test_lpt_moe_host
-	./$(BUILD)/test_csa2_indexer_host
-	./$(BUILD)/test_asym_bayes_host
-	./$(BUILD)/test_tma_policy_host
-	./$(BUILD)/test_direct_mr_cdfp16_host
-	./$(BUILD)/test_decode_latency_host
-	./$(BUILD)/test_f2_tree_host
-	./$(BUILD)/test_ced_tail_layers_host
-	./$(BUILD)/test_multiuser_host
-	./$(BUILD)/test_attn_swa_host
-	./$(BUILD)/test_binv_roush_host
-	./$(BUILD)/test_mhc_host
-	./$(BUILD)/test_mhc_side_stream_host
-	./$(BUILD)/test_mhc_sharded_host
-	./$(BUILD)/test_oddm_host
-	./$(BUILD)/test_cert_head_host
-	./$(BUILD)/test_dspark_body_host
-	./$(BUILD)/test_direct_mr_lpt_host
-	./$(BUILD)/test_ced_engram_hybrid_host
-	./$(BUILD)/test_sparse_ot_fork_host
-	./$(BUILD)/test_graph_snap_host
-	./$(BUILD)/test_pbcert_reqstate_host
-	./$(BUILD)/test_propcal_qmix_host
-	./$(BUILD)/test_moe_tma_policy_host
-	./$(BUILD)/test_cqsp64_policy_host
-	./$(BUILD)/test_res16_adapter_host
-	./$(BUILD)/test_ced_engram_host
-	./$(BUILD)/test_c16_cliff_host
-	./$(BUILD)/test_dspark_diet_host
-	./$(BUILD)/test_dspark_m3_pdl_host
-	./$(BUILD)/test_mode4_w2_agb_host
-	./$(BUILD)/test_prefill_mhc_host
-	./$(BUILD)/test_prefill_dense_persist_host
-	./$(BUILD)/test_l2pf_router_host
-	./$(BUILD)/test_pf4k_odd_host
-	./$(BUILD)/test_tree_trc2_r16b_host
-	./$(BUILD)/test_toprace_wpr2_host
-	./$(BUILD)/test_w2_prefill_host
-	./$(BUILD)/test_flashoverlap_w2_decoupled_host
-	./$(BUILD)/test_ced_tail_host
-	./$(BUILD)/test_prefill_opt_host
-	./$(BUILD)/test_oco_sam_hfd_host
-	./$(BUILD)/test_w1w3_engram_host
-	./$(BUILD)/test_engram_sp_dedup_host
-	./$(BUILD)/test_trc2_microcal_host
-	./$(BUILD)/test_moe_tetris_host
-	./$(BUILD)/test_decode_z2b_moe_host
-	./$(BUILD)/test_predraft_ctrl_host
-	./$(BUILD)/test_dspark_adapt_blk_host
-	./$(BUILD)/test_ytree_cont_host
-	./$(BUILD)/test_corpus_suffix_host
-	./$(BUILD)/test_longctx_renewal_tree_host
-	./$(BUILD)/test_parallel_rsag_host
-	./$(BUILD)/test_joint_survival_host
-	./$(BUILD)/test_split_overlap_qgrp_host
-	./$(BUILD)/test_pdl_moe_redasync_host
-	./$(BUILD)/test_rescue_zerounpack_host
-	./$(BUILD)/test_prefill_work_split_host
-	./$(BUILD)/test_c4c16_draft_graph_host
-	./$(BUILD)/test_csa2_groups_host
-	./$(BUILD)/test_dsbody_host
-	./$(BUILD)/test_packed_only_kv_host
-	./$(BUILD)/test_b2_adapter_host
-	./$(BUILD)/test_b2_spec_cal_host
-	./$(BUILD)/test_dual_mb_w2_host
-	./$(BUILD)/test_longctx_shared_idx_host
-	./$(BUILD)/test_longctx_radix_host
-	./$(BUILD)/test_c1_decode_host
-	./$(BUILD)/test_prefill_overlap_host
-	./$(BUILD)/test_c1_ttft_nonmoe_host
-	./$(BUILD)/test_c1_ttft_host
-	./$(BUILD)/test_prefill_xray_host
-	./$(BUILD)/test_prefill_17k_host
-	./$(BUILD)/test_dense_dspark_host
-	./$(BUILD)/test_decode_ar_wo_host
-	./$(BUILD)/test_prewarm_select_host
-	python3 -B pack/export_engram_hash_1214.py --self-test --host-test ./$(BUILD)/test_engram_exact_host
-	./$(BUILD)/test_pbc_expert_tree_host
-	./$(BUILD)/test_iso_c64_host
-	./$(BUILD)/test_resw2_host
-	./$(BUILD)/test_prefill_18k_host
-	./$(BUILD)/test_prefill_launchers_host
-	./$(BUILD)/test_paired_32k_w1w3_host
-	./$(BUILD)/test_engram_p32k_double_buf_host
-	./$(BUILD)/test_ced_w2_host
-	DS41_P41B_DENSE=0 ./$(BUILD)/test_dense_gemv_host
-	DS41_P41B_DENSE=1 ./$(BUILD)/test_dense_gemv_host
-	DS41_P41B_DENSE=2 ./$(BUILD)/test_dense_gemv_host
-	./$(BUILD)/test_dspark_lmhead_host
-	./$(BUILD)/test_lmhead_g16_host
-	./$(BUILD)/test_dspark_head_g16_host
-	./$(BUILD)/test_draft_vocab_host
-	./$(BUILD)/test_token_filter_host
-	./$(BUILD)/test_token_list_host
-	./$(BUILD)/test_checked_tokens_host
-	./$(BUILD)/test_attn_router_host
-	./$(BUILD)/test_ring_wait_host
-	./$(BUILD)/test_l2pf_windows_host
-	./$(BUILD)/test_page_kinds_host
-	./$(BUILD)/test_pack_ahead_host
-	./$(BUILD)/test_page_sort_host
-	./$(BUILD)/test_m32_fast_host
-	./$(BUILD)/test_m192_fast_host
-	./$(BUILD)/test_decode_evict_first_host
-	./$(BUILD)/test_force_prefill_fast_host
-	./$(BUILD)/test_early_publish_host
-	./$(BUILD)/test_down_line_host
-	./$(BUILD)/test_small_switches_host
-	./$(BUILD)/test_first_token_host
-	./$(BUILD)/test_early_work_host
-	./$(BUILD)/test_tree_budget_120_host
-	./$(BUILD)/test_moe_cut_host
-	./$(BUILD)/test_gpu_pipeline_host
-	./$(BUILD)/test_numeric_guard_host
-	./$(BUILD)/test_f4_ytree_host
-	./$(BUILD)/test_vision_host
-	./$(BUILD)/test_vision_tp_host
-	./$(BUILD)/test_vision_vit_mma_host
-	./$(BUILD)/test_vision_async_host
-	./$(BUILD)/test_vision_roce_bcast_host
-	./$(BUILD)/test_sync_a4_a6_a7_a8_host
-	./$(BUILD)/test_default_flags_parity_host
-	./$(BUILD)/test_w4_wpr_dualconf_host
-	./$(BUILD)/test_c2t_calibrator_host
-	./$(BUILD)/test_c1_opt_tree_host
-	./$(BUILD)/test_shipped_defaults_host
-	./$(BUILD)/test_w4_swa_boundary_host
-	./$(BUILD)/test_wfet_gumbel_host
-	./$(BUILD)/test_sparknet_config_host
-	./$(BUILD)/test_ring4_hardening_host
-	./$(BUILD)/test_startup_sockets_host
-	./$(BUILD)/test_prefill_ctrl_host
-	./$(BUILD)/test_ring_fault_latch_host
-	./$(BUILD)/test_scratch_arena_host
-	./$(BUILD)/test_multislot_sync_a1_a3_host
-	python3 -B scripts/rebalance_engram_shards.py --self-test
-	for s in scripts/cluster*.sh; do bash -n "$$s" || exit 1; done
-	python3 -B scripts/test_cluster_4x.py
-	python3 -B scripts/test_fleet_doctor.py
+	@python3 -B scripts/run_tests_parallel.py -j "$(TEST_JOBS)" $(HOST_TESTS)
+	@python3 -B scripts/run_tests_parallel.py -j 1 $(SERIAL_HOST_TESTS)
 
 test-pack: $(BUILD)/test_pack
 	python3 -B pack/test_pack_roundtrip.py
@@ -2095,8 +2107,13 @@ ASAN_BINS := \
 	$(ASAN_BUILD)/test_csa2_groups_host \
 	$(ASAN_BUILD)/test_csa2_indexer_host
 
+SERIAL_ASAN_NAMES := test_gpu_direct_ring_host test_tp2_w2_nvme_engram_host test_tp2_lookahead_host test_ring3_host test_ring4_opt_host test_prefill_ctrl_host test_startup_sockets_host
+PARALLEL_ASAN_BINS = $(filter-out $(addprefix $(ASAN_BUILD)/,$(SERIAL_ASAN_NAMES)),$(ASAN_BINS))
+SERIAL_ASAN_BINS   = $(filter $(addprefix $(ASAN_BUILD)/,$(SERIAL_ASAN_NAMES)),$(ASAN_BINS))
+
 test-asan: $(ASAN_BINS)
-	@for bin in $(ASAN_BINS); do echo "==> $$bin"; "$$bin" || exit 1; done
+	@python3 -B scripts/run_tests_parallel.py -j "$(TEST_JOBS)" $(PARALLEL_ASAN_BINS)
+	@python3 -B scripts/run_tests_parallel.py -j 1 $(SERIAL_ASAN_BINS)
 
 .PHONY: all clean test-host test-pack test-sim test-front test-all test-asan cuda-check cuda-toolchain-check lib-cuda
 
