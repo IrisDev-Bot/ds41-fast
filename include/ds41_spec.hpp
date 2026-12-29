@@ -2881,6 +2881,7 @@ struct ParkedShareLink {
     uint64_t donor_serial = 0ULL;
     int32_t  tokens       = 0;
     bool     whole        = false; // the whole prompt came from the donor: a repeated question
+    uint64_t begun        = 0ULL;  // the last park serial when the request came in (set_begun)
 };
 
 class ParkedSlotPrefixManager {
@@ -3027,6 +3028,14 @@ public:
         }));
     }
 
+    // The newest park serial. A request notes it when it comes in and hands it over once it is parked: it ran at the same time as
+    // every request that parked after that. Only the choice of DS41_PREFIX_BRANCHES reads it.
+    uint64_t last_serial() const noexcept { return serial_clock_; }
+    void set_begun(int32_t slot_id, uint64_t serial) {
+        const auto it = parked_.find(slot_id);
+        if (it != parked_.end()) it->second.share.begun = serial;
+    }
+
     // Park serial of a parked slot (0 if not parked); identifies a donor for ShareLink.
     uint64_t parked_serial(int32_t slot_id) const noexcept {
         auto it = parked_.find(slot_id);
@@ -3108,6 +3117,7 @@ public:
         ps.kv_tokens = tok_sz;
         if (!branches_) share.whole = false;
         ps.share = share;
+        if (ps.share.begun == 0ULL) ps.share.begun = ps.serial - 1u; // as if nothing had run beside it
         if (branches_) {
             ps.resume_end = resume_end;
             ps.arrival = tree_max_ >= 8u && parked_.size() > tree_max_ && share.donor_slot < 0;
@@ -3367,10 +3377,11 @@ public:
     // The parked slot to evict when somebody needs its place (-1 if none, never `exclude_slot_id`), with DS41_PREFIX_BRANCHES in
     // this order:
     // 1. The answer to a repeated question ("try again"), while the state it came from is there. It has read nothing itself, and
-    //    the next turn starts from that state, so it costs nothing.
-    // 2. What costs little to lose: a state that a later turn covers, a short one with others beside it, and a side
-    //    question. That is one that the chat went on without, or one asked right behind a turn that was not itself right behind
-    //    another one. For the first turn of a tree, where helpers may begin, only the second counts, with at most 512 new tokens.
+    //    the next turn starts from that state, so it costs nothing. The same place has a side question that ran beside a turn,
+    //    once the chat has gone on from that turn.
+    // 2. What costs little to lose: a state that a later turn covers, a short one with others beside it, and a side question.
+    //    That is one that the chat went on without, or one of at most 512 new tokens, asked right behind a turn that was not
+    //    itself right behind another one. A longer one there can be the result of a tool: it stays, and so does its turn.
     // 3. A state that its only follow-up holds (that can be a side question, and then the next turn would still need the state),
     //    and the common beginning of several conversations, from which one more may start. "Try again" or an edit of the last
     //    message goes back to such a state. It replays about 5K tokens from the later one, less than another chat would lose.
@@ -3420,15 +3431,27 @@ public:
                 const uint64_t age = lru_clock_ - d.p->lru_tick;
                 if (d.p->arrival && age < 2 * tree_max_ && (!alone || age <= 1)) recent_fork = true;
 
-                // The children come newest first: a leaf behind another child is one that the chat went on without.
-                const bool in_chat = d.donor != n.donor, leaf = n.children == 0u && !n.p->used;
-                const bool passed = in_chat && leaf && d.turn != 0;
-                // A question immediately after a turn, outside a run of consecutive turns.
+                // A chat that has gone on before keeps the link to its older turn, even when that one has left.
+                const bool in_chat = d.p->share.donor_slot >= 0, leaf = n.children == 0u && !n.p->used;
+                // Two requests came from this turn, and the children come newest first. If one began after the other had ended, the
+                // chat went on without the older one. If they ran at the same time (the next turn and a question for a title),
+                // nobody knows which one is the chat. Both stay until a later turn starts from one of them; then the other goes.
+                EvictNode* const m = in_chat && d.children == 2u && d.newer != 0u ? &v[d.newer] : nullptr;
+                const bool together = m != nullptr && m->p->share.begun < n.p->serial, passed = m != nullptr && !together && leaf;
+                if (together) {
+                    const bool m_leaf = m->children == 0u && !m->p->used;
+                    if (leaf != m_leaf) (leaf ? n : *m).turn = 1;
+                    else if (leaf) m->turn = 0;
+                }
+                d.newer = i;
+                // Asked immediately after a turn, outside a run of consecutive turns.
+                const bool at_once = leaf && n.p->serial == d.p->serial + 1 && d.p->share.donor_serial + 1 != d.p->serial;
                 const int32_t own = usable_end(*n.p) - end, after = usable_end(*n.p) - d.p->kv_tokens;
                 const bool short_turn = (own > 0 && own <= 512) || (after > 0 && after <= 512);
-                const bool side = tree_max_ > 4u && leaf && (in_chat || short_turn) &&
-                                  n.p->serial == d.p->serial + 1 && d.p->share.donor_serial + 1 != d.p->serial;
-                if (side || passed || (!alone && usable_end(*n.p) - from <= kCheapTokens)) n.turn = 2;
+                // Nobody knows yet if a long one is a side question or the result of a tool, so it keeps itself and its turn.
+                if (at_once && !short_turn && alone && in_chat) continue;
+                const bool side = tree_max_ > 4u && at_once && short_turn;
+                if (!together && (side || passed || (!alone && usable_end(*n.p) - from <= kCheapTokens))) n.turn = 2;
             }
             if (d.turn != 2 && end - from <= 128) {
                 const bool last_step = alone && n.children == 0u;
@@ -3460,7 +3483,7 @@ public:
         const bool up_live = branches_ && link_live(up);
         for (auto& kv : parked_) {
             ShareLink& l = kv.second.share;
-            if (up_live && l.donor_slot == slot_id && link_live(l)) l = {up.donor_slot, up.donor_serial, std::min(l.tokens, up.tokens)};
+            if (up_live && l.donor_slot == slot_id && link_live(l)) l = {up.donor_slot, up.donor_serial, std::min(l.tokens, up.tokens), false, l.begun};
         }
         parked_.erase(it);
         return true;
@@ -3486,6 +3509,7 @@ private:
         size_t donor = 0u, children = 0u, tree = 1u; // tree: its size, complete at the first state
         uint64_t newest = 0u;
         int turn = 0;
+        size_t newer = 0u; // the child that parked last of those seen so far, 0 = none
     };
 
     int32_t min_prefix_tokens_ = kDefaultMinPrefixTokens;

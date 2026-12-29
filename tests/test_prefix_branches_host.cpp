@@ -63,6 +63,7 @@ struct Request {
     Tokens text;
     Manager::ShareLink link{};
     bool repeated = false; // the whole prompt was cached
+    uint64_t begun = 0;    // the newest park serial when it came in
 };
 
 struct Pool {
@@ -109,6 +110,7 @@ struct Pool {
             REQUIRE(v >= 0 && evict_parked_slot_lockstep_locked(&e, v));
         }
         Request r;
+        r.begun = m.last_serial();
         r.slot = static_cast<int32_t>(std::find(e.slot_in_use.begin(), e.slot_in_use.end(), 0u) - e.slot_in_use.begin());
         e.slot_in_use[static_cast<size_t>(r.slot)] = 1u;
         r.text = text;
@@ -142,6 +144,7 @@ struct Pool {
         std::vector<Manager::CheckpointEntry> at{{1, P + answer}};
         if (own_end) at.push_back({0, P});
         REQUIRE(m.park_slot(r.slot, r.text, at, false, r.link));
+        m.set_begun(r.slot, r.begun);
         REQUIRE(enforce_parked_limits_locked(&e, r.slot));
         REQUIRE(m.is_parked(r.slot) && ckpt_host_bytes_total(&e) <= e.prefix_ckpt_host_budget);
         return r.text;
@@ -576,6 +579,103 @@ static void test_edit_with_sibling() {
     REQUIRE(p.attach(add(edit, 2048, 5)).reused == 24576);
 }
 
+// The same requests with the switch off and on: how many tokens they read together. `chats` conversations in random order. With
+// `head` they have one beginning of 20,000 tokens and send up to three tool results of 5,000 to 30,000 tokens right behind a turn.
+// Otherwise every second turn is followed by a side question of 600 to 3,000 tokens.
+static std::array<int64_t, 2> tokens_read(uint32_t slots, int chats, int turns, bool head, uint32_t seed) {
+    std::array<int64_t, 2> sum{};
+    for (const bool on : {false, true}) {
+        std::mt19937 rng(seed);
+        const auto size = [&](int32_t lo, int32_t hi) { return lo + static_cast<int32_t>(rng() % static_cast<uint32_t>(hi - lo + 1)); };
+        Pool p(slots);
+        p.m.set_branches(on);
+        int32_t id = 100;
+        const auto ask = [&](const Tokens& t) {
+            const Request r = p.attach(t);
+            sum[on] += static_cast<int64_t>(t.size()) - r.reused;
+            return p.finish(r);
+        };
+        std::vector<Tokens> chat;
+        const Tokens root = text(20000, 1);
+        for (int i = 0; i < 2 && head; ++i) chat.push_back(ask(text(size(10000, 40000), ++id))); // two others, seldom used
+        const size_t others = chat.size();
+        for (int i = 0; i < chats; ++i) chat.push_back(ask(head ? add(root, size(500, 2500), ++id) : text(size(3000, 8000), ++id)));
+        for (int k = 0; k < turns; ++k) {
+            if (head && rng() % 8u == 0u) { auto& o = chat[rng() % others]; o = ask(add(o, size(60, 600), ++id)); }
+            Tokens& c = chat[others + rng() % static_cast<uint32_t>(chats)];
+            c = ask(add(c, size(60, 600), ++id));
+            for (int more = head ? size(1, 3) : 0; more > 0; --more) c = ask(add(c, size(5000, 30000), ++id));
+            if (!head && rng() % 2u == 0u) ask(add(c, size(600, 3000), ++id));
+        }
+    }
+    return sum;
+}
+
+// Four chats with four states each just fill 16 slots, so the switch can gain nothing there and must not lose much.
+static void test_plain_chats_with_long_side_questions() {
+    for (const int chats : {3, 4, 6}) {
+        std::array<int64_t, 2> all{};
+        for (uint32_t seed = 1; seed <= 8; ++seed) {
+            const auto x = tokens_read(16, chats, 60, false, seed);
+            all = {all[0] + x[0], all[1] + x[1]};
+        }
+        std::printf("  %d chats with long side questions read %lld tokens, %lld with the switch\n", chats, static_cast<long long>(all[0]), static_cast<long long>(all[1]));
+        REQUIRE(all[1] <= all[0] + all[0] / 50);
+        REQUIRE(chats < 6 || all[1] < all[0] - all[0] / 5);
+    }
+}
+
+// A side question goes out together with every second turn, as coding tools ask for a title. Either of the two can end first. The
+// chat goes on from the turn, so the question must leave before anything that a chat still needs.
+static void test_side_questions_beside_the_turn() {
+    for (const int chats : {2, 3, 4, 6}) {
+        for (const int32_t most : {200, 3000}) {
+            std::array<int64_t, 2> all{};
+            for (uint32_t seed = 1; seed <= 8; ++seed) {
+                for (const bool on : {false, true}) {
+                    std::mt19937 rng(seed);
+                    const auto size = [&](int32_t lo, int32_t hi) { return lo + static_cast<int32_t>(rng() % static_cast<uint32_t>(hi - lo + 1)); };
+                    Pool p(16);
+                    p.m.set_branches(on);
+                    int32_t id = 100;
+                    std::vector<Tokens> chat;
+                    for (int i = 0; i < chats; ++i) chat.push_back(p.finish(p.attach(text(size(3000, 8000), ++id))));
+                    for (int k = 0; k < 60; ++k) {
+                        Tokens& c = chat[rng() % static_cast<uint32_t>(chats)];
+                        const Tokens aside = add(c, size(most / 10, most), ++id), next = add(c, size(60, 600), ++id);
+                        const bool ask = rng() % 2u == 0u, first = rng() % 2u == 0u;
+                        const Request turn = p.attach(next);
+                        all[on] += static_cast<int64_t>(next.size()) - turn.reused;
+                        if (!ask) { c = p.finish(turn); continue; }
+                        const Request side = p.attach(aside);
+                        all[on] += static_cast<int64_t>(aside.size()) - side.reused;
+                        if (first) p.finish(side);
+                        c = p.finish(turn);
+                        if (!first) p.finish(side);
+                    }
+                }
+            }
+            std::printf("  %d chats with questions of up to %d tokens beside a turn read %lld tokens, %lld with the switch\n", chats, most,
+                        static_cast<long long>(all[0]), static_cast<long long>(all[1]));
+            REQUIRE(all[1] <= all[0] + all[0] / 50);
+            REQUIRE(chats < 6 || all[1] < all[0] - all[0] / 10);
+        }
+    }
+}
+
+static void test_quick_tool_results() {
+    for (const int helpers : {3, 5, 9}) {
+        std::array<int64_t, 2> all{};
+        for (uint32_t seed = 1; seed <= 6; ++seed) {
+            const auto x = tokens_read(16, helpers, 24, true, seed);
+            all = {all[0] + x[0], all[1] + x[1]};
+            REQUIRE(x[1] <= x[0]);
+        }
+        std::printf("  a chat and %d helpers with quick tool results read %lld tokens, %lld with the switch\n", helpers - 1, static_cast<long long>(all[0]), static_cast<long long>(all[1]));
+        REQUIRE(all[1] < all[0] - all[0] / 5);
+    }
+}
+
 static void test_controls() {
     namespace limits = ds41::prefix_limits;
     unsetenv("DS41_PREFIX_BRANCHES");
@@ -671,6 +771,9 @@ int main() {
     test_long_answers();
     test_small(16, 256, 6);
     test_small(16, 32, 0);
+    test_plain_chats_with_long_side_questions();
+    test_quick_tool_results();
+    test_side_questions_beside_the_turn();
     std::printf("test_prefix_branches_host: OK\n");
     return 0;
 }

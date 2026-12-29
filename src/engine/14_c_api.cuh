@@ -3829,6 +3829,7 @@ static ds41_status_t ds41_engine_submit_internal(
         r.cache_ns_id = req_ns_id;
         r.glp_active = req_glp_active;
         r.admit_serial = ++engine->admit_serial_clock;
+        r.begun_serial = engine->parked_mgr.last_serial();
         if (engine->prefix_split_enabled && ds41::prefix_split::is_internal(params->request_id)) {
             r.split_key = ds41::prefix_split::key_of(prompt_tokens, static_cast<int32_t>(prompt_len), req_ns_id, req_salt_id);
         }

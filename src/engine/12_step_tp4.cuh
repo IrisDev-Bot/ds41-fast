@@ -147,6 +147,7 @@ ds41_status_t finish_request_tp4_locked(ds41_engine_t* engine, uint64_t id) {
          engine->parked_mgr.is_parked(it->second.share_link.donor_slot) &&
          engine->parked_mgr.parked_serial(it->second.share_link.donor_slot) == it->second.share_link.donor_serial)
             ? it->second.share_link.donor_slot : -1;
+    if (parked_ok) engine->parked_mgr.set_begun(slot, it->second.begun_serial);
     // DS41_PREFIX_INFLIGHT_SHARE: the same for a donor that was running when this request attached.
     // Still running: it serves nobody else and never parks. Parked since then: evict it.
     int32_t suspect_live_donor = -1;

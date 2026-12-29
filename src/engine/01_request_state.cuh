@@ -120,6 +120,7 @@ struct ActiveReq {
     // Pages shared with a parked donor (resume child or DS41_PREFIX_SHARE child): passed to
     // park_slot so the shared prefix is counted once in the parked-token budget.
     ds41::ParkedSlotPrefixManager::ShareLink share_link{};
+    uint64_t begun_serial = 0ULL; // the newest park serial at admission (ParkedSlotPrefixManager::set_begun)
     // DS41_PREFIX_INFLIGHT_SHARE (rank 0). admit_serial identifies this admission (request ids and
     // slots are reused). While inflight_hold is active the request waits for its leader's prefill:
     // it owns its slot, which stays empty, and is left out of the prefill queue.

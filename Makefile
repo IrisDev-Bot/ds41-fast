@@ -2263,7 +2263,7 @@ lib-cuda: $(LIB_CUDA_OBJS)
 	$(NVCC) $(NVCC_FLAGS) --cudart=static --shared -Xlinker -z -Xlinker nodelete $(LIB_CUDA_OBJS) -libverbs -lcuda -lpthread -ldl -o $(BUILD)/libds41_fast.so
 
 $(BUILD)/test_prefix_branches_gpu: tests/test_prefix_branches_gpu.cu include/ds41_fast.h | $(BUILD)
-	$(NVCC) $(NVCC_FLAGS) $< -L$(BUILD) -lds41_fast -Xlinker -rpath -Xlinker '$$ORIGIN' -o $@
+	$(NVCC) $(NVCC_FLAGS) $< -L$(BUILD) -lds41_fast -o $@
 
 # One Spark with the real weights: PREFIX_BRANCHES_PACK=<pack directory>.
 .PHONY: test-prefix-branches-gpu
@@ -2271,7 +2271,7 @@ test-prefix-branches-gpu:
 	$(if $(PREFIX_BRANCHES_PACK),,$(error set PREFIX_BRANCHES_PACK to the pack directory))
 	$(MAKE) lib-cuda
 	$(MAKE) $(BUILD)/test_prefix_branches_gpu
-	./$(BUILD)/test_prefix_branches_gpu $(PREFIX_BRANCHES_PACK)
+	LD_LIBRARY_PATH=$(BUILD) ./$(BUILD)/test_prefix_branches_gpu $(PREFIX_BRANCHES_PACK)/rank0.ds41
 
 $(BUILD)/test_early_publish_gpu: tests/test_early_publish_gpu.cpp include/ds41_fast.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -ldl -o $@

@@ -417,7 +417,7 @@ struct ActiveReq {
     int generated = 0;
     bool glp_active = false;
     std::chrono::steady_clock::time_point inflight_hold_t0{};
-    uint64_t admit_serial = 0, split_key = 0, cache_ns_id = 0, cache_salt_id = 0, live_donor_serial = 0;
+    uint64_t admit_serial = 0, begun_serial = 0, split_key = 0, cache_ns_id = 0, cache_salt_id = 0, live_donor_serial = 0;
     ParkedSlotPrefixManager::ShareLink share_link{}, live_donor_parked{};
     pr::InflightHold inflight_hold{};
     numeric_guard::Fault fault = numeric_guard::Fault::kNone;
@@ -643,7 +643,9 @@ static void test_fault_beside_a_running_sibling() {
 
         if (end == kCancelled) e.reqs.at(5).cancelled = true;
         if (end == kFaulted) e.reqs.at(5).fault = Fault::kUncertified;
+        e.reqs.at(5).begun_serial = 1;              // it came in when only the donor had parked
         finish(5);
+        if (e.parked_mgr.is_parked(4)) REQUIRE(e.parked_mgr.parked(4)->share.begun == 1 && e.parked_mgr.parked_serial(4) > 2);
         REQUIRE(e.parked_mgr.is_parked(4) == (!suspect && end != kFaulted));
         REQUIRE(e.parked_mgr.find_longest_match(turn(20).data(), turn(20).size()).found == (!suspect && end != kFaulted));
         finish(3);
@@ -1055,13 +1057,13 @@ static void test_eviction_order() {
     }
 }
 
-// A question right behind a turn goes before the turn and before an older chat. In a chat that has gone on before it may be of
-// any length, behind a first turn only short: that can be a helper. It is no side question when a later request started from
-// it, or when the turn itself came right behind another one.
+// A question of at most 512 tokens right behind a turn goes before the turn and before an older chat. It is no side question when
+// a later request started from it, or when the turn itself came right behind another one. A longer one in a chat that has gone on
+// before can be the result of a tool: it stays, and so does its turn (the older chat goes). Behind a first turn it can be a helper.
 static void test_side_question_goes_first() {
     struct Scene { bool in_chat, between; int own; bool used; int victim; };
     for (const Scene& c : {Scene{false, false, 512, false, 3}, {false, false, 513, false, 2}, {false, false, 512, true, 2}, {true, false, 512, false, 2},
-                           {true, true, 512, false, 3}, {true, true, 3000, false, 3}, {true, true, 3000, true, 2}}) {
+                           {true, true, 512, false, 3}, {true, true, 3000, false, 9}, {true, true, 3000, true, 2}}) {
         ParkedSlotPrefixManager m;
         m.set_branches(true);
         m.set_tree_max(8);
@@ -1106,9 +1108,44 @@ static void test_chat_goes_on_without_a_side_question() {
         if (in_chat) {
             REQUIRE(m.select_lru_evict_slot() == 1); // 2 covers it, and it is older
             REQUIRE(m.select_lru_evict_slot(1) == (used ? 2 : 3));
+            REQUIRE(m.evict_slot(1));
+            REQUIRE(m.select_lru_evict_slot() == (used ? 2 : 3)); // the chat still counts as one that has gone on before
+            m.touch(2);
+            park(5, 2, 2560); // three from one turn are helpers
+            REQUIRE(m.select_lru_evict_slot() == 2);
             continue;
         }
         for (const int slot : {2, 9, 8, 3, 4}) REQUIRE(m.select_lru_evict_slot() == slot && m.evict_slot(slot)); // the beginning, then by age
+    }
+}
+
+// A question that ran at the same time as the next turn. Until the chat goes on from one of the two, both stay, however short. Then
+// the other one goes before everything else, whichever ended first, and also when the turn that both came from has left.
+static void test_question_beside_a_turn() {
+    for (const bool together : {false, true}) for (const int own : {384, 2560}) for (const bool left : {false, true}) for (const int next : {3, 4}) {
+        ParkedSlotPrefixManager m;
+        m.set_branches(true);
+        m.set_tree_max(8);
+        auto park = [&](int slot, int donor, int more, uint64_t begun) {
+            ParkedSlotPrefixManager::ShareLink l{};
+            const int head = donor >= 0 ? m.parked(donor)->kv_tokens : 0;
+            if (donor >= 0) l = {donor, m.parked_serial(donor), head};
+            REQUIRE(m.park_slot(slot, std::vector<int32_t>(static_cast<size_t>(head + more), 1), {{0, head + more}}, false, l));
+            m.set_begun(slot, begun);
+        };
+        park(9, -1, 5120, m.last_serial());
+        for (const int turn : {0, 1, 2}) park(turn, turn - 1, 5120, m.last_serial());
+        park(8, -1, 5120, m.last_serial());
+        const uint64_t begun = m.last_serial();
+        m.touch(2);
+        park(3, 2, own, begun);
+        park(4, 2, own, together ? begun : m.last_serial());
+        if (left) REQUIRE(m.evict_slot(2) && m.evict_slot(0) && m.select_lru_evict_slot(1) == (together ? 9 : 3));
+        else for (const int covered : {0, 1}) REQUIRE(m.select_lru_evict_slot() == covered && m.evict_slot(covered)); // by later turns
+        if (!left) REQUIRE(m.select_lru_evict_slot() == (together ? 2 : 3) && m.select_lru_evict_slot(2) == (together ? 9 : 3));
+        m.touch(next);
+        park(5, next, 2560, m.last_serial());
+        if (together) REQUIRE(m.select_lru_evict_slot() == 7 - next);
     }
 }
 
@@ -1228,6 +1265,7 @@ int main() {
     test_eviction_order();
     test_side_question_goes_first();
     test_chat_goes_on_without_a_side_question();
+    test_question_beside_a_turn();
     test_budget_covers_pages_of_branches();
     test_snapshot_budget();
     test_startup_tag_park_vote();
