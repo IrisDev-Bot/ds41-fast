@@ -737,11 +737,11 @@ Leave these unset in production. All are off by default except `DS41_DSPARK_K7_P
 
 ### Aggregate rank timings
 
-Set `DS41_PHASE_STATS=1` on each process for a diagnostic run. The default is off. After at least 60 seconds of elapsed time, the next completed command emits cumulative count, total microseconds and peak microseconds per observed phase to stderr. A quiet engine need not emit a line. Poll timeouts do not count.
+Set `DS41_PHASE_STATS=1` on each process for a diagnostic run. The default is off. After at least 60 seconds of elapsed time, the next successful command offers a snapshot to a separate reporter thread. It writes cumulative count, total microseconds and peak microseconds per observed phase to stderr. A quiet engine need not emit a line. Poll timeouts, failed polls and failed steps do not count. A busy reporter may skip or coalesce snapshots. It never holds the snapshot lock while writing.
 
-Rank zero times the main step body. Worker ranks time draft, decode forward, prefill (including resumes), vision and other commands. These are host elapsed times including synchronization. Do not add the rank-zero duration to worker times or interpret a forward duration as GPU compute alone. Divide differences of total microseconds by differences of counts within one engine lifetime for an interval mean. Peak is cumulative.
+Rank zero times the main step body. Worker ranks time draft (including fork continuations), decode forward, prefill (including resumes), vision and other commands. These are host elapsed times including synchronization. Do not add the rank-zero duration to worker times or interpret a forward duration as GPU compute alone. Divide differences of total microseconds by differences of counts within one engine lifetime for an interval mean. Peak is cumulative.
 
-The counters contain no request fields. Other diagnostics can still write to stderr. On Unix the reporter skips output when the descriptor is already full or closed. This is a best-effort readiness check, and other writers can race it. Use a draining sink for stderr. Disable the flag before timing the normal serving configuration.
+The counters contain no request fields. Other diagnostics can still write to stderr. On Unix the reporter skips output when the descriptor is already full or closed. This is a best-effort readiness check, and other writers can race it. Use a draining sink for stderr so the reporter can finish at shutdown. Disable the flag before timing the normal serving configuration.
 
 ## 4. More about single settings
 

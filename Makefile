@@ -872,7 +872,7 @@ $(BUILD)/test_prefill_slice_host: $(PREFILL_SLICE_HOST_DEPS) | $(BUILD)
 test-host: $(BUILD)/test_prefill_slice_host
 
 $(BUILD)/test_phase_stats_host: tests/test_phase_stats_host.cpp include/ds41_phase_stats.hpp | $(BUILD)
-	$(CXX) $(CXXFLAGS) $< -o $@
+	$(CXX) $(CXXFLAGS) -pthread $< -o $@
 
 test-host: $(BUILD)/test_phase_stats_host
 

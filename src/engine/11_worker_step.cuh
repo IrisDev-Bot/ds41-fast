@@ -131,7 +131,7 @@ inline void log_staged_picture(const ds41_engine_t* engine) noexcept {
         static_cast<long long>(engine->worker_vis_poll_ms), static_cast<long long>(engine->worker_vis_away_ms));
 }
 
-inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
+inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine, ds41::phase_stats::Timer& timer) {
     int32_t reset_slot_id = -1;
     int32_t spec_k_cmd = 0;
     auto& ws = engine->worker_scratch;
@@ -225,18 +225,20 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
         engine->worker_vis_tcp = engine->cluster.last_worker_cmd_tcp();
     }
     if (engine->nvme_kv && ps != WorkerPollStatus::Timeout) engine->nvme_kv->writer.note_activity();
-    namespace phase = ds41::phase_stats;
-    auto kind = phase::Other;
-    if (ps == WorkerPollStatus::Timeout) kind = phase::Idle;
-    else if (ps == WorkerPollStatus::CmdDraftDspark) kind = phase::Draft;
-    else if (ps == WorkerPollStatus::CmdForward) {
-        const bool prefill = ds41::worker_is_prefill(prompt_total_len,
-            (fwd_flags & (2u | 4u | kFwdFlagLmHeadSliceTails)) != 0u);
-        kind = prefill ? phase::Prefill : phase::Forward;
-    } else if (ps == WorkerPollStatus::CmdPrefillResume) kind = phase::Prefill;
-    else if (ps == WorkerPollStatus::CmdVisionChunk || ps == WorkerPollStatus::CmdVisionEncode ||
-             ps == WorkerPollStatus::CmdVisionEncodeDp) kind = phase::Vision;
-    phase::Scope command_timer(engine->phase_stats, engine->cfg.rank, kind);
+    if (engine->phase_stats.active) {
+        namespace phase = ds41::phase_stats;
+        auto kind = phase::Other;
+        if (ps == WorkerPollStatus::Timeout || ps == WorkerPollStatus::Error) kind = phase::Idle;
+        else if (ps == WorkerPollStatus::CmdDraftDspark || ps == WorkerPollStatus::CmdDsparkForkCont) kind = phase::Draft;
+        else if (ps == WorkerPollStatus::CmdForward) {
+            const bool prefill = ds41::worker_is_prefill(prompt_total_len,
+                (fwd_flags & (2u | 4u | kFwdFlagLmHeadSliceTails)) != 0u);
+            kind = prefill ? phase::Prefill : phase::Forward;
+        } else if (ps == WorkerPollStatus::CmdPrefillResume) kind = phase::Prefill;
+        else if (ps == WorkerPollStatus::CmdVisionChunk || ps == WorkerPollStatus::CmdVisionEncode ||
+                 ps == WorkerPollStatus::CmdVisionEncodeDp) kind = phase::Vision;
+        timer.begin(kind);
+    }
     switch (ps) {
         case WorkerPollStatus::Timeout:
             if (!flush_pending_async_checkpoint_locked(engine)) return DS41_ERR_INTERNAL;
@@ -1486,7 +1488,9 @@ ds41_status_t step_worker_locked(ds41_engine_t* engine) {
             }
         }
     } fail_guard{engine, false};
-    const ds41_status_t st = step_worker_dispatch_locked(engine);
+    ds41::phase_stats::Timer timer;
+    const ds41_status_t st = step_worker_dispatch_locked(engine, timer);
+    timer.finish(engine->phase_stats, engine->cfg.rank, st == DS41_OK);
     if (st == DS41_OK || (st == DS41_ERR_NOT_FOUND && engine->cluster.is_clean_worker_shutdown())) {
         fail_guard.ok = true;
     }

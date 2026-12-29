@@ -539,7 +539,6 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     std::unordered_set<uint64_t> just_prefilled;
 
     // 1. Emit cancelled completions first in canonical order (fail-closed flush pending trunc first!)
-    ds41::phase_stats::Scope step_timer(engine->phase_stats, engine->cfg.rank, ds41::phase_stats::Step);
     auto& slice = engine->slice;
     for (uint64_t id : req_ids) {
         auto it = engine->reqs.find(id);

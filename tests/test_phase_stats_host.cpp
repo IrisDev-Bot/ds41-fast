@@ -1,66 +1,86 @@
 #include "ds41_phase_stats.hpp"
 
-#include <cassert>
+#include <cerrno>
 #include <fcntl.h>
 #include <unistd.h>
 
-// A full pipe must not stall the thread that owns the engine step.
+using namespace ds41::phase_stats;
+
+static void check(bool ok) {
+    if (!ok) std::abort();
+}
+
+// A full pipe must not stall the step thread or prevent reporter shutdown.
 static void full_pipe() {
-    using namespace ds41::phase_stats;
     int p[2];
-    assert(pipe(p) == 0);
+    check(pipe(p) == 0);
     const int flags = fcntl(p[1], F_GETFL);
-    assert(flags >= 0 && fcntl(p[1], F_SETFL, flags | O_NONBLOCK) == 0);
+    check(flags >= 0);
+    check(fcntl(p[1], F_SETFL, flags | O_NONBLOCK) == 0);
     char fill[4096]{};
     while (write(p[1], fill, sizeof(fill)) > 0) {}
     while (write(p[1], fill, 1) > 0) {}
-    assert(fcntl(p[1], F_SETFL, flags) == 0);
+    check(errno == EAGAIN);
+    check(fcntl(p[1], F_SETFL, flags) == 0);
     FILE* out = fdopen(p[1], "w");
-    assert(out && std::setvbuf(out, nullptr, _IONBF, 0) == 0);
-    Counters stats;
-    stats.active = true;
-    const Clock::time_point start{};
-    alarm(3);
-    stats.finish(1, Forward, start, start + std::chrono::seconds(61), out);
-    alarm(0);
-    assert(stats.bins[Forward].count == 1);
-    assert(fcntl(p[1], F_GETFL) == flags);
+    check(out != nullptr);
+    check(std::setvbuf(out, nullptr, _IONBF, 0) == 0);
+    {
+        Counters stats(true, out);
+        const Clock::time_point start{};
+        for (int i = 1; i <= 500; ++i)
+            stats.finish(1, Forward, start, start + std::chrono::seconds(61 * i));
+        check(stats.totals.bins[Forward].count == 500);
+    }
+    check(fcntl(p[1], F_GETFL) == flags);
     close(p[0]);
-    stats.finish(1, Forward, start, start + std::chrono::seconds(122), out);
-    assert(stats.bins[Forward].count == 2);
     std::fclose(out);
 }
 
 int main() {
+    alarm(10);
     full_pipe();
-    using namespace ds41::phase_stats;
-    assert(enabled("1") && !enabled(nullptr) && !enabled("0") && !enabled("10"));
-    // Use an anonymous in-memory stream so the test never writes a log.
+    check(enabled("1") && !enabled(nullptr) && !enabled("0") && !enabled("10"));
     char storage[512]{};
     FILE* dest = fmemopen(storage, sizeof(storage), "w+");
-    assert(dest);
-    Counters stats;
-    stats.active = false;
+    check(dest != nullptr);
     const Clock::time_point start{};
     const auto minute = std::chrono::seconds(60);
-    stats.finish(2, Draft, start, start + minute, dest);
-    assert(!stats.bins[Draft].count);
-    stats.active = true;
-    stats.finish(2, Idle, start, start + minute, dest);
-    stats.finish(2, Draft, start, start + Micros(9), dest);
-    stats.finish(2, Draft, start, start + Micros(5), dest);
-    assert(std::ftell(dest) == 0);
-    stats.finish(2, Forward, start + minute, start + minute + Micros(42), dest);
-    const long bytes = std::ftell(dest);
-    assert(bytes > 0);
-    stats.finish(2, Prefill, start + minute, start + minute + Micros(50), dest);
-    assert(std::ftell(dest) == bytes);
+    {
+        Counters off(false, dest);
+        off.finish(2, Draft, start, start + minute);
+        check(!off.totals.bins[Draft].count);
+    }
+    // Hold the sink lock through the step. A synchronous writer would
+    // re-enter the lock and write before the snapshot is released.
+    {
+        Counters stats(true, dest);
+        Timer timer;
+        timer.begin(Step);
+        timer.finish(stats, 2, false);
+        check(!stats.totals.bins[Step].count);
+        stats.finish(2, Idle, start, start + minute);
+        stats.finish(2, Draft, start, start + Micros(9));
+        stats.finish(2, Draft, start, start + Micros(5));
+        check(std::ftell(dest) == 0);
+        flockfile(dest);
+        stats.finish(2, Forward, start + minute, start + minute + Micros(42));
+        while (stats.next == start + minute) {
+            std::this_thread::yield();
+            stats.finish(2, Other, start + minute, start + minute + Micros(50));
+        }
+        check(std::ftell(dest) == 0);
+        stats.finish(2, Prefill, start + minute, start + minute + Micros(51));
+        funlockfile(dest);
+    }
     std::rewind(dest);
     char buf[256]{};
-    assert(std::fgets(buf, sizeof(buf), dest));
-    assert(!std::strcmp(buf, "[ds41_phase] rank=2 phase=draft count=2 total_us=14 peak_us=9\n"));
-    assert(std::fgets(buf, sizeof(buf), dest));
-    assert(!std::strcmp(buf, "[ds41_phase] rank=2 phase=forward count=1 total_us=42 peak_us=42\n"));
-    assert(!std::fgets(buf, sizeof(buf), dest));
+    check(std::fgets(buf, sizeof(buf), dest) != nullptr);
+    check(!std::strcmp(buf, "[ds41_phase] rank=2 phase=draft count=2 total_us=14 peak_us=9\n"));
+    check(std::fgets(buf, sizeof(buf), dest) != nullptr);
+    check(!std::strcmp(buf, "[ds41_phase] rank=2 phase=forward count=1 total_us=42 peak_us=42\n"));
+    if (std::fgets(buf, sizeof(buf), dest)) check(std::strstr(buf, "phase=other ") != nullptr);
+    check(!std::fgets(buf, sizeof(buf), dest));
     std::fclose(dest);
+    alarm(0);
 }

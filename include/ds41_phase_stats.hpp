@@ -1,7 +1,11 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -31,19 +35,11 @@ struct Bin {
     }
 };
 
-struct Counters {
-    bool active = enabled(std::getenv("DS41_PHASE_STATS"));
-    Bin bins[Idle]{};
-    Clock::time_point next{};
+struct Snapshot {
+    int rank = 0;
+    std::array<Bin, Idle> bins{};
 
-    // A snapshot is cumulative. Never print between layers or on a poll timeout.
-    void finish(int rank, Phase phase, Clock::time_point start, Clock::time_point end,
-                FILE* out = stderr) noexcept {
-        if (!active || phase == Idle) return;
-        bins[phase].add(std::chrono::duration_cast<Micros>(end - start).count());
-        if (next == Clock::time_point{}) next = start + std::chrono::seconds(60);
-        if (end < next) return;
-        next = end + std::chrono::seconds(60);
+    void print(FILE* out) const noexcept {
         static constexpr const char* names[] = {"step", "draft", "forward", "prefill", "vision", "other"};
         static_assert(sizeof(names) / sizeof(*names) == Idle);
         for (int i = 0; i < Idle; ++i) {
@@ -67,20 +63,82 @@ struct Counters {
     }
 };
 
-class Scope {
-    Counters& counters_;
-    int rank_;
-    Phase phase_;
-    Clock::time_point start_{};
-public:
-    Scope(Counters& counters, int rank, Phase phase) noexcept
-        : counters_(counters), rank_(rank), phase_(counters.active ? phase : Idle) {
-        if (phase_ != Idle) start_ = Clock::now();
+// One pending snapshot at most. Never wait on the sink or the reporter
+// mutex from the step thread. Dropped samples roll into the next totals.
+class Reporter {
+    std::mutex mutex_;
+    std::condition_variable wake_;
+    Snapshot pending_{};
+    bool ready_ = false, stopping_ = false;
+    std::thread worker_;
+
+    void run(FILE* out) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        for (;;) {
+            wake_.wait(lock, [this] { return stopping_ || ready_; });
+            if (!ready_) return;
+            const auto snapshot = pending_;
+            ready_ = false;
+            lock.unlock();
+            snapshot.print(out);
+            lock.lock();
+        }
     }
-    Scope(const Scope&) = delete;
-    Scope& operator=(const Scope&) = delete;
-    ~Scope() noexcept {
-        if (phase_ != Idle) counters_.finish(rank_, phase_, start_, Clock::now());
+
+public:
+    explicit Reporter(bool active, FILE* out) {
+        if (active) worker_ = std::thread(&Reporter::run, this, out);
+    }
+    ~Reporter() {
+        if (!worker_.joinable()) return;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stopping_ = true;
+        }
+        wake_.notify_one();
+        worker_.join();
+    }
+
+    bool offer(const Snapshot& snapshot) {
+        std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+        if (!lock) return false;
+        pending_ = snapshot;
+        ready_ = true;
+        wake_.notify_one();
+        return true;
+    }
+};
+
+struct Counters {
+    const bool active;
+    Snapshot totals{};
+    Clock::time_point next{};
+    Reporter reporter;
+
+    explicit Counters(bool on = enabled(std::getenv("DS41_PHASE_STATS")), FILE* out = stderr)
+        : active(on), reporter(on, out) {}
+
+    void finish(int rank, Phase phase, Clock::time_point start, Clock::time_point end) {
+        if (!active || phase == Idle) return;
+        totals.rank = rank;
+        totals.bins[phase].add(std::chrono::duration_cast<Micros>(end - start).count());
+        constexpr auto minute = std::chrono::seconds(60);
+        if (next == Clock::time_point{}) next = start + minute;
+        if (end >= next && reporter.offer(totals)) next = end + minute;
+    }
+};
+
+struct Timer {
+    Phase phase = Idle;
+    Clock::time_point start{};
+
+    void begin(Phase kind) noexcept {
+        phase = kind;
+        if (kind != Idle) start = Clock::now();
+    }
+
+    void finish(Counters& counters, int rank, bool success) const {
+        if (success && phase != Idle) counters.finish(rank, phase, start, Clock::now());
     }
 };
 
