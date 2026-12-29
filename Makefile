@@ -2306,10 +2306,10 @@ lib-cuda: $(LIB_CUDA_OBJS)
 	$(NVCC) $(NVCC_FLAGS) --cudart=static --shared -Xlinker -z -Xlinker nodelete $(LIB_CUDA_OBJS) -libverbs -lcuda -lpthread -ldl -o $(BUILD)/libds41_fast.so
 
 # Run it on every library before a release and after a change of the CUDA version: no kernel in the check's list may
-# read its predecessor's output before its wait.
+# read its predecessor's output before its wait. What it cannot judge may not have grown since the last release.
 .PHONY: check-lib-sass
 check-lib-sass: lib-cuda
-	$(dir $(firstword $(NVCC)))cuobjdump -sass $(BUILD)/libds41_fast.so | python3 -B tests/check_early_reads.py --all
+	$(dir $(firstword $(NVCC)))cuobjdump -sass $(BUILD)/libds41_fast.so | python3 -B tests/check_early_reads.py --all $$($(NVCC) --version | sed -n 's/.*release \(13\.[05]\),.*/\1/p')
 
 $(BUILD)/test_early_publish_gpu: tests/test_early_publish_gpu.cpp include/ds41_fast.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -ldl -o $@
