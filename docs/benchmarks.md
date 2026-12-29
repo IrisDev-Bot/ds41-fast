@@ -92,7 +92,7 @@ In the runs for reading, our manual pages were read once more, with one start of
 
 The four starts replace an earlier series, in which the memory of the Sparks had not been prepared equally. Nothing of it is mixed in.
 
-The control addresses (`DS41_PEERS`) were those of the Wi-Fi in both versions. We recommend [those of the cables](switchless-ring.md#wired-200g-control-plane-ds41_peers).
+The control addresses (`DS41_PEERS`) were those of the Wi-Fi in both versions. Better use [those of the cables](switchless-ring.md#wired-200g-control-plane-ds41_peers).
 
 ### Three Sparks in a cable ring
 
