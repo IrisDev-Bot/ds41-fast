@@ -2,6 +2,7 @@
 #ifndef DS41_TP4_RUNTIME_TU
 #error "src/runtime/12_moe_router_csr.cuh must only be included from src/ds41_tp4_runtime.cu"
 #endif
+#include "ds41_prefill_expert_scan.cuh" // for programs that include only this file, the library has it already
 // ============================================================================
 // 7. Exact-1214 MoE Kernels:
 //    - Router (sqrtsoftplus + bias + canonical ascending-ID top-6)
