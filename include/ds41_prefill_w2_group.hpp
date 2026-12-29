@@ -211,12 +211,17 @@ inline constexpr bool worth_it(int pairs, int extra_visits) noexcept {
 // Every expert in both groups would still pay (from 15901 rows): nobody has to count.
 inline constexpr bool always_worth_it(int pairs) noexcept { return worth_it(pairs, kNumRoutedExperts); }
 
+// Four ranks read the activations as often as before, so only fewer visits can pay for the map. A calculated limit, not a
+// measured one yet.
+inline constexpr int kMinSavedVisits = 300;
+
 // The ranks have to order the rows alike, and the ring would not notice if they did not. So this is part of what they
 // agree on. Raise the number when the map or the order of the packets changes.
 inline constexpr uint64_t kMapRevision = 1;
 inline constexpr uint64_t agreement_tag() noexcept {
     uint64_t h = 14695981039346656037ull;
-    for (const uint64_t v : {kMapRevision, uint64_t(kPairGain), uint64_t(kVisitCost), uint64_t(kFixedCost)}) h = (h ^ v) * 1099511628211ull;
+    for (const uint64_t v : {kMapRevision, uint64_t(kPairGain), uint64_t(kVisitCost), uint64_t(kFixedCost),
+                             uint64_t(kMinSavedVisits), uint64_t(kMaxTail)}) h = (h ^ v) * 1099511628211ull;
     return h;
 }
 
@@ -226,10 +231,6 @@ void drop(T*& p, bool keep, Free&& free) noexcept {
     if (p && !keep) free(p);
     p = nullptr;
 }
-
-// Four ranks read the activations as often as before, so only fewer visits can pay for the map. A calculated limit, not a
-// measured one yet.
-inline constexpr int kMinSavedVisits = 300;
 
 // The tables of one pass in one block of memory.
 struct Tables {

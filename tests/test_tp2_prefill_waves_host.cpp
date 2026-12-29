@@ -785,6 +785,15 @@ void test_wiring() {
     CHECK(has(waves, "if (!wg::env_switch(tp_policy_.w2_groups) ||") &&
           has(init, "(ds41::w2_group::env_switch(tp_policy_.w2_groups) && ds41::w2_group::world_ok("));
     CHECK(has(init, "DS41_PREFILL_W2_GROUP=1: ignored"));
+    // Without groups the ranks compare the value they always did.
+    CHECK(has(fwd, "if (p32k_group_.world != 0) extra_agree = ds41::paired_32k::fold_u64_fnv1a(extra_agree, 1ULL);") &&
+          !has(fwd, "p32k_group_.world != 0 ? 1ULL : 0ULL"));
+    // Every constant that decides about groups is part of what the ranks compare.
+    uint64_t h = 14695981039346656037ull;
+    for (const uint64_t v : {ds41::w2_group::kMapRevision, uint64_t(ds41::w2_group::kPairGain), uint64_t(ds41::w2_group::kVisitCost),
+                             uint64_t(ds41::w2_group::kFixedCost), uint64_t(ds41::w2_group::kMinSavedVisits), uint64_t(ds41::w2_group::kMaxTail)})
+        h = (h ^ v) * 1099511628211ull;
+    CHECK(ds41::w2_group::agreement_tag() == h);
 }
 
 } // namespace

@@ -1705,6 +1705,7 @@ int main(int argc, char** argv) {
         (void)!write(2, what, sizeof(what) - 1);
         _exit(1);
     });
+    const auto t0 = std::chrono::steady_clock::now();
     for (const int m : rows) {
         const std::pair<const char*, Tokens> routes[] = {
             {"uniform", sample_weights(m, std::vector<double>(kE, 1.0), ++seed)}, {"zipf 1.2", zipf(m, 1.2, ++seed)},
@@ -1714,6 +1715,7 @@ int main(int argc, char** argv) {
             Chunk c(tok, ++seed);
             if (time) time_one_w2(rig, c, name);
             else checks += one_chunk(rig, c, name);
+            if (!time) std::printf("M=%5d %s: done after %.0f s\n", m, name, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
         }
         if (time) continue;
         std::printf("M=%5d: P43A + P24A equal to the scalar kernels on %zu routings\n", m, std::size(routes));
