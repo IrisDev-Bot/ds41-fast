@@ -849,6 +849,52 @@ static void test_resend_finds_the_pass_of_a_cancelled_prompt() {
     }
 }
 
+// Esc in the middle of a pass, then a full cache, then the same prompt again. What the pass has read must still be there: the
+// cancelled state has an old checkpoint, but a replay can start much further on, so a side chat that shares only its beginning
+// does not replace it. When the state goes later, the resend keeps its pages.
+static void test_cancelled_pass_in_a_full_cache() {
+    for (const bool branches : {false, true}) for (const int pieces : {1, 5}) {
+        ds41_engine_t e;
+        e.parked_mgr.set_branches(branches);
+        e.parked_mgr.set_tree_max(4);
+        e.run(1, 0, std::vector<int32_t>(3000, 5), 40);
+        REQUIRE(finish_request_tp4_locked(&e, 1) == DS41_OK && e.parked_mgr.is_parked(0)); // the oldest chat
+        const auto prompt = seq(24000, 0);
+        ActiveReq& q = e.reqs[2]; // it has taken over 4,096 rows with their checkpoint, and its pass reads up to 20,480
+        q.admit_serial = 2;
+        q.slot_id = 1;
+        q.prompt = prompt;
+        q.prefill_done = q.adopted_ckpt_len[0] = e.slot_checkpoints[1][0].seq_len = e.slot_resume_prov[1].relaxed_end = 4096;
+        e.slot_history[1].assign(prompt.begin(), prompt.begin() + 20480);
+        REQUIRE(e.tp4_runtime.pool.append(1, 20480, 2));
+        e.slice.parts = {{2, 16384}};
+        e.slice.suspended = true;
+        std::vector<ds41_step_token_t> produced;
+        REQUIRE(step(&e, produced, /*ends=*/false) == DS41_OK);
+        q.cancelled = true;
+        for (int piece = 0; piece < pieces; ++piece) {
+            REQUIRE(step(&e, produced, /*ends=*/false) == DS41_OK && produced.empty() && e.reqs.count(2) && !e.parked_mgr.is_parked(1));
+        }
+        REQUIRE(step(&e, produced) == DS41_OK && produced.size() == 1 && produced[0].finish_reason == 3 && !e.reqs.count(2));
+        REQUIRE(resend_starts_at(e, prompt) == 20480 - 2560);
+        auto side = std::vector<int32_t>(prompt.begin(), prompt.begin() + 4032);
+        side.resize(6000, 6);
+        e.run(3, 2, side, 40, 1, 4032);
+        REQUIRE(finish_request_tp4_locked(&e, 3) == DS41_OK && e.parked_mgr.is_parked(2));
+        // A place is missing: the oldest chat goes.
+        const int32_t victim = e.parked_mgr.select_lru_evict_slot();
+        REQUIRE(victim == 0 && evict_parked_slot_lockstep_locked(&e, victim));
+        REQUIRE(resend_starts_at(e, prompt) == 20480 - 2560);
+        e.run(4, 3, prompt, 40, 1, 20480);
+        REQUIRE(e.tp4_runtime.pool.slots_share_pages(1, 3));
+        REQUIRE(evict_parked_slot_lockstep_locked(&e, 1) && e.tp4_runtime.pool.accounting_ok());
+        REQUIRE(e.tp4_runtime.pool.slots_share_pages(2, 3)); // both still have the beginning
+        REQUIRE(finish_request_tp4_locked(&e, 4) == DS41_OK && resend_starts_at(e, prompt) == 24000);
+        while (e.parked_mgr.parked_count() > 0u) REQUIRE(evict_parked_slot_lockstep_locked(&e, e.parked_mgr.select_lru_evict_slot()));
+        REQUIRE(e.tp4_runtime.pool.accounting_ok() && resend_starts_at(e, prompt) == 0);
+    }
+}
+
 // P1: parked tokens after a consuming adoption: the adopted slot leaves and links to it stop
 // discounting.
 static void test_budget_without_adopted_donor() {
@@ -1139,6 +1185,7 @@ int main() {
     test_fault_before_a_held_request_attaches();
     test_fault_ends_at_once_without_end_early();
     test_resend_finds_the_pass_of_a_cancelled_prompt();
+    test_cancelled_pass_in_a_full_cache();
     test_budget_without_adopted_donor();
     test_share_plan_recomputed_after_abandon();
     test_lineage_lru_and_cap();

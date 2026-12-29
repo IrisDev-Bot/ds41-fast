@@ -1,4 +1,7 @@
-// One Spark, real pack. Compare every output token across two cold engine starts.
+// One Spark, real pack: seven helpers with one beginning, four turns each, with DS41_PREFIX_BRANCHES=0 and =1. Another state is
+// dropped, so other requests find their text in the cache, and every output token must still be the same.
+// It does not show that the switch saves time, or that it drops the right states (test_prefix_branches_host.cpp). Nor does it
+// cover requests at the same time, sampling, thinking, cancelled prompts, pictures, long answers, or two and four Sparks.
 #include "ds41_fast.h"
 #include <cstdio>
 #include <cstdlib>
