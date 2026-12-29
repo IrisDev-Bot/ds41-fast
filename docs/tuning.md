@@ -38,24 +38,11 @@ These are the only settings normally configured per cluster. `DS41_HOSTS`, `DS41
 
 ---
 
-### Server logging modes
+### Server usage totals
 
-Set `DS41_LOG_MODE` on every `ds41-serve` process before launch. If it is unset, the current behavior and trace settings are unchanged. The explicit modes require Unix. Invalid values exit with status 2 before model loading.
+Set `DS41_USAGE_LOG=1` to write one JSON line to stderr every 60 seconds from a separate thread on rank zero. These are cumulative totals for the whole server since startup, including the start script's test request. The fields are `prompt_tokens_total`, `emitted_tokens_total` and `prefix_reused_tokens_total`. Snapshots can differ slightly in time. Missing prefix statistics report zero. The emitted count currently excludes the optional next token returned by prompt logprobs with `max_tokens=1`.
 
-| Mode | Ordinary diagnostics | Periodic token totals | Prometheus |
-| --- | --- | --- | --- |
-| `off` | No | No | HTTP 204 with no body |
-| `usage` | No | Yes | Aggregate metrics |
-| `on` | Existing server behavior | Yes | Aggregate metrics |
-| `debug` | Ordinary diagnostics plus rank phase timing where supported | Yes | Aggregate metrics |
-
-In `usage`, `on` and `debug`, rank zero writes one JSON line every 60 seconds to the original stderr. It contains only cumulative `prompt_tokens_total`, `emitted_tokens_total` and `prefix_reused_tokens_total`. Samples from cached counters can differ slightly in time. They reset when the server restarts. Missing prefix statistics report zero. The writer runs separately from inference. Short runs or unavailable output sinks may produce no records.
-
-Use `usage` for aggregate logging. Neither `on` nor `debug` redacts ordinary diagnostic messages. `on` honors existing operator trace switches. `off`, `usage` and `debug` clear `DS41_TRACE_DUMP_PATH`, `DS41_SPEC_TRACE`, `DS41_SPEC_TRACE_ROOT` and `DS41_PREFILL_WAVE_TRACE`. Quiet modes also suppress startup errors and phase output. `debug` sets `DS41_PHASE_STATS=1` for compatible libraries. Use it only on isolated synthetic runs.
-
-Active explicit modes limit `/metrics` to numeric engine counters and gauges, fixed outcome and vision categories, and fixed latency buckets. Free-form labels, exemplars and arbitrary metadata are excluded. Writer health uses `ds41_usage_log_enabled`, `ds41_usage_log_writes_total`, `ds41_usage_log_errors_total` and `ds41_usage_log_age_seconds`. Age measures seconds since a successful write or writer startup. Age over 150 seconds can indicate a stalled sink. Successful writes do not guarantee durable storage. Use counter rates across restarts and monitor scrape availability separately.
-
-Health checks and API responses are unchanged in all modes. This controls the server process. Configure any gateway, collectors, service manager, client logging, core dumps and response retention separately. An embedding application must configure its own output policy.
+This switch leaves ordinary diagnostics and `/metrics` unchanged. It does not redact other output. Short runs or unavailable output sinks can produce no records.
 
 ## 2. Built-In Production Defaults (No Longer Needed in `cluster.conf`)
 
@@ -88,7 +75,7 @@ What a server does with none of these set (`0` also stands for unset, except whe
 | `DS41_PREFIX_XMODAL` | `1` | on | Reuse across text and image turns (with `--vision`) |
 | `DS41_PREFIX_CLASS_MIN_M` | `1025` | value | Smallest chunk that may continue a cached prefix |
 | `DS41_VISION_CACHE_MIB` | `256` | on | Image feature cache (with `--vision`) |
-| `DS41_LOG_MODE` | `unset` | value | Leave unset to preserve existing diagnostics and trace settings. See [Server logging modes](#server-logging-modes). |
+| `DS41_USAGE_LOG` | `0` | opt-in | [Server usage totals](#server-usage-totals) once a minute |
 | `DS41_EARLY_PUBLISH` | `1` | on | First tokens leave before the rest of the step |
 | `DS41_FIRST_TOKEN_FIRST` | `1` | on | First tokens leave before the draft state learns the prompt |
 | `DS41_END_EARLY` | `1` | on | Finished streams are flushed first |
