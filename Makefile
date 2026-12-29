@@ -2127,7 +2127,7 @@ test-w1w3-pipe-single-gpu: $(BUILD)/bench_prefill_w1w3_fa_gpu
 
 # P43A, both W1/W3 pipe forms and P24A against p13c, every output byte, on one GB10 (no network, no weights).
 # Width 768 is one rank of world_size 3. Width 576 is the control: the kernels world_size 4 runs today.
-$(BUILD)/test_prefill_moe_width_gpu_%: tests/test_prefill_moe_width_gpu.cu tests/w1w3_gpu_fixture.cuh tests/w2_gpu_fixture.cuh tests/shared_w2_reference.cuh include/ds41_decode_moe_opt.cuh include/ds41_prefill_w1w3_pipe.cuh include/ds41_prefill_w2_l2reuse.cuh include/ds41_prefill_w2_l2reuse_plan.hpp include/ds41_prefill_w2_direct_mr.cuh $(P37B_HEADERS) include/ds41_cuda_primitives.cuh | $(BUILD)
+$(BUILD)/test_prefill_moe_width_gpu_%: tests/test_prefill_moe_width_gpu.cu tests/w2_group_reference.hpp include/ds41_prefill_w2_group.cuh include/ds41_prefill_w2_group.hpp include/ds41_gpu_direct_ring.hpp include/ds41_ring4_paired_rs.hpp tests/w1w3_gpu_fixture.cuh tests/w2_gpu_fixture.cuh tests/shared_w2_reference.cuh include/ds41_decode_moe_opt.cuh include/ds41_prefill_w1w3_pipe.cuh include/ds41_prefill_w2_l2reuse.cuh include/ds41_prefill_w2_l2reuse_plan.hpp include/ds41_prefill_w2_direct_mr.cuh $(P37B_HEADERS) include/ds41_cuda_primitives.cuh | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) -DDS41_FIXTURE_INTER=$* -Xptxas=-v,--warn-on-spills $< -lcuda -o $@
 
 # DS41_TP2_PREFILL_TMA: P43A + P24A on waves of resident and cold experts against the scalar slot kernels, every output

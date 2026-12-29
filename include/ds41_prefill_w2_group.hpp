@@ -35,12 +35,14 @@ inline constexpr int kMaxGroups = 4;
 inline constexpr int kStrip     = 256; // rows of a rank that one block of the map kernels takes
 
 // DS41_PREFILL_W2_GROUP: 1 = on, everything else = off. Without it TpFeaturePolicy::w2_groups decides: on with two nodes,
-// the only number that has the groups.
+// off with four. Other numbers have no groups.
 inline constexpr bool parse_switch(const char* raw, bool by_default) noexcept {
     return raw && raw[0] ? raw[0] == '1' && raw[1] == '\0' : by_default;
 }
 inline bool env_switch(bool by_default) noexcept { return parse_switch(std::getenv("DS41_PREFILL_W2_GROUP"), by_default); }
 inline constexpr bool world_ok(int world) noexcept { return world == 2; }
+// Four ranks have it in the paired 32K layer only, see quarters().
+inline constexpr bool pair_world_ok(int world) noexcept { return world == 4; }
 
 // `stride` rows of every rank, one rank after the other, from row `first` on.
 struct RowRange {
@@ -72,11 +74,12 @@ struct Layout {
     }
     DS41_W2G_HD int old_row(int rank, int i) const noexcept { return at(from, rank, i); }
     DS41_W2G_HD int new_row(int rank, int i) const noexcept { return at(to, rank, i); }
-    DS41_W2G_HD int group(int row) const noexcept {
+    DS41_W2G_HD static int range(const RowRange* r, int n, int row) noexcept {
         int g = 0;
-        while (g + 1 < n_to && row >= to[g + 1].first) ++g;
+        while (g + 1 < n && row >= r[g + 1].first) ++g;
         return g;
     }
+    DS41_W2G_HD int group(int row) const noexcept { return range(to, n_to, row); }
     // Rows of group g without padding.
     DS41_W2G_HD int group_rows(int g) const noexcept {
         const int n = rows - to[g].first, all = world * to[g].stride;
@@ -144,6 +147,38 @@ inline Halves plan_halves(int rows, int hidden, size_t max_q_bytes, int world, i
     return h;
 }
 
+// Four ranks run a pair of chunks as four parts. The sorted rows fill the same four ranges, so nothing changes for the
+// ring. The next layer starts with the rows of the first part while the last set is still on the cable. So no row of the
+// first part may be in the last set: launch_map() exchanges those with rows of the set before.
+inline constexpr int kMaxTail = 4096; // rows of a rank in the last two sets
+inline Layout quarters(const std::array<int, 4>& rows, int world) noexcept {
+    Layout l{};
+    if (!pair_world_ok(world)) return l;
+    int first = 0, own = 0;
+    for (int i = 0; i < 4; ++i) {
+        const int n = rows[static_cast<size_t>(i)];
+        if (n <= 0 || n % world != 0) return Layout{}; // no padding
+        l.from[i] = l.to[i] = {first, n / world};
+        first += n;
+        own += n / world;
+    }
+    // The set before the last one must hold all rows of the first part, then there are always enough to exchange.
+    if (l.to[2].stride < l.from[0].stride || l.to[2].stride + l.to[3].stride > kMaxTail) return Layout{};
+    l.world  = world;
+    l.rows   = first;
+    l.own    = own;
+    l.n_from = l.n_to = 4;
+    return l;
+}
+
+// Where the reduce stores the rows of a rank: row i goes to row to[i] of the output, or on four ranks to the part of the
+// output that begins with a row not above to[i].
+struct RowTable {
+    const int32_t*           to = nullptr;
+    std::array<uint16_t*, 4> part{};
+    std::array<int, 4>       first{};
+};
+
 // What W2 reads, counted from the CSR: `bounds` are group * experts + i -> first pair of active expert i in the group, and
 // behind the last group the end of the expert.
 struct Reads {
@@ -176,12 +211,17 @@ inline constexpr bool worth_it(int pairs, int extra_visits) noexcept {
 // Every expert in both groups would still pay (from 15901 rows): nobody has to count.
 inline constexpr bool always_worth_it(int pairs) noexcept { return worth_it(pairs, kNumRoutedExperts); }
 
+// Four ranks read the activations as often as before, so only fewer visits can pay for the map. A calculated limit, not a
+// measured one yet.
+inline constexpr int kMinSavedVisits = 300;
+
 // The ranks have to order the rows alike, and the ring would not notice if they did not. So this is part of what they
 // agree on. Raise the number when the map or the order of the packets changes.
 inline constexpr uint64_t kMapRevision = 1;
 inline constexpr uint64_t agreement_tag() noexcept {
     uint64_t h = 14695981039346656037ull;
-    for (const uint64_t v : {kMapRevision, uint64_t(kPairGain), uint64_t(kVisitCost), uint64_t(kFixedCost)}) h = (h ^ v) * 1099511628211ull;
+    for (const uint64_t v : {kMapRevision, uint64_t(kPairGain), uint64_t(kVisitCost), uint64_t(kFixedCost),
+                             uint64_t(kMinSavedVisits), uint64_t(kMaxTail)}) h = (h ^ v) * 1099511628211ull;
     return h;
 }
 
@@ -205,19 +245,21 @@ struct Tables {
     int32_t* row2   = nullptr; // [pairs] new rows, for W2
     float*   rw     = nullptr; // [pairs]
     uint8_t* slot   = nullptr; // [pairs]
+    int32_t* saved  = nullptr; // [1] visits that the sorted order saves, quarters() only
 
     DS41_W2G_HD static constexpr size_t strips(size_t own) noexcept { return (own + kStrip - 1u) / kStrip; }
     // For any split of `places` rows and padding among at most four ranks.
     static constexpr size_t hist_words(size_t places) noexcept { return (strips(places) + 4u) * kNumRoutedExperts; }
     static constexpr size_t bytes(size_t places) noexcept {
         const size_t pairs = places * kTopK;
-        return sizeof(int32_t) * (5u * places + hist_words(places) + (kMaxGroups + 1u) * kNumRoutedExperts + 3u * pairs) + pairs;
+        return sizeof(int32_t) * (1u + 5u * places + hist_words(places) + (kMaxGroups + 1u) * kNumRoutedExperts + 3u * pairs) + pairs;
     }
     static Tables in(void* mem, size_t places) noexcept {
         const size_t pairs = places * kTopK;
         int32_t* p = static_cast<int32_t*>(mem);
         const auto take = [&p](size_t n) noexcept { int32_t* const at = p; p += n; return at; };
         Tables t{};
+        t.saved  = take(1u);
         t.key    = take(places);
         t.order  = take(places);
         t.new_of = take(places);

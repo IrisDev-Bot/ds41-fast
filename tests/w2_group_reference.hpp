@@ -21,7 +21,7 @@ struct HostMap {
     std::vector<uint8_t> slot;
 };
 
-inline HostMap make_map(const wg::Layout& l, const HostCsr& c, int self) {
+inline HostMap sort_rows(const wg::Layout& l, const HostCsr& c, int self) {
     HostMap m;
     const int active = static_cast<int>(c.eids.size());
     std::vector<int32_t> key(static_cast<size_t>(l.places()), wg::kNoKey);
@@ -46,6 +46,10 @@ inline HostMap make_map(const wg::Layout& l, const HostCsr& c, int self) {
             m.old_of[size_t(l.new_row(r, i))] = l.old_row(r, from);
         }
     }
+    return m;
+}
+inline void place_pairs(const wg::Layout& l, const HostCsr& c, HostMap& m) {
+    const int active = static_cast<int>(c.eids.size());
     m.bounds.assign(size_t(l.n_to + 1) * ds41::kNumRoutedExperts, c.offs.back());
     for (int i = 0; i < active; ++i) {
         for (int g = 0; g < l.n_to; ++g) {
@@ -61,6 +65,56 @@ inline HostMap make_map(const wg::Layout& l, const HostCsr& c, int self) {
         }
         m.bounds[size_t(l.n_to * ds41::kNumRoutedExperts + i)] = static_cast<int32_t>(m.row2.size());
     }
+}
+inline HostMap make_map(const wg::Layout& l, const HostCsr& c, int self) {
+    HostMap m = sort_rows(l, c, self);
+    place_pairs(l, c, m);
+    return m;
+}
+
+// Four ranks, wg::quarters(): one exchange after the other from the end of the last two sets, then the verdict.
+inline int saved_visits(const wg::Layout& l, const HostCsr& c, const HostMap& m) {
+    int saved = 0;
+    for (size_t i = 0; i < c.eids.size(); ++i) {
+        std::vector<int> was(4), now(4);
+        for (int j = c.offs[i]; j < c.offs[i + 1]; ++j) {
+            const int row = c.rows[size_t(j)];
+            was[size_t(wg::Layout::range(l.from, l.n_from, row))] = 1;
+            now[size_t(l.group(m.new_of[size_t(row)]))]           = 1;
+        }
+        saved += std::accumulate(was.begin(), was.end(), 0) - std::accumulate(now.begin(), now.end(), 0);
+    }
+    return saved;
+}
+inline bool first_part_in_last_set(const wg::Layout& l, const HostMap& m) {
+    for (int now = l.to[3].first; now < l.rows; ++now) if (m.old_of[size_t(now)] < l.from[1].first) return true;
+    return false;
+}
+inline HostMap make_quarters(const wg::Layout& l, const HostCsr& c, int self, int least, int* saved = nullptr) {
+    HostMap m = sort_rows(l, c, self);
+    const auto first = [&](int r, int i) { return m.old_of[size_t(l.new_row(r, i))] < l.from[1].first; };
+    for (int r = 0; r < l.world; ++r) {
+        const int last = l.own - l.to[3].stride;
+        int spare = last - 1;
+        for (int i = l.own - 1; i >= last; --i) {
+            if (!first(r, i)) continue;
+            while (first(r, spare)) --spare;
+            int32_t &a = m.old_of[size_t(l.new_row(r, i))], &b = m.old_of[size_t(l.new_row(r, spare))];
+            std::swap(a, b);
+            m.new_of[size_t(a)] = l.new_row(r, i);
+            m.new_of[size_t(b)] = l.new_row(r, spare);
+            if (r == self) std::swap(m.own[size_t(i)], m.own[size_t(spare)]);
+            --spare;
+        }
+    }
+    const int n = saved_visits(l, c, m);
+    if (saved) *saved = n;
+    if (n < least) {
+        std::iota(m.new_of.begin(), m.new_of.end(), 0);
+        std::iota(m.old_of.begin(), m.old_of.end(), 0);
+        std::iota(m.own.begin(), m.own.end(), 0);
+    }
+    place_pairs(l, c, m);
     return m;
 }
 

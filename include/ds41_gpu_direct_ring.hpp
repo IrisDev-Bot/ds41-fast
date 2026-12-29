@@ -4480,14 +4480,34 @@ static __global__ void ds41_ring_reduce_rs_f32_to_bf16_kernel(
 // its kernels: it is empty and comes last.
 struct RingRowsInOrder {
     __device__ __forceinline__ static int cols(int band_cols) { return band_cols; }
-    __device__ __forceinline__ uint64_t operator()(uint64_t row) const { return row; }
+    template <class T>
+    __device__ __forceinline__ T* at(T* out, uint64_t row, uint64_t stride) const { return out + row * stride; }
 };
 // DS41_PREFILL_W2_GROUP. Its bands have one width: a division by a constant pays for the table.
 struct RingRowsFromTable {
     static constexpr int kBandCols = 512;
     const int32_t* to;
     __device__ __forceinline__ static int cols(int) { return kBandCols; }
-    __device__ __forceinline__ uint64_t operator()(uint64_t row) const { return static_cast<uint64_t>(__ldg(to + row)); }
+    template <class T>
+    __device__ __forceinline__ T* at(T* out, uint64_t row, uint64_t stride) const {
+        return out + static_cast<uint64_t>(__ldg(to + row)) * stride;
+    }
+};
+// The same on four ranks. There the rows of a rank belong to four parts, each with an output of its own.
+struct RingRowsToParts {
+    static constexpr int kBandCols = 512;
+    const int32_t* to;
+    __nv_bfloat16* out[4];
+    int            first[4]; // row of the rank that a part begins with
+    __device__ __forceinline__ static int cols(int) { return kBandCols; }
+    template <class T>
+    __device__ __forceinline__ T* at(T*, uint64_t i, uint64_t stride) const {
+        const int row = __ldg(to + i);
+        const bool b = row >= first[1], c = row >= first[2], d = row >= first[3];
+        __nv_bfloat16* const base = d ? out[3] : c ? out[2] : b ? out[1] : out[0];
+        const int            from = d ? first[3] : c ? first[2] : b ? first[1] : 0;
+        return reinterpret_cast<T*>(base) + static_cast<uint64_t>(row - from) * stride;
+    }
 };
 
 // Direct-MR Prefill RS Reduce + Stitch-Free RNE BF16 Pack kernel!
@@ -4574,7 +4594,7 @@ __device__ __forceinline__ void ds41_ring_reduce_rs_f32_to_bf16_direct_body(
                     const uint64_t rb = row - static_cast<uint64_t>(split_ma_sp);
                     d2_b[rb * row_v4 + base_v4 + col] = pack;
                 } else {
-                    d2_a[to_row(row) * row_v4 + base_v4 + col] = pack;
+                    to_row.at(d2_a, row, row_v4)[base_v4 + col] = pack;
                 }
             }
         }
@@ -4595,7 +4615,7 @@ __device__ __forceinline__ void ds41_ring_reduce_rs_f32_to_bf16_direct_body(
                     const uint64_t rb = row - static_cast<uint64_t>(split_ma_sp);
                     d_out_bf16_b[rb * static_cast<uint64_t>(dst_row_stride) + static_cast<uint64_t>(band_col_base) + col] = bv;
                 } else {
-                    d_out_bf16[to_row(row) * static_cast<uint64_t>(dst_row_stride) + static_cast<uint64_t>(band_col_base) + col] = bv;
+                    to_row.at(d_out_bf16, row, static_cast<uint64_t>(dst_row_stride))[static_cast<uint64_t>(band_col_base) + col] = bv;
                 }
             }
         }

@@ -1970,8 +1970,9 @@ bool Ds41Tp4Runtime::init(
                      weights_->rank(), ds41::tp::features_off(tp_policy_).c_str(),
                      sharded_max_m_ > 0 ? "" : ", sharded QKV/Engram/DSpark projections (they need the GPU ring)");
     }
-    if (ds41::w2_group::env_switch(tp_policy_.w2_groups) && !ds41::w2_group::world_ok(weights_->world_size())) {
-        std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_PREFILL_W2_GROUP=1: ignored, it is for two ranks\n", weights_->rank());
+    if (ds41::w2_group::env_switch(tp_policy_.w2_groups) && !ds41::w2_group::world_ok(weights_->world_size()) &&
+        !ds41::w2_group::pair_world_ok(weights_->world_size())) {
+        std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_PREFILL_W2_GROUP=1: ignored, it is for two and four ranks\n", weights_->rank());
     }
     if (ds41::cyclic4_ced::env_tp3_cyclic3_ced()) {
         // The ranks compare ced_cyclic4_on() at startup, so one that decides differently stops the start.

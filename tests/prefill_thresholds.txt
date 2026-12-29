@@ -373,6 +373,8 @@
 2 ds41_prefill_w2_dual_mb_plan.hpp: mb < 12
 2 ds41_prefill_w2_dual_mb_plan.hpp: mb > 16384
 1 ds41_prefill_w2_group.hpp: kMaxGroups = 4
+1 ds41_prefill_w2_group.hpp: kMaxTail = 4096
+1 ds41_prefill_w2_group.hpp: kMinSavedVisits = 300
 1 ds41_prefill_w2_l2reuse_plan.hpp: M <= 128
 1 ds41_prefill_w2_l2reuse_plan.hpp: kMaxP24aL2PinMb = 18
 1 ds41_prefill_w2_resw2.cuh: rows <= 16384
