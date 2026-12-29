@@ -99,6 +99,7 @@ With `--no-vision` passed and `--glp` unset, the engine adds `0 B` of VRAM and `
 
 - **Text-only invariance.** Text-only requests on a `--vision` server match stock output at `0-ULP`.
 - **Image resize.** The PIL-exact antialiased bicubic algorithm stays within 1 LSB of PIL output (`91.69 dB` PSNR).
+- **Encoder.** At each of 66 stages it is about as close to DeepSeek's own `vision.py` in FP32 as their BF16 code is: 0.96 to 1.19 times their distance in the median (v0.20.4, one Spark, four pictures of 900×900). Over all 32 layers small rounding differences grow, in their code as in ours, so single picture rows are not equal number by number.
 - **MoE routing.** Image rows use `bias_vl` and text rows keep the stock bias. Row mapping is tested across L20–L39.
 - **Engram masking.** N-gram lookups do not cross image boundaries.
 - **Startup check.** All ranks must agree on `(vision_enabled, has_bias_vl)`.
