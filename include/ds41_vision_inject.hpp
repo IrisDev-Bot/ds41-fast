@@ -194,6 +194,37 @@ struct NewImages {
     }
 };
 
+// Pre-admission decision for images behind a planned prefix start, evaluated BEFORE checking
+// live MemAvailable or evicting parked conversations: a request that can never fit at once
+// must return DS41_ERR_IMAGE_DATA (for the frontend's 400) without dropping stored chats.
+enum class AdmitPrecheck : uint8_t {
+    kOk            = 0,
+    kTooManyOrRows = 1,
+    kPixelsExceedCap = 2,
+};
+
+constexpr AdmitPrecheck precheck_new_images(
+    const NewImages& n,
+    uint32_t host_mib,
+    uint64_t max_rows = kVisionMaxTokensPerReq
+) noexcept {
+    if (!n.allowed(max_rows)) return AdmitPrecheck::kTooManyOrRows;
+    if (!n.fit_at_once(host_mib, max_rows)) return AdmitPrecheck::kPixelsExceedCap;
+    return AdmitPrecheck::kOk;
+}
+
+// Counts whether an image's patch bytes must fit inside the frontend host pixel budget on the
+// next submission: always when patches are already present, always in sync mode when unencoded,
+// and in async mode when a deferred cache verification will carry patches back for comparison.
+constexpr bool image_counts_toward_host_pixels(
+    bool has_patches,
+    bool has_features,
+    bool async_enabled,
+    bool verify_flag
+) noexcept {
+    return has_patches || (!has_features && (!async_enabled || verify_flag));
+}
+
 // Fail-closed validation of all image spans against prompt_tokens. How many rows of them are needed is not known here.
 inline bool validate_vl_image_spans(
     const int32_t* prompt_tokens,

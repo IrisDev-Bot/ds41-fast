@@ -1022,16 +1022,24 @@ void test_engine_order() {
     in_order(api, {"ds41::vision_job::effective(", ".picture_defaults,", "eng->vision_enabled, eng->vision_tp_enabled, eng->vision_dp_enabled);", ".picture_defaults) {",
                    "eng->vision_row_limit_bytes = ds41::vision::vision_row_limit("});
     // Parked prompts make room for an image on any number of ranks.
-    // What a refused image needed belongs to its request: a later one that fails for another reason must not use it.
-    in_order(api, {"static ds41_status_t ds41_engine_submit_internal(", "std::lock_guard<std::mutex> lk(engine->mu);", "engine->vision_refused_need_mib = 0u;",
-                   "engine->vision_refused_need_mib = floor_mib + need_mib;", "submit_images_make_room("});
+    // What a refused image needed belongs to its request attempt: concurrent or later requests cannot clobber it.
+    in_order(api, {"static ds41_status_t ds41_engine_submit_internal(", "uint64_t* out_vision_refused_need_mib = nullptr",
+                   "if (out_vision_refused_need_mib) *out_vision_refused_need_mib = 0u;",
+                   "ds41::vision::image_counts_toward_host_pixels(",
+                   "ds41::vision::precheck_new_images(n, opts ? opts->vision_host_mib : 0u, max_new_rows)",
+                   "return DS41_ERR_IMAGE_DATA;",
+                   "if (out_vision_refused_need_mib) *out_vision_refused_need_mib = floor_mib + need_mib;", "submit_images_make_room("});
     // The prefix of a request is on the list from the ask to the last submit.
     const char* put = "wait_with_prefix();";
-    // Images are asked for after the checks of the rows, so that nothing is encoded for a request that is refused then.
-    in_order(api, {"const auto admitted = [&]() -> ds41_status_t {", "if (have_data) return DS41_OK;", put, "return DS41_ERR_IMAGE_DATA;", "return admitted();",
-                   "outstanding vision slabs", "rows_need_mib(vis_slab_bytes, have_data ? 0u : missing_vis_bytes(start), engine->vision_async_enabled);", "engine->vision_refused_need_mib = floor_mib + need_mib;", put,
+    // Images that cannot fit at once return DS41_ERR_IMAGE_DATA before the RAM check so parked chats are not dropped before a 400.
+    // Otherwise images are asked for after the checks of the rows, so that nothing is encoded for a request that is refused then.
+    in_order(api, {"ds41::vision::precheck_new_images(", "return DS41_ERR_IMAGE_DATA;",
+                   "const auto admitted = [&]() -> ds41_status_t {", "if (have_data) return DS41_OK;", put, "return DS41_ERR_IMAGE_DATA;", "return admitted();",
+                   "outstanding vision slabs", "rows_need_mib(vis_slab_bytes, have_data ? 0u : missing_vis_bytes(start), engine->vision_async_enabled);",
+                   "if (out_vision_refused_need_mib) *out_vision_refused_need_mib = floor_mib + need_mib;", put,
                    "return DS41_ERR_OOM_FLOOR;", "return admitted();"});
-    in_order(api, {"submit_images_make_room(", "engine->vision_waiting_prefixes.drop(params->request_id);", "std::exchange(engine->vision_refused_need_mib, 0u);",
+    in_order(api, {"submit_images_make_room(", "uint64_t refused_need_mib = 0u;", "refused_need_mib = 0u;",
+                   "&refused_need_mib);", "engine->vision_waiting_prefixes.drop(params->request_id);", "std::exchange(refused_need_mib, 0u);",
                    "make_room_for_vision_locked(engine, need_mib, own_tokens);", "no_longer_waiting();", "ds41_status_t st = submit();", "round < 2;", "st = make_room(round == 0 ? 0u : prompt_len +", "st = submit();", "if (st != DS41_ERR_IMAGE_DATA) no_longer_waiting();"});
     in_order(api, {"ds41_status_t ds41_engine_vision_begin(", "vision_encoder_need_mib(engine, vgrid)", "engine->vision_jobs.begin(", "*out_job, encoder_mib,",
                    "room = make_room_for_vision_locked(engine, need_mib, 0u);", "MakeRoom::kFatal) return ds41::vision_job::MemoryView{};",

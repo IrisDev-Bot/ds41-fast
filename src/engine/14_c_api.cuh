@@ -2561,9 +2561,11 @@ static ds41_status_t ds41_engine_submit_internal(
     ds41_image_ref_t* images,
     size_t num_images,
     const ds41_submit_opts_t* opts = nullptr,
-    uint32_t* out_cached_tokens = nullptr
+    uint32_t* out_cached_tokens = nullptr,
+    uint64_t* out_vision_refused_need_mib = nullptr
 ) {
     if (out_cached_tokens) *out_cached_tokens = 0u;
+    if (out_vision_refused_need_mib) *out_vision_refused_need_mib = 0u;
     const bool has_vision = (num_images > 0u);
     if (!engine || !params || (!prompt_tokens && prompt_len > 0)) {
         std::fprintf(stderr, "[ds41_engine] submit rejected: null engine/params/prompt_tokens (prompt_len=%zu)\n", prompt_len);
@@ -2647,7 +2649,6 @@ static ds41_status_t ds41_engine_submit_internal(
         const bool prefix_ok = !has_vision || engine->prefix_xmodal_enabled;
 
         std::lock_guard<std::mutex> lk(engine->mu);
-        engine->vision_refused_need_mib = 0u; // of an earlier request that was refused twice
         const bool reuse_ok = prefix_ok && !fault_cleanup_pending_locked(engine);
         const uint64_t bcast_epoch_start = engine->cluster.ctrl_broadcast_epoch();
         bool vis_sync_lost = false;
@@ -2703,7 +2704,11 @@ static ds41_status_t ds41_engine_submit_internal(
                 ++n.images;
                 n.rows += im.span_len;
                 if (!im.patches_f32 && !im.features_bf16) ++n.missing;
-                if (im.patches_f32 || (!im.features_bf16 && !engine->vision_async_enabled)) n.patches += static_cast<uint64_t>(im.n_vit_h) * im.n_vit_w;
+                if (ds41::vision::image_counts_toward_host_pixels(
+                        im.patches_f32 != nullptr, im.features_bf16 != nullptr,
+                        engine->vision_async_enabled, (im.flags & DS41_IMAGE_FLAG_VERIFY) != 0u)) {
+                    n.patches += static_cast<uint64_t>(im.n_vit_h) * im.n_vit_w;
+                }
             }
             return n;
         };
@@ -2726,11 +2731,21 @@ static ds41_status_t ds41_engine_submit_internal(
                     have_data = false;
                 }
             }
-            if (const auto n = new_images(start); !n.allowed(max_new_rows)) {
-                std::fprintf(stderr, "[ds41_engine] submit_vl rejected req=%llu: %llu images with %llu tokens behind the reused %d tokens, "
-                             "at most %u with %u\n", static_cast<unsigned long long>(params->request_id),
-                             static_cast<unsigned long long>(n.images), static_cast<unsigned long long>(n.rows), start,
-                             ds41::vision::kVisionMaxNewImages, max_new_rows);
+            const auto n = new_images(start);
+            const auto pre = ds41::vision::precheck_new_images(n, opts ? opts->vision_host_mib : 0u, max_new_rows);
+            if (pre != ds41::vision::AdmitPrecheck::kOk) {
+                if (pre == ds41::vision::AdmitPrecheck::kTooManyOrRows) {
+                    std::fprintf(stderr, "[ds41_engine] submit_vl rejected req=%llu: %llu images with %llu tokens behind the reused %d tokens, "
+                                 "at most %u with %u\n", static_cast<unsigned long long>(params->request_id),
+                                 static_cast<unsigned long long>(n.images), static_cast<unsigned long long>(n.rows), start,
+                                 ds41::vision::kVisionMaxNewImages, max_new_rows);
+                } else {
+                    const uint32_t host_mib = (opts && opts->vision_host_mib != 0u) ? opts->vision_host_mib : 256u;
+                    const uint64_t need_mib = (n.patches * ds41::vision::kVisionPatchDim * sizeof(float) + 1048575ULL) >> 20;
+                    std::fprintf(stderr, "[ds41_engine] submit_vl rejected req=%llu: needed pixels %llu MiB behind the reused %d tokens exceed %u MiB cap\n",
+                                 static_cast<unsigned long long>(params->request_id),
+                                 static_cast<unsigned long long>(need_mib), start, host_mib);
+                }
                 return DS41_ERR_IMAGE_DATA;
             }
             // The images are asked for once their rows have room. A refusal after all of them were encoded would waste that time.
@@ -2791,7 +2806,7 @@ static ds41_status_t ds41_engine_submit_internal(
                     }
                 }
                 if (avail_mib < floor_mib + need_mib) {
-                    engine->vision_refused_need_mib = floor_mib + need_mib;
+                    if (out_vision_refused_need_mib) *out_vision_refused_need_mib = floor_mib + need_mib;
                     wait_with_prefix();
                     std::fprintf(stderr,
                         "[ds41_engine] submit_vl rejected req=%llu: MemAvailable=%zu MiB < floor(%llu)+need(%zu) MiB\n",
@@ -4780,9 +4795,11 @@ static ds41_status_t submit_images_make_room(
     const ds41_submit_opts_t* opts,
     uint32_t* out_cached_tokens
 ) {
+    uint64_t refused_need_mib = 0u;
     const auto submit = [&] {
+        refused_need_mib = 0u;
         return ds41_engine_submit_internal(
-            engine, params, prompt_tokens, prompt_len, images, num_images, opts, out_cached_tokens);
+            engine, params, prompt_tokens, prompt_len, images, num_images, opts, out_cached_tokens, &refused_need_mib);
     };
     if (!engine || !params) return submit();
     // A submit that asks for images puts its prefix on the list.
@@ -4792,7 +4809,7 @@ static ds41_status_t submit_images_make_room(
     };
     const auto make_room = [&](uint64_t own_tokens) {
         std::lock_guard<std::mutex> lk(engine->mu);
-        const uint64_t need_mib = std::exchange(engine->vision_refused_need_mib, 0u);
+        const uint64_t need_mib = std::exchange(refused_need_mib, 0u);
         if (need_mib == 0u || engine_has_terminal_fault(engine)) return DS41_ERR_OOM_FLOOR;
         const auto room = make_room_for_vision_locked(engine, need_mib, own_tokens);
         if (room == ds41::kv_vmm::MakeRoom::kFatal) {

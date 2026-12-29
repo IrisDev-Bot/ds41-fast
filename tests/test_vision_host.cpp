@@ -448,6 +448,32 @@ static void test_narrow_grids_caps_checkpoint_and_agreement() {
         assert(fit(27u, 27u * 968u, 27u * hd, 512u) && !fit(27u, 27u * 968u, 27u * hd, 500u));
         assert(!fit(28u, 28u * 968u, 0u, 1024u));
         assert((NewImages{26u, 26u * 968u, 26u * hd, 0u}.fit_at_once(256u))); // it has them all already
+        // Pre-admission gate rejects pixel-cap violations before live-RAM eviction (400 instead of evicting parked chats),
+        // including deferred cache verification in async mode while keeping ordinary async encoder jobs exempt.
+        assert(precheck_new_images(NewImages{14u, 14u * 968u, 14u * hd, 14u}, 256u) == AdmitPrecheck::kPixelsExceedCap);
+        assert(precheck_new_images(NewImages{13u, 13u * 968u, 13u * hd, 13u}, 256u) == AdmitPrecheck::kOk);
+        assert(precheck_new_images(NewImages{14u, 14u * 968u, 14u * hd, 0u}, 256u) == AdmitPrecheck::kOk);
+        assert(precheck_new_images(NewImages{129u, 129u * 184u, 0u, 129u}, 256u) == AdmitPrecheck::kTooManyOrRows);
+        assert(!image_counts_toward_host_pixels(/*has_patches=*/false, /*has_features=*/false, /*async=*/true, /*verify=*/false));
+        assert(image_counts_toward_host_pixels(/*has_patches=*/false, /*has_features=*/false, /*async=*/true, /*verify=*/true));
+        assert(image_counts_toward_host_pixels(/*has_patches=*/false, /*has_features=*/false, /*async=*/false, /*verify=*/false));
+        assert(!image_counts_toward_host_pixels(/*has_patches=*/false, /*has_features=*/true, /*async=*/true, /*verify=*/true));
+        assert(image_counts_toward_host_pixels(/*has_patches=*/true, /*has_features=*/true, /*async=*/true, /*verify=*/true));
+        // Simulate 76 cached 544x544 images with verify=true in async mode (260 MiB > 256 MiB cap):
+        // precheck MUST reject before any RAM eviction!
+        {
+            const uint64_t p544 = 39u * 39u;
+            NewImages async_verify{};
+            NewImages async_plain{};
+            for (int i = 0; i < 76; ++i) {
+                ++async_verify.images; async_verify.rows += 184u; ++async_verify.missing;
+                if (image_counts_toward_host_pixels(false, false, true, true)) async_verify.patches += p544;
+                ++async_plain.images; async_plain.rows += 184u; ++async_plain.missing;
+                if (image_counts_toward_host_pixels(false, false, true, false)) async_plain.patches += p544;
+            }
+            assert(precheck_new_images(async_verify, 256u) == AdmitPrecheck::kPixelsExceedCap);
+            assert(precheck_new_images(async_plain, 256u) == AdmitPrecheck::kOk);
+        }
         std::vector<int32_t> prompt(n_imgs * s + 16u, ds41::kImageTokenId);
         std::vector<ImageSpanMeta> spans;
         for (size_t i = 0u; i < n_imgs; ++i) {

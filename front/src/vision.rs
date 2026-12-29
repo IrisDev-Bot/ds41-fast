@@ -607,7 +607,7 @@ impl PreparedImage {
             n_llm_w: self.n_llm_w,
             span_start: self.span_start,
             span_len: self.span_tokens,
-            flags: if verify { ffi::DS41_IMAGE_FLAG_VERIFY } else { 0 },
+            flags: if verify && self.features.is_some() { ffi::DS41_IMAGE_FLAG_VERIFY } else { 0 },
             result: 0,
         }
     }
@@ -2126,5 +2126,18 @@ mod tests {
             elapsed < Duration::from_millis(500),
             "#33 50k empty fixed-Huffman blocks took {elapsed:?} (fixed table not reused)"
         );
+    }
+
+    #[test]
+    fn ffi_ref_marks_verify_only_for_cached_images() {
+        let grid = Grid { n_vit_h: 6, n_vit_w: 6, n_llm_h: 2, n_llm_w: 2, span_tokens: 7 };
+        let mut uncached = PreparedImage::from_grid(grid, [1u8; 32], None, Vec::new()).unwrap();
+        assert_eq!(uncached.ffi_ref(true).flags & ffi::DS41_IMAGE_FLAG_VERIFY, 0);
+        assert_eq!(uncached.ffi_ref(false).flags & ffi::DS41_IMAGE_FLAG_VERIFY, 0);
+
+        let feat = Arc::new(FeatureBuf::zeroed(7 * 5120).unwrap());
+        let mut cached = PreparedImage::from_grid(grid, [2u8; 32], Some(feat), Vec::new()).unwrap();
+        assert_ne!(cached.ffi_ref(true).flags & ffi::DS41_IMAGE_FLAG_VERIFY, 0);
+        assert_eq!(cached.ffi_ref(false).flags & ffi::DS41_IMAGE_FLAG_VERIFY, 0);
     }
 }
