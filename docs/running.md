@@ -660,7 +660,7 @@ The launcher does the same before each start if `sudo` works without a password 
 
 ### A client that reads too slowly
 
-The server keeps up to 256 steps of a stream for a client that does not read, on top of what the network holds. Then it stops this request, so that it does not hold up the others. The stream ends with the error `the client did not read the answer fast enough`, the log names the request, and `/metrics` counts it in `ds41_slow_clients_total`. This is not a fault of the engine: `/health` stays at 200. Answers without a stream are not affected.
+The server keeps up to 256 steps of a stream for a client that does not read, on top of what the network holds. Then it stops this request, so that it does not hold up the others. The stream ends with the error `the client did not read the answer fast enough` (with the code `client_too_slow` on `/v1/chat/completions` and `/v1/completions`), the log usually names the request, and `/metrics` counts it in `ds41_slow_clients_total`. This is not a fault of the engine: `/health` stays at 200. Answers without a stream are not affected.
 
 ### After an error that stops the engine
 

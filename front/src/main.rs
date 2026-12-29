@@ -1980,10 +1980,9 @@ impl StepSender {
 
     /// False: nobody reads any more, or the client of a stream reads too slowly; then its handler gets `SLOW_CLIENT` behind the
     /// queue. Without a stream no client holds up the reader. If it falls behind, the queue grows, at most to `max_tokens`.
-    fn send(&self, req_id: u64, batch: StepBatch) -> bool {
+    fn send(&self, batch: StepBatch) -> bool {
         if self.reserve.unread_of_stream() >= self.max_unread {
             SLOW_CLIENTS.fetch_add(1, Ordering::Relaxed);
-            eprintln!("ds41-serve: request {req_id} stopped: its client reads too slowly, {} steps of the answer are waiting", self.max_unread);
             self.fail(SLOW_CLIENT);
             return false;
         }
@@ -3192,7 +3191,7 @@ fn dispatch_step(
         return None;
     }
     if let Some(tx) = active.get(&req_id) {
-        if tx.send(req_id, batch) {
+        if tx.send(batch) {
             return None;
         }
     }
@@ -3252,7 +3251,7 @@ fn send_early(
         let sent = !failed.contains(&t.request_id)
             && active
                 .get(&t.request_id)
-                .is_some_and(|tx| tx.send(t.request_id, StepBatch::from_slice(std::slice::from_ref(t))));
+                .is_some_and(|tx| tx.send(StepBatch::from_slice(std::slice::from_ref(t))));
         if !sent && !failed.contains(&t.request_id) {
             failed.push(t.request_id);
         }
@@ -4040,6 +4039,7 @@ impl StepRecv<'_> {
             let result = match self {
                 StepRecv::Driver {
                     driver,
+                    req_id,
                     rx,
                     finished,
                     pacer,
@@ -4048,6 +4048,9 @@ impl StepRecv<'_> {
                     ..
                 } => {
                     let Ok(result) = pacer.recv_timeout(rx, slice) else { continue };
+                    if matches!(result, Err(SLOW_CLIENT)) { // not in the driver, whose thread must not wait for the log
+                        eprintln!("ds41-serve: request {req_id} stopped: its client reads the stream too slowly");
+                    }
                     // The driver already reaps failed requests and dropped senders.
                     if result.is_err() {
                         *finished = true;
@@ -10020,10 +10023,10 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             let reserve = pace::Reserve::of_stream();
             let (tx, rx) = StepSender::new(Arc::clone(&reserve), 2);
             let mut reader = pacer(&reserve);
-            assert!(tx.send(1, batch()) && tx.send(1, batch()));
+            assert!(tx.send(batch()) && tx.send(batch()));
             assert_eq!(reader.recv_timeout(&rx, soon).unwrap().unwrap().len(), 1);
-            assert!(tx.send(1, batch()), "one was read");
-            assert!(!tx.send(1, batch()));
+            assert!(tx.send(batch()), "one was read");
+            assert!(!tx.send(batch()));
             drop(tx);
             assert!((0..2).all(|_| reader.recv_timeout(&rx, soon).unwrap().is_ok()));
             assert_eq!(reader.recv_timeout(&rx, soon).unwrap().err(), Some(SLOW_CLIENT));
@@ -10031,10 +10034,10 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             let reserve = Arc::default();
             let (tx, rx) = StepSender::new(Arc::clone(&reserve), 2);
             let mut reader = pacer(&reserve);
-            assert!((0..1000).all(|_| tx.send(1, batch())));
+            assert!((0..1000).all(|_| tx.send(batch())));
             assert!((0..1000).all(|_| reader.recv_timeout(&rx, soon).unwrap().is_ok()));
             drop(rx);
-            assert!(!tx.send(1, batch()), "nobody reads any more");
+            assert!(!tx.send(batch()), "nobody reads any more");
         }
     }
 
