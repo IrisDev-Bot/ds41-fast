@@ -190,6 +190,7 @@ The next ones make the engine faster. None of them changes the output. `0` turns
 | `DS41_TP2_EVICTION` | `corouted-next` | Keeps the experts that usually come next; `corouted` and `lfu` are the older rules |
 | `DS41_TP2_WS_LOAN` | `1` | Experts use the prompt buffers while no prompt is read, about 215 more places |
 | `DS41_OFFLOAD_ROUTER_PRED` | `1` | Reads experts ahead, as the router of the next layer picks them (`DS41_OFFLOAD_ROUTER_PRED_K=5` per layer) |
+| `DS41_OFFLOAD_READ_AHEAD_TAIL` | `1` | These early reads begin a little before the needed ones have ended, so the drive has no pause |
 | `DS41_TP2_PROMO_STREAM` | `1` | Missing experts are copied to RAM while the model already runs on |
 | `DS41_TP2_COLD_BESIDE` | `1` | Experts from the SSD are computed beside the ones in RAM |
 | `DS41_TP2_DECODE_STREAM` | `1` | Faster kernels for the experts of a decode step |

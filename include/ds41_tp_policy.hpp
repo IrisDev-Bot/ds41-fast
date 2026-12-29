@@ -91,6 +91,7 @@ struct TpFeaturePolicy {
     bool plan_in_range    = false; // W = 4: DS41_SAMPLED_STREAM_PLAN only at some temperatures, without thinking (TreeCostV2Config)
     bool whole_mhc        = false; // W = 1: a prefill chunk has all rows on this rank for its mHC steps (DS41_PREFILL_MHC_W1)
     bool rotate_idle      = false; // W = 1: a rotated expert is copied while the GPU waits for a later layer (DS41_TP1_ROTATE_IDLE)
+    bool read_ahead_tail  = false; // W = 1: the read ahead begins behind the last bytes of a demand read (DS41_OFFLOAD_READ_AHEAD_TAIL)
     bool shared_copy      = false; // W = 1: a shared prefill pass copies cold experts to scratch memory (DS41_PREFILL_SHARED_COPY)
     bool renamed_copies   = false; // W = 3: when no earlier text fits word for word, drafts from one with other names (SkeletonSamIndex)
     bool prefix_branches  = false; // W in {1, 2, 4}: DS41_PREFIX_BRANCHES, another choice of the cached states that go first
@@ -131,6 +132,7 @@ constexpr TpFeaturePolicy tp_feature_policy(TpCapabilities c) noexcept {
     p.plan_in_range     = four;
     p.whole_mhc         = c.world_size == 1;
     p.rotate_idle       = c.world_size == 1;
+    p.read_ahead_tail   = c.world_size == 1; // not measured on two
     p.shared_copy       = c.world_size == 1;
     p.renamed_copies    = c.world_size == 3; // costs more than it brings on the others, not measured on three
     p.prefix_branches   = eq_shares; // neither calculated nor run on three

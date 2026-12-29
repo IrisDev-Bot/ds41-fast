@@ -485,7 +485,10 @@ std::vector<Row> table() {
             // On at one node only.
             const auto on = [](int w) { return ds41::router_pred::doorbell_first_from(w, std::getenv("DS41_OFFLOAD_DOORBELL_FIRST")); };
             return on(2) || on(3) || on(4) ? "other" : b(on(1)); }},
-        {"DS41_OFFLOAD_READ_AHEAD_TAIL", "0", kOptIn, [] { return b(ds41::tp2::resolve_read_ahead_tail(std::getenv("DS41_OFFLOAD_READ_AHEAD_TAIL"))); }},
+        {"DS41_OFFLOAD_READ_AHEAD_TAIL", "1", kOn, [] {
+            // On at one node only.
+            const auto on = [](int w) { return ds41::tp2::resolve_read_ahead_tail(std::getenv("DS41_OFFLOAD_READ_AHEAD_TAIL"), ds41::tp::tp_feature_policy(w).read_ahead_tail); };
+            return on(2) || on(3) || on(4) ? "other" : b(on(1)); }},
         {"DS41_OFFLOAD_READ_WINDOW", "0", kOptIn, [] { return b(ds41::tp2::resolve_read_window(std::getenv("DS41_OFFLOAD_READ_WINDOW"))); }},
         {"DS41_OFFLOAD_ALIGNED_READS", "1", kOn, [] {
             // On at one and two nodes, and only on a drive like the measured one.

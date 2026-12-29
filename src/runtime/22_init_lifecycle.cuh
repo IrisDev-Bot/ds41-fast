@@ -3331,7 +3331,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     std::fprintf(stderr, "[ds41_tp2_nvme] rank=%d reads: at most %u KiB per drive command, expert file in %zu extents, %s%s%s\n",
                  weights_->rank(), dec_ucfg.drive.command_bytes / 1024u, dec_ucfg.drive.borders.size() + 1u,
                  dec_ucfg.align_bytes > 0u ? "aligned" : "plain", why_plain != nullptr ? ": " : "", why_plain != nullptr ? why_plain : "");
-    const bool ahead_tail = ds41::tp2::resolve_read_ahead_tail(std::getenv("DS41_OFFLOAD_READ_AHEAD_TAIL"));
+    const bool ahead_tail = ds41::tp2::resolve_read_ahead_tail(std::getenv("DS41_OFFLOAD_READ_AHEAD_TAIL"), tp_policy_.read_ahead_tail);
     if (ahead_tail) dec_ucfg.read_ahead_chunks = ds41::tp2::kReadAheadTailChunks;
 
     // Initialize primary decode and isolated prefill cold-bank io_uring engines (shared read-only O_DIRECT fd).
