@@ -6005,7 +6005,8 @@ private:
     bool  tp2_w2_short_ = false;  // a layer had no room, which the log tells once
     // DS41_PREFILL_W2_GROUP (include/ds41_prefill_w2_group.hpp), for the single W2 pass only.
     bool init_tp2_groups();
-    void release_tp2_groups() noexcept;
+    void release_tp2_groups(bool preserve_gpu_bufs) noexcept;
+    bool tp2_groups_for(int rows) const noexcept; // may a chunk of the single W2 pass sort its rows? Every rank finds the same
     bool tp2_launch_groups(int rows, const int32_t* d_num_active, std::string* err_out);
     void tp2_take_groups(int layer, Tp2PrefillChunk& chunk) noexcept; // or not, if the counts promise nothing
     bool     tp2_group_ready_ = false;

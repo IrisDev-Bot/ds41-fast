@@ -3759,7 +3759,7 @@ void Ds41Tp4Runtime::destroy_nvme_offload(bool preserve_gpu_bufs) noexcept {
     freep(d_tp2_join_expert_rows_);
     freep(d_tp2_join_pair_rw_);
     freep(d_tp2_join_pair_slot_);
-    release_tp2_groups();
+    release_tp2_groups(preserve_gpu_bufs);
 
     tp2_doorbell_dev_ = nullptr;
     freeh(tp2_doorbell_host_);

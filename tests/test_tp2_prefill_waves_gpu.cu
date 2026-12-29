@@ -82,7 +82,7 @@ using ds41::runtime::Tp2WaveLaunch;
 constexpr int kMostRows = 18432; // a full chunk that takes a short rest along
 // Also around the fewest rows of the single W2 pass.
 constexpr int kRowsDefault[] = {129, 512, 1000, 2048, 3584, 4100, 8192, ow::kMinRowsDefault - 1, ow::kMinRowsDefault,
-                                ow::kMinRowsDefault + 1, 16384, 18429, kMostRows};
+                                ow::kMinRowsDefault + 1, 16384, 18425, 18429, 18430, 18431, kMostRows};
 constexpr int kSms = 48, kGuardPairs = 256;
 constexpr auto kRaw = ds41::tp::make_offload_blob_offsets(kI);
 constexpr size_t kSlot = kRaw.slot_bytes, kPacked = ds41::tp2::compact_slot_layout(kI).stride_bytes;
@@ -317,13 +317,14 @@ struct Rig {
         for (int b = 0; b < 2; ++b) for (cudaEvent_t* e : {&loaded[b], &used[b]}) CHECK_CUDA(cudaEventCreate(e));
     }
 
-    // The tile list of a launch from the kernel of the runtime, which also clears the counter of W2. Everything behind the
-    // counter keeps a wrong value, so W2 stops if it is not cleared.
+    // The tile list of a launch as the runtime makes it: the counters of the wave are cleared, everything behind them keeps
+    // a wrong value.
     Buf<int32_t> sparse_ei{size_t(kE)}, sparse{1};
     void wave_tiles_of(const int32_t* first, const int32_t* d_experts, int32_t* d_tiles) {
         CHECK_CUDA(cudaMemsetAsync(ctr.p, 0x55, ctr.bytes(), compute));
+        CHECK_CUDA(cudaMemsetAsync(ctr.p, 0, 4 * sizeof(uint32_t), compute));
         ds41::runtime::rt_moe_split_sparse_dense_w1w3_kernel<<<1, kE, 0, compute>>>(
-            first, d_experts, 0, tma::kTileRows, tma::kTileCap, sparse_ei.p, sparse.p, tile_ei.p, tile_moff.p, d_tiles, ctr.p);
+            first, d_experts, 0, tma::kTileRows, tma::kTileCap, sparse_ei.p, sparse.p, tile_ei.p, tile_moff.p, d_tiles, nullptr);
         CHECK_CUDA(cudaGetLastError());
     }
     // Clears what a sweep writes and plans its waves.

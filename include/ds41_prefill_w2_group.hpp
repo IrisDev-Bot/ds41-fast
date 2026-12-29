@@ -182,6 +182,13 @@ inline constexpr uint64_t agreement_tag() noexcept {
     return h;
 }
 
+// Forgets a buffer and frees it, unless the GPU may still use it (`keep`, after a fence that failed).
+template <class T, class Free>
+void drop(T*& p, bool keep, Free&& free) noexcept {
+    if (p && !keep) free(p);
+    p = nullptr;
+}
+
 // The tables of one pass in one block of memory.
 struct Tables {
     int32_t* key    = nullptr; // [places] rarest expert of the row

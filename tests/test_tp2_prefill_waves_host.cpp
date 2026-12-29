@@ -476,7 +476,20 @@ void test_wiring() {
     CHECK(map != std::string::npos && csr != std::string::npos && map < csr && csr < moe.find("tp2_take_groups(layer_id, chunk)"));
     CHECK(moe.find("tp2_group_.on = false;") < map && has(moe, "(one_w2 && !tp2_group_.on)"));
     // A pass that can stop for a running answer keeps the plain order.
-    CHECK(has(moe, "const bool map = one_w2 && tp2_group_ready_ && prefill_slice_cuts_ == nullptr &&"));
+    CHECK(has(moe, "const bool map = one_w2 && tp2_groups_for(M);"));
+    CHECK(has(waves, "return tp2_group_ready_ && prefill_slice_cuts_ == nullptr && ds41::w2_group::worth_it("));
+    // The comparison of the ranks in front of every pass has the order of the rows in it.
+    CHECK(has(fwd, "if (tp2_one_w2_for(M) && tp2_groups_for(M)) wire ^= ds41::w2_group::agreement_tag();"));
+    // After a failed fence the GPU may still copy into the tables, so the end of the runtime passes its flag on.
+    CHECK(has(init, "release_tp2_groups(preserve_gpu_bufs);") && !has(init, "release_tp2_groups()"));
+    for (const char* mem : {"d_tp2_group_mem_", "h_tp2_group_bounds_"}) CHECK(has(waves, (std::string("ds41::w2_group::drop(") + mem + ", preserve_gpu_bufs, ").c_str()));
+    for (const bool keep : {false, true}) {
+        int freed = 0, some = 0;
+        int* p = &some;
+        ds41::w2_group::drop(p, keep, [&](int*) { ++freed; });
+        ds41::w2_group::drop(p, keep, [&](int*) { ++freed; }); // nothing is left to free
+        CHECK(p == nullptr && freed == (keep ? 0 : 1));
+    }
     for (int w = 1; w <= 4; ++w) CHECK(ds41::tp::tp_feature_policy(w).w2_row_table == ds41::w2_group::world_ok(w));
     CHECK(has(waves, "(tp2_group_ready_ ? ds41::w2_group::agreement_tag() : 0ULL)"));
     CHECK(has(init, "DS41_PREFILL_W2_GROUP=1: ignored"));

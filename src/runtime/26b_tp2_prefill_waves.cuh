@@ -331,14 +331,13 @@ bool Ds41Tp4Runtime::tp2_launch_wave(const Tp2PrefillChunk& c, int s, int ei_beg
     const int32_t* const offs = (c.joined ? d_tp2_join_tab_ + kNumRoutedExperts : d_expert_offs_) + ei_begin;
     const int32_t* const act  = (c.joined ? d_tp2_join_tab_ : d_active_exp_) + ei_begin;
     *h_num = ei_count;
-    const bool scalar = !c.joined && !tp2_wave_tma_ok(c);
-    if ((scalar && !check_cuda(cudaMemsetAsync(ctrs, 0, 4u * sizeof(uint32_t), stream_), "tp2 wave work_ctrs", err_out)) ||
+    if (!check_cuda(cudaMemsetAsync(ctrs, 0, 4u * sizeof(uint32_t), stream_), "tp2 wave work_ctrs", err_out) ||
         !check_cuda(cudaMemcpyAsync(d_num, h_num, sizeof(int32_t), cudaMemcpyHostToDevice, stream_),
                     "tp2 wave num_sub", err_out)) {
         return false;
     }
 
-    if (scalar) {
+    if (!c.joined && !tp2_wave_tma_ok(c)) {
         const uint8_t** const slots = d_tp2_pf_slot_ptrs_ + static_cast<size_t>(bank) * kNumRoutedExperts;
         return check_cuda(ds41::tp2_split_moe::launch_tp2_prefill_w1w3_slots(
                               c.act_fp8, c.act_scale, d_expert_rows_, d_pair_rw_, offs, act, /*d_ei_map=*/nullptr,
@@ -355,7 +354,7 @@ bool Ds41Tp4Runtime::tp2_launch_wave(const Tp2PrefillChunk& c, int s, int ei_beg
     if (with_w2) {
         rt_moe_split_sparse_dense_w1w3_kernel<<<1, kNumRoutedExperts, 0, stream_>>>(
             offs, d_num, 0, tma::kTileRows, tma::kTileCap, d_moe_sparse_ei_, d_moe_num_sparse_,
-            d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_, ctrs);
+            d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_, nullptr);
     }
     Tp2WaveLaunch w{};
     w.act_fp8     = c.act_fp8;
@@ -473,7 +472,7 @@ bool Ds41Tp4Runtime::agree_tp2_one_w2(std::string* err_out) {
         return false;
     }
     tp2_one_w2_ = vote.accepted ? OneW2::On : OneW2::Off;
-    if (!vote.accepted) release_tp2_groups(); // no pass will need the tables
+    if (!vote.accepted) release_tp2_groups(/*preserve_gpu_bufs=*/false); // no pass will need the tables
     if (min_rows > 0) {
         std::fprintf(stderr, "[ds41_tp2] rank=%d one W2 pass per prefill layer: %s%s, at most %d cold experts in a layer, room for %d copies, "
                      "%d experts keep their slot, from %d rows\n",
@@ -498,7 +497,7 @@ bool Ds41Tp4Runtime::init_tp2_groups() {
         cudaHostAlloc(reinterpret_cast<void**>(&h_tp2_group_bounds_), 3u * kNumRoutedExperts * sizeof(int32_t),
                       cudaHostAllocDefault) != cudaSuccess) {
         (void)cudaGetLastError();
-        release_tp2_groups();
+        release_tp2_groups(/*preserve_gpu_bufs=*/false);
         return off("its tables could not be allocated");
     }
     tp2_group_tab_ = wg::Tables::in(d_tp2_group_mem_, places);
@@ -507,14 +506,18 @@ bool Ds41Tp4Runtime::init_tp2_groups() {
     return true;
 }
 
-void Ds41Tp4Runtime::release_tp2_groups() noexcept {
+void Ds41Tp4Runtime::release_tp2_groups(bool preserve_gpu_bufs) noexcept {
     tp2_group_ready_ = false;
     tp2_group_       = {};
     tp2_group_tab_   = {};
-    if (d_tp2_group_mem_) (void)cudaFree(d_tp2_group_mem_);
-    if (h_tp2_group_bounds_) (void)cudaFreeHost(h_tp2_group_bounds_);
-    d_tp2_group_mem_    = nullptr;
-    h_tp2_group_bounds_ = nullptr;
+    ds41::w2_group::drop(d_tp2_group_mem_, preserve_gpu_bufs, [](void* p) { (void)cudaFree(p); });
+    ds41::w2_group::drop(h_tp2_group_bounds_, preserve_gpu_bufs, [](void* p) { (void)cudaFreeHost(p); });
+}
+
+// Not in a pass that can stop for a running answer: rank 0 picks the stops by the layer times of earlier ones. All ranks have
+// the pointer or none, from the command that starts the pass, also when it goes on without a further stop.
+bool Ds41Tp4Runtime::tp2_groups_for(int rows) const noexcept {
+    return tp2_group_ready_ && prefill_slice_cuts_ == nullptr && ds41::w2_group::worth_it(rows * kTopK, 0);
 }
 
 // Queues the map of the chunk and the copy of its counts, unless the guard says yes to any count and there is no time line
