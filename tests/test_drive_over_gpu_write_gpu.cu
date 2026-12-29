@@ -383,7 +383,7 @@ int main(int argc, char** argv) {
     cfg.apst_keepalive_ms     = tp2::kApstKeepaliveMs;
     cfg.drive                 = tp2::read_drive_command_map(fd);
     cfg.align_bytes           = tp2::resolve_aligned_reads(1, std::getenv("DS41_OFFLOAD_ALIGNED_READS"), cfg.drive);
-    if (tp2::resolve_read_ahead_tail(std::getenv("DS41_OFFLOAD_READ_AHEAD_TAIL"))) cfg.read_ahead_chunks = tp2::kReadAheadTailChunks;
+    if (tp2::resolve_read_ahead_tail(std::getenv("DS41_OFFLOAD_READ_AHEAD_TAIL"), true)) cfg.read_ahead_chunks = tp2::kReadAheadTailChunks;
     tp2::NvmeArbiter arbiter;
     tp2::Tp2NvmeUringEngine drive;
     if (!drive.init(cfg, tp2::create_linux_uring_backend(), bufs, 1, pad.data(), fd, fd, &arbiter)) { std::fprintf(stderr, "no io_uring ring\n"); return 2; }

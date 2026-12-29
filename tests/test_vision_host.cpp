@@ -433,6 +433,13 @@ static void test_narrow_grids_caps_checkpoint_and_agreement() {
         assert(fit(26u, 26214u, 0u) && !fit(26u, 26215u, 0u) && fit(128u, 128u * 184u, 0u) && !fit(129u, 129u * 184u, 0u));
         assert(fit(27u, 27u * s, 13u * patches) && !fit(27u, 27u * s, 14u * patches));
         assert((NewImages{27u, 27u * s, 14u * patches}.allowed()));
+        // More RAM free after the start: 60 full HD images with 58,080 tokens, up to 216 of them, and never less than before.
+        assert(vision_row_limit(0u) == kVisionMinRowLimitBytes && vision_row_limit(2559u) == kVisionMinRowLimitBytes);
+        assert(vision_row_limit(2560u) == 5u * kVisionRowLimitUnitBytes && vision_row_limit(23000u) == kVisionMaxRowLimitBytes);
+        for (uint64_t mib = 2048u; mib <= 40000u; mib += 61u) assert(5u * vision_row_limit(mib) <= (mib << 20)); // four times for the submit, once for the server
+        assert(vision_tokens_in(vision_row_limit(23000u)) == 209715u && vision_tokens_in(vision_row_limit(4736u)) >= 60u * 968u);
+        assert(NewImages({60u, 60u * 968u, 0u, 60u}).fit_at_once(256u, 209715u) && !NewImages({60u, 60u * 968u, 0u, 60u}).fit_at_once(256u));
+        assert(!NewImages({129u, 129u * 184u, 0u, 0u}).allowed(209715u));
         // A server that was told to take more: 27 full HD images at once with 512 MiB. The other limits stay.
         ImageGridPlan full{};
         assert(plan_image_grid_1214(1920u, 1080u, full) && full.span_tokens == 968u);

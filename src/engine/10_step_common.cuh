@@ -312,7 +312,7 @@ inline void record_slot_history_locked(
 }
 
 // Shared lockstep prepare/finish fork helpers executed identically on Rank 0 & Ranks 1..3!
-inline bool exec_prepare_fork_locked(ds41_engine_t* engine, const WireForkCmd& fc) {
+inline bool exec_prepare_fork_locked(ds41_engine_t* engine, const WireForkCmd& fc, bool solo_prep = false) {
     if (!engine || fc.num_forks < 1 || fc.num_forks > kMaxWireForkBranches) return false;
     int32_t fork_lens[kMaxWireForkBranches] = {1, 1, 1, 1};
     for (int f = 0; f < fc.num_forks; ++f) {
@@ -339,7 +339,7 @@ inline bool exec_prepare_fork_locked(ds41_engine_t* engine, const WireForkCmd& f
     }
     if (!engine->tp4_runtime.kv_pool().prepare_fork_slots(
             fc.src_slot, fc.num_forks, fc.fork_slot, fc.base_pos, fc.j_star,
-            engine->tp4_runtime.stream(), fork_lens)) {
+            engine->tp4_runtime.stream(), fork_lens, solo_prep)) {
         for (int f = 0; f < fc.num_forks; ++f) {
             if (fc.fork_slot[f] >= 0 && static_cast<size_t>(fc.fork_slot[f]) < engine->slot_history.size()) {
                 engine->slot_history[static_cast<size_t>(fc.fork_slot[f])].clear();
@@ -2207,6 +2207,24 @@ inline bool fault_cleanup_pending_locked(const ds41_engine_t* engine) noexcept {
     return std::any_of(engine->reqs.begin(), engine->reqs.end(), [](const auto& r) { return has_numerical_fault(r.second); });
 }
 
+// Rank 0, at the end of a step that began with a suspended pass: which of its owners were cancelled and can end now? None if the
+// pass goes on or somebody has a fault, and nobody whom another request waits for: the next step looks after these. Three nodes
+// leave all of them to the next step: this has not run there.
+inline std::vector<uint64_t> cancelled_owners_to_end_locked(const ds41_engine_t* engine) {
+    std::vector<uint64_t> ids;
+    if (!ds41::tp::tp_feature_policy(static_cast<int>(engine->cfg.world_size)).cancel_ends_now || engine->slice.active() || fault_cleanup_pending_locked(engine)) return ids;
+    for (const auto& p : engine->slice.parts) { // several parts may be of one prompt
+        const uint64_t id = p.request_id;
+        const auto owner = engine->reqs.find(id);
+        if (owner == engine->reqs.end() || !owner->second.cancelled || owner->second.split_key != 0ULL) continue;
+        const bool awaited = std::any_of(engine->reqs.begin(), engine->reqs.end(), [&](const auto& r) {
+            return r.second.inflight_hold.active() && r.second.inflight_hold.leader_id == id;
+        });
+        if (!awaited && std::find(ids.begin(), ids.end(), id) == ids.end()) ids.push_back(id);
+    }
+    return ids;
+}
+
 // Rank 0, between two commands of a step: every held request whose leader completed a chunk or left
 // either attaches, waits on, or joins the prefill queue. Returns false only on a fatal error.
 inline bool resolve_inflight_holds_locked(ds41_engine_t* engine, const std::vector<uint64_t>& req_ids) {
@@ -2628,6 +2646,9 @@ inline bool evict_parked_slot_verified_lockstep_locked(ds41_engine_t* engine, in
 // least recently used lineages while the checkpoint snapshots exceed DS41_PREFIX_CKPT_HOST_MIB.
 // Returns false only if an eviction broadcast failed.
 inline bool enforce_parked_limits_locked(ds41_engine_t* engine, int32_t keep_slot) {
+    if (engine->parked_mgr.branches()) {
+        engine->parked_mgr.set_tree_max(ds41::prefix_limits::tree_max(engine->cfg.max_slots, engine->prefix_ckpt_host_budget));
+    }
     if (engine->prefix_chain_max > 0) {
         for (int32_t v : engine->parked_mgr.lineage_cap_victims(keep_slot, engine->prefix_chain_max)) {
             if (!evict_parked_slot_lockstep_locked(engine, v)) return false;
@@ -3019,8 +3040,9 @@ inline bool kv_vmm_shrink_tick_locked(ds41_engine_t* engine, bool force_now = fa
 
 // Rank 0, after an image was refused for lack of RAM: on an idle server parked prompts must not keep out images, nor on
 // one and two ranks the vision weights. Every rank drops the same prompts and unmaps the same slabs, and confirms it.
-// kEnough: the same request can be tried again. `keep_slot` stays parked (-1: none).
-inline ds41::kv_vmm::MakeRoom make_room_for_vision_locked(ds41_engine_t* engine, uint64_t need_avail_mib, int32_t keep_slot) {
+// kEnough: the same request can be tried again. The prefixes of waiting requests go last, and those they need never.
+// `own_tokens`: context that the request maps itself.
+inline ds41::kv_vmm::MakeRoom make_room_for_vision_locked(ds41_engine_t* engine, uint64_t need_avail_mib, uint64_t own_tokens) {
     using ds41::kv_vmm::MakeRoom;
     if (!engine->kv_vmm_enabled || engine->cfg.rank != 0 || !engine->use_tp4_runtime ||
         !engine->tp4_runtime.is_initialized() || !engine->reqs.empty() || engine->slice.active()) {
@@ -3031,10 +3053,18 @@ inline ds41::kv_vmm::MakeRoom make_room_for_vision_locked(ds41_engine_t* engine,
     if (!pool.vmm_enabled() || pool.has_active_fork() || vmm.mapped_slabs() <= 1) return MakeRoom::kShort;
     // One slab always stays mapped. The request itself may map one more and the headroom.
     const uint64_t slab_mib = (vmm.physical_mapped_bytes() / static_cast<size_t>(vmm.mapped_slabs())) >> 20;
-    const uint64_t spare_mib = slab_mib * static_cast<uint64_t>(pool.vmm_config().headroom_slabs + 1) + 32u;
+    const int own_pages = ds41::kv_growth_pages(pool, -1, static_cast<int>(std::min<uint64_t>(own_tokens, ds41::kMaxCtx)));
+    const uint64_t spare_mib = slab_mib * ds41::kv_vmm::spare_slabs(pool.vmm_config().headroom_slabs, own_pages, vmm.slab_pages()) + 32u;
     int dropped = 0;
-    const MakeRoom r = ds41::kv_vmm::make_room_idle(
-        need_avail_mib, spare_mib, slab_mib * static_cast<uint64_t>(vmm.mapped_slabs() - 1),
+    const MakeRoom r = ds41::vision_job::make_room_beside(
+        engine->vision_waiting_prefixes, std::chrono::steady_clock::now(), need_avail_mib, spare_mib,
+        [&](const std::vector<int32_t>& keep) -> uint64_t {
+            // Of the prefixes to keep, the largest one stays mapped for sure. The others may share its pages.
+            int pages = 1;
+            for (const int32_t slot : keep) pages = std::max(pages, ds41::kv_growth_pages(pool, -1, engine->parked_mgr.parked_slot_kv_tokens(slot)));
+            const int slabs = (pages + vmm.slab_pages() - 1) / vmm.slab_pages();
+            return slab_mib * static_cast<uint64_t>(std::max(0, vmm.mapped_slabs() - slabs));
+        },
         [](uint64_t& mib) {
             size_t v = 0u;
             const bool known = read_proc_memavailable_mib(v);
@@ -3042,8 +3072,10 @@ inline ds41::kv_vmm::MakeRoom make_room_for_vision_locked(ds41_engine_t* engine,
             return known;
         },
         [&] { return kv_vmm_shrink_tick_locked(engine, /*force_now=*/true, need_avail_mib + spare_mib); },
-        [&]() -> int {
-            const int32_t victim = engine->parked_mgr.select_lru_evict_slot(keep_slot);
+        [&](const std::vector<int32_t>& keep) -> int {
+            if (vmm.mapped_slabs() <= 1) return 0; // nothing left to unmap: dropping more prompts frees no RAM
+            const int32_t victim = engine->parked_mgr.select_lru_evict_slot_if(
+                [&](int32_t slot) { return std::find(keep.begin(), keep.end(), slot) == keep.end(); });
             if (victim < 0) return 0;
             if (!evict_parked_slot_lockstep_locked(engine, victim)) return -1;
             ++dropped;

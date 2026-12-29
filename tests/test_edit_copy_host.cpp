@@ -16,6 +16,8 @@
 #include <utility>
 #include <vector>
 
+#include <unistd.h>
+
 static long g_room = -1; // so many more allocations succeed; negative: all
 static bool g_ran_out = false;
 void* operator new(std::size_t n) {
@@ -79,6 +81,207 @@ static void test_numbered_lines() {
     Toy toy;
     const Walk w = walk(toy, p, a, a.find("3. "));
     CHECK(w.covered() > 0.85, "numbered lines: covered %.2f", w.covered());
+}
+// DS41_EDIT_COPY_GUTTER: an answer copies lines of a file that a tool showed with a number in front of each.
+struct Pair { // the same request with the rule off and on
+    Toy toy;
+    std::unique_ptr<EditCopy> e[2];
+    std::vector<int32_t> ids;
+    Pair(const std::string& prompt, const std::string& answer) {
+        const auto p = toy.encode(prompt); ids = toy.encode(answer);
+        for (const int on : {0, 1}) { ds41::edit_copy::Params q; q.gutter = on; e[on] = std::make_unique<EditCopy>(tokenizer(toy), q); e[on]->store_prompt(p.data(), p.size()); e[on]->catch_up(); }
+    }
+    void append(int32_t t) { for (auto& x : e) x->append(t); }
+    std::string text(const Draft& d) const { std::string s; for (int i = 0; i < d.n; ++i) s += toy.tok[static_cast<size_t>(d.token[i])]; return s; }
+};
+static bool same(const Draft& a, const Draft& b) { return a.n == b.n && std::equal(a.token, a.token + a.n, b.token) && std::equal(a.p, a.p + a.n, b.p) && std::equal(a.why, a.why + a.n, b.why); }
+static const std::vector<std::string> kCode{"def first(value):", "    return longer_name(value)", "    # change the bound here", "", "if enabled:", "\tprint(first(value))", "", "", "else:",
+                                            "    return empty_result()", "class Second(First):", "    def last(self):", "        self.closed = True"};
+static std::string numbered(const std::vector<std::string>& lines, int from, const std::string& sep, size_t width, char fill, const std::string& nl) {
+    std::string p;
+    for (const auto& l : lines) { std::string n = std::to_string(from++); if (n.size() < width) n.insert(0, width - n.size(), fill); p += n + sep + l + nl; }
+    return p;
+}
+static void test_line_numbers() {
+    struct Form { const char* sep; size_t width; char fill; };
+    for (const Form f : {Form{"\t", 0, ' '}, {"\t", 6, ' '}, {"→", 6, ' '}, {"→", 0, ' '}, {": ", 0, ' '}, {":", 0, ' '}, {"| ", 5, '0'}, {" | ", 0, ' '}}) for (const std::string nl : {"\n", "\r\n"}) for (const int from : {1, 95, 999994}) {
+        const std::string p = "<file>\n" + numbered(kCode, from, f.sep, f.width, f.fill, nl);
+        std::string a;
+        for (const auto& l : kCode) a += l + nl;
+        // Behind the first line break the next line is drafted as it stands behind its number, wherever a step begins.
+        Pair q(p, a);
+        std::vector<size_t> at{0}; // where the tokens begin
+        for (const int32_t t : q.ids) at.push_back(at.back() + q.toy.tok[static_cast<size_t>(t)].size());
+        for (size_t i = 0; i < q.ids.size(); ++i) {
+            if (at[i] == kCode[0].size() + nl.size()) { // without the switch the number comes first here
+                const std::string number = numbered({""}, from + 1, f.sep, f.width, f.fill, ""), x = q.text(q.e[0]->propose(15));
+                CHECK(!x.empty() && x.compare(0, std::min(x.size(), number.size()), number, 0, std::min(x.size(), number.size())) == 0, "'%s' from %d, off: '%s'", f.sep, from, x.c_str());
+            }
+            for (const int ahead : {0, 1, 2}) {
+                const size_t j = i + static_cast<size_t>(ahead);
+                if (at[i] < kCode[0].size() + nl.size() || j >= q.ids.size()) continue;
+                const Draft d = q.e[1]->propose(15, q.ids.data() + i, ahead);
+                const std::string x = q.text(d), rest = a.substr(at[j]);
+                CHECK(rest.compare(0, x.size(), x) == 0, "'%s' from %d, token %zu + %d: '%s' instead of '%.40s'", f.sep, from, i, ahead, x.c_str(), rest.c_str());
+                CHECK(d.n >= std::min<int>(8, static_cast<int>(q.ids.size() - j) - 2), "'%s' from %d, token %zu + %d: only %d tokens", f.sep, from, i, ahead, d.n);
+            }
+            q.append(q.ids[i]);
+        }
+        // An answer that keeps the numbers gets the drafts it got before.
+        Pair k(p, p);
+        for (const int32_t t : k.ids) { CHECK(same(k.e[0]->propose(15), k.e[1]->propose(15)), "'%s' from %d: another draft for a line with its number", f.sep, from); k.append(t); }
+    }
+}
+// What the draft goes on with once the answer has ended a line. `off`: the drafts are the ones without the rule.
+static void test_line_numbers_kept() {
+    const std::string a = "watch the first request finish\n", b = "check the second response time\n", c = "look at the third one as well\n";
+    const auto next = [&](const std::string& p, const std::string& answer, bool* off = nullptr) {
+        Pair q(p, answer);
+        if (off) *off = true;
+        for (const int32_t t : q.ids) { q.append(t); if (off) *off &= same(q.e[0]->propose(15), q.e[1]->propose(15)); }
+        return q.text(q.e[1]->propose(15));
+    };
+    const auto starts = [](const std::string& s, const std::string& with) { return !with.empty() && s.compare(0, with.size(), with) == 0; };
+    CHECK(starts(next("7\t" + a + "8\t" + b, a), "check the second"), "the first line is enough");
+    CHECK(starts(next("7\t" + a + "8\t" + b, "x = \"" + a.substr(6)), "check the second"), "a line copied from its middle on");
+    CHECK(starts(next("7\t" + a + "8\t        " + b, a), "        check"), "the spaces behind the number belong to the text");
+    CHECK(starts(next("7\t8080: the first port\n8\t" + b, "8080: the first port\n"), "check the second"), "a number of the text with another separator");
+    { // the cursor is set by the token with the line break itself
+        int seen = 0;
+        for (size_t n = 4; n < a.size(); ++n) {
+            const std::string line = a.substr(a.size() - n), p = "7\t" + line + "8\t" + b;
+            Pair q(p, line);
+            for (size_t i = 0; i + 1 < q.ids.size(); ++i) q.append(q.ids[i]);
+            if (q.ids.empty() || q.e[1]->cursor().on) continue;
+            q.append(q.ids.back());
+            if (q.e[1]->cursor().on) { ++seen; CHECK(q.e[1]->cursor().h == p.find("check") && q.e[1]->cursor().ft == p.find("check"), "set at the line break of '%s': at %u", line.c_str(), q.e[1]->cursor().h); }
+        }
+        CHECK(seen > 0, "no line sets the cursor with its last token");
+    }
+    // Is the space behind a colon one of the text? The first line of an answer often stands behind other text: `12: text` then.
+    CHECK(starts(next("7:    " + a + "8:    " + b, "    " + a), "    check"), "the number and a colon, indented text");
+    CHECK(starts(next("7:     " + a + "8:     " + b, "    " + a), "    check"), "the number, a colon and a space, indented text");
+    CHECK(starts(next("7:     " + a + "8:     " + b, "    changed: " + a), "    check"), "the same behind a longer line");
+    CHECK(starts(next("7:    " + a + "8: " + b, "    changed: " + a), " check"), "an indented line behind a longer one");
+    CHECK(starts(next("7: " + a + "8: " + b, "x = \"" + a), "check"), "a first line behind other text");
+    CHECK(starts(next("7:" + a + "8:    " + b, a), "    check"), "only the next line is indented");
+    CHECK(starts(next("7:    " + a + "8:" + b, "    " + a), "check"), "the next line is not indented");
+    CHECK(starts(next("7:    " + a + "8:" + b, "x = \"" + a), "check"), "the same behind other text");
+    CHECK(starts(next("7:" + a + "8:    " + b, "    " + a), "    check"), "only the next line is indented, and the answer more");
+    CHECK(starts(next("7: " + a + "8: " + b, "    " + a), "check"), "the answer is indented more");
+    // The file was read twice, and an earlier edit has the text without numbers.
+    CHECK(starts(next("7\t" + a + "8\t" + b + "9\t" + c + "again\n7\t" + a + "8\t" + b + "9\t" + c, a), "check the second"), "two places with numbers");
+    CHECK(starts(next("7\t" + a + "8\t" + b + "9\t" + c + "edit\n" + a + b + c, a), "check the second"), "one place with numbers, one without");
+    CHECK(next("7\t" + a + "8\t" + b + "again\n7\t" + a + "8\t" + c, a).empty(), "two places that go on differently behind the numbers");
+    { // the field of the earlier text begins behind the number, too
+        const std::string p = "7\t" + a + "8\t" + b;
+        Pair q(p, a);
+        for (const int32_t t : q.ids) q.append(t);
+        CHECK(q.e[1]->cursor().h == p.find("check") && q.e[1]->cursor().ft == p.find("check"), "at %u, field at %u", q.e[1]->cursor().h, q.e[1]->cursor().ft);
+    }
+    bool off = false;
+    std::string far; // too long to look for its start, whichever byte the search ends at
+    for (int i = 0; i < 1500; ++i) far += "7\t";
+    (void)next("Copy it.\n", "7\t" + a + "8\t" + b + a, &off); CHECK(off, "numbers of the answer itself");
+    for (const std::string& p : {"7\t" + far + "x" + a + "8\t" + b, "7\t" + a + "9\t" + b, "7\t" + a + "7\t" + b, "7\t" + a + "8: " + b, "7\t" + a + b, a + "8\t" + b, "7. " + a + "8. " + b, "7," + a + "8," + b, "07:14:58 " + a + "07:14:59 " + b,
+                                 "7\t" + a + "0000000008\t" + b, "7-" + a + "8-" + b, "7\t" + far + " " + a + "8\t" + b}) {
+        (void)next(p, a + b, &off); CHECK(off, "no numbers of a tool: %.30s", p.c_str());
+        (void)next(p, p, &off); CHECK(off, "the same, with the numbers: %.30s", p.c_str());
+    }
+    // Numbers that belong to the text and stay in the answer, also where the line was changed or left its beginning out.
+    for (const std::string sep : {": ", " | ", "\t"}) {
+        const std::string log = "1" + sep + a + "2" + sep + b + "3" + sep + c;
+        (void)next(log, log, &off); CHECK(off, "a log with its numbers");
+        (void)next(log, "1" + sep + "changed: " + a + "2" + sep + b, &off); CHECK(off, "a changed line with its number");
+        (void)next(log, "4" + sep + a + "5" + sep + b, &off); CHECK(off, "lines with other numbers");
+    }
+}
+static void test_line_numbers_switch() {
+    using ds41::edit_copy::Config;
+    const auto at = [](const char* v) { v ? setenv("DS41_EDIT_COPY_GUTTER", v, 1) : unsetenv("DS41_EDIT_COPY_GUTTER"); bool on = true; for (int w = 1; w <= 4; ++w) on &= Config::from_env(w).gutter; unsetenv("DS41_EDIT_COPY_GUTTER"); return on; };
+    for (const char* v : {static_cast<const char*>(nullptr), "", "0", "2", "yes"}) CHECK(!at(v), "off: %s", v ? v : "unset");
+    CHECK(at("1") && !ds41::edit_copy::Params{}.gutter, "on with 1 only");
+    const auto logged = [&](const char* v) { // what the log says about a value
+        std::FILE* f = std::tmpfile(); std::fflush(stderr);
+        const int old = dup(2); dup2(fileno(f), 2); at(v); std::fflush(stderr); dup2(old, 2); close(old);
+        std::rewind(f); char s[4096]; const size_t n = std::fread(s, 1, sizeof s, f); std::fclose(f);
+        return std::string(s, n).find("DS41_EDIT_COPY_GUTTER is neither 0 nor 1") != std::string::npos;
+    };
+    CHECK(logged("2") && logged("yes") && logged("1 "), "a wrong value is not in the log");
+    CHECK(!logged(nullptr) && !logged("") && !logged("0") && !logged("1"), "a line in the log for a good value");
+    setenv("DS41_EDIT_COPY", "12", 1); CHECK(at("1") && !at("0"), "with a number of tokens"); unsetenv("DS41_EDIT_COPY");
+    std::ifstream f("src/engine/14_c_api.cuh");
+    const std::string api((std::istreambuf_iterator<char>(f)), {});
+    CHECK(api.find("copies.gutter = engine->edit_copy_cfg.gutter;") != std::string::npos && api.find("}}, copies);") != std::string::npos, "a request gets the switch");
+}
+// The next value of a column is looked for in the first 16,000 bytes of its line, so a line of several MB costs nothing.
+static void test_long_line() {
+    for (const size_t len : {size_t{100}, size_t{15000}, size_t{20000}}) {
+        std::string p = "id,name,town,sum\n", a = "[\n", name = "Elblag";
+        while (name.size() < len) name += " x";
+        for (int i = 0; i < 6; ++i) {
+            p += std::to_string(4100 + i * 37) + "," + (i == 5 ? name : kNames[i]) + "," + kTowns[i] + "," + std::to_string(17 * i + 230) + "\n";
+            a += "  {\n    \"town\": \"" + (i == 5 ? std::string() : std::string(kTowns[i]) + "\",\n    \"number\": " + std::to_string(4100 + i * 37) + "\n  },\n");
+        }
+        Toy toy;
+        EditCopy e(tokenizer(toy));
+        for (const int32_t t : toy.encode(p)) e.append(t);
+        e.begin_answer();
+        e.append(0);
+        for (const int32_t t : toy.encode(a)) e.append(t);
+        const Draft d = e.propose(8);
+        const bool found = d.n > 0 && toy.tok[static_cast<size_t>(d.token[0])] == kTowns[5];
+        CHECK(found == (len < 16000), "a value behind %zu bytes of its line: %s", len, found ? "found" : "not found");
+        CHECK(found || d.n == 0, "no guess instead of a value that is too far away");
+    }
+}
+// The value begins `at` bytes behind the start of its line: it is drafted as a whole or not at all, also where the limit
+// cuts it or one of its letters.
+static void test_cut_at_the_limit() {
+    for (const std::string town : {"Sopot", "Pozna\xC5\x84", "Kyoto \xE4\xBA\xAC"})
+        for (const std::string fill : {"x", "\xC5\xBC"}) // the letters in front of it, one and two bytes long
+            for (size_t at = 15970; at <= 16012; ++at) {
+                std::string p = "id,name,town,sum\n", a = "[\n", name;
+                while (name.size() + 6 + fill.size() <= at) name += fill;
+                name.resize(at - 6, ' '); // behind "4285," and in front of ","
+                for (int i = 0; i < 6; ++i) {
+                    p += std::to_string(4100 + i * 37) + "," + (i == 5 ? name : kNames[i]) + "," + (i == 5 ? town : kTowns[i]) + "," + std::to_string(17 * i + 230) + "\n";
+                    a += "  {\n    \"town\": \"" + (i == 5 ? std::string() : std::string(kTowns[i]) + "\",\n    \"number\": " + std::to_string(4100 + i * 37) + "\n  },\n");
+                }
+                Toy toy;
+                EditCopy e(tokenizer(toy));
+                for (const int32_t t : toy.encode(p)) e.append(t);
+                e.begin_answer();
+                e.append(0);
+                for (const int32_t t : toy.encode(a)) e.append(t);
+                const Draft d = e.propose(8);
+                std::string text;
+                for (int i = 0; i < d.n; ++i) text += toy.tok[static_cast<size_t>(d.token[i])];
+                const bool whole = at + town.size() < 16000; // the comma behind it is in reach
+                CHECK(whole ? text.compare(0, town.size(), town) == 0 : text.empty(), "%zu bytes at %zu: '%s'", town.size(), at, text.c_str());
+            }
+}
+// Columns are counted from the start of a line. The town stands so far inside its line that this start is not looked for,
+// so it gives no place for the name behind it, above all not the one of another column.
+static void test_no_start_of_line() {
+    for (const size_t len : {size_t{100}, size_t{3000}}) {
+        std::string p = "id,note,town,name,rank,sum\n", a = "[\n", note = "short";
+        for (int i = 0; i < 6; ++i) {
+            if (i == 5) while (note.size() < len) note += " x";
+            p += std::to_string(4100 + i * 37) + "," + note + "," + kTowns[i] + "," + kNames[i] + "," + "rank" + kTowns[9 - i] + "," + std::to_string(17 * i + 230) + "\n";
+            a += "  {\n    \"town\": \"" + std::string(kTowns[i]) + "\",\n    \"name\": \"" + (i == 5 ? std::string() : std::string(kNames[i]) + "\"\n  },\n");
+        }
+        Toy toy;
+        EditCopy e(tokenizer(toy));
+        for (const int32_t t : toy.encode(p)) e.append(t);
+        e.begin_answer();
+        e.append(0);
+        for (const int32_t t : toy.encode(a)) e.append(t);
+        const Draft d = e.propose(8);
+        std::string text;
+        for (int i = 0; i < d.n; ++i) text += toy.tok[static_cast<size_t>(d.token[i])];
+        CHECK(len == 100 ? text.compare(0, 6, "Feliks") == 0 : text.empty(), "behind %zu bytes: '%s'", len, text.c_str());
+    }
 }
 static void test_renamed_word() {
     std::string p = "def load(path):\n", a;
@@ -272,13 +475,58 @@ static void test_slots_and_forks(uint32_t seed) {
     }
     CHECK(drafted > 0 && tags > 0 && forks > 0, "%d words and %d special tokens drafted, %d forks", drafted, tags, forks);
 }
+// Special tokens with numbers up to the last one of the model come out as they went in.
+static void test_special_numbers() {
+    Toy toy;
+    toy.tok.resize(static_cast<size_t>(ds41::kVocabSize));
+    for (int32_t id : {4, 63, 64, 127, 128, 4095, 4096, 128127, 128255, 128895, ds41::kVocabSize - 1}) {
+        std::vector<int32_t> line = toy.encode("The sign on the gate says ");
+        const size_t at = line.size();
+        line.push_back(id);
+        for (const int32_t t : toy.encode("and there is nothing else.\n")) line.push_back(t);
+        EditCopy e(tokenizer(toy));
+        for (const int32_t t : line) e.append(t);
+        e.begin_answer();
+        for (size_t i = 0; i < at; ++i) e.append(line[i]);
+        const Draft d = e.propose(Draft::kMax);
+        CHECK(d.n > 1 && d.token[0] == id && d.token[1] == line[at + 1], "special token %d: %d drafts, the first %d", id, d.n, d.n ? d.token[0] : -1);
+    }
+}
+// A word may hold the byte 0xFF, which marks a special token in the text. Here a word and the two bytes behind it spell the
+// mark of a special token with the number of the word. It is none, and nothing behind the end of the text is read.
+static void test_word_like_a_mark() {
+    struct Bytes { // every byte is a token, and one word has two
+        int32_t word; std::string text; std::vector<std::string> byte;
+    };
+    const auto text = [](void* c, int32_t id) -> std::string_view {
+        const auto& v = *static_cast<Bytes*>(c);
+        return id == v.word ? std::string_view(v.text) : id >= 4 && id < 260 ? std::string_view(v.byte[static_cast<size_t>(id - 4)]) : std::string_view();
+    };
+    const auto encode = [](void*, const uint8_t* s, int n, int32_t* out, int cap) { for (int i = 0; i < n && n <= cap; ++i) out[i] = s[i] + 4; return n <= cap ? n : -1; };
+    for (const int bits : {6, 7}) {
+        const int32_t low = (1 << bits) - 1, word = bits == 6 ? 1 << 12 | 1 << 6 | 2 : low << 7 | low; // 7: both bytes behind it are 0xFF
+        const int32_t first = word >> 2 * bits, b1 = 0x80 | (word >> bits & low), b2 = 0x80 | (word & low);
+        Bytes v{word, {static_cast<char>(0xFF), static_cast<char>(0x80 | first)}, {}};
+        for (int i = 0; i < 256; ++i) v.byte.emplace_back(1, static_cast<char>(i));
+        EditCopy e({&v, text, encode, Toy::kEnd, Toy::kUser, Toy::kAssistant});
+        const std::string before = "match_prefix_01 ";
+        for (const char c : before) e.append(static_cast<uint8_t>(c) + 4);
+        for (const int32_t t : {word, b1 + 4, b2 + 4, 'a' + 4}) e.append(t);
+        e.begin_answer();
+        for (const char c : before) e.append(static_cast<uint8_t>(c) + 4);
+        for (int n = 0; n <= 1; ++n) {
+            const Draft d = e.propose(Draft::kMax, &word, n);
+            CHECK(d.n == 0 || d.token[0] == (n ? b1 + 4 : word), "%d bits, %d known: %d comes behind it", bits, n, d.token[0]);
+        }
+    }
+}
 // Broken text that spells special token 257, which only the request beside this one has seen: it must not come out.
 static void test_special_token_of_another() {
     Toy toy;
     toy.tok.resize(300);
     EditCopy other(tokenizer(toy)), e(tokenizer(toy));
     other.append(257);
-    const std::string line = "The sign on the old gate says #\xFF\x80\x82\x81# and nothing else.\n";
+    const std::string line = "The sign on the old gate says #\xFF\x80\x84\x81# and nothing else.\n";
     for (const int32_t t : toy.encode(line)) e.append(t);
     e.begin_answer();
     int drafted = 0;
@@ -297,8 +545,11 @@ static void test_random(uint32_t seed) { // pieces of earlier text with random c
     Toy toy;
     std::string all;
     const auto noise = [&](int n) { std::string s; while (n-- > 0) s += kBytes[r(static_cast<int>(sizeof(kBytes)) - 1)]; return s; };
-    EditCopy e(tokenizer(toy)), twin(tokenizer(toy));
+    ds41::edit_copy::Params params;
+    params.gutter = seed % 2;
+    EditCopy e(tokenizer(toy), params), twin(tokenizer(toy), params);
     all = noise(400);
+    if (params.gutter) for (int i = 0; i < 30; ++i) all += std::to_string(i + 90) + "\t" + noise(r(12)) + "\n";
     const auto prompt = toy.encode(all);
     for (const int32_t t : prompt) e.append(t);
     e.begin_answer(); twin.store_prompt(prompt.data(), prompt.size());
@@ -388,8 +639,8 @@ static void test_out_of_memory() {
     CHECK(ds41::edit_copy::take(d, 11, ids) && ids.size() == 11 && ids[0] == 100 && ids[10] == 110, "the tokens of a copy");
     std::ifstream api("src/engine/14_c_api.cuh"), step("src/engine/12_step_tp4.cuh");
     const std::string c_api((std::istreambuf_iterator<char>(api)), {}), s12((std::istreambuf_iterator<char>(step)), {});
-    CHECK(c_api.find("engine->tokenizer = *tokenizer;\n        const uint8_t* text = nullptr;") != std::string::npos &&
-          c_api.find("(void)tokenizer->token_text(tokenizer->ctx, 0, &text);") != std::string::npos, "the texts exist before the first answer");
+    const size_t texts = c_api.find("(void)tokenizer->token_text(tokenizer->ctx, 0, &text);");
+    CHECK(texts != std::string::npos && c_api.find("engine->tokenizer = *tokenizer;", texts) != std::string::npos, "the texts exist before the tokenizer is used");
     CHECK(s12.find("ds41::edit_copy::take(draft, k, sds.copy_tokens)") != std::string::npos &&
           s12.find("ds41::edit_copy::take(draft, n, sds.sam_chain_tokens)") != std::string::npos &&
           s12.find("assign(draft.token") == std::string::npos, "the step takes the tokens of a copy with take()");
@@ -591,6 +842,12 @@ int main() {
     test_records(0);
     test_records(3000);
     test_numbered_lines();
+    test_line_numbers();
+    test_line_numbers_kept();
+    test_line_numbers_switch();
+    test_long_line();
+    test_cut_at_the_limit();
+    test_no_start_of_line();
     test_renamed_word();
     test_special_tokens();
     test_first_copy();
@@ -599,6 +856,8 @@ int main() {
     test_end_of_message(Toy::kUser);
     test_end_of_message(0);
     test_special_token_of_another();
+    test_special_numbers();
+    test_word_like_a_mark();
     for (uint32_t s = 1; s <= 40; ++s) test_slots_and_forks(s);
     for (uint32_t s = 1; s <= 200; ++s) test_random(s);
     std::printf(g_fail ? "%d checks failed\n" : "edit copy: all checks passed\n", g_fail);

@@ -145,10 +145,18 @@ void test_resident_head() {
     exact("packed-only to raw",{bytes.begin(),bytes.end()},download(restored,bytes.size()));
     GPU(cudaFree(const_cast<int8_t*>(restored)));
 
-    // Every lane needs a patch. The raw matrix must remain the only copy.
+    // Every lane needs a patch, so Packed7 is larger than the raw matrix. Without Packed5 that remains the only copy.
+    // Packed5, the default, needs the exact Packed7 beside it all the same.
     Buffer<int8_t> dense(std::vector<int8_t>(n*H,127));
-    GPU(roll::prepare_packed7(state,dense.d,scales.d,n,H));
+    GPU(roll::prepare_packed7(state,dense.d,scales.d,n,H,false));
     REQUIRE(!state.packed7.tiles && !state.packed_scale);
+    GPU(roll::prepare_packed7(state,dense.d,scales.d,n,H,true));
+    REQUIRE(state.packed7.tiles && state.packed7.draft5 && state.packed_scale == scales.d);
+    REQUIRE(state.packed7_bytes >= size_t(n)*H);
+    GPU(roll::restore_raw_head(state.packed7,restored,nullptr));
+    exact("incompressible to raw",download(dense.d,n*H),download(restored,n*H));
+    GPU(cudaFree(const_cast<int8_t*>(restored)));
+    state.release_packed7();
 }
 
 template<int Bits>

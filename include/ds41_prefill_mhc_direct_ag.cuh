@@ -782,8 +782,7 @@ __global__ __launch_bounds__(128, 2) void rt_mhc_p21b_128t_kernel(
         // Pass 2: RMSNorm + MXFP8 Quant with COALESCED uint4 FP8 + COALESCED uint4 scale flush!
         const float inv_rms = sm_x_rsqrt[row_u];
         const uint64_t x_out_pol = x_norm_evict_last ? el : ef;
-        uint8_t* sm_fp8_buf = reinterpret_cast<uint8_t*>(&smA_u4[0][0][0]); // 1,024 B (16 x 64)
-        uint8_t* sm_sc_buf  = sm_fp8_buf + 1024;                            // 2,560 B (16 x 160)
+        uint8_t* sm_sc_buf  = reinterpret_cast<uint8_t*>(&smA_u4[0][0][0]) + 1024; // 2,560 B (16 x 160)
         const size_t ag_rb  = (ag_row_bytes > 0)
             ? static_cast<size_t>(ag_row_bytes)
             : static_cast<size_t>(ds41::prefill_p21b::kMoeAgRowBytes);
@@ -815,22 +814,25 @@ __global__ __launch_bounds__(128, 2) void rt_mhc_p21b_128t_kernel(
             }
             amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
             amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+            uint32_t p0 = 0u, p1 = 0u;
             if (gm_u < M) {
                 const uint8_t s = dev_ue8m0_from_amax_fp8(amax);
                 const float is  = dev_ue8m0_to_inv_float(s);
-                const uint32_t p0 = static_cast<uint32_t>(dev_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, fy[0].x * is))))
-                                  | (static_cast<uint32_t>(dev_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, fy[0].y * is)))) << 8)
-                                  | (static_cast<uint32_t>(dev_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, fy[1].x * is)))) << 16)
-                                  | (static_cast<uint32_t>(dev_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, fy[1].y * is)))) << 24);
-                const uint32_t p1 = static_cast<uint32_t>(dev_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, fy[2].x * is))))
-                                  | (static_cast<uint32_t>(dev_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, fy[2].y * is)))) << 8)
-                                  | (static_cast<uint32_t>(dev_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, fy[3].x * is)))) << 16)
-                                  | (static_cast<uint32_t>(dev_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, fy[3].y * is)))) << 24);
-                *reinterpret_cast<uint2*>(sm_fp8_buf + row_u * 64 + c8 * 8) = make_uint2(p0, p1);
+                p0 = static_cast<uint32_t>(dev_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, fy[0].x * is))))
+                   | (static_cast<uint32_t>(dev_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, fy[0].y * is)))) << 8)
+                   | (static_cast<uint32_t>(dev_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, fy[1].x * is)))) << 16)
+                   | (static_cast<uint32_t>(dev_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, fy[1].y * is)))) << 24);
+                p1 = static_cast<uint32_t>(dev_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, fy[2].x * is))))
+                   | (static_cast<uint32_t>(dev_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, fy[2].y * is)))) << 8)
+                   | (static_cast<uint32_t>(dev_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, fy[3].x * is)))) << 16)
+                   | (static_cast<uint32_t>(dev_float_to_fp8_e4m3(fmaxf(-448.0f, fminf(448.0f, fy[3].y * is)))) << 24);
                 if (sc_sub == 0) {
                     sm_sc_buf[row_u * k_blocks + (d_off >> 5) + sc_half] = s;
                 }
             }
+            // Lane pairs of one row: the even lane writes its 8 codes and those of the odd lane.
+            const uint32_t o0 = __shfl_xor_sync(0xFFFFFFFFu, p0, 1);
+            const uint32_t o1 = __shfl_xor_sync(0xFFFFFFFFu, p1, 1);
             __syncwarp();
             if (use_scratch && gm_u < M && c8 == 0) {
                 void* xp = static_cast<void*>(x_tmp_ptr + x_tmp_base_u + d_off);
@@ -840,7 +842,7 @@ __global__ __launch_bounds__(128, 2) void rt_mhc_p21b_128t_kernel(
             }
             if ((c8 & 1) == 0 && gm_u < M) {
                 const int c16 = c8 >> 1;
-                const uint4 f4 = reinterpret_cast<const uint4*>(sm_fp8_buf + row_u * 64)[c16];
+                const uint4 f4 = make_uint4(p0, p1, o0, o1);
                 if (out_act_fp8 != nullptr) {
                     dev_st_u4_pol(reinterpret_cast<uint4*>(out_act_fp8 + x_base_u + d_off) + c16, f4, ef);
                 }

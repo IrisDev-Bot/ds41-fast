@@ -340,6 +340,23 @@ In chunks of 12,288 tokens and more, the engine runs the first two matrices of t
 
 Shorter prompts take the path of before. New text of 8K to 11K tokens took 0.2 to 0.7% longer with the pass, although a repeated 8K prompt would gain about 7%.
 
+### That pass in two halves of the rows
+
+Two Sparks · `DS41_PREFILL_W2_GROUP=1` · on
+
+The pass above reads the activations of all rows once per band of output columns, because only a narrow band fits into the L2 cache. With half the rows a band can be twice as wide, so the activations are read half as often. The price is that an expert with rows in both halves is read twice. So the rows are sorted first, and most rare experts then have all their rows in one half. A layer where this would not pay runs as before, and so does a prompt chunk that can pause for a running answer. Same output bits. First token in two starts with and two without it at 2,200&nbsp;MHz, median of two or three prompts per start:
+
+| Prompt | Off | On | |
+| :--- | ---: | ---: | ---: |
+| English text, 16K | 2.99&nbsp;s | 2.88&nbsp;s | -3.5% |
+| English text, 32K | 5.06&nbsp;s | 5.01&nbsp;s | -0.9% |
+| English text, 128K | 17.72&nbsp;s | 16.95&nbsp;s | -4.3% |
+| Source code, 16K | 2.85&nbsp;s | 2.76&nbsp;s | -3.3% |
+| Source code, 32K | 5.05&nbsp;s | 4.84&nbsp;s | -4.3% |
+| Source code, 128K | 17.98&nbsp;s | 17.06&nbsp;s | -5.1% |
+
+The gain depends on the text: of the three English prompts of 32K, one came 4% earlier and the other two 0 to 1.5%. The longest pause of a running answer next to a new prompt did not change.
+
 ### Prompt rows shared between two Sparks
 
 Two Sparks · `DS41_ENC_CQSP64=1` · on
@@ -459,7 +476,7 @@ A text message of 1 to 1,024 new tokens continues from the end of the cached pro
 
 One Spark · `DS41_TP2_PREFILL_SEED_ROWS=1`, `DS41_TP2_IDLE_LOAD=1` · on
 
-The experts that a prompt of fewer than 128 new tokens reads from the SSD now stay in RAM for its answer, as those of longer prompts do. One to two seconds after the last request, the server also reads up to 16 experts per layer that recent short prompts had in common, about 12&nbsp;GB once per pause, in 1.2&nbsp;s, so that the next new conversation reads fewer. A new request waits only for the piece that is being read, about 15&nbsp;ms. Same output bits. Measured on one Spark at 2,200&nbsp;MHz, two starts without the two settings and one with both, 32 of 32 texts the same:
+The experts that a prompt of fewer than 128 new tokens reads from the SSD now stay in RAM for its answer, as those of longer prompts do. One second after the last answer, the server also reads up to 16 experts per layer that recent short prompts had in common, about 12&nbsp;GB once per pause, in 1.2&nbsp;s, so that the next new conversation reads fewer. A new request waits only for the piece that is being read, about 15&nbsp;ms. Same output bits. Measured on one Spark at 2,200&nbsp;MHz, two starts without the two settings and one with both, 32 of 32 texts the same:
 
 | Time to the first token | Off | On |
 | :--- | ---: | ---: |

@@ -86,7 +86,7 @@ ds41_status_t finish_request_tp4_locked(ds41_engine_t* engine, uint64_t id) {
                 std::vector<int32_t> toks(hist.begin(), hist.begin() + cur_seq);
                 parked_ok = engine->parked_mgr.park_slot_in_namespace(
                     slot, std::move(toks), dec.ckpts, r.cache_ns_id, r.cache_salt_id,
-                    dec.mode == cp::Mode::kResumeOnly, r.share_link);
+                    dec.mode == cp::Mode::kResumeOnly, r.share_link, dec.resume_horizon);
                 if (parked_ok && r.split_key != 0ULL) {
                     if (dec.mode == cp::Mode::kCheckpoints && cur_seq == static_cast<int32_t>(r.prompt.size())) {
                         engine->parked_mgr.set_split_key(slot, r.split_key);
@@ -147,6 +147,7 @@ ds41_status_t finish_request_tp4_locked(ds41_engine_t* engine, uint64_t id) {
          engine->parked_mgr.is_parked(it->second.share_link.donor_slot) &&
          engine->parked_mgr.parked_serial(it->second.share_link.donor_slot) == it->second.share_link.donor_serial)
             ? it->second.share_link.donor_slot : -1;
+    if (parked_ok) engine->parked_mgr.set_begun(slot, it->second.begun_serial);
     // DS41_PREFIX_INFLIGHT_SHARE: the same for a donor that was running when this request attached.
     // Still running: it serves nobody else and never parks. Parked since then: evict it.
     int32_t suspect_live_donor = -1;
@@ -263,6 +264,14 @@ inline const float* gather_logits_locked(ds41_engine_t* engine, const ds41::gram
     return logits;
 }
 
+// The sampling inputs of a row of `r` in the target pass. With DS41_FILTER_PASS_LIST a request with filters also asks for the best
+// tokens of the row.
+inline ds41::SampleParams row_params(const ds41_engine_t* engine, const ActiveReq& r, uint64_t seed) {
+    ds41::SampleParams sp{seed, r.params.temperature, r.params.top_p, r.params.top_k};
+    if (engine->pass_lists && (r.filter.on() || engine->redraw_test)) sp.top_k = ds41::token_list::kWanted;
+    return sp;
+}
+
 inline void log_redraw_test(const ds41_engine_t* engine) {
     const auto& dsc = engine->decode_scratch;
     std::fprintf(stderr, "[ds41_engine] redraw test: %llu rows the same as in the pass, %llu more the same on GPU and CPU\n",
@@ -272,7 +281,58 @@ inline void log_redraw_test(const ds41_engine_t* engine) {
         std::fprintf(stderr, "[ds41_engine] redraw test: top_p %g top_k %d min_p %g: both ways of the filter the same, the short list settled %llu of %llu rows\n",
                      static_cast<double>(f.top_p), f.top_k, static_cast<double>(f.min_p), static_cast<unsigned long long>(dsc.test_short[k]),
                      static_cast<unsigned long long>(dsc.test_filtered));
+        if (dsc.test_lists == 0u) continue;
+        std::fprintf(stderr, "[ds41_engine] redraw test: top_p %g top_k %d min_p %g: the lists of the pass the same, they settled %llu of %llu rows\n",
+                     static_cast<double>(f.top_p), f.top_k, static_cast<double>(f.min_p), static_cast<unsigned long long>(dsc.test_pass[k]),
+                     static_cast<unsigned long long>(dsc.test_lists));
     }
+}
+
+// The lists that the pass left for the row, against all of its logits: each token has the bits of its logit and its place in the
+// order, no token ahead of the winner is missing, and what they settle is what the full filter draws.
+inline bool list_test_locked(ds41_engine_t* engine, const float* logits, const ds41::grammar::MaskedRow& row, const ds41::FilteredDraw& drawn) {
+    static const std::vector<uint32_t> half(ds41::grammar::vocab_words(ds41::kVocabSize), 0x55555555u);
+    auto& dsc = engine->decode_scratch;
+    const auto view = engine->tp4_runtime.token_lists(row.batch_row);
+    if (view.first == nullptr) return true;
+    const auto bad = [&](const char* what, int rank, int token) {
+        std::fprintf(stderr, "[ds41_engine] FATAL redraw test: slot=%d pos=%d row=%d T=%g, lists of the pass: %s (rank %d, token %d)\n",
+                     row.slot, row.position, row.batch_row, row.temperature, what, rank, token);
+        return false;
+    };
+    const ds41::TokenRace race{row.seed, static_cast<uint64_t>(row.position), 1.0 / static_cast<double>(row.temperature)};
+    for (int k = 0; k < view.ranks; ++k) {
+        const auto& l = view.first[k * view.stride];
+        const auto cut = ds41::tp::vocab_range(k, view.ranks);
+        if (l.ok != 1) continue;
+        if (l.n < 0 || l.n > ds41::token_list::kSize) return bad("wrong length", k, l.n);
+        for (int i = 0; i < l.n; ++i) {
+            if (l.id[i] < cut.first || l.id[i] >= cut.first + cut.size()) return bad("a token of another rank", k, l.id[i]);
+            if (std::memcmp(&l.logit[i], &logits[l.id[i]], sizeof(float)) != 0) return bad("another logit", k, l.id[i]);
+            if (i > 0 && !ds41::ranks_ahead({l.logit[i - 1], l.id[i - 1], 0u}, {l.logit[i], l.id[i], 0u})) return bad("wrong order", k, l.id[i]);
+        }
+    }
+    const ds41::token_list::Merged lists(view, nullptr, race, drawn);
+    if (lists.n > 0) {
+        int ahead = 0;
+        const ds41::RankedToken winner{logits[drawn.token], drawn.token, 0u};
+        for (int v = 0; v < ds41::kVocabSize; ++v) ahead += ds41::ranks_ahead({logits[v], v, 0u}, winner);
+        if (lists.sure != ahead + 1 || lists.top[ahead].id != drawn.token) return bad("tokens ahead of the winner are missing", lists.sure, drawn.token);
+    }
+    ++dsc.test_lists;
+    std::vector<ds41::RankedToken> kept;
+    for (size_t k = 0; k < std::size(ds41::grammar::kRedrawTestFilters); ++k) {
+        const auto& f = ds41::grammar::kRedrawTestFilters[k];
+        for (const uint32_t* allowed : {half.data(), static_cast<const uint32_t*>(nullptr)}) {
+            const auto quick = ds41::token_list::settle(view, allowed, race, f, drawn, kept);
+            if (quick.token < 0) continue;
+            const auto full = ds41::draw_filtered(logits, ds41::kVocabSize, allowed, race, f, drawn, kept);
+            if (quick.token != full.token || quick.bad != full.bad || std::memcmp(&quick.score, &full.score, sizeof(double)) != 0)
+                return bad(allowed ? "another draw, half of the tokens" : "another draw", static_cast<int>(k), quick.token);
+            if (!allowed) ++dsc.test_pass[k];
+        }
+    }
+    return true;
 }
 
 // The full filter and the one with the short list in front give the same token and score, for the filters of the test and with
@@ -342,6 +402,8 @@ inline bool redraw_test_locked(ds41_engine_t* engine) {
             }
             if (row.temperature > 0.0f && !filter_test_locked(engine, logits + static_cast<size_t>(i) * ds41::kVocabSize, row,
                                                               {want->token_id, want->best_score, false})) return false;
+            if (row.temperature > 0.0f && !list_test_locked(engine, logits + static_cast<size_t>(i) * ds41::kVocabSize, row,
+                                                            {want->token_id, want->best_score, false})) return false;
             if (++(pass ? dsc.test_equal : dsc.test_apart) % 1000u == 0u) log_redraw_test(engine);
         }
     }
@@ -365,7 +427,7 @@ inline bool check_tokens_locked(ds41_engine_t* engine) {
         return draw_masked_locked(engine, rows, n, masks, out);
     }, &dsc.redrawn) && dsc.filter_redraw.run(dsc.filter_paths, ds41::kVocabSize, [&](const ds41::grammar::MaskedRow* rows, int n) {
         return gather_logits_locked(engine, rows, n);
-    }, &dsc.redrawn);
+    }, [&](const ds41::grammar::MaskedRow& row) { return engine->tp4_runtime.token_lists(row.batch_row); }, &dsc.redrawn);
     dsc.redraw_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     for (const auto* paths : {&dsc.grammar_paths, &dsc.filter_paths}) for (const auto& p : *paths) {
         if (!p.failed) continue;
@@ -379,7 +441,7 @@ inline bool check_tokens_locked(ds41_engine_t* engine) {
 
 inline ds41::spec_trace::Redraw last_redraw(const ds41_engine_t* engine) { // of the last check_tokens_locked(), for DS41_SPEC_TRACE
     const auto& dsc = engine->decode_scratch;
-    return {dsc.redrawn, dsc.redraw_ms, dsc.filter_redraw.cpu_ms, dsc.filter_redraw.settled};
+    return {dsc.redrawn, dsc.redraw_ms, dsc.filter_redraw.cpu_ms, dsc.filter_redraw.settled, dsc.filter_redraw.from_pass};
 }
 
 inline void clear_checked_paths(ds41_engine_t* engine) {
@@ -398,7 +460,7 @@ inline void add_checked_path(ds41_engine_t* engine, uint64_t id, const ActiveReq
     if (!r.checks_tokens() || r.faulted()) return;
     auto& p    = (r.filter.on() ? dsc.filter_paths : dsc.grammar_paths).emplace_back();
     p.request  = id;
-    p.grammar  = &r.grammar;
+    p.grammar  = r.grammar.at(r.generated);
     p.filter   = &r.filter;
     p.rows     = rows;
     p.drafts   = drafts;
@@ -430,7 +492,7 @@ inline bool advance_req_grammar_locked(
 ) {
     out_complete = false;
     if (!r.grammar.active()) return true;
-    const int32_t rc = r.grammar.advance_committed(&tok, 1u);
+    const int32_t rc = r.grammar.commit(tok);
     if (rc == ds41::grammar::kAdvanceContinue) {
         return true;
     }
@@ -538,29 +600,10 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     finished_ids.clear();
     std::unordered_set<uint64_t> just_prefilled;
 
-    // 1. Emit cancelled completions first in canonical order (fail-closed flush pending trunc first!)
-    auto& slice = engine->slice;
-    for (uint64_t id : req_ids) {
-        auto it = engine->reqs.find(id);
-        if (it == engine->reqs.end()) continue;
-        // DS41_PREFILL_SLICE: a suspended chunk still owns its slot. It first runs to its end below
-        // (at most one chunk, as without slicing) and is reaped by the next step.
-        if (slice.suspended_part(id) != nullptr) continue;
-        if (engine->prefix_split_enabled) {
-            namespace ps = ds41::prefix_split;
-            const auto self = split_party(engine, id, it->second);
-            const auto awaited = [&](uint64_t serial) { return split_awaited_locked(engine, serial); };
-            const auto give_up = [&](ActiveReq& internal) {
-                engine->split_ledger.forget(internal.split_key);
-                internal.cancelled = true;
-            };
-            if (ps::given_up(self, awaited)) give_up(it->second);
-            const auto lead = self.leader != 0u ? engine->reqs.find(it->second.inflight_hold.leader_id) : engine->reqs.end();
-            if (lead != engine->reqs.end() && ps::stays_with_leader(self, split_party(engine, lead->first, lead->second), awaited)) {
-                give_up(lead->second);
-                continue;
-            }
-        }
+    // Ends a request that was cancelled or has faulted: its last message, and its slot goes to the cache or is free.
+    const auto reap_ended_request = [&](uint64_t id) -> ds41_status_t {
+        const auto it = engine->reqs.find(id);
+        if (it == engine->reqs.end()) return DS41_OK;
         if (it->second.cancelled || it->second.faulted()) {
             if (engine->cluster.has_pending_truncate() && !engine->cluster.flush_pending_truncate()) {
                 return DS41_ERR_INTERNAL;
@@ -582,6 +625,33 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 finished_ids.push_back(id);
             }
         }
+        return DS41_OK;
+    };
+
+    // 1. Emit cancelled completions first in canonical order (fail-closed flush pending trunc first!)
+    auto& slice = engine->slice;
+    for (uint64_t id : req_ids) {
+        auto it = engine->reqs.find(id);
+        if (it == engine->reqs.end()) continue;
+        // DS41_PREFILL_SLICE: a suspended chunk still owns its slot. It first runs to its end below
+        // (at most one chunk, as without slicing) and is reaped at the end of that step or by the next one.
+        if (slice.suspended_part(id) != nullptr) continue;
+        if (engine->prefix_split_enabled) {
+            namespace ps = ds41::prefix_split;
+            const auto self = split_party(engine, id, it->second);
+            const auto awaited = [&](uint64_t serial) { return split_awaited_locked(engine, serial); };
+            const auto give_up = [&](ActiveReq& internal) {
+                engine->split_ledger.forget(internal.split_key);
+                internal.cancelled = true;
+            };
+            if (ps::given_up(self, awaited)) give_up(it->second);
+            const auto lead = self.leader != 0u ? engine->reqs.find(it->second.inflight_hold.leader_id) : engine->reqs.end();
+            if (lead != engine->reqs.end() && ps::stays_with_leader(self, split_party(engine, lead->first, lead->second), awaited)) {
+                give_up(lead->second);
+                continue;
+            }
+        }
+        if (reap_ended_request(id) != DS41_OK) return DS41_ERR_INTERNAL;
     }
 
     // 1b. Task D / A8: Exact full-prompt parked-slot hits skip ALL 40 layers
@@ -780,6 +850,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             ? psl::plan_dual_regime_prefill(slice.cfg.dual_regime, resident_decoders, engine->max_prefill_chunk, /*next_layer=*/0,
                                             engine->max_prefill_chunk, /*has_tail=*/true, slice.cfg.min_rows).chunk_cap
             : INT32_MAX;
+    const bool pass_was_suspended = slice.active();
     bool slice_owner_cancelled = slice.active(); // with several prompts: all of them
     if (slice.active()) {
         for (const auto& p : slice.parts) {
@@ -1038,14 +1109,15 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 r.prompt_ckpt_len != prompt_sz) {
                 r.pending_prompt_ckpt = true;
             }
-            if (r.cancelled) return DS41_OK; // cancelled while suspended: reaped by the next step
             if (static_cast<int>(fout.sampled.size()) < chunk) {
                 std::fprintf(stderr, "[ds41_engine] rank=0 missing sampled output on prefill completion\n");
                 return DS41_ERR_INTERNAL;
             }
             auto last_row = fout.sampled[static_cast<size_t>(chunk - 1)];
-            if (!check_first_token_locked(engine, request_id, r, last_row)) return DS41_ERR_INTERNAL;
+            if (!r.cancelled && !check_first_token_locked(engine, request_id, r, last_row)) return DS41_ERR_INTERNAL;
+            // Always, also if nobody wants the token: this is how rank 0 hears of a fault on another rank.
             if (!check_sampled_row(r, request_id, last_row)) return DS41_OK;
+            if (r.cancelled) return DS41_OK; // while suspended: reaped at the end of this step
             if (r.split_key != 0ULL) { // no token: the next step parks it with the checkpoint of its prompt end
                 r.cancelled = true;
                 return DS41_OK;
@@ -1934,7 +2006,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             engine->tp4_runtime.set_next_vision_class(force_vis_class);
             if (force_vis_class) vis_tx_guard.local_inject_armed = true;
             const uint32_t class_flags = (force_vis_class ? kFwdFlagVisionClass : 0u) |
-                                         (force_prefill_class ? kFwdFlagForcePrefillClass : 0u);
+                                         (force_prefill_class ? kFwdFlagForcePrefillClass : 0u) |
+                                         (engine->tp4_runtime.tp2_tell_lone_request() ? kFwdFlagLoneRequest : 0u);
 
             // DS41_PREFILL_SLICE: no resident stream means no cuts, and then nothing below changes.
             r.stepped = true;
@@ -2386,6 +2459,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     struct DecodeCostNote { // feeds the slice planner; timing never reaches a worker
         PrefillSliceRun* run;
         std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+        ds41::decode_turns::Turns* turns = nullptr;
+        const bool* committed = nullptr; // false: the step failed before it changed anything and is tried again
         ~DecodeCostNote() {
             if (!run) return;
             run->last_decode = std::chrono::steady_clock::now();
@@ -2393,6 +2468,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             const double ms = std::chrono::duration<double, std::milli>(run->last_decode - t0).count();
             run->cost.note_decode(ms);
             run->share.note_decode(ms);
+            if (turns && *committed) turns->note_step(ms);
         }
     } decode_cost_note{active_decode > 0 ? &slice : nullptr};
     const bool use_spec_eagle3 = (engine->spec_k > 0) && engine->tp4_runtime.has_eagle3();
@@ -2478,6 +2554,18 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     const bool tp2_gov_step = nvme_offload_active_locked(engine) && engine->tp2_dynamic_k_active && !any_exact_bv_elig;
     ds41::tp2::DynamicKDecision tp2_k_dec{};
     bool tp2_force_k0 = false;
+    // DS41_DECODE_TURNS: more chats than the split decode path has rows for take turns.
+    if (auto& turns = engine->decode_turns[step_decode_glp ? 1 : 0]; turns.on() && tp2_gov_step && active_decode > 0) {
+        const bool prompts_wait = std::any_of(engine->reqs.begin(), engine->reqs.end(), [](const auto& kv) {
+            const auto& r = kv.second;
+            return !r.cancelled && !r.faulted() && r.prefill_done < static_cast<int32_t>(r.prompt.size());
+        });
+        turns.pick(elig_ids, engine->tp4_runtime.tp2_split_decode_row_limit(), prompts_wait,
+                   [&](uint64_t id) { return engine->reqs.at(id).admit_serial; });
+        active_decode = static_cast<int>(elig_ids.size());
+        decode_cost_note.turns = &turns;
+        decode_cost_note.committed = &engine->step_committed_mutation;
+    }
     if (tp2_gov_step && active_decode > 0) {
         const uint32_t tp2_req_max_k = static_cast<uint32_t>(
             std::max(0, std::min(engine->spec_k, ds41::runtime::kMaxSpecK)));
@@ -2513,7 +2601,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             (tp2_k_dec.max_reqs_per_pass == 0u ||
              static_cast<uint32_t>(active_decode) < tp2_k_dec.max_reqs_per_pass);
         tp2_force_k0 = (tp2_k_dec.chosen_k == 0u) && !tp2_knapsack_will_plan &&
-                       !(engine->spec_trace.on() && active_decode == 1 && engine->spec_trace.root_depth(elig_ids[0]) > 0);
+                       !(engine->spec_trace.on() && active_decode == 1 && engine->spec_trace.root_depth(engine->reqs.at(elig_ids[0]).admit_serial) > 0);
     }
     // One config for the plan, the dead-row limit and the feedback of this step.
     const ds41::c1::TreeCostV2Config step_tree_cost_v2 = engine->c1_tree_cost_v2.for_step(
@@ -2578,7 +2666,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             d_slots.push_back(r.slot_id);
             d_tokens.push_back(r.last_token);
             d_positions.push_back(r.next_pos);
-            d_sps.push_back({r.params.seed, r.params.temperature, r.params.top_p, r.params.top_k});
+            d_sps.push_back(row_params(engine, r, r.params.seed));
         }
 
         if (!decode_ids.empty()) {
@@ -2653,7 +2741,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             }
             if (engine->spec_trace.on() && M == 1) { // a step without drafts, test only
                 const auto& rq = engine->reqs.at(decode_ids[0]);
-                engine->spec_trace.begin_request(decode_ids[0], rq.prompt, rq.params.temperature, rq.params.seed);
+                engine->spec_trace.begin_request(rq.admit_serial, decode_ids[0], rq.prompt, rq.params.temperature, rq.params.seed);
                 ds41::spec_trace::Step trace{};
                 trace.req    = decode_ids[0];
                 trace.pos    = rq.next_pos;
@@ -2782,6 +2870,14 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 return sam_chain_tokens[static_cast<size_t>(j - k_neural)];
             }
 
+            // Where draft_token_at takes it from.
+            int32_t& draft_slot_at(int j, std::vector<int32_t>& draft_toks, int max_k_n) noexcept {
+                if (draft_source == ds41::c1::DraftSource::PLD) return pld_result.tokens[j];
+                if (used_copy_draft) return copy_tokens[static_cast<size_t>(j)];
+                if (j < k_neural) return draft_toks[static_cast<size_t>(neural_idx) * static_cast<size_t>(max_k_n) + j];
+                return sam_chain_tokens[static_cast<size_t>(j - k_neural)];
+            }
+
             // The last draft is the end of the answer. The row in front of it checks it, and it gets no row of its own.
             bool end_draft = false;
             int32_t rows() const { return k_slot + (end_draft ? 0 : 1); }
@@ -2879,11 +2975,11 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         // DS41_SPEC_TRACE (test only): one line per step of a lone request. In root mode every step drafts
         // `trace_root` tokens and verifies none of them.
         const bool trace_step = engine->spec_trace.on() && elig_ids.size() == 1u;
-        const int trace_root = trace_step && !any_exact_bv_elig ? engine->spec_trace.root_depth(elig_ids[0]) : 0;
+        const int trace_root = trace_step && !any_exact_bv_elig ? engine->spec_trace.root_depth(engine->reqs.at(elig_ids[0]).admit_serial) : 0;
         ds41::spec_trace::Step trace{};
         if (trace_step) {
             const auto& rq = engine->reqs.at(elig_ids[0]);
-            engine->spec_trace.begin_request(elig_ids[0], rq.prompt, rq.params.temperature, rq.params.seed);
+            engine->spec_trace.begin_request(rq.admit_serial, elig_ids[0], rq.prompt, rq.params.temperature, rq.params.seed);
             trace.req   = elig_ids[0];
             trace.pos   = rq.next_pos;
             trace.p_cold = tp2_gov_step ? engine->tp2_dynamic_k.p_cold_ewma() : 0.0;
@@ -3032,9 +3128,13 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             }
             int draft_limit = verify_limit;
             if (!binv_exact_bv_step && !smdp_rls_multi_pre && engine->b18_policy > 0) {
-                const int b18_rows = ds41::conc_unify::resolve_conc_b18_row_cap(
-                    active_decode, engine->conc_unify_cfg.conc_unify,
-                    RowBudget::row_budget(active_decode, engine->b18_policy));
+                // C1Block can switch random streams when the batch drains.
+                const bool wide = binv_exact && adapt_wide_step && !tp2_gov_step && !knapsack_applied &&
+                    engine->spec_verify_policy == ds41::bverify::SpecVerifyPolicy::Gumbel;
+                const int b18_rows = engine->draft_policy.predraft_b18_rows(
+                    active_decode, adapt_cfg.conc_unify, RowBudget::row_budget(active_decode, engine->b18_policy),
+                    engine->cfg.world_size, wide, step_c16_blk,
+                    std::min({verify_limit, engine->profiled_budget_cfg.max_rows, engine->tp4_runtime.logits_buf_rows()}));
                 draft_limit = std::min(draft_limit, b18_rows);
             }
             max_spec_k_cap = 0;
@@ -4432,11 +4532,11 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 const auto prices = static_cost.renewal_cost_us(dec_slots[0].base_pos, fork_cont_row_ms_eff);
                 const auto* ratio_cost = engine->c1_tree_ratio_plan ? &prices : nullptr;
                 const int32_t m_max = std::min<int32_t>(8, engine->max_prefill_chunk);
-                // DS41_SAMPLED_STREAM_PLAN: one sampled stream plans from the better estimate below at the prices of one
-                // stream. These weigh every row, so neither a least depth nor the cuts by confidence apply. The probe of
-                // the depth governor still checks its draft.
-                const bool sampled_plan = routing_step && step_tree_cost_v2.enabled && step_tree_cost_v2.stream_prices &&
-                                          r0_mut.params.temperature > 0.0f;
+                // DS41_SAMPLED_STREAM_PLAN: one sampled stream plans from the better estimate below, with offload at the
+                // prices of one stream. The prices weigh every row, so neither a least depth nor the cuts by confidence
+                // apply. The probe of the depth governor still checks its draft.
+                const bool sampled_plan = routing_step && step_tree_cost_v2.enabled &&
+                                          step_tree_cost_v2.plans_sampled(r0_mut.params.temperature, r0_mut.thinks());
                 const int32_t k_min_eff = std::min<int32_t>(dec_slots[0].k_slot,
                     !sampled_plan ? engine->c1_tree_min_k : is_tp2_probe(dec_slots[0]) ? 1 : 0);
                 // Feed frozen per-request OCO calibrated survival probabilities into renewal tree!
@@ -4957,6 +5057,10 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 const bool profiled_budget_multi =
                     profiled_budget_step && use_b18_multi && !any_block_verify_draft &&
                     engine->profiled_budget_cfg.applies(static_cast<int>(dec_slots.size()));
+                const bool tail_price = profiled_budget_multi && tp2_gov_step && binv_exact &&
+                    engine->tp2_dynamic_k.tail_price(live_request_count, static_cast<int>(dec_slots.size())) &&
+                    engine->spec_verify_policy == ds41::bverify::SpecVerifyPolicy::Gumbel &&
+                    !engine->profiled_budget_cfg.sweep && !edit_copy_chats_step;
                 const char* irls_env = std::getenv("DS41_MARGIN_IRLS");
                 const bool irls_opt_in = (irls_env && irls_env[0] != '\0' && std::atoi(irls_env) != 0);
                 std::vector<ds41::BlockVerifySurvivalEstimator> cg_estimators;
@@ -5119,6 +5223,19 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         engine->budget_sweep.next(static_cast<int>(dec_slots.size()), budget.rows, drafting, mean_ctx);
                     }
                     pruned_ks = std::move(budget.drafts);
+                    if (tail_price) {
+                        for (size_t i = 0; i < dec_slots.size(); ++i) {
+                            const auto& sds = dec_slots[i];
+                            const bool copy = sds.draft_source == ds41::c1::DraftSource::PLD;
+                            if (!copy && sds.neural_idx < 0) continue;
+                            pruned_ks[i] = ds41::offload_price::tail_depth(
+                                pruned_ks[i], engine->tp2_dynamic_k.p_cold_ewma(), copy, [&](int d) {
+                                    if (!copy) return cg_surv_probs[i][d - 1];
+                                    const auto& h = engine->reqs.at(sds.req_id).wide_copy_policy;
+                                    return adapt::copy_survival(d, sds.copy_match_len, h.km_survival(d), h.history_size());
+                                });
+                        }
+                    }
                 } else if (use_b18_multi) {
                     const float thr = engine->conf_sched.threshold_for(static_cast<int>(dec_slots.size()));
                     ds41::moe_tetris::BatchTetrisContext b18_tetris_ctx{};
@@ -5408,9 +5525,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
 
                 for (size_t sds_idx = 0; sds_idx < dec_slots.size(); ++sds_idx) {
                     auto& sds = dec_slots[sds_idx];
-                    if (sds.used_copy_draft || sds.neural_idx < 0 || sds.k_neural < 1) {
-                        continue;
-                    }
+                    if (sds.used_copy_draft || sds.neural_idx < 0 || sds.k_neural < 1) continue;
                     const auto& r = engine->reqs.at(sds.req_id);
                     const bool is_greedy = (r.params.temperature <= 0.0f);
                     const bool is_stoch_sam = (!is_greedy) && engine->stoch_sam_cfg.enabled && sds.use_block_verify;
@@ -5511,8 +5626,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         } else {
                             chain_toks = r.copy_drafter.propose_copy(query_tail, room);
                         }
-                        if (static_cast<int>(chain_toks.size()) < engine->copy_draft_min_len) {
-                            chain_toks = r.sam.extend_chain(query_tail, room);
+                        if (r.sam && static_cast<int>(chain_toks.size()) < engine->copy_draft_min_len) {
+                            chain_toks = r.sam->extend_chain(query_tail, room);
                         }
                         if (static_cast<int>(chain_toks.size()) < engine->copy_draft_min_len && allow_sm_chain) {
                             const size_t sm_take = std::min<size_t>(query_tail.size(), static_cast<size_t>(ds41::spec_mem::kMaxOrder));
@@ -5653,6 +5768,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             bool    fork_is_wpr_promo[kMaxWireForkBranches]   = {false, false, false, false};
             int32_t fork_cont_toks[ds41::ytree_p28a::kMaxContSteps] = {-1, -1};
             bool    fork_stochastic_w1 = false;
+            const bool solo_prep = ds41::multislot_sync::solo_prep(
+                engine->kv_solo_prep, static_cast<int>(engine->cfg.world_size),
+                engine->tp4_runtime.kv_batch_snapshot_enabled(), snap_slot_ids.size(), dec_slots.size() == 1u);
             WireForkCmd pending_prepare_fork_cmd{};
             const bool sam_fork_compatible =
                 dec_slots.empty() ? false :
@@ -5862,7 +5980,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     const bool fork_pages_ok = (growth + private_pages >= 0) &&
                         (growth + private_pages <= pool.free_mapped_pages());
                     if (fork_pages_ok &&
-                        exec_prepare_fork_locked(engine, fc)) {
+                        exec_prepare_fork_locked(engine, fc, solo_prep)) {
                         engine->step_committed_mutation = true;
                         pending_prepare_fork_cmd = fc;
                         fork_active_count = fc.num_forks;
@@ -5919,7 +6037,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             for (const auto& sds : dec_slots) {
                 const auto& r = engine->reqs.at(sds.req_id);
                 const uint64_t eff_seed = sds.use_block_verify ? sds.verify_seed : r.params.seed;
-                const ds41::SampleParams sp{eff_seed, r.params.temperature, r.params.top_p, r.params.top_k};
+                const ds41::SampleParams sp = row_params(engine, r, eff_seed);
                 v_slots.push_back(sds.slot_id);
                 v_tokens.push_back(r.last_token);
                 v_positions.push_back(sds.base_pos);
@@ -5945,6 +6063,40 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         v_tokens.push_back(ftok);
                         v_positions.push_back(sds0.base_pos + fork_depths[fi] + 1 + fj);
                         v_sps.push_back(sp);
+                    }
+                }
+            }
+
+            // Here all rows of the step stand together, whatever drafted them, and no other rank has seen them. A token that does
+            // not exist would stop the engine in the pass. Its request ends with the next step and shows nothing of this one.
+            // Until then token 0 takes the place, also where the check of the drafts reads it, so the shape of the step stays.
+            if (!ds41::numeric_guard::all_in_vocab(v_tokens.data(), total_verify_rows, ds41::kVocabSize)) {
+                const auto outside = [](int32_t tok) { return tok < 0 || tok >= ds41::kVocabSize; };
+                const auto quarantine = [&](const SpecDecodeSlot& sds, int32_t& tok, const char* what, int j) {
+                    engine->reqs.at(sds.req_id).fault = ds41::numeric_guard::Fault::kUncertified;
+                    std::fprintf(stderr, "[ds41_engine] numerical fault rank=0 req=%llu slot=%d pos=%d: %s %d is token %d, outside the vocabulary: request quarantined\n",
+                                 static_cast<unsigned long long>(sds.req_id), sds.slot_id, sds.base_pos, what, j, tok);
+                    tok = 0;
+                };
+                for (auto& sds : dec_slots) {
+                    int32_t* const rows = v_tokens.data() + sds.batch_offset;
+                    if (outside(rows[0])) quarantine(sds, rows[0], "row", 0);
+                    for (int j = 0; j < sds.rows() - 1; ++j) {
+                        if (!outside(rows[j + 1])) continue;
+                        quarantine(sds, rows[j + 1], "draft", j);
+                        sds.draft_slot_at(j, draft_toks, max_k_neural) = 0;
+                        // A copy may be longer than the drafter's own drafts. Only these have an entry here.
+                        if (j < ds41::runtime::kMaxSpecK && outside(sds.sam_specs[j].sam_tok)) sds.sam_specs[j] = {};
+                    }
+                }
+                for (int32_t fi = 0; fi < fork_active_count; ++fi) { // forks belong to the only chat of the step
+                    const int32_t flen = (fi == 0 && fork_lens[0] >= 1) ? fork_lens[0] : 1;
+                    for (int32_t fj = 0; fj < flen; ++fj) {
+                        int32_t& tok = v_tokens[static_cast<size_t>(fork_sib_batch_rows[fi] + fj)];
+                        if (!outside(tok)) continue;
+                        quarantine(dec_slots[0], tok, "fork", fi);
+                        (fj == 0 ? fork_alt_toks[fi] : fork_cont_toks[fj - 1]) = 0;
+                        (fj == 0 ? pending_prepare_fork_cmd.alt_tok[fi] : pending_prepare_fork_cmd.cont_tok[fj - 1]) = 0;
                     }
                 }
             }
@@ -5981,7 +6133,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             if (pipe && !glp_decode_mixed && binv_exact && use_gumbel_top8_step && !keep_logits_eff && !any_checked_verify && !dp &&
                 !ds41::p36a::profile_requested(std::getenv("DS41_DECODE_STAGE_PROF")) &&
                 dec_slots.size() == 1 && B_snap == 1 && neural_slot_ids.size() == 1 &&
-                !dec_slots[0].use_block_verify && !dec_slots[0].end_draft) {
+                !dec_slots[0].use_block_verify && !dec_slots[0].end_draft && !engine->reqs.at(dec_slots[0].req_id).faulted()) {
                 // 8-row GPU pipeline cannot commit 9 primary rows (K=8): bypass cleanly.
                 if (dec_slots[0].k_slot >= ds41::c1_pipe::kTile || total_verify_rows > ds41::c1_pipe::kTile) {
                     if (engine->c1_adapt_cfg.spec_stats) {
@@ -5989,7 +6141,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     }
                 } else {
                     const auto& req = engine->reqs.at(dec_slots[0].req_id);
-                    if (!req.ignore_eos) {
+                    // The GPU commits up to a tile by itself, so not where a token of it could need a mask.
+                    if (!req.ignore_eos && req.grammar.room(req.generated) > ds41::c1_pipe::kTile) {
                         pipe_cmd = ds41::c1_pipe::flags(max_k_neural, req.params.max_tokens - req.generated);
                     }
                 }
@@ -6008,12 +6161,14 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             }
             produced.reserve(produced.size() + static_cast<size_t>(total_verify_rows) + dec_slots.size());
             finished_ids.reserve(finished_ids.size() + dec_slots.size());
+            const bool lone_decode = engine->tp4_runtime.tp2_lone_decode();
             if (engine->cluster.is_active()) {
                 auto tb = dp ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 const uint32_t fwd_extra_flags =
                     (keep_logits_eff ? 8u : 0u) |
                     (all_block_verify_exec ? 16u : 0u) |
                     (disable_pb_cert_step ? kFwdFlagDisablePbCert : 0u) |
+                    (lone_decode ? kFwdFlagLoneRequest : 0u) |
                     decode_glp_fwd_flag | pipe_cmd;
                 if (!engine->cluster.broadcast_forward(
                         v_slots.data(), v_tokens.data(), v_positions.data(), v_sps.data(),
@@ -6034,7 +6189,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             engine->step_committed_mutation = true;
             if (B_snap > 0) {
                 auto tsnap = dp ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                if (engine->tp4_runtime.kv_batch_snapshot_enabled() && B_snap > 1) {
+                if (solo_prep) ++engine->kv_solo_preps;
+                if (solo_prep || (engine->tp4_runtime.kv_batch_snapshot_enabled() && B_snap > 1)) {
                     if (!engine->tp4_runtime.kv_pool().snapshot_slots_for_spec_batch(
                             snap_slot_ids.data(), snap_ks.data(), B_snap, engine->tp4_runtime.stream())) {
                         std::fprintf(stderr, "[ds41_engine] rank=0 batch spec snapshot failed: tearing down mesh\n");
@@ -6072,6 +6228,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             fout.keep_full_logits = keep_logits_eff;
             fout.skip_target_sample = all_block_verify_exec;
             fout.disable_pb_cert = disable_pb_cert_step;
+            fout.lone_request = lone_decode;
             fout.cold_shield = shield;
             // forward_tokens invalidates the draft posterior and may queue the next draft.
             if (use_spec_dspark && !use_spec_eagle3 && use_gumbel_top8_step) {
@@ -6252,6 +6409,10 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     req.base_pos = static_cast<uint64_t>(sds.base_pos);
                     req.ignore_eos = r.ignore_eos ? 1u : 0u;
                     set_block_verify_slot_temps(req, r.params.temperature, engine->spec_gcouple);
+                    if (sds.k_slot > ds41::runtime::kMaxSpecK) { // the arrays below end there
+                        std::fprintf(stderr, "[ds41_engine] rank=0 block verification: %d drafts are too many\n", sds.k_slot);
+                        return DS41_ERR_INTERNAL;
+                    }
                     for (int j = 0; j < sds.k_slot; ++j) {
                         req.draft_tokens[j] = sds.draft_token_at(j, draft_toks, max_k_neural);
                         req.sam_kind[j]     = static_cast<uint8_t>(sds.sam_specs[j].kind);
@@ -6475,6 +6636,16 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         }
                     }
                 }
+                if (!packet) { // hooks with free first tokens: stop where the next one needs a mask
+                    ds41::grammar::AcceptedStep step{step_emit_n, accepted_primary, took_sibling, hit_fork_idx, cut_hit, end_hit};
+                    step.cut(r.grammar.room(r.generated, step_emit_toks, step_emit_n));
+                    step_emit_n      = step.tokens;
+                    accepted_primary = step.drafts;
+                    took_sibling     = step.sibling;
+                    hit_fork_idx     = step.fork;
+                    cut_hit          = step.cut_hit;
+                    end_hit          = step.end_hit;
+                }
                 // Opt-in unbiased global 4-rank `DS41TRC2` trace dump (`DS41_TRACE_DUMP_PATH`, strictly OFF by default!)
                 // Not for a request with a schema or a filter: its token may come from a second draw, which these logits do not explain.
                 if (engine->trace_dump_enabled && engine->trace_dump_file.is_open() && !r.checks_tokens() &&
@@ -6553,7 +6724,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 // step's tokens stay internal (they only keep the KV bookkeeping consistent) and the
                 // request ends in the next step.
                 const bool grammar_inc_check =
-                    r.grammar.active() && !used_bv && !used_fork_exact_fp64 && !packet;
+                    r.grammar.checks(r.generated) && !used_bv && !used_fork_exact_fp64 && !packet;
                 auto compute_eff_end = [&]() -> int {
                     if (packet) return packet->emitted;
                     int end_n = 0;
@@ -6587,7 +6758,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         std::fprintf(stderr, "[ds41_engine] numerical fault rank=0 slot=%d check=uncertified log-only: no exact residual\n",
                                      sds.slot_id);
                 } else if (used_bv) {
-                    r.fault = bv_outs[static_cast<size_t>(sds.bv_idx)].fault;
+                    if (!r.faulted()) r.fault = bv_outs[static_cast<size_t>(sds.bv_idx)].fault;
                     if (!r.faulted() && !all_block_verify_exec) {
                         const int eff_end = compute_eff_end();
                         const int prim_end = std::min<int>(accepted_primary + 1, eff_end);
@@ -6649,9 +6820,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     }
                     if (!quarantined) {
                         r.on_committed_token(tok);
-                    } else {
-                        r.sam.append_tokens(&tok, 1);
-                        if (!r.pld_index) r.copy_drafter.add_source_tokens(&tok, 1);
+                    } else if (!r.pld_index) {
+                        r.copy_drafter.add_source_tokens(&tok, 1);
                     }
 
                     const bool hit_eos = !r.ignore_eos && (tok == ds41::kEosTokenId);
@@ -7354,6 +7524,13 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     // 4. Finish any remaining completed requests: Park for exact 0-ULP prefix reuse (Task D) or reset in lockstep!
     if (!flush_pending_async_checkpoint_locked(engine)) {
         return DS41_ERR_INTERNAL;
+    }
+    // Prompts that were cancelled while their pass was suspended, and the pass has ended in this step. A resend that came with
+    // the cancel is admitted before the next step, so the rows must be in the cache by now.
+    if (pass_was_suspended) {
+        for (uint64_t id : cancelled_owners_to_end_locked(engine)) {
+            if (reap_ended_request(id) != DS41_OK) return DS41_ERR_INTERNAL;
+        }
     }
     for (uint64_t id : finished_ids) {
         if (finish_request_tp4_locked(engine, id) != DS41_OK) {

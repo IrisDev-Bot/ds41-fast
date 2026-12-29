@@ -120,6 +120,7 @@ struct ActiveReq {
     // Pages shared with a parked donor (resume child or DS41_PREFIX_SHARE child): passed to
     // park_slot so the shared prefix is counted once in the parked-token budget.
     ds41::ParkedSlotPrefixManager::ShareLink share_link{};
+    uint64_t begun_serial = 0ULL; // the newest park serial at admission (ParkedSlotPrefixManager::set_begun)
     // DS41_PREFIX_INFLIGHT_SHARE (rank 0). admit_serial identifies this admission (request ids and
     // slots are reused). While inflight_hold is active the request waits for its leader's prefill:
     // it owns its slot, which stays empty, and is left out of the prefill queue.
@@ -149,7 +150,7 @@ struct ActiveReq {
     int32_t last_prefix_hits = 0; // drafts of the last step that held in a row, without a sibling (DS41_GREEDY_LONG_DRAFTS)
     ds41::adapt_blk::RunScore run_score{}; // DS41_DSPARK_C8_ADAPT_BLK / DS41_DSPARK_C2_ADAPT_K7
     ds41::CedKvStateMachine kv;
-    ds41::SkeletonSamIndex sam;
+    std::unique_ptr<ds41::SkeletonSamIndex> sam;      // only where TpFeaturePolicy::renamed_copies says so
     ds41::first_token::PendingPromptIndex sam_prompt; // DS41_FIRST_TOKEN_FIRST: the prompt goes into `sam` at the first commit
     ds41::CopyPredictionDrafter copy_drafter;
     std::unique_ptr<ds41::pld::PromptLookup> pld_index; // DS41_C1_PLD (default 1) allocation-free per-request 4-gram index
@@ -157,11 +158,19 @@ struct ActiveReq {
     ds41::c1::C1AdaptiveDepthState c1_adapt_state{};    // DS41_C1_ADAPT_DEPTH / DS41_C1_PLD (default 1) request-local state
     ds41::CensoredAcceptanceTracker accept_tracker{0.90f, 4.0f, 1.0f};
 
-    // Shared committed-token hook: feeds per-request SAM + PLD (or legacy copy_drafter when PLD is off).
+    // Between <think> (often the last token of the prompt) and </think>.
+    int32_t think_mark = 0; // the last of the two that this request generated, 0 = none
+    bool thinks() const {
+        return (think_mark ? think_mark : prompt.empty() ? 0 : prompt.back()) == ds41::kThinkStartTokenId;
+    }
+    // Shared committed-token hook: feeds per-request PLD and, if there is one, SAM (or legacy copy_drafter when PLD is off).
     // Must ONLY be called on real committed tokens (never rejected drafts, discarded forks, or quarantined output).
     void on_committed_token(int32_t tok) {
-        sam_prompt.flush(sam, prompt);
-        sam.append_tokens(&tok, 1);
+        if (tok == ds41::kThinkStartTokenId || tok == ds41::kThinkEndTokenId) think_mark = tok;
+        if (sam) {
+            sam_prompt.flush(*sam, prompt);
+            sam->append_tokens(&tok, 1);
+        }
         ds41::edit_copy::commit(edit_copy, prompt, tok);
         if (pld_index) {
             pld_index->append(tok);
@@ -205,7 +214,7 @@ struct ActiveReq {
     // top_p, top_k and min_p. `params` does not hold them: the pass and the drafter work as without them.
     ds41::TokenFilter     filter;
     // A token of the pass is not final before rank 0 has checked it, so nothing may commit or reuse it earlier.
-    bool checks_tokens() const noexcept { return grammar.active() || filter.on(); }
+    bool checks_tokens() const noexcept { return grammar.checks(generated) || filter.on(); }
     bool                  stepped = false;
 };
 

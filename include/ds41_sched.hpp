@@ -118,7 +118,7 @@ inline DinkelbachDecision dinkelbach_select_c1_rows(
     int32_t max_draft,
     double running_tok_per_ms = 0.090, // lambda ~ 90 tok/s = 0.090 tok/ms
     float root_entropy_nats   = 1.0f,  // target root H(p_0) before drafting
-    bool sam_high_conf_run    = false, // true when Skeleton SAM matches >= 4 tokens with high hit EMA
+    bool sam_high_conf_run    = false, // true when prompt lookup matches >= 4 tokens with high hit EMA
     double delta_u_per_row    = 3.8    // marginal unique experts per C1 row
 ) {
     DinkelbachDecision dec;

@@ -95,6 +95,7 @@
 1 26_moe.cuh: M >= 16384
 2 26_moe.cuh: M >= 17
 2 26_moe.cuh: M >= 256
+1 26_moe.cuh: M >= ds41::prefix_resume::kSpMinRows
 1 26b_tp2_prefill_waves.cuh: rows >= ds41::tp2_wave_lm::kPrefillSeedMinRows
 1 26b_tp2_prefill_waves.cuh: rows >= tp2_one_w2_min_m_
 1 27_layer_forward.cuh: M <= 1024
@@ -277,6 +278,10 @@
 1 ds41_prefill_cqsp64_enc.cuh: kOneRankMinRows = 1025
 1 ds41_prefill_ctrl.hpp: kBurstMaxBytes = 2
 1 ds41_prefill_cyclic4_ced.cuh: kCyclic3MinRows = 500
+1 ds41_prefill_cyclic4_ced.cuh: kShortMaxRows = 2560
+1 ds41_prefill_cyclic4_ced.cuh: m < force_prefill_fast::kSp256MinRows
+1 ds41_prefill_cyclic4_ced.cuh: m < prefix_resume::kSpMinRows
+1 ds41_prefill_cyclic4_ced.cuh: m > kShortMaxRows
 4 ds41_prefill_dense_persist.cuh: 16 < rows
 1 ds41_prefill_dense_persist.cuh: M >= kMinRows
 1 ds41_prefill_dense_persist.cuh: kMinRows = 512
@@ -367,6 +372,9 @@
 2 ds41_prefill_w2_dual_mb_plan.hpp: ma > 16384
 2 ds41_prefill_w2_dual_mb_plan.hpp: mb < 12
 2 ds41_prefill_w2_dual_mb_plan.hpp: mb > 16384
+1 ds41_prefill_w2_group.hpp: kMaxGroups = 4
+1 ds41_prefill_w2_group.hpp: kMaxTail = 4096
+1 ds41_prefill_w2_group.hpp: kMinSavedVisits = 300
 1 ds41_prefill_w2_l2reuse_plan.hpp: M <= 128
 1 ds41_prefill_w2_l2reuse_plan.hpp: kMaxP24aL2PinMb = 18
 1 ds41_prefill_w2_resw2.cuh: rows <= 16384
@@ -396,5 +404,7 @@
 1 ds41_tp2_prefill_tma.hpp: kMinRowsTwoNodes = 768
 1 ds41_tp2_prefill_tma.hpp: kPipeMinRowsOneNode = 16384
 1 ds41_tp2_prefill_tma.hpp: kPipeMinRowsTwoNodes = 10240
+1 ds41_tp2_prefill_tma.hpp: kSharedCopyMinRows = 48000
 1 ds41_tp2_prefill_tma.hpp: kTileRows = 128
 1 ds41_tp2_prefill_tma.hpp: kW1w3Rows = 96
+1 ds41_tp2_prefill_tma.hpp: rows < kSharedCopyMinRows

@@ -393,6 +393,7 @@ struct ReaderOptions {
     uint32_t     cqe_wait_timeout_ms        = kDefaultCqeWaitTimeoutMs; // Audit P1-9: 0 = unlimited, >0 bounded wait (default 15s)
     uint32_t     pad_probe_timeout_ms       = 200u; // Limit per probe batch at open(); on timeout the reader runs without padding
     UringPadMode pad_mod8_mode              = UringPadMode::Auto;       // Overridden by DS41_ENGRAM_URING_PAD if set
+    bool         never_pad                  = false;                    // No padding reads, whatever DS41_ENGRAM_URING_PAD says
     uint32_t     submit_retry_ms            = kFlushSqTimeoutMs; // How long submit_async() tries while the kernel is busy
 };
 
@@ -772,7 +773,7 @@ public:
             };
             setup_ring();
 
-            const UringPadMode pad_mode = resolve_engram_uring_pad_mode(opts.pad_mod8_mode);
+            const UringPadMode pad_mode = opts.never_pad ? UringPadMode::Off : resolve_engram_uring_pad_mode(opts.pad_mod8_mode);
             if (uring_ready_ && pad_scratch_ && sq_entries_ >= kUringPadModulus &&
                 file_size_ >= kPageBytes) {
                 if (pad_mode == UringPadMode::On) {
@@ -1012,6 +1013,15 @@ public:
 #else
         return false;
 #endif
+    }
+
+    // After open(): room for the lists of every batch that submit_async() takes, so that it and poll_async() need no heap.
+    // read_batch() still may.
+    void reserve_async() {
+        std::lock_guard<std::mutex> lk(io_mu_);
+        const uint32_t n = std::max(sq_entries_, kDefaultRingDepth);
+        segments_scratch_.reserve(n);
+        for (AsyncBatch& b : async_) if (b.state == AsyncState::Idle) b.tracker.reset(0u, n);
     }
 
     // False: nothing was submitted and the destinations are untouched.

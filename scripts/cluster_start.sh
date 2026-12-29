@@ -60,7 +60,7 @@
 #                         so only the first start and changed files are read in full
 #   DS41_CUDA_LIB_DIR     CUDA shared library dir               (default: /usr/local/cuda/lib64)
 #   DS41_RUN_DIR          Private remote dir (mode 700)         (default: ~/.cache/ds41-fast-cluster)
-#   DS41_HEALTH_TIMEOUT   Readiness deadline in seconds         (default: 180)
+#   DS41_HEALTH_TIMEOUT   Readiness deadline in seconds         (default: 300)
 #   DS41_STOP_TIMEOUT     Rollback SIGTERM->SIGKILL grace sec   (default: 10)
 #   DS41_SSH              SSH command (default: "ssh -o BatchMode=yes -o ConnectTimeout=10")
 #   DS41_EXTRA_ARGS       Bash array (--config only) of extra ds41-serve flags for all ranks
@@ -77,7 +77,7 @@
 
 set -euo pipefail
 
-VERSION="v0.20.4"
+VERSION="v0.21.0"
 SCRIPT_NAME="$(basename "$0")"
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd -P)"
 HTTP_BIND_HOST="127.0.0.1"
@@ -277,7 +277,7 @@ DS41_CUDA_LIB_DIR_EXPLICIT=0
 [[ -n "${DS41_CUDA_LIB_DIR:-}" ]] && DS41_CUDA_LIB_DIR_EXPLICIT=1
 DS41_CUDA_LIB_DIR="${DS41_CUDA_LIB_DIR:-/usr/local/cuda/lib64}"
 DS41_RUN_DIR="${DS41_RUN_DIR:-~/.cache/ds41-fast-cluster}"
-DS41_HEALTH_TIMEOUT="${DS41_HEALTH_TIMEOUT:-180}"
+DS41_HEALTH_TIMEOUT="${DS41_HEALTH_TIMEOUT:-300}"
 DS41_STOP_TIMEOUT="${DS41_STOP_TIMEOUT:-10}"
 
 load_hosts_and_ssh
@@ -581,9 +581,9 @@ warn_legacy_config() {
   local old_bins=() p base check_base
   for p in "$DS41_LIB" "$DS41_SERVE_BIN"; do
     base="$(basename "$p")"
-    # Strip transport tags like -sparknet-v080 so they do not trip the ds41-fast v0.6..v0.20.3 check.
+    # Strip transport tags like -sparknet-v080 so they do not trip the ds41-fast v0.6..v0.20.4 check.
     check_base="$(printf '%s' "$base" | sed -E 's/sparknet[-_]v[0-9]+(\.[0-9]+)*//g')"
-    if [[ "$check_base" =~ (v0\.[6-9]|v0\.1[0-9]|v0\.20\.[0-3]|v0[6-9]0|v01[0-9]|v020[0-3]) ]]; then
+    if [[ "$check_base" =~ (v0\.[6-9]|v0\.1[0-9]|v0\.20\.[0-4]|v0[6-9]0|v01[0-9]|v020[0-4]) ]]; then
       old_bins+=("$base")
     fi
   done

@@ -49,7 +49,7 @@ The pack then has [ten files](one-and-two-sparks-details.md#files-of-a-pack). If
 Optional check of the memory, a kernel setting and the pack:
 
 ```bash
-python3 scripts/fleet-doctor.py --world-size 1 --pack-dir "$PACK" --expected-mtu 1500
+python3 scripts/fleet-doctor.py --world-size 1 --pack-dir "$PACK"
 ```
 
 <a id="configure-and-start"></a>
@@ -85,6 +85,8 @@ The server listens on `127.0.0.1:8199` only and has no authentication. To use it
 **Locked memory:** The engine locks about 13&nbsp;GiB of RAM (calculated) so that the SSD can write into it: 2&nbsp;GiB for reading, and 11&nbsp;GiB for the places of [experts that stay where they were read](one-and-two-sparks-details.md#experts-that-stay-where-they-were-read). They are 5.4&nbsp;GiB, but Linux counts them once for each of two read queues. Where the server starts, `ulimit -l` should say `unlimited`. The launcher warns at 2&nbsp;GiB or less. DGX OS 7.5.0 sets this for logins, but Docker containers and systemd services have 8&nbsp;MiB by default. In Docker add `--ulimit memlock=-1`, in a systemd service `LimitMEMLOCK=infinity`. With any limit experts are copied to their places as in older versions, and the log says so.
 
 ## Results
+
+**Newest numbers:** [v0.21.0 against v0.20.4](benchmarks.md#against-v0204). The tables below are older.
 
 Measured on 2026-12-27 with v0.20.0: default settings, CUDA 13.5.79 build, vision on, GLP off, GPU clock capped at 2,200&nbsp;MHz. After the start, 6.3&nbsp;GiB of memory were free, and RAM held 132 of the 384 experts per layer on average.
 
@@ -175,6 +177,7 @@ The defaults are good values for one Spark. `DS41_PORT`, `DS41_MAX_SLOTS`, `DS41
 | `DS41_TP2_IDLE_LOAD` | `1` | In a pause the server reads up to 16 experts per layer that the next prompt will probably need; `2` to `64` sets the number |
 | `DS41_VISION` | `1` | `0` turns images off. This saves no memory while nobody sends one: the encoder is loaded for the first image |
 | `DS41_TP2_VISION_OFFLOAD` | `1` | Loads the vision weights when an image arrives and drops them after `DS41_VISION_IDLE_UNLOAD_SEC` (`60`) seconds without one |
+| `DS41_VISION_ASYNC` | `0` | `1` encodes images in slices of about 40 ms between decode steps, so other chats do not wait for the whole image. Many new images in one request then [need more free memory](vision.md#images-without-a-decode-pause-ds41_vision_async) |
 | `DS41_MIN_FREE_MIB` | `3072` | The engine is stopped below this much free memory |
 | `DS41_ENGRAM_CACHE_MIB` | `384` | RAM cache for the Engram tables; `auto` uses 384&nbsp;MiB at most |
 | `DS41_PREFILL_CHUNK` | `16384` | Tokens per prompt chunk; `8192` needs less memory and is slower with long prompts |
@@ -190,6 +193,7 @@ The next ones make the engine faster. None of them changes the output. `0` turns
 | `DS41_TP2_EVICTION` | `corouted-next` | Keeps the experts that usually come next; `corouted` and `lfu` are the older rules |
 | `DS41_TP2_WS_LOAN` | `1` | Experts use the prompt buffers while no prompt is read, about 215 more places |
 | `DS41_OFFLOAD_ROUTER_PRED` | `1` | Reads experts ahead, as the router of the next layer picks them (`DS41_OFFLOAD_ROUTER_PRED_K=5` per layer) |
+| `DS41_OFFLOAD_READ_AHEAD_TAIL` | `1` | These early reads begin a little before the needed ones have ended, so the drive has no pause |
 | `DS41_TP2_PROMO_STREAM` | `1` | Missing experts are copied to RAM while the model already runs on |
 | `DS41_TP2_COLD_BESIDE` | `1` | Experts from the SSD are computed beside the ones in RAM |
 | `DS41_TP2_DECODE_STREAM` | `1` | Faster kernels for the experts of a decode step |

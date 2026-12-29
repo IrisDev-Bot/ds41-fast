@@ -34,7 +34,7 @@
 | KV Sources / Compression | Layers `[2, 8, 14, 20]`, ratios `[2, 2, 2, 1]` | `890 B/tok/rank`; 20M-token shared packed-FP4 KV pool across 64 request slots (up to 1M context). 2:1 compression requires pending odd-token carry on rollback. |
 | SWA Window | `128` tokens | Bounded sliding-window replay on partial accept and prefix reuse. |
 | Engram | Layers `[1, 14]`, `~203 GB` FP8 | Raw Linux `io_uring READ_FIXED` draft-time prefetch + background NVMe APST keepalive + deterministic 2-tier RAM hot cache (default `8 GiB/rank`, up to `24 GiB/rank`). |
-| DSpark (`mtp.0/1/2`) | `3` layers, `128` experts (top-3), `block=5` | Bidirectional intra-block attention; drafts through the LM head of the main model (INT8, or 4-bit on one and two Sparks), Dinkelbach Adaptive-K, routing-aware renewal tree, and Grace-CPU O(1) Skeleton SAM. |
+| DSpark (`mtp.0/1/2`) | `3` layers, `128` experts (top-3), `block=5` | Bidirectional intra-block attention; drafts through the LM head of the main model (INT8, or 4-bit on one and two Sparks), Dinkelbach Adaptive-K, and routing-aware renewal tree. |
 | Vision (`--vision`) | `32`-layer BF16 ViT + `3×3` aligner | Zero-copy binding of all 266 BF16 vision tensors from `rank0.ds41` (`0 MiB` extra weight RAM, `211.3 MiB` workspace), learned span delimiters, Engram image-boundary masking, and `bias_vl` MoE routing ([vision.md](vision.md)). |
 
 ### Four ranks and three ranks
@@ -74,7 +74,7 @@ Optimizations enter the GPU critical path only when `sim/ds41sim` (calibrated wi
 | Feature / Candidate | Verdict | Summary |
 | :--- | :--- | :--- |
 | **Hybrid 1b/2b UE8M0 Expert Scale Codes** | **KEEP** | `100%` of audited rows have `span <= 3`; cuts scale footprint to ~15–17.5% at `0 ULP`. |
-| **Grace-CPU O(1) Skeleton SAM + Gated Prose Fork** | **KEEP** | Accelerates structured/code superblocks and gated prose forks at zero extra DSpark cost. |
+| **Grace-CPU O(1) Skeleton SAM + Gated Prose Fork** | **REMOVED** on one, two and four Sparks | The simulator said keep. On real answers about 1 in 6 of its drafts was right, less than their rows cost. Three Sparks keep the index: not measured there. |
 | **Certified CSA2 Sub-Page Pruning (Higham)** | **KEEP** | Exact `0/512` diffs with long-context indexer pruning on layers 2, 8 and 14 (`DS41_LONGCTX_CERT_PRUNE=1`). |
 | **Confidence-Scored Row Alloc & Interleaved Short Prefill** | **KEEP** | Raises concurrent aggregate decode and cuts short-prompt TTFT under load. |
 | **Draft-Time `io_uring` Engram Prefetch + APST Keepalive** | **KEEP** | Hides Layer-1 NVMe stall behind DSpark drafting and prevents NVMe idle-power spikes. |

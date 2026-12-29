@@ -99,6 +99,7 @@ With `--no-vision` passed and `--glp` unset, the engine adds `0 B` of VRAM and `
 
 - **Text-only invariance.** Text-only requests on a `--vision` server match stock output at `0-ULP`.
 - **Image resize.** The PIL-exact antialiased bicubic algorithm stays within 1 LSB of PIL output (`91.69 dB` PSNR).
+- **Encoder.** At each of 66 stages it is about as close to DeepSeek's own `vision.py` in FP32 as their BF16 code is: 0.96 to 1.19 times their distance in the median (v0.20.4, one Spark, four pictures of 900×900). Over all 32 layers small rounding differences grow, in their code as in ours, so single picture rows are not equal number by number.
 - **MoE routing.** Image rows use `bias_vl` and text rows keep the stock bias. Row mapping is tested across L20–L39.
 - **Engram masking.** N-gram lookups do not cross image boundaries.
 - **Startup check.** All ranks must agree on `(vision_enabled, has_bias_vl)`.
@@ -118,7 +119,7 @@ Details: [glp.md](glp.md).
 
 - **Dinkelbach Adaptive-K.** DSpark is masked bidirectional (`[root, MASK×5]`), so `mtp_2_confidence_head` scores depend only on the committed prefix, never on sampled draft tokens. Choosing `K(conf)` before target verification is therefore unbiased at all `T ≥ 0`, with no replay.
 - **Strictly causal CED layer-20 pruning.** The decision to prune `x_j` before layers `20..39` uses **only `H_20(x_0..x_{j-1})`** and never looks at `x_j`. This preserves Leviathan rejection sampling at all `T ≥ 0`, with no replay.
-- **Drafter-side accelerations** (Skeleton SAM, SVD LM-head screen, token recycling, EAGLE-3) change only the proposal distribution. Full target verification preserves the output distribution.
+- **Drafter-side accelerations** (SVD LM-head screen, token recycling, EAGLE-3) change only the proposal distribution. Full target verification preserves the output distribution.
 
 ## 5. Prompt & Tool-Call Parity (`1214`)
 

@@ -351,6 +351,9 @@ struct InProcTp4DirectMrComm {
     std::array<std::array<std::vector<float>, 4>, ds41::comm::kGpuDirectRingSlots> h_dmr_tx; // [slot][src_rank] -> 3 * q_elems
     std::array<size_t, ds41::comm::kGpuDirectRingSlots> slot_q_elems{};
 
+    // Planted fault: `swap.rank` gets rows a and b of an all-gather of this size in the wrong order, after `skip` others of that size.
+    struct RowSwap { int rank = -1; size_t q_bytes = 0, row_bytes = 0; int a = 0, b = 0, skip = 0, done = 0; } swap;
+
     uint64_t ag_calls = 0, rs_calls = 0, a2a_calls = 0, dmr_calls = 0, dmr_decoupled_calls = 0, ar_calls = 0;
 
     void init() {
@@ -445,6 +448,11 @@ struct InProcTp4DirectMrComm {
             std::vector<uint8_t> full(4u * q_bytes);
             for (int r = 0; r < 4; ++r) {
                 std::memcpy(full.data() + static_cast<size_t>(r) * q_bytes, bufs[r].data(), q_bytes);
+            }
+            if (rank == swap.rank && q_bytes == swap.q_bytes && !swap.done && swap.skip-- == 0) {
+                uint8_t* const a = full.data() + static_cast<size_t>(swap.a) * swap.row_bytes;
+                std::swap_ranges(a, a + swap.row_bytes, full.data() + static_cast<size_t>(swap.b) * swap.row_bytes);
+                swap.done = 1;
             }
             barrier_run([]() {});
             CHECK_CUDA(cudaMemcpy(d_out, full.data(), 4u * q_bytes, cudaMemcpyHostToDevice));

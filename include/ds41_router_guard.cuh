@@ -17,14 +17,25 @@
 // write through it. The helpers below run in every selector, between selection and output: an
 // invalid row gets distinct, in-range expert IDs and weight 0, so every consumer of the CSR keeps
 // its invariants. Valid rows are untouched.
+//
+// Rows from the ring. After a ring fault the receive buffer keeps whatever it held before. The second
+// expert step adds the six parts of a row in the order of their slots, and each part waits for the one
+// before it, so a row with a missing or repeated expert would never end. ring_row_* look at the six
+// numbers when they come out of the buffer: a row that no router can have written gets experts of its
+// own and weight 0 (rt_moe_pack_csr_kernel leaves the weight). The pass ends, and the host then fails it with the ring's fault.
+// If the ring has no fault yet, the row itself raises one (kBadRowFault), so no answer goes on with stand-ins.
 #include "ds41_config.h"
 
 #if defined(__CUDACC__)
 #include <cuda_runtime.h>
 #endif
 #include <cstdint>
+#include <cstdio>
 
 namespace ds41::router_guard {
+
+// The fault code of such a row in the ring's fault word (kRingStatusBadRow).
+inline constexpr uint32_t kBadRowFault = 8u;
 
 struct FaultSink {
     // Number of the forward that wrote the bad latent, 0 = never. A word counts only if it is newer
@@ -39,9 +50,95 @@ struct FaultSink {
     uint32_t current_fault_seq;
     uint32_t head_row;   // kernel row + 1 of the last report, 0 = none
     uint32_t router_row; // same
+    uint32_t ring_word;  // stands in for the ring's fault word when several nodes run without the GPU ring
 };
 
+// Several nodes without the GPU ring still exchange the experts of a long prompt, over the host. The word for a
+// refused row is then FaultSink::ring_word, and every check at the end of a pass or a slice looks at it, after
+// the transport's own check. The caller has waited for the kernels.
+template <class Hooks, class Read>
+void check_ring_word(Hooks& hooks, Read word, int rank) {
+    const auto add = [&](auto& check, auto poison) {
+        if (!check) return;
+        check = [check, word, rank, poison](auto... streams) -> bool {
+            if (!check(streams...)) return false;
+            if (word() == 0u) return true;
+            std::fprintf(stderr, "[ds41_tp4] rank=%d FATAL: damaged expert numbers in a received row\n", rank);
+            if (poison) poison();
+            return false;
+        };
+    };
+    add(hooks.check_fault, hooks.poison_ring);
+    add(hooks.check_fault_joined, hooks.poison_ring);
+    add(hooks.probe_fault, decltype(hooks.poison_ring){}); // a probe only asks
+}
+
 #if defined(__CUDACC__)
+#define DS41_RING_ROW_HD __host__ __device__ __forceinline__
+#else
+#define DS41_RING_ROW_HD inline
+#endif
+
+// Every router writes its six experts in ascending order.
+DS41_RING_ROW_HD bool ring_row_ok(int32_t e0, int32_t e1, int32_t e2, int32_t e3, int32_t e4, int32_t e5) {
+    return e0 >= 0 && e0 < e1 && e1 < e2 && e2 < e3 && e3 < e4 && e4 < e5 && e5 < kNumRoutedExperts;
+}
+// The experts of a refused row: ascending, and other ones for the next rows, so that none gets them all.
+DS41_RING_ROW_HD int32_t ring_row_stand_in(int row, int slot) {
+    static_assert(kNumRoutedExperts == 64 * kTopK, "64 rows cover every expert once");
+    return (row & 63) * kTopK + slot;
+}
+// The tail of a packed row as it is on the wire: six experts, then six weights. False for a refused row.
+DS41_RING_ROW_HD bool ring_row_accept(uint32_t (&w)[12], int row) {
+    if (ring_row_ok(static_cast<int32_t>(w[0]), static_cast<int32_t>(w[1]), static_cast<int32_t>(w[2]),
+                    static_cast<int32_t>(w[3]), static_cast<int32_t>(w[4]), static_cast<int32_t>(w[5]))) return true;
+    for (int s = 0; s < 6; ++s) {
+        w[s]     = static_cast<uint32_t>(ring_row_stand_in(row, s));
+        w[6 + s] = 0u;
+    }
+    return false;
+}
+
+#if defined(__CUDACC__)
+static __constant__ uint32_t* g_ring_fault = nullptr; // the word that check_fault reads, set once by the runtime; null = one node
+
+// For a refused row. The first fault stays, so a row that is bad because the ring failed keeps the ring's reason.
+__device__ inline void report_ring_row() {
+    uint32_t* const f = g_ring_fault;
+    if (f != nullptr && *const_cast<const volatile uint32_t*>(f) == 0u) atomicCAS_system(f, 0u, kBadRowFault);
+}
+
+// Expert `slot` of row `row`. `ids` are its six experts in the packed row, 16-byte aligned: 24 bytes of one sector.
+__device__ __forceinline__ int32_t ring_row_expert(const int32_t* ids, int row, int slot, bool& ok) {
+    const uint4 a = __ldg(reinterpret_cast<const uint4*>(ids));
+    const uint2 b = __ldg(reinterpret_cast<const uint2*>(ids + 4));
+    const int32_t e[6] = {static_cast<int32_t>(a.x), static_cast<int32_t>(a.y), static_cast<int32_t>(a.z),
+                          static_cast<int32_t>(a.w), static_cast<int32_t>(b.x), static_cast<int32_t>(b.y)};
+    ok = ring_row_ok(e[0], e[1], e[2], e[3], e[4], e[5]);
+    if (!ok && slot == 0) report_ring_row();
+    return ok ? (slot < 3 ? (slot == 0 ? e[0] : slot == 1 ? e[1] : e[2]) : (slot == 3 ? e[3] : slot == 4 ? e[4] : e[5]))
+              : ring_row_stand_in(row, slot);
+}
+// Third `part` (0..2) of the 48-byte tail `tail` of a packed row, into the lists of the experts and weights.
+__device__ __forceinline__ void ring_row_unpack(const uint4* tail, int part, int row, int32_t* eids6, float* rw6) {
+    uint32_t w[12];
+    #pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        const uint4 v = tail[i];
+        w[4 * i] = v.x; w[4 * i + 1] = v.y; w[4 * i + 2] = v.z; w[4 * i + 3] = v.w;
+    }
+    if (!ring_row_accept(w, row) && part == 0) report_ring_row();
+    uint32_t* const ep = reinterpret_cast<uint32_t*>(eids6);
+    uint32_t* const rp = reinterpret_cast<uint32_t*>(rw6);
+    if (part == 0) {
+        ep[0] = w[0]; ep[1] = w[1]; ep[2] = w[2]; ep[3] = w[3];
+    } else if (part == 1) {
+        ep[4] = w[4]; ep[5] = w[5]; rp[0] = w[6]; rp[1] = w[7];
+    } else {
+        rp[2] = w[8]; rp[3] = w[9]; rp[4] = w[10]; rp[5] = w[11];
+    }
+}
+
 static __constant__ FaultSink* g_fault_sink = nullptr; // set once by the runtime; null = no report
 
 __device__ inline void report(int m) { if (FaultSink* const s = g_fault_sink) s->router_row = static_cast<uint32_t>(m) + 1u; }

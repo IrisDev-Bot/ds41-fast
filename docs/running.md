@@ -39,9 +39,9 @@ This guide builds the CUDA library and Rust frontend once, packs the model, and 
 
 **No repacking is needed.** Keep your existing packs and Engram tables. Only `ds41-serve` and `libds41_fast.so` change.
 
-**v0.20.4 has startup protocol revision 29, v0.20.3 has 28; v0.20.1 and v0.20.2 have 27.** Upgrade all ranks together: the launcher checks binary hashes across all nodes.
+**v0.21.0 has startup protocol revision 30, v0.20.4 has 29, v0.20.3 has 28; v0.20.1 and v0.20.2 have 27.** Upgrade all ranks together: the launcher checks binary hashes across all nodes.
 
-**Always update both files together, on every node.** Since v0.20.0 the server and the library refuse to run with one of v0.19.0 or older, and those of v0.20.4 with any older one. Two versions with the same number of the C interface, such as v0.18.0 and v0.19.0, can start together, and nothing says that they do not match. The launcher only compares each file across the nodes.
+**Always update both files together, on every node.** Since v0.20.0 the server and the library refuse to run with one of v0.19.0 or older, those of v0.20.4 and v0.21.0 with any older one. Two versions with the same number of the C interface, such as v0.18.0 and v0.19.0, can start together, and nothing says that they do not match. The launcher only compares each file across the nodes.
 
 1. Stop the cluster: `scripts/cluster_stop.sh --config cluster.conf`
 2. Check out the new release and run the [build step](#1-build-on-gb10) on rank 0 (four Sparks in a ring: rebuild with `SPARKNET_DIR`, see the [ring guide](switchless-ring.md#build)).
@@ -57,6 +57,12 @@ scripts/cluster_start.sh --config cluster.conf
 **Launcher scripts:** update the whole `scripts/` directory. `cluster_4x_start.sh`, `cluster_4x_stop.sh`, `cluster_3x_start.sh` and `cluster_3x_stop.sh` still work and call `cluster_start.sh` and `cluster_stop.sh`. The first start after the update reads both Engram tables of each node once to check them ([`DS41_VERIFY_ENGRAM`](tuning.md#1-operational-settings-scriptsclusterconfexample)).
 
 Native Vision (on by default since v0.10.1) binds the 266 vision tensors zero-copy from the `rank0.ds41` you already have; no repacking is needed. When upgrading from v0.10.0 to v0.10.1, update the launcher and `ds41-serve` together on all nodes (`libds41_fast.so` is unchanged).
+
+### Upgrading to v0.21.0
+
+The same steps as for v0.20.3 below. Both files are new, and v0.21.0 refuses to run with a server, a library or another Spark of an older version. Packs and settings stay as they are. Only `DS41_PROPCAL_ONLINE=1` no longer starts together with some values of `DS41_SPEC_VERIFY_MODE` ([changelog](../CHANGELOG.md), under "Fixed").
+
+**New defaults with two and four Sparks:** pictures are encoded beside the running answers, and a request may have 128&nbsp;MiB. To go back, add `DS41_VISION_ASYNC=0 DS41_HTTP_BODY_MIB=32` inside the parentheses of `DS41_ENV=( ... )` ([more](vision.md#images-without-a-decode-pause-ds41_vision_async)).
 
 ### Upgrading to v0.20.4
 
@@ -462,18 +468,48 @@ Prompts are byte-identical, control tokens included, to the official DeepSeek-V4
 | `logprobs` on `/v1/chat/completions` | Not supported: the field is ignored, and the answer has no log probabilities |
 | Turn thinking off | On `/v1/chat/completions`, any of: `reasoning_effort: "none"`, `enable_thinking: false`, `thinking: false`, `thinking: {"type": "disabled"}`. `chat_template_kwargs` takes the last three too, and `thinking_mode: "chat"` |
 | `reasoning_effort` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` or a whole number from 0 to 100. On `/v1/chat/completions` also in `chat_template_kwargs`; the field at the top level wins if both are there. It only counts with thinking on |
+| `thinking_token_budget` | At most so many tokens of thinking, then the answer ([more](#a-budget-for-the-thinking)). Not on `/v1/completions` |
 | `temperature` | Zero selects the most likely token. Positive values below 2<sup>−20</sup> are rounded up to 2<sup>−20</sup>. |
 | `top_p`, `top_k`, `min_p` | Served exactly, also together ([order and speed](tuning.md#top_p-top_k-and-min_p)). `/v1/responses` takes only `top_p`. Without `temperature`, it is 1. At `temperature: 0` and for prompt scoring they change nothing. |
 | `frequency_penalty`, `presence_penalty`, `repetition_penalty` on `/v1/chat/completions` | Not supported: the fields are ignored |
 | `stream_options: {"include_usage": true}` | On `/v1/chat/completions` and `/v1/completions`: a stream ends with one more chunk that has the token usage and an empty `choices` list, as in the OpenAI API. Without it a stream has no usage |
+| `GET /v1/models` | Lists the model with `max_model_len`, `max_output_tokens` (the most that `max_tokens` can ask for) and `default_output_tokens` (used without `max_tokens`) |
 | `POST /tokenize` | `{"prompt": "...", "add_special_tokens": false}` returns `tokens`, `count` and `max_model_len` |
 | `POST /detokenize` | `{"tokens": [...]}` returns the text as `prompt` |
 | `cache_salt` | String up to 4,096 bytes. Requests with different salts never share a cached prefix. Only for `/v1/chat/completions` and `/v1/completions` without images; HTTP `400` elsewhere |
 | `ignore_eos` | `true` keeps generating after the end-of-sequence token until `max_tokens` or a stop sequence. Only for `/v1/chat/completions` and `/v1/completions` without images; HTTP `400` elsewhere |
 
+## When all slots are busy
+
+The server runs up to `DS41_MAX_SLOTS` requests at once. One more gets HTTP 503 (`engine busy or admission rejected`), or 529 on `/v1/messages`, and the client has to try again. With a waiting list it waits for a free slot instead:
+
+```bash
+DS41_ENV=(... DS41_WAITLIST=64)   # in cluster.conf; only the first Spark uses it
+```
+
+| Setting | Default | Meaning |
+| :--- | :--- | :--- |
+| `DS41_WAITLIST` | `0` (off) | How many requests may wait. `64` is a good start. At most 128 up to 64 slots |
+| `DS41_WAITLIST_SECS` | `45` | Longest wait. Many proxies give up after 60&nbsp;s of silence |
+| `DS41_WAITLIST_MIB` | `128` | Memory for all that wait: the request as it came, its tokens, its pictures and, for `/v1/responses`, its input as it is kept for the store. 64 prompts of 262,144 tokens need about 128&nbsp;MiB |
+
+- First come, first served. When the list is full or the wait is over, the client gets the same 503 or 529 as without a list.
+- Only a missing slot makes a request wait. A wrong request, one that is longer than the context memory, a stopped engine or a server that is shutting down is answered at once. Too little memory gives the usual error when the turn comes.
+- Until a request starts, the server sends nothing, not even the header of a stream. So a refusal is always a real error, never a broken stream. The client must allow that much silence.
+- A client that hangs up leaves the list within about a quarter of a second and never starts. Only if it had sent more on the same connection behind its request, the server cannot see that, as without a list.
+- Requests with `echo` or an enforced JSON schema never wait and get the 503 at once, because the list cannot count their memory.
+- `/metrics` shows `ds41_waitlist_requests`, `ds41_waitlist_bytes` and `ds41_waitlist_total` with `started`, `full`, `expired` and `left`. The time to the first token includes the wait.
+
+What the list does not do:
+
+- **Protect a stored chat.** When all slots are busy, a waiting follow-up may have to read its text again.
+- **Hold the place of a picture that must be read again.** Such a request can go back to the list when its turn comes, and is refused if there is no room for it or its time is over.
+- **Interrupt a prompt scoring** (`echo` with `logprobs`). It runs alone. While one runs, nobody starts and a refusal can come later than `DS41_WAITLIST_SECS`. Requests that arrive while a scoring waits for its turn are not in the list yet.
+- **Reserve a connection for `/health`.** The server takes 256 connections at once (four per slot above 64 slots). When waiting, running and unfinished requests use them all, `/health` gets a 503, too.
+
 ## Numerical faults
 
-If NaN or Inf appears in a request's hidden state, logits or KV state, or its last hidden state is all zeros, the engine stops that request instead of sampling from it. Other requests continue.
+If NaN or Inf appears in a request's hidden state, logits or KV state, or its last hidden state is all zeros, the engine stops that request instead of sampling from it. The same happens if a draft contains a token that does not exist. Other requests continue.
 
 - **OpenAI:** HTTP 500 with `error.code = "numerical_fault"`. In a stream: an `error` event and no `[DONE]`.
 - **Anthropic:** HTTP 500 or an `error` event of type `api_error` whose message starts with `numerical fault`.
@@ -484,6 +520,18 @@ If NaN or Inf appears in a request's hidden state, logits or KV state, or its la
 KV state is checked when it is stored, not when it is read. A value that goes bad in memory afterwards (for example in the sliding window) is not reported: attention turns NaN into a large finite value, so that request gets wrong tokens. Other requests are not affected.
 
 One event can be a transient memory error. Repeated events point to a damaged pack or a failing node: stop serving, then compare the pack checksums and run hardware diagnostics.
+
+## A budget for the thinking
+
+`max_tokens` counts the thinking and the answer together, so long thinking can use it up before a tool call starts. `"thinking_token_budget": 6144` ends the thinking after 6,144 tokens at the latest. The model then goes on with the answer or the tool call. It works on `/v1/chat/completions`, `/v1/messages` and `/v1/responses`, also with streams, tools, stop words and a JSON schema.
+
+- **It counts inside `max_tokens`.** Leave room for the answer. A budget as large as `max_tokens` changes nothing. `0` starts the answer at once.
+- **Until the budget is used up the text is the same** as without one, always at temperature 0, and with a seed and a higher temperature in the default verify mode. With `DS41_SPEC_VERIFY_MODE` set to `token`, `block` or `c1_block`, seeded text can differ near the cut, and a chat next to it can change its verify mode and with it its text.
+- **Then only `</think>` is allowed,** in the middle of a sentence if need be, but not inside a character: up to three more tokens finish it, or it is left out if `max_tokens` leaves no room for them, and only that character can differ from the text without a budget. `reasoning_tokens` counts all of these tokens, `</think>` included.
+- **The answer says if it happened:** `"thinking_budget_reached": true` or `false`, only for requests with a budget. It is also true if the model ended its thinking by itself exactly there. It is next to `finish_reason`, next to `stop_reason`, or in the `ds41` object of `/v1/responses`. In a stream it comes in the last chunk with a choice, in `message_delta` or in the last event.
+- **The answer can be worse or missing.** The model did not plan to stop there, and it can still run into `max_tokens`.
+- **Speed:** as without a budget, up to the last few tokens before it and again behind `</think>`. Other chats are not slowed down. Not measured yet.
+- **`thinking.budget_tokens` of `/v1/messages` is something else:** as before, it only picks the reasoning effort.
 
 ## Responses API
 
@@ -530,7 +578,7 @@ As in the OpenAI API, `instructions`, `tools` and `reasoning` apply to one reque
 | No effect; listed in `ds41.ignored_parameters` | `user`, `safety_identifier`, `prompt_cache_key`, `prompt_cache_retention`, `client_metadata`, `reasoning.summary`, `include: ["reasoning.encrypted_content"]`, a tool's `strict`, image `detail` |
 | Given to the model as an instruction, not enforced; listed in `ds41.advisory_parameters` | `tool_choice` `required` or a named tool, a custom tool's grammar |
 
-The `ds41` object in every response also has the effective `reasoning_effort`. `POST /v1/responses/{id}/cancel` returns an error because there is no background mode; close the connection to cancel.
+The `ds41` object in every response also has the effective `reasoning_effort`, and `thinking_budget_reached` for a request with a [budget](#a-budget-for-the-thinking). `POST /v1/responses/{id}/cancel` returns an error because there is no background mode; close the connection to cancel.
 
 ### Stored history
 
@@ -602,6 +650,17 @@ Use `ibv_devinfo` to check the devices and port state. Match the GID index to th
 
 The launcher defaults to a preflight and watchdog floor of 3072 MiB available RAM. It also attempts optional cache dropping (`drop_caches=3`) and memory compaction (`compact_memory=1`) before launch so more contiguous 2 MiB GPU blocks are available on long-uptime nodes. Set `DS41_PREBOOT_COMPACT=0` to skip that step.
 
+### Swap
+
+When free memory gets low, Linux moves memory of quiet programs to the SSD. With `vm.swappiness=0` it drops its copies of files first and hardly ever swaps. If memory really runs out, it may then end a program sooner. I recommend this for every number of Sparks, but it is not required:
+
+```bash
+sudo sysctl vm.swappiness=0                                                  # until the next restart of the machine
+echo 'vm.swappiness = 0' | sudo tee /etc/sysctl.d/90-ds41-swappiness.conf    # also after a restart
+```
+
+It saves writes to the SSD. In one test that filled the memory on purpose, two Sparks with the value 60 wrote 1.7&nbsp;GB each, and two with 0 wrote 0.02&nbsp;GB each. Expect less in a normal start. I have not measured that answers get faster. The launcher never changes this setting. To go back, delete the file and set the old value (often 60).
+
 ### Long pauses
 
 The GPU driver asks Linux for memory in pages of 2&nbsp;MiB. After days of use, free memory can be cut into smaller pieces. Linux then has to compact memory for every such page, which takes from a tenth of a second to several seconds, and answers and prompts pause meanwhile. `MemAvailable` looks normal. Two signs show it: `sudo journalctl -k | grep NV_ERR_NO_MEMORY` lists many lines from the time of the pause, and lines with `grow +` in the log of the engine end with thousands of `ms` instead of a few.
@@ -621,6 +680,10 @@ sync; echo 3 | sudo tee /proc/sys/vm/drop_caches; echo 1 | sudo tee /proc/sys/vm
 ```
 
 The launcher does the same before each start if `sudo` works without a password for the user on that node, and otherwise skips it. Compaction cannot move every piece. If it does not help, restart the node. Three and four Sparks have much more free memory and rarely need this.
+
+### A client that reads too slowly
+
+The server keeps up to 256 steps of a stream for a client that does not read, on top of what the network holds. Then it stops this request, so that it does not hold up the others. The stream ends with the error `the client did not read the answer fast enough` (with the code `client_too_slow` on `/v1/chat/completions` and `/v1/completions`), the log usually names the request, and `/metrics` counts it in `ds41_slow_clients_total`. This is not a fault of the engine: `/health` stays at 200. Answers without a stream are not affected.
 
 ### After an error that stops the engine
 

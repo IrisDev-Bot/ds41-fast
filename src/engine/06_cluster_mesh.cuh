@@ -1103,6 +1103,8 @@ public:
                ring_proxy_.direct_mr_active() &&
                (M >= 1 && M <= ds41::engram_dpf::kCompactRoceMaxM) &&
                (M <= 96 || ring_decode_ag_enabled_) &&
+               // DS41_SHORT_PREFILL splits chunks of this size. With one of the ring exchanges off the split uses the links of the Engram thread.
+               (M <= 96 || !sp_prefill_enabled_ || (ring_prefill_ag_enabled_ && ring_prefill_rs_enabled_)) &&
                (static_cast<size_t>(M) * ds41::kHiddenSize <= ring_max_elems_);
     }
     // True iff ALL prefill GPU collectives (AG/A2A/RS/Direct-MR) run on GPU-Direct Ring QPs,
@@ -1122,14 +1124,17 @@ public:
 
     // All ranks take the smallest value that one of them has. For sizes that each rank derives from its own free
     // memory: ranks that differ would not start. `smallest_rank` gets the first rank with that value.
-    bool agree_on_smallest(int32_t& value, int& smallest_rank, const char* what) const {
+    bool agree_on_smallest(int32_t& value, int& smallest_rank, const char* what, bool guard = false) {
         struct Msg { uint32_t magic; int32_t value; int32_t rank; };
         constexpr uint32_t kMagic = 0x4D494E31u; // "MIN1"
+        // Old roots ignore the incoming rank and old workers send a plain rank. Either keeps the guard off.
+        constexpr int32_t kGuard = 1 << 16;
+        link_guard_ = guard;
         smallest_rank = rank_;
         if (world_size_ <= 1) return true;
         if (!connected_ || poisoned_) return false;
-        const Msg mine{kMagic, value, rank_};
-        Msg agreed = mine;
+        const Msg mine{kMagic, value, rank_ | (guard ? kGuard : 0)};
+        Msg agreed{kMagic, value, rank_};
         const auto recv = [&](int peer, Msg& m, int limit_sec) {
             const int fd = rank_ == 0 ? worker_ctrl_fds_[static_cast<size_t>(peer)] : rank0_ctrl_fd_;
             if (!recv_startup(rank_, peer, fd, &m, sizeof(m),
@@ -1145,8 +1150,10 @@ public:
             for (int r = 1; r < world_size_; ++r) {
                 Msg m{};
                 if (!recv(r, m, kStartupAgreementSec)) return false;
+                if ((m.rank & kGuard) == 0) link_guard_ = false;
                 if (m.value < agreed.value) agreed = Msg{kMagic, m.value, r};
             }
+            if (link_guard_) agreed.rank |= kGuard;
             for (int r = 1; r < world_size_; ++r) {
                 if (!startup_send(r, agreed, what)) return false;
             }
@@ -1154,7 +1161,8 @@ public:
             return false;
         }
         value = agreed.value;
-        smallest_rank = agreed.rank;
+        smallest_rank = agreed.rank & ~kGuard;
+        link_guard_ = (agreed.rank & kGuard) != 0;
         return true;
     }
 
@@ -1218,6 +1226,31 @@ public:
         }
         return true;
     }
+    bool enable_link_guard() const noexcept {
+        if (!link_guard_) return false;
+        for (int r = 0; r < world_size_; ++r) {
+            if (r == rank_ || (rank_ && r)) continue;
+            if (!control_keepalive(rank_ ? rank0_ctrl_fd_ : worker_ctrl_fds_[r])) {
+                std::fprintf(stderr, "[ds41_engine] rank=%d control keepalive unavailable for rank %d\n", rank_, r);
+            }
+        }
+        return true;
+    }
+
+    bool idle_control_ok(uint32_t* next_ms) const noexcept {
+        if (!link_guard_ || world_size_ <= 1 || rank_ != 0) return true;
+        for (int r = 1; r < world_size_; ++r) {
+#ifdef POLLRDHUP
+            pollfd p{worker_ctrl_fds_[r], POLLRDHUP, 0};
+            if (p.fd < 0 || (::poll(&p, 1, 0) > 0 && (p.revents & (POLLERR | POLLHUP | POLLRDHUP | POLLNVAL)))) return false;
+#else
+            if (closed_by_peer(worker_ctrl_fds_[r])) return false;
+#endif
+        }
+        if (*next_ms == 0u || *next_ms > 1000u) *next_ms = 1000u;
+        return true;
+    }
+
     bool is_clean_worker_shutdown() const noexcept {
         return worker_clean_shutdown_;
     }
@@ -1261,6 +1294,8 @@ public:
         }
         ds41::runtime::Tp4CommHooks hooks =
             ds41::runtime::make_roce_comm_hooks(rank_, world_size_, raw_ptrs);
+        hooks.graph_fold_short = graph_fold_short_;
+        hooks.tp2_wave_reset = tp2_wave_reset_;
         if (!tp_policy_.uses_rdma) return hooks;
 
         if (ds41::tp::ring_world(world_size_)) {
@@ -1656,6 +1691,23 @@ public:
                         return this->ring_w2_direct_mr_wait_reduce(
                             d_local_q_f32, d_out_bf16, d_out_bf16_b, q_elems,
                             dst_row_stride, band_cols, band_col_base, split_ma_sp, stream, seq_lag);
+                    };
+                    hooks.w2_direct_mr_wait_reduce_to_rows = [this](
+                        const float* d_local_q_f32, uint16_t* d_out_bf16, const ds41::w2_group::RowTable& rows,
+                        size_t q_elems, int dst_row_stride, int band_cols, int band_col_base,
+                        cudaStream_t stream, uint64_t seq_lag, int band_slot
+                    ) -> bool {
+                        if (!rows.to) return false;
+                        if (band_slot < 0) {
+                            return this->ring_w2_direct_mr_wait_reduce(d_local_q_f32, d_out_bf16, nullptr, q_elems,
+                                dst_row_stride, band_cols, band_col_base, 0, stream, seq_lag, &rows);
+                        }
+#if defined(DS41_RING_HAS_W2_DECOUPLED_TX)
+                        return this->ring_w2_direct_mr_wait_reduce_band(d_local_q_f32, d_out_bf16, nullptr, q_elems,
+                            dst_row_stride, band_cols, band_col_base, 0, stream, static_cast<uint32_t>(band_slot), &rows);
+#else
+                        return false;
+#endif
                     };
 #if defined(DS41_RING_HAS_W2_DECOUPLED_TX)
                     hooks.w2_direct_mr_signal_tx_decoupled = [this](
@@ -5776,6 +5828,8 @@ private:
         ds41::comm::ClusterCollectiveCaps local_caps{};
         local_caps.magic = ds41::comm::kClusterCapsMagic;
         local_caps.flags = ds41::comm::kClusterCapNone;
+        if (graph_fold_short_) local_caps.flags |= ds41::comm::kClusterCapGraphFoldShort;
+        if (tp2_wave_reset_) local_caps.flags |= ds41::comm::kClusterCapTp2WaveReset;
         if (ring_direct_active()) {
             local_caps.flags |= ds41::comm::kClusterCapRingDirect;
             local_caps.ring_max_elems = static_cast<uint64_t>(ring_max_elems_);
@@ -5853,6 +5907,8 @@ private:
             any_mismatch = (agreed != local_caps);
         }
 
+        graph_fold_short_ = (agreed.flags & ds41::comm::kClusterCapGraphFoldShort) != 0u;
+        tp2_wave_reset_ = (agreed.flags & ds41::comm::kClusterCapTp2WaveReset) != 0u;
         const bool agreed_ring = (agreed.flags & ds41::comm::kClusterCapRingDirect) != 0u;
 #if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
         if (sparknet_.active()) {
@@ -7823,10 +7879,33 @@ private:
         return true;
     }
 
+    // The reduce that stores its rows by a table. Two ranks have one output, four ranks have four, and nobody asks for this
+    // on three.
+    template <class Launch>
+    bool launch_direct_reduce_to_rows(Launch&& launch, const ds41::w2_group::RowTable& t, const uint16_t* d_out_bf16_b, int dst_row_stride, int band_cols) {
+        using namespace ds41::comm;
+        const bool parts = std::all_of(t.part.begin(), t.part.end(), [](const uint16_t* p) { return p != nullptr; });
+        if (d_out_bf16_b != nullptr || dst_row_stride <= 0 || band_cols != RingRowsFromTable::kBandCols || !(parts ? tp_policy_.w2_row_parts : tp_policy_.w2_row_table)) {
+            quiesce_and_poison_ring();
+            return false;
+        }
+        if (parts) {
+            RingRowsToParts rows{t.to, {}, {}};
+            for (size_t i = 0; i < 4; ++i) {
+                rows.out[i]   = reinterpret_cast<__nv_bfloat16*>(t.part[i]);
+                rows.first[i] = t.first[i];
+            }
+            launch(std::integral_constant<int, 4>{}, rows);
+        } else {
+            launch(std::integral_constant<int, 2>{}, RingRowsFromTable{t.to});
+        }
+        return true;
+    }
+
     bool ring_w2_direct_mr_wait_reduce(
         const float* d_local_q_f32, uint16_t* d_out_bf16, uint16_t* d_out_bf16_b,
         size_t q_elems, int dst_row_stride, int band_cols, int band_col_base,
-        int split_ma_sp, cudaStream_t stream, uint64_t seq_lag = 0ull
+        int split_ma_sp, cudaStream_t stream, uint64_t seq_lag = 0ull, const ds41::w2_group::RowTable* to_rows = nullptr
     ) {
         if (q_elems == 0u) return true;
         if (!ds41::tp::ring_world(world_size_) || !d_local_q_f32 || !d_out_bf16) return false;
@@ -7852,7 +7931,23 @@ private:
             quiesce_and_poison_ring();
             return false;
         }
-        if (ring4_paired_rs(q_elems)) {
+        if (to_rows != nullptr) {
+            if (!launch_direct_reduce_to_rows([&](auto w, auto rows) {
+                    if constexpr (decltype(w)::value == 4) {
+                        if (ring4_paired_rs(q_elems)) {
+                            ds41::comm::ds41_ring4_paired_reduce_kernel<<<red_blocks, 256, 0, stream>>>(
+                                d_local_q_f32, reinterpret_cast<__nv_bfloat16*>(d_out_bf16), nullptr, static_cast<uint64_t>(q_elems),
+                                dst_row_stride, band_cols, band_col_base, 0, seq_lag, -1, d_ds, rows);
+                            return;
+                        }
+                    }
+                    ds41::comm::ds41_ring_reduce_rs_f32_to_bf16_direct_kernel<decltype(w)::value, decltype(rows)><<<red_blocks, 256, 0, stream>>>(
+                        d_ctrl, d_local_q_f32, reinterpret_cast<__nv_bfloat16*>(d_out_bf16), nullptr, static_cast<uint64_t>(q_elems),
+                        dst_row_stride, band_cols, band_col_base, 0, seq_lag, d_ds, rows);
+                }, *to_rows, d_out_bf16_b, dst_row_stride, band_cols)) {
+                return false;
+            }
+        } else if (ring4_paired_rs(q_elems)) {
             ds41::comm::ds41_ring4_paired_reduce_kernel<<<red_blocks, 256, 0, stream>>>(
                 d_local_q_f32,
                 reinterpret_cast<__nv_bfloat16*>(d_out_bf16),
@@ -7916,7 +8011,7 @@ private:
     bool ring_w2_direct_mr_wait_reduce_band(
         const float* d_local_q_f32, uint16_t* d_out_bf16, uint16_t* d_out_bf16_b,
         size_t q_elems, int dst_row_stride, int band_cols, int band_col_base,
-        int split_ma_sp, cudaStream_t stream, uint32_t band_slot
+        int split_ma_sp, cudaStream_t stream, uint32_t band_slot, const ds41::w2_group::RowTable* to_rows = nullptr
     ) {
         if (q_elems == 0u) return true;
         if (!ds41::tp::ring_world(world_size_) || !d_local_q_f32 || !d_out_bf16) return false;
@@ -7949,7 +8044,23 @@ private:
             quiesce_and_poison_ring();
             return false;
         }
-        if (ring4_paired_rs(q_elems)) {
+        if (to_rows != nullptr) {
+            if (!launch_direct_reduce_to_rows([&](auto w, auto rows) {
+                    if constexpr (decltype(w)::value == 4) {
+                        if (ring4_paired_rs(q_elems)) {
+                            ds41::comm::ds41_ring4_paired_reduce_kernel<<<red_blocks, 256, 0, stream>>>(
+                                d_local_q_f32, reinterpret_cast<__nv_bfloat16*>(d_out_bf16), nullptr, static_cast<uint64_t>(q_elems),
+                                dst_row_stride, band_cols, band_col_base, 0, 0ull, static_cast<int>(band_slot), d_ds, rows);
+                            return;
+                        }
+                    }
+                    ds41::comm::ds41_ring_reduce_rs_f32_to_bf16_direct_band_kernel<decltype(w)::value, decltype(rows)><<<red_blocks, 256, 0, stream>>>(
+                        d_local_q_f32, reinterpret_cast<__nv_bfloat16*>(d_out_bf16), nullptr, static_cast<uint64_t>(q_elems),
+                        dst_row_stride, band_cols, band_col_base, 0, d_ds, band_slot, rows);
+                }, *to_rows, d_out_bf16_b, dst_row_stride, band_cols)) {
+                return false;
+            }
+        } else if (ring4_paired_rs(q_elems)) {
             ds41::comm::ds41_ring4_paired_reduce_kernel<<<red_blocks, 256, 0, stream>>>(
                 d_local_q_f32,
                 reinterpret_cast<__nv_bfloat16*>(d_out_bf16),
@@ -10777,6 +10888,8 @@ private:
 
     int rank_ = 0;
     int world_size_ = 1;
+    bool graph_fold_short_ = ds41::runtime::env_graph_fold_short();
+    bool tp2_wave_reset_ = ds41::tp2_prefill_tma::env_wave_reset();
     ds41::tp::TpFeaturePolicy tp_policy_{};
     bool connected_ = false;
     std::atomic<bool> poisoned_{false};
@@ -10789,6 +10902,7 @@ private:
     std::atomic<bool> prof_active_{false};
 
     std::array<int, ds41::kWorldSize> worker_ctrl_fds_{{-1, -1, -1, -1}};
+    bool link_guard_ = false;
     int rank0_ctrl_fd_ = -1;
     std::array<std::unique_ptr<ds41::comm::DualRailRoceLink>, ds41::kWorldSize> peer_links_{};
     std::unique_ptr<ds41::comm::DualRailRoceLink> aux_peer_link_{};

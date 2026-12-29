@@ -935,8 +935,13 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
             auto t0 = active_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
             // Handle fused inline prepare_fork_slots (`kFwdFlagInlinePrepareFork`) before history & prefetch!
-            if ((fwd_flags & kFwdFlagInlinePrepareFork) != 0u && engine->use_tp4_runtime) {
-                if (!exec_prepare_fork_locked(engine, fork_cmd)) {
+            const bool inline_fork = (fwd_flags & kFwdFlagInlinePrepareFork) != 0u;
+            const bool solo_prep = engine->kv_solo_prep && inline_snap_slots.size() == 1u && ds41::multislot_sync::solo_prep(
+                true, static_cast<int>(engine->cfg.world_size), engine->tp4_runtime.kv_batch_snapshot_enabled(), 1u,
+                ds41::multislot_sync::rows_of_one_chat(slot_ids.data(), slot_ids.size(), inline_snap_slots[0],
+                    fork_cmd.fork_slot, inline_fork ? std::clamp<int>(fork_cmd.num_forks, 0, kMaxWireForkBranches) : 0));
+            if (inline_fork && engine->use_tp4_runtime) {
+                if (!exec_prepare_fork_locked(engine, fork_cmd, solo_prep)) {
                     std::fprintf(stderr, "[ds41_engine] worker rank=%u inline prepare_fork_slots failed\n", engine->cfg.rank);
                     return DS41_ERR_INTERNAL;
                 }
@@ -1115,7 +1120,8 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                 if (!inline_snap_slots.empty() && inline_snap_slots.size() == inline_snap_ks.size()) {
                     auto tsnap = active_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                     const int B_snap = static_cast<int>(inline_snap_slots.size());
-                    if (engine->tp4_runtime.kv_batch_snapshot_enabled() && B_snap > 1) {
+                    if (solo_prep) ++engine->kv_solo_preps;
+                    if (solo_prep || (engine->tp4_runtime.kv_batch_snapshot_enabled() && B_snap > 1)) {
                         if (!engine->tp4_runtime.kv_pool().snapshot_slots_for_spec_batch(
                                 inline_snap_slots.data(), inline_snap_ks.data(), B_snap, engine->tp4_runtime.stream())) {
                             std::fprintf(stderr, "[ds41_engine] worker rank=%u inline batch spec snapshot failed: tearing down mesh\n",
@@ -1169,6 +1175,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                 fout.keep_full_logits = (fwd_flags & 8u) != 0u;
                 fout.skip_target_sample = (fwd_flags & 16u) != 0u;
                 fout.disable_pb_cert = (fwd_flags & kFwdFlagDisablePbCert) != 0u;
+                fout.lone_request = !is_prefill && (fwd_flags & kFwdFlagLoneRequest) != 0u;
                 fout.cold_shield = engine->cluster.last_worker_cold_shield();
                 if ((fwd_flags & kFwdFlagPrefillSlice) != 0u) {
                     // DS41_PREFILL_SLICE: rank 0 chose the cuts. Stop exactly there and go back to
@@ -1204,6 +1211,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                 }
                 ds41::c1_pipe::arm(engine->tp4_runtime.c1_pipeline(), fwd_flags, engine->spec_gcouple);
                 if (is_prefill) {
+                    engine->tp4_runtime.tp2_set_lone_request((fwd_flags & kFwdFlagLoneRequest) != 0u, 0u);
                     nvme_kv_sync_offload_decode_pause_locked(engine, /*in_decode_step=*/false);
                 }
                 std::string ferr;
@@ -1243,6 +1251,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                               &ferr,
                               prompt_total_len);
                 }
+                engine->tp4_runtime.tp2_clear_lone_request();
                 const bool tp2_vote_ok = nvme_offload_fault_vote_locked(engine, fwd_ok, /*advance_step_counter=*/true, /*decode_step=*/!is_prefill);
                 if (!tp2_vote_ok || !fwd_ok) {
                     if (!fwd_ok) {

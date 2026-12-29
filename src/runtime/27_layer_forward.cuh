@@ -541,7 +541,8 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     const auto split_prefill_mhc = [&](const DenseTensorView& fn, const DenseTensorView& norm,
                                        const __nv_bfloat16* hilo) {
         return ds41::force_prefill_fast::mhc_on(
-                   ds41::force_prefill_fast::mask(), force_prefill_kernels, sp_active, M, M_q) &&
+                   ds41::force_prefill_fast::mask(), force_prefill_kernels, sp_active, M, M_q,
+                   vis_chunk_active_ ? 0 : prefill_mhc_rows_) &&
                mhc_behind_ar_ && has_p17b_scratch && env_batch_invariant_exact() > 0 && env_prefill_mhc_p13e() &&
                H == kHiddenSize && fn.dtype == ds41::pack::DTYPE_F32 && norm.dtype == ds41::pack::DTYPE_BF16 &&
                (mhc_onthefly_fp32_ || hilo != nullptr);
@@ -555,11 +556,11 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
                                              const __nv_bfloat16* hilo, const float* rsqrt_src, int rows,
                                              cudaStream_t s, const DenseTensorView& scale, const DenseTensorView& base,
                                              float* out_pre) {
-        const int split_k = launch_mhc_proj_smallm_split(h4_src, fn, hilo, nullptr, rows, s, nullptr, nullptr,
-                                                         nullptr, nullptr, nullptr, d_mhc_split_scratch_);
-        rt_mhc_split_sinkhorn_kernel<<<rows, 16, 0, s>>>(
-            d_mhc_split_scratch_, scale.data, scale.dtype, base.data, base.dtype,
-            out_pre, d_hc_post_, d_hc_comb_, rows, d_mhc_split_scratch_, rsqrt_src, split_k);
+        launch_prefill_mhc_windows(h4_src, rsqrt_src, rows, s, scale.data, scale.dtype, base.data, base.dtype,
+            out_pre, d_hc_post_, d_hc_comb_, d_mhc_split_scratch_, [&](const __nv_bfloat16* h4, int n) {
+                return launch_mhc_proj_smallm_split(h4, fn, hilo, nullptr, n, s, nullptr, nullptr,
+                                                    nullptr, nullptr, nullptr, d_mhc_split_scratch_);
+            });
     };
 
     const auto mark_mhc = [&](cudaStream_t s, p38a::Mark edge) {

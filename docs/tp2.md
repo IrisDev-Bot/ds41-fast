@@ -141,6 +141,8 @@ The server listens on `127.0.0.1:8199` of rank 0 only and has no authentication.
 
 ## Results
 
+**Newest numbers:** [v0.21.0 against v0.20.4](benchmarks.md#against-v0204). The tables below are older.
+
 Measured on 2026-12-27 with one 200G cable and v0.20.0: default settings, CUDA 13.5.79 build, vision on, GLP off, GPU clock capped at 2,200&nbsp;MHz. After the start, 6.6&nbsp;GiB of memory were free on each Spark, and RAM held 273 of the 384 experts per layer on average.
 
 All published `speedbench` tables ran with reasoning effort 75: from v0.20.3 on, use `--effort high` to repeat them ([why](benchmarks.md#speedbench-effort)).
@@ -249,7 +251,7 @@ The next ones make the engine faster. None of them changes the output. `0` turns
 | `DS41_DSPARK_HEAD_G16`, `DS41_DSPARK_HEAD_BF16_REFINE` | `1` | The draft model shares the last matrix of the main model, which saves 281&nbsp;MiB per Spark |
 | `DS41_GB10_DISPLAY_CARVEOUT` | `1` | Uses the display memory of Sparks without a desktop session |
 | `DS41_PREFILL_STREAM` | `1` | The SSD keeps reading while the GPU computes a prompt |
-| `DS41_TP2_PREFILL_ONE_W2`, `DS41_ENC_CQSP64`, `DS41_CED_TAIL_ROWS`, `DS41_PREFILL_EVEN_ROWS`, `DS41_PREFILL_LONG_ROWS` | on | Long prompts with fewer passes, less work and less data on the cable |
+| `DS41_TP2_PREFILL_ONE_W2`, `DS41_PREFILL_W2_GROUP`, `DS41_ENC_CQSP64`, `DS41_CED_TAIL_ROWS`, `DS41_PREFILL_EVEN_ROWS`, `DS41_PREFILL_LONG_ROWS` | on | Long prompts with fewer passes, less work and less data on the cable |
 | `DS41_TP2_PREFILL_SEED` | `1` | The most used experts of a prompt stay in RAM for its answer |
 
 [Tuning](tuning.md) has the other settings, also those that are off by default. [One and two Sparks: details](one-and-two-sparks-details.md) explains how each change works, with measurements.

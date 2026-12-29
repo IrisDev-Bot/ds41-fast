@@ -292,7 +292,7 @@ class LauncherTests(unittest.TestCase):
     def test_defaults_and_roles(self):
         for config in ("", EXAMPLE.read_text()):
             out = self.invoke("--port", "8200", config=config)
-            self.assertIn("v0.20.4 TP4", out)
+            self.assertIn("v0.21.0 TP4", out)
             self.assertIn("vision=on(zero-copy)", out)
             self.assertEqual(out.count(" --vision "), 4)
             self.assertIn("glp=off", out)
@@ -952,13 +952,13 @@ case "$script" in
         lines = [line for line in doc.splitlines() if line.startswith("DS41_ENV")]
         self.assertEqual(lines, ["DS41_ENV=(DS41_VISION_TP=1)", "DS41_ENV=(DS41_VISION_DP=1)",
                                  "DS41_ENV=(DS41_VISION_VIT_MMA=0)",
-                                 "DS41_ENV=(DS41_VISION_ASYNC=1)"])
+                                 "DS41_ENV=(DS41_VISION_ASYNC=0)"])
         self.assertEqual(self.invoke(config=lines[0] + "\n").count("DS41_VISION_TP=1 "), 4)
         self.assertNotIn("DS41_VISION_TP=", self.invoke())
         for script, ranks in ((START, 4), (START3, 3)):
             for line, name, val in ((lines[1], "DS41_VISION_DP", "1"),
                                     (lines[2], "DS41_VISION_VIT_MMA", "0"),
-                                    (lines[3], "DS41_VISION_ASYNC", "1"),
+                                    (lines[3], "DS41_VISION_ASYNC", "0"),
                                     ("DS41_ENV=(DS41_VISION_HOST_MIB=512)", "DS41_VISION_HOST_MIB", "512")):
                 out = self.invoke(script=script, config=line + "\n")
                 self.assertEqual(out.count(f"{name}={val} "), ranks)
@@ -984,15 +984,16 @@ case "$script" in
                              ("v0.20.1", True), ("v0201", True),
                              ("v0.20.2", True), ("v0202", True),
                              ("v0.20.3", True), ("v0203", True),
-                             ("v0.20.4", False), ("v0204", False), ("v0.21.0", False), ("v0210", False)):
+                             ("v0.20.4", True), ("v0204", True), ("v0.21.0", False), ("v0210", False)):
             with self.subTest(version=version):
                 lib = f"libds41_fast-{version}-sm121a-cuda135.so"
                 self.invoke(config=f"DS41_LIB=/opt/{lib}\n")
                 self.assertEqual(f"{older} ({lib})" in self.stderr, old, self.stderr)
         for version, old in (("v0.9.0", True), ("v0190", True), ("v0.20.0", True), ("v0200", True), ("v0.20.2", True),
-                             ("v0202", True), ("v0.20.3", True), ("v0203", True), ("v0.20.4", False), ("v0204", False)):
+                             ("v0202", True), ("v0.20.3", True), ("v0203", True), ("v0.20.4", True), ("v0204", True),
+                             ("v0.21.0", False), ("v0210", False)):
             with self.subTest(server=version):
-                self.invoke(config=f"DS41_SERVE_BIN=/opt/ds41-serve-{version}\nDS41_LIB=/opt/libds41_fast-v0.20.4.so\n")
+                self.invoke(config=f"DS41_SERVE_BIN=/opt/ds41-serve-{version}\nDS41_LIB=/opt/libds41_fast-v0.21.0.so\n")
                 self.assertEqual(f"{older} (ds41-serve-{version})" in self.stderr, old, self.stderr)
         for flag in ("DS41_PREFILL_SRTF", "DS41_C64_COPY_ONLY", "DS41_PREFIX_INFLIGHT_SHARE", "DS41_PREFIX_CLASS_MIN_M",
                      "DS41_PREFIX_MICRO_CONT", "DS41_CSA2_SHARED_BIGM", "DS41_DECODE_M32_FAST",
@@ -1022,7 +1023,7 @@ case "$script" in
     def test_combined_vision_and_glp_dry_run(self):
         # Combined --vision + --glp + --glp-alpha
         out = self.invoke("--vision", "--glp", "~/vec.gguf", "--glp-alpha", "0.5")
-        self.assertIn("v0.20.4 TP4", out)
+        self.assertIn("v0.21.0 TP4", out)
         self.assertIn("glp=~/vec.gguf(alpha=0.5)", out)
         self.assertIn("vision=on(zero-copy)", out)
         self.assertEqual(out.count(" --vision --glp ~/vec.gguf --glp-alpha 0.5"), 4)

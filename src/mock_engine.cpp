@@ -7,12 +7,14 @@
 #include "ds41_sampler.hpp"
 #include "ds41_sched.hpp"
 #include "ds41_spec.hpp"
+#include "ds41_tp2_idle_load.hpp"
 #include "ds41_vision_inject.hpp"
 #include "ds41_vision_job.hpp"
 #include "ds41_vision_tp.hpp"
 #include "ds41_prefix_image.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -39,7 +41,6 @@ struct MockReq {
     bool stepped = false;
     ds41_prefix_info_t prefix{};
     ds41::CedKvStateMachine kv;
-    ds41::SkeletonSamIndex sam;
     ds41::grammar::GrammarController grammar;
 };
 
@@ -57,7 +58,7 @@ struct ds41_mock_vision_t {
     uint32_t sleep_us;    // real time of one unit
     uint32_t fail_unit;   // this unit of every job fails (UINT32_MAX = none)
     uint32_t lost_unit;   // the GPU wait after this unit fails (UINT32_MAX = none)
-    uint32_t reserved;
+    uint32_t lost_begin;  // 1: the engine is lost while a job is started
     uint64_t avail_mib;   // MemAvailable of the memory check
 };
 
@@ -71,6 +72,13 @@ struct ds41_engine_t {
     std::mutex mu;
     uint32_t steps = UINT32_MAX; // ds41_mock_steps
     uint32_t scorings = 0; // ds41_mock_scorings
+    uint64_t lost_submit = 0; // ds41_mock_lost_submit
+    uint32_t drafts = 0;   // ds41_mock_drafts
+    uint32_t draft_seed = 0; // added to the seed of the target for them
+    // ds41_mock_idle_load: the real timer of DS41_TP2_IDLE_LOAD, whose pieces move nothing.
+    ds41::tp2_idle::IdleLoad idle_load;
+    std::optional<uint64_t> work_ended_ns;
+    uint32_t idle_began_ms = UINT32_MAX;
     std::unordered_map<uint64_t, MockReq> reqs;
     ds41_metrics_t metrics{};
     // Mock prefix cache: per-namespace recent prompts stand in for parked slots (LCP reuse).
@@ -176,10 +184,61 @@ ds41_status_t ds41_mock_steps(ds41_engine_t* engine, uint32_t steps) {
     return DS41_OK;
 }
 
+// Nor this: from now on every request drafts `drafts` tokens in each step. They are what it would draw without a grammar, or
+// with `own_draw` a draw of their own from the same logits, of which the target refuses some.
+ds41_status_t ds41_mock_drafts(ds41_engine_t* engine, uint32_t drafts, uint32_t own_draw) {
+    if (!engine) return DS41_ERR_INVALID_ARG;
+    std::lock_guard<std::mutex> lk(engine->mu);
+    engine->drafts = drafts;
+    engine->draft_seed = own_draw ? 1u : 0u;
+    return DS41_OK;
+}
+
+// Nor this: the engine breaks when the request with this number comes.
+ds41_status_t ds41_mock_lost_submit(ds41_engine_t* engine, uint64_t request_id) {
+    if (!engine) return DS41_ERR_INVALID_ARG;
+    std::lock_guard<std::mutex> lk(engine->mu);
+    engine->lost_submit = request_id;
+    return DS41_OK;
+}
+
 // Nor this: how many scorings have stood still so far, because no step was left.
 uint32_t ds41_mock_scorings(ds41_engine_t* engine) {
     std::lock_guard<std::mutex> lk(engine->mu);
     return engine->scorings;
+}
+
+static uint64_t mock_now_ns() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+// Nor this: switches the idle load on (`on` != 0). Returns after how many ms the load of this pause began, UINT32_MAX if
+// it did not begin yet.
+uint32_t ds41_mock_idle_load(ds41_engine_t* engine, uint32_t on) {
+    std::lock_guard<std::mutex> lk(engine->mu);
+    if (on != 0u) {
+        const bool active[ds41::tp2::kNumExperts] = {true};
+        engine->idle_load.init(ds41::tp2_idle::kPerLayer);
+        engine->idle_load.note_prompt(0u, active, 10);
+    }
+    return engine->idle_began_ms;
+}
+
+ds41_status_t ds41_engine_idle_tick(ds41_engine_t* engine, uint32_t* next_ms) {
+    if (!engine || !next_ms) return DS41_ERR_INVALID_ARG;
+    std::lock_guard<std::mutex> lk(engine->mu);
+    *next_ms = 0u;
+    if (!engine->idle_load.on() || !engine->reqs.empty()) return DS41_OK;
+    const uint64_t now = mock_now_ns();
+    *next_ms = engine->idle_load.wait_ms(engine->metrics.steps_total + 1u, now, engine->work_ended_ns);
+    if (*next_ms > 0u) return DS41_OK;
+    if (engine->idle_began_ms == UINT32_MAX) {
+        engine->idle_began_ms = static_cast<uint32_t>((now - engine->work_ended_ns.value_or(now)) / 1000000ULL);
+    }
+    engine->idle_load.loaded(engine->idle_load.piece());
+    *next_ms = 1u;
+    return DS41_OK;
 }
 
 ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out_engine) {
@@ -204,10 +263,11 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
         auto eng = std::make_unique<ds41_engine_t>();
         eng->cfg = *cfg;
         if (cfg->enable_vision != 0u) {
-            const bool async = ds41::vision_job::env_enabled();
+            // Here the jobs run only if a test asks for them, with "1" or with ds41_mock_vision_async.
+            const auto async = ds41::vision_job::env_setting();
             if (ds41::vision_job::conflicts_with_tp(async, ds41::vision_tp::env_vision_tp())) return DS41_ERR_INVALID_ARG;
             eng->vision_async_quantum_ms = ds41::vision_job::env_quantum_ms();
-            if (async) mock_enable_vision_async(eng.get());
+            if (async == ds41::vision_job::Setting::On) mock_enable_vision_async(eng.get());
         }
         if (has_glp_path) {
             std::string glp_err;
@@ -247,7 +307,7 @@ ds41_status_t ds41_engine_info(const ds41_engine_t* engine, ds41_engine_info_t* 
     std::memset(out_info, 0, sizeof(*out_info));
     out_info->abi_version = DS41_ABI_VERSION;
     out_info->capabilities = DS41_CAP_LOSSLESS_0ULP | DS41_CAP_REUSE_EXACT |
-                             DS41_CAP_DSPARK_NATIVE | DS41_CAP_SKELETON_SAM |
+                             DS41_CAP_DSPARK_NATIVE |
                              DS41_CAP_CONF_ROW_ALLOC | DS41_CAP_SHORT_PF_INTERLV |
                              DS41_CAP_ENGRAM_DRAFT_PF | DS41_CAP_WEIGHTLESS_GLP |
                              DS41_CAP_PER_REQ_GLP |
@@ -438,6 +498,7 @@ static ds41_status_t mock_submit(ds41_engine_t* engine, const ds41_req_params_t*
         if (prompt_tokens[i] < 0 || prompt_tokens[i] >= ds41::kVocabSize) return DS41_ERR_INVALID_ARG;
     }
     std::lock_guard<std::mutex> lk(engine->mu);
+    if (engine->lost_submit != 0u && params->request_id == engine->lost_submit) return DS41_ERR_INTERNAL;
     if (engine->reqs.size() >= engine->cfg.max_slots) return DS41_ERR_ADMISSION;
     if (engine->reqs.count(params->request_id)) return DS41_ERR_INVALID_ARG;
 
@@ -452,7 +513,6 @@ static ds41_status_t mock_submit(ds41_engine_t* engine, const ds41_req_params_t*
     r.filter = ds41::take_filter(sp, ds41::kVocabSize);
     r.params.temperature = sp.temperature;
     r.prompt.assign(prompt_tokens, prompt_tokens + prompt_len);
-    r.sam.append_tokens(prompt_tokens, prompt_len);
     {
         ds41::prefix_image::Marks marks(num_images);
         for (size_t i = 0u; i < num_images; ++i) {
@@ -497,7 +557,11 @@ static ds41_status_t mock_submit(ds41_engine_t* engine, const ds41_req_params_t*
                 have_data = false;
             }
         }
-        if (!have_data || !fresh.allowed()) return DS41_ERR_IMAGE_DATA;
+        // With the jobs as on a machine with `avail_mib` free after the start, else the smallest limit.
+        const auto& mock = engine->vision_mock;
+        const uint64_t rows = engine->vision_async_enabled && mock.avail_mib > engine->cfg.min_free_ram_mib
+            ? ds41::vision::vision_row_limit(mock.avail_mib - engine->cfg.min_free_ram_mib) : ds41::vision::kVisionMinRowLimitBytes;
+        if (!have_data || !fresh.allowed(ds41::vision::vision_tokens_in(rows))) return DS41_ERR_IMAGE_DATA;
         for (size_t i = 0u; engine->vision_units.active() && i < num_images; ++i) {
             if (images[i].result == DS41_IMAGE_ENCODED) return DS41_ERR_ADMISSION; // the encoder holds a paused job
         }
@@ -635,6 +699,7 @@ ds41_status_t ds41_engine_vision_begin(ds41_engine_t* engine, const ds41_vision_
     try {
         std::lock_guard<std::mutex> lk(engine->mu);
         if (!engine->vision_async_enabled) return DS41_ERR_INVALID_ARG;
+        if (engine->vision_mock.lost_begin != 0u) return DS41_ERR_INTERNAL;
         ds41::vision_job::Request q{};
         std::memcpy(q.source.data(), req->source_id, q.source.size());
         q.n_vit_h = req->n_vit_h;
@@ -698,12 +763,22 @@ ds41_status_t ds41_engine_set_request_grammar(
     uint64_t request_id,
     const ds41_grammar_hooks_t* hooks
 ) {
+    return ds41_engine_set_request_grammar_v2(engine, request_id, hooks, 0u, -1);
+}
+
+ds41_status_t ds41_engine_set_request_grammar_v2(
+    ds41_engine_t* engine,
+    uint64_t request_id,
+    const ds41_grammar_hooks_t* hooks,
+    uint32_t first_checked,
+    int32_t last_token
+) {
     if (!engine) return DS41_ERR_INVALID_ARG;
     std::lock_guard<std::mutex> lk(engine->mu);
     auto it = engine->reqs.find(request_id);
     if (it == engine->reqs.end()) return DS41_ERR_NOT_FOUND;
     if (it->second.stepped || it->second.cancelled) return DS41_ERR_INVALID_ARG;
-    if (!it->second.grammar.install(hooks)) return DS41_ERR_INVALID_ARG;
+    if (!it->second.grammar.install(hooks, first_checked, last_token)) return DS41_ERR_INVALID_ARG;
     return DS41_OK;
 }
 
@@ -802,12 +877,24 @@ ds41_status_t ds41_engine_step_early(
 
     // 4. Deterministic FP64 Philox4x32 mock decode tokens
     static constexpr int32_t kMockVocab = 256;
-    static constexpr int32_t kMockThinkEndId = 128799; // builtin_fallback </think>
+    static constexpr int32_t kMockThinkEndId = ds41::kThinkEndTokenId;
     float logits[kMockVocab];
     const uint32_t g_words = ds41::grammar::vocab_words(ds41::kVocabSize);
-    std::vector<uint32_t> g_mask(g_words);
+    const size_t draft_rows = engine->drafts;
+    std::vector<uint32_t> g_masks(g_words * (draft_rows + 1u));
+    std::vector<uint8_t>  g_active(draft_rows + 1u);
+    std::vector<int32_t>  drafts(draft_rows);
     std::vector<ds41::RankedToken> g_tokens;
-    for (const auto& al : allocs) {
+    const auto draw_plain = [&](const MockReq& r, uint64_t pos, uint64_t seed) {
+        const int glp_shift = r.glp_active ? 17 : 0;
+        for (int i = 0; i < kMockVocab; ++i) {
+            logits[i] = -2.0f + ((i == (((static_cast<int>(pos) + glp_shift) % 90) + 32)) ? 6.0f : 0.0f);
+        }
+        ds41::SampleParams sp{seed, r.params.temperature, r.filter.top_p, r.filter.top_k, r.filter.min_p};
+        return ds41::sample_token_exact(logits, kMockVocab, pos, sp);
+    };
+    int32_t room = 0; // of the step of a request
+    for (const auto& al : allocs) for (size_t row = 0; row <= draft_rows; ++row) {
         if (*out_count >= max_out_tokens) break;
         auto& r = engine->reqs.at(al.request_id);
         r.stepped = true;
@@ -817,21 +904,22 @@ ds41_status_t ds41_engine_step_early(
         bool grammar_complete = false;
         bool grammar_fault = false;
 
-        if (r.grammar.active()) {
-            uint8_t row_active = 0u;
-            if (!r.grammar.build_verify_masks(nullptr, 0u, g_words, g_mask.data(), &row_active)) {
-                grammar_fault = true;
-            } else {
-                const bool active = row_active != 0u;
-                const uint32_t* mask_row = active ? g_mask.data() : nullptr;
-                const auto allowed_id = [&](int32_t id) -> bool {
-                    return !active || ds41::grammar::bit_allowed(mask_row, g_words, id);
-                };
+        if (row == 0u) {
+            for (size_t j = 0; j < draft_rows; ++j) drafts[j] = draw_plain(r, pos + j, r.params.seed + engine->draft_seed);
+            std::fill(g_active.begin(), g_active.end(), uint8_t{0});
+            room = r.grammar.room(r.generated);
+            grammar_fault = r.grammar.checks(r.generated) &&
+                !r.grammar.build_verify_masks(drafts.data(), draft_rows, g_words, g_masks.data(), g_active.data());
+        }
+        if (grammar_fault || g_active[row] != 0u) { // a row without a mask is drawn like without a grammar
+            if (!grammar_fault) {
+                const uint32_t* mask_row = g_masks.data() + row * g_words;
+                const auto allowed_id = [&](int32_t id) -> bool { return ds41::grammar::bit_allowed(mask_row, g_words, id); };
                 const auto& filter = r.filter;
                 // Unarmed reasoning mode (when </think> is allowed): only emit preferred mock
                 // reasoning tokens if they are ACTUALLY allowed by the active mask (P2-01), and without a filter!
                 bool picked = false;
-                if (!filter.on() && (!active || allowed_id(kMockThinkEndId))) {
+                if (!filter.on() && allowed_id(kMockThinkEndId)) {
                     const int32_t pref = (r.generated < 2)
                         ? (static_cast<int32_t>('a') + 10 + r.generated)
                         : kMockThinkEndId;
@@ -845,7 +933,7 @@ ds41_status_t ds41_engine_step_early(
                     // that top_p, top_k and min_p leave
                     g_tokens.clear();
                     for (uint32_t wi = 0u; wi < g_words; ++wi) {
-                        uint32_t w = active ? mask_row[wi] : 0xFFFFFFFFu;
+                        uint32_t w = mask_row[wi];
                         while (w != 0u) {
                             const uint32_t bit = static_cast<uint32_t>(__builtin_ctz(w));
                             w &= (w - 1u);
@@ -878,21 +966,14 @@ ds41_status_t ds41_engine_step_early(
                     }
                 }
             }
-            if (!grammar_fault) {
-                const int32_t g_rc = r.grammar.advance_committed(&tok, 1u);
-                if (g_rc == ds41::grammar::kAdvanceComplete) {
-                    grammar_complete = true;
-                } else if (g_rc != ds41::grammar::kAdvanceContinue) {
-                    grammar_fault = true;
-                }
-            }
         } else {
-            const int glp_shift = r.glp_active ? 17 : 0;
-            for (int i = 0; i < kMockVocab; ++i) {
-                logits[i] = -2.0f + ((i == (((static_cast<int>(pos) + glp_shift) % 90) + 32)) ? 6.0f : 0.0f);
-            }
-            ds41::SampleParams sp{r.params.seed, r.params.temperature, r.filter.top_p, r.filter.top_k, r.filter.min_p};
-            tok = ds41::sample_token_exact(logits, kMockVocab, pos, sp);
+            tok = draw_plain(r, pos, r.params.seed);
+        }
+        if (r.grammar.active() && !grammar_fault) {
+            const int32_t g_rc = r.grammar.commit(tok);
+            grammar_complete = g_rc == ds41::grammar::kAdvanceComplete;
+            grammar_fault    = !grammar_complete && g_rc != ds41::grammar::kAdvanceContinue;
+            if (!r.grammar.active()) room = std::numeric_limits<int32_t>::max(); // its last token was among them
         }
 
         if (grammar_fault) {
@@ -901,11 +982,10 @@ ds41_status_t ds41_engine_step_early(
                 static_cast<uint8_t>(ds41::numeric_guard::Fault::kGrammar)
             };
             finished_ids.push_back(al.request_id);
-            continue;
+            break;
         }
 
         r.kv.append_token(tok, static_cast<uint64_t>(tok) * 11400714819323198485ULL);
-        r.sam.append_tokens(&tok, 1);
         r.generated++;
 
         engine->metrics.emitted_tokens_total += 1;
@@ -920,10 +1000,13 @@ ds41_status_t ds41_engine_step_early(
             out_tokens[(*out_count)++] = st;
         }
         if (done) finished_ids.push_back(al.request_id);
+        if (done || row >= draft_rows || tok != drafts[row] || static_cast<int32_t>(row) + 1 >= room) break; // the rows behind a refused draft do not count
     }
 
     for (uint64_t id : finished_ids) engine->reqs.erase(id);
     engine->metrics.steps_total++;
+    engine->work_ended_ns = mock_now_ns();
+    engine->idle_began_ms = UINT32_MAX;
     engine->metrics.active_slots = static_cast<uint32_t>(engine->reqs.size());
     uint32_t kv_sum = 0;
     for (const auto& [_, r] : engine->reqs) kv_sum += static_cast<uint32_t>(r.kv.committed_len());

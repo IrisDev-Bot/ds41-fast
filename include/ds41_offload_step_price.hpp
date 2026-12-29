@@ -65,6 +65,19 @@ inline constexpr unsigned kNarrowMany   = 8u;
 inline constexpr uint32_t kWideRequests = 6u;
 inline constexpr uint32_t kNarrowRows   = 8u;
 
+// DS41_OFFLOAD_TAIL_PRICE=1, four requests on one rank: compare marginal ms per row with the value of a token.
+// The first two depths add about 175 * p_cold misses, later rows 230 * p_cold. Keep confident
+// prefixes even on a cold start, and the first copy row so the request keeps getting feedback.
+template <class Survival>
+inline int tail_depth(int k, double p_cold, bool copy, Survival survival) noexcept {
+    const double token_ms = 19.0 + 140.0 * p_cold;
+    for (int d = copy ? 2 : 1; d <= k; ++d) {
+        const double row_ms = 2.35 + 1.277 * p_cold * (d <= 2 ? 175.0 : 230.0);
+        if (survival(d) < std::min(0.75, row_ms / token_ms)) return d - 1;
+    }
+    return k;
+}
+
 // Rows of the split decode path that the planners may fill in a step of `requests`. `split_rows`: what the path holds, 0 =
 // no split path. Only the planners see the smaller number, so a step may still use the whole path.
 inline uint32_t planned_row_limit(int world_size, unsigned row_plan, uint32_t requests, uint32_t split_rows) noexcept {

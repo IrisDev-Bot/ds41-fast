@@ -336,12 +336,14 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
     }
     const int cqsp64_max_m_alloc = ((cfg_.max_batch_tokens + 3) & ~3) + 4;
     // Token-owner attention of a block-split chunk. Four ranks: encoder layers only, because Cyclic-4 has its own path
-    // for L20..L36 below. Three ranks crop the decoder tail in blocks, so they take the block path there as well
+    // for L20..L36 below; with DS41_SHORT_PREFILL bit 2 also the decoder layers in front of the first trimmed row.
+    // Three ranks crop the decoder tail in blocks, so they take the block path there as well
     // (with DS41_TP3_CYCLIC3_CED only until the first row is trimmed).
     // The 64-head weights are those of the unsharded pack, already in memory. DS41_DEC_CQSP64=0 turns that part off.
     const bool cq_block_ready =
         (env_enc_cqsp64() && enc_cqsp64_layer_ready(layer_id)) ||
-        (!tp_policy_.cyclic4_tail && ds41::prefill_cqsp64::env_dec_cqsp64_enabled() && dec_cqsp64_layer_ready(layer_id));
+        ((!tp_policy_.cyclic4_tail || (short_prefill_ & cyclic4_ced::kBlockDecoder)) &&
+         ds41::prefill_cqsp64::env_dec_cqsp64_enabled() && dec_cqsp64_layer_ready(layer_id));
     const bool use_enc_cqsp64 =
         sp_active && (!sp_cyclic4) && (M_q == M) && sp_world_ok() && cq_block_ready &&
         ds41::prefill_cqsp64::cqsp64_scratch_fits(M_sp_stride, M_sp_stride, cqsp64_max_m_alloc, W) &&
@@ -371,6 +373,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
         ds41::prefill_cqsp64::dec_cqsp64_scratch_fits(M, M_sp_stride, M_sp_q, cqsp64_max_m_alloc, W) &&
         (kv_pool_.d_comp_kv_fp4_pool() != nullptr || ratio == 0);
     const bool use_any_cqsp64 = use_enc_cqsp64 || use_dec_cqsp64;
+    if (use_enc_cqsp64 && layer_id >= kNumEncoderLayers) ++last_prefill_diag_.block_decoder;
     // The same attention on one rank, without an exchange. Its two extra inputs are in d_o_mid_local_, which nothing else
     // uses before wo_a: [M, 512] pool rows of the top-k, then the [M, 528 B] window keys.
     const bool one_rank_cqsp64 =
@@ -1714,7 +1717,10 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                         if (h_slot_ids[i] != s0) { idx_same_slot = false; break; }
                     }
                 }
-                const bool cqsp64_local_idx = (use_enc_cqsp64 && enc_cqsp64_index_group_ready(layer_id));
+                const bool cqsp64_local_idx = use_enc_cqsp64 && (enc_cqsp64_index_group_ready(layer_id) ||
+                    ((short_prefill_ & cyclic4_ced::kBlockDecoder) &&
+                     cyclic4_ced::block_index_local(layer_id, M, [&](int l) { return dec_cqsp64_layer_ready(l); })));
+                if (cqsp64_local_idx && layer_id >= kNumEncoderLayers) ++last_prefill_diag_.block_local_idx;
                 const bool use_strided_enc_idx =
                     ds41::csa2_prune::should_use_strided_enc_indexer(
                         env_strided_enc_indexer_mode(),

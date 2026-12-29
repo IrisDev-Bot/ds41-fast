@@ -16,6 +16,9 @@
 // "0:30243" runs the turns with DS41_PREFILL_PINGPONG=0 and the cold prefill with the mode of the
 // environment, so it compares single-batch with ping-pong prefill of one prompt.
 //
+// "replay:24097,-20992,33168" runs like the same list without a name, but every difference is an error, however
+// short the last chunk is (400 rows here).
+//
 // "micro:24097,24367,24637" runs every turn after the first as a DS41_PREFIX_MICRO_CONT
 // continuation of <= 1,024 rows: the checkpoint gate picks the first chunk and its kernel class, as
 // in the engine. A turn the gate refuses is an error. A longer turn in the list takes the ordinary
@@ -107,7 +110,10 @@ void widen_scales(P* const* d_ptrs, size_t n, uint32_t seed) {
 // Numbered lines of nine words out of 26: repeated 4-grams and near-ties, like the documents of the four-node test.
 std::vector<int32_t> g_tokens; // MINV_TOKENS
 
+int g_think_at = -1; // the token at this position is <think>
+
 int token_at(int p) {
+    if (p >= 0 && p == g_think_at) return ds41::kThinkStartTokenId;
     if (size_t(p) < g_tokens.size()) return g_tokens[size_t(p)];
     const int line = p / 21, col = p % 21;
     if (col < 6) return 40 + col;
@@ -158,6 +164,7 @@ struct Rig {
     std::array<uint32_t*, 4> d_gram{};
     int chunk_start = 0, chunk_rows = 0;
     bool paired_engram_mode = false;
+    int less_rank = -1, less_parts = 0; // this rank does not offer these parts of DS41_SHORT_PREFILL
     bool batch_engram_mode = false; // several slots in one forward (multi mode)
     bool engram_quarters = false;   // rows of other ranks are zero in SP chunks, also without `sparse`
     std::vector<int> slot_text = std::vector<int>(size_t(g_rig_slots), 0); // gram4 `text` of each slot
@@ -203,6 +210,13 @@ struct Rig {
             CHECK_CUDA(cudaMalloc(&d_gram[r], size_t(total) * 4));
             auto h = comm.hooks(r);
             h.allgather_host_small = [this, r](const void* in, void* out, size_t n, uint32_t seq) {
+                std::vector<uint8_t> less;
+                if (r == less_rank && n > sizeof(uint64_t)) { // the plan of prewarm(), all its votes are one word
+                    const auto* p = static_cast<const uint8_t*>(in);
+                    less.assign(p, p + n);
+                    less.back() &= uint8_t(~(less_parts << 5));
+                    in = less.data();
+                }
                 return gather.gather(r, in, out, n, seq, [this]() { comm.barrier_run([]() {}); });
             };
             h.allreduce_f32_bf16ag = [this, r, ar = h.allreduce_f32](float* d, size_t n, cudaStream_t st, uint32_t seq) {
@@ -299,22 +313,23 @@ struct Rig {
             if (std::getenv("MINV_GLP")) CHECK_TRUE(rts[r].set_glp(random_glp(), &err), err.c_str());
         }
         trace("prewarm_and_paired_init");
-        {
-            std::array<std::thread, 4> wth;
-            for (int r = 0; r < 4; ++r) {
-                wth[r] = std::thread([&, r]() {
-                    std::string perr;
-                    CHECK_TRUE(rts[r].prewarm_prefill_cluster_agreed(&perr), perr.c_str());
-                    if (ds41::paired_32k::env_paired_32k_enabled()) {
-                        CHECK_TRUE(rts[r].init_paired_32k_cluster_agreed(&perr), perr.c_str());
-                    }
-                });
-            }
-            for (auto& t : wth) t.join();
-        }
+        prewarm(true);
         trace("rig_ready");
     }
 
+    void prewarm(bool paired = false) {
+        std::array<std::thread, 4> wth;
+        for (int r = 0; r < 4; ++r) {
+            wth[r] = std::thread([&, r]() {
+                std::string perr;
+                CHECK_TRUE(rts[r].prewarm_prefill_cluster_agreed(&perr), perr.c_str());
+                if (paired && ds41::paired_32k::env_paired_32k_enabled()) {
+                    CHECK_TRUE(rts[r].init_paired_32k_cluster_agreed(&perr), perr.c_str());
+                }
+            });
+        }
+        for (auto& t : wth) t.join();
+    }
 
     void synthetic_ranges() {
         auto* w = static_cast<uint8_t*>(arena.alloc(size_t(kEngOut) * kEngRow));
@@ -455,6 +470,7 @@ struct TurnBase {
     int at = 0;
     ds41::prefix_resume::Provenance prov;
     std::array<ds41::runtime::SlotStateCheckpoint, 4> snap;
+    std::array<ds41::pre_think_ckpt::PreThinkCarryDelta, 4> pre_think; // of the last prompt end
 };
 
 // Prefill prompts ending at ends[0] < ends[1] < ... in one slot, each with its own CED trapezoid.
@@ -604,11 +620,13 @@ EndState run_turns(Rig& rig, const std::vector<int>& ends, std::string* diag, bo
             at += M;
         }
         prompt_end = P;
-        for (auto& rt : rig.rts) {
+        for (int r = 0; r < 4; ++r) {
+            auto& rt = rig.rts[r];
             ds41::runtime::SlotStateCheckpoint snap;
             std::string err;
             CHECK_TRUE(rt.checkpoint_slot_state(slot, snap, &err), err.c_str());
             CHECK_TRUE(rt.restore_slot_state(slot, snap, &err), err.c_str());
+            if (to) to->pre_think[size_t(r)] = std::move(snap.pre_think);
         }
     }
     if (to) {
@@ -719,7 +737,8 @@ int compare_turns(Rig& rig, const std::vector<int>& ends, const char* turns_mode
     std::string d0, d1, d2;
     const bool use_p32k = (turns_mode != nullptr && std::strcmp(turns_mode, "p32k") == 0);
     const bool use_micro = (turns_mode != nullptr && std::strcmp(turns_mode, "micro") == 0);
-    const bool set_pp = turns_mode != nullptr && !use_p32k && !use_micro;
+    const bool use_replay = turns_mode != nullptr && std::strcmp(turns_mode, "replay") == 0;
+    const bool set_pp = turns_mode != nullptr && !use_p32k && !use_micro && !use_replay;
     double ms_cold = 0.0, ms_got = 0.0;
     static std::map<int, EndState> colds;
     const bool repeat = colds.empty(); // check once that the cold run repeats
@@ -1000,7 +1019,17 @@ int compare_turns(Rig& rig, const std::vector<int>& ends, const char* turns_mode
         for (; at < P; at += std::min(16384, P - at)) smallest = std::min(smallest, P - at);
     }
     // P1-3: Never exempt small-tail mismatches during paired-32K qualification!
-    if (use_p32k || use_micro) return bad;
+    if (use_replay) {
+        int split = 0;
+        for (const auto& d : got.chunk_diags.back()) split += d.sp_layers > 0;
+        const int rows = got.chunk_diags.back()[0].ma;
+        std::printf("replay: last chunk of %d rows, split on %d ranks\n", rows, split);
+        const char* parts = std::getenv("DS41_SHORT_PREFILL");
+        if (parts && std::atoi(parts) & 1) // asked for: also fails if the ranks never agreed on it
+            CHECK_TRUE(split == ds41::kWorldSize && rows >= ds41::force_prefill_fast::kSp256MinRows &&
+                       rows < ds41::prefix_resume::kSpMinRows, "replay: the last chunk is not a short one split on all ranks");
+    }
+    if (use_p32k || use_micro || use_replay) return bad;
     return bad && smallest > ds41::prefix_resume::kBinvSmallMaxM;
 }
 
@@ -1082,18 +1111,20 @@ std::vector<PromptState> run_prompts(Rig& rig, const std::vector<Prompt>& prompt
     return out;
 }
 
+template <class V>
+size_t bytes(const V& x, const V& y) {
+    CHECK_TRUE(x.size() == y.size(), "multi: state size");
+    const auto* p = reinterpret_cast<const uint8_t*>(x.data());
+    const auto* q = reinterpret_cast<const uint8_t*>(y.data());
+    size_t n = 0;
+    for (size_t i = 0; i < x.size() * sizeof(x[0]); ++i) n += p[i] != q[i];
+    return n;
+}
+
 // Every byte a later step can read. Empty: identical.
 std::string prompt_diffs(const PromptState& a, const PromptState& b, int len) {
     std::string d;
     auto add = [&](const std::string& what, size_t n) { if (n) d += " " + what + ":" + std::to_string(n); };
-    auto bytes = [](const auto& x, const auto& y) {
-        CHECK_TRUE(x.size() == y.size(), "multi: state size");
-        const auto* p = reinterpret_cast<const uint8_t*>(x.data());
-        const auto* q = reinterpret_cast<const uint8_t*>(y.data());
-        size_t n = 0;
-        for (size_t i = 0; i < x.size() * sizeof(x[0]); ++i) n += p[i] != q[i];
-        return n;
-    };
     // reset_slot keeps the ring memory: a prompt below 128 tokens fills only its first rows.
     const size_t row = ds41::kHeadDim, per = size_t(ds41::kSwaWindow) * row;
     const size_t used = size_t(std::min(len, ds41::kSwaWindow)) * row;
@@ -1134,6 +1165,221 @@ std::string prompt_diffs(const PromptState& a, const PromptState& b, int len) {
     add("token", a.es.tok != b.es.tok);
     return d;
 }
+
+#ifdef DS41_TEST_HOOKS
+// What a prompt in slot 0 leaves for later turns next to its KV: the rows for the draft model, the Layer-20 checkpoint of
+// its last chunk, and the pending 2:1 rows in front of a final <think>.
+struct LaterState {
+    std::array<std::vector<uint16_t>, 4> draft;  // [128, taps, 5120]
+    ds41::l20_ckpt::PieceRange range{};          // rows of `h4` and `pre_mix`
+    std::vector<int32_t> boundaries;
+    std::vector<uint8_t> window, h4, pre_mix;    // put together from the ranks that hold them
+    std::array<ds41::pre_think_ckpt::PreThinkCarryDelta, 4> pre_think;
+};
+
+LaterState capture_later(Rig& rig, int end, TurnBase& after) {
+    namespace l20 = ds41::l20_ckpt;
+    LaterState s;
+    CHECK_CUDA(cudaDeviceSynchronize());
+    for (int r = 0; r < 4; ++r) {
+        auto& rt = rig.rts[r];
+        const int taps = rig.ws[r].has_dspark() ? rig.ws[r].dspark().num_taps : ds41::kDsparkLayers;
+        s.draft[r].resize(size_t(ds41::kSwaWindow) * size_t(taps) * ds41::kHiddenSize);
+        CHECK_TRUE(rt.dspark_seed_rows() != nullptr, "short: no rows for the draft model");
+        CHECK_CUDA(cudaMemcpy(s.draft[r].data(), rt.dspark_seed_rows(), s.draft[r].size() * 2, cudaMemcpyDeviceToHost));
+        s.pre_think[r] = std::move(after.pre_think[r]);
+        CHECK_TRUE(end < ds41::kPromptCkptMinTokens || s.pre_think[r].valid_for(end), "short: no state in front of <think>");
+
+        // The newest boundary lies in the last chunk: its piece is that of the chunk.
+        const int newest = (end - 1) / l20::kGranule * l20::kGranule;
+        l20::PieceRef piece;
+        std::vector<l20::Store::Part> parts;
+        CHECK_TRUE(rt.l20_ckpt_store().lookup(0, rt.kv_pool().slot_reset_epoch(0), newest, newest, &piece, &parts),
+                   "short: no Layer-20 checkpoint");
+        const int lo = piece->range.lo, rows = piece->range.hi - lo;
+        if (r == 0) {
+            s.range = piece->range;
+            s.boundaries = piece->boundaries;
+            s.window.resize(s.boundaries.size() * l20::kWindowBytes);
+            s.h4.resize(size_t(rows) * l20::kH4RowBytes);
+            s.pre_mix.resize(size_t(rows) * l20::kPreMixRowBytes);
+        }
+        CHECK_TRUE(piece->range.lo == s.range.lo && piece->range.hi == s.range.hi && piece->boundaries == s.boundaries,
+                   "short: the ranks keep different Layer-20 checkpoints");
+        for (size_t i = 0; i < s.boundaries.size(); ++i)
+            if (piece->owners[i] == r)
+                CHECK_CUDA(cudaMemcpy(s.window.data() + i * l20::kWindowBytes, rt.l20_ckpt_data() + piece->window_off(int(i)),
+                                      l20::kWindowBytes, cudaMemcpyDeviceToHost));
+        for (int half = 0; half < 2; ++half) {
+            const auto q = piece->held(half, r);
+            if (q.rows() <= 0) continue;
+            const int at = piece->storage_row(half, r, q.lo);
+            CHECK_CUDA(cudaMemcpy(s.h4.data() + size_t(q.lo - lo) * l20::kH4RowBytes, rt.l20_ckpt_data() + piece->h4_off(at),
+                                  size_t(q.rows()) * l20::kH4RowBytes, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(s.pre_mix.data() + size_t(q.lo - lo) * l20::kPreMixRowBytes, rt.l20_ckpt_data() + piece->pre_mix_off(at),
+                                  size_t(q.rows()) * l20::kPreMixRowBytes, cudaMemcpyDeviceToHost));
+        }
+    }
+    return s;
+}
+
+std::string later_diffs(const LaterState& a, const LaterState& b) {
+    std::string d;
+    auto add = [&](const char* what, size_t n) { if (n) d += std::string(" ") + what + ":" + std::to_string(n); };
+    if (a.range.lo != b.range.lo || a.range.hi != b.range.hi || a.boundaries != b.boundaries) return " l20-range";
+    add("l20-window", bytes(a.window, b.window));
+    add("l20-rows", bytes(a.h4, b.h4));
+    add("l20-weights", bytes(a.pre_mix, b.pre_mix));
+    size_t draft = 0, think = 0;
+    for (int r = 0; r < 4; ++r) {
+        const auto &x = a.pre_think[r], &y = b.pre_think[r];
+        draft += bytes(a.draft[r], b.draft[r]);
+        think += x.seq_len != y.seq_len || x.carry_pos != y.carry_pos;
+        think += bytes(x.carry_ckv, y.carry_ckv) + bytes(x.carry_cscore, y.carry_cscore);
+    }
+    add("draft", draft);
+    add("pre-think", think);
+    return d;
+}
+
+// Two rows of each part in the wrong order must be seen.
+void check_later_swaps(const LaterState& ref, LaterState& s) {
+    namespace l20 = ds41::l20_ckpt;
+    auto swapped = [&](auto& v, size_t row, const char* what) {
+        if (v.empty()) return; // no pending rows: the prompt is short, or odd
+        CHECK_TRUE(v.size() >= 2 * row, "short: too few rows to swap");
+        auto swap = [&]() { std::swap_ranges(v.begin(), v.begin() + long(row), v.begin() + long(row)); };
+        swap();
+        CHECK_TRUE(later_diffs(ref, s).find(what) != std::string::npos, "short: missed two swapped rows of the later state");
+        swap();
+    };
+    swapped(s.draft[2], s.draft[2].size() / ds41::kSwaWindow, " draft:");
+    swapped(s.window, ds41::kHeadDim * sizeof(uint16_t), " l20-window:");
+    swapped(s.h4, l20::kH4RowBytes, " l20-rows:");
+    swapped(s.pre_mix, l20::kPreMixRowBytes, " l20-weights:");
+    swapped(s.pre_think[1].carry_ckv, ds41::kHeadDim, " pre-think:");
+    CHECK_TRUE(later_diffs(ref, s).empty(), "short: later state not put back");
+}
+
+// short:rows,... or short:16384,rows,... to replay each size from the same checkpoint. A first number above that starts
+// from a longer prompt, in chunks of 16,384 tokens.
+int compare_short(Rig& rig, const std::vector<int>& lens) {
+    const char* name = "DS41_SHORT_PREFILL";
+    const char* old = std::getenv(name);
+    const std::string saved = old ? old : "";
+    setenv(name, "0", 1);
+    rig.prewarm();
+    rig.engram_quarters = true;
+    CHECK_TRUE(rig.rts[0].l20_ckpt_active(), "short: needs DS41_L20_CKPT=1");
+    for (auto& rt : rig.rts) CHECK_TRUE(rt.keep_dspark_seed_rows(), "short: no room for the rows of the draft model");
+    TurnBase base;
+    std::string log;
+    CHECK_TRUE(!lens.empty(), "short: missing row count");
+    if (lens.front() >= 16384)
+        run_turns(rig, {lens.front()}, &log, false, nullptr, nullptr, true, nullptr, &base);
+    CHECK_TRUE(lens.size() > size_t(base.at != 0), "short: missing row count");
+    bool extra[2] = {true, true}; // the first length below and from 640 rows on also gets the faults and the unequal ranks
+    for (size_t i = base.at != 0; i < lens.size(); ++i) {
+        const int m = lens[i], end = base.at + m;
+        CHECK_TRUE(m >= 255 && m <= 2561, "short: row count");
+        g_think_at = end - 1;
+        PromptState ref;
+        LaterState ref_later;
+        // One run from the same state. `offered`: DS41_SHORT_PREFILL. `less`: parts that rank 2 does not offer.
+        auto run = [&](int offered, int less, bool missing, LaterState* later) {
+            setenv(name, std::to_string(offered).c_str(), 1);
+            rig.less_rank = less ? 2 : -1;
+            rig.less_parts = less;
+            if (missing) {
+                auto lw = rig.ws[3].layer(7);
+                lw.experts.tma_w1w3_valid = false;
+                rig.ws[3].set_manual_layer(7, lw);
+                rig.prewarm();
+                lw.experts.tma_w1w3_valid = true;
+                rig.ws[3].set_manual_layer(7, lw);
+            } else rig.prewarm();
+            rig.less_rank = -1;
+            const int mask = missing ? 0 : offered & ~less;
+            for (auto& rt : rig.rts) CHECK_TRUE(rt.short_prefill_parts() == mask, "short: agreed parts");
+            TurnBase after;
+            PromptState cur;
+            cur.es = run_turns(rig, {end}, &log, false, nullptr, nullptr, base.at && m <= 1024,
+                               base.at ? &base : nullptr, &after);
+            cur.snap = std::move(after.snap);
+            const bool split = m >= 640 || ((mask & 1) && m >= 256);
+            int blocks = 20;
+            while (blocks < 37 && m <= 128 + 127 * (38 - blocks)) ++blocks;
+            const int decoder = split && (mask & 2) ? blocks - 20 : 0;
+            const int experts = (mask & 4) && m >= 640 && m <= 2560 ? blocks : 0;
+            for (const auto& d : cur.es.chunk_diags.back()) {
+                CHECK_TRUE(d.pp_mode == 0 && d.ma == m && (d.sp_layers > 0) == split, "short: split");
+                CHECK_TRUE(d.block_decoder == decoder && d.block_local_idx == (end > 512 ? decoder / 4 : 0),
+                           "short: decoder or local search count");
+                CHECK_TRUE(d.block_p24b == experts && d.block_p24d == experts, "short: expert kernels");
+            }
+            if (later) *later = capture_later(rig, end, after);
+            return cur;
+        };
+        ref = run(0, 0, false, &ref_later);
+        bool swaps = true;
+        auto compare = [&](int offered, int less, bool missing) {
+            const int mask = missing ? 0 : offered & ~less;
+            LaterState later;
+            PromptState cur = run(offered, less, missing, &later);
+            const auto diff = prompt_diffs(ref, cur, end) + later_diffs(ref_later, later);
+            std::printf("short %d+%d mask=%d%s %s\n", base.at, m, mask, less ? " (rank 2 offers less)" : "",
+                        diff.empty() ? "SAME" : diff.c_str());
+            std::fflush(stdout);
+            CHECK_TRUE(diff.empty(), "short: state differs from stock");
+            reinterpret_cast<uint8_t*>(cur.es.last_logits[3].data())[0] ^= 1;
+            CHECK_TRUE(!prompt_diffs(ref, cur, end).empty(), "short: missed a one-bit fault");
+            if (std::exchange(swaps, false)) check_later_swaps(ref_later, later);
+        };
+        for (int mask : {1, 2, 4, 7})
+            if (mask == 7 || (mask == 1) == (m < 640)) compare(mask, 0, false);
+        if (m == 640 && !base.at && !std::getenv("MINV_PACK")) compare(4, 0, true);
+        if (m < 256 || !std::exchange(extra[m >= 640], false)) continue;
+        compare(7, m < 640 ? 1 : 2, false);
+        // Rank 1 gets two of the last 128 rows of a window-KV gather in the wrong order: in the first layer of a chunk
+        // that only bit 1 splits, in a decoder layer with bit 2.
+        const int stride = (m + 3) / 4;
+        const size_t row = ds41::kHeadDim + ds41::kHeadDim / 32; // MXFP8 values and scales
+        rig.comm.swap = {1, size_t(stride) * row, row, m - 20, m - 45, m < 640 ? 0 : ds41::kNumEncoderLayers, 0};
+        const PromptState bad = run(m < 640 ? 1 : 2, 0, false, nullptr);
+        const bool done = rig.comm.swap.done != 0;
+        rig.comm.swap = {};
+        CHECK_TRUE(done, "short: no window-KV gather to spoil");
+        const auto diff = prompt_diffs(ref, bad, end);
+        bool seen = false; // in a layer of the part under test
+        for (int L = m < 640 ? 0 : ds41::kNumEncoderLayers; L < ds41::kNumLayers; ++L)
+            seen = seen || diff.find(" L" + std::to_string(L) + ":") != std::string::npos;
+        std::printf("short %d+%d mask=%d swapped rows behind a KV gather: %s%s\n", base.at, m, m < 640 ? 1 : 2,
+                    seen ? "seen" : "MISSED", diff.c_str());
+        CHECK_TRUE(seen, "short: missed two swapped rows behind a KV gather");
+    }
+    g_think_at = -1;
+    if (!base.at) {
+        auto vision = [&](const char* mask) {
+            setenv(name, mask, 1);
+            rig.prewarm();
+            for (auto& rt : rig.rts) { rt.set_vision_enabled(true); rt.set_next_vision_class(true); }
+            auto v = run_prompts(rig, {{400, 0}});
+            for (auto& rt : rig.rts) {
+                CHECK_TRUE(!rt.last_prefill_diag().sp_layers, "short: split a vision prompt");
+                rt.set_vision_enabled(false);
+            }
+            return std::move(v[0]);
+        };
+        const auto ref = vision("0");
+        CHECK_TRUE(prompt_diffs(ref, vision("7"), 400).empty(), "short: vision class changed");
+    }
+    if (old) setenv(name, saved.c_str(), 1);
+    else unsetenv(name);
+    rig.prewarm();
+    rig.engram_quarters = false;
+    return 0;
+}
+#endif
 
 int compare_multi(Rig& rig, const std::vector<int>& lens) {
     static std::map<Prompt, PromptState> solos;
@@ -1320,6 +1566,10 @@ int main(int argc, char** argv) {
         if (std::strncmp(argv[a], "multi:", 6) == 0)
             g_rig_slots = std::max(g_rig_slots, 2 + int(std::count(argv[a], argv[a] + std::strlen(argv[a]), ',')));
         if (std::strncmp(argv[a], "sp:", 3) == 0) g_rig_slots = std::max(g_rig_slots, 3);
+        if (std::strncmp(argv[a], "short:", 6) == 0) { // compares the Layer-20 checkpoints too
+            setenv("DS41_L20_CKPT", "1", 1);
+            setenv("DS41_L20_CKPT_MIB", "256", 0);
+        }
     }
     if (any_p32k_arg) {
         // P1-3: Explicitly ensure CQSP64 all-chunks is enabled for paired-32K qualification.
@@ -1336,6 +1586,9 @@ int main(int argc, char** argv) {
     size_t max_kv_tokens = 65536u;
     for (int a = 1; a < argc; ++a) {
         const char* colon = std::strchr(argv[a], ':');
+        // "short:65536,400" goes to 65,936 tokens.
+        const int first = std::strncmp(argv[a], "short:", 6) == 0 ? std::atoi(argv[a] + 6) : 0;
+        if (first >= 16384) max_kv_tokens = std::max(max_kv_tokens, size_t(first) + 4096u);
         for (const char* p = colon ? colon + 1 : argv[a]; *p;) {
             char* endp = nullptr;
             const long long raw = std::strtoll(p, &endp, 10);
@@ -1424,6 +1677,14 @@ int main(int argc, char** argv) {
         } else if (mode == "sp") {
             if (!rig_ptr) rig_ptr = std::make_unique<Rig>(static_cast<int>(max_kv_tokens));
             bad += compare_sp(*rig_ptr, ends);
+        } else if (mode == "short") {
+#ifdef DS41_TEST_HOOKS
+            if (!rig_ptr) rig_ptr = std::make_unique<Rig>(static_cast<int>(max_kv_tokens));
+            bad += compare_short(*rig_ptr, ends);
+#else
+            std::fprintf(stderr, "short: mode requires building test_prefill_m_invariance_gpu with -DDS41_TEST_HOOKS=1\n");
+            return 2;
+#endif
         } else if (mode == "fast") {
             if (!rig_ptr) rig_ptr = std::make_unique<Rig>(static_cast<int>(max_kv_tokens));
             bad += compare_fast(*rig_ptr, ends);

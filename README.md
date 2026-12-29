@@ -4,51 +4,53 @@
 
 There is no framework underneath. A custom C++/CUDA engine runs the model, the Sparks talk to each other over 200G RoCE, and a small Rust server speaks the OpenAI and Anthropic APIs. One or two Sparks keep the most used experts in RAM and read the others from the SSD.
 
-Version **v0.20.4** · [Changelog](CHANGELOG.md) · [Quick start](#-quick-start) · [Docs](#-docs)
+Version **v0.21.0** · [Changelog](CHANGELOG.md) · [Quick start](#-quick-start) · [Docs](#-docs)
 
 ## 🧭 Pick your topology
 
-| Topology | You need | SparkIndex 2.3\* | One stream, average | One stream, prose | Prefill, 128K |
+| Topology | You need | SparkIndex 2.3\* | One chat, average | One chat, prose | Reading 128K tokens |
 | :--- | :--- | ---: | ---: | ---: | ---: |
 | **[TP=4 Switched](docs/tp4.md)** (default) | 4 Sparks, 200G RoCE switch | **95.3** | 103.1&nbsp;tok/s | 89.7&nbsp;tok/s | 18,143&nbsp;tok/s |
-| **[TP=4 Switchless Ring](docs/switchless-ring.md)** | 4 Sparks, 4 cables, own build | **95.5** | 107.5&nbsp;tok/s | 93.9&nbsp;tok/s | 17,782&nbsp;tok/s |
-| **[TP=3 Switchless Ring](docs/tp3.md)** | 3 Sparks, 3 cables | **85.2** | 86.8&nbsp;tok/s | 73.8&nbsp;tok/s | 14,797&nbsp;tok/s |
-| **[TP=2](docs/tp2.md)** | 2 Sparks, 1 cable | **74.6** | 57.0&nbsp;tok/s | 50.4&nbsp;tok/s | 9,160&nbsp;tok/s |
-| **[TP=1](docs/tp1.md)** | 1 Spark | **62.3** | 21.4&nbsp;tok/s | 21.2&nbsp;tok/s | 5,312&nbsp;tok/s |
+| **[TP=4 Switchless Ring](docs/switchless-ring.md)** | 4 Sparks, 4 cables, own build | **95.5** | 111.5&nbsp;tok/s | 96.6&nbsp;tok/s | 18,441&nbsp;tok/s |
+| **[TP=3 Switchless Ring](docs/tp3.md)** | 3 Sparks, 3 cables | **85.2** | 86.7&nbsp;tok/s | 73.7&nbsp;tok/s | 14,782&nbsp;tok/s |
+| **[TP=2](docs/tp2.md)** | 2 Sparks, 1 cable | **74.6** | 56.8&nbsp;tok/s | 50.2&nbsp;tok/s | 9,896&nbsp;tok/s |
+| **[TP=1](docs/tp1.md)** | 1 Spark | **62.3** | 22.2&nbsp;tok/s | 21.9&nbsp;tok/s | 5,312&nbsp;tok/s |
 
 TP is the number of Sparks that share the model. A pack of the weights only works for the number of Sparks it was made for.
+
+The speeds of TP=4 Switched are those of v0.15.0 (one chat: v0.14.0), the reading of TP=1 that of v0.20.0. All other speeds are [new](#-performance).
 
 \*Score of [SparkModelBench](https://github.com/enntity/sparkmodelbench). It moves when faster entries join the board. [Versions and dates](docs/benchmarks.md#sparkindex)
 
 ## ✨ What you get
 
 - **Lossless:** original weights, and the same output alone or under load ([what that covers](docs/quality.md))
-- **Fast:** 108&nbsp;tok/s for one stream and up to 553&nbsp;tok/s for 64 streams on four Sparks
+- **Fast:** 111.5&nbsp;tok/s for one chat and 230.0&nbsp;tok/s for eight chats together, on four Sparks in a cable ring
 - **Long context:** up to 1M tokens per request and 128K tokens per answer
 - **Prefix caching:** a short new turn on a 64K chat gets its first token after 0.6 instead of 4.2&nbsp;s (four Sparks)
-- **Vision:** PNG and JPEG, up to 1,024 images in a conversation, nothing extra to download
+- **Vision:** PNG, JPEG and WebP, up to 1,024 images in a conversation, nothing extra to download
 - **Three APIs:** OpenAI Chat Completions and [Responses](docs/running.md#responses-api), Anthropic Messages (works with Claude Code), with streaming and tool calls
 
 All of this is on by default. You can also [turn vision off](docs/vision.md#enable-or-disable-vision), [steer the model with a GLP vector](docs/glp.md) or [change any setting](docs/tuning.md).
 
 ## 📊 Performance
 
-Default settings, vision on, CUDA 13.5.79 build, GPU clock capped at 2,200&nbsp;MHz except where noted. Speeds are in tok/s.
+Default settings, vision on, CUDA 13.5.79 build, GPU clock capped at 2,200&nbsp;MHz. Speeds are in tok/s.
 
-| Test | TP=4 Switched (v0.15.0) | TP=4 Switchless Ring (v0.17.0) | TP=3 Switchless Ring (v0.20.0) | TP=2 (v0.20.0) | TP=1 (v0.20.0) |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| One stream, average | 103.1† | **107.5** | 86.8 | 57.0 | 21.4 |
-| One stream, prose | 89.7† | **93.9** | 73.8 | 50.4 | 21.2 |
-| One stream, code | 113.1† | **121.1** | 98.0 | 61.3 | 22.0 |
-| One stream, structured | 118.1† | **123.1** | 96.6 | 63.4 | 23.5 |
-| 8 streams, total | 213.7 | **215.3** | 178.0 | 119.8 | 32.1 |
-| 32 streams, total | **409.2** | 403.9 | 324.9 (v0.19.0) | – | – |
-| 64 streams, total | 547.5 | **553.2** | 450.6 (v0.19.0) | – | – |
-| Cold prefill, 32K | 16,961 | **17,086** | 13,838 | 8,602 | 4,821 |
-| Cold prefill, 128K | **18,143** | 17,782 | 14,797 | 9,160 | 5,312 |
-| Cold prefill, 256K | 17,728 | **17,730** | 14,715 | 9,102 | 5,194 |
+| Test | TP=4 Switchless Ring | TP=3 Switchless Ring | TP=2 | TP=1 |
+| :--- | ---: | ---: | ---: | ---: |
+| One chat, average | 111.5 | 86.7 | 56.8 | 22.2 |
+| One chat, prose | 96.6 | 73.7 | 50.2 | 21.9 |
+| One chat, code | 123.8 | 97.7 | 61.2 | 23.1 |
+| One chat, structured | 126.1 | 96.4 | 63.1 | 24.4 |
+| 4 chats, all together | 174.0 | 134.0 | 90.8 | 30.0 |
+| 8 chats, all together | 230.0 | 177.9 | 120.2 | 33.1 |
+| Reading 32K tokens | 17,149 | 13,851 | 9,238 | 4,821† |
+| Reading 128K tokens | 18,441 | 14,782 | 9,896 | 5,312† |
 
-One stream is [`speedbench`](https://github.com/knapcio/speedbench) quick, 30 prompts of six kinds, with reasoning effort 75 ([`--effort high`](docs/benchmarks.md#speedbench-effort) from v0.20.3 on). The other rows are [`sparkDash`](https://github.com/MiaAI-Lab/sparkDash), and prefill is the length of the prompt divided by the time to the first token. The columns come from different releases, so compare them with care ([conditions](docs/benchmarks.md#where-the-numbers-are)). †v0.14.0.
+One chat is [`speedbench`](https://github.com/knapcio/speedbench) quick, 30 prompts of six kinds, with [`--effort high`](docs/benchmarks.md#speedbench-effort). The other rows are measured the way [`sparkDash`](https://github.com/MiaAI-Lab/sparkDash) does it, and reading is the length of the prompt divided by the time to the first token. †v0.20.0. Some numbers come from an earlier build of v0.21.0 ([which](docs/benchmarks.md#against-v0204)).
+
+[Old against new, and how it was measured](docs/benchmarks.md#against-v0204). TP=4 Switched has its numbers [on its page](docs/tp4.md#results).
 
 More: [benchmarks and methods](docs/benchmarks.md), and all results of each topology on its page.
 

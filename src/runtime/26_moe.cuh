@@ -213,31 +213,32 @@ void Ds41Tp4Runtime::poison_nvme_offload() noexcept {
     }
 }
 
+bool Ds41Tp4Runtime::guesses_layer(int target, int M, const __nv_bfloat16* x) const {
+    if (!tp2_router_guesses_ || !tp2_router_pred_.predicts(target - 1, M) || target >= cfg_.end_layer ||
+        !weights_->has_layer(target) || !s_aux_ || !tp2_promo_ev_[0] || !tp2_promo_ev_[1]) return false;
+    const LayerWeights& w = weights_->layer(target);
+    return w.ffn_gate_weight.dtype == ds41::pack::DTYPE_BF16 &&
+           ((reinterpret_cast<uintptr_t>(w.ffn_gate_weight.data) | reinterpret_cast<uintptr_t>(x)) & 15u) == 0u &&
+           ds41::decode_fused::compute_binv_cosched_grid(M, w.shared_w1.rows, kHiddenSize).valid;
+}
+
+bool Ds41Tp4Runtime::fork_guess(cudaStream_t& on, std::string* err_out) {
+    on = tp2_router_pred_.start == ds41::router_pred::Start::Front ? stream_ : s_aux_;
+    if (on == stream_) return true;
+    aux_stream_used_ = true;
+    return check_cuda(cudaEventRecord(tp2_promo_ev_[0], stream_), "router pred fork record", err_out) &&
+           check_cuda(cudaStreamWaitEvent(on, tp2_promo_ev_[0], 0), "router pred fork wait", err_out);
+}
+
 bool Ds41Tp4Runtime::launch_offload_router_pred(
-    int layer_id, int M, const __nv_bfloat16* d_x_norm, bool& launched, std::string* err_out
+    int layer_id, int M, GuessInput input, bool& launched, std::string* err_out
 ) {
     launched = false;
     const int next = layer_id + 1;
-    if (!tp2_router_guesses_ || !tp2_router_pred_.predicts(layer_id, M) || next >= cfg_.end_layer || !weights_->has_layer(next) ||
-        s_aux_ == nullptr || !tp2_promo_ev_[0] || !tp2_promo_ev_[1]) {
-        return true;
-    }
-    const auto usable = [&](const LayerWeights& w) {
-        return w.ffn_gate_weight.dtype == ds41::pack::DTYPE_BF16 &&
-               ((reinterpret_cast<uintptr_t>(w.ffn_gate_weight.data) | reinterpret_cast<uintptr_t>(d_x_norm)) & 15u) == 0u &&
-               ds41::decode_fused::compute_binv_cosched_grid(M, w.shared_w1.rows, kHiddenSize).valid;
-    };
-    if (!usable(weights_->layer(next))) return true;
-    // In front of the resident experts the order of `stream_` joins the guess: `launched` stays false.
-    const cudaStream_t on = tp2_router_pred_.start == ds41::router_pred::Start::Front ? stream_ : s_aux_;
-    if (on == s_aux_) {
-        if (!check_cuda(cudaEventRecord(tp2_promo_ev_[0], stream_), "router pred fork record", err_out) ||
-            !check_cuda(cudaStreamWaitEvent(s_aux_, tp2_promo_ev_[0], 0), "router pred fork wait", err_out)) {
-            return false;
-        }
-        aux_stream_used_ = true;
-        launched         = true;
-    }
+    if (!guesses_layer(next, M, input.first)) return true;
+    cudaStream_t on;
+    if (!fork_guess(on, err_out)) return false;
+    launched = on == s_aux_;
     // The small gate is scaled for the state of the layer right in front of `target`, so a second guess reads the full one.
     const auto guess = [&](int target, bool second) {
         const LayerWeights& w = weights_->layer(target);
@@ -248,8 +249,9 @@ bool Ds41Tp4Runtime::launch_offload_router_pred(
         extras.correction  = d_tp2_pred_correction_;
         extras.real_scores = d_router_raw_;
         extras.run_key     = d_run_key_;
+        extras.tile        = tp2_router_pred_.tile;
         return check_cuda(ds41::router_pred::launch_nvme_predict_next_layer_cold(
-                              d_x_norm, static_cast<const __nv_bfloat16*>(w.ffn_gate_weight.data),
+                              second ? input.second : input.first, static_cast<const __nv_bfloat16*>(w.ffn_gate_weight.data),
                               w.ffn_gate_bias.data, w.ffn_gate_bias.dtype,
                               &tp2_slot_table_dev_->hot_slot_ptrs[target][0], d_tp2_req_seq_, tp2_doorbell_dev_,
                               d_tp2_pred_raw_, target, M, w.shared_w1.rows, tp2_router_pred_.max_candidates, on,
@@ -260,10 +262,7 @@ bool Ds41Tp4Runtime::launch_offload_router_pred(
     if (!guess(next, false)) return false;
     // The rest of the hint: guesses for the layer after the next one, for a drive that has read those above.
     const int after = next + 1;
-    if (!tp2_router_pred_.predicts_second(layer_id, M) || after >= cfg_.end_layer || !weights_->has_layer(after) ||
-        !usable(weights_->layer(after))) {
-        return true;
-    }
+    if (!tp2_router_pred_.predicts_second(layer_id, M) || !guesses_layer(after, M, input.second)) return true;
     return guess(after, true);
 }
 
@@ -280,11 +279,20 @@ bool Ds41Tp4Runtime::tp2_promote_held(bool pass_ends, std::string* err_out) {
                       "tp2 promote held", err_out);
 }
 
+bool Ds41Tp4Runtime::tp2_drain_idle(std::string* err_out) {
+    using namespace ds41::tp2_split_moe;
+    rt_tp2_drain_idle_kernel<<<IdleMoves::kBlocks, 256, 0, stream_>>>(
+        tp2_doorbell_dev_, tp2_gpu_fault_dev_, d_tp2_promo_orders_, tp2_pool_backing_.slot_bytes,
+        &tp2_slot_table_dev_->hot_slot_ptrs[0][0], &tp2_slot_table_dev_->hot_slot_ids[0][0]);
+    return check_cuda(cudaPeekAtLastError(), "tp2 drain idle movers", err_out);
+}
+
 // Copies are only held back inside a decode pass, whose last layer finishes them. If the pass broke off before that, whatever
 // runs next does it first, and the main stream waits for it, so that no graph can overtake it. Outside of graphs only.
 bool Ds41Tp4Runtime::tp2_finish_broken_pass(std::string* err_out) {
     if (!tp2_pass_open_) return true;
     if (!tp2_promote_held(/*pass_ends=*/true, err_out) || !join_tp2_promo(err_out)) return false;
+    if (tp2_rotate_idle_ && !tp2_drain_idle(err_out)) return false;
     tp2_pass_open_ = mhc_side_decode_scope_; // a wide batch asks for this in the middle of its pass
     return true;
 }
@@ -293,6 +301,8 @@ bool Ds41Tp4Runtime::tp2_finish_broken_pass(std::string* err_out) {
 bool Ds41Tp4Runtime::tp2_quiesce_decode(std::string* err_out) {
     if (!tp2_finish_broken_pass(err_out)) return false;
     const uint64_t req_s = tp2_doorbell_host_->load_req_seq_acquire();
+    // Leave room for the proxy's 15 s drive wait and 10 s staging wait.
+    const uint64_t limit_ns = link_guard_ ? 30000000000ULL : 5000000000ULL;
     const uint64_t t0_ns = ds41::tp2::steady_now_ns();
     while (tp2_doorbell_host_->load_done_seq_acquire() < req_s) {
         if (nvme_offload_is_faulted()) {
@@ -300,7 +310,8 @@ bool Ds41Tp4Runtime::tp2_quiesce_decode(std::string* err_out) {
             if (err_out) *err_out = "NVMe proxy faulted before prefill cold sweep";
             return false;
         }
-        if (ds41::tp2::steady_now_ns() - t0_ns > 5000000000ULL) {
+        if (ds41::tp2::steady_now_ns() - t0_ns > limit_ns) {
+            if (link_guard_ && tp2_doorbell_host_->load_done_seq_acquire() >= req_s && !nvme_offload_is_faulted()) break;
             if (tp2_gpu_fault_host_ != nullptr) {
                 __atomic_fetch_or(tp2_gpu_fault_host_, ds41::tp2::kTp2FaultTimeout, __ATOMIC_RELEASE);
             }
@@ -317,7 +328,8 @@ bool Ds41Tp4Runtime::tp2_quiesce_decode(std::string* err_out) {
             if (err_out) *err_out = "NVMe proxy faulted waiting for decode staging release";
             return false;
         }
-        if (ds41::tp2::steady_now_ns() - t0_ns > 5000000000ULL) {
+        if (ds41::tp2::steady_now_ns() - t0_ns > limit_ns) {
+            if (link_guard_ && tp2_doorbell_host_->load_promo_done_seq_acquire() >= promo_target && !nvme_offload_is_faulted()) break;
             if (tp2_gpu_fault_host_ != nullptr) {
                 __atomic_fetch_or(tp2_gpu_fault_host_, ds41::tp2::kTp2FaultTimeout, __ATOMIC_RELEASE);
             }
@@ -327,6 +339,8 @@ bool Ds41Tp4Runtime::tp2_quiesce_decode(std::string* err_out) {
         }
         ds41::tp2::cpu_relax();
     }
+    if (tp2_rotate_idle_ && ds41::tp2::abi_host_load_acquire_u64(&tp2_doorbell_host_->idle_pending) &&
+        !check_cuda(cudaStreamSynchronize(stream_), "tp2 idle movers before loan", err_out)) return false;
     if (!tp2_proxy_.residents_in_place()) {
         poison_nvme_offload();
         if (err_out) *err_out = "NVMe offload: an expert is not in its slot (DS41_TP1_ROTATE_SLOTS)";
@@ -351,7 +365,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
     const std::function<bool()>& start_shared,
     const std::function<bool()>& finish_shared,
     bool shared_beside,
-    const __nv_bfloat16* d_x_norm,
+    GuessInput input,
     float* d_moe_out,
     const ds41::tp2_split_moe::Tp2CombineTx& moe_tx,
     bool one_w2,
@@ -407,6 +421,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
         //     in Mode A with GPU D2D promotion + fused dead-scratch L2 discard (`d_moe_act_fp8_`/`sc_`)
         //     + `hot_slot_ptrs`/`hot_slot_ids` publish + sparse cold staging clear + `promo_done_seq` release!
         const uint32_t doorbell_flags = tp2_decode_doorbell_flags_;
+        const bool idle = tp2_rotate_idle_ && mhc_side_decode_scope_ && M <= 5;
         // DS41_TP2_PROMO_IN_WAIT, in a decode pass only: that always runs to the last layer. A small prefill chunk takes this
         // path too, but can end at layer 20, and nobody would finish what it had held back.
         const bool may_hold = tp2_promo_in_wait_ != 0 && mhc_side_decode_scope_;
@@ -422,13 +437,13 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
                 /*always_notify_lru=*/true, stream_, tp2_gpu_fault_dev_,
                 doorbell_flags, 200000000u,
                 d_tp2_hot_active_ptrs_, d_tp2_step_id_dev_,
-                d_cold_shield_, cold_shield_cfg_.tau_at(layer_id), d_tp2_strip_ctrs_),
+                d_cold_shield_, cold_shield_cfg_.tau_at(layer_id), d_tp2_strip_ctrs_, idle ? d_slot_ids_ : nullptr),
                 "tp2 split_hot_cold_csr", err_out)) {
             return false;
         }
         // While this layer computes and its cold experts come in: guess those of the next one for the proxy.
         bool pred_launched = false;
-        if (!launch_offload_router_pred(layer_id, M, d_x_norm, pred_launched, err_out) || !start_shared()) return false;
+        if (!launch_offload_router_pred(layer_id, M, input, pred_launched, err_out) || !start_shared()) return false;
         // DS41_TP2_COLD_BESIDE: the split has rung the doorbell and written both lists. From here on the resident and the
         // cold experts share only read inputs and the fault word, which both raise with an atomic OR: their work counters,
         // activations and partials are apart. The waits of the cold side depend on the host alone.
@@ -476,7 +491,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
                     d_tp2_cold_eids_, d_tp2_cold_active_ptrs_,
                     {d_tp2_promo_barrier_, static_cast<uint32_t>(layer_id), static_cast<size_t>(tp2_pool_backing_.slot_bytes),
                      early_promote ? promo_cfg.grid_ctas : 0, d_tp2_promo_orders_, hold && !last_layer && tp2_promo_in_wait_ > 1,
-                     tp2_drive_cells_ && tp2_drive_cells_.may_swap()}),
+                     tp2_drive_cells_ && tp2_drive_cells_.may_swap(), idle}),
                     "tp2 decode_phase_b_cold_pipelined", err_out)) {
                 return false;
             }
@@ -520,7 +535,7 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
                     d_cold_slots_mut,
                     d_tp2_cold_eids_, d_tp2_num_cold_,
                     d_moe_act_fp8_, dead_act_bytes,
-                    d_moe_act_sc_, dead_sc_bytes, early_promote, d_tp2_promo_orders_, hold),
+                    d_moe_act_sc_, dead_sc_bytes, early_promote, d_tp2_promo_orders_, hold, idle),
                     "tp2 release_cold_staging_and_discard_l2", err_out);
         };
 
@@ -603,10 +618,14 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
         // Waves without W2 write neither buffer, whatever this rank does with the shared expert.
         Tp2PrefillChunk chunk{d_act_fp8, d_act_scale, run_shared || one_w2 ? d_shared_out_ : nullptr, d_moe_out, M};
         tp2_trace('A', layer_id, 0, 0, M, true);
-        if (!tp2_read_chunk_csr(d_num_active, chunk, err_out)) {
+        tp2_group_.on = false;
+        // The map needs the CSR only, and the wait for the CSR brings its counts along.
+        const bool map = one_w2 && tp2_groups_for(M);
+        if ((map && !tp2_launch_groups(M, d_num_active, err_out)) || !tp2_read_chunk_csr(d_num_active, chunk, err_out)) {
             (void)drain_tp2_pf_prestream();
             return false;
         }
+        if (map) tp2_take_groups(layer_id, chunk);
         // Without room for the copies the waves make the whole output, as without one_w2, and the bands of the caller send it.
         const bool w2_in_waves = one_w2 && !tp2_w2_has_room(layer_id, chunk);
         if ((w2_in_waves && !finish_shared()) ||
@@ -1200,8 +1219,10 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             (void)rt->drain_tp2_pf_prestream();
         }
     } one_w2_guard{one_w2 ? this : nullptr};
+    const bool block_experts = (short_prefill_ & cyclic4_ced::kBlockExperts) &&
+        sp_active && !sp_cyclic4 && M >= ds41::prefix_resume::kSpMinRows && !env_prefill_w2_l2pin();
     const bool use_ced_w2_p24b =
-        sp_cyclic4 && direct_mr_plan.valid && direct_mr_plan.c4_trim_off >= 0 &&
+        direct_mr_plan.valid && (block_experts || (sp_cyclic4 && direct_mr_plan.c4_trim_off >= 0)) &&
         ds41::ced_w2_p24b::should_use_ced_w2_direct_mr_p24b(
             M, H, I_rank, direct_mr_plan.band_cols, cfg_.max_batch_tokens,
             ds41::ced_w2_p24b::env_ced_w2_p24b(),
@@ -1648,6 +1669,25 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             d_tok_to_pairs_, d_pair_slot_, num_active, d_moe_work_ctr_, M, stream_, -1, tap);
         tap = nullptr; // Captured by value in the kernel arguments.
     };
+    // Beside the real router, before the request. The guess joins before the next layer reuses H4 or the partials.
+    GuessInput guess_input{d_x_in, d_x_in};
+    if (tp2_router_pred_.mix && nvme_offload_active_ && share_h4b_rows_ == M &&
+        nvme_offload_takes_decode_split(M, sp_active, force_prefill_kernels) && guesses_layer(layer_id + 1, M, d_x_in)) {
+        namespace gm = ds41::guess_mix;
+        const auto& here = lw.ffn_norm;
+        const auto& next = weights_->layer(layer_id + 1).ffn_norm;
+        // Split W2 writes M * kTopK rows of floats. The allocation holds at least kDecodeGraphMaxM * kTopK.
+        static_assert(2 * ds41::router_pred::kMaxRows <= kDecodeGraphMaxM);
+        auto* out = gm::scratch(d_tp2_partials_);
+        const auto norm = gm::output_norm(tp2_router_pred_.gate4, here.data, next.data);
+        if (here.dtype == ds41::pack::DTYPE_BF16 && next.dtype == ds41::pack::DTYPE_BF16 &&
+            gm::aligned(d_h4_b_, d_x_in, here.data, norm, out)) {
+            cudaStream_t on;
+            if (!fork_guess(on, err_out) ||
+                !check_cuda(gm::launch(d_h4_b_, d_x_in, here.data, norm, out, layer_id, M, on), "router guess mix", err_out)) return false;
+            guess_input.first = out;
+        }
+    }
     bool sp_moe_ag_done = false;
     if (doorbell_first) {
         if (!check_cuda(ds41::decode_fused::launch_binv_router_only_gemv_p17e(
@@ -1688,7 +1728,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             rt_moe_pack_csr_kernel<<<1, kNumRoutedExperts, 0, stream_>>>(
                 routed_eids, routed_rw, M,
                 d_active_exp_, d_expert_offs_, d_expert_rows_, d_pair_rw_, d_tok_to_pairs_, d_pair_slot_, num_active,
-                0, nullptr, nullptr, nullptr, d_moe_work_ctr_);
+                0, nullptr, nullptr, nullptr, d_moe_work_ctr_, nullptr, /*from_ring=*/true);
         }
         if (!check_cuda(cudaGetLastError(), "rank 2 router CSR", err_out)) return false;
     } else if (use_p20d_cosched_sh_router && csr_tile_m == 0) {
@@ -1924,10 +1964,9 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                     }
                     sp_moe_ag_done = true;
                 } else {
-                    if (!run_sp_allgather_bytes(eids_dst, d_router_eids_, static_cast<size_t>(M_sp_stride) * kTopK * sizeof(int32_t), stream_, err_out) ||
-                        !run_sp_allgather_bytes(rw_dst, d_router_rw_, static_cast<size_t>(M_sp_stride) * kTopK * sizeof(float), stream_, err_out)) {
-                        return false;
-                    }
+                    // Not reachable: d_q_local_ has 16 KiB or more for a row, a packed row takes 5,376 bytes.
+                    if (err_out) *err_out = "the buffer of the packed MoE exchange is too small";
+                    return false;
                 }
             }
             tp2_trace_stage(PfStage::Unpack, layer_id);
@@ -2184,7 +2223,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 layer_id, M, H, I_rank, d_act_fp8_, d_act_scale_,
                 routed_eids, routed_rw, num_active,
                 run_shared, sp_active, force_prefill_kernels,
-                start_shared, finish_shared, /*shared_beside=*/wide_sh, d_x_in, d_moe_out, moe_tx, one_w2, err_out)) {
+                start_shared, finish_shared, /*shared_beside=*/wide_sh, guess_input, d_moe_out, moe_tx, one_w2, err_out)) {
             return false;
         }
         shared_out_scope.restore();
@@ -2309,8 +2348,8 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             // The waves have done it.
         } else if (use_p16h_hybrid_a4) {
             namespace p24d = ds41::prefill_w1w3_p24d;
-            const bool ced = (sp_cyclic4 || force_prefill_kernels) &&
-                layer_id >= kNumEncoderLayers && layer_id < kNumLayers && M > 128;
+            const bool ced = (block_experts && use_ced_w2_p24b) || ((sp_cyclic4 || force_prefill_kernels) &&
+                layer_id >= kNumEncoderLayers && layer_id < kNumLayers && M > 128);
             const int cutoff = ced || hybrid_768 ? ds41::ced_w2_p24b::env_ced_w1w3_p24b_sparse_m() : 16;
             const int mapped = ds41::p37b::p13_rows(cutoff);
             // tile_moe_ready_ has checked the terms of `sized` for hybrid_768.
@@ -2321,6 +2360,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                     reinterpret_cast<uintptr_t>(d_act_fp8_), reinterpret_cast<uintptr_t>(d_act_scale_),
                     d_p16a_work_items_ && d_p16a_num_work_, p16a_work_cap_));
             if (sized) {
+                if (block_experts && use_ced_w2_p24b) ++last_prefill_diag_.block_p24d;
                 p24d::rt_p24d_build_work_96_kernel<<<1, kNumRoutedExperts, 0, stream_>>>(
                     d_expert_offs_, num_active, p24d::compute_n_tiles_192(I_rank), p16a_work_cap_, false,
                     static_cast<p24d::P24dWorkItem*>(d_p16a_work_items_), d_p16a_num_work_, true, cutoff,
@@ -2458,7 +2498,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
 
         // Rebuild canonical ascending-ei tile table for persistent ticket-ordered W2 whenever
         // W1W3 used M_TILE=96 or Zipf interleaving (ascending ei guarantees 100% deadlock-free slot 0..5 order!).
-        if (use_w1w3_m96 || use_w2_zipf || one_w2) {
+        if (use_w1w3_m96 || use_w2_zipf || (one_w2 && !tp2_group_.on)) { // groups build one table each, below
             rt_moe_build_tiles_seq_kernel<<<1, kNumRoutedExperts, 0, stream_>>>(
                 d_expert_offs_, d_num_active_, a4_m_tile, 4096,
                 d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_);
@@ -2736,12 +2776,44 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             //   - Slot 5 writes remote quarters directly to registered `ring_tx` (deleting 503 MB/L stage copy!)
             //     and local quarter to compact `d_local_q_bd` (1/4 size!).
             //   - `w2_direct_mr_wait_reduce` writes directly into strided `d_sub_out_bf16_` (deleting band stitch!).
-            const int dmr_bands    = direct_mr_plan.num_bands;
-            const int dmr_tpb      = direct_mr_plan.tiles_per_band;
-            const int dmr_bcols    = direct_mr_plan.band_cols;
-            const int dmr_sub_nt   = direct_mr_plan.sub_nt;
-            const int dmr_q_rows   = direct_mr_plan.q_rows;
-            const size_t dmr_q_el  = direct_mr_plan.q_elems;
+            // DS41_PREFILL_W2_GROUP: two passes over half the rows each, with bands twice as wide. One loop runs over the
+            // bands of both, so the ring sees one row of packets as ever.
+            const bool grouped     = one_w2 && tp2_group_.on;
+            const auto& dmr_shape  = grouped ? tp2_group_.halves.bands[0] : direct_mr_plan;
+            const int dmr_bands    = grouped ? tp2_group_.halves.packets() : dmr_shape.num_bands;
+            const int dmr_tpb      = dmr_shape.tiles_per_band;
+            const int dmr_bcols    = dmr_shape.band_cols;
+            const int dmr_sub_nt   = dmr_shape.sub_nt;
+            const int dmr_q_rows   = dmr_shape.q_rows;
+            const size_t dmr_q_el  = dmr_shape.q_elems;
+            const auto dmr_packet = [&](int b) -> ds41::w2_group::Packet {
+                if (grouped) return tp2_group_.halves.packet(b, H);
+                return {&direct_mr_plan, 0, b, 0, M, 0, static_cast<size_t>(b) * dmr_q_el};
+            };
+            const auto dmr_reserve = [&](int b, uint32_t desc, cudaStream_t stream, bool ahead) -> bool {
+                const auto k = dmr_packet(b);
+                float* const own = d_moe_out + k.at; // what this rank keeps
+                return ahead ? comm_.w2_direct_mr_reserve_tx_ahead(desc, k.plan->q_elems, k.plan->pad_zero_start_elem,
+                                                                   k.plan->pad_zero_count, own, stream, k.plan->pad_rank_mask, 2ull)
+                             : comm_.w2_direct_mr_reserve_tx(desc, k.plan->q_elems, k.plan->pad_zero_start_elem,
+                                                             k.plan->pad_zero_count, own, stream, k.plan->pad_rank_mask);
+            };
+            // `band_slot` < 0: the coupled loop, which names the band by its distance to the newest one.
+            const auto dmr_reduce = [&](int b, uint64_t seq_lag, int band_slot) -> bool {
+                const auto k = dmr_packet(b);
+                float* const own = d_moe_out + k.at; // what this rank keeps
+                uint16_t* const dst = reinterpret_cast<uint16_t*>(sp_bf16_dst);
+                const int col0 = k.band * dmr_bcols;
+                if (grouped) {
+                    return comm_.w2_direct_mr_wait_reduce_to_rows(own, dst, {tp2_group_tab_.own + k.own_row, {}, {}}, k.plan->q_elems, H, dmr_bcols, col0,
+                                                                  comm_stream_, seq_lag, band_slot);
+                }
+                return band_slot >= 0
+                    ? comm_.w2_direct_mr_wait_reduce_band(own, dst, nullptr, k.plan->q_elems, H, dmr_bcols, col0, 0,
+                                                          comm_stream_, static_cast<uint32_t>(band_slot))
+                    : comm_.w2_direct_mr_wait_reduce(own, dst, nullptr, k.plan->q_elems, H, dmr_bcols, col0, 0,
+                                                     comm_stream_, seq_lag);
+            };
             const int overlap_sm_count = std::max(1, sm_count - w2_overlap_sm_reserve);
             const bool band_sh_inline = use_l2_shared_band && !shared_precomputed_for_overlap;
             const float* sh_ptr = (run_shared && !band_sh_inline) ? d_shared_out_ : nullptr;
@@ -2776,6 +2848,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 return false;
             }
             if (use_ced_w2_p24b) {
+                if (block_experts) ++last_prefill_diag_.block_p24b;
                 rt_moe_build_tiles_seq_kernel<<<1, kNumRoutedExperts, 0, stream_>>>(
                     d_expert_offs_, d_num_active_,
                     ds41::ced_w2_p24b::task_rows(M, pair_m32, persist_m32), 4096,
@@ -2812,6 +2885,13 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 if (err_out) *err_out = "run_moe_sublayer: no tiled W2 kernel for expert width " + std::to_string(I_rank);
                 return false;
             }
+            // Nobody reads the input of the experts any more, so the new order of the small activations goes there.
+            if (grouped && !tp2_w2_layer_.in_rows &&
+                !check_cuda(ds41::w2_group::launch_shared_rows(tp2_group_.halves.layout, tp2_group_tab_, d_shared_act_fp8_,
+                                                               d_shared_act_sc_, d_act_fp8_, d_act_scale_, I_shared, stream_),
+                            "shared rows of the W2 groups", err_out)) {
+                return false;
+            }
             const bool use_p42d_fused_sh = use_ced_w2_p24b && can_fuse_sh;
             if (sp_cyclic4 && ds41::pp_prof::env_pp_profile_level() >= 2) {
                 std::fprintf(stderr, "[ds41_pp_xray] rank=%d L=%d cyclic4 M=%d hybrid_w1w3=%d "
@@ -2826,7 +2906,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             const bool sb_use_decoupled_tx = ds41::prefill_p24a::can_use_w2_decoupled_tx_unified(
                 ds41::prefill_p24a::env_w2_decoupled_tx_unified(),
                 sb_decoupled_mode, /*resw2=*/false,
-                direct_mr_plan.valid, dmr_bands, dmr_q_el * sizeof(float),
+                dmr_shape.valid, dmr_bands, dmr_q_el * sizeof(float),
                 comm_.w2_direct_mr_pairwise_min_bytes,
                 static_cast<bool>(comm_.w2_direct_mr_signal_tx_decoupled) &&
                     static_cast<bool>(comm_.w2_direct_mr_wait_reduce_band),
@@ -2837,7 +2917,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 ds41::prefill_p24a::env_w2_p24a_early_reserve(),
                 static_cast<bool>(comm_.w2_direct_mr_reserve_tx_ahead), dmr_bands);
             const size_t p24a_acc_bytes =
-                static_cast<size_t>(M) * static_cast<size_t>(std::min(dmr_tpb, dmr_sub_nt)) * 256u * sizeof(float);
+                static_cast<size_t>(dmr_packet(0).rows) * static_cast<size_t>(std::min(dmr_tpb, dmr_sub_nt)) * 256u * sizeof(float);
             const auto p24a_l2 = (!use_ced_w2_p18b && ds41::prefill_p24a::env_w2_p24a_enabled())
                 ? ds41::prefill_p24a::plan_p24a_l2_pin(
                       p24a_acc_bytes, l2_persist_cur_bytes_, l2_policy_max_win_bytes_,
@@ -2854,18 +2934,13 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             if (!sb_use_decoupled_tx) {
                 // The pipelined W1/W3 kernel keeps every SM until it is done, so the reservation waits for the last wave.
                 if (one_w2 && !order_w2_after_moe_ag()) return false;
-                if (!comm_.w2_direct_mr_reserve_tx(
-                        0u, dmr_q_el, direct_mr_plan.pad_zero_start_elem, direct_mr_plan.pad_zero_count,
-                        d_moe_out, comm_stream_, direct_mr_plan.pad_rank_mask) ||
+                if (!dmr_reserve(0, 0u, comm_stream_, /*ahead=*/false) ||
                     !check_cuda(cudaEventRecord(sp_w2_tx_ev_[0], comm_stream_), "sp_w2_tx_ev[0] record", err_out)) {
                     if (err_out && err_out->empty()) *err_out = "Direct-MR W2 reserve_tx[0] failed";
                     return false;
                 }
                 if (use_p24a_early_res) {
-                    float* d_local_q_1 = d_moe_out + dmr_q_el;
-                    if (!comm_.w2_direct_mr_reserve_tx_ahead(
-                            1u, dmr_q_el, direct_mr_plan.pad_zero_start_elem, direct_mr_plan.pad_zero_count,
-                            d_local_q_1, comm_stream_, direct_mr_plan.pad_rank_mask, 2ull) ||
+                    if (!dmr_reserve(1, 1u, comm_stream_, /*ahead=*/true) ||
                         !check_cuda(cudaEventRecord(sp_w2_tx_ev_[1], comm_stream_), "sp_w2_tx_ev[1] ahead", err_out)) {
                         if (err_out && err_out->empty()) *err_out = "Direct-MR W2 reserve_tx_ahead[1] failed";
                         return false;
@@ -2882,11 +2957,12 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                     ? (static_cast<uint32_t>(b) % sb_ring_slots)
                     : static_cast<uint32_t>(b);
                 const int band_sm = (b == 0) ? sm_count : overlap_sm_count;
-                float* d_local_q_b = d_moe_out + static_cast<size_t>(b) * dmr_q_el;
-                const int nt_begin = b * dmr_tpb;
+                const auto packet = dmr_packet(b);
+                float* d_local_q_b = d_moe_out + packet.at;
+                const int nt_begin = packet.band * dmr_tpb;
                 const int nt_end   = nt_begin + dmr_tpb;
                 const uint32_t desc_idx = sb_use_decoupled_tx ? 0u : static_cast<uint32_t>(b);
-                auto prepare_band_tx = [&](const char* wait_tag) -> bool {
+                auto wait_band_tx = [&](const char* wait_tag) -> bool {
                     if (sb_use_decoupled_tx) {
                         if (!sb_decoupled_late_rx && b >= static_cast<int>(sb_ring_slots)) {
                             if (!check_cuda(cudaStreamWaitEvent(stream_, sp_w2_tx_ev_[bslot], 0),
@@ -2894,10 +2970,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                                 return false;
                             }
                         }
-                        if (!comm_.w2_direct_mr_reserve_tx(
-                                0u, dmr_q_el, direct_mr_plan.pad_zero_start_elem,
-                                direct_mr_plan.pad_zero_count, d_local_q_b, stream_,
-                                direct_mr_plan.pad_rank_mask)) {
+                        if (!dmr_reserve(b, 0u, stream_, /*ahead=*/false)) {
                             if (err_out && err_out->empty()) *err_out = "Direct-MR W2 Decoupled reserve_tx failed";
                             return false;
                         }
@@ -2905,6 +2978,19 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                     }
                     return check_cuda(cudaStreamWaitEvent(stream_, sp_w2_tx_ev_[b], 0), wait_tag, err_out);
                 };
+                // In the trace x..y is the wait for a free send slot, y..x the band.
+                auto prepare_band_tx = [&](const char* wait_tag) -> bool {
+                    if (one_w2) tp2_trace('x', layer_id, 0, 0, b, true);
+                    if (!wait_band_tx(wait_tag)) return false;
+                    if (one_w2) tp2_trace('y', layer_id, 0, 0, b, true);
+                    return true;
+                };
+                if (grouped && packet.band == 0) {
+                    const int32_t* const starts = tp2_group_tab_.bounds + packet.group * kNumRoutedExperts;
+                    rt_moe_build_tiles_seq_kernel<<<1, kNumRoutedExperts, 0, stream_>>>(
+                        starts, d_num_active_, a4_m_tile, 4096, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                        nullptr, starts + kNumRoutedExperts);
+                }
                 if (use_ced_w2_p24b) {
                     const int band_c0 = b * dmr_bcols;
                     if (band_sh_inline && !use_p42d_fused_sh) {
@@ -3019,8 +3105,10 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                     }
                     uint32_t* ctr_ptr = d_moe_work_ctr_ + (ctr_idx++);
                     if (one_w2 && tp2_w2_layer_.in_rows) {
-                        if (!check_cuda(launch_tp2_rows_to_band({d_shared_out_, M, nt0 * 256, cur_nt * 256, nt0 * 256 - b * dmr_bcols,
-                                                                 dmr_bcols, dmr_q_rows, ring_ds, desc_idx, d_local_q_b}, band_sm, stream_),
+                        if (!check_cuda(launch_tp2_rows_to_band({d_shared_out_, packet.rows, nt0 * 256, cur_nt * 256,
+                                                                 nt0 * 256 - packet.band * dmr_bcols, dmr_bcols, packet.plan->q_rows,
+                                                                 ring_ds, desc_idx, d_local_q_b,
+                                                                 grouped ? tp2_group_tab_.old_of + packet.row0 : nullptr}, band_sm, stream_),
                                         "tp2 rows to band", err_out)) {
                             return false;
                         }
@@ -3046,6 +3134,12 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                         const uint8_t* const* const w2_ptrs = one_w2 ? d_tp2_pf_slot_ptrs_ : lw.experts.d_w2_ptrs;
                         const uint8_t* const* const s2_ptrs = one_w2 ? d_tp2_pf_slot_ptrs_ + kNumRoutedExperts : lw.experts.d_s2_ptrs;
                         const uint32_t* const* const s2_offs = one_w2 ? nullptr : lw.experts.d_s2_offs;
+                        const int32_t* const starts = grouped ? tp2_group_tab_.bounds + packet.group * kNumRoutedExperts : d_expert_offs_;
+                        const int32_t* const ends   = grouped ? starts + kNumRoutedExperts : nullptr;
+                        const int32_t* const w2_row = grouped ? tp2_group_tab_.row2 : d_expert_rows_;
+                        const uint8_t* const w2_slot = grouped ? tp2_group_tab_.slot : d_pair_slot_;
+                        const uint8_t* const sh_fp8 = (grouped ? d_act_fp8_ : d_shared_act_fp8_) + static_cast<size_t>(packet.row0) * I_shared;
+                        const uint8_t* const sh_sc  = (grouped ? d_act_scale_ : d_shared_act_sc_) + static_cast<size_t>(packet.row0) * (I_shared / 32);
                         auto launch_p24a = [&](auto discard, auto fused, auto fresh, auto inter_w) {
                             constexpr bool kFused = decltype(fused)::value;
                             auto run = [&](auto tx, auto one_fence, auto... hints) { // a third argument: with L2 hints
@@ -3053,15 +3147,15 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                                                              decltype(fresh)::value, decltype(one_fence)::value, false,
                                                              decltype(inter_w)::value, sizeof...(hints) != 0>
                                     <<<band_sm, 512, 65536, stream_>>>(
-                                    d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,
-                                    d_expert_offs_, d_active_exp_, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
+                                    d_moe_act_fp8_, d_moe_act_sc_, w2_row, w2_slot,
+                                    starts, d_active_exp_, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
                                     w2_ptrs, s2_ptrs, s2_offs,
                                     kFused ? nullptr : sh_ptr, d_moe_out_band_, d_moe_ticket_, d_local_q_b, ctr_ptr,
-                                    H, nt0, cur_nt, dmr_bcols, b * dmr_bcols, !kFused && band_sh_inline, cur_nt,
-                                    ring_ds, desc_idx, dmr_q_rows, 0, 0, 0, nullptr, 0, M, dmr_c4_off, 0,
-                                    kFused ? d_shared_act_fp8_ : nullptr, kFused ? d_shared_act_sc_ : nullptr,
+                                    H, nt0, cur_nt, dmr_bcols, packet.band * dmr_bcols, !kFused && band_sh_inline, cur_nt,
+                                    ring_ds, desc_idx, packet.plan->q_rows, 0, 0, 0, ends, packet.row0, packet.rows, dmr_c4_off, 0,
+                                    kFused ? sh_fp8 : nullptr, kFused ? sh_sc : nullptr,
                                     kFused ? lw.shared_w2.weight : nullptr, kFused ? lw.shared_w2.scale : nullptr,
-                                    kFused ? M : 0, 0, tiled_768 && ds41::p37b::reuse_w2_weights());
+                                    kFused ? packet.rows : 0, 0, tiled_768 && ds41::p37b::reuse_w2_weights());
                             };
                             if constexpr (ds41::prefill_moe::tile_world(decltype(inter_w)::value) == 3) {
                                 if (sp_cyclic4) return run(P24aCyclic3Tx{}, std::false_type{});
@@ -3136,7 +3230,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                         }
                     }
                     ++comm_seq_;
-                    if (!comm_.w2_direct_mr_signal_tx_decoupled(dmr_q_el, stream_, 0u, bslot)) {
+                    if (!comm_.w2_direct_mr_signal_tx_decoupled(packet.plan->q_elems, stream_, 0u, bslot)) {
                         if (err_out) *err_out = "Direct-MR W2 Decoupled signal_tx failed";
                         return false;
                     }
@@ -3145,9 +3239,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                                     "comm_stream wait sb dec w2_ev", err_out)) {
                         return false;
                     }
-                    if (!comm_.w2_direct_mr_wait_reduce_band(
-                            d_local_q_b, reinterpret_cast<uint16_t*>(sp_bf16_dst), nullptr,
-                            dmr_q_el, H, dmr_bcols, b * dmr_bcols, 0, comm_stream_, bslot)) {
+                    if (!dmr_reduce(b, 0ull, static_cast<int>(bslot))) {
                         if (err_out) *err_out = "Direct-MR W2 Decoupled wait_reduce_band failed";
                         return false;
                     }
@@ -3163,18 +3255,14 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                     return false;
                 }
                 ++comm_seq_;
-                if (!comm_.w2_direct_mr_signal_tx(dmr_q_el, comm_stream_, desc_idx)) {
+                if (!comm_.w2_direct_mr_signal_tx(packet.plan->q_elems, comm_stream_, desc_idx)) {
                     if (comm_.poison_ring) comm_.poison_ring();
                     if (err_out) *err_out = "Direct-MR W2 signal_tx failed";
                     return false;
                 }
                 if (use_p24a_early_res) {
                     if (b + 2 < dmr_bands) {
-                        float* d_local_q_ahead = d_moe_out + static_cast<size_t>(b + 2) * dmr_q_el;
-                        if (!comm_.w2_direct_mr_reserve_tx_ahead(
-                                static_cast<uint32_t>(b + 2), dmr_q_el,
-                                direct_mr_plan.pad_zero_start_elem, direct_mr_plan.pad_zero_count,
-                                d_local_q_ahead, comm_stream_, direct_mr_plan.pad_rank_mask, 2ull) ||
+                        if (!dmr_reserve(b + 2, static_cast<uint32_t>(b + 2), comm_stream_, /*ahead=*/true) ||
                             !check_cuda(cudaEventRecord(sp_w2_tx_ev_[b + 2], comm_stream_), "sp_w2_tx_ev ahead", err_out)) {
                             if (comm_.poison_ring) comm_.poison_ring();
                             if (err_out && err_out->empty()) *err_out = "Direct-MR W2 reserve_tx_ahead failed";
@@ -3182,11 +3270,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                         }
                     }
                 } else if (b + 1 < dmr_bands) {
-                    float* d_local_q_next = d_moe_out + static_cast<size_t>(b + 1) * dmr_q_el;
-                    if (!comm_.w2_direct_mr_reserve_tx(
-                            static_cast<uint32_t>(b + 1), dmr_q_el,
-                            direct_mr_plan.pad_zero_start_elem, direct_mr_plan.pad_zero_count,
-                            d_local_q_next, comm_stream_, direct_mr_plan.pad_rank_mask) ||
+                    if (!dmr_reserve(b + 1, static_cast<uint32_t>(b + 1), comm_stream_, /*ahead=*/false) ||
                         !check_cuda(cudaEventRecord(sp_w2_tx_ev_[b + 1], comm_stream_), "sp_w2_tx_ev record", err_out)) {
                         if (comm_.poison_ring) comm_.poison_ring();
                         if (err_out && err_out->empty()) *err_out = "Direct-MR W2 reserve_tx failed";
@@ -3194,18 +3278,13 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                     }
                 }
                 if (!dmr_lag1) {
-                    if (!comm_.w2_direct_mr_wait_reduce(
-                            d_local_q_b, reinterpret_cast<uint16_t*>(sp_bf16_dst), nullptr,
-                            dmr_q_el, H, dmr_bcols, b * dmr_bcols, 0, comm_stream_, 0ull)) {
+                    if (!dmr_reduce(b, 0ull, -1)) {
                         if (comm_.poison_ring) comm_.poison_ring();
                         if (err_out) *err_out = "Direct-MR W2 wait_reduce failed";
                         return false;
                     }
                 } else if (b > 0) {
-                    float* d_local_q_prev = d_moe_out + static_cast<size_t>(b - 1) * dmr_q_el;
-                    if (!comm_.w2_direct_mr_wait_reduce(
-                            d_local_q_prev, reinterpret_cast<uint16_t*>(sp_bf16_dst), nullptr,
-                            dmr_q_el, H, dmr_bcols, (b - 1) * dmr_bcols, 0, comm_stream_, 1ull)) {
+                    if (!dmr_reduce(b - 1, 1ull, -1)) {
                         if (comm_.poison_ring) comm_.poison_ring();
                         if (err_out) *err_out = "Direct-MR W2 wait_reduce(lag1) failed";
                         return false;
@@ -3214,11 +3293,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             }
             }
             if (dmr_lag1 && !sb_use_decoupled_tx) {
-                const int last_b = dmr_bands - 1;
-                float* d_local_q_last = d_moe_out + static_cast<size_t>(last_b) * dmr_q_el;
-                if (!comm_.w2_direct_mr_wait_reduce(
-                        d_local_q_last, reinterpret_cast<uint16_t*>(sp_bf16_dst), nullptr,
-                        dmr_q_el, H, dmr_bcols, last_b * dmr_bcols, 0, comm_stream_, 0ull)) {
+                if (!dmr_reduce(dmr_bands - 1, 0ull, -1)) {
                     if (comm_.poison_ring) comm_.poison_ring();
                     if (err_out) *err_out = "Direct-MR W2 wait_reduce(drain) failed";
                     return false;
@@ -3228,10 +3303,12 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 if (comm_.poison_ring) comm_.poison_ring();
                 return false;
             }
+            if (one_w2) tp2_trace('e', layer_id, 0, 0, dmr_bands, true); // e..c: from the last band of W2 to the last reduce
             if (!check_cuda(cudaEventRecord(sp_comm_done_ev_, comm_stream_), "sp_comm_done_ev dmr record", err_out) ||
                 !check_cuda(cudaStreamWaitEvent(stream_, sp_comm_done_ev_, 0), "stream wait sp_comm_done_ev dmr", err_out)) {
                 return false;
             }
+            if (one_w2) tp2_trace('c', layer_id, 0, 0, dmr_bands, true);
             if (op_prof_) prof_end(op_prof_->moe_routed_w2_ms);
             if (!check_cuda(cudaGetLastError(), "run_moe_sublayer_p16b_direct_mr_done", err_out)) {
                 return false;

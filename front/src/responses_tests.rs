@@ -86,6 +86,19 @@ impl EngineBackend for Backend {
     fn vision_enabled(&self) -> bool {
         true
     }
+    fn budget_enabled(&self) -> bool {
+        true
+    }
+    /// The script says what comes, whatever would be allowed.
+    fn submit_request_with_grammar<'a>(
+        &'a self,
+        params: &ffi::Ds41ReqParams,
+        prompt: Vec<i32>,
+        _: Vec<vision::PreparedImage>,
+        _: Option<Constraint>,
+    ) -> Result<StepRecv<'a>, i32> {
+        self.submit_request(params, prompt)
+    }
     fn submit_request<'a>(&'a self, _: &ffi::Ds41ReqParams, prompt: Vec<i32>) -> Result<StepRecv<'a>, i32> {
         self.held.lock().unwrap().push(held());
         let batches = self.runs.lock().unwrap().remove(0);
@@ -991,4 +1004,56 @@ fn a_waiting_request_holds_its_tools_once() {
             assert!(body.len() > 8 * MIB && parse_json(body).is_ok());
         }
     }
+}
+
+#[test]
+fn a_waiting_request_counts_its_input_for_the_store() {
+    let parts = vec![r#"{"type":"input_text","text":"ab"}"#; 1000].join(",");
+    let held = |store: bool| {
+        crate::waitlist::set_client(Default::default());
+        let b = Backend::new(&[("a", 1)]);
+        post(&b, &new_store(), &format!(r#"{{"store":{store},"input":[{{"role":"user","content":[{parts}]}}]}}"#));
+        crate::waitlist::client().bytes
+    };
+    // Two fields and their names for each part.
+    assert!(held(true) > held(false) + 1000 * 2 * size_of::<(String, JsonVal)>());
+}
+
+/// Half a character, an ignored end token, `</think>`: where the budget ended the thinking, the half is not shown.
+#[test]
+fn half_a_character_before_the_end_by_a_budget() {
+    let half = &tokenizer().encode_literal_bpe("🚀")[..2];
+    // The second </think> ends nothing: the half before it is a part of the answer.
+    let ids = [half, &[crate::EOS_TOKEN_ID], &encode("</think>ok"), half, &encode("</think>")].concat();
+    for (budget, want) in [("null", "\u{FFFD}"), ("4", "\u{FFFD}"), ("3", ""), ("2", "")] {
+        let b = Backend::new(&[("", 1)]);
+        let mut runs = b.runs.lock().unwrap();
+        let steps: Vec<_> = ids.iter().map(|&token_id| ffi::Ds41StepToken { token_id, ..Default::default() }).collect();
+        runs[0].insert(0, Ok(StepBatch::from_slice(&steps)));
+        drop(runs);
+        let ev = events(&b, &new_store(), &format!(r#"{{"input":"x","stream":true,"thinking_token_budget":{budget}}}"#));
+        assert_eq!(joined(&ev, "response.reasoning_text.delta"), want, "{budget}");
+        assert!(joined(&ev, "response.output_text.delta").starts_with("ok\u{FFFD}"), "{budget}");
+    }
+}
+
+#[test]
+fn json_in_the_arguments_of_a_large_request_is_counted() {
+    let call = format!(r#"{{"type":"function_call","call_id":"c","name":"f","arguments":"{{\"a\":[{}0]}}"}},{{"type":"function_call_output","call_id":"c","output":"x"}}"#, "0,".repeat(300_000));
+    let body = format!(r#"{{"input":[{call},{}]}}"#, call.replace(r#""c""#, r#""d""#));
+    let _alone = crate::limits::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for large in [false, true] {
+        assert!(!large || crate::limits::reserve_large(33 << 20).is_ok());
+        let answer = http(&Backend::new(&[("a", 1)]), &new_store(), "POST", ROUTE, &body);
+        crate::limits::release_large();
+        assert_eq!(large, answer.contains(" 400 ") && answer.contains("more than 500000 values"), "{}", &answer[..answer.len().min(300)]);
+    }
+    // But not those of the conversation behind it: this request brings as many as it may.
+    let (b, st) = (Backend::new(&[("a", 1), ("b", 1)]), new_store());
+    let first = post(&b, &st, r#"{"input":[{"type":"function_call","call_id":"c","name":"f","arguments":"{\"a\":1}"},{"type":"function_call_output","call_id":"c","output":"x"}]}"#);
+    let zeros = "0,".repeat(crate::limits::MAX_VALUES - 5);
+    assert!(crate::limits::reserve_large(33 << 20).is_ok());
+    let answer = http(&b, &st, "POST", ROUTE, &format!(r#"{{"previous_response_id":"{}","input":"b","client_metadata":[{zeros}0]}}"#, text(&first, "id")));
+    crate::limits::release_large();
+    assert!(answer.contains(" 200 "), "{:.300}", answer);
 }

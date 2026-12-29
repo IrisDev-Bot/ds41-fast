@@ -10,7 +10,7 @@
 
 use crate::{ffi, StepBatch, StepResult};
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -182,9 +182,32 @@ pub struct Reserve {
     held: AtomicU32,
     last_release_us: AtomicU64,
     streaming: AtomicBool,
+    /// Batches in the queue between the driver and the handler.
+    unread: AtomicUsize,
 }
 
 impl Reserve {
+    #[cfg(test)]
+    pub fn of_stream() -> Arc<Self> {
+        Arc::new(Self { streaming: AtomicBool::new(true), ..Default::default() })
+    }
+
+    pub fn sent(&self) {
+        self.unread.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Batches that the handler of a stream has not taken yet. 0 for a request without a stream.
+    pub fn unread_of_stream(&self) -> usize {
+        if self.streaming.load(Ordering::Acquire) { self.unread.load(Ordering::Relaxed) } else { 0 }
+    }
+
+    fn taken<E>(&self, next: Result<StepResult, E>) -> Result<StepResult, E> {
+        if matches!(next, Ok(Ok(_))) {
+            self.unread.fetch_sub(1, Ordering::Relaxed);
+        }
+        next
+    }
+
     /// When the client would miss its next token if nothing more were committed.
     fn deadline_us(&self, hub: &Hub, last_commit_us: u64) -> u64 {
         if !self.streaming.load(Ordering::Acquire) {
@@ -307,7 +330,7 @@ impl Pacer {
     /// held token.
     pub fn recv_timeout(&mut self, rx: &Receiver<StepResult>, timeout: Duration) -> Result<StepResult, RecvTimeoutError> {
         if !self.hub.enabled || !self.reserve.streaming.load(Ordering::Acquire) {
-            return rx.recv_timeout(timeout).or_else(|e| match e {
+            return self.reserve.taken(rx.recv_timeout(timeout)).or_else(|e| match e {
                 RecvTimeoutError::Timeout => Err(e),
                 RecvTimeoutError::Disconnected => Ok(Err(-6)),
             });
@@ -319,7 +342,7 @@ impl Pacer {
                     return Ok(Err(rc));
                 }
                 let left = until.saturating_duration_since(Instant::now());
-                match rx.recv_timeout(left) {
+                match self.reserve.taken(rx.recv_timeout(left)) {
                     Ok(Ok(batch)) if !self.hub.active() => {
                         self.released(batch.len());
                         return Ok(Ok(batch));
@@ -334,7 +357,7 @@ impl Pacer {
                 }
             }
             while self.end.is_none() {
-                match rx.try_recv() {
+                match self.reserve.taken(rx.try_recv()) {
                     Ok(Ok(batch)) => self.fifo.extend(batch.iter().copied()),
                     Ok(Err(rc)) => self.end = Some(rc),
                     Err(TryRecvError::Empty) => break,
@@ -368,7 +391,7 @@ impl Pacer {
             if left.is_zero() {
                 return Err(RecvTimeoutError::Timeout);
             }
-            match rx.recv_timeout(left.min(Duration::from_micros(due - now))) {
+            match self.reserve.taken(rx.recv_timeout(left.min(Duration::from_micros(due - now)))) {
                 Ok(Ok(batch)) => self.fifo.extend(batch.iter().copied()),
                 Ok(Err(rc)) => self.end = Some(rc),
                 Err(RecvTimeoutError::Timeout) => {}
@@ -381,7 +404,6 @@ impl Pacer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc::{sync_channel, SyncSender};
 
     fn tok(id: i32, fin: u8, reason: u8) -> ffi::Ds41StepToken {
         ffi::Ds41StepToken { request_id: 1, token_id: id, is_finished: fin, finish_reason: reason, ..Default::default() }
@@ -390,7 +412,7 @@ mod tests {
     struct Rig {
         hub: Arc<Hub>,
         ledger: Ledger,
-        tx: Option<SyncSender<StepResult>>,
+        tx: Option<crate::StepSender>,
         rx: Receiver<StepResult>,
         pacer: Pacer,
     }
@@ -403,7 +425,7 @@ mod tests {
         if long_waiting {
             ledger.admitted(2, Arc::new(Reserve::default()), 50_000);
         }
-        let (tx, rx) = sync_channel(64);
+        let (tx, rx) = crate::StepSender::new(Arc::clone(&reserve), 64);
         let pacer = Pacer::new(Arc::clone(&hub), reserve);
         pacer.set_streaming();
         Rig { hub, ledger, tx: Some(tx), rx, pacer }
@@ -412,7 +434,7 @@ mod tests {
     impl Rig {
         fn send(&mut self, toks: &[ffi::Ds41StepToken]) {
             self.ledger.committed(1, toks.len());
-            self.tx.as_ref().unwrap().send(Ok(StepBatch::from_slice(toks))).unwrap();
+            self.tx.as_ref().unwrap().send_last(StepBatch::from_slice(toks));
         }
         fn next(&mut self) -> Vec<i32> {
             let b = self.pacer.recv_timeout(&self.rx, Duration::from_secs(5)).unwrap().unwrap();
@@ -531,7 +553,7 @@ mod tests {
             r.send(&[tok(0, 0, 0), tok(1, 0, 0), tok(2, 0, 0)]);
             assert_eq!(r.next(), [0]);
             if let Some(rc) = err {
-                r.tx.as_ref().unwrap().send(Err(rc)).unwrap();
+                r.tx.as_ref().unwrap().fail(rc);
             }
             r.tx = None;
             assert_eq!(r.next(), [1, 2]);
@@ -553,7 +575,7 @@ mod tests {
             assert_eq!(r.next(), [7]);
             assert_eq!(r.pacer.reserve.held.load(Ordering::Acquire), 0);
             // The early first token of the long prompt itself stops the pacing.
-            let (tx2, _rx2) = sync_channel(4);
+            let (tx2, _rx2) = crate::StepSender::new(Arc::default(), 4);
             active.insert(2, tx2);
             crate::send_early(&active, &mut r.ledger, &[ffi::Ds41StepToken { request_id: 2, ..tok(8, 0, 0) }], &mut failed);
             assert!(failed.is_empty() && !r.hub.active());

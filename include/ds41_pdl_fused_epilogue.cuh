@@ -1585,9 +1585,9 @@ __global__ __launch_bounds__(256, 2) void ds41_ring_wait_reduce4_f32_fused_mhc_1
                 if constexpr (W >= 3) s_r[ds41::comm::ring_peer_rank(self_rank, 1, W)] = reinterpret_cast<const float*>(rx1_p);
                 if constexpr (W == 4) s_r[ds41::comm::ring_peer_rank(self_rank, 2)] = reinterpret_cast<const float*>(rx2_p);
             }
+            if (tid == 0 && ds && !ok) ds->fault_cached = 1u; // behind the __syncwarp above: every lane has read it
         }
         if (tid == 0) {
-            if (ds) ds->fault_cached = ok ? 0u : 1u;
             s_ok = ok ? 1 : 0;
             ds41::comm::ds41_ring_cta_flag_store(&s_wait_done, 1u);
         }

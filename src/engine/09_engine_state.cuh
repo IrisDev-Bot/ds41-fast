@@ -129,6 +129,7 @@ struct ds41_engine_t {
     bool first_token_first = true;                         // DS41_FIRST_TOKEN_FIRST (rank 0, host order only)
     std::chrono::steady_clock::time_point maint_deferred_since{}; // first step that skipped a due tick (zero: none)
     std::chrono::steady_clock::time_point idle_upkeep_due{};      // next KV work of idle ticks that also load experts
+    std::optional<uint64_t> work_ended_ns;                        // end of the last step or scoring: the pause begins there
     bool batch_prefix_sample = false;                      // DS41_SYNC_BATCH_PREFIX_SAMPLE, read once at startup
     ds41::TargetLogitRecycler recycler{4096};
 
@@ -142,6 +143,7 @@ struct ds41_engine_t {
     ds41::PrefillOrder prefill_order = ds41::PrefillOrder::from_env(); // DS41_PREFILL_SRTF (default 1), agreed at startup
     bool engram_queue_lookahead = false; // DS41_ENGRAM_QUEUE_LOOKAHEAD: rank 0 decides, the header tells the workers
     int c64_k0_min_slots = ds41::GlobalScoredPrefixBudget::c64_k0_min_slots();
+    ds41::conc_unify::DraftPolicy draft_policy{};
     bool c64_copy_only = ds41::conc_unify::parse_c64_copy_only_env(std::getenv("DS41_C64_COPY_ONLY")); // default 1, agreed at startup
     int spec_k = 0;            // Controlled by DS41_SPEC_K=0|3|5|6|8 (default 0 => target-only)
     bool draft_dyn_enabled = true; // DS41_DRAFT_DYN (default 1 when spec_k>=5 && has_dspark())
@@ -219,11 +221,21 @@ struct ds41_engine_t {
     ds41_tokenizer_t        tokenizer{};     // set by the server
     ds41::spec_trace::Tracer spec_trace; // DS41_SPEC_TRACE, rank 0, test only
     bool redraw_test = false;            // DS41_REDRAW_TEST, rank 0, test only
+    bool pass_lists  = false;            // DS41_FILTER_PASS_LIST, rank 0: it asks for the lists of a row, the others follow
     void log_c1_spec_stats(const char* tag) const noexcept {
         if (!c1_adapt_cfg.spec_stats || cfg.rank != 0) return;
         c1_spec_stats.log_summary(tag);
     }
     ds41::cold_shield::Stats cold_shield_stats{};           // DS41_TP2_COLD_SHIELD
+    void log_small_switches(bool at_end) const {
+        if (!use_tp4_runtime) return;
+        auto all = tp4_runtime.small_switches();
+        all.push_back({"prefix_scan_skip", prefix_scan_skip && cfg.rank == 0 ? 1u : 0u, true, prefix_scan_skips});
+        // Each node's own setting, never agreed on: look at the line of every node.
+        all.push_back({"kv_solo_prep", ds41::multislot_sync::solo_prep(kv_solo_prep, static_cast<int>(cfg.world_size),
+                       tp4_runtime.kv_batch_snapshot_enabled(), 1u, true) ? 1u : 0u, true, kv_solo_preps});
+        std::fputs(ds41::small_switches_line(cfg.rank, all, at_end).c_str(), stderr);
+    }
     void log_cold_shield_stats() const noexcept {
         const auto& s = cold_shield_stats;
         if (s.passes == 0u) return;
@@ -252,6 +264,9 @@ struct ds41_engine_t {
     uint64_t proposal_step_id = 0u;
     bool proposal_calibrate_enabled = false; // DS41_PROPOSAL_CALIBRATE (default 0 / OFF unless =1)
     bool spec_fork_enabled = true;           // DS41_SPEC_FORK (default 1, selective 1-row fork-verify for B==1)
+    bool kv_solo_prep = ds41::multislot_sync::env_kv_solo_prep();
+    uint64_t kv_solo_preps = 0;      // snapshots made that way
+    uint64_t prefix_scan_skips = 0;  // searches left out by DS41_PREFIX_SCAN_SKIP
     ds41::spec_fork::SelectiveForkConfig spec_fork_cfg{}; // DS41_SPEC_FORK_P1_MAX / P2_MIN
     ds41::ot_fork::SparseOtForkConfig sparse_ot_fork_cfg{}; // DS41_BV_SPARSE_OT_FORK=1, DS41_BV_FORK_MAX_F=1/2
     ds41::c1_dink::C1DinkelbachController c1_dink_ctrl{}; // DS41_C1_DINKELBACH causal C1 Dynamic-K + Joint Fork
@@ -327,6 +342,8 @@ struct ds41_engine_t {
     // DS41_PREFIX_MICRO_CONT (default 1): checkpoint continuations of <= 1024 rows.
     // ds41_engine_create clears it if this configuration cannot run them exactly.
     bool prefix_micro_cont_enabled = ds41::prefix_resume::micro_cont_enabled_from_env();
+    // DS41_PREFIX_SCAN_SKIP (default 0, rank 0): see prefix_resume::skip_parked_scan.
+    bool prefix_scan_skip = ds41::prefix_resume::scan_skip_from_env();
     // DS41_PREFIX_PASS_COST (default 1, rank 0): no reuse that takes longer than a cold prefill
     // (include/ds41_reuse_cost.hpp).
     bool prefix_pass_cost_enabled = ds41::reuse_cost::enabled_from_env();
@@ -354,6 +371,7 @@ struct ds41_engine_t {
     bool     nvme_kv_tp2_decode_paused = false;
     uint64_t nvme_offload_step_seq = 0ULL;
     uint64_t tp2_subpass_rr_cursor[2] = {}; // stock and GLP steered requests take turns, each kind with its own
+    ds41::decode_turns::Turns decode_turns[2] = {}; // DS41_DECODE_TURNS, one rank only: also one for each kind
     // DS41_KV_VMM (default off): elastic CUDA VMM KV pool grow/shrink timing & terminal fault latch.
     bool startup_complete = false;
     bool kv_vmm_enabled = false;
@@ -428,6 +446,7 @@ struct ds41_engine_t {
         std::vector<ds41::grammar::MaskedRow> test_rows; // DS41_REDRAW_TEST: rows of the pass
         std::vector<const ds41::runtime::TokenSampleOutput*> test_want; // and what it drew, nullptr where another way verifies
         uint64_t test_equal = 0u, test_apart = 0u; // rows equal to those of the pass, and rows for which the pass draws no token (every request in exact block verify)
+        uint64_t test_lists = 0u, test_pass[std::size(ds41::grammar::kRedrawTestFilters)]{}; // rows with lists of the pass, and those that they settle
         uint64_t test_filtered = 0u, test_short[std::size(ds41::grammar::kRedrawTestFilters)]{}; // rows at T > 0, and those of them that the short list settles, for each filter of the test
 
         void reserve_for(const ds41_engine_t& engine) {
@@ -480,8 +499,9 @@ struct ds41_engine_t {
     bool                            vision_pack_sharded = false;
     bool                            has_all_bias_vl = false;
     bool                            vision_offload_lazy = false;
+    uint64_t                        vision_row_limit_bytes = ds41::vision::kVisionMinRowLimitBytes;
     uint64_t                        vision_refused_need_mib = 0u; // MemAvailable that the last refused image needed
-    int32_t                         vision_refused_keep_slot = -1; // the parked prefix without which that request never fits
+    ds41::vision_job::WaitingPrefixes vision_waiting_prefixes; // rank 0: room for an image is made without them
     uint32_t                        vision_idle_unload_sec = ds41::vision_offload::kDefaultIdleUnloadSec;
     std::chrono::steady_clock::time_point vision_last_used_tp{};
     bool                            vision_has_last_used = false;

@@ -440,6 +440,7 @@ inline constexpr uint32_t kRingStatusInvalidBounds   = 2u;
 inline constexpr uint32_t kRingStatusTransportFailed = 3u;
 inline constexpr uint32_t kRingStatusShutdown        = 4u;
 inline constexpr uint32_t kRingStatusTimeout         = 5u;
+inline constexpr uint32_t kRingStatusBadRow          = 8u; // written by the GPU: expert numbers no router can have sent
 
 // For logs. Some GPU kernels (the timeout of a few waits, the CDFP16 bounds and header checks) still OR their code into
 // the fault word, so two codes can mix: 2|5, 3|5 and 3|4 give 7, and 2|4 gives 6. A mix can also look like a single
@@ -456,7 +457,9 @@ inline constexpr const char* ring_status_name(uint32_t code) noexcept {
             return "mixed: shutdown and invalid bounds";
         case kRingStatusTimeout | kRingStatusTransportFailed:
             return "mixed: timeout and transport failed, or another pair";
-        default:                         return "unknown";
+        case kRingStatusBadRow:          return "damaged expert numbers in a received row";
+        default:                         return code > kRingStatusBadRow && code < 2u * kRingStatusBadRow
+                                             ? "mixed: damaged expert numbers and another fault" : "unknown";
     }
 }
 
@@ -487,6 +490,8 @@ enum ClusterCapFlags : uint32_t {
     kClusterCapRdmaCtrl         = 1u << 14,
     kClusterCapLptWormhole2W    = 1u << 15,
     kClusterCapVisionRoceBcast  = 1u << 16,
+    kClusterCapGraphFoldShort    = 1u << 17,
+    kClusterCapTp2WaveReset = 1u << 19,
 };
 
 inline constexpr uint32_t kClusterCapValidMask =
@@ -506,6 +511,8 @@ inline constexpr uint32_t kClusterCapValidMask =
     kClusterCapW2DirectMrCdfp16 |
     kClusterCapRdmaCtrl |
     kClusterCapLptWormhole2W |
+    kClusterCapGraphFoldShort |
+    kClusterCapTp2WaveReset |
     kClusterCapVisionRoceBcast;
 
 struct ClusterCollectiveCaps {
@@ -4469,6 +4476,40 @@ static __global__ void ds41_ring_reduce_rs_f32_to_bf16_kernel(
     }
 }
 
+// Where the direct reduce stores row `row` of a strided output. The first type is the default and keeps the machine code of
+// its kernels: it is empty and comes last.
+struct RingRowsInOrder {
+    __device__ __forceinline__ static int cols(int band_cols) { return band_cols; }
+    template <class T>
+    __device__ __forceinline__ T* at(T* out, uint64_t row, uint64_t stride) const { return out + row * stride; }
+};
+// DS41_PREFILL_W2_GROUP. Its bands have one width: a division by a constant pays for the table.
+struct RingRowsFromTable {
+    static constexpr int kBandCols = 512;
+    const int32_t* to;
+    __device__ __forceinline__ static int cols(int) { return kBandCols; }
+    template <class T>
+    __device__ __forceinline__ T* at(T* out, uint64_t row, uint64_t stride) const {
+        return out + static_cast<uint64_t>(__ldg(to + row)) * stride;
+    }
+};
+// The same on four ranks. There the rows of a rank belong to four parts, each with an output of its own.
+struct RingRowsToParts {
+    static constexpr int kBandCols = 512;
+    const int32_t* to;
+    __nv_bfloat16* out[4];
+    int            first[4]; // row of the rank that a part begins with
+    __device__ __forceinline__ static int cols(int) { return kBandCols; }
+    template <class T>
+    __device__ __forceinline__ T* at(T*, uint64_t i, uint64_t stride) const {
+        const int row = __ldg(to + i);
+        const bool b = row >= first[1], c = row >= first[2], d = row >= first[3];
+        __nv_bfloat16* const base = d ? out[3] : c ? out[2] : b ? out[1] : out[0];
+        const int            from = d ? first[3] : c ? first[2] : b ? first[1] : 0;
+        return reinterpret_cast<T*>(base) + static_cast<uint64_t>(row - from) * stride;
+    }
+};
+
 // Direct-MR Prefill RS Reduce + Stitch-Free RNE BF16 Pack kernel!
 //   - Reads own quarter directly from compact `d_local_q_f32[0..q_elems)` (1/4 size!)
 //     and 3 remote quarters from `ds->rx_buf[sidx][0..2]` via `__ldcv`.
@@ -4476,7 +4517,7 @@ static __global__ void ds41_ring_reduce_rs_f32_to_bf16_kernel(
 //   - Supports BOTH contiguous output (`dst_row_stride == 0`) AND direct stitch-free
 //     strided output (`dst_row_stride > 0`, with optional Split-AB `d_out_bf16_b` at
 //     `row >= split_ma_sp`), completely eliminating `rt_sp_stitch_nbands_bf16_kernel`!
-template <int W = 4>
+template <int W = 4, class Rows = RingRowsInOrder>
 __device__ __forceinline__ void ds41_ring_reduce_rs_f32_to_bf16_direct_body(
     const float* __restrict__ r0,
     const float* __restrict__ r1,
@@ -4488,7 +4529,8 @@ __device__ __forceinline__ void ds41_ring_reduce_rs_f32_to_bf16_direct_body(
     int dst_row_stride,
     int band_cols,
     int band_col_base,
-    int split_ma_sp
+    int split_ma_sp,
+    Rows to_row
 ) {
     const uint64_t tid    = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
@@ -4527,7 +4569,7 @@ __device__ __forceinline__ void ds41_ring_reduce_rs_f32_to_bf16_direct_body(
                 d2[i] = pack;
             }
         } else {
-            const uint64_t band_v4 = static_cast<uint64_t>(band_cols >> 2);
+            const uint64_t band_v4 = static_cast<uint64_t>(Rows::cols(band_cols) >> 2);
             const uint64_t row_v4  = static_cast<uint64_t>(dst_row_stride >> 2);
             const uint64_t base_v4 = static_cast<uint64_t>(band_col_base >> 2);
             uint2* __restrict__ d2_a = reinterpret_cast<uint2*>(d_out_bf16);
@@ -4552,7 +4594,7 @@ __device__ __forceinline__ void ds41_ring_reduce_rs_f32_to_bf16_direct_body(
                     const uint64_t rb = row - static_cast<uint64_t>(split_ma_sp);
                     d2_b[rb * row_v4 + base_v4 + col] = pack;
                 } else {
-                    d2_a[row * row_v4 + base_v4 + col] = pack;
+                    to_row.at(d2_a, row, row_v4)[base_v4 + col] = pack;
                 }
             }
         }
@@ -4573,14 +4615,14 @@ __device__ __forceinline__ void ds41_ring_reduce_rs_f32_to_bf16_direct_body(
                     const uint64_t rb = row - static_cast<uint64_t>(split_ma_sp);
                     d_out_bf16_b[rb * static_cast<uint64_t>(dst_row_stride) + static_cast<uint64_t>(band_col_base) + col] = bv;
                 } else {
-                    d_out_bf16[row * static_cast<uint64_t>(dst_row_stride) + static_cast<uint64_t>(band_col_base) + col] = bv;
+                    to_row.at(d_out_bf16, row, static_cast<uint64_t>(dst_row_stride))[static_cast<uint64_t>(band_col_base) + col] = bv;
                 }
             }
         }
     }
 }
 
-template <int W = 4>
+template <int W = 4, class Rows = RingRowsInOrder>
 static __global__ void ds41_ring_reduce_rs_f32_to_bf16_direct_kernel(
     GpuDirectRingControl* __restrict__ ctrl,
     const float* __restrict__ d_local_q_f32,
@@ -4592,7 +4634,8 @@ static __global__ void ds41_ring_reduce_rs_f32_to_bf16_direct_kernel(
     int band_col_base,
     int split_ma_sp,
     uint64_t seq_lag = 0ull,
-    const GpuRingDevState* __restrict__ ds = nullptr
+    const GpuRingDevState* __restrict__ ds = nullptr,
+    Rows to_row = Rows{}
 ) {
     int self_rank = 0;
     const float* r[4];
@@ -4626,13 +4669,13 @@ static __global__ void ds41_ring_reduce_rs_f32_to_bf16_direct_kernel(
 
     ds41_ring_reduce_rs_f32_to_bf16_direct_body<W>(
         r[0], r[1], r[2], r[3],
-        d_out_bf16, d_out_bf16_b, q_elems, dst_row_stride, band_cols, band_col_base, split_ma_sp);
+        d_out_bf16, d_out_bf16_b, q_elems, dst_row_stride, band_cols, band_col_base, split_ma_sp, to_row);
 }
 
 // FlashOverlap Decoupled W2 TX per-band reduce kernel: isolated from the legacy
 // coupled kernel above (zero OFF-path branch/parameter impact) while sharing the
 // exact same 0-ULP canonical reduction body!
-template <int W = 4>
+template <int W = 4, class Rows = RingRowsInOrder>
 static __global__ void ds41_ring_reduce_rs_f32_to_bf16_direct_band_kernel(
     const float* __restrict__ d_local_q_f32,
     __nv_bfloat16* __restrict__ d_out_bf16,
@@ -4643,7 +4686,8 @@ static __global__ void ds41_ring_reduce_rs_f32_to_bf16_direct_band_kernel(
     int band_col_base,
     int split_ma_sp,
     const GpuRingDevState* __restrict__ ds,
-    uint32_t band_slot
+    uint32_t band_slot,
+    Rows to_row = Rows{}
 ) {
     if (!ds || band_slot >= kGpuDirectRingDecoupledBandSlots) return;
     if (ds->w2_decoupled_rx_ok[band_slot] == 0u) return;
@@ -4659,7 +4703,7 @@ static __global__ void ds41_ring_reduce_rs_f32_to_bf16_direct_band_kernel(
     if constexpr (W == 4) r[ring_peer_rank(self_rank, 2)] = reinterpret_cast<const float*>(ds->rx_buf[sidx][2]);
     ds41_ring_reduce_rs_f32_to_bf16_direct_body<W>(
         r[0], r[1], r[2], r[3],
-        d_out_bf16, d_out_bf16_b, q_elems, dst_row_stride, band_cols, band_col_base, split_ma_sp);
+        d_out_bf16, d_out_bf16_b, q_elems, dst_row_stride, band_cols, band_col_base, split_ma_sp, to_row);
 }
 
 // Vectorized 128-bit `float4` `__ldcv` 4-way canonical FP32 AllReduce body (rank-ordered inputs):
@@ -4950,9 +4994,9 @@ static __global__ void ds41_ring_wait_and_reduce4_f32_1cta_kernel(
                 if constexpr (W >= 3) s_r[ring_peer_rank(self_rank, 1, W)] = reinterpret_cast<const float*>(rx1_p);
                 if constexpr (W == 4) s_r[ring_peer_rank(self_rank, 2)] = reinterpret_cast<const float*>(rx2_p);
             }
+            if (threadIdx.x == 0 && ds && !ok) ds->fault_cached = 1u; // behind the __syncwarp above: every lane has read it
         }
         if (threadIdx.x == 0) {
-            if (ds) ds->fault_cached = ok ? 0u : 1u;
             s_ok = ok ? 1 : 0;
             if (multi_warp_pf) ds41_ring_cta_flag_store(&s_wait_done, 1u);
         }
@@ -5632,9 +5676,9 @@ static __global__ void ds41_ring_wait_and_unpack_allgather_bf16_1cta_kernel(
                 if constexpr (W >= 3) s_r[ring_peer_rank(self_rank, 1, W)] = reinterpret_cast<const unsigned short*>(rx1_p);
                 if constexpr (W == 4) s_r[ring_peer_rank(self_rank, 2)] = reinterpret_cast<const unsigned short*>(rx2_p);
             }
+            if (threadIdx.x == 0 && ds && !ok) ds->fault_cached = 1u; // behind the __syncwarp above: every lane has read it
         }
         if (threadIdx.x == 0) {
-            if (ds) ds->fault_cached = ok ? 0u : 1u;
             s_ok = ok ? 1 : 0;
             if (multi_warp_pf) ds41_ring_cta_flag_store(&s_wait_done, 1u);
         }
@@ -6233,9 +6277,9 @@ static __global__ void ds41_ring_wait_and_unpack_allgather_bytes_1cta_kernel(
                     if constexpr (W == 4) s_src[ring_peer_rank(self_rank, 2)] = reinterpret_cast<const unsigned char*>(rx2_p);
                 }
             }
+            if (threadIdx.x == 0 && ds && !ok) ds->fault_cached = 1u; // behind the __syncwarp above: every lane has read it
         }
         if (threadIdx.x == 0) {
-            if (ds) ds->fault_cached = ok ? 0u : 1u;
             s_ok = ok ? 1 : 0;
             if (multi_warp_pf) ds41_ring_cta_flag_store(&s_wait_done, 1u);
         }

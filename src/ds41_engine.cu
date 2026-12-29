@@ -109,6 +109,7 @@ static_assert(ds41::pre_think_ckpt::kCkptId == ds41::ParkedSlotPrefixManager::kC
 #include "ds41_prefill_pair_run.hpp"
 #include "ds41_prefill_slice.hpp"
 #include "ds41_decode_share.hpp"
+#include "ds41_decode_turns.hpp"
 #include "ds41_tp4_runtime.hpp"
 #include "ds41_scratch_arena.hpp"
 #include "ds41_vmm_loader.hpp"

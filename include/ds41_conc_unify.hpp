@@ -294,6 +294,19 @@ inline constexpr int resolve_conc_b18_row_cap(int active_slots, bool conc_unify,
     return (b18_rows > kUnifyMidConcRowCap) ? kUnifyMidConcRowCap : b18_rows;
 }
 
+// DS41_MID_CONC_DRAFT=1: 17 to 31 requests draft as deep as 16 and 32 do. Rank 0 plans for all.
+struct DraftPolicy {
+    bool mid_conc = parse_strict_opt_in(std::getenv("DS41_MID_CONC_DRAFT"));
+
+    // At most 31 x 3 draft rows. The profiled planner still chooses the verify rows.
+    int predraft_b18_rows(int slots, bool unify, int rows, int world_size,
+                          bool profiled_wide, int blk, int row_limit) const noexcept {
+        const int capped = resolve_conc_b18_row_cap(slots, unify, rows);
+        return mid_conc && world_size == 4 && profiled_wide && blk == kUnifyC16ShortBlk &&
+               row_limit >= kCertInt8ExtMaxM ? rows : capped;
+    }
+};
+
 // Draft depth from recent acceptance (`DS41_DSPARK_C8_ADAPT_BLK`, `DS41_DSPARK_C2_ADAPT_K7`, see
 // ds41_dspark_adapt_blk.hpp). They act only on steps planned by DS41_PROFILED_BUDGET.
 //   - Explicit "1" ALWAYS turns a switch on; any other explicit value turns it off.

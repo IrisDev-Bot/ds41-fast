@@ -11,6 +11,9 @@
 //     column or key of the next record in the source, or counts on. A word is replaced by the same other word. A piece
 //     is inserted, removed or replaced at the same kind of place, for example the number in front of a line.
 //   - The draft is the earlier text with the learned differences put in. It ends at the first field that nothing explains.
+//   - With DS41_EDIT_COPY_GUTTER=1 the numbers that a tool writes in front of the lines of a file are left out at once, if
+//     the answer copies the lines without them. A learned piece does so from the third line on, and again when the numbers
+//     get longer.
 //
 // Works on bytes, because the same value has other tokens behind a comma than behind a quotation mark. The caller turns
 // ids into bytes and bytes into ids. Everything depends on the committed tokens of the request alone. The draft decides
@@ -124,6 +127,7 @@ struct Params {
     uint32_t need = 16;         // bytes that have to agree in front of a value whose rule was never right before
     float inside = 0.985f;      // a token of a value, word or piece whose beginning was right
     float least = 0.20f;        // the draft ends where its chance falls below this
+    bool  gutter = false;       // DS41_EDIT_COPY_GUTTER
     float p[kWhys] = {
         0.30f, 0.60f, 0.92f, 0.98f,  // copied token by agreement: < 16, < 32, < 96 bytes, more
         0.45f, 0.90f, 0.98f,         // field from the source by times the rule was right
@@ -198,7 +202,7 @@ private:
         observe(id);
         const uint32_t from = size();
         const std::string s = bytes_of(id);
-        if (static_cast<uint8_t>(s[0]) == kEsc && std::find(special_.begin(), special_.end(), id) == special_.end()) special_.push_back(id);
+        if (tk_.text(tk_.ctx, id).empty() && std::find(special_.begin(), special_.end(), id) == special_.end()) special_.push_back(id);
         text_.insert(text_.end(), s.begin(), s.end());
         begs_.push_back(from);
         if (answer_ != UINT32_MAX) {
@@ -211,14 +215,15 @@ private:
         index_tail();
     }
 
-    // A token without text (a special token of the chat format) is kEsc and three bytes with its number.
+    // A token without text (a special token of the chat format) is kEsc and three bytes with its number, six bits each: none of
+    // them is kEsc. A word may hold that byte, too, so only an empty text tells a special token.
     static constexpr uint8_t kEsc = 0xFF;
     static constexpr size_t kEscLen = 4;
     std::string bytes_of(int32_t id) const {
         const std::string_view s = tk_.text(tk_.ctx, id);
         if (!s.empty()) return std::string(s);
-        const auto part = [&](int shift) { return static_cast<char>(0x80 | (id >> shift & 0x7F)); };
-        return {static_cast<char>(kEsc), part(14), part(7), part(0)};
+        const auto part = [&](int shift) { return static_cast<char>(0x80 | (id >> shift & 0x3F)); };
+        return {static_cast<char>(kEsc), part(12), part(6), part(0)};
     }
     struct Overlay {
         std::vector<uint8_t> text;
@@ -255,6 +260,16 @@ private:
     // The byte at p was added to the answer.
     void feed(Cursor& c, View& v, uint32_t p, bool real) const {
         if (!c.on) return;
+        follow(c, v, p, real);
+        leave_number(c, v, p);
+    }
+    void leave_number(Cursor& c, const View& v, uint32_t p) const {
+        if (!par_.gutter || v.at(p) != '\n') return;
+        for (uint8_t i = 0; i < c.twins; ++i) c.twin[i] = behind_number(v, c.twin[i], p);
+        const uint32_t h = behind_number(v, c.h, p);
+        if (h != c.h) c.h = c.ft = h;
+    }
+    void follow(Cursor& c, View& v, uint32_t p, bool real) const {
         const uint8_t b = v.at(p);
         if (c.twins) follow_twins(c, v, p);
         if (!c.open) {
@@ -298,6 +313,38 @@ private:
         c.h = h + 1; ++c.lit; ++c.agreed;
         if (c.lit >= kAgree && c.pending) { c.pending = false; if (real) const_cast<EditCopy*>(this)->learn_difference(v, c); }
         if (c.lit >= 12) { c.region = false; c.lost = 0; }
+    }
+    // Line numbers of a tool: `     12\ttext`, `12: text`, `12:text`, `00012| text`.
+    struct Gutter { uint32_t number = 0, text = 0; std::string_view sep; }; // where the text begins; no `sep`: no number
+    static Gutter gutter(const View& v, uint32_t line, uint32_t end) noexcept {
+        uint32_t i = line, n = 0;
+        while (i < end && i - line < 8 && v.at(i) == ' ') ++i;
+        const uint32_t digits = i;
+        for (; i < end && i - digits < 9 && is_digit(v.at(i)); ++i) n = n * 10 + (v.at(i) - '0');
+        if (i == digits) return {};
+        for (const std::string_view sep : {"\t", "→", ":", "| ", " | "}) {
+            uint32_t k = 0;
+            while (k < sep.size() && i + k < end && v.at(i + k) == static_cast<uint8_t>(sep[k])) ++k;
+            if (k == sep.size()) return {n, i + k, sep};
+        }
+        return {};
+    }
+    // The line of the answer ends at p, and the prompt goes on with the line `next`: behind its number, if the numbers count on
+    // there and the line of the answer has none.
+    uint32_t behind_number(const View& v, uint32_t next, uint32_t p) const noexcept {
+        if (next == 0 || next >= answer_ || text_[next - 1] != '\n') return next;
+        const Gutter b = gutter(v, next, answer_);
+        if (b.sep.empty()) return next;
+        const uint32_t line = line_start(next - 1);
+        const Gutter a = starts_line(line) ? gutter(v, line, next) : Gutter{};
+        if (a.sep != b.sep || a.number + 1 != b.number) return next;
+        uint32_t own = p;
+        while (own > answer_ && p - own < kLine && v.at(own - 1) != '\n') --own;
+        if (gutter(v, own, p).sep == b.sep) return next;
+        // `12: text`, or `12:text` with text that is indented? Then the line of the answer is indented as much.
+        const auto indent = [&](uint32_t i) { uint32_t n = 0; while (v.at(i + n) == ' ') ++n; return n; }; // up to a line break
+        const bool space = b.sep == ":" && v.at(a.text) == ' ' && v.at(b.text) == ' ' && indent(own) != indent(a.text);
+        return b.text + space;
     }
     // A difference ends where the word or the field ends on both sides.
     bool line_up(Cursor& c, View& v, uint32_t p, bool real) const {
@@ -398,6 +445,7 @@ private:
         while (s > stop && text_[s - 1] != '\n' && text_[s - 1] != 0xFF) --s;
         return s;
     }
+    bool starts_line(uint32_t s) const noexcept { return s == 0 || text_[s - 1] == '\n' || text_[s - 1] == 0xFF; }
     // Column of the value [s, s + n) of the source.
     Place place_of(uint32_t s, uint32_t n) const noexcept {
         Place r{};
@@ -416,6 +464,7 @@ private:
         r.ok = true;
         return r;
     }
+    // `line` comes from line_start(). Backward it stops at a line that begins further in front.
     bool move_lines(uint32_t& line, int d) const noexcept {
         const uint32_t from = line;
         for (; d > 0; --d) {
@@ -423,7 +472,7 @@ private:
             if (line >= answer_ || line - from > kNear) return false;
             ++line;
         }
-        for (; d < 0; ++d) { if (line == 0 || from - line > kNear) return false; line = line_start(line - 1); }
+        for (; d < 0 && starts_line(line); ++d) { if (line == 0 || from - line > kNear) return false; line = line_start(line - 1); }
         return line < answer_;
     }
     int lines_between(uint32_t a, uint32_t b) const noexcept { // lines from the line of a to the line of b
@@ -435,12 +484,17 @@ private:
         return neg ? -n : n;
     }
     bool field_in_line(uint32_t line, const Place& pl, uint32_t& s, uint32_t& n) const noexcept { // n = kEnd: no such column
+        const uint32_t stop_at = answer_ - line > kNear ? line + kNear : answer_; // `line` is the start of a line
         uint32_t i = line;
-        for (int c = 0; c < pl.col; ++i) { if (i >= answer_ || text_[i] == '\n' || text_[i] == 0xFF) { n = kEnd; return false; } c += text_[i] == pl.delim; }
-        while (i < answer_ && text_[i] == ' ') ++i;
+        for (int c = 0; c < pl.col; ++i) {
+            if (i >= stop_at || text_[i] == '\n' || text_[i] == 0xFF) { n = kEnd; return false; }
+            c += text_[i] == pl.delim;
+        }
+        while (i < stop_at && text_[i] == ' ') ++i;
         uint32_t e = i;
         const uint8_t stop = pl.end == ' ' && pl.delim != ' ' ? pl.delim : pl.end;
-        while (e < answer_ && text_[e] != '\n' && text_[e] != stop && text_[e] != 0xFF) ++e;
+        while (e < stop_at && text_[e] != '\n' && text_[e] != stop && text_[e] != 0xFF) ++e;
+        if (e == stop_at && stop_at < answer_) return false; // its end is not in reach
         while (e > i && text_[e - 1] == ' ') --e;
         if (e == i || e - i > 160) return false;
         s = i; n = e - i;
@@ -487,6 +541,7 @@ private:
             uint32_t line = pl.line; int d = 1;
             if (a) { d = lines_between(a->src0, was.src); line = line_start(a->src); if (d > 400 || d < -400) return false; }
             if (!move_lines(line, d)) { n = kEnd; return false; }
+            if (!starts_line(line)) { n = 0; return false; } // no column can be counted
             return field_in_line(line, pl, s, n);
         }
         uint32_t k0;
@@ -761,6 +816,7 @@ private:
         put_cursor(cur_, v, end, at_best[0], best);
         cur_.twins = static_cast<uint8_t>(n - 1);
         std::copy(at_best + 1, at_best + n, cur_.twin);
+        leave_number(cur_, v, end - 1);
     }
 
     // --- draft -------------------------------------------------------------------------------------------------------
@@ -937,7 +993,7 @@ private:
                 ids.resize(n + static_cast<size_t>(k));
             }
             if (q + kEscLen > s.size()) break;
-            const int32_t id = (s[q + 1] & 0x7F) << 14 | (s[q + 2] & 0x7F) << 7 | (s[q + 3] & 0x7F);
+            const int32_t id = (s[q + 1] & 0x3F) << 12 | (s[q + 2] & 0x3F) << 6 | (s[q + 3] & 0x3F);
             if (std::find(special_.begin(), special_.end(), id) == special_.end()) break; // mixed up by a change
             ids.push_back(id);
             a = q + kEscLen;
@@ -965,9 +1021,10 @@ private:
         size_t pos = head + given;
         for (size_t i = skip; i < ids.size() && d.n < cap; ++i) {
             if (ids[i] == tk_.user || ids[i] == tk_.assistant) break; // the next message
-            const bool special = s[pos] == kEsc;
-            const size_t e = pos + (special ? kEscLen : tk_.text(tk_.ctx, ids[i]).size());
-            if (e == pos) break;
+            const std::string_view text = tk_.text(tk_.ctx, ids[i]);
+            const bool special = text.empty();
+            const size_t e = pos + (special ? kEscLen : text.size());
+            if (e > s.size() || special != (s[pos] == kEsc)) break;
             if (!special) { // may change with the text that follows
                 if (e >= s.size() && !(ov.closed && ends_unit(s))) break;
                 if (e + 1 >= s.size() && e < s.size() && !ov.closed && !safe_cut(s[e - 1], s[e])) break;
@@ -1122,19 +1179,24 @@ inline constexpr bool lookup_runs(int most, int chats) noexcept { return most ==
 // DS41_EDIT_COPY: 0 = off, 1 = on, 2 to 15 = on with at most this many tokens. Read by rank 0, which drafts for all.
 // On by default. One node has room for 11 tokens (kOneNodePrefillBankSlots).
 // DS41_EDIT_COPY_CHATS: also with 2 to this many chats at once, at most 8. Default 0: only a chat that runs alone.
+// DS41_EDIT_COPY_GUTTER: 1 = line numbers of a tool are left out at once where the answer copies the lines without them.
 struct Config {
     static constexpr int kMostChats = 8;
     int max_k = 0;
     int max_chats = 0;
+    bool gutter = false;
     bool several(int chats) const noexcept { return max_k > 0 && chats >= 2 && chats <= max_chats; }
     static Config from_env(int /*world_size*/) noexcept {
         const int chats = std::min(chats_from_env("DS41_EDIT_COPY_CHATS"), kMostChats);
+        const char* g = std::getenv("DS41_EDIT_COPY_GUTTER");
+        const bool gutter = g && std::strcmp(g, "1") == 0;
+        if (g && *g && !gutter && std::strcmp(g, "0") != 0) std::fprintf(stderr, "[ds41_engine] DS41_EDIT_COPY_GUTTER is neither 0 nor 1, the default stays\n");
         const char* v = std::getenv("DS41_EDIT_COPY");
-        if (!v || !*v) return {kv_layout::kMaxCopyK, chats};
+        if (!v || !*v) return {kv_layout::kMaxCopyK, chats, gutter};
         char* end = nullptr;
         const long k = std::strtol(v, &end, 10);
         if (*end != '\0' || k <= 0) return {};
-        return {k == 1 ? kv_layout::kMaxCopyK : static_cast<int>(std::min<long>(k, kv_layout::kMaxCopyK)), chats};
+        return {k == 1 ? kv_layout::kMaxCopyK : static_cast<int>(std::min<long>(k, kv_layout::kMaxCopyK)), chats, gutter};
     }
 };
 

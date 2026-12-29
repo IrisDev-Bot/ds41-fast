@@ -42,12 +42,23 @@ inline constexpr uint32_t kVisionMaxTokens       = 1024u;
 inline constexpr uint32_t kVisionMaxVitDim       = kVisionMaxTokens * kVisionDownsampleRatio; // 3072 (covers 1x16384..16384x1)
 inline constexpr uint32_t kVisionMaxPatches      = 16384u; // actual max over all span<=1024 grids is 9189 (3x3063)
 inline constexpr uint32_t kVisionMaxImagesPerReq = 1024u;
-inline constexpr uint64_t kVisionMaxOutstandingSlabBytes = 256ULL * 1024ULL * 1024ULL; // 256 MiB aggregate VL slab cap
-// Of them so many can lie behind the reused prefix, with 26,214 tokens together: their rows fit in the slab cap. Images inside
-// the prefix need no rows and do not count. A chunk never sends more than kVisionRoceMaxRows of them to the other ranks.
+// The rows of encoded images that wait for their prefill, all requests together. Only rank 0 has them all, a chunk never sends
+// more than kVisionRoceMaxRows to the other ranks. 256 MiB, or more if the RAM allows it (vision_row_limit).
+inline constexpr uint64_t kVisionMinRowLimitBytes  = 256ULL * 1024ULL * 1024ULL;
+inline constexpr uint64_t kVisionMaxRowLimitBytes  = 2048ULL * 1024ULL * 1024ULL;
+inline constexpr uint64_t kVisionRowLimitUnitBytes = 64ULL * 1024ULL * 1024ULL; // ds41_engine_info_t::vision_row_limit_units
+// So many images can lie behind the reused prefix. Images inside the prefix need no rows and do not count.
 inline constexpr uint32_t kVisionMaxNewImages    = 128u;
-inline constexpr uint32_t kVisionMaxTokensPerReq =
-    static_cast<uint32_t>(kVisionMaxOutstandingSlabBytes / (static_cast<uint64_t>(ds41::kHiddenSize) * 2u));
+constexpr uint32_t vision_tokens_in(uint64_t row_bytes) noexcept {
+    return static_cast<uint32_t>(row_bytes / (static_cast<uint64_t>(ds41::kHiddenSize) * 2u));
+}
+inline constexpr uint32_t kVisionMaxTokensPerReq = vision_tokens_in(kVisionMinRowLimitBytes); // 26,214
+// Set once, `free_mib` above the floor is what the start left. A submit wants four times its rows free, and the server holds them
+// once more. That is 5/8 of the free RAM at most, so a request below the limit always fits when nobody else is there.
+constexpr uint64_t vision_row_limit(uint64_t free_mib) noexcept {
+    const uint64_t bytes = (free_mib << 20) / 8u / kVisionRowLimitUnitBytes * kVisionRowLimitUnitBytes;
+    return bytes < kVisionMinRowLimitBytes ? kVisionMinRowLimitBytes : bytes > kVisionMaxRowLimitBytes ? kVisionMaxRowLimitBytes : bytes;
+}
 inline constexpr uint32_t kVisionMinPixels       = 295936u; // 544 * 544
 inline constexpr uint32_t kVisionTextHidden      = static_cast<uint32_t>(ds41::kHiddenSize); // 5120
 inline constexpr uint32_t kVisionPlaceholderId   = static_cast<uint32_t>(ds41::kImageTokenId); // 129264
@@ -176,10 +187,10 @@ struct ImageSpanMeta {
 struct NewImages {
     uint64_t images = 0u, rows = 0u, patches = 0u, missing = 0u;
     // Otherwise only a longer cached prefix helps.
-    constexpr bool allowed() const noexcept { return images <= kVisionMaxNewImages && rows <= kVisionMaxTokensPerReq; }
+    constexpr bool allowed(uint64_t max_rows = kVisionMaxTokensPerReq) const noexcept { return images <= kVisionMaxNewImages && rows <= max_rows; }
     // Can the request bring them at once, with `host_mib` MiB of pixels at most (ds41_submit_opts_t)?
-    constexpr bool fit_at_once(uint32_t host_mib) const noexcept {
-        return allowed() && (missing == 0u || patches * kVisionPatchDim * sizeof(float) <= (host_mib != 0u ? uint64_t{host_mib} : 256ULL) << 20);
+    constexpr bool fit_at_once(uint32_t host_mib, uint64_t max_rows = kVisionMaxTokensPerReq) const noexcept {
+        return allowed(max_rows) && (missing == 0u || patches * kVisionPatchDim * sizeof(float) <= (host_mib != 0u ? uint64_t{host_mib} : 256ULL) << 20);
     }
 };
 

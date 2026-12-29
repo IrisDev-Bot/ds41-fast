@@ -164,6 +164,29 @@ constexpr KvForkPages kv_fork_pages(int base, int end, int ratio, int available)
             (base / ratio) % kKvPageTokens != 0 && shared < available && shared < pages};
 }
 
+// The page table of a fork: `plan.shared` pages of the source, then own ones from `pop`. `shared` is set first. If `pop` has
+// no page left, kv_release_fork_table() then gives back the own ones and leaves those of the source alone.
+template<class Pop>
+bool kv_build_fork_table(std::vector<int32_t>& dst, const std::vector<int32_t>& src, const KvForkPages& plan, int& shared, Pop pop) {
+    shared = plan.shared;
+    dst.clear();
+    for (int p = 0; p < plan.shared; ++p) dst.push_back(src[static_cast<size_t>(p)]);
+    for (int p = plan.shared; p < plan.needed; ++p) {
+        const int32_t page = pop();
+        if (page < 0) return false;
+        dst.push_back(page);
+    }
+    return true;
+}
+
+template<class Push>
+void kv_release_fork_table(std::vector<int32_t>& table, int shared, Push push) {
+    for (int p = static_cast<int>(table.size()) - 1; p >= shared; --p) {
+        if (table[static_cast<size_t>(p)] >= 0) push(table[static_cast<size_t>(p)]);
+    }
+    table.clear();
+}
+
 // Rollback never rewrites the surviving partial page. The next append
 // replaces its rejected rows, and only whole pages return to the free list.
 inline void kv_release_tail(std::vector<int32_t>& table, std::vector<int32_t>& free_pages,

@@ -238,15 +238,8 @@ __global__ void rt_sp_unpack_moe_ag_kernel(
         } else if (col < 330u) {
             sc_4[m * 10u + (col - 320u)] = v;
         } else {
-            uint32_t* ep = reinterpret_cast<uint32_t*>(eids_full + m * 6u);
-            uint32_t* rp = reinterpret_cast<uint32_t*>(rw_full + m * 6u);
-            if (col == 330u) {
-                ep[0] = v.x; ep[1] = v.y; ep[2] = v.z; ep[3] = v.w;
-            } else if (col == 331u) {
-                ep[4] = v.x; ep[5] = v.y; rp[0] = v.z; rp[1] = v.w;
-            } else {
-                rp[2] = v.x; rp[3] = v.y; rp[4] = v.z; rp[5] = v.w;
-            }
+            ds41::router_guard::ring_row_unpack(
+                src_4 + m * ru4 + 330u, static_cast<int>(col) - 330, static_cast<int>(m), eids_full + m * 6u, rw_full + m * 6u);
         }
     }
 }

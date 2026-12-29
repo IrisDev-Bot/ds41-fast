@@ -23,7 +23,7 @@ namespace ds41 {
 enum StartupFlags : uint32_t {
     STARTUP_FLAG_NONE             = 0u,
     STARTUP_FLAG_REUSE_EXACT      = 1u << 0,
-    STARTUP_FLAG_SKELETON_SAM     = 1u << 1,
+    // bit 1: not set any more; v0.20.4 was the last to set it
     STARTUP_FLAG_CONF_ALLOC       = 1u << 2,
     STARTUP_FLAG_PREFILL_REPL     = 1u << 3,
     STARTUP_FLAG_SHARDED_EMBED    = 1u << 4,
@@ -90,7 +90,6 @@ inline std::string format_startup_settings(uint32_t bits) {
 
 inline constexpr uint32_t kStartupFlagsValidMask =
     STARTUP_FLAG_REUSE_EXACT |
-    STARTUP_FLAG_SKELETON_SAM |
     STARTUP_FLAG_CONF_ALLOC |
     STARTUP_FLAG_PREFILL_REPL |
     STARTUP_FLAG_SHARDED_EMBED |
@@ -154,7 +153,9 @@ inline constexpr uint32_t kStartupFlagsValidMask =
 // with three ranks. So an older rank would join there without a word.
 // 29 (v0.20.4): the commands for pictures and for the log probabilities of a prompt take the RDMA control channel like all others,
 // and the vote behind them frees its room. A mix with an older rank was never run.
-inline constexpr uint64_t kStartupProtocolRev = 29ULL;
+// 30: the switches and defaults that came after v0.20.4 (token lists, turns, pictures in slices) are new to an older rank, and a
+// mix was never run.
+inline constexpr uint64_t kStartupProtocolRev = 30ULL;
 
 // DS41_DSPARK_MOE_M3_PDL & frozen DSpark control startup agreement tag (folded into
 // StartupAgreement proto_fields via FNV-1a). Unconditionally folds the requested flag and
@@ -365,7 +366,6 @@ inline std::string format_startup_flags(uint32_t flags) {
     };
     static constexpr NamedBit kBits[] = {
         {STARTUP_FLAG_REUSE_EXACT,      "reuse_exact"},
-        {STARTUP_FLAG_SKELETON_SAM,     "skeleton_sam"},
         {STARTUP_FLAG_CONF_ALLOC,       "conf_alloc"},
         {STARTUP_FLAG_PREFILL_REPL,     "prefill_repl"},
         {STARTUP_FLAG_SHARDED_EMBED,    "sharded_embed"},

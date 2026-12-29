@@ -277,6 +277,7 @@ pub struct BpeTokenizer1214 {
     byte_to_char: [char; 256],
     char_to_byte: HashMap<char, u8>,
     grammar_vocab: OnceLock<Arc<crate::json_schema::VocabTrie>>,
+    char_parts: OnceLock<Arc<HashMap<i32, Vec<u8>>>>,
 }
 
 fn is_cjk_or_kana(c: char) -> bool {
@@ -588,6 +589,9 @@ fn pretokenize_stage2<'a>(seg: &'a str, has_non_ascii: bool, out: &mut Vec<&'a s
     }
 }
 
+const HUGE_WORD_BYTES: usize = 1 << 20;
+static HUGE_WORD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Exact 3-stage DeepSeek-V4.1-Flash-1214 pre-tokenizer (streaming, zero intermediate Vecs):
 ///   1. Split `\p{N}{1,3}` (digits in chunks of 1..3)
 ///   2. Split `[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+`
@@ -856,6 +860,7 @@ impl BpeTokenizer1214 {
             byte_to_char,
             char_to_byte,
             grammar_vocab: OnceLock::new(),
+            char_parts: OnceLock::new(),
         }
     }
 
@@ -871,8 +876,8 @@ impl BpeTokenizer1214 {
         special.insert("<｜end▁of▁sentence｜>".to_string(), 1);
         special.insert("<｜User｜>".to_string(), 128803);
         special.insert("<｜Assistant｜>".to_string(), 128804);
-        special.insert("<think>".to_string(), 128798);
-        special.insert("</think>".to_string(), 128799);
+        special.insert("<think>".to_string(), crate::THINK_TOKEN_IDS.0);
+        special.insert("</think>".to_string(), crate::THINK_TOKEN_IDS.1);
         special.insert("<｜deepseek_image｜>".to_string(), 128815);
         special.insert("｜DSML｜".to_string(), 128816);
         special.insert("<｜point｜>".to_string(), 129269);
@@ -1040,6 +1045,8 @@ impl BpeTokenizer1214 {
     }
 
     fn encode_chunk_heap(&self, bytes: &[u8], out: &mut Vec<i32>) {
+        // The lists below take about 37 bytes for each byte of the word, 1.1 GB at 30 MiB. So only one huge word at a time.
+        let _alone = (bytes.len() >= HUGE_WORD_BYTES).then(|| HUGE_WORD.lock().unwrap_or_else(|e| e.into_inner()));
         // General O(L log L) doubly-linked list + min-heap for arbitrarily long chunks
         let n = bytes.len();
         const NONE: usize = usize::MAX;
@@ -1500,7 +1507,7 @@ impl BpeTokenizer1214 {
     pub fn decode(&self, ids: &[i32]) -> String {
         let mut bytes = Vec::new();
         let mut out = String::new();
-        self.decode_step(ids, &mut bytes, true, &mut out, |_| {});
+        self.decode_step(ids, &mut bytes, true, &mut out, &mut false, |_| {});
         out
     }
 
@@ -1516,25 +1523,27 @@ impl BpeTokenizer1214 {
         is_done: bool,
         out_delta: &mut String,
     ) {
-        self.decode_step(ids, pending_bytes, is_done, out_delta, |_| {});
+        self.decode_step(ids, pending_bytes, is_done, out_delta, &mut false, |_| {});
     }
 
     /// `decode_incremental_step` that also marks where `｜DSML｜` and `</think>` came from their
-    /// own token IDs. The text is identical.
+    /// own token IDs. The text is identical, unless `forced`: a budget ends the thinking with the
+    /// next `</think>`, see `Budget::ended`. False behind that.
     pub fn decode_marked_step(
         &self,
         ids: &[i32],
         pending_bytes: &mut Vec<u8>,
         is_done: bool,
         out_delta: &mut MarkedText,
+        forced: &mut bool,
     ) {
         let (text, marks) = out_delta.parts_mut();
-        self.decode_step(ids, pending_bytes, is_done, text, |at| marks.push(at));
+        self.decode_step(ids, pending_bytes, is_done, text, forced, |at| marks.push(at));
     }
 
-    pub fn decode_marked(&self, ids: &[i32]) -> MarkedText {
+    pub fn decode_marked(&self, ids: &[i32], mut forced: bool) -> MarkedText {
         let mut out = MarkedText::default();
-        self.decode_marked_step(ids, &mut Vec::new(), true, &mut out);
+        self.decode_marked_step(ids, &mut Vec::new(), true, &mut out, &mut forced);
         out
     }
 
@@ -1551,7 +1560,7 @@ impl BpeTokenizer1214 {
         for (i, &id) in ids.iter().enumerate() {
             let mut piece = String::new();
             let is_last = flush_final && (i + 1 == ids.len());
-            self.decode_step(&[id], pending_bytes, is_last, &mut piece, |_| {});
+            self.decode_step(&[id], pending_bytes, is_last, &mut piece, &mut false, |_| {});
             out.push(piece);
         }
         out
@@ -1573,11 +1582,17 @@ impl BpeTokenizer1214 {
         pending_bytes: &mut Vec<u8>,
         is_done: bool,
         out_delta: &mut String,
+        forced: &mut bool,
         mut on_control: impl FnMut(usize),
     ) {
         for &id in ids {
             if let Some(tok) = self.id_to_tok.get(&id) {
                 if self.special_vocab.get(tok) == Some(&id) {
+                    if tok == THINK_END && std::mem::take(forced) {
+                        // The budget ended the thinking inside a character: what is there of it is not shown.
+                        flush_utf8_streaming(pending_bytes, false, out_delta);
+                        pending_bytes.clear();
+                    }
                     flush_utf8_streaming(pending_bytes, true, out_delta);
                     if MarkedText::is_control_token(tok) {
                         on_control(out_delta.len());
@@ -1646,6 +1661,14 @@ impl BpeTokenizer1214 {
             }
         }
         texts
+    }
+
+    /// The bytes of the tokens that begin or end inside a character.
+    pub fn char_parts(&self) -> Arc<HashMap<i32, Vec<u8>>> {
+        Arc::clone(self.char_parts.get_or_init(|| {
+            let tokens = self.id_to_tok.iter().filter(|(id, tok)| self.special_vocab.get(*tok) != Some(*id));
+            Arc::new(tokens.map(|(&id, tok)| (id, self.bytes_of(tok))).filter(|(_, b)| std::str::from_utf8(b).is_err()).collect())
+        }))
     }
 
     /// Lazily build and cache the byte-level vocabulary trie for constrained JSON-schema decoding.
@@ -1924,8 +1947,8 @@ mod tests {
         special.insert("<｜System｜>".to_string(), 128802);
         special.insert("<｜User｜>".to_string(), 128803);
         special.insert("<｜Assistant｜>".to_string(), 128804);
-        special.insert("<think>".to_string(), 128798);
-        special.insert("</think>".to_string(), 128799);
+        special.insert("<think>".to_string(), crate::THINK_TOKEN_IDS.0);
+        special.insert("</think>".to_string(), crate::THINK_TOKEN_IDS.1);
         special.insert("<｜deepseek_image｜>".to_string(), 128815);
         special.insert("｜DSML｜".to_string(), 128816);
         special.insert("<｜point｜>".to_string(), 129269);
@@ -1968,6 +1991,45 @@ mod tests {
                 assert_eq!(got, expected, "piece {:?}", &text[..n]);
             }
         }
+    }
+
+    /// Only the character that no token finished any more is left out, and only where a budget forced the end.
+    #[test]
+    fn half_a_character_before_a_forced_end_of_the_thinking_is_not_shown() {
+        let tok = rich_test_tokenizer();
+        let byte = |b: u8| 10 + i32::from(b); // see rich_test_tokenizer
+        let end = tok.special_token_id(THINK_END).unwrap();
+        for (bytes, shown) in [(&b"a\xe2"[..], "a"), (b"a\xe2\x82", "a"), (b"a\xff\xf0\x9f", "a\u{fffd}"), ("a\u{20ac}".as_bytes(), "a\u{20ac}")] {
+            let ids: Vec<i32> = bytes.iter().map(|&b| byte(b)).chain([end, byte(b'b')]).collect();
+            let want = format!("{shown}{THINK_END}b");
+            assert_eq!(tok.decode_marked(&ids, true).as_str(), want);
+            assert_eq!(tok.decode_marked(&ids, false).as_str(), tok.decode(&ids));
+        }
+    }
+
+    #[test]
+    fn one_huge_word_at_a_time() {
+        let tok = rich_test_tokenizer();
+        let encode = |bytes: usize| {
+            let mut out = Vec::new();
+            tok.encode_chunk_heap(&vec![b'0'; bytes], &mut out);
+            out.len()
+        };
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let other = HUGE_WORD.lock().unwrap_or_else(|e| e.into_inner());
+            let huge = s.spawn(|| {
+                let tokens = encode(HUGE_WORD_BYTES);
+                done.store(true, Ordering::Release);
+                tokens
+            });
+            assert!(encode(HUGE_WORD_BYTES - 1) > 0, "a smaller one does not wait");
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let too_early = done.load(Ordering::Acquire);
+            drop(other);
+            assert!(huge.join().unwrap() > 0);
+            assert!(!too_early, "two at once");
+        });
     }
 
     #[test]
@@ -2126,9 +2188,9 @@ mod tests {
         ];
         let enc_single = encode_messages_1214(&msgs_single, true, 80).unwrap();
         let gold_single = tok.encode_prompt_serial(&enc_single);
-        // Anti-injection check: only ONE real <｜Assistant｜> (128804) and ONE real <think> (128798)
+        // Anti-injection check: only ONE real <｜Assistant｜> (128804) and ONE real <think>
         assert_eq!(gold_single.iter().filter(|&&id| id == 128804).count(), 1);
-        assert_eq!(gold_single.iter().filter(|&&id| id == 128798).count(), 1);
+        assert_eq!(gold_single.iter().filter(|&&id| id == crate::THINK_TOKEN_IDS.0).count(), 1);
         assert_eq!(gold_single.iter().filter(|&&id| id == 128816).count(), 0);
         assert_eq!(gold_single.iter().filter(|&&id| id == 129269).count(), 0);
         for w in [1usize, 2, 3, 4, 6, 8] {

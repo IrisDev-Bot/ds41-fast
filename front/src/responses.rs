@@ -14,8 +14,9 @@ use crate::dsml_parser::{MarkedText, PostThinkStopFilter, StreamEvent, Streaming
 use crate::encoding1214::{encode_normalized, image_order, normalize_messages, ChatMessage, ContentBlock, THINK_END};
 use crate::json_schema::{self, CompiledSchema};
 use crate::response_store::{above_free_part, heap_bytes, waiting_bytes, History, ResponseStore, StoreLimits};
+use crate::think_budget::{Budget, Constraint};
 use crate::tokenizer1214::BpeTokenizer1214;
-use crate::{ffi, http_json_error, json_escape, parse_json, vision, EngineBackend, GenerationError, JsonVal};
+use crate::{error_text, ffi, http_json_error, json_escape, parse_json, vision, EngineBackend, GenerationError, JsonVal};
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::io::{Read, Write};
@@ -36,10 +37,11 @@ pub fn store() -> &'static ResponseStore {
 // ---- Errors: every fallible step returns a complete HTTP error response ----
 
 fn error(status: &str, kind: &str, param: Option<&str>, code: Option<&str>, message: &str) -> String {
-    let quoted = |v: Option<&str>| v.map_or("null".to_string(), js);
+    let text = |v: &str| format!("\"{}\"", error_text(v));
+    let quoted = |v: Option<&str>| v.map_or("null".to_string(), text);
     let body = format!(
         "{{\"error\":{{\"message\":{},\"type\":\"{kind}\",\"param\":{},\"code\":{}}}}}",
-        js(message),
+        text(message),
         quoted(param),
         quoted(code)
     );
@@ -215,6 +217,7 @@ fn parse_request(root: JsonVal, store_enabled: bool) -> Result<Request, String> 
                 chat.push(("max_completion_tokens".to_string(), value));
             }
             "temperature" | "top_p" | "seed" => chat.push((key, value)),
+            crate::think_budget::FIELD => {} // `create` has read it
             // Not a field of this API. The check of its value and the rest are in `parse_chat_req_params`.
             "metadata" => {
                 let JsonVal::Obj(pairs) = &value else {
@@ -516,7 +519,7 @@ impl<'a> Conversation<'a> {
                 }
                 "input_image" if images_allowed => {
                     let Some(url) = str_field(part, "image_url") else {
-                        return Err(unsupported(&path, "Expected 'image_url' with a base64 PNG or JPEG data URL; file_id is not supported"));
+                        return Err(unsupported(&path, "Expected 'image_url' with a base64 PNG, JPEG or WebP data URL; file_id is not supported"));
                     };
                     self.ignored_detail |= field(part, "detail").is_some_and(|d| d.as_str() != Some("auto"));
                     // Same limits and errors as the chat API.
@@ -574,8 +577,9 @@ impl<'a> Conversation<'a> {
                     let input = str_field(item, "input").ok_or_else(|| invalid(&format!("{path}.input"), "Expected a string"))?;
                     vec![ToolParam { name: "input".to_string(), is_string: true, value: input.to_string() }]
                 } else {
-                    function_params(str_field(item, "arguments"))
-                        .ok_or_else(|| invalid(&format!("{path}.arguments"), "Expected a string holding a JSON object"))?
+                    let params = function_params(str_field(item, "arguments"));
+                    crate::limits::check_values().map_err(|e| invalid(&format!("{path}.arguments"), &e))?;
+                    params.ok_or_else(|| invalid(&format!("{path}.arguments"), "Expected a string holding a JSON object"))?
                 };
                 let id = str_field(item, "call_id").unwrap_or("").to_string();
                 let turn = self.turn();
@@ -661,7 +665,7 @@ fn build_conversation<'a>(
         c.push("system", vec![text]);
     }
     for (i, item) in items.into_iter().enumerate() {
-        c.item(item, &path(i))?;
+        if i < known { crate::limits::uncounted(|| c.item(item, &path(i))) } else { c.item(item, &path(i)) }?;
     }
     // Merge first: the images must follow the prompt order of the sorted tool outputs.
     c.messages = normalize_messages(std::mem::take(&mut c.messages));
@@ -706,10 +710,11 @@ struct Envelope {
     reasoning_effort: i32,
     ignored: Vec<String>,
     advisory: Vec<String>,
+    budget: Option<Budget>,
 }
 
 impl Envelope {
-    fn new(r: &Request, params: &ffi::Ds41ReqParams) -> Result<Self, String> {
+    fn new(r: &Request, params: &ffi::Ds41ReqParams, budget: Option<Budget>) -> Result<Self, String> {
         let opt = |v: &Option<String>| v.as_deref().map_or("null".to_string(), js);
         let mut fixed = format!(
             "\"background\":false,\"instructions\":{},\"max_output_tokens\":{},\"max_tool_calls\":null,\"metadata\":{},\
@@ -739,6 +744,7 @@ impl Envelope {
             reasoning_effort: params.reasoning_effort,
             ignored: r.ignored.clone(),
             advisory: r.advisory.clone(),
+            budget,
         })
     }
 
@@ -763,7 +769,7 @@ impl Envelope {
         format!(
             "{{\"id\":\"{}\",\"object\":\"response\",\"created_at\":{},\"completed_at\":{completed_at},\"status\":\"{}\",\
              \"error\":{error},\"incomplete_details\":{incomplete},{},\"store\":{},\"output\":[{}],\"usage\":{},\
-             \"ds41\":{{\"reasoning_effort\":{},\"ignored_parameters\":[{}],\"advisory_parameters\":[{}]}}}}",
+             \"ds41\":{{\"reasoning_effort\":{},\"ignored_parameters\":[{}],\"advisory_parameters\":[{}]{}}}}}",
             self.id,
             self.created_at,
             status.name(),
@@ -774,6 +780,7 @@ impl Envelope {
             self.reasoning_effort,
             list(&self.ignored),
             list(&self.advisory),
+            usage.map_or_else(|| Budget::json(&self.budget, 0, false), |u| Budget::json(&self.budget, u.reasoning, u.thinking_closed)),
         )
     }
 }
@@ -803,6 +810,7 @@ struct Usage {
     cached: usize,
     output: usize,
     reasoning: usize,
+    thinking_closed: bool,
 }
 
 impl Usage {
@@ -1201,6 +1209,7 @@ fn generate(
     tokenizer: &BpeTokenizer1214,
     params: &ffi::Ds41ReqParams,
     has_tools: bool,
+    budget: &Option<Budget>,
     out: &mut Output,
     usage: &mut Usage,
     disconnected: &dyn Fn() -> bool,
@@ -1237,6 +1246,7 @@ fn generate(
         // malformed-tool-call / stop detection independent of speculative batching boundaries.
         for token in tokens.iter() {
             let (was_thinking, before) = (parser.in_thinking(), usage.output);
+            let mut forced = was_thinking && Budget::ended(budget, usage.reasoning + 1, true); // if this one ends it
             let (done, _) = crate::decode_step_with_stop_filter(
                 std::slice::from_ref(token),
                 tokenizer,
@@ -1247,10 +1257,12 @@ fn generate(
                 &mut usage.output,
                 &mut raw,
                 &mut text,
+                &mut forced,
             );
             parser.push(&text, false, &crate::format_non_string_param_json, &mut events);
             if was_thinking {
                 usage.reasoning += usage.output - before;
+                usage.thinking_closed = !parser.in_thinking();
             }
             for event in events.drain(..) {
                 out.apply(event);
@@ -1311,6 +1323,8 @@ fn create<B: EngineBackend>(
     writer: &mut impl Write,
     disconnected: &dyn Fn() -> bool,
 ) -> Result<(), String> {
+    let budget = Budget::from_request(&root, tokenizer)
+        .map_err(|e| invalid(crate::think_budget::FIELD, &e))?;
     let p = prepare(root, store, tokenizer, backend.vision_enabled(), backend.token_filters(), backend.max_model_len(), disconnected)?;
     let Prepared { mut request, params, mut history, prompt, images, kept, kept_fields } = p;
     let resolved_model = backend
@@ -1322,7 +1336,7 @@ fn create<B: EngineBackend>(
         flags: resolved_model.glp_flag,
         ..Default::default()
     };
-    let grammar = match request.compiled_schema.take() {
+    let schema = match request.compiled_schema.take() {
         Some(schema) => {
             if !backend.grammar_enabled() {
                 return Err(unsupported(
@@ -1342,7 +1356,9 @@ fn create<B: EngineBackend>(
         }
         None => None,
     };
-    let mut envelope = Envelope::new(&request, &params)?;
+    let grammar = Constraint::new(schema, &budget, &params, backend.budget_enabled())
+        .map_err(|e| unsupported(crate::think_budget::FIELD, e))?;
+    let mut envelope = Envelope::new(&request, &params, budget)?;
     let mut out = Output::new(&request)?;
     let mut usage = Usage { input: prompt.len(), ..Usage::default() };
     let has_tools = crate::request_has_tools_enabled(&request.chat);
@@ -1354,6 +1370,9 @@ fn create<B: EngineBackend>(
         items = Vec::new();
         history = History::default();
     }
+    // Half as much more: small strings take more than their size.
+    let input = items.capacity() * size_of::<JsonVal>() + items.iter().map(heap_bytes).sum::<usize>();
+    crate::waitlist::also_holds(input + input / 2 + envelope.kept_bytes(&out.custom_tools));
     // Held until the end: the last event has the envelope, too.
     let _kept_envelope = kept_fields.resize_kept(above_free_part(envelope.kept_bytes(&out.custom_tools)))
         .map_err(|e| error("503 Service Unavailable", "server_error", None, None, &e))?;
@@ -1399,7 +1418,7 @@ fn create<B: EngineBackend>(
         }
     }
     let mut send = |frames: Option<&str>| crate::write_sse_frame(writer, frames.unwrap_or(crate::OPENAI_SSE_KEEPALIVE));
-    let result = generate(&mut stream, tokenizer, &params, has_tools, &mut out, &mut usage, disconnected, &mut send);
+    let result = generate(&mut stream, tokenizer, &params, has_tools, &envelope.budget, &mut out, &mut usage, disconnected, &mut send);
     // Stop the engine before storing: an early stop leaves the request running.
     drop(stream);
     let status = match result {
@@ -1470,9 +1489,7 @@ pub fn serve<B: EngineBackend>(
     let segments: Vec<&str> = rest.split('/').skip(1).collect();
     let reply = match (method.as_str(), segments.as_slice()) {
         ("POST", []) => {
-            let parsed = parse_json(req.split_once("\r\n\r\n").map_or("", |(_, b)| b));
-            drop(req);
-            match parsed {
+            match crate::parse_body(req) {
                 Ok(root) => create(backend, tokenizer, store, root, writer, disconnected).err(),
                 Err(e) => Some(error("400 Bad Request", "invalid_request_error", None, Some("invalid_json"), &format!("Invalid JSON: {e}"))),
             }

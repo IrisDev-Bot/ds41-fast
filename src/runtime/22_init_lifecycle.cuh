@@ -788,6 +788,19 @@ bool Ds41Tp4Runtime::init(
             destroy();
             return false;
         }
+        static_assert(ds41::router_guard::kBadRowFault == ds41::comm::kRingStatusBadRow, "one code for a damaged row");
+        uint32_t* bad_row_word = comm_.ring_fault_dev;
+        if (bad_row_word == nullptr && comm_.check_fault) {
+            bad_row_word = &h_fault_sink_->ring_word; // several nodes without the GPU ring
+            ds41::router_guard::check_ring_word(comm_, [this] {
+                return h_fault_sink_ != nullptr ? __atomic_load_n(&h_fault_sink_->ring_word, __ATOMIC_ACQUIRE) : 0u;
+            }, weights_->rank());
+        }
+        if (!check_cuda(cudaMemcpyToSymbol(ds41::router_guard::g_ring_fault, &bad_row_word, sizeof(bad_row_word)),
+                        "set ring fault word", err_out)) {
+            destroy();
+            return false;
+        }
         std::fprintf(stderr, "[ds41_tp4] fault reporting on rank=%d\n", weights_->rank());
         std::memset(h_tetris_eids_, 0xFF, ds41::moe_tetris::kTetrisBufBytes);
         moe_tetris_capture_enabled_ = ds41::moe_tetris::parse_env_enabled();
@@ -1150,6 +1163,9 @@ bool Ds41Tp4Runtime::init(
         d_moe_pair_out_    = sptrs.moe_pair_out;
         d_moe_out_band_    = sptrs.moe_out_band;
 
+        tp2_shared_copy_range_ = ds41::tp2_prefill_tma::shared_copy_range(
+            W, ws_loan ? std::getenv("DS41_PREFILL_SHARED_COPY") : nullptr,
+            reinterpret_cast<uintptr_t>(d_pf_scratch_arena_), arena.mark(), reinterpret_cast<uintptr_t>(d_o_local_));
         if (pf_scratch_enabled_) {
             std::fprintf(stderr,
                          "[ds41_tp4] rank=%d DS41_PF_SCRATCH=1 (arena %.2f MiB, c4_topk %.2f MiB, separate %.2f MiB, net_saved %.2f MiB for max_M=%d)\n",
@@ -1233,6 +1249,7 @@ bool Ds41Tp4Runtime::init(
     // (-235.93 MB RAM saved per Spark, -78.64 MB/step DRAM read saved, 0-ULP bit-identical!).
     mhc_onthefly_fp32_ = ds41::mhc_behind_ar::env_mhc_onthefly_fp32();
     mhc_behind_ar_     = ds41::mhc_behind_ar::env_mhc_behind_ar();
+    prefill_mhc_rows_  = tp_policy_.sp_prefill ? 0 : ds41::force_prefill_fast::mhc_rows_from_env();
     // DS41_MHC_SIDE_STREAM (default 1; 0 = off): the deferred projection runs on
     // its own stream, joined by event before the AR epilogue. Nothing is created
     // when off or when DS41_MHC_BEHIND_AR=0.
@@ -1953,6 +1970,10 @@ bool Ds41Tp4Runtime::init(
                      weights_->rank(), ds41::tp::features_off(tp_policy_).c_str(),
                      sharded_max_m_ > 0 ? "" : ", sharded QKV/Engram/DSpark projections (they need the GPU ring)");
     }
+    if (ds41::w2_group::env_switch(tp_policy_.w2_groups) && !ds41::w2_group::world_ok(weights_->world_size()) &&
+        !ds41::w2_group::pair_world_ok(weights_->world_size())) {
+        std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_PREFILL_W2_GROUP=1: ignored, it is for two and four ranks\n", weights_->rank());
+    }
     if (ds41::cyclic4_ced::env_tp3_cyclic3_ced()) {
         // The ranks compare ced_cyclic4_on() at startup, so one that decides differently stops the start.
         std::fprintf(stderr, "[ds41_tp4] rank=%d %s=1: %s\n", weights_->rank(), ds41::cyclic4_ced::kTp3Cyclic3Env,
@@ -2559,9 +2580,25 @@ bool Ds41Tp4Runtime::resolve_tp2_compact_slots(bool is_mode_a, bool& out_compact
         return is_mode_a ? ds41::tp2_ws::count_slots(ds41::tp2_ws::cut_slots(tp2_ws_tails_, stride)) : 0u;
     };
     const bool auto_cap = tp2_stage_a::is_tp2_avg_cap_auto(std::getenv("DS41_TP2_AVG_CAP"));
-    const uint64_t own_vote = ds41::tp2_ws::slot_vote(
+    const int world = weights_->world_size();
+    const int wait = ds41::early_work::engram_in_wait_level(world, ds41::early_work::mask(), std::getenv("DS41_TP2_ENGRAM_IN_WAIT"));
+    namespace wl = ds41::tp2_wave_lm;
+    // Whether the banks are large enough for a stream is known later. Without one nothing starts early.
+    const uint64_t early = tp_policy_.short_last_chunk && is_mode_a && wl::env_prefill_stream() && wl::env_tp2_prefill_eid_wave()
+        ? wl::early_w13_vote(std::getenv("DS41_PREFILL_EARLY_W13"))
+        : 0ULL;
+    namespace ws = ds41::tp2_ws;
+    const auto output = [&](const __nv_bfloat16* p) {
+        const uintptr_t at = reinterpret_cast<uintptr_t>(p);
+        return ws::Span{at, at + static_cast<size_t>(c4_cand_sp_cap_) * kHiddenSize * sizeof(*p)};
+    };
+    const ws::SpOutputs outputs{output(d_sub_out_bf16_), output(d_sub_out_band_bf16_)};
+    const uint64_t sp = tp_policy_.sp_prefill && !ced_cyclic4_on()
+        ? ws::sp_vote(std::getenv("DS41_TP2_SP_SCRATCH"), is_mode_a && tp2_ws_mode_ != ws::Mode::Off, outputs) : 0ULL;
+    uint64_t own_vote = early | ds41::tp2_ws::slot_vote(
         local_ok != 0ULL, loan_slots(layout.stride_bytes), loan_slots(layout.raw.slot_bytes), auto_cap,
-        tp2_stage_a::large_banks_fit(weights_->world_size(), is_mode_a, auto_cap, read_host_mem_available_mib_cqsp64()));
+        tp2_stage_a::large_banks_fit(weights_->world_size(), is_mode_a, auto_cap, read_host_mem_available_mib_cqsp64())) | sp;
+    if (tp_policy_.sharded_engram && wait) own_vote |= ds41::tp2_ws::kVoteEngramWait;
     std::array<uint64_t, kWorldSize> votes{};
     const bool can_vote = static_cast<bool>(comm_.allgather_host_small);
     if (can_vote && !comm_.allgather_host_small(&own_vote, votes.data(), sizeof(uint64_t), comm_seq_++)) {
@@ -2569,6 +2606,7 @@ bool Ds41Tp4Runtime::resolve_tp2_compact_slots(bool is_mode_a, bool& out_compact
         return false;
     }
     const uint64_t* all = can_vote ? votes.data() : nullptr;
+    tp2_engram_in_wait_ = tp_policy_.sharded_engram ? ds41::tp2_ws::engram_wait_agreed(world, all) : wait;
     if (!ds41::tp2_ws::auto_cap_agreed(own_vote, weights_->world_size(), all)) {
         if (err_out) *err_out = "DS41_TP2_AVG_CAP=auto is set on one rank only";
         return false;
@@ -2576,6 +2614,24 @@ bool Ds41Tp4Runtime::resolve_tp2_compact_slots(bool is_mode_a, bool& out_compact
     out_compact = tp2_stage_a::compact_slots_agreed(local_ok != 0ULL, weights_->world_size(), all);
     out_loan    = ds41::tp2_ws::loan_slots_agreed(out_compact, own_vote, weights_->world_size(), all);
     out_large_banks = ds41::tp2_ws::large_banks_agreed(weights_->world_size(), own_vote, all);
+    tp2_early_w13_rows_ = wl::early_w13_agreed(all);
+    tp2_early_w13_chunk_ = false;
+    if (early != 0ULL) {
+        std::fprintf(stderr, "[ds41_tp2] rank=%d DS41_PREFILL_EARLY_W13=%d agreed=%d\n", weights_->rank(),
+                     static_cast<int>(early >> 3), tp2_early_w13_rows_);
+    }
+    const uint32_t before = out_loan;
+    if (ws::sp_agreed(weights_->world_size(), all, outputs, out_compact ? layout.stride_bytes : layout.raw.slot_bytes,
+                      tp2_ws_tails_, out_loan)) {
+        // Only the cyclic indexer uses these. Release before measuring MemAvailable for the expert slabs.
+        for (auto** p : {&d_c4_cblk_sp_, &d_c4_ccnt_sp_, &d_c4_local_topk_, &d_c4_local_topk_n_}) {
+            if (*p && !check_cuda(cudaFree(*p), "free the cyclic scratch", err_out)) return false;
+            *p = nullptr;
+        }
+        c4_cand_sp_cap_ = 0;
+        tp2_sp_scratch_ = out_loan > before ? 2 : 1;
+        std::fprintf(stderr, "[ds41_tp2] rank=%d cyclic scratch released, %u SP loan slots\n", weights_->rank(), out_loan - before);
+    }
     if (local_ok != 0ULL && !out_compact) {
         why = can_vote ? "the peer rank needs raw slots" : "no collective to agree with the peer rank";
     }
@@ -2620,7 +2676,10 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     tp2_step_id_                 = 1ULL;
     tp2_promo_in_wait_           = 0; // both also for a runtime that starts again with more nodes and returns below
     tp2_engram_in_wait_          = 0;
+    tp2_sp_scratch_              = 0;
+    tp2_shared_copy_slots_       = 0;
     tp2_pass_open_               = false;
+    tp2_rotate_idle_             = false;
     tp1_lm_subs_                 = 0;
     share_max_parts_             = 0;
     tp2_carveout_resident_bytes_ = 0ULL;
@@ -2713,7 +2772,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     // memory from the contiguous slabs of mode A.
     tp1_lm_subs_     = is_mode_a ? ds41::tp1_lm::max_subchunks_from_env(weights_->world_size()) : 0;
     tp1_lm_tail_     = tp1_lm_subs_ > 0 && ds41::tp1_lm::short_tail_from_env(weights_->world_size());
-    tp2_copy_slots_  = tp1_lm_subs_ > 0 ? ds41::tp1_lm::copy_slots_from_env(weights_->world_size()) : 0;
+    tp2_copy_slots_  = tp1_lm_subs_ > 0 || tp2_shared_copy_range_.begin ? ds41::tp1_lm::copy_slots_from_env(weights_->world_size()) : 0;
     share_max_parts_ = is_mode_a ? ds41::shared_prefill::max_parts_from_env(weights_->world_size()) : 0;
 
     tp2_staging_slots_ = tp2_stage_a::resolve_tp2_staging_slots_for_mode(
@@ -2757,7 +2816,9 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
                                               static_cast<uint64_t>(tp2_sweep_max_rows()),
                                               ds41::tp2_prefill_tma::env_pipe(offload_spec.inter_per_rank)) +
           (ds41::tp2_prefill_tma::join_from_env(weights_->world_size())
-               ? ds41::tp2_prefill_tma::join_bytes(static_cast<uint64_t>(tp2_sweep_max_rows())) : 0ULL)
+               ? ds41::tp2_prefill_tma::join_bytes(static_cast<uint64_t>(tp2_sweep_max_rows())) : 0ULL) +
+          (ds41::w2_group::env_switch(tp_policy_.w2_groups) && ds41::w2_group::world_ok(weights_->world_size()) && tp_policy_.one_w2 && tp2_one_w2_min_m_ > 0
+               ? ds41::w2_group::Tables::bytes(static_cast<size_t>(cfg_.max_batch_tokens) + 4u) : 0ULL)
         : 0ULL;
     const char* env_eviction = std::getenv("DS41_TP2_EVICTION");
     ds41::tp2::EvictionPolicy eviction{};
@@ -3104,8 +3165,6 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     tp2_promo_late_  = ds41::tp2_split_moe::promo_stream_on(is_mode_a, weights_->world_size(), std::getenv("DS41_TP2_PROMO_STREAM"));
     tp2_cold_beside_ = ds41::tp2_split_moe::cold_beside_on(is_mode_a, weights_->world_size(), std::getenv("DS41_TP2_COLD_BESIDE"));
     tp2_promo_in_wait_ = 0; // no setting turns the held copies on: this version of them can lose a copy
-    tp2_engram_in_wait_ = ds41::early_work::engram_in_wait_level(weights_->world_size(), ds41::early_work::mask(),
-                                                                 std::getenv("DS41_TP2_ENGRAM_IN_WAIT"));
     if (!alloc_dev_z(&d_tp2_work_ctrs_,     12u * sizeof(uint32_t), "d_tp2_work_ctrs") ||
         !alloc_dev_z(&d_tp2_combine_,       sizeof(ds41::tp2_split_moe::Tp2CombineState), "d_tp2_combine") ||
         (strip_ctr_bytes != 0ULL && !alloc_dev_z(&d_tp2_strip_ctrs_, strip_ctr_bytes, "d_tp2_strip_ctrs")) ||
@@ -3272,7 +3331,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     std::fprintf(stderr, "[ds41_tp2_nvme] rank=%d reads: at most %u KiB per drive command, expert file in %zu extents, %s%s%s\n",
                  weights_->rank(), dec_ucfg.drive.command_bytes / 1024u, dec_ucfg.drive.borders.size() + 1u,
                  dec_ucfg.align_bytes > 0u ? "aligned" : "plain", why_plain != nullptr ? ": " : "", why_plain != nullptr ? why_plain : "");
-    const bool ahead_tail = ds41::tp2::resolve_read_ahead_tail(std::getenv("DS41_OFFLOAD_READ_AHEAD_TAIL"));
+    const bool ahead_tail = ds41::tp2::resolve_read_ahead_tail(std::getenv("DS41_OFFLOAD_READ_AHEAD_TAIL"), tp_policy_.read_ahead_tail);
     if (ahead_tail) dec_ucfg.read_ahead_chunks = ds41::tp2::kReadAheadTailChunks;
 
     // Initialize primary decode and isolated prefill cold-bank io_uring engines (shared read-only O_DIRECT fd).
@@ -3424,11 +3483,24 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         }
     }
 
+    tp2_few_guesses_chunk_ = false;
+    tp2_few_guesses_rows_ = !prefill_stream || !tp_policy_.short_last_chunk ? 0 : static_cast<int>(
+        tp2_stage_a::resolve_clamped_u32_env(std::getenv("DS41_PREFILL_FEW_GUESSES"), 0u, 0u, 16384u));
+    if (tp2_few_guesses_rows_ > 0) {
+        std::fprintf(stderr, "[ds41_tp2] rank=%d DS41_PREFILL_FEW_GUESSES=%d\n", weights_->rank(), tp2_few_guesses_rows_);
+    }
+
     // Mode B would need a copy between two host buffers, which CUDA does not queue on a stream, and the path
     // without waves (DS41_TP2_PREFILL_EID_WAVE=0) has no point where a slot is free. Both run without the seed.
     tp2_prefill_seed_max_ = (is_mode_a && ds41::tp2_wave_lm::env_tp2_prefill_eid_wave())
         ? ds41::tp2_wave_lm::parse_tp2_prefill_seed_env(std::getenv("DS41_TP2_PREFILL_SEED"), weights_->world_size())
         : 0u;
+    tp2_seed_beside_chunk_ = false;
+    tp2_seed_beside_rows_ = !prefill_stream || !tp_policy_.short_last_chunk || !tp2_promo_late_ || tp2_prefill_seed_max_ == 0u
+        ? 0 : static_cast<int>(tp2_stage_a::resolve_clamped_u32_env(std::getenv("DS41_PREFILL_SEED_BESIDE"), 0u, 0u, 16384u));
+    if (tp2_seed_beside_rows_ > 0) {
+        std::fprintf(stderr, "[ds41_tp2] rank=%d DS41_PREFILL_SEED_BESIDE=%d\n", weights_->rank(), tp2_seed_beside_rows_);
+    }
     tp2_prefill_seed_rows_ = ds41::tp2_wave_lm::parse_tp2_prefill_seed_rows_env(
         std::getenv("DS41_TP2_PREFILL_SEED_ROWS"), weights_->world_size());
     tp2_new_chat_.init(tp2_prefill_seed_max_ > 0u && ds41::tp2::is_co_routed(eviction) &&
@@ -3436,6 +3508,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     tp2_prefill_seed_tag_ = ds41::tp2_wave_lm::prefill_seed_startup_tag(
         tp2_prefill_seed_max_, tp2_prefill_bank_slots_,
         !prefill_stream && ds41::tp2_wave_lm::env_tp2_prefill_bank0_prestream()); // as in tp2_bulk_cold()
+    tp2_prefill_seed_tag_ = ds41::tp2_wave_lm::short_last_chunk_startup_tag(tp2_prefill_seed_tag_, tp2_few_guesses_rows_, tp2_seed_beside_rows_);
 
     // Initialize double-buffered PrefillColdBankController (never mutates decode cache LRU)
     ds41::tp2::PrefillBankConfig pf_cfg{};
@@ -3475,6 +3548,9 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     pcfg.history_max        = read_ahead.history_max;
     pcfg.lookahead_whole    = tp2_router_pred_.enabled && tp2_router_pred_.whole;
     pcfg.lookahead_tail     = ahead_tail;
+    pcfg.keep_guesses = ds41::tp2::keep_guesses_from_env(weights_->world_size(), std::getenv("DS41_OFFLOAD_KEEP_GUESSES"));
+    pcfg.count_named        = tp2_router_pred_.mix && ds41::tp2::nvme_profile_env_enabled();
+    pcfg.engram_wait_two    = tp_policy_.sharded_engram && tp2_engram_in_wait_ != 0;
     pcfg.movers_behind_bytes = ds41::tp2::rotate_behind_from_env(std::getenv("DS41_TP1_ROTATE_BEHIND_MIB"));
     pcfg.enable_role_major_pipeline =
         ds41::tp::expert_blob_form(slot_bytes).valid() &&
@@ -3482,6 +3558,15 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     tp2_decode_doorbell_flags_ = ds41::tp2_split_moe::decode_doorbell_flags(
         pcfg.enable_role_major_pipeline, is_mode_a, weights_->world_size(), std::getenv("DS41_TP2_EARLY_PROMOTE"),
         tp2_promo_in_wait_ != 0);
+    const char* idle = std::getenv("DS41_TP1_ROTATE_IDLE");
+    tp2_rotate_idle_ = tp_policy_.rotate_idle && idle && std::strcmp(idle, "1") == 0 &&
+        tp2_drive_cells_ && tp2_drive_cells_.may_swap() && !pcfg.movers_behind_bytes &&
+        (tp2_decode_doorbell_flags_ & ds41::tp2::kTp2DoorbellFlagEarlyPromote) != 0u;
+    if (tp2_rotate_idle_ && pcfg.keep_guesses) { // both leave experts in the cells of the misses
+        if (err_out) *err_out = "DS41_TP1_ROTATE_IDLE=1 and DS41_OFFLOAD_KEEP_GUESSES=1 use the same buffers, choose one of them";
+        return false;
+    }
+    if (idle && std::strcmp(idle, "1") == 0) std::fprintf(stderr, "[ds41_tp2] DS41_TP1_ROTATE_IDLE active=%d\n", int(tp2_rotate_idle_));
     if (!tp2_proxy_.init(pcfg,
                          &tp2_cache_dir_,
                          &tp2_uring_,
@@ -3504,7 +3589,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
             if (!tp2_router_pred_.predicts(target - 1, 1) || !weights_->has_layer(target) || !weights_->has_layer(target - 1)) continue;
             const LayerWeights& to = weights_->layer(target);
             const LayerWeights& from = weights_->layer(target - 1);
-            // Guesses only happen for bf16 gates (`usable` in launch_offload_router_pred).
+            // Guesses only happen for bf16 gates (guesses_layer).
             if (to.ffn_gate_weight.dtype != ds41::pack::DTYPE_BF16) continue;
             const bool norms = to.ffn_norm.dtype == ds41::pack::DTYPE_BF16 && from.ffn_norm.dtype == ds41::pack::DTYPE_BF16;
             if (!check_cuda(ds41::guess_gate::launch_build(
@@ -3518,6 +3603,24 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     }
 
     tp2_pf_tma_ready_ = init_tp2_prefill_tma(caps);
+    if (tp_policy_.shared_copy && ds41::parse_bool_with_default(std::getenv("DS41_PREFILL_SHARED_COPY"), false)) {
+        std::vector<uint8_t*> refs;
+        ds41::tp2_ws::Owner full;
+        full.large = 1; // as in a shared pass
+        if (tp2_join_on_ && share_max_parts_ > 1) {
+            ds41::tp2_prefill_tma::shared_copy_refs(0, ds41::tp2_prefill_tma::kSharedCopyMinRows, full, tp2_shared_copy_range_, tp2_ws_slots_,
+                tp2_pf_slot_index_, tp2_pool_backing_.resident_slot_stride(), tp2_copy_slots_, refs);
+        }
+        tp2_shared_copy_slots_ = refs.size();
+        if (refs.empty()) {
+            std::fprintf(stderr, "[ds41_tp2] WARNING: DS41_PREFILL_SHARED_COPY has no effect: needs DS41_PREFILL_SHARED, "
+                         "DS41_PREFILL_JOIN_CHUNKS, DS41_PREFILL_COPY_COLD, DS41_TP2_WS_LOAN and free scratch memory\n");
+        } else {
+            std::fprintf(stderr, "[ds41_tp2] shared prefill passes copy cold experts to %zu scratch slots of %llu B\n", refs.size(),
+                         static_cast<unsigned long long>(tp2_pool_backing_.resident_slot_stride()));
+        }
+    }
+    tp2_group_ready_  = tp2_pf_tma_ready_ && init_tp2_groups();
     // It needs the slots of the stream, and the seed's reason not to run on Mode B holds here too.
     tp2_idle_.init(is_mode_a && tp2_pf_stream_.ready() && ds41::tp2::is_co_routed(eviction)
         ? ds41::tp2_idle::parse_per_layer(std::getenv("DS41_TP2_IDLE_LOAD"), weights_->world_size()) : 0u,
@@ -3548,10 +3651,12 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
                  ds41::tp2::eviction_policy_name(eviction));
     if (tp2_proxy_.lookahead_enabled()) {
         std::fprintf(stderr,
-                     "[ds41_tp2] rank=%d next-layer read-ahead on: up to %u experts per layer, %llu MiB, w2=%d reach=%d first=%d tail=%d gate4=%d learn=%d, guessed %s\n",
+                     "[ds41_tp2] rank=%d next-layer read-ahead on: up to %u experts per layer, %llu MiB, w2=%d reach=%d first=%d tail=%d gate4=%d learn=%d%s%s, guessed %s\n",
                      weights_->rank(), read_ahead.max_guesses, static_cast<unsigned long long>(ahead_bytes >> 20),
                      tp2_router_pred_.whole ? 1 : 0, tp2_router_pred_.two_layers ? 2 : 1, static_cast<int>(tp2_router_pred_.start),
                      pcfg.lookahead_tail ? 1 : 0, d_tp2_pred_gate4_ != nullptr ? 1 : 0, d_tp2_pred_correction_ != nullptr ? 1 : 0,
+                     tp2_router_pred_.mix ? " mix=1" : "",
+                     tp2_router_pred_.tile ? " tile=1" : "",
                      tp2_router_pred_.by_misses    ? "by the router of the next layer while experts are missing that past requests do not name, else from past requests (DS41_OFFLOAD_ROUTER_PRED=0: only those, DS41_TP2_LOOKAHEAD_MAX=0 turns it off)"
                      : read_ahead.history_max > 0u ? "from past requests (DS41_TP2_LOOKAHEAD_MAX=0 turns it off)"
                                              : "by the router of the next layer (DS41_OFFLOAD_ROUTER_PRED=0 turns it off)");
@@ -3652,6 +3757,12 @@ void Ds41Tp4Runtime::destroy_nvme_offload(bool preserve_gpu_bufs) noexcept {
     release_slab(tp2_probation_slab_);
     for (auto& slab : tp2_writable_slabs_) release_slab(slab);
     release_slab(tp2_pad_slab_);
+    if (tp2_engram_in_wait_ && weights_ && tp_policy_.sharded_engram) {
+        std::fprintf(stderr, "[ds41_tp2] rank=%d L14 miss=%llu deadline=%llu aborted=%llu\n", weights_->rank(),
+                     static_cast<unsigned long long>(early_stats_.l14_miss), static_cast<unsigned long long>(early_stats_.l14_deadline),
+                     static_cast<unsigned long long>(early_stats_.l14_aborted));
+        early_stats_.l14_miss = early_stats_.l14_deadline = early_stats_.l14_aborted = 0;
+    }
     if (tp2_router_pred_.by_misses) {
         const ds41::router_pred::GuessSwitch& g = tp2_guess_switch_;
         std::fprintf(stderr, "[ds41_tp2] rank=%d guesses by the router in %llu of %llu decode passes, %llu changes\n", weights_ ? weights_->rank() : -1,
@@ -3740,6 +3851,7 @@ void Ds41Tp4Runtime::destroy_nvme_offload(bool preserve_gpu_bufs) noexcept {
     freep(d_tp2_join_expert_rows_);
     freep(d_tp2_join_pair_rw_);
     freep(d_tp2_join_pair_slot_);
+    release_tp2_groups(preserve_gpu_bufs);
 
     tp2_doorbell_dev_ = nullptr;
     freeh(tp2_doorbell_host_);
@@ -3764,6 +3876,7 @@ void Ds41Tp4Runtime::destroy_nvme_offload(bool preserve_gpu_bufs) noexcept {
 
 bool Ds41Tp4Runtime::prewarm_prefill_cluster_agreed(std::string* error) {
     Ds41Tp4Runtime& rt = *this;
+    short_prefill_mask_ = 0;
     if (!rt.is_initialized() || !rt.weights_) return false;
     if (!rt.tp_policy_.sp_prefill) return true;
     const int W = rt.weights_->world_size();
@@ -3786,19 +3899,40 @@ bool Ds41Tp4Runtime::prewarm_prefill_cluster_agreed(std::string* error) {
     using Plan = std::array<uint8_t, prefill_cqsp64::kDecCqsp64EndLayer + 1>;
     Plan plan{};
     plan.back() = enc | (dec << 1) | (phys << 2) | (sp << 3) | (all_chunks << 4);
+    // The three high bits offer the parts of DS41_SHORT_PREFILL. Only parts that every rank offers are used.
+    int mask = sp ? cyclic4_ced::short_mask(W) : 0;
+    if (mask & cyclic4_ced::kBlockExperts) {
+        bool ready = p24d_smem_ok_ && d_p16a_work_items_ && d_p16a_num_work_ && d_moe_sparse_ei_ &&
+                     env_prefill_moe_hybrid_w1w3() && ds41::p37b::ced_sized_w1w3() &&
+                     prefill_moe_tma::env_moe_tma_w1w3_mode() && prefill_w1w3_p24d::env_w1w3_p24d_mode();
+        for (int l = cfg_.start_layer; ready && l < cfg_.end_layer; ++l)
+            ready = weights_->has_layer(l) && weights_->layer(l).experts.tma_w1w3_valid;
+        if (!ready) mask &= ~cyclic4_ced::kBlockExperts;
+    }
+    plan.back() |= mask << 5;
     for (int l = 0; l < prefill_cqsp64::kDecCqsp64EndLayer; ++l) {
         const auto& lw = rt.weights_->layer(l);
         if (rt.enc_cqsp64_layers_[l].ready) plan[l] = 1;
         else if ((l < kNumEncoderLayers ? enc : dec) && cqsp64_shard_eligible(lw))
             plan[l] = lw.attn_sink.dtype == pack::DTYPE_F32 ? 4 : 2;
     }
+    const int requested = mhc_behind_ar_ ? ds41::force_prefill_fast::mhc_rows_from_env() : 0;
+    Plan vote = plan;
+    ds41::force_prefill_fast::put_mhc_rows(vote.data(), requested);
     Plan peers[kWorldSize]{}; // the gather fills one entry per rank
     if (!rt.comm_.allgather_host_small ||
-        !rt.comm_.allgather_host_small(plan.data(), peers, sizeof(plan), rt.comm_seq_++))
+        !rt.comm_.allgather_host_small(vote.data(), peers, sizeof(vote), rt.comm_seq_++))
         return fail("CQSP-64 startup agreement failed");
+    const int agreed = ds41::force_prefill_fast::agree_mhc_rows(peers, W);
+    plan.back() &= 31;
     for (int r = 0; r < W; ++r) {
+        mask &= peers[r].back() >> 5;
+        peers[r].back() &= 31;
         if (peers[r] != plan) return fail("CQSP-64 startup plans differ across ranks");
     }
+    prefill_mhc_rows_ = agreed;
+    if (requested) std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_PREFILL_MHC_ROWS=%d agreed=%d\n",
+                                weights_->rank(), requested, agreed);
     if (!sp) return true;
 
     // A budget rejection or coordinated OOM is a normal fallback.
@@ -3839,6 +3973,7 @@ bool Ds41Tp4Runtime::prewarm_prefill_cluster_agreed(std::string* error) {
     const bool healthy = !rt.comm_.check_fault || rt.comm_.check_fault();
     if (!rt.cluster_all_ranks_ok(synced && healthy, 1ULL))
         return fail("CQSP-64 startup stream or transport fault");
+    short_prefill_mask_ = mask;
     return true;
 }
 
@@ -4813,6 +4948,8 @@ void Ds41Tp4Runtime::destroy() {
                 log_new_faults();
                 const ds41::router_guard::FaultSink* none = nullptr;
                 (void)cudaMemcpyToSymbol(ds41::router_guard::g_fault_sink, &none, sizeof(none));
+                const uint32_t* no_word = nullptr;
+                (void)cudaMemcpyToSymbol(ds41::router_guard::g_ring_fault, &no_word, sizeof(no_word));
             }
         }
         freeh(h_fault_sink_);
