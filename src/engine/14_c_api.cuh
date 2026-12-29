@@ -2079,7 +2079,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 std::fprintf(stderr, "[ds41_tp4] rank=%u DS41_SHORT_PREFILL=%s: parts in use %d (1 split from %d rows, "
                              "2 decoder attention, 4 experts)%s\n", cfg->rank, v, eng->tp4_runtime.short_prefill_parts(),
                              ds41::force_prefill_fast::kSp256MinRows,
-                             prewarm_cqsp64 ? "" : ", none without DS41_PREWARM_CQSP64=1");
+                             eng->tp4_runtime.short_prefill_parts() ? "" :
+                                 ", none: needs a value from 1 to 7, four nodes, DS41_SP_PREFILL and DS41_PREWARM_CQSP64");
             }
 
             // Open optional NVMe KV tier BEFORE final VMM boot floor verification and READY log

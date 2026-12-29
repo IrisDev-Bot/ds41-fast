@@ -564,7 +564,7 @@ struct AsyncEngramMesh {
     struct { bool compact_engram = true; } tp_policy_;
     struct { bool direct_mr_active() const noexcept { return true; } } ring_proxy_;
     bool connected_ = true, poisoned_ = false, ring_direct_enabled_ = true, ring_decode_ag_enabled_ = true;
-    bool ring_prefill_ag_enabled_ = true, ring_prefill_rs_enabled_ = true;
+    bool sp_prefill_enabled_ = true, ring_prefill_ag_enabled_ = true, ring_prefill_rs_enabled_ = true;
     size_t ring_max_elems_ = size_t(1024) * ds41::kHiddenSize;
     bool ring_direct_active() const noexcept { return true; }
 #include "prefill_ctrl_async.inc"
@@ -579,6 +579,9 @@ void test_async_engram_links() {
         m.ring_prefill_rs_enabled_ = !(off & 2);
         for (int rows : {256, 400, 639}) assert(!m.can_async_engram_roce(rows));
         assert(m.can_async_engram_roce(96)); // a decode step has no prefill exchange
+        m.sp_prefill_enabled_ = false;       // no chunk is split
+        for (int rows : {96, 256, 400, 639, 1024}) assert(m.can_async_engram_roce(rows));
+        m.sp_prefill_enabled_ = true;
     }
     std::printf("[PASS] test_async_engram_links (no Engram thread beside a split chunk on the host links)\n");
 }

@@ -1022,7 +1022,12 @@ int compare_turns(Rig& rig, const std::vector<int>& ends, const char* turns_mode
     if (use_replay) {
         int split = 0;
         for (const auto& d : got.chunk_diags.back()) split += d.sp_layers > 0;
-        std::printf("replay: last chunk of %d rows, split on %d ranks\n", got.chunk_diags.back()[0].ma, split);
+        const int rows = got.chunk_diags.back()[0].ma;
+        std::printf("replay: last chunk of %d rows, split on %d ranks\n", rows, split);
+        const char* parts = std::getenv("DS41_SHORT_PREFILL");
+        if (parts && std::atoi(parts) & 1) // asked for: also fails if the ranks never agreed on it
+            CHECK_TRUE(split == ds41::kWorldSize && rows >= ds41::force_prefill_fast::kSp256MinRows &&
+                       rows < ds41::prefix_resume::kSpMinRows, "replay: the last chunk is not a short one split on all ranks");
     }
     if (use_p32k || use_micro || use_replay) return bad;
     return bad && smallest > ds41::prefix_resume::kBinvSmallMaxM;
@@ -1266,6 +1271,7 @@ int compare_short(Rig& rig, const std::vector<int>& lens) {
     rig.prewarm();
     rig.engram_quarters = true;
     CHECK_TRUE(rig.rts[0].l20_ckpt_active(), "short: needs DS41_L20_CKPT=1");
+    for (auto& rt : rig.rts) CHECK_TRUE(rt.keep_dspark_seed_rows(), "short: no room for the rows of the draft model");
     TurnBase base;
     std::string log;
     CHECK_TRUE(!lens.empty(), "short: missing row count");

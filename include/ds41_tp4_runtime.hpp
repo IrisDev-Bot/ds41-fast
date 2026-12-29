@@ -2942,6 +2942,13 @@ public:
     void set_swa_boundary_ag_enabled(bool en) noexcept { swa_boundary_ag_enabled_ = en; }
     // Last 128 rows of the last prefill for the draft model: [128, taps, 5120].
     const __nv_bfloat16* dspark_seed_rows() const noexcept { return d_dspark_seed_taps_; }
+    // Weights without a draft model have no buffer for these rows. With one the prefill writes them, and nothing reads them.
+    bool keep_dspark_seed_rows() noexcept {
+        if (d_dspark_seed_taps_ != nullptr) return true;
+        const size_t bytes = static_cast<size_t>(kSwaWindow) * static_cast<size_t>(dspark_num_taps_) * kHiddenSize * sizeof(__nv_bfloat16);
+        return cudaMalloc(reinterpret_cast<void**>(&d_dspark_seed_taps_), bytes) == cudaSuccess &&
+               cudaMemset(d_dspark_seed_taps_, 0, bytes) == cudaSuccess;
+    }
     const uint8_t* l20_ckpt_data() const noexcept { return d_l20_ckpt_; }
     ds41::l20_ckpt::Store& l20_ckpt_store() noexcept { return l20_store_; }
 #endif
