@@ -16,7 +16,7 @@ use crate::json_schema::{self, CompiledSchema};
 use crate::response_store::{above_free_part, heap_bytes, waiting_bytes, History, ResponseStore, StoreLimits};
 use crate::think_budget::{Budget, Constraint};
 use crate::tokenizer1214::BpeTokenizer1214;
-use crate::{ffi, http_json_error, json_escape, parse_json, vision, EngineBackend, GenerationError, JsonVal};
+use crate::{error_text, ffi, http_json_error, json_escape, parse_json, vision, EngineBackend, GenerationError, JsonVal};
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::io::{Read, Write};
@@ -37,10 +37,11 @@ pub fn store() -> &'static ResponseStore {
 // ---- Errors: every fallible step returns a complete HTTP error response ----
 
 fn error(status: &str, kind: &str, param: Option<&str>, code: Option<&str>, message: &str) -> String {
-    let quoted = |v: Option<&str>| v.map_or("null".to_string(), js);
+    let text = |v: &str| format!("\"{}\"", error_text(v));
+    let quoted = |v: Option<&str>| v.map_or("null".to_string(), text);
     let body = format!(
         "{{\"error\":{{\"message\":{},\"type\":\"{kind}\",\"param\":{},\"code\":{}}}}}",
-        js(message),
+        text(message),
         quoted(param),
         quoted(code)
     );
