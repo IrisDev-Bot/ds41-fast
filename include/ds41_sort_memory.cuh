@@ -88,19 +88,19 @@ public:
             if (handles_.size() % kLookEvery == 0) { // with access given first: page and access tables cost 3 % on top
                 if (!open_to_gpu(dev)) return no();
                 if (available_bytes() < floor + std::min(kLookEvery, most - handles_.size()) * (page_sort::kPageBytes + kTableBytes)) break;
-                if (late()) return kLate;
+                if (late()) break; // the last pages of memory in small pieces take longest
             }
             CUmemGenericAllocationHandle h = 0;
             const CUresult e = cuMemCreate(&h, page_sort::kPageBytes, &prop, 0);
-            if (e == CUDA_ERROR_OUT_OF_MEMORY) { failed_ = true; break; } // nine tenths are enough
+            if (e == CUDA_ERROR_OUT_OF_MEMORY) { failed_ = true; break; } // nine tenths are enough, also at the limit
             if (e != CUDA_SUCCESS) return no();
             handles_.push_back(h);
             if (cuMemMap(base_ + mapped_, page_sort::kPageBytes, 0, h, 0) != CUDA_SUCCESS) return no();
             mapped_ += page_sort::kPageBytes;
         }
         if (!open_to_gpu(dev)) return no();
-        if (late()) return kLate;
-        return handles_.size() * 10 >= most * 9 ? "" : "only a part of the free memory could be taken"; // sorting a part leaves the rest as it was
+        if (handles_.size() * 10 >= most * 9) return "";
+        return late() ? kLate : "only a part of the free memory could be taken"; // sorting a part leaves the rest as it was
     }
 
     // No mapping any more, the pages are still held. false: something is still there, and stays until the process ends.
