@@ -304,6 +304,7 @@ std::vector<Row> table() {
         {"DS41_DECODE_MAX_M", "192", kValue, [] {
             return n(ds41::conc_unify::decode_max_m(std::getenv("DS41_DECODE_MAX_M"))); }},
         {"DS41_CONC_UNIFY", "1", kOn, [] { return b(ds41::conc_unify::env_conc_unify()); }},
+        {"DS41_MID_CONC_DRAFT", "0", kOptIn, [] { return b(ds41::conc_unify::DraftPolicy{}.mid_conc); }},
         {"DS41_C64_COPY_ONLY", "1", kOn, [] { return b(ds41::conc_unify::parse_c64_copy_only_env(std::getenv("DS41_C64_COPY_ONLY"))); }},
         {"DS41_SPEC_MEM", "0", kOptIn, [] { return b(ds41::explicit_opt_in("DS41_SPEC_MEM")); }},
         {"DS41_PB_CERT_BV", "0", kOptIn, {}, flags, "env_flag_with_alias(\"DS41_PB_CERT_BV\", nullptr, false)"},
@@ -355,6 +356,7 @@ std::vector<Row> table() {
         {"DS41_VISION_VIT_MMA", "1", kOn, [] { return b(ds41::vision_vit_mma::env_enabled()); }},
         {"DS41_VISION_ASYNC", "0", kOptIn, [] { return b(ds41::vision_job::env_enabled()); }},
         {"DS41_VISION_ASYNC_QUANTUM_MS", "40", kValue, [] { return n(ds41::vision_job::env_quantum_ms()); }},
+        {"DS41_VISION_STEP", "0", kOptIn, {}, "front/src/main.rs", "std::env::var(\"DS41_VISION_STEP\").as_deref() == Ok(\"1\")"},
         {"DS41_SYNC_OVERLAP_AUTOSEED", "0", kOptIn, [] { return b(ds41::sync_opt::env_sync_overlap_autoseed()); }},
         {"DS41_SYNC_ASYNC_CKPT", "0", kOptIn, [] { return b(ds41::sync_opt::env_sync_async_ckpt()); }},
         {"DS41_SYNC_BATCH_PREFIX_SAMPLE", "0", kOptIn, [] { return b(ds41::sync_opt::env_sync_batch_prefix_sample()); }},
@@ -472,6 +474,8 @@ std::vector<Row> table() {
             // On at one node only.
             const auto on = [](int w) { return ds41::router_pred::config_from_env(w).learn; };
             return on(2) || on(3) || on(4) ? "other" : b(on(1)); }},
+        {"DS41_OFFLOAD_ROUTER_PRED_TILE", "0", kOptIn, [] {
+            return b(ds41::router_pred::config_from_env(1).tile || ds41::router_pred::config_from_env(2).tile); }},
         {"DS41_OFFLOAD_ROUTER_PRED_MIX", "0", kOptIn, [] {
             return b(ds41::router_pred::config_from_env(1).mix || ds41::router_pred::config_from_env(2).mix); }},
         {"DS41_OFFLOAD_DOORBELL_FIRST", "1", kOn, [] {
@@ -564,6 +568,7 @@ std::vector<Row> table() {
              return row_plan_from_env(2) == 0u && row_plan_from_env(3) == 0u && row_plan_from_env(4) == 0u
                  ? n(static_cast<int>(row_plan_from_env(1))) : std::string("other");
          }},
+        {"DS41_OFFLOAD_TAIL_PRICE", "0", kOptIn, [] { return b(ds41::tp2::DynamicKConfig::for_world(1).tail_price); }},
         {"DS41_TP2_EVICTION", "corouted-next", kValue, [] {
              // The same on two nodes.
              ds41::tp2::EvictionPolicy p{}, p2{};
@@ -606,6 +611,8 @@ std::vector<Row> table() {
              using ds41::tp2_prefill_tma::join_from_env;
              return b(join_from_env(1) && !join_from_env(2));
          }},
+        {"DS41_TP1_BLOCK_W2", "0", kOptIn, [] {
+            return b(ds41::tp2_prefill_tma::parse_block_w2(std::getenv("DS41_TP1_BLOCK_W2"), 1, true)); }},
         {"DS41_PREFILL_COPY_COLD", "1", kOn, [] {
              // On at one node only.
              using namespace ds41::tp1_lm;
