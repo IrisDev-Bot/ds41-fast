@@ -231,9 +231,9 @@ With the measured prices the planner checks fewer drafts, for prose at 128K 159 
 | Thinking, 12K and more | +1.5 and +2.4% | not measured |
 | Code, 12K and more | +0.6 and +1.7% | 0.0 and +1.1% |
 
-All 440 answers of this test were identical. That is no promise for every setting: only with the default `DS41_SPEC_VERIFY_MODE=gumbel` does a seed always give the same text, whatever is drafted. Up to 8K nothing changes. The prices are constants from this measurement, at one clock. They hold for steps with one request; steps with several keep the older estimate, and so do one, three and four Sparks, until they are measured in the same way.
+All 440 answers of this test were identical. That is no promise for every setting: only with the defaults `DS41_SPEC_VERIFY_MODE=gumbel` and `DS41_BATCH_INVARIANT_EXACT=1` does a seed always give the same text, whatever is drafted. Up to 8K nothing changes. The prices are constants from this measurement, at one clock. Only the planner of a single request uses them. Several requests at once keep the older estimate, for their plans and for their copies, and so do one, three and four Sparks, until they are measured in the same way.
 
-`DS41_C1_TREE_KV_FLOOR_16K_MS`, `_32K_MS`, `_64K_MS` and `_128K_MS` replace the price at that length. The number is the fixed part of a step, before the time of its rows, not a whole step: 47.41 on two Sparks plus what the length adds. If a step at 64K takes 5&nbsp;ms longer than a short one, set `DS41_C1_TREE_KV_FLOOR_64K_MS=52.41`. A value below that of the shorter length is raised to it. Your own values also hold for steps with several requests.
+`DS41_C1_TREE_KV_FLOOR_16K_MS`, `_32K_MS`, `_64K_MS` and `_128K_MS` replace the price at that length. The number is the fixed part of a step, before the time of its rows, not a whole step: 47.41 on two Sparks plus what the length adds. If a step at 64K takes 5&nbsp;ms longer than a short one, set `DS41_C1_TREE_KV_FLOOR_64K_MS=52.41`. A value below that of the shorter length is raised to it. They also replace the older estimate where it is still used.
 
 ### Longer copies
 

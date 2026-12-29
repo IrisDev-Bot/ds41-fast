@@ -20,8 +20,8 @@
 
 namespace ds41::tp3_cost {
 
-// What a longer KV cache adds to a step of ONE stream, in ms, at 16K, 32K, 64K and 128K tokens, by the number of ranks. Nothing
-// up to 8K. Between two lengths the planner goes in a straight line, behind 128K the last value stays.
+// What a longer KV cache adds to a step for the planner of ONE stream, in ms, at 16K, 32K, 64K and 128K tokens, by the number
+// of ranks. Nothing up to 8K. Between two lengths it goes in a straight line, behind 128K the last value stays.
 //   Two ranks: measured on 28 December 2026 with v0.20.3 at 2,200 MHz. 10,249 whole steps after 2K, 12K, 41K and 128K tokens,
 //   compared at equal rows, forks and experts from the drive: -0.15, +0.32 and +0.53 ms. The value at 41K stands for 32K and
 //   64K, twice the value at 12K for 16K, never below 0 and never less for a longer cache. Only step times went in, not which
@@ -42,13 +42,8 @@ struct Scale {
     double first_row = 1.0; // a step that verifies one row
     double more_rows = 1.0; // what each further row adds
     double expert    = 1.0; // an extra routed expert, and so a sibling or continuation row
-    double context   = 1.0; // what a longer KV cache adds, for the planner of several streams
-    LongMs long_ms   = kLongMs[4]; // the same for one stream, in ms, not scaled
-    // The older estimate on the same scale, for steps with several streams, where the measured prices have not been tried yet.
-    constexpr LongMs older_long_ms() const noexcept {
-        const auto& o = kLongMs[4].at;
-        return {{o[0] * context, o[1] * context, o[2] * context, o[3] * context}};
-    }
+    double context   = 1.0; // what a longer KV cache adds
+    LongMs long_ms   = kLongMs[4]; // the same for the planner of one stream, in ms, not scaled
 
     constexpr bool on() const noexcept { return first_row != 1.0; }
     constexpr double step(double ms, double one_row_ms) const noexcept {
