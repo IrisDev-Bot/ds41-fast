@@ -14739,6 +14739,106 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         assert!((Duration::from_secs(2)..Duration::from_millis(3400)).contains(&t0.elapsed()), "{:?}", t0.elapsed());
     }
 
+    /// `n` pictures of 1024x1024, 12.3 MiB of pixels each, that `cache` has seen. They wait as files, so nothing is decoded.
+    fn large_known_images(cache: &vision_cache::FeatureCache, n: usize) -> Vec<String> {
+        let grid = vision_cache::Grid { n_vit_h: 74, n_vit_w: 74, n_llm_h: 25, n_llm_w: 25, span_tokens: 652 };
+        let urls: Vec<_> = (0..n).map(|i| tagged_png_url(&format!("large-{i}"))).collect();
+        urls.iter().for_each(|url| cache.admit(cache.source_id(&vision::parse_data_image_url(url).unwrap()), grid, None));
+        urls
+    }
+
+    /// What the engine says about each image before it looks at the free RAM. The first `prefix` ones are in the reused prefix.
+    fn as_the_engine_says(images: &mut [vision::PreparedImage], prefix: usize) {
+        for (i, img) in images.iter_mut().enumerate() {
+            let r = img.ffi_ref(false);
+            let missing = r.patches_f32.is_null() && r.features_bf16.is_null();
+            img.result = if i < prefix { ffi::DS41_IMAGE_SKIPPED } else if missing { ffi::DS41_IMAGE_NEEDED } else { 0 };
+        }
+    }
+
+    /// The engine looks at the free RAM before it asks for pixels. If these never fit, the answer is the 400 all the same. In every
+    /// other case it stays the 503: another time can help.
+    #[test]
+    fn too_little_ram_does_not_hide_pixels_that_never_fit() {
+        let cache = vision_cache::FeatureCache::new(0, 0, false, Box::new(|| None));
+        cache.activate(b"w");
+        let urls = large_known_images(&cache, 41);
+        let prepared = |n: usize| -> Vec<_> {
+            urls[..n].iter().map(|u| vision::resolve_image(vision::parse_data_image_url(u).unwrap(), &cache).unwrap()).collect()
+        };
+        let short = Err(vision::SubmitResolveError::Engine(ffi::DS41_ERR_OOM_FLOOR));
+        // One submit, refused for the RAM, after the engine has said something about the images or before.
+        let ask = |n: usize, prefix: Option<usize>, encode: Option<&mut vision::EncodeFn>| {
+            vision::submit_resolving_with(&cache, vec![0], prepared(n), None, &|| false, encode, |p, mut imgs| {
+                if let Some(prefix) = prefix { as_the_engine_says(&mut imgs, prefix); }
+                (ffi::DS41_ERR_OOM_FLOOR, (), p, imgs)
+            })
+        };
+        let never = ask(21, Some(0), None).unwrap_err().rc();
+        assert!(vision::never_fit_text(never).is_some_and(|t| t.contains("need 258 MiB, the server takes 256 MiB")), "{never}");
+        assert_eq!(ask(20, Some(0), None), short, "246 MiB fit");
+        assert_eq!(ask(41, Some(21), None), short, "21 of them are in the reused prefix");
+        assert_eq!(ask(41, Some(20), None), Err(vision::SubmitResolveError::Engine(never)), "one more is not");
+        assert_eq!(ask(41, None, None), short, "the engine said nothing about them");
+        let mut encode = |_: vision::EncodeInput| -> Result<vision_cache::FeatureBuf, _> { panic!("no job") };
+        assert_eq!(ask(21, Some(0), Some(&mut encode)), short, "encoder jobs take one after another");
+
+        // The second submit is refused before the engine sees it, so the images still have what it said to the first one.
+        let two = ["small-0", "small-1"].map(|tag| {
+            let raw = vision::parse_data_image_url(&tagged_png_url(tag)).unwrap();
+            cache.admit(cache.source_id(&raw), vision_cache::Grid { n_vit_h: 39, n_vit_w: 39, n_llm_h: 13, n_llm_w: 13, span_tokens: 184 }, None);
+            vision::resolve_image(raw, &cache).unwrap()
+        });
+        let mut submits = 0;
+        let rc = vision::submit_resolving_with(&cache, vec![0], two.into(), None, &|| false, None, |p, mut imgs| {
+            submits += 1;
+            if submits == 1 { as_the_engine_says(&mut imgs, 0); }
+            assert!(submits == 1 || imgs.iter().all(|i| i.result == ffi::DS41_IMAGE_NEEDED && !i.patches_f32.is_empty()));
+            (if submits == 1 { ffi::DS41_ERR_IMAGE_DATA } else { ffi::DS41_ERR_OOM_FLOOR }, (), p, imgs)
+        });
+        assert_eq!((rc, submits), (short, 2));
+    }
+
+    /// The same as the clients see it, with every API that takes images, streamed or not.
+    #[test]
+    fn too_little_ram_and_too_many_pixels_in_every_api() {
+        struct ShortOfRam;
+        impl EngineBackend for ShortOfRam {
+            fn max_model_len(&self) -> usize { 1 << 20 }
+            fn vision_enabled(&self) -> bool { true }
+            fn metrics_snapshot(&self) -> ffi::Ds41Metrics { ffi::Ds41Metrics::default() }
+            fn submit_request<'a>(&'a self, _: &ffi::Ds41ReqParams, _: Vec<i32>) -> Result<StepRecv<'a>, i32> { panic!("without images") }
+            fn submit_request_vl<'a>(&'a self, _: &ffi::Ds41ReqParams, prompt: Vec<i32>, images: Vec<vision::PreparedImage>) -> Result<StepRecv<'a>, i32> {
+                Err(vision::submit_resolving(vision_cache::global(), prompt, images, |p, mut imgs| {
+                    as_the_engine_says(&mut imgs, 0);
+                    (ffi::DS41_ERR_OOM_FLOOR, (), p, imgs)
+                }).unwrap_err())
+            }
+        }
+        vision_cache::global().activate(b"test-weights");
+        let (urls, tok) = (large_known_images(vision_cache::global(), 21), default_fallback_tokenizer());
+        let list = |n: usize, item: fn(&String) -> String| urls[..n].iter().map(item).collect::<Vec<_>>().join(",");
+        for stream in [false, true] {
+            let answers = |n: usize| {
+                let blocks = list(n, |u| format!(r#"{{"type":"image_url","image_url":{{"url":"{u}"}}}}"#));
+                let chat = format!(r#"{{"max_tokens":1,"stream":{stream},"messages":[{{"role":"user","content":[{blocks}]}}]}}"#);
+                let blocks = list(n, |u| format!(r#"{{"type":"input_image","image_url":"{u}"}}"#));
+                let input = format!(r#"{{"store":false,"stream":{stream},"input":[{{"role":"user","content":[{blocks}]}}]}}"#);
+                let mut out = [Vec::new(), Vec::new(), Vec::new()];
+                assert!(try_serve_openai_chat_live(&ShortOfRam, tok, &http_post("/v1/chat/completions", &chat), &mut out[0], &|| false));
+                assert!(try_serve_anthropic_messages_live(&ShortOfRam, tok, &http_post("/v1/messages", &chat), &mut out[1], &|| false));
+                assert!(responses::serve(&ShortOfRam, tok, responses::store(), false, http_post("/v1/responses", &input), &mut out[2], &|| false).is_none());
+                out.map(|o| String::from_utf8(o).unwrap())
+            };
+            for r in answers(21) {
+                assert!(r.starts_with("HTTP/1.1 400 ") && r.contains("need 258 MiB, the server takes 256 MiB at a time") && !r.contains("Retry-After"), "{r}");
+            }
+            for (r, status) in answers(20).iter().zip(["503", "529", "503"]) {
+                assert!(r.starts_with(&format!("HTTP/1.1 {status} ")) && r.contains("not enough free memory") && r.contains("\r\nRetry-After: "), "{r}");
+            }
+        }
+    }
+
     /// The reusable prefix gets shorter between the attempts: only the images that it no longer holds are decoded.
     #[test]
     fn a_shrinking_prefix_decodes_only_what_is_needed() {

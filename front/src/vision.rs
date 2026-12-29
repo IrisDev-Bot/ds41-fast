@@ -131,6 +131,14 @@ pub fn pixels_can_fit<'a>(images: impl Iterator<Item = &'a PreparedImage>) -> Re
     if bytes > crate::limits::host_patch_bytes() { Err(IMAGES_NEVER_FIT - bytes.div_ceil(1 << 20) as i32) } else { Ok(()) }
 }
 
+/// The same for the next submit, by what the engine said to this one: only images that it did not skip, because those in the reused
+/// prefix need no pixels. With encoder jobs only cached images that are to be compared bring any.
+fn next_pixels_can_fit(images: &[PreparedImage], jobs: bool) -> Result<(), i32> {
+    pixels_can_fit(images.iter().filter(|i| i.result != ffi::DS41_IMAGE_SKIPPED).filter(|i| {
+        (!jobs || i.features.is_some()) && (!i.patches_f32.is_empty() || i.result == ffi::DS41_IMAGE_NEEDED)
+    }))
+}
+
 pub fn never_fit_text(rc: i32) -> Option<String> {
     let old = "Old images of the conversation count again if it is no longer cached, for example after a restart of the server: remove some of them or start a new conversation";
     if rc == TOO_MANY_NEW {
@@ -912,17 +920,17 @@ pub fn submit_resolving_with<T>(
             }
             return Ok(out);
         }
+        // The engine looks at the free RAM before it asks for pixels. Without encoder jobs, pixels that never fit are the better
+        // reason: no other time helps. An image that the engine said nothing about has 0 and counts only with pixels it already has.
+        if rc == ffi::DS41_ERR_OOM_FLOOR && encode.is_none() {
+            next_pixels_can_fit(&images, false).map_err(SubmitResolveError::Engine)?;
+        }
         if rc != ffi::DS41_ERR_IMAGE_DATA {
             return Err(SubmitResolveError::Engine(rc));
         }
         // Nothing to decode if the images behind the reused prefix are too many.
         new_can_fit(images.iter().filter(|i| i.result != ffi::DS41_IMAGE_SKIPPED)).map_err(SubmitResolveError::Engine)?;
-        // The pixels that the next submit needs: with encoder jobs only those of cached images to compare. Never those of
-        // images in the reused prefix.
-        let carried = images.iter().filter(|i| i.result != ffi::DS41_IMAGE_SKIPPED).filter(|i| {
-            (encode.is_none() || i.features.is_some()) && (!i.patches_f32.is_empty() || i.result == ffi::DS41_IMAGE_NEEDED)
-        });
-        pixels_can_fit(carried).map_err(SubmitResolveError::Engine)?;
+        next_pixels_can_fit(&images, encode.is_some()).map_err(SubmitResolveError::Engine)?;
         // An image gave its pixels to another one (`make_room` below), and now the engine does not use the prefix after all.
         // Nothing can bring them back, so no decode or encoder job starts any more. The client can try again.
         if images.iter().any(|i| i.result == ffi::DS41_IMAGE_NEEDED && i.patches_f32.is_empty() && i.raw.bytes.is_empty()) {
