@@ -68,8 +68,8 @@ __global__ void rt_early_l2_prefetch_kernel(
 bool Ds41Tp4Runtime::init_early_work(std::string* err_out) {
     const char* env = std::getenv("DS41_EARLY_WORK");
     early_mask_ = ew::mask();
-    // With these non-default kernels a row's bits are not known to be independent of the batch size.
-    if (!tc_decode_gemv_ || dspark_dense_fp4_want_)
+    // With this non-default kernel a row's bits are not known to be independent of the batch size.
+    if (!tc_decode_gemv_)
         early_mask_ &= ~static_cast<unsigned>(ew::kDsparkSeed | ew::kSeedWide);
     if (!weights_->has_dspark())
         early_mask_ &= ~static_cast<unsigned>(ew::kDsparkSeed | ew::kSeedWide | ew::kSeamL2);

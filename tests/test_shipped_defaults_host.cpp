@@ -270,7 +270,6 @@ std::vector<Row> table() {
         // Prefill and GLP
         {"DS41_PREFILL_CHUNK", "16384", kValue, {}, api, "int env_chunk = 16384;"},
         {"DS41_PP_FUSE_P43B", "1", kOn, {}, flags, "env_flag_with_alias(\"DS41_PP_FUSE_P43B\", nullptr, true)"},
-        {"DS41_H16_HOIST_SHARED_W2_A", "0", kOptIn, [] { return b(ds41::prefill_p16b::env_h16_hoist_shared_w2_a()); }},
         {"DS41_W2_ONE_FENCE", "1", kOn, [] { return b(ds41::prefill_p24a::env_w2_one_fence()); }},
         {"DS41_PREFILL_MHC_PIPE", "1", kOn, {}, "include/ds41_prefill_mhc_direct_ag.cuh", "parse_p21b_flag(std::getenv(\"DS41_PREFILL_MHC_PIPE\"), true)"},
         {"DS41_PREFILL_MHC_W1", "15", kOn, {}, "include/ds41_prefill_mhc_direct_ag.cuh",

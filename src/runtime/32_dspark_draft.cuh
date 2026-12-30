@@ -770,17 +770,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         (B <= ds41::engram_dpf::kMaxDraftBatch) && (B <= B_chunk) &&
         (K <= ds41::engram_dpf::kMaxDraftDepth);
 
-    // Ensure MXFP4 DSpark dense weights, L2-resident INT8 Markov-256 head, and optional
-    // 1-AllGather shortlist scratch are ready before CUDA Graph capture.
-    const bool p20a_dense_fp4_want = dspark_cfg_.dense_fp4;
-    // Multi-rank TP4 (and A1/M3 PDL) freeze dense-FP4 readiness at StartupAgreement so a post-boot
-    // lazy allocation retry cannot diverge FP4 vs FP8 fallback across ranks.
-    if (p20a_dense_fp4_want && !dspark_dense_fp4_ready_ && !dspark_moe_m3_pdl_requested() &&
-        !a1_prologue_commit_fix_ && weights_->world_size() == 1) {
-        std::string p20a_err;
-        (void)ensure_dspark_dense_fp4(&p20a_err);
-    }
-    const bool p20a_dense_fp4_eff = p20a_dense_fp4_want && dspark_dense_fp4_ready_;
+    // Ensure L2-resident INT8 Markov-256 head is ready before CUDA Graph capture.
     const bool p20a_direct_mr_eff = dspark_cfg_.direct_mr;
 
     const int8_t* mk_i8_w  = nullptr;
@@ -801,11 +791,6 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             }
         }
     }
-    const bool use_gumbel_1ag = ds41::gumbel_1ag::eligible(
-        gumbel_1ag_ready_ && mk_i8_w && mk_i8_sc && dspark_sl_cap_k_ >= K,
-        use_gumbel_top8, need_draft_logits_buf, use_tp4_ring_graph, use_fused_markov_argmax_eff_r16,
-        use_causal_refiner, hfd_active || p25b_oco_scale_eff || p25b_sp_eff,
-        res16_active, gumbel_top8_cfg_.hybrid_toprace, B, K, D_mk, V_local);
     // Single-Graph 0-Sync Full DSpark Draft (`3L body + proposal head + ALL K Markov/argmax
     // + TP4 1-CTA ring allgather_decode_bytes + reduce4_argmax` captured in ONE single CUDA Graph!).
     // Active for single-chunk (`B <= B_chunk`) whenever `single_rank` (with `DS41_DSPARK_RING_GRAPH=1`)
@@ -819,7 +804,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     const bool small_head = small_packed ? packed7_ready && !use_g16_head && !int8_head->split_nibble : use_g16_head && bf16_refine;
     const bool small_vocab = use_full_single_graph_path && small_head && use_gumbel_top8 && p17f_on &&
         use_fused_markov_argmax_eff_r16 && mk_i8_w != nullptr && mk_i8_w == d_dspark_mk_i8_w_ && hybrid_k_race == 0 &&
-        !need_draft_logits_buf && !use_causal_refiner && !use_gumbel_1ag &&
+        !need_draft_logits_buf && !use_causal_refiner &&
         !res16_active && !hfd_active && !p25b_sp_eff &&
         draft_vocab_small(slot_ids, input_tokens, anchor_positions, sample_params, B);
     if (small_vocab) {
@@ -840,8 +825,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     DsparkMtp2DemandGuard mtp2_demand_guard(mtp2_prune_active ? n_base : 0);
     const uint8_t p20a_flags = static_cast<uint8_t>(
         ((mk_i8_w != nullptr) ? 1u : 0u) |
-        (use_gumbel_1ag ? 2u : 0u) |
-        (p20a_dense_fp4_eff ? 4u : 0u) |
+        /* bits 1..2 reserved */
         (p20a_direct_mr_eff ? 8u : 0u) |
         (p25b_oco_scale_eff ? 16u : 0u) |
         (p25b_sp_eff ? 32u : 0u) |
@@ -878,7 +862,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         cfg_.max_slots >= 2 && p17f_on && dspark_graph_allowed && use_gumbel_top8 &&
         (use_tp4_ring_graph || (single_rank && effective_dspark_ring_graph())) &&
         has_markov && D_mk == 256 && use_fused_markov_argmax_eff_r16 && !use_causal_refiner &&
-        !need_draft_logits_buf && !res16_active && !use_gumbel_1ag &&
+        !need_draft_logits_buf && !res16_active &&
         !hfd_active && !p25b_sp_eff;
     const int y_count = paired_rollout ? std::min<int>(K - 1, gumbel_top8_cfg_.ingraph_ycont) : 0;
 
@@ -1033,18 +1017,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         static_assert(sizeof(ds41::propcal_p19c::DsparkP19cGatherPkt) <= sizeof(ds41::gumbel_top8::RankTop12LseCand),
                       "DsparkP19cGatherPkt must fit inside existing step_pack/gather_pack buffers");
 
-        if (use_gumbel_1ag) {
-            namespace sl = ds41::gumbel_1ag;
-            sl::launch_shortlist(d_logits_local_, static_cast<uint64_t*>(d_dspark_sl_gather_), mk_i8_w, mk_i8_sc,
-                                 static_cast<sl::ShortlistCandI8*>(d_dspark_sl_local_), V_local, vocab_off, K, stream_);
-            if (!comm_.allgather_decode_bytes(d_dspark_sl_local_, d_dspark_sl_gather_, sl::rank_bytes(K, V_local), stream_)) {
-                if (step_err) *step_err = "Shared-Gumbel shortlist AllGather failed";
-                return false;
-            }
-        }
-
-        // The shortlist path packs its Top-16 as four packets with any number of ranks.
-        const int gathered_packets = use_gumbel_1ag ? ds41::kWorldSize : weights_->world_size();
+        const int gathered_packets = weights_->world_size();
         for (int j = 0; j < K; ++j) {
             const bool paired = j > 0 && j <= y_count;
             const int histories = paired ? 2 : bc;
@@ -1111,17 +1084,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                             bc, n_base, j, j_r16, stream_,
                             d_dspark_prev_toks_, res16_mk_embed_ptr, res16_mk_embed_rows);
                     }
-                    if (use_gumbel_1ag) {
-                        namespace sl = ds41::gumbel_1ag;
-                        // The TX scratch is free after the gather. Leave the base
-                        // logits intact for optional fork continuation.
-                        auto* scores = static_cast<uint64_t*>(d_dspark_sl_local_);
-                        sl::score_rows<<<sl::kUnion / 8, 256, 0, stream_>>>(
-                            static_cast<const sl::ShortlistCandI8*>(d_dspark_sl_gather_),
-                            d_dspark_prev_toks_, res16_mk_embed_ptr, res16_mk_embed_rows,
-                            K, j, dspark_base_scale, dspark_mk_scale, scores);
-                        sl::pack_top16<<<1, sl::kUnion, 0, stream_>>>(scores, d_sample_temps_, d_top12_gather);
-                    } else if (use_fused_markov_argmax_eff_r16) {
+                    if (use_fused_markov_argmax_eff_r16) {
                         launch_hfd_step(d_head_in, b0, bc, j);
                         const bool use_r16_u = res16_fuse_in_markov && !res16_adapter_.all_lambdas_zero;
                         const float* step_cB = nullptr;
@@ -1198,7 +1161,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                             asym_k_local, stream_, d_sample_seeds_, d_sample_pos_, hybrid_k_race);
                     }
                 }
-                if (tp4_ring_mode && !use_gumbel_1ag) {
+                if (tp4_ring_mode) {
                     if (!comm_.allgather_decode_bytes(d_top12_local, d_top12_gather, histories * sizeof(*d_top12_local), stream_)) {
                         if (step_err) *step_err = "TP4 allgather_decode_bytes failed during DSpark Asym12+2+1+1 Top-16+LSE draft";
                         return false;

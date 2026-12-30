@@ -585,7 +585,7 @@ $(BUILD)/test_ced_engram_host: tests/test_ced_engram_host.cpp $(BUILD)/gen/prefi
 $(BUILD)/test_c16_cliff_host: tests/test_c16_cliff_host.cpp include/ds41_pdl_fused_epilogue.cuh include/ds41_decode_fused.cuh include/ds41_decode_evict_first.hpp include/ds41_z2b_runtime_bridge.cuh include/ds41_decode_moe_lpt.cuh include/ds41_moe_w2_geom.hpp include/ds41_c1_dinkelbach.hpp include/ds41_decode_graph.hpp include/ds41_tp_layout.hpp include/ds41_spec.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_c16_cliff_host.cpp -o $@
 
-$(BUILD)/test_dspark_diet_host: tests/test_dspark_diet_host.cpp include/ds41_dspark_diet.hpp include/ds41_fp4_e2m1.hpp include/ds41_decode_graph.hpp include/ds41_tp_layout.hpp include/ds41_config.h | $(BUILD)
+$(BUILD)/test_dspark_diet_host: tests/test_dspark_diet_host.cpp include/ds41_dspark_diet.hpp include/ds41_decode_graph.hpp include/ds41_tp_layout.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_dspark_diet_host.cpp -o $@
 
 $(BUILD)/test_dspark_m3_pdl_host: tests/test_dspark_m3_pdl_host.cpp include/ds41_dspark_moe_m3_pdl.hpp include/ds41_gpu_direct_ring.hpp include/ds41_startup_agree.hpp include/ds41_config.h include/ds41_pack.h | $(BUILD)
@@ -797,7 +797,7 @@ $(BUILD)/test_resw2_host: tests/test_resw2_host.cpp include/ds41_prefill_w2_resw
 
 test-host: $(BUILD)/test_resw2_host
 
-$(BUILD)/test_shortlist_cdfp16_host: tests/test_shortlist_cdfp16_host.cpp include/ds41_dspark_gumbel_1ag.hpp include/ds41_dspark_diet.hpp include/ds41_gumbel_top8_switch.hpp include/ds41_prefill_w2_l2reuse_plan.hpp include/ds41_moe_w2_geom.hpp include/ds41_prefill_w2_cdfp16_plan.hpp include/ds41_prefill_w2_direct_mr_plan.hpp include/ds41_tp_layout.hpp include/ds41_cdfp16_rs.hpp include/ds41_config.h | $(BUILD)
+$(BUILD)/test_shortlist_cdfp16_host: tests/test_shortlist_cdfp16_host.cpp include/ds41_gumbel_top8_switch.hpp include/ds41_prefill_w2_l2reuse_plan.hpp include/ds41_moe_w2_geom.hpp include/ds41_prefill_w2_cdfp16_plan.hpp include/ds41_prefill_w2_direct_mr_plan.hpp include/ds41_tp_layout.hpp include/ds41_cdfp16_rs.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 test-host: $(BUILD)/test_shortlist_cdfp16_host
@@ -994,7 +994,7 @@ $(BUILD)/test_early_work_host: tests/test_early_work_host.cpp include/ds41_early
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 test-host: $(BUILD)/test_early_work_host
-$(BUILD)/test_tree_budget_120_host: tests/test_tree_budget_120_host.cpp tests/trc2_trace_fixture.hpp include/ds41_c1_decode.hpp include/ds41_c1_dinkelbach.hpp tests/ytree_markov.hpp include/ds41_gumbel_top8_switch.hpp include/ds41_dspark_diet.hpp include/ds41_res16_adapter.hpp include/ds41_ytree_cont.hpp include/ds41_top16_bayes_weights.hpp include/ds41_sampler.hpp include/ds41_block_verify.hpp include/ds41_config.h | $(BUILD)
+$(BUILD)/test_tree_budget_120_host: tests/test_tree_budget_120_host.cpp tests/trc2_trace_fixture.hpp include/ds41_c1_decode.hpp include/ds41_c1_dinkelbach.hpp tests/ytree_markov.hpp include/ds41_gumbel_top8_switch.hpp include/ds41_res16_adapter.hpp include/ds41_ytree_cont.hpp include/ds41_top16_bayes_weights.hpp include/ds41_sampler.hpp include/ds41_block_verify.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 test-host: $(BUILD)/test_tree_budget_120_host

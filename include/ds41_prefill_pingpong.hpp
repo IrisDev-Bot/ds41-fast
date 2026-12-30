@@ -381,7 +381,7 @@ inline constexpr bool local_b_default(int world, bool native_p24a, bool p39e_ove
 }
 
 // Asymmetric (Ma > Mb) split for Mode 4 (H16=1) to hide WAIT_moe_ag_B.
-// Shrinks COMM6 (B moe_ag) while growing A's overlapped compute (unpack_A + shared_w1w3_A + hoisted shared_w2_A),
+// Shrinks COMM6 (B moe_ag) while growing A's overlapped compute (unpack_A + shared_w1w3_A),
 // while strictly respecting:
 //   1. Single-chunk 1-round RDMA AllGather bound: (Ma/4) * kSpMoeAgRowBytes <= max_moe_ag_q_bytes (12 MiB -> Ma <= 9344!)
 //   2. Ma % 128 == 0, even Ma_sp_stride (and even Mb_sp_stride when M % 8 == 0) for local-pair 2:1 comp_kv

@@ -1546,7 +1546,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 const uint64_t proto_rev = ds41::kStartupProtocolRev;
                 const uint64_t proto_fields[] = {
                     static_cast<uint64_t>(sizeof(WireForkCmd)),
-                    eng->tp4_runtime.gumbel_1ag_ready() ? 1ULL : 0ULL,
+                    0ULL, // reserved
                     prewarm_cqsp64 ? 1ULL : 0ULL,
                     engram_sparse_a2a ? 1ULL : 0ULL,
                     eng->tp4_runtime.pb_cert_ready() ? 1ULL : 0ULL,
@@ -1913,8 +1913,6 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     rc_agree.dspark_mk_int8_tristate = eng->tp4_runtime.effective_dspark_mk_int8_tristate();
                     rc_agree.dspark_mk_int8_ready = eng->tp4_runtime.dspark_mk_int8_ready();
                     rc_agree.dspark_direct_mr_on = eng->tp4_runtime.effective_dspark_direct_mr();
-                    rc_agree.dspark_dense_fp4_want = eng->tp4_runtime.effective_dspark_dense_fp4_want();
-                    rc_agree.dspark_dense_fp4_ready = eng->tp4_runtime.dspark_dense_fp4_ready();
                     rc_agree.tc_decode_gemv_on = eng->tp4_runtime.effective_tc_decode_gemv();
                     rc_agree.decode_fused_on = eng->tp4_runtime.effective_decode_fused();
                     rc_agree.c16_short_blk = eng->tp4_runtime.effective_dspark_c16_blk();
@@ -1923,7 +1921,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 }
                 // A1 (`DS41_DSPARK_PROLOGUE_COMMIT_FIX`): fail closed if TP4 ranks disagree on
                 // prologue-vs-entry commit folding or any effective policy that controls early
-                // staging, P17F coalesced metadata (`M_d <= 128`), dense FP4, or sharded main_proj.
+                // staging, P17F coalesced metadata (`M_d <= 128`), or sharded main_proj.
                 {
                     ds41::multislot_sync::A1StartupAgreementConfig a1_agree{};
                     a1_agree.prologue_commit_fix_on = eng->tp4_runtime.dspark_prologue_commit_fix_enabled();
@@ -1933,8 +1931,6 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     a1_agree.tc_decode_gemv_on = eng->tp4_runtime.effective_tc_decode_gemv();
                     a1_agree.dspark_win_kv_on = eng->tp4_runtime.effective_dspark_win_kv();
                     a1_agree.shard_main_proj_on = eng->tp4_runtime.dspark_shard_main_proj_enabled();
-                    a1_agree.dspark_dense_fp4_want = eng->tp4_runtime.effective_dspark_dense_fp4_want();
-                    a1_agree.dspark_dense_fp4_ready = eng->tp4_runtime.dspark_dense_fp4_ready();
                     a1_agree.defer_dspark_seed_on = eng->tp4_runtime.defer_dspark_seed_enabled();
                     a1_agree.dspark_mtp2_demand_prune_on = eng->tp4_runtime.dspark_mtp2_demand_prune_enabled();
                     a1_agree.graph_ring_argmax_on = eng->tp4_runtime.graph_ring_argmax_enabled();
@@ -2338,11 +2334,9 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 std::fprintf(stderr, "[ds41_engine] rank=%u/%u sampled_stream_plan=1 (one chat, %s, least depth 0) second_candidate=%d\n",
                     cfg->rank, cfg->world_size, where, eng->c1_tree_cost_v2.sampled_sibling ? 1 : 0);
             }
-            if (eng->tp4_runtime.gumbel_1ag_ready() || eng->tp4_runtime.dspark_k7_protect_mask_enabled()) {
-                std::fprintf(stderr, "[ds41_engine] rank=%u/%u dspark_draft gumbel_1ag=%d k7_protect_mask=%d\n",
-                    cfg->rank, cfg->world_size,
-                    eng->tp4_runtime.gumbel_1ag_ready() ? 1 : 0,
-                    eng->tp4_runtime.dspark_k7_protect_mask_enabled() ? 1 : 0);
+            if (eng->tp4_runtime.dspark_k7_protect_mask_enabled()) {
+                std::fprintf(stderr, "[ds41_engine] rank=%u/%u dspark_draft k7_protect_mask=1\n",
+                    cfg->rank, cfg->world_size);
             }
         } else {
             // No-pack bringup fallback (keeps test_so_gpu_e2e 100% compatible!)

@@ -3288,7 +3288,6 @@ public:
     }
     uint64_t tp3_moe_2wave_startup_tag() const noexcept { return ds41::tp3_moe_2wave::startup_tag(tp3_moe_2wave_); }
     uint64_t tp3_qtail_startup_tag() const noexcept { return ds41::tp3_rank2::qtail_startup_tag(tp3_qtail_); }
-    bool dspark_dense_fp4_ready() const noexcept { return dspark_dense_fp4_ready_; }
     bool dspark_prologue_commit_fix_enabled() const noexcept { return a1_prologue_commit_fix_; }
     bool kv_batch_snapshot_enabled() const noexcept { return a3_kv_batch_snapshot_; }
     bool decode_blocking_sync_enabled() const noexcept { return decode_blocking_sync_; }
@@ -3308,7 +3307,6 @@ public:
         return a1_prologue_commit_fix_ || (weights_ != nullptr && weights_->world_size() > 1);
     }
     bool effective_dspark_win_kv() const noexcept;
-    bool effective_dspark_dense_fp4_want() const noexcept;
     bool effective_dspark_direct_mr() const noexcept;
     int  effective_dspark_mk_int8_tristate() const noexcept;
     int  effective_dspark_c16_blk() const noexcept;
@@ -3538,7 +3536,6 @@ public:
     ds41::bverify::SpecVerifyMode spec_verify_mode() const noexcept {
         return spec_verify_mode_;
     }
-    bool gumbel_1ag_ready() const noexcept { return gumbel_1ag_ready_; }
     bool gumbel_top8_active() const noexcept {
         return (spec_verify_mode_ == ds41::bverify::SpecVerifyMode::Gumbel) && gumbel_top8_cfg_.enabled;
     }
@@ -3829,13 +3826,9 @@ public:
     bool ensure_dspark_int4_head(std::string* err_out = nullptr);
     // Ensure tiny scratch buffers for L2-resident Rank-256 INT8 SVD drafter head.
     bool ensure_dspark_svd_scratch(int min_rows, int rank_svd, int rescore_k, std::string* err_out = nullptr);
-    // DSpark Diet — L2-resident INT8 Markov-256 head, 1-AllGather shortlist scratch,
-    // and on-load Blackwell MXFP4 quantization of DSpark's own 3-layer body dense weights + main_proj.
+    // DSpark Diet — L2-resident INT8 Markov-256 head.
     bool ensure_dspark_mk_int8_head(const DenseTensorView& eff_mk_head, int V_local, int vocab_off,
                                     std::string* err_out = nullptr);
-    bool ensure_dspark_shortlist_scratch(int min_k, std::string* err_out = nullptr);
-    bool ensure_dspark_dense_fp4(std::string* err_out = nullptr);
-    void release_dspark_dense_fp4() noexcept;
 
     // L2-Resident EAGLE-3 Drafter (`.ds41_eagle3`, 19.43-19.61 MB < 24 MB GB10 L2!).
     // Runs 100% locally with ZERO RoCE AllReduces (`0.00 ms` comm!) and ZERO host syncs
@@ -4608,7 +4601,6 @@ private:
             if (active && rt) rt->invalidate_inflight_dspark_win_slots();
         }
     };
-    bool dspark_seed_fp4_main() const noexcept;
     bool project_dspark_seed_main(
         const __nv_bfloat16* d_taps,
         int count,
@@ -4787,7 +4779,6 @@ private:
         bool decode_pdl        = false;
         bool mtp2_demand_prune = false;
         bool direct_mr         = false;
-        bool dense_fp4         = false;
         bool body_opt          = false;
         bool decode_direct_mr  = false;
         bool fast_p17f         = false;
@@ -5506,7 +5497,7 @@ private:
     std::vector<int32_t>  dspark_win_valid_count_;
     std::vector<uint64_t> dspark_win_slot_epoch_;
 
-    // DSpark INT8 + INT4 proposal head, INT8 Markov-256 head, MXFP4 dense cache,
+    // DSpark INT8 + INT4 proposal head, INT8 Markov-256 head,
     // persistent pinned host staging buffers, packed step D2H, & body graphs
     CertInt8HeadView owned_dspark_int8_head_{};
     bool             dspark_int8_head_missing_ = false; // its allocation failed, and the log says so
@@ -5551,28 +5542,7 @@ private:
     int              dspark_mk_i8_v_local_  = 0;
     int              dspark_mk_i8_d_mk_     = 0;
     int              dspark_mk_i8_head_off_ = 0;
-    // Shortlist scratch buffers for DS41_DSPARK_GUMBEL_1AG
-    void*            d_dspark_sl_local_     = nullptr; // [cap_k * 128] ShortlistCandI8
-    void*            d_dspark_sl_gather_    = nullptr; // [kWorldSize * cap_k * 128] ShortlistCandI8
-    bool             gumbel_1ag_ready_      = false;
     bool             dspark_mk_int8_ready_  = false;
-    int              dspark_sl_cap_k_       = 0;
-    // Opt 2: On-load Blackwell MXFP4 dense weights for DSpark 3L body + main_proj (~107 MB/rank)
-    struct DsparkLayerFp4Cache {
-        ds41::dspark_diet_p20a::DsparkMxfp4WeightView wq_a;
-        ds41::dspark_diet_p20a::DsparkMxfp4WeightView wkv;
-        ds41::dspark_diet_p20a::DsparkMxfp4WeightView wq_b;
-        ds41::dspark_diet_p20a::DsparkMxfp4WeightView wo_a;
-        ds41::dspark_diet_p20a::DsparkMxfp4WeightView wo_b;
-        ds41::dspark_diet_p20a::DsparkMxfp4WeightView shared_w1;
-        ds41::dspark_diet_p20a::DsparkMxfp4WeightView shared_w3;
-        ds41::dspark_diet_p20a::DsparkMxfp4WeightView shared_w2;
-    };
-    ds41::dspark_diet_p20a::DsparkMxfp4WeightView dspark_main_proj_fp4_{};
-    std::array<DsparkLayerFp4Cache, kDsparkLayers> dspark_layers_fp4_{};
-    std::vector<void*>                             dspark_dense_fp4_allocs_;
-    const void*                                    dspark_dense_fp4_src_ = nullptr;
-    bool                                           dspark_dense_fp4_ready_ = false;
     dspark_svd::DsparkSvdHeadScratch dspark_svd_scratch_{};
     void*            d_dspark_step_pack_    = nullptr; // [max_slots * max(kMaxSpecK*16, 48)] DsparkStepOut / RankTop4LseCand
     void*            d_dspark_gather_pack_  = nullptr; // [4 * max_slots * 48] rank-major DsparkStepOut / RankTop4LseCand
@@ -5644,7 +5614,6 @@ private:
     bool             dspark_body_opt_                = true;  // immutable startup snapshot of DS41_DSPARK_BODY_OPT
     int              batch_invariant_exact_          = 1;     // immutable startup snapshot of DS41_BATCH_INVARIANT_EXACT
     bool             dspark_win_kv_                  = true;  // immutable startup snapshot of DS41_DSPARK_WIN_KV
-    bool             dspark_dense_fp4_want_          = false; // immutable startup snapshot of DS41_DSPARK_DENSE_FP4
     bool             dspark_direct_mr_               = true;  // immutable startup snapshot of DS41_DSPARK_DIRECT_MR
     int              dspark_mk_int8_tristate_        = -1;    // immutable startup tristate of DS41_DSPARK_MK_INT8 (-1/0/1)
     bool             dspark_shard_qkv_               = false; // immutable startup snapshot of DS41_SHARD_QKV

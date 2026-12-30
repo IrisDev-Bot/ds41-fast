@@ -82,7 +82,7 @@ uint64_t Ds41Tp4Runtime::prefill_w2_startup_digest(uint64_t h) const noexcept {
     if (dspark_cfg_.mtp2_demand_prune) transport_flags |= 1ULL << 30;
     // bit 31 reserved
     if (dspark_cfg_.direct_mr) transport_flags |= 1ULL << 32;
-    if (dspark_cfg_.dense_fp4) transport_flags |= 1ULL << 33;
+    // bit 33 reserved
     if (env_dspark_int8_head()) transport_flags |= 1ULL << 34;
     if (env_dspark_int4_head()) transport_flags |= 1ULL << 35;
     if (env_dspark_graph()) transport_flags |= 1ULL << 36;
@@ -194,8 +194,7 @@ uint64_t Ds41Tp4Runtime::prefill_transport_hw_digest() const noexcept {
     if (d_wormhole_wave_sync_ != nullptr) flags |= 1ULL << 25;
     if (cuda_graph_enabled_) flags |= 1ULL << 26;
     if (d_dspark_mk_i8_w_ != nullptr && d_dspark_mk_i8_sc_ != nullptr) flags |= 1ULL << 27;
-    if (dspark_sl_cap_k_ >= kMaxSpecK) flags |= 1ULL << 28;
-    if (dspark_dense_fp4_ready_) flags |= 1ULL << 29;
+    // bits 28..29 reserved
     if (res16_adapter_.valid() && !res16_adapter_.is_global_identity_noop()) flags |= 1ULL << 30;
     h = mix(h, flags);
     // Both halves of KV search require Wide loads. Compare the effective choice
@@ -989,7 +988,6 @@ bool Ds41Tp4Runtime::init(
     batch_invariant_exact_ = env_batch_invariant_exact();
     decode_m192_mask_ = ds41::m192_fast::mask();
     dspark_win_kv_ = env_dspark_win_kv();
-    dspark_dense_fp4_want_ = ds41::dspark_diet_p20a::env_dspark_dense_fp4();
     dspark_direct_mr_ = ds41::dspark_diet_p20a::env_dspark_direct_mr();
     dspark_mk_int8_tristate_ = ds41::dspark_diet_p20a::env_tristate("DS41_DSPARK_MK_INT8");
     dspark_shard_qkv_ = ds41::sharded::env_shard_flag("DS41_SHARD_QKV", comm_.ring_decode_ag_enabled);
@@ -1498,7 +1496,6 @@ bool Ds41Tp4Runtime::init(
         dspark_cfg_.decode_pdl        = ds41::decode_fused::decode_pdl_env_enabled();
         dspark_cfg_.mtp2_demand_prune = env_dspark_mtp2_demand_prune();
         dspark_cfg_.direct_mr         = ds41::dspark_diet_p20a::env_dspark_direct_mr();
-        dspark_cfg_.dense_fp4         = ds41::dspark_diet_p20a::env_dspark_dense_fp4();
         dspark_cfg_.body_opt          = env_dspark_body_opt();
         dspark_cfg_.decode_direct_mr  = comm_.decode_direct_mr_enabled && ds41::decode_moe_lpt::decode_direct_mr_enabled();
         dspark_cfg_.fast_p17f         = ds41::dspark_p17f::env_dspark_fast_p17f();
@@ -2256,12 +2253,8 @@ bool Ds41Tp4Runtime::init(
             destroy();
             return false;
         }
-        // Pre-quantize DSpark's own 3-layer body dense weights + main_proj to Blackwell MXFP4
-        // and eff_mk_head to L2-resident per-row symmetric INT8 upfront at boot (~1.4 ms total, 0 warmup spike!).
+        // Pre-quantize eff_mk_head to L2-resident per-row symmetric INT8 upfront at boot.
         std::string p20a_err;
-        if (dspark_cfg_.dense_fp4) {
-            (void)ensure_dspark_dense_fp4(&p20a_err);
-        }
         if (ds41::dspark_diet_p20a::should_use_dspark_mk_int8(/*save_draft_logits=*/false, /*p19c_online_eff=*/false)) {
             const DenseTensorView& eff_mk_h =
                 override_markov_head_.valid() ? override_markov_head_ : weights_->dspark().markov_head;
@@ -2269,13 +2262,8 @@ bool Ds41Tp4Runtime::init(
             if (eff_mk_h.valid() && hw_boot.valid()) {
                 // This changes collective sizes. Include actual readiness in startup
                 // agreement and never allocate or retry from a queued draft.
-                const bool mk_ready = ensure_dspark_mk_int8_head(
+                dspark_mk_int8_ready_ = ensure_dspark_mk_int8_head(
                     eff_mk_h, hw_boot.rows, weights_->head_vocab_offset(), &p20a_err);
-                dspark_mk_int8_ready_ = mk_ready;
-                const bool g1ag_want = tp_policy_.gumbel_1ag && ds41::gumbel_1ag::enabled();
-                const bool sl_ready = mk_ready && g1ag_want &&
-                    ensure_dspark_shortlist_scratch(kMaxSpecK, &p20a_err);
-                gumbel_1ag_ready_ = sl_ready && g1ag_want;
             }
         }
         if (!init_draft_vocab(err_out)) {
@@ -5136,7 +5124,6 @@ void Ds41Tp4Runtime::destroy() {
         dspark_body_opt_ = true;
         batch_invariant_exact_ = 1;
         dspark_win_kv_ = true;
-        dspark_dense_fp4_want_ = false;
         dspark_direct_mr_ = true;
         dspark_mk_int8_tristate_ = -1;
         dspark_shard_qkv_ = false;
@@ -5192,12 +5179,7 @@ void Ds41Tp4Runtime::destroy() {
         dspark_mk_i8_v_local_  = 0;
         dspark_mk_i8_d_mk_     = 0;
         dspark_mk_i8_head_off_ = 0;
-        freep(d_dspark_sl_local_);
-        freep(d_dspark_sl_gather_);
-        dspark_sl_cap_k_ = 0;
-        gumbel_1ag_ready_ = false;
         dspark_mk_int8_ready_ = false;
-        if (!preserve_gpu_bufs) release_dspark_dense_fp4();
         freep(dspark_svd_scratch_.d_z_f32);
         freep(dspark_svd_scratch_.d_z_q);
         freep(dspark_svd_scratch_.d_z_scale);

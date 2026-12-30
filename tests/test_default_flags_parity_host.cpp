@@ -139,7 +139,6 @@ int main() {
         "DS41_PREFILL_W1W3_PIPE_SINGLE",
         "DS41_PREFILL_FA_FAST_START",
         "DS41_PREFILL_INDEXER_Q8",
-        "DS41_H16_HOIST_SHARED_W2_A",
         "DS41_MHC_BEHIND_AR",
         "DS41_MHC_SIDE_STREAM",
         "DS41_MHC_SIDE_STREAM_PREFILL",
@@ -348,7 +347,6 @@ int main() {
     assert(ds41::prefill_w1w3_p24d::env_w1w3_pipe() == true);
     assert(ds41::prefill_w1w3_p24d::env_w1w3_pipe_single() == true); // since v0.15.0
     assert(ds41::csa2_prune::env_prefill_indexer_q8() == true);
-    assert(ds41::prefill_p16b::env_h16_hoist_shared_w2_a() == false);
     {
         const ds41::profiled_budget::CostTable cost;
         assert(cost.forward_ms(1, 4) == 21.2f && cost.forward_ms(64, 4) == 122.5f);
@@ -536,10 +534,6 @@ int main() {
     for (const auto& [text, want] : {std::pair<const char*, bool>{"1", true}, {"0", false}, {"", true}}) {
         setenv("DS41_PREFILL_INDEXER_Q8", text, 1);
         assert(ds41::csa2_prune::env_prefill_indexer_q8() == want);
-    }
-    for (const auto& [text, want] : {std::pair<const char*, bool>{"1", true}, {"0", false}, {"", false}}) {
-        setenv("DS41_H16_HOIST_SHARED_W2_A", text, 1);
-        assert(ds41::prefill_p16b::env_h16_hoist_shared_w2_a() == want);
     }
     for (const auto& [text, want] : {std::pair<const char*, bool>{"1", true}, {"0", false}, {"2", false}, {"", true}}) {
         setenv("DS41_C1_OPT_TREE", text, 1);

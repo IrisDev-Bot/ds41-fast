@@ -219,7 +219,6 @@ ds41::prefill_slice::ExecCapabilities Ds41Tp4Runtime::prefill_slice_exec_caps() 
     caps.cqsp64_all_chunks          = ds41::prefill_cqsp64::env_cqsp64_all_chunks();
     caps.dspark_direct_mr           = ds41::dspark_diet_p20a::env_dspark_direct_mr();
     caps.graph_engram_split         = graph_engram_split_enabled();
-    caps.dspark_dense_fp4           = ds41::dspark_diet_p20a::env_dspark_dense_fp4();
     caps.dspark_fast_p17f           = ds41::dspark_p17f::env_dspark_fast_p17f();
     caps.cuda_graph                 = cuda_graph_enabled();
     caps.dspark_graph               = env_dspark_graph();

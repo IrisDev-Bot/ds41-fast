@@ -295,7 +295,6 @@ struct ExecCapabilities {
     bool    cqsp64_all_chunks          = false;
     bool    dspark_direct_mr           = true;
     bool    graph_engram_split         = true;
-    bool    dspark_dense_fp4           = false;
     bool    dspark_fast_p17f           = true;
     bool    cuda_graph                 = true;
     bool    dspark_graph               = true;
@@ -369,7 +368,7 @@ struct ExecCapabilities {
                (cqsp64_all_chunks         ? (1ULL << 40) : 0ULL) |
                (dspark_direct_mr          ? (1ULL << 41) : 0ULL) |
                (graph_engram_split        ? (1ULL << 42) : 0ULL) |
-               (dspark_dense_fp4          ? (1ULL << 43) : 0ULL) |
+               /* bit 43 reserved */
                (dspark_fast_p17f          ? (1ULL << 44) : 0ULL) |
                (cuda_graph                ? (1ULL << 45) : 0ULL) |
                (dspark_graph              ? (1ULL << 46) : 0ULL) |

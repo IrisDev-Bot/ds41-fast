@@ -59,7 +59,6 @@ struct TpCapabilities {
     /* even world sizes (four and two): equal head and group shares */                                               \
     X(even_sp_a2a,        even,                                         "prefill all-to-all with equal shares")      \
     X(c1_t1,              eq_shares,                                    "tree policies of one stream at T=1")        \
-    X(gumbel_1ag,         even,                                         "one-round draft exchange at T=1")           \
     /* four ranks only: the boot log of three/two ranks lists these */                                               \
     X(wormhole,           four,                                         "wormhole waves")                            \
     X(compact_engram,     four,                                         "compact Engram gather in decode")           \
@@ -242,11 +241,11 @@ constexpr int num_features_off(const TpFeaturePolicy& p) noexcept {
 }
 // Four ranks are the reference: nothing may be off there.
 static_assert(num_features_off(tp_feature_policy(4)) == 0);
-// Two ranks (width 1152) enable split_prefill, w1w3_pipe, lpt_moe, dspark_fast_moe, even_sp_a2a,
-// c1_t1 and gumbel_1ag; only the 7 four-rank-only features remain off.
+// Two ranks (width 1152) enable split_prefill, w1w3_pipe, lpt_moe, dspark_fast_moe, even_sp_a2a
+// and c1_t1; only the 7 four-rank-only features remain off.
 static_assert(tp_feature_policy(2).split_prefill && tp_feature_policy(2).w1w3_pipe &&
               tp_feature_policy(2).lpt_moe && tp_feature_policy(2).dspark_fast_moe &&
-              tp_feature_policy(2).c1_t1 && tp_feature_policy(2).gumbel_1ag && num_features_off(tp_feature_policy(2)) == 7);
+              tp_feature_policy(2).c1_t1 && num_features_off(tp_feature_policy(2)) == 7);
 
 // Comma-separated names of everything that is off, for the boot log.
 inline std::string features_off(const TpFeaturePolicy& p) {

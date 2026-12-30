@@ -100,7 +100,7 @@ WORLD_ALLOWED = (
     ("25_attention.cuh", "if (W != kWorldSize) qkv_dmr_sink.elem_count_override", 1, UNEVEN_SLOT),
     ("31_dspark_body.cuh", "if (W != kWorldSize) qkv_dmr_sink.elem_count_override", 1, UNEVEN_SLOT),
     ("31_dspark_body.cuh", "p17f_on && (W == 1) && (s_aux_ != nullptr) &&", 1, SINGLE_RANK),
-    ("32_dspark_draft.cuh", "weights_->world_size() == 1", 3, SINGLE_RANK),
+    ("32_dspark_draft.cuh", "weights_->world_size() == 1", 2, SINGLE_RANK),
     ("33_verify.cuh", "weights_->world_size() != 1", 1, SINGLE_RANK),
     ("33_verify.cuh", "(W == 1 ||", 2, SINGLE_RANK),
     ("37_early_work.cuh", "(weights_->world_size() == 1 || comm_.is_graph_capturable);", 1, SINGLE_RANK),

@@ -887,7 +887,6 @@ static void test_startup_agreement_and_ring4_parity() {
     mutate_and_reject([](ps::ExecCapabilities& c) { c.cqsp64_all_chunks = true; });
     mutate_and_reject([](ps::ExecCapabilities& c) { c.dspark_direct_mr = false; });
     mutate_and_reject([](ps::ExecCapabilities& c) { c.graph_engram_split = false; });
-    mutate_and_reject([](ps::ExecCapabilities& c) { c.dspark_dense_fp4 = true; });
     mutate_and_reject([](ps::ExecCapabilities& c) { c.dspark_fast_p17f = false; });
     mutate_and_reject([](ps::ExecCapabilities& c) { c.cuda_graph = false; });
     mutate_and_reject([](ps::ExecCapabilities& c) { c.dspark_graph = false; });
@@ -929,7 +928,6 @@ static void test_startup_agreement_and_ring4_parity() {
         ::unsetenv("DS41_W2_DIRECT_MR_CDFP16");
         ::unsetenv("DS41_W2_P24A");
         ::unsetenv("DS41_DSPARK_DIRECT_MR");
-        ::unsetenv("DS41_DSPARK_DENSE_FP4");
         const auto pp_def = ds41::pingpong::PingPongConfig::from_env();
         CHECK(base_caps.pp_requested_mode == static_cast<int32_t>(pp_def.requested_mode));
         CHECK(base_caps.pp_hybrid_16k_w1w3 == pp_def.hybrid_16k_w1w3);
@@ -947,7 +945,6 @@ static void test_startup_agreement_and_ring4_parity() {
         CHECK(base_caps.w2_direct_mr_cdfp16 == ds41::prefill_p16l::env_w2_direct_mr_cdfp16());
         CHECK(base_caps.w2_p24a == ds41::prefill_p24a::env_w2_p24a_enabled());
         CHECK(base_caps.dspark_direct_mr == ds41::dspark_diet_p20a::env_dspark_direct_mr());
-        CHECK(base_caps.dspark_dense_fp4 == ds41::dspark_diet_p20a::env_dspark_dense_fp4());
     }
 
     // Env-derived regression tests against the real host W2 planners (Direct-MR band override,

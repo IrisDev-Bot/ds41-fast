@@ -160,7 +160,7 @@ inline constexpr uint64_t kStartupProtocolRev = 30ULL;
 // DS41_DSPARK_MOE_M3_PDL & frozen DSpark control startup agreement tag (folded into
 // StartupAgreement proto_fields via FNV-1a). Unconditionally folds the requested flag and
 // all collective/dispatch-critical frozen DSpark control flags (PDL, MTP2 demand prune,
-// Direct-MR, dense FP4 requested/effective, body opt, fast P17F, C16 short-blk, TC GEMV,
+// Direct-MR, body opt, fast P17F, C16 short-blk, TC GEMV,
 // prefill attn opt, BINV, decode fused) even when M3 is disabled, and additionally folds
 // per-layer M3 eligibility mask and expert/gate geometry digest when M3 is requested.
 inline constexpr uint64_t dspark_moe_m3_pdl_startup_tag(

@@ -1013,12 +1013,12 @@ case "$script" in
                 self.invoke(config=f"DS41_ENV=({flag}=0)\n")
                 self.assertIn(f"{disabled} ({flag}=0)", self.stderr)
         legacy = ("DS41_C64_K0_MIN_SLOTS=48 DS41_DECODE_MAX_M=96 DS41_PREFIX_CLASS_MIN_M=4096 "
-                  "DS41_H16_HOIST_SHARED_W2_A=1 DS41_LMHEAD_G16_MAX_M=16")
+                  "DS41_LMHEAD_G16_MAX_M=16")
         self.invoke(config=f"DS41_ENV=({legacy})\n")
         self.assertIn(f"{disabled} ({legacy})", self.stderr)
         for env in ("DS41_C64_K0_MIN_SLOTS=0 DS41_PREFIX_CLASS_MIN_M=7168 DS41_PREFIX_MICRO_CONT=1",
                     "DS41_CSA2_SHARED_BIGM=1",
-                    "DS41_DECODE_M32_FAST=14 DS41_PREFILL_INDEXER_Q8=1 DS41_H16_HOIST_SHARED_W2_A=0",
+                    "DS41_DECODE_M32_FAST=14 DS41_PREFILL_INDEXER_Q8=1",
                     "DS41_C1_OPT_TREE=1 DS41_DSPARK_C8_ADAPT_BLK=1 DS41_DSPARK_C2_ADAPT_K7=1 DS41_DSPARK_K7_PROTECT_MASK=1",
                     "DS41_C1_RDMA_STRIPE=0 DS41_LMHEAD_G16=1 DS41_LMHEAD_G16_MAX_M=64 DS41_L2PF_W1_WQB_TAIL=1",
                     "DS41_PREFILL_W1W3_PIPE=1 DS41_DECODE_M64_FAST=14 DS41_FORCE_PREFILL_FAST=15 DS41_DSPARK_PREP_FAST=1 DS41_DSPARK_HEAD_G16=0",

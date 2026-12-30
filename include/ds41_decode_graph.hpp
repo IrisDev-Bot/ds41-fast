@@ -730,7 +730,7 @@ struct DsparkFullGraphKey {
     uint8_t  commit_bucket   = 0; // graphed prologue commit bucket {0,8,16,32,64,96,128}
     uint8_t  prologue_shard_main = 0; // 1 iff graphed prologue uses sharded main_proj + allgather_bf16
     uint8_t  p17f_fast       = 0; // 1 host-seeded, 2 device-seeded, bit 2 paired continuation
-    uint8_t  p20a_flags      = 0; // bit0=mk_int8, bit1=sl_1ag, bit2=dense_fp4, bit3=direct_mr
+    uint8_t  p20a_flags      = 0; // bit0=mk_int8, bits 1..2 reserved, bit3=direct_mr
     uint64_t gcouple_bits    = 0; // exact IEEE-754 double bits of gcouple
     uint32_t base_scale_bits = 0; // exact IEEE-754 float bits of DS41_DSPARK_BASE_SCALE
     uint32_t mk_scale_bits   = 0; // exact IEEE-754 float bits of DS41_DSPARK_MK_SCALE
