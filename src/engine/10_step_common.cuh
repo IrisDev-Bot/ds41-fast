@@ -797,7 +797,7 @@ inline bool finish_sliced_engram_locked(ds41_engine_t* engine) noexcept {
     return s.shared || s.parts[0].final_chunk || engine->engram_store.park_batch();
 }
 
-// DS41_PREFILL_DIGEST: state left behind by a single-slot prefill chunk, for exactness tests. 2 also keeps the chunks
+// DS41_PREFILL_DIGEST: state that a prefill chunk leaves behind in one slot, for exactness tests. 2 also keeps the chunks
 // of DS41_TP1_LAYER_MAJOR together, so that only the line behind the last chunk of a prompt compares.
 inline void log_prefill_digest_locked(
     ds41_engine_t* engine, int32_t slot, int32_t pos0, int rows, uint32_t prompt_total_len
@@ -972,6 +972,18 @@ inline ds41::prefix_resume::DispatchThresholds prefix_dispatch_thresholds(
 }
 inline ds41::prefix_resume::DispatchThresholds prefix_dispatch_thresholds(const ds41_engine_t* engine) noexcept {
     return prefix_dispatch_thresholds(engine, engine->tp4_runtime.glp_active());
+}
+
+// Provenance also drives the checkpoint exactness gate: track it whenever parking is on. Called on rank 0 behind the forward,
+// before prefill_done moves on. With DS41_PREFIX_MICRO_CONT (which needs BINV=1) a text chunk of <= 1024 rows counts: it ran
+// the prefill kernels, forced or not. A vision chunk that small did not.
+inline void note_chunk_provenance_locked(ds41_engine_t* engine, const ActiveReq& r, int chunk, int32_t prompt_total_len,
+                                         bool forced_prefill_class = false) {
+    if ((engine->prefix_resume_level <= 0 && !engine->prefix_park_enabled) || r.vision_no_park || r.slot_id < 0 ||
+        static_cast<size_t>(r.slot_id) >= engine->slot_resume_prov.size()) return;
+    engine->slot_resume_prov[static_cast<size_t>(r.slot_id)].observe_prefill_chunk(
+        r.prefill_done, chunk, prompt_total_len, engine->max_prefill_chunk, prefix_dispatch_thresholds(engine, r.glp_active),
+        forced_prefill_class || (engine->prefix_micro_cont_enabled && !r.has_vision && r.images.empty()));
 }
 
 // DS41_PREFIX_DIGEST=1 (debug, default off): print hashes of the slot state at every prompt end, on
@@ -1798,6 +1810,12 @@ inline bool prompts_share_passes(const ds41_engine_t* engine) {
 inline bool waits_for_prefill(const ActiveReq& q) noexcept {
     return !q.cancelled && !q.faulted() && !q.exact_prefix_hit_pending_sample && !q.inflight_hold.active() &&
            q.prefill_done < static_cast<int32_t>(q.prompt.size());
+}
+// DS41_FOLLOWUP_SHARED: rows that this request may put into a pass with other follow-ups, 0 = it runs alone.
+inline int followup_rows_to_share(const ActiveReq& q) noexcept {
+    return !waits_for_prefill(q) ? 0 : ds41::followup_pass::rows_to_share(
+        q.micro_cont, !q.has_vision && q.images.empty(), q.split_key != 0ULL,
+        static_cast<int>(q.prompt.size()) - q.prefill_done, q.resume_first_chunk);
 }
 // `cap`: the most rows that a chunk has in this step (DS41_TP2_INTERLEAVE_CHUNK).
 inline bool can_share_pass(const ds41_engine_t* engine, const ActiveReq& q, size_t arriving = 0u, int32_t cap = INT32_MAX) noexcept {

@@ -1811,7 +1811,21 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                 int32_t* cblk_sp   = d_cand_blocks_ + sp_ro * kCandidateTopKBlocks;
                 int32_t* ccnt_sp   = d_cand_count_ + sp_ro;
                 if (M_sp > 0) {
-                    if (layer_id == kCandidateSourceLayer || (use_longctx && idx_same_slot)) {
+                    if (followup_shared_ && use_longctx && !idx_same_slot && is_full_scan_layer) {
+                        // Each chat runs the search that it runs alone, over its own keys only.
+                        compute_lctx_slot_runs(h_slot_ids + sp_ro, M_sp, [&](int first, int rows) {
+                            const int m0 = static_cast<int>(sp_ro) + first, slot = h_slot_ids[m0];
+                            int last = m0 + rows - 1;
+                            while (last + 1 < M && h_slot_ids[last + 1] == slot) ++last; // its rows on the next ranks
+                            const int keys = (h_positions[last] + 1) / ratio;
+                            launch_prefill_mxf4_full_indexer(
+                                d_iq_packed_ + first, d_iw_ + static_cast<size_t>(first) * kIndexHeads,
+                                d_slot_ids_ + m0, d_positions_ + m0,
+                                topk_sp + static_cast<size_t>(first) * kIndexTopK, topk_n_sp + first,
+                                cblk_sp + static_cast<size_t>(first) * kCandidateTopKBlocks, ccnt_sp + first,
+                                rows, slot, keys, keys * ratio, layer_id, src_idx, ratio, stream_, small_prefill_indexer(rows));
+                        });
+                    } else if (layer_id == kCandidateSourceLayer || (use_longctx && idx_same_slot)) {
                         launch_prefill_mxf4_full_indexer(
                             use_longctx ? d_iq_packed_ : nullptr, d_iw_, d_slot_ids_ + sp_ro, d_positions_ + sp_ro,
                             topk_sp, topk_n_sp, cblk_sp, ccnt_sp,

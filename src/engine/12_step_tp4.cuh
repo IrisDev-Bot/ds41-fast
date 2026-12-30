@@ -1008,6 +1008,17 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     auto pf_plan = ds41::plan_interleaved_prefill(
         pf_q, engine->max_prefill_chunk, eff_pf_short_thresh, pf_max_short, &engine->prefill_fairness,
         pf_order);
+    const int eff_pf_batch_cap =
+        ds41::decode_share::batch_rows(short_batch_rows(engine), resident_decoders > 0 && passes_beside_answers(engine));
+    const int followup_cap = std::min(eff_pf_batch_cap, engine->followup_max_rows);
+    const auto followup_rows = [&](uint64_t id) { return followup_rows_to_share(engine->reqs.at(id)); };
+    const auto same_glp = [&](uint64_t a, uint64_t b) { return engine->reqs.at(a).glp_active == engine->reqs.at(b).glp_active; };
+    if (engine->followup_shared && !pf_plan.empty()) {
+        const uint64_t leader = pf_plan[0].request_id;
+        ds41::followup_pass::add_chats(
+            pf_plan, pf_q, engine->max_prefill_chunk, eff_pf_short_thresh, engine->prefill_fairness, pf_order, followup_cap,
+            [&](uint64_t id) { return same_glp(leader, id) ? followup_rows(id) : 0; });
+    }
     for (const auto& sl : pf_plan) engine->reqs.at(sl.request_id).prefill_wait_turns = 0;
     // Dual-model GLP isolation: never pack stock (glp=0) and steered (glp=1) prefill slices into one batch.
     std::vector<uint8_t> pf_glp_class;
@@ -1015,8 +1026,6 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         pf_plan,
         [&](uint64_t req_id) noexcept { return engine->reqs.at(req_id).glp_active; },
         pf_glp_class);
-    const int eff_pf_batch_cap =
-        ds41::decode_share::batch_rows(short_batch_rows(engine), resident_decoders > 0 && passes_beside_answers(engine));
     const int eff_pf_slice_cap = tp2_packed_short_active
         ? tp2_packed_planner.effective_slice_cap(512)
         : 512;
@@ -1030,7 +1039,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             }
         }
     }
-    // A micro-continuation needs the single-slot path: forced kernels and provenance.
+    // A micro-continuation needs the single-slot path: forced kernels and provenance. DS41_FOLLOWUP_SHARED joins some below.
     std::vector<uint8_t> pf_solo;
     if (engine->prefix_micro_cont_enabled) {
         for (const auto& sl : pf_plan) {
@@ -1042,11 +1051,21 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         pf_plan, engine->max_prefill_chunk, engine->batch_prefill_enabled && !any_vl_prefill,
         /*max_batch_tokens=*/eff_pf_batch_cap, /*max_slice_tokens=*/eff_pf_slice_cap,
         &pf_solo, engine->batch_invariant_exact, &pf_glp_class);
+    if (engine->followup_shared) {
+        ds41::followup_pass::join_groups(pf_groups, pf_plan, followup_cap, followup_rows, same_glp);
+    }
 
     if (!pf_groups.empty() && engine->cluster.has_pending_truncate()) {
         if (!engine->cluster.flush_pending_truncate()) return DS41_ERR_INTERNAL;
     }
 
+    // Rank 0's own share of a chunk; other ranks' faults arrive with the prompt sample.
+    const auto note_state_fault = [&](uint64_t request_id, ActiveReq& r) {
+        if (r.faulted() || !engine->tp4_runtime.slot_state_faulted(r.slot_id)) return;
+        r.fault = ds41::numeric_guard::Fault::kNonFinite;
+        std::fprintf(stderr, "[ds41_engine] numerical fault rank=0 req=%llu slot=%d prefill_end=%d: request quarantined\n",
+                     static_cast<unsigned long long>(request_id), r.slot_id, r.prefill_done);
+    };
     // Bookkeeping after a single-slot prefill chunk whose forward has finished, sliced or not.
     auto complete_chunk = [&](uint64_t request_id, const int32_t* token_ids, int chunk,
                               uint32_t prompt_total_len, bool is_cold_first_chunk,
@@ -1060,17 +1079,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 r.kv.append_token(tok, static_cast<uint64_t>(tok) * 2654435761ULL);
             }
         }
-        // Provenance also drives the checkpoint exactness gate: track it whenever parking is on.
-        // With DS41_PREFIX_MICRO_CONT (which needs BINV=1) a text chunk of <= 1024 rows counts: it ran
-        // the prefill kernels, forced or not. A vision chunk that small did not.
-        if ((engine->prefix_resume_level > 0 || engine->prefix_park_enabled) && !r.vision_no_park && r.slot_id >= 0 &&
-            static_cast<size_t>(r.slot_id) < engine->slot_resume_prov.size()) {
-            engine->slot_resume_prov[static_cast<size_t>(r.slot_id)].observe_prefill_chunk(
-                r.prefill_done, chunk, static_cast<int32_t>(prompt_total_len), engine->max_prefill_chunk,
-                prefix_dispatch_thresholds(engine, r.glp_active),
-                forced_prefill_class ||
-                    (engine->prefix_micro_cont_enabled && !r.has_vision && r.images.empty()));
-        }
+        note_chunk_provenance_locked(engine, r, chunk, static_cast<int32_t>(prompt_total_len), forced_prefill_class);
         // Pre-reserve completion containers before advancing request prefill state and mark
         // irreversible step mutation so any post-commit OOM escalates to terminal fault!
         if (r.prefill_done + chunk >= static_cast<int32_t>(r.prompt.size())) {
@@ -1082,12 +1091,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         note_prefix_outcome_locked(engine, r);
         r.prefill_done += chunk;
         r.next_pos = r.prefill_done;
-        // Rank 0's own share of the chunk; other ranks' faults arrive with the prompt sample.
-        if (!r.faulted() && engine->tp4_runtime.slot_state_faulted(r.slot_id)) {
-            r.fault = ds41::numeric_guard::Fault::kNonFinite;
-            std::fprintf(stderr, "[ds41_engine] numerical fault rank=0 req=%llu slot=%d prefill_end=%d: request quarantined\n",
-                         static_cast<unsigned long long>(request_id), r.slot_id, r.prefill_done);
-        }
+        note_state_fault(request_id, r);
         // Release per-request vision embedding slab immediately once prefill passes last image token!
         if (r.has_vision && !r.vis_positions.empty() &&
             static_cast<uint32_t>(r.prefill_done) > r.vis_positions.back()) {
@@ -2272,6 +2276,12 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         std::string ferr;
         auto tf = pf_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         engine->step_committed_mutation = true;
+        for (const auto& pm : packed) {
+            auto& r = engine->reqs.at(pm.request_id);
+            if (!r.micro_cont) continue;
+            r.resume_first_chunk = 0; // DS41_FOLLOWUP_SHARED: the whole continuation runs here
+            r.resume_force_class = false;
+        }
         nvme_kv_sync_offload_decode_pause_locked(engine, /*in_decode_step=*/false);
         ExternalEngramStore::InferenceActiveGuard engram_apst_guard{&engine->engram_store};
         const bool bpf_fwd_ok = engine->tp4_runtime.forward_tokens(
@@ -2325,9 +2335,14 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     r.kv.append_token(tok, static_cast<uint64_t>(tok) * 2654435761ULL);
                 }
             }
+            log_prefill_digest_locked(engine, r.slot_id, r.prefill_done, pm.chunk, static_cast<uint32_t>(r.prompt.size()));
+            if (engine->followup_shared && total_M <= ds41::followup_pass::kRecordRows) {
+                note_chunk_provenance_locked(engine, r, pm.chunk, static_cast<int32_t>(r.prompt.size()));
+            }
             note_prefix_outcome_locked(engine, r);
             r.prefill_done += pm.chunk;
             r.next_pos = r.prefill_done;
+            if (engine->followup_shared) note_state_fault(pm.request_id, r); // as for a chunk alone
             if (pm.is_cold) {
                 engine->metrics.prefix_cache_misses++;
             }

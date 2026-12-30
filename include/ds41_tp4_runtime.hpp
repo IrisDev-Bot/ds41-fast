@@ -3835,6 +3835,8 @@ public:
     );
     bool pre_think_ckpt_enabled() const noexcept { return pre_think_ckpt_enabled_; }
     void set_pre_think_ckpt_enabled(bool enabled) noexcept { pre_think_ckpt_enabled_ = enabled; }
+    // DS41_FOLLOWUP_SHARED: in a pass split over the ranks, each chat runs the search over its cached keys that it runs alone.
+    void set_followup_shared(bool on) noexcept { followup_shared_ = on; }
     uint64_t pre_think_ckpt_startup_tag() const noexcept {
         return ds41::pre_think_ckpt::startup_tag(pre_think_ckpt_enabled_);
     }
@@ -5259,6 +5261,7 @@ private:
     bool                 pre_think_ckpt_enabled_  = false;
     float*               d_pre_think_carry_ckv_   = nullptr; // [max_slots, 3, 512]
     float*               d_pre_think_carry_cscore_= nullptr; // [max_slots, 3, 512]
+    bool                 followup_shared_ = false;
     float*               d_pre_think_ag_buf_      = nullptr; // [kWorldSize, 2 * 512]
     std::vector<int32_t>  pre_think_prompt_seq_len_;
     std::vector<uint64_t> pre_think_prompt_epoch_;

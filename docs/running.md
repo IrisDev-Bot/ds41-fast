@@ -373,6 +373,7 @@ With the default `DS41_PREFILL_CUBLASLT=1`, 78 of 78 such runs matched a cold pr
 
 ```bash
 make test-prefix-micro-cont-cublaslt-gpu   # DS41_PREFILL_CUBLASLT=1, the default
+make test-followup-shared-gpu              # DS41_FOLLOWUP_SHARED=1, several cached chats in one pass
 make test-prefix-micro-cont-gpu            # DS41_PREFILL_CUBLASLT=0
 ```
 

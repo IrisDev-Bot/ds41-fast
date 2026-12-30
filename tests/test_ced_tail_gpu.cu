@@ -140,6 +140,8 @@ struct Arena {
     }
 };
 
+int g_embed_rows = 1024; // token ids that the synthetic embedding knows
+
 // Build 4-rank sharded synthetic model: each rank r in 0..3 has distinct wq_b/wo_a/sink/expert shards!
 void build_sharded_tp4_models(
     Arena& arena,
@@ -183,7 +185,7 @@ void build_sharded_tp4_models(
     };
 
     // Replicated global embed + final_norm
-    const int V_embed = 1024;
+    const int V_embed = g_embed_rows;
     auto* d_embed = make_bf16(static_cast<size_t>(V_embed) * H, 101u, 0.25f);
     auto* d_fnorm = make_bf16_ones(H);
 

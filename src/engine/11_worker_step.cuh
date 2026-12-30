@@ -1332,6 +1332,11 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine, ds41::ph
                         engine, slot_ids.data(), positions.data(), M, prompt_total_len, fout);
                     if (is_prefill && prompt_total_len > 1u) {
                         log_prefill_digest_locked(engine, slot_ids[0], positions[0], M, prompt_total_len);
+                    } else if (is_prefill) { // a batch: the command has no lengths, and every prompt in it ends here
+                        ds41::runtime::compute_lctx_slot_runs(slot_ids.data(), M, [&](int first, int rows) {
+                            log_prefill_digest_locked(engine, slot_ids[static_cast<size_t>(first)], positions[static_cast<size_t>(first)],
+                                                      rows, static_cast<uint32_t>(positions[static_cast<size_t>(first + rows - 1)] + 1));
+                        });
                     }
                 }
                 if ((fwd_flags & kFwdFlagSeedPrefillDsparkWin) != 0u && engine->tp4_runtime.has_dspark()) {

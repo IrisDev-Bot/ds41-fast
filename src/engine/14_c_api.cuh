@@ -1348,6 +1348,18 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     std::fprintf(stderr, "[ds41_engine] rank=0 DS41_L20_CKPT=1 (step %d, %llu MiB per rank)\n", st.step(),
                                  static_cast<unsigned long long>(st.capacity() >> 20));
                 }
+                // A batch takes no Layer-20 checkpoint, so the two do not go together.
+                eng->followup_shared = ds41::followup_pass::enabled_from_env() && eng->prefix_micro_cont_enabled &&
+                    eng->batch_prefill_enabled && eng->batch_invariant_exact && !eng->l20_ckpt_enabled;
+                eng->followup_max_rows = ds41::followup_pass::max_rows_from_env();
+                eng->tp4_runtime.set_followup_shared(eng->followup_shared);
+                if (cfg->rank == 0 && eng->followup_shared) {
+                    std::fprintf(stderr, "[ds41_engine] rank=0 DS41_FOLLOWUP_SHARED=1 (up to %d chats and %d rows per pass)\n",
+                                 ds41::followup_pass::kMaxChats, eng->followup_max_rows);
+                } else if (!eng->followup_shared && ds41::followup_pass::enabled_from_env()) {
+                    std::fprintf(stderr, "[ds41_engine] rank=%u WARNING: DS41_FOLLOWUP_SHARED=1 is ignored: it needs DS41_PREFIX_MICRO_CONT=1 "
+                                 "and what that needs, batches of short prompts and DS41_L20_CKPT=0\n", cfg->rank);
+                }
                 // Most follow-ups of a chat are short continuations: without them the capture would cost and not pay.
                 // A warning only if somebody asked for it, else one plain line.
                 if (!eng->prefix_micro_cont_enabled && ds41::pre_think_ckpt::enabled_from_env(static_cast<int>(cfg->world_size))) {
@@ -1594,6 +1606,10 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 // DS41_PRE_THINK_CKPT: all ranks must capture and restore the P-1 carry delta identically.
                 if (const uint64_t pt_tag = eng->tp4_runtime.pre_think_ckpt_startup_tag(); pt_tag != 0ULL) {
                     local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64, &pt_tag, sizeof(pt_tag));
+                }
+                // DS41_FOLLOWUP_SHARED: all ranks must run the same search over the cached keys in a split pass.
+                if (const uint64_t fp_tag = ds41::followup_pass::startup_tag(eng->followup_shared); fp_tag != 0ULL) {
+                    local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64, &fp_tag, sizeof(fp_tag));
                 }
                 // DS41_TP2_PREFILL_SEED: both ranks must keep the same experts after a prefill. DS41_PREFILL_FEW_GUESSES and
                 // DS41_PREFILL_SEED_BESIDE are in it too.

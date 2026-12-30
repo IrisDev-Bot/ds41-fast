@@ -81,6 +81,7 @@
 static_assert(ds41::pre_think_ckpt::kCkptId == ds41::ParkedSlotPrefixManager::kCkptPreThink,
               "pre-think checkpoint id mismatch");
 #include "ds41_reuse_cost.hpp"
+#include "ds41_followup_pass.hpp"
 #include "ds41_prefix_split.hpp"
 #include "ds41_prefix_cancel_park.hpp"
 #include "ds41_prefix_limits.hpp"

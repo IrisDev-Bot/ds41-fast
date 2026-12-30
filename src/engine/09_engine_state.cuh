@@ -354,6 +354,9 @@ struct ds41_engine_t {
     ds41::prefix_split::Ledger split_ledger;
     ds41::prefix_split::HoldWatch split_hold_watch;
     uint64_t split_id_clock = 0ULL;
+    // DS41_FOLLOWUP_SHARED (default 0): follow-ups of several chats in one pass. Set at init, the same on every rank.
+    bool followup_shared = false;
+    int  followup_max_rows = ds41::followup_pass::kMaxRows;
     // DS41_L20_CKPT (default 0): resume from Layer-20 checkpoints below a prompt end. Set at init.
     bool l20_ckpt_enabled = false;
     // DS41_PRE_THINK_CKPT: continuation-only checkpoint at (P - 1) before trailing <think>.

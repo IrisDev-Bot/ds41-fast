@@ -569,6 +569,7 @@ static ds41_status_t emit_first_token_locked(ds41_engine_t*, uint64_t id, Active
     return DS41_OK;
 }
 #include "chunk_done/check_sampled_row.inc"
+#include "chunk_provenance.inc"
 
 // One step of rank 0, as far as a suspended pass goes: the first loop, the rest of the pass if it `ends`, and the end of the
 // step. The code is that of the engine but for the loops around it. `other_rank_fault`: the last row of these requests has
@@ -585,6 +586,7 @@ static ds41_status_t step(ds41_engine_t* engine, std::vector<ds41_step_token_t>&
         if (slice.suspended_part(id) == nullptr && reap_ended_request(id) != DS41_OK) return DS41_ERR_INTERNAL;
     }
 #include "pass_was_suspended.inc"
+#include "chunk_done/note_state_fault.inc"
 #include "chunk_done/complete_chunk.inc"
     if (slice.active() && ends) {
         slice.suspended = false;

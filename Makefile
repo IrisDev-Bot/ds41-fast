@@ -305,14 +305,19 @@ $(BUILD)/gen/cancelled_pass.inc: src/engine/12_step_tp4.cuh tests/extract_method
 
 $(BUILD)/gen/chunk_done/complete_chunk.inc: src/engine/12_step_tp4.cuh tests/extract_methods.py | $(BUILD)
 	@mkdir -p $(@D)
-	python3 -B tests/extract_methods.py --each $< $(@D) complete_chunk 'auto complete_chunk =' check_sampled_row 'inline bool check_sampled_row('
+	python3 -B tests/extract_methods.py --each $< $(@D) complete_chunk 'auto complete_chunk =' check_sampled_row 'inline bool check_sampled_row(' \
+		note_state_fault 'const auto note_state_fault ='
+
+$(BUILD)/gen/chunk_provenance.inc: src/engine/10_step_common.cuh tests/extract_methods.py | $(BUILD)
+	@mkdir -p $(@D)
+	python3 -B tests/extract_methods.py $< $@ 'inline void note_chunk_provenance_locked('
 
 $(BUILD)/gen/inflight_holds.inc: src/engine/10_step_common.cuh tests/extract_methods.py | $(BUILD)
 	@mkdir -p $(@D)
 	python3 -B tests/extract_methods.py $< $@ 'inline bool has_numerical_fault(' 'inline bool fault_cleanup_pending_locked(' \
 		'inline std::vector<uint64_t> cancelled_owners_to_end_locked(' 'inline bool resolve_inflight_holds_locked('
 
-PREFIX_SHARE_DEPS := tests/test_prefix_share_host.cpp $(BUILD)/gen/finish_request.inc $(BUILD)/gen/inflight_holds.inc $(BUILD)/gen/reap_ended.inc $(BUILD)/gen/cancelled_pass.inc $(BUILD)/gen/chunk_done/complete_chunk.inc include/ds41_prefix_image.hpp include/ds41_glp.hpp include/ds41_fast.h include/ds41_prefix_cancel_park.hpp include/ds41_prefix_limits.hpp include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_numeric_guard.hpp include/ds41_spec.hpp include/ds41_config.h
+PREFIX_SHARE_DEPS := tests/test_prefix_share_host.cpp $(BUILD)/gen/finish_request.inc $(BUILD)/gen/inflight_holds.inc $(BUILD)/gen/reap_ended.inc $(BUILD)/gen/cancelled_pass.inc $(BUILD)/gen/chunk_done/complete_chunk.inc $(BUILD)/gen/chunk_provenance.inc include/ds41_prefix_image.hpp include/ds41_glp.hpp include/ds41_fast.h include/ds41_prefix_cancel_park.hpp include/ds41_prefix_limits.hpp include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_numeric_guard.hpp include/ds41_spec.hpp include/ds41_config.h
 
 $(BUILD)/test_prefix_share_host: $(PREFIX_SHARE_DEPS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) -I$(BUILD)/gen $< -o $@
@@ -336,6 +341,9 @@ $(BUILD)/test_prefix_inflight_host: $(PREFIX_INFLIGHT_HOST_DEPS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 $(BUILD)/test_reuse_cost_host: tests/test_reuse_cost_host.cpp include/ds41_reuse_cost.hpp include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_shared_prefill.hpp include/ds41_sched.hpp include/ds41_tp1_layer_major.hpp include/ds41_tp_layout.hpp include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+$(BUILD)/test_followup_pass_host: tests/test_followup_pass_host.cpp include/ds41_followup_pass.hpp include/ds41_dual_glp.hpp include/ds41_sched.hpp include/ds41_prefix_resume.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 $(BUILD)/test_prefix_split_host: tests/test_prefix_split_host.cpp include/ds41_prefix_split.hpp include/ds41_prefill_forecast.hpp include/ds41_decode_share.hpp include/ds41_tp1_layer_major.hpp include/ds41_reuse_cost.hpp include/ds41_sched.hpp include/ds41_shared_prefill.hpp include/ds41_prefix_resume.hpp include/ds41_prefix_cancel_park.hpp include/ds41_force_prefill_fast.hpp include/ds41_spec.hpp include/ds41_config.h | $(BUILD)
@@ -1398,7 +1406,7 @@ test-host: $(BUILD)/test_decode_ar_wo_host $(BUILD)/test_prefill_17k_host $(BUIL
 test-host: $(BUILD)/test_c1_ttft_nonmoe_host $(BUILD)/test_prefill_xray_host
 test-host: $(BUILD)/test_c1_decode_host $(BUILD)/test_prefill_overlap_host
 test-host: $(BUILD)/test_dsbody_host $(BUILD)/test_packed_only_kv_host $(BUILD)/test_b2_adapter_host $(BUILD)/test_dual_mb_w2_host $(BUILD)/test_longctx_shared_idx_host
-test-host: $(BUILD)/test_prefix_resume_host $(BUILD)/test_prefix_cancel_park_host $(BUILD)/test_reuse_cost_host $(BUILD)/test_prefix_split_host $(BUILD)/test_prefix_share_host $(BUILD)/test_prefix_branches_host $(BUILD)/test_prefix_inflight_host $(BUILD)/test_prefix_gate_host $(BUILD)/test_prefix_micro_cont_host $(BUILD)/test_l20_ckpt_host $(BUILD)/test_pre_think_ckpt_host $(BUILD)/test_prefill_thresholds_host $(BUILD)/test_prefix_image_host
+test-host: $(BUILD)/test_prefix_resume_host $(BUILD)/test_prefix_cancel_park_host $(BUILD)/test_reuse_cost_host $(BUILD)/test_prefix_split_host $(BUILD)/test_followup_pass_host $(BUILD)/test_prefix_share_host $(BUILD)/test_prefix_branches_host $(BUILD)/test_prefix_inflight_host $(BUILD)/test_prefix_gate_host $(BUILD)/test_prefix_micro_cont_host $(BUILD)/test_l20_ckpt_host $(BUILD)/test_pre_think_ckpt_host $(BUILD)/test_prefill_thresholds_host $(BUILD)/test_prefix_image_host
 TEST_JOBS ?= 1
 # Background-thread timer/scheduling tests from TP1_HOST_BINS / TP2_HOST_BINS
 # run in SERIAL_HOST_TESTS after the parallel pool to avoid 4-core starvation.
@@ -1450,6 +1458,7 @@ HOST_TESTS += 'sh tests/test_prefix_resume_build.sh'
 HOST_TESTS += ./$(BUILD)/test_prefix_cancel_park_host
 HOST_TESTS += ./$(BUILD)/test_reuse_cost_host
 HOST_TESTS += ./$(BUILD)/test_prefix_split_host
+HOST_TESTS += ./$(BUILD)/test_followup_pass_host
 HOST_TESTS += ./$(BUILD)/test_prefix_share_host
 HOST_TESTS += ./$(BUILD)/test_prefix_branches_host
 HOST_TESTS += ./$(BUILD)/test_prefix_inflight_host
@@ -1791,6 +1800,8 @@ $(ASAN_BUILD)/test_prefix_branches_host: $(PREFIX_BRANCHES_DEPS) | $(ASAN_BUILD)
 $(ASAN_BUILD)/test_prefix_inflight_host: $(PREFIX_INFLIGHT_HOST_DEPS) | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) $< -o $@
 
+$(ASAN_BUILD)/test_followup_pass_host: tests/test_followup_pass_host.cpp include/ds41_followup_pass.hpp include/ds41_dual_glp.hpp include/ds41_sched.hpp include/ds41_prefix_resume.hpp include/ds41_config.h | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) $< -o $@
 $(ASAN_BUILD)/test_prefix_split_host: tests/test_prefix_split_host.cpp include/ds41_prefix_split.hpp include/ds41_prefill_forecast.hpp include/ds41_decode_share.hpp include/ds41_tp1_layer_major.hpp include/ds41_reuse_cost.hpp include/ds41_sched.hpp include/ds41_shared_prefill.hpp include/ds41_prefix_resume.hpp include/ds41_prefix_cancel_park.hpp include/ds41_force_prefill_fast.hpp include/ds41_spec.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) $< -o $@
 $(ASAN_BUILD)/test_prefix_cancel_park_host: tests/test_prefix_cancel_park_host.cpp include/ds41_prefix_cancel_park.hpp include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_spec.hpp include/ds41_config.h | $(ASAN_BUILD)
@@ -2065,6 +2076,7 @@ ASAN_BINS := \
 	$(ASAN_BUILD)/test_prefix_resume_host \
 	$(ASAN_BUILD)/test_prefix_cancel_park_host \
 	$(ASAN_BUILD)/test_prefix_split_host \
+	$(ASAN_BUILD)/test_followup_pass_host \
 	$(ASAN_BUILD)/test_prefix_share_host \
 	$(ASAN_BUILD)/test_prefix_branches_host \
 	$(ASAN_BUILD)/test_prefix_inflight_host \
@@ -2667,6 +2679,31 @@ SP_TURN_ARGS ?= micro:300,1000 micro:384,1024 micro:500,700 micro:200,840,1024 m
 test-prefill-multislot-binv-gpu: $(BUILD)/test_prefill_m_invariance_gpu
 	DS41_PREFILL_CUBLASLT=1 ./$< $(MULTI_ARGS) $(SP_ARGS) $(SP_TURN_ARGS)
 	DS41_PREFILL_CUBLASLT=1 MINV_GLP=1 ./$< $(MULTI_ARGS) $(SP_ARGS) $(SP_TURN_ARGS)
+
+# DS41_FOLLOWUP_SHARED on one GB10: the follow-ups of cached chats (up to 64 chats / 2,048 rows), each alone against all in
+# one pass, byte for byte, without and with GLP steering. Pairs of cached and new tokens. SHARED_ARGS: 4 to 1,024 rows in
+# all, below and above the SP threshold (640), short and long chats, also with more than 16,384 index keys (32,768 tokens).
+# SHARED_WIDE_ARGS: 1,025 to 2,048 rows, including 16 chats x 128 rows.
+.PHONY: test-followup-shared-gpu
+SHARED_ARGS ?= shared:5000,250,5001,250,6000,250,7003,250 shared:15000,256,15200,256,9000,256,12001,256 \
+	shared:5000,2,6001,2 shared:2000,100,3001,100,1500,100,8000,101 shared:600,60,901,61 shared:600,213,5000,213,900,213 \
+	shared:5000,320,7001,320 shared:9000,320,7001,321 shared:5000,1020,600,4 shared:600,4,5001,1020 \
+	shared:600,200,15200,300,2501,250,900,274 shared:15000,300,33000,300,1100,300 shared:33000,500,33101,500 \
+	shared:32450,300,2000,120,14999,301 shared:600,333,33001,333
+# Long chats in passes that no rank splits: below the SP threshold, and with the threshold above every pass.
+SHARED_LONG_ARGS ?= shared:33000,150,1100,150,15000,150
+SHARED_WIDE_ARGS ?= shared:15000,300,15200,300,9000,300,12001,300 shared:4000,300,4001,300,600,300,33000,300 \
+	shared:5000,512,6001,512,7000,512,33000,512 shared:5000,1024,7001,1024 shared:600,1024,33000,1024 \
+	shared:5000,1023,6001,2 shared:5000,513,6001,512 shared:600,2,900,2,33000,1024,7001,1000 \
+	shared:600,128,701,128,802,128,903,128,1004,128,1105,128,1206,128,1307,128,1408,128,1509,128,1610,128,1711,128,1812,128,1913,128,2014,128,2115,128
+test-followup-shared-gpu: $(BUILD)/test_prefill_m_invariance_gpu
+	./$< $(SHARED_ARGS)
+	MINV_GLP=1 ./$< $(SHARED_ARGS)
+	./$< $(SHARED_LONG_ARGS)
+	MINV_GLP=1 ./$< $(SHARED_LONG_ARGS)
+	DS41_SP_MIN_M=1025 ./$< $(SHARED_ARGS) $(SHARED_LONG_ARGS)
+	./$< $(SHARED_WIDE_ARGS)
+	MINV_GLP=1 ./$< $(SHARED_WIDE_ARGS)
 
 # DS41_FORCE_PREFILL_FAST on one GB10. Prints times and fails on any different bit:
 #   1. indexer: radix with page pruning against the four-query kernels, single node and TP4 lists, and

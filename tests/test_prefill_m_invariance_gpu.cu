@@ -38,6 +38,11 @@
 // as a vision chunk without an image row, then in one batch with two short prompts (SP, no CED). All
 // of it must match byte for byte. The test also checks that SP and Cyclic-4 ran, or did not run.
 //
+// "shared:5000,250,7003,250" is for DS41_FOLLOWUP_SHARED: pairs of cached tokens and new tokens, one per chat. Every chat
+// gets its cached part in a slot of its own. From that checkpoint it continues alone, as a DS41_PREFIX_MICRO_CONT
+// turn, and then together with the others in one pass. Everything named under "multi" and the pending row that
+// DS41_PRE_THINK_CKPT keeps must match byte for byte. SP must run from DS41_SP_MIN_M rows on, and only there.
+//
 // "fast:64,270" compares DS41_FORCE_PREFILL_FAST=0 with bits 2, 4, 8, 16, the default 15 and 31, in one
 // process: prompts of these lengths alone, byte for byte. "fast:65536,65600,65870" with a first number
 // above 1,024 prefills that many tokens and continues with one turn per following number. Both print
@@ -45,7 +50,7 @@
 // only compare the settings with each other.
 //
 // Exit 1 when a run whose chunks all have more than 1,024 rows differs. Runs with smaller chunks are
-// reported only, except in micro, multi, sp and fast mode, where every byte must match.
+// reported only, except in micro, multi, sp, shared and fast mode, where every byte must match.
 //
 // Synthetic weights by default. MINV_PACK=<dir> loads rank0..3.ds41 (four full packs do not fit
 // on one node: use packs whose expert entries alias a few layers); MINV_TOKENS=<int32 file> gives
@@ -1036,6 +1041,7 @@ int compare_turns(Rig& rig, const std::vector<int>& ends, const char* turns_mode
 #ifndef MINV_RIG_ONLY
 struct Prompt {
     int len = 0, text = 0; // tokens token_at(text) ... token_at(text + len - 1)
+    bool think = false;    // the last token is <think>, like the end of a thinking prompt
     bool operator<(const Prompt& o) const { return len != o.len ? len < o.len : text < o.text; }
 };
 struct PromptState {
@@ -1045,35 +1051,42 @@ struct PromptState {
 
 // One forward over whole prompts in slots first_slot, first_slot + 1, ... with the arguments the engine
 // uses: a single prompt goes through the single-slot CED path, several through the batched path.
-std::vector<PromptState> run_prompts(Rig& rig, const std::vector<Prompt>& prompts, int first_slot = 0) {
+// `from`: prompt k continues from from[k], a checkpoint of its slot. Alone, up to 1,024 rows, in the forced class.
+std::vector<PromptState> run_prompts(Rig& rig, const std::vector<Prompt>& prompts, int first_slot = 0,
+                                     const TurnBase* from = nullptr) {
     const int n = int(prompts.size());
     CHECK_TRUE(n >= 1 && first_slot + n <= g_rig_slots, "multi: not enough slots");
     std::vector<int32_t> s, tok, pos;
     std::vector<int> tail;
     for (int k = 0; k < n; ++k) {
         const int slot = first_slot + k;
-        for (auto& rt : rig.rts) {
-            CHECK_TRUE(rt.kv_pool().reset_slot(slot), "reset_slot");
-            rt.clear_slot_state_fault(slot);
+        const int at = from ? from[k].at : 0;
+        for (int r = 0; r < 4; ++r) {
+            std::string err;
+            if (from) CHECK_TRUE(rig.rts[r].restore_slot_state(slot, from[k].snap[size_t(r)], &err), err.c_str());
+            else      CHECK_TRUE(rig.rts[r].kv_pool().reset_slot(slot), "reset_slot");
+            rig.rts[r].clear_slot_state_fault(slot);
         }
         rig.slot_text[size_t(slot)] = prompts[size_t(k)].text;
-        for (int i = 0; i < prompts[size_t(k)].len; ++i) {
+        for (int i = at; i < prompts[size_t(k)].len; ++i) {
             s.push_back(slot);
             tok.push_back(token_at(prompts[size_t(k)].text + i));
             pos.push_back(i);
         }
+        if (prompts[size_t(k)].think) tok.back() = ds41::kThinkStartTokenId;
         tail.push_back(int(s.size()) - 1);
     }
     const int M = int(s.size());
-    CHECK_TRUE(M <= ds41::kPrefillBatchMaxRows, "multi: more rows than the engine batches");
+    CHECK_TRUE(M <= (n == 1 ? 16384 : ds41::kPrefillBatchMaxRows), "multi: more rows than the engine batches");
+    const bool forced = n == 1 && from && M <= ds41::prefix_resume::kBinvSmallMaxM;
     rig.comm.reset_counters();
-    rig.chunk_start = 0;
+    rig.chunk_start = n == 1 ? pos[0] : 0;
     rig.chunk_rows = M;
     rig.batch_engram_mode = n > 1;
     const size_t v_local = size_t(rig.ws[0].head_weight().rows);
     std::vector<PromptState> out(static_cast<size_t>(n));
     std::array<std::vector<float>, 4> logits;
-    const uint32_t prompt_total_len = n == 1 ? uint32_t(M) : (M <= ds41::runtime::kDecodeGraphMaxM ? 1u : 0u);
+    const uint32_t prompt_total_len = n == 1 ? uint32_t(prompts[0].len) : (M <= ds41::runtime::kDecodeGraphMaxM ? 1u : 0u);
     const auto t_fwd = std::chrono::steady_clock::now();
     std::array<std::thread, 4> th;
     for (int r = 0; r < 4; ++r) th[r] = std::thread([&, r]() {
@@ -1085,6 +1098,7 @@ std::vector<PromptState> run_prompts(Rig& rig, const std::vector<Prompt>& prompt
         fo.h_local_logits_rows = n;
         fo.h_local_logits_slice_tails = fo.lm_head_slice_tails_only;
         std::string err;
+        rig.rts[r].set_next_force_prefill_class(forced);
         CHECK_TRUE(rig.rts[r].forward_tokens(s.data(), tok.data(), pos.data(), M, nullptr, &fo, nullptr, nullptr,
                                              &err, prompt_total_len), err.c_str());
         CHECK_TRUE(int(fo.sampled.size()) == M, "one sampled entry per batch row");
@@ -1484,6 +1498,92 @@ int compare_sp(Rig& rig, const std::vector<int>& lens) {
     return bad;
 }
 
+// The follow-ups of several cached chats, each alone against all in one pass.
+int compare_shared(Rig& rig, const std::vector<int>& nums) {
+    namespace pr = ds41::prefix_resume;
+    const size_t n = nums.size() / 2;
+    CHECK_TRUE(n >= 2 && nums.size() == 2 * n, "shared: pairs of cached and new tokens, two chats or more");
+    const int sp_min = pr::sp_min_rows_from_env(/*binv=*/true, ds41::kWorldSize);
+    rig.engram_quarters = true;
+    for (auto& rt : rig.rts) CHECK_TRUE(rt.micro_cont_runtime_ready() && rt.pre_think_ckpt_enabled(), "shared: needs the default settings");
+    // The slots of the case before still hold their pages, and main() sizes the pool for the chats of one case.
+    for (auto& rt : rig.rts)
+        for (int slot = 0; slot < g_rig_slots; ++slot) CHECK_TRUE(rt.kv_pool().reset_slot(slot), "reset_slot");
+    std::vector<TurnBase> base(n);
+    std::vector<Prompt> turn(n);
+    int M = 0;
+    for (size_t k = 0; k < n; ++k) {
+        const int cached = nums[2 * k], rows = nums[2 * k + 1], text = 97 * cached + 5003 * int(k);
+        CHECK_TRUE(cached >= 1 && rows >= 2 && rows <= pr::kBinvSmallMaxM, "shared: 2..1,024 new tokens behind a cached part");
+        for (int at = 0; at < cached;) { // chunks of 16,384 rows, each continues the one before
+            at = std::min(cached, at + 16384);
+            base[k].snap = std::move(run_prompts(rig, {Prompt{at, text}}, int(k), base[k].at ? &base[k] : nullptr)[0].snap);
+            base[k].at = at;
+        }
+        turn[k] = {cached + rows, text, /*think=*/true};
+        M += rows;
+    }
+    auto diffs = [](const PromptState& a, const PromptState& b, const Prompt& p) {
+        std::string d = prompt_diffs(a, b, p.len);
+        size_t pt = 0;
+        for (size_t r = 0; r < 4; ++r) {
+            const auto &x = a.snap[r].pre_think, &y = b.snap[r].pre_think;
+            CHECK_TRUE(p.len < ds41::kPromptCkptMinTokens || (x.valid_for(p.len) && y.valid_for(p.len)),
+                       "shared: a thinking prompt left no pending row for DS41_PRE_THINK_CKPT");
+            pt += x.seq_len != y.seq_len || x.carry_pos != y.carry_pos;
+            if (!x.needs_carry() || !y.needs_carry()) continue;
+            pt += std::memcmp(x.carry_ckv.data(), y.carry_ckv.data(), x.carry_ckv.size() * sizeof(float)) != 0;
+            pt += std::memcmp(x.carry_cscore.data(), y.carry_cscore.data(), x.carry_cscore.size() * sizeof(float)) != 0;
+        }
+        return pt ? d + " pre_think:" + std::to_string(pt) : d;
+    };
+    // Checks the path of the last forward and names it.
+    auto path = [&](int rows) {
+        std::array<ds41::runtime::PrefillDiag, 4> d;
+        for (size_t r = 0; r < 4; ++r) d[r] = rig.rts[r].last_prefill_diag();
+        for (const auto& x : d)
+            CHECK_TRUE(x.sp_layers == d[0].sp_layers && (x.sp_layers > 0) == (rows >= sp_min), "shared: a pass took the wrong path");
+        CHECK_TRUE(cublaslt_gemms(d) == 0, "shared: a pass of <= 2,048 rows used cuBLASLt");
+        return "sp=" + std::to_string(d[0].sp_layers) + " c4=" + std::to_string(d[0].c4_layers);
+    };
+    auto alone = [&](size_t k, const Prompt& p) { return std::move(run_prompts(rig, {p}, int(k), &base[k])[0]); };
+    std::vector<PromptState> solo;
+    std::vector<std::string> solo_path;
+    double solo_ms = 0.0;
+    for (size_t k = 0; k < n; ++k) {
+        solo.push_back(alone(k, turn[k]));
+        solo_path.push_back(path(nums[2 * k + 1]));
+        solo_ms += g_last_forward_ms;
+    }
+    int bad = 0;
+    auto together = [&](bool on) {
+        for (auto& rt : rig.rts) rt.set_followup_shared(on);
+        const std::vector<PromptState> all = run_prompts(rig, turn, 0, base.data());
+        for (auto& rt : rig.rts) rt.set_followup_shared(false);
+        const std::string how = path(M);
+        for (size_t k = 0; k < n; ++k) {
+            const std::string d = diffs(solo[k], all[k], turn[k]);
+            std::printf("shared M=%d (%s) chat %d+%d (alone %s)%s %s token %d/%d state diffs%s\n", M, how.c_str(), nums[2 * k],
+                        nums[2 * k + 1], solo_path[k].c_str(), on ? "" : ", old key search, information only:",
+                        d.empty() ? "SAME" : "DIFF", solo[k].es.tok[0], all[k].es.tok[0], d.empty() ? " none" : d.c_str());
+            if (on) bad += !d.empty();
+        }
+    };
+    together(true);
+    std::printf("shared M=%d: %.1f ms together, %.1f ms one after the other (four ranks on one GPU)\n", M, g_last_forward_ms, solo_ms);
+    if (M >= sp_min) together(false);
+    // The run alone must repeat behind the pass, and another text must show.
+    const std::string again = diffs(solo[0], alone(0, turn[0]), turn[0]);
+    CHECK_TRUE(again.empty(), "shared: a continuation alone does not repeat: the harness is not deterministic");
+    Prompt other = turn[0];
+    ++other.text;
+    CHECK_TRUE(!diffs(solo[0], alone(0, other), turn[0]).empty(), "shared: the comparison does not see another text");
+    rig.engram_quarters = false;
+    std::printf("shared M=%d: %d of %zu chats differ from their continuation alone\n", M, bad, n);
+    std::fflush(stdout);
+    return bad;
+}
+
 // DS41_FORCE_PREFILL_FAST: every bit, the default 15 and all together against 0, in one process.
 int compare_fast(Rig& rig, const std::vector<int>& nums) {
     const char* env = std::getenv("DS41_FORCE_PREFILL_FAST");
@@ -1570,6 +1670,10 @@ int main(int argc, char** argv) {
             setenv("DS41_L20_CKPT", "1", 1);
             setenv("DS41_L20_CKPT_MIB", "256", 0);
         }
+        if (std::strncmp(argv[a], "shared:", 7) == 0) {
+            g_rig_slots = std::max(g_rig_slots, 1 + int(std::count(argv[a], argv[a] + std::strlen(argv[a]), ',')) / 2);
+            g_embed_rows = ds41::kThinkStartTokenId + 1;
+        }
     }
     if (any_p32k_arg) {
         // P1-3: Explicitly ensure CQSP64 all-chunks is enabled for paired-32K qualification.
@@ -1589,6 +1693,8 @@ int main(int argc, char** argv) {
         // "short:65536,400" goes to 65,936 tokens.
         const int first = std::strncmp(argv[a], "short:", 6) == 0 ? std::atoi(argv[a] + 6) : 0;
         if (first >= 16384) max_kv_tokens = std::max(max_kv_tokens, size_t(first) + 4096u);
+        const bool all_at_once = std::strncmp(argv[a], "shared:", 7) == 0; // its chats hold their pages side by side
+        size_t sum = 0u;
         for (const char* p = colon ? colon + 1 : argv[a]; *p;) {
             char* endp = nullptr;
             const long long raw = std::strtoll(p, &endp, 10);
@@ -1598,7 +1704,8 @@ int main(int argc, char** argv) {
                 : static_cast<unsigned long long>(raw);
             CHECK_TRUE(mag <= static_cast<unsigned long long>(ds41::kMaxCtx), "test length exceeds kMaxCtx");
             const size_t rounded = ((static_cast<size_t>(mag) + 63u) / 64u) * 64u;
-            if (rounded > max_kv_tokens) max_kv_tokens = rounded;
+            sum = all_at_once ? sum + rounded + 512u : rounded;
+            if (sum > max_kv_tokens) max_kv_tokens = sum;
             p = (*endp == ',') ? (endp + 1) : endp;
         }
     }
@@ -1685,6 +1792,9 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "short: mode requires building test_prefill_m_invariance_gpu with -DDS41_TEST_HOOKS=1\n");
             return 2;
 #endif
+        } else if (mode == "shared") {
+            if (!rig_ptr) rig_ptr = std::make_unique<Rig>(static_cast<int>(max_kv_tokens));
+            bad += compare_shared(*rig_ptr, ends);
         } else if (mode == "fast") {
             if (!rig_ptr) rig_ptr = std::make_unique<Rig>(static_cast<int>(max_kv_tokens));
             bad += compare_fast(*rig_ptr, ends);

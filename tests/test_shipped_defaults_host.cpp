@@ -44,6 +44,7 @@
 #include "ds41_edit_copy.hpp"
 #include "ds41_embed_nvme_cache.hpp"
 #include "ds41_first_token.hpp"
+#include "ds41_followup_pass.hpp"
 #include "ds41_early_work.hpp"
 #include "ds41_engram_draft_prefetch.hpp"
 #include "ds41_engram_hot_cache.hpp"
@@ -178,6 +179,8 @@ std::vector<Row> table() {
             using ds41::pre_think_ckpt::enabled_from_env;
             // Not with three nodes.
             return enabled_from_env(3) ? std::string("other") : b(enabled_from_env(1) && enabled_from_env(2) && enabled_from_env(4)); }},
+        {"DS41_FOLLOWUP_SHARED", "0", kOptIn, [] { return b(ds41::followup_pass::enabled_from_env()); }},
+        {"DS41_FOLLOWUP_SHARED_ROWS", "2048", kValue, [] { return n(ds41::followup_pass::max_rows_from_env()); }},
         {"DS41_L20_CKPT", "0", kOptIn, [] { return b(ds41::l20_ckpt::enabled_from_env()); }},
         {"DS41_L20_CKPT_STEP", "2048", kValue, [] { return n(ds41::l20_ckpt::step_from_env()); }},
         {"DS41_L20_CKPT_MIB", "512", kValue, [] { return n(static_cast<long long>(ds41::l20_ckpt::budget_from_env() >> 20)); }},
