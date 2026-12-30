@@ -72,9 +72,25 @@ inline bool pin_proxy_thread(int core_id, int sched_fifo_prio) noexcept {
         return false;
     }
     if (sched_fifo_prio > 0) {
-        struct sched_param sp{};
-        sp.sched_priority = sched_fifo_prio;
-        (void)::pthread_setschedparam(::pthread_self(), SCHED_FIFO, &sp);
+        const SchedFifoDecision dec = check_sched_fifo_guard(sched_fifo_prio);
+        if (dec.allow) {
+            struct sched_param sp{};
+            sp.sched_priority = sched_fifo_prio;
+            const int rc = ::pthread_setschedparam(::pthread_self(), SCHED_FIFO, &sp);
+            if (rc != 0) {
+                std::fprintf(stderr,
+                    "[ds41_ring] cpu=%d SCHED_FIFO(prio=%d) denied (rc=%d: %s); keeping SCHED_OTHER\n",
+                    core_id, sched_fifo_prio, rc, std::strerror(rc));
+            } else {
+                std::fprintf(stderr,
+                    "[ds41_ring] cpu=%d SCHED_FIFO(prio=%d) active (sched_rt_runtime_us=-1)\n",
+                    core_id, sched_fifo_prio);
+            }
+        } else {
+            std::fprintf(stderr,
+                "[ds41_ring] cpu=%d SCHED_FIFO(prio=%d) skipped (%s, sched_rt_runtime_us=%lld); keeping SCHED_OTHER\n",
+                core_id, sched_fifo_prio, sched_fifo_guard_reason_name(dec.reason), dec.rt_runtime_us);
+        }
     }
     return true;
 #else
@@ -1395,11 +1411,13 @@ bool GpuDirectRingProxy::use_inline_hint(size_t wire_bytes, uint32_t flags) cons
 }
 
 bool GpuDirectRingProxy::direct_slab_offset(const void* ptr, size_t& off_out) const noexcept {
-    if (!direct_mr_active_ || !slab_base_ || !ptr) return false;
+    if (!direct_mr_active_ || !slab_base_ || !ptr || slab_bytes_ == 0u) return false;
     const auto base = reinterpret_cast<uintptr_t>(slab_base_);
     const auto addr = reinterpret_cast<uintptr_t>(ptr);
-    if (addr < base || addr >= base + slab_bytes_) return false;
-    off_out = static_cast<size_t>(addr - base);
+    if (addr < base) return false;
+    const size_t off = static_cast<size_t>(addr - base);
+    if (off >= slab_bytes_) return false;
+    off_out = off;
     return true;
 }
 
@@ -1517,6 +1535,22 @@ bool GpuDirectRingProxy::post_direct_peer_split(
         dual = false;
     }
 
+    // Fail-closed overflow-safe bounds validation across ALL rails BEFORE posting any WR,
+    // so an out-of-bounds rail-1 span can never partially post rail 0.
+    if (!ring_transfer_span_valid(RingTransferSpan{slab_bytes_, local_off, remote_off, r0_bytes, flag0_off})) {
+        ring_host_latch_fault_release_u32(&ctrl_->fault, kRingStatusInvalidBounds);
+        return false;
+    }
+    if (dual) {
+        size_t r1_local_off = 0u, r1_remote_off = 0u;
+        if (!safe_add_size(local_off, r0_bytes, r1_local_off) ||
+            !safe_add_size(remote_off, r0_bytes, r1_remote_off) ||
+            !ring_transfer_span_valid(RingTransferSpan{slab_bytes_, r1_local_off, r1_remote_off, r1_bytes, flag1_off})) {
+            ring_host_latch_fault_release_u32(&ctrl_->fault, kRingStatusInvalidBounds);
+            return false;
+        }
+    }
+
     // Ring Rail 0 and Rail 1 chained [data -> inline flag] doorbells back-to-back with
     // zero intervening atomic RMWs to minimize dual-rail launch skew on ConnectX-7!
     if (!transport_->post_direct_write_with_flag(
@@ -1562,6 +1596,16 @@ bool GpuDirectRingProxy::post_direct_peer_quad(
     const size_t lens[4]  = {q, q, q, nbytes - 3u * q};
     const size_t offs[4]  = {0u, q, 2u * q, 3u * q};
     const size_t foffs[4] = {flag0_off, flag1_off, flag2_off, flag3_off};
+    // Validate all 4 rail spans before posting ANY rail (zero partial posts on bad bounds).
+    for (uint32_t r = 0u; r < 4u; ++r) {
+        size_t lo = 0u, ro = 0u;
+        if (!safe_add_size(local_off, offs[r], lo) ||
+            !safe_add_size(remote_off, offs[r], ro) ||
+            !ring_transfer_span_valid(RingTransferSpan{slab_bytes_, lo, ro, lens[r], foffs[r]})) {
+            ring_host_latch_fault_release_u32(&ctrl_->fault, kRingStatusInvalidBounds);
+            return false;
+        }
+    }
     uint32_t posted = 0u;
     for (uint32_t r = 0u; r < 4u; ++r) {
         if (!transport_->post_direct_write_with_flag(
@@ -1595,6 +1639,10 @@ bool GpuDirectRingProxy::post_direct_phase_ack(
 ) noexcept {
     const int pidx = ring_peer_index(cfg_.rank, peer_rank, cfg_.world_size);
     if (pidx < 0 || pidx >= static_cast<int>(kGpuDirectRingPeers)) return false;
+    if (!ring_transfer_span_valid(RingTransferSpan{slab_bytes_, 0u, 0u, 0u, remote_flag_off})) {
+        ring_host_latch_fault_release_u32(&ctrl_->fault, kRingStatusInvalidBounds);
+        return false;
+    }
     const uint64_t wr_id = encode_direct_wr_id(slot_idx, seq);
     if (!transport_->post_direct_write_with_flag(
             peer_rank, 0u, 0u, 0u, 0u, remote_flag_off, seq, wr_id)) {
@@ -3378,6 +3426,16 @@ uint32_t GpuDirectRingProxy::run_rs_f32_ag_bf16_2round(
 
     if (direct_mr_active_ && ring_host_uses_direct_peer_flags(ctrl_, &slot)) {
         const size_t r1_rx_off = (slot.rx_capacity_bytes / 2u) & ~static_cast<size_t>(15u);
+        const size_t r1_rx_upper = slot.rx_capacity_bytes - r1_rx_off;
+        for (int q = 0; q < world; ++q) {
+            size_t q_f32_bytes = 0u, q_bf16_bytes = 0u;
+            if (!safe_mul_size(part.q_len[q], sizeof(float), q_f32_bytes) ||
+                !safe_mul_size(part.q_len[q], sizeof(uint16_t), q_bf16_bytes) ||
+                q_f32_bytes > r1_rx_upper ||
+                q_bf16_bytes > r1_rx_off) {
+                return kRingStatusInvalidBounds;
+            }
+        }
         PeerPlan r1{}, r2{};
         r1.far_first = r2.far_first = is_ring4_;
         r1.remote_rx_off = r1_rx_off;

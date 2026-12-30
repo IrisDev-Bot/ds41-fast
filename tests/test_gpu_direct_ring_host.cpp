@@ -13,6 +13,7 @@
 #include <memory>
 #include <random>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 namespace ds41::comm {
@@ -5147,6 +5148,211 @@ static void test_first_fault_code_preserved() {
     std::printf("[PASS] test_first_fault_code_preserved (#21 atomic CAS keeps first fault code)\n");
 }
 
+static void test_overflow_safe_transfer_bounds_and_sched_fifo_guard() {
+    constexpr size_t kMaxSz = std::numeric_limits<size_t>::max();
+    constexpr uint64_t kMaxU64 = std::numeric_limits<uint64_t>::max();
+
+    // 1. ring_span_fits / ring_u64_span_fits / ring_addr_span_valid edge cases
+    for (size_t cap : {size_t(0), size_t(7), size_t(8), size_t(15), size_t(16), size_t(4096),
+                       size_t(6u * 1024u * 1024u), size_t(12u * 1024u * 1024u), size_t(36u * 1024u * 1024u)}) {
+        CHECK(ring_span_fits(cap, 0u, cap), "full span must fit cap=%zu", cap);
+        CHECK(ring_span_fits(cap, cap, 0u), "zero-len at end must fit cap=%zu", cap);
+        CHECK(!ring_span_fits(cap, 0u, cap + 1u), "cap+1 must fail");
+        CHECK(!ring_span_fits(cap, cap, 1u), "1B past end must fail");
+        CHECK(!ring_span_fits(cap, kMaxSz - 3u, 8u), "size_t wraparound must fail");
+        CHECK(!ring_span_fits(cap, 8u, kMaxSz - 3u), "size_t wraparound len must fail");
+    }
+    CHECK(ring_u64_span_fits(16ull, 8ull, 8ull), "u64 exact end fits");
+    CHECK(!ring_u64_span_fits(16ull, kMaxU64 - 4ull, 8ull), "u64 wraparound fails");
+    CHECK(!ring_addr_span_valid(0ull, 4096ull), "null base fails");
+    CHECK(!ring_addr_span_valid(0x1000ull, 0ull), "zero len fails");
+    CHECK(ring_addr_span_valid(kMaxU64 - 7ull, 8ull), "exact top of u64 space fits");
+    CHECK(!ring_addr_span_valid(kMaxU64 - 7ull, 9ull), "1B past u64 space fails");
+
+    // 2. RingTransferSpan validator: valid, cap+1, wraparound, unaligned flag, 0B ACK, >UINT32_MAX
+    CHECK(ring_transfer_span_valid(RingTransferSpan{4096u, 0u, 0u, 4096u, 4088u}), "valid full data + end flag");
+    CHECK(!ring_transfer_span_valid(RingTransferSpan{4096u, 0u, 0u, 4097u, 4088u}), "data cap+1 rejected");
+    CHECK(!ring_transfer_span_valid(RingTransferSpan{4096u, 4000u, 0u, 97u, 0u}), "local_off+len > cap rejected");
+    CHECK(!ring_transfer_span_valid(RingTransferSpan{4096u, 0u, 4000u, 97u, 0u}), "remote_off+len > cap rejected");
+    CHECK(!ring_transfer_span_valid(RingTransferSpan{4096u, kMaxSz - 4u, 0u, 16u, 0u}), "local_off wrap rejected");
+    CHECK(!ring_transfer_span_valid(RingTransferSpan{4096u, 0u, kMaxSz - 4u, 16u, 0u}), "remote_off wrap rejected");
+    CHECK(!ring_transfer_span_valid(RingTransferSpan{4096u, 0u, 0u, 64u, 4092u}), "flag_off+8 > cap rejected");
+    CHECK(!ring_transfer_span_valid(RingTransferSpan{4096u, 0u, 0u, 64u, kMaxSz - 3u}), "flag_off wrap rejected");
+    CHECK(!ring_transfer_span_valid(RingTransferSpan{4096u, 0u, 0u, 64u, 4u}), "unaligned flag_off rejected");
+    CHECK(ring_transfer_span_valid(RingTransferSpan{4096u, kMaxSz, kMaxSz, 0u, 4088u}),
+          "0-byte ACK ignores data offsets when flag fits");
+    CHECK(!ring_transfer_span_valid(RingTransferSpan{4096u, 0u, 0u, 0u, 4096u}), "0-byte ACK bad flag rejected");
+    CHECK(!ring_transfer_span_valid(RingTransferSpan{0u, 0u, 0u, 0u, 0u}), "zero slab rejected");
+    if constexpr (sizeof(size_t) > sizeof(uint32_t)) {
+        const size_t over_u32 = static_cast<size_t>(std::numeric_limits<uint32_t>::max()) + 1u;
+        CHECK(!ring_transfer_span_valid(RingTransferSpan{over_u32 + 4096u, 0u, 0u, over_u32, 0u}),
+              "data_bytes > UINT32_MAX rejected");
+    }
+
+    // 3. Live GpuDirectRingProxy Direct-MR bounds check:
+    //    (a) Oversized RSAG fails closed with kRingStatusInvalidBounds and 0 RDMA posts.
+    //    (b) Dual-rail ALLREDUCE_F32_1HOP where rail-0 data fits inside slab_bytes but rail-1
+    //        overruns slab_bytes MUST fail closed with kRingStatusInvalidBounds and ZERO RDMA
+    //        posts (never partially posting rail 0!).
+    {
+        class CountingDirectTransport final : public IRingTransport {
+        public:
+            int    rank() const noexcept override { return 0; }
+            int    world_size() const noexcept override { return 4; }
+            size_t max_msg_bytes() const noexcept override { return 4u * 1024u * 1024u; }
+            bool   supports_direct_mr() const noexcept override { return true; }
+            bool   exchange_round(const RingPeerTransfer*, size_t) override { return false; }
+            bool   post_direct_write_with_flag(int, uint32_t, size_t, size_t, size_t, size_t, uint64_t, uint64_t) override {
+                posts.fetch_add(1u, std::memory_order_relaxed);
+                return true;
+            }
+            int poll_direct_send_cq(int, uint32_t, uint64_t*, int) override { return 0; }
+            std::atomic<uint64_t> posts{0u};
+        };
+
+        // (a) Oversized RSAG
+        {
+            GpuDirectRingAllocator alloc;
+            GpuDirectRingSlabConfig scfg{};
+            scfg.rank = 0;
+            scfg.world_size = 4;
+            scfg.slot_tx_bytes = 256u * 1024u;
+            scfg.slot_rx_bytes = 256u * 1024u;
+            scfg.slot_aux_bytes = 64u * 1024u;
+            CHECK(alloc.allocate_ring_slab(scfg), "bounds proxy alloc (a) failed");
+
+            CountingDirectTransport xport;
+            GpuDirectRingProxy proxy;
+            GpuDirectRingProxyConfig pcfg{};
+            pcfg.rank = 0;
+            pcfg.world_size = 4;
+            CHECK(proxy.start(alloc.control_host(), &xport, pcfg), "bounds proxy start (a) failed");
+
+            GpuDirectRingControl* ctrl = alloc.control_host();
+            const uint64_t seq = ring_host_submit_slot(
+                ctrl, GpuDirectRingOp::RS_F32_AG_BF16_2ROUND, 65537u, sizeof(float), kRingFlagDefault);
+
+            const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (!ring_seq_reached(ring_host_load_acquire(&ctrl->slots[0].cpu_done_seq), seq)) {
+                CHECK(std::chrono::steady_clock::now() < dl, "bounds rejection (a) timed out");
+                std::this_thread::yield();
+            }
+            CHECK(ctrl->slots[0].status == kRingStatusInvalidBounds,
+                  "oversized RSAG must fail with kRingStatusInvalidBounds (got %u)",
+                  ctrl->slots[0].status);
+            CHECK(ring_host_load_acquire_u32(&ctrl->fault) == kRingStatusInvalidBounds,
+                  "fault latch (a) must be kRingStatusInvalidBounds");
+            CHECK(xport.posts.load(std::memory_order_acquire) == 0u,
+                  "fail-closed bounds check (a) must issue ZERO RDMA posts (got %llu)",
+                  static_cast<unsigned long long>(xport.posts.load()));
+            CHECK(ring_host_load_acquire(&ctrl->slots[0].send_done_seq) == 0ull,
+                  "send_done_seq (a) must stay 0 on rejected bounds");
+
+            proxy.stop();
+            alloc.release();
+        }
+
+        // (b) Dual-rail Direct-MR where rail-1 exceeds slab_bytes: rail-0 must NOT be posted!
+        {
+            GpuDirectRingAllocator alloc;
+            GpuDirectRingSlabConfig scfg{};
+            scfg.rank = 0;
+            scfg.world_size = 4;
+            scfg.slot_tx_bytes = 256u * 1024u;
+            scfg.slot_rx_bytes = 256u * 1024u;
+            scfg.slot_aux_bytes = 64u * 1024u;
+            CHECK(alloc.allocate_ring_slab(scfg), "bounds proxy alloc (b) failed");
+
+            GpuDirectRingControl* ctrl = alloc.control_host();
+            const uintptr_t base = reinterpret_cast<uintptr_t>(ctrl);
+            const size_t tx_off = static_cast<size_t>(reinterpret_cast<uintptr_t>(ctrl->slots[0].tx_buf) - base);
+            const size_t rx0_off = static_cast<size_t>(reinterpret_cast<uintptr_t>(ctrl->slots[0].rx_buf[0]) - base);
+            const size_t max_off = std::max(tx_off, rx0_off);
+            const uint64_t saved_slab_bytes = ctrl->slab_bytes;
+            // Tighten advertised slab_bytes so 32 KiB rail-0 fits, but 64 KiB total (rail-1) overruns!
+            ctrl->slab_bytes = static_cast<uint64_t>(max_off + 40u * 1024u);
+
+            CountingDirectTransport xport;
+            GpuDirectRingProxy proxy;
+            GpuDirectRingProxyConfig pcfg{};
+            pcfg.rank = 0;
+            pcfg.world_size = 4;
+            pcfg.rsbal_enabled = true;
+            pcfg.rsbal_min_bytes = 1u;
+            CHECK(proxy.start(ctrl, &xport, pcfg), "bounds proxy start (b) failed");
+
+            // 16384 floats = 64 KiB -> dual-rail 32 KiB + 32 KiB; rail-0 fits in +40 KiB, rail-1 does not!
+            const uint64_t seq = ring_host_submit_slot(
+                ctrl, GpuDirectRingOp::ALLREDUCE_F32_1HOP, 16384u, sizeof(float), kRingFlagForceDualRail);
+
+            const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (!ring_seq_reached(ring_host_load_acquire(&ctrl->slots[0].cpu_done_seq), seq)) {
+                CHECK(std::chrono::steady_clock::now() < dl, "bounds rejection (b) timed out");
+                std::this_thread::yield();
+            }
+            CHECK(ring_host_load_acquire_u32(&ctrl->fault) == kRingStatusInvalidBounds,
+                  "rail-1 slab overrun must latch kRingStatusInvalidBounds (got %u)",
+                  ring_host_load_acquire_u32(&ctrl->fault));
+            CHECK(xport.posts.load(std::memory_order_acquire) == 0u,
+                  "rail-1 slab overrun must NOT partially post rail 0 (got %llu posts)",
+                  static_cast<unsigned long long>(xport.posts.load()));
+            CHECK(ring_host_load_acquire(&ctrl->slots[0].send_done_seq) == 0ull,
+                  "send_done_seq (b) must stay 0 on rejected bounds");
+
+            proxy.stop();
+            ctrl->slab_bytes = saved_slab_bytes;
+            alloc.release();
+        }
+    }
+
+    // 4. SCHED_FIFO RT-budget guard parser & file reader
+    {
+        auto d = evaluate_sched_rt_runtime_str("-1\n", 50);
+        CHECK(d.allow && d.reason == SchedFifoGuardReason::kAllowed && d.rt_runtime_us == -1LL,
+              "-1 must allow SCHED_FIFO");
+        d = evaluate_sched_rt_runtime_str("  -1 \r\n", 50);
+        CHECK(d.allow && d.reason == SchedFifoGuardReason::kAllowed, "padded -1 must allow");
+        d = evaluate_sched_rt_runtime_str("950000\n", 50);
+        CHECK(!d.allow && d.reason == SchedFifoGuardReason::kThrottledBudget && d.rt_runtime_us == 950000LL,
+              "950000 must block SCHED_FIFO");
+        d = evaluate_sched_rt_runtime_str("0\n", 50);
+        CHECK(!d.allow && d.reason == SchedFifoGuardReason::kThrottledBudget, "0 must block");
+        d = evaluate_sched_rt_runtime_str("-2\n", 50);
+        CHECK(!d.allow && d.reason == SchedFifoGuardReason::kThrottledBudget, "-2 must block");
+        d = evaluate_sched_rt_runtime_str("-1abc\n", 50);
+        CHECK(!d.allow && d.reason == SchedFifoGuardReason::kMalformedProc, "garbage must block");
+        d = evaluate_sched_rt_runtime_str("", 50);
+        CHECK(!d.allow && d.reason == SchedFifoGuardReason::kMalformedProc, "empty must block");
+        d = evaluate_sched_rt_runtime_str("-1\n", 0);
+        CHECK(!d.allow && d.reason == SchedFifoGuardReason::kDisabledByConfig, "prio=0 must disable");
+
+        // Temp file round-trip for missing / 950000 / -1
+        d = check_sched_fifo_guard(50, "/nonexistent/ds41_sched_rt_runtime_us");
+        CHECK(!d.allow && d.reason == SchedFifoGuardReason::kUnreadableProc, "missing file must block");
+
+        char tmpl[] = "/tmp/ds41_rt_budget_XXXXXX";
+        const int fd = ::mkstemp(tmpl);
+        CHECK(fd >= 0, "mkstemp failed");
+        ::close(fd);
+        auto write_and_check = [&](const char* content) {
+            std::FILE* fp = std::fopen(tmpl, "w");
+            CHECK(fp != nullptr, "fopen temp failed");
+            std::fputs(content, fp);
+            std::fclose(fp);
+            return check_sched_fifo_guard(50, tmpl);
+        };
+        d = write_and_check("950000\n");
+        CHECK(!d.allow && d.reason == SchedFifoGuardReason::kThrottledBudget, "file 950000 blocks");
+        d = write_and_check("-1\n");
+        CHECK(d.allow && d.reason == SchedFifoGuardReason::kAllowed, "file -1 allows");
+        d = write_and_check("bad\n");
+        CHECK(!d.allow && d.reason == SchedFifoGuardReason::kMalformedProc, "file malformed blocks");
+        ::unlink(tmpl);
+    }
+
+    std::printf("[PASS] test_overflow_safe_transfer_bounds_and_sched_fifo_guard (bounds + 0-post fail-closed + RT budget guard)\n");
+}
+
 int main() {
     std::printf("=== ds41-fast Pass 6-Ring: GPU-Polled 1-Hop Direct-4 RoCE Ring Host Tests ===\n");
     test_allocator_and_layout();
@@ -5172,6 +5378,7 @@ int main() {
     test_glp_ag_canonicalization_across_rsag_threshold();
     test_row_rounded_idx_a2a_pipeline_and_pairwise_sync();
     test_first_fault_code_preserved();
+    test_overflow_safe_transfer_bounds_and_sched_fifo_guard();
     flush_tl_checks();
     std::printf("ALL GPU DIRECT-4 RING HOST TESTS PASSED (%llu checks, 0 failures, 0 BIT DIFFERENCES)!\n",
                 static_cast<unsigned long long>(g_checks.load(std::memory_order_relaxed)));

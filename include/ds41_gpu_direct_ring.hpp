@@ -1142,6 +1142,132 @@ inline uint32_t ring_host_latch_fault_release_u32(uint32_t* ptr, uint32_t code) 
     return expected;
 }
 
+// ============================================================================
+// Overflow-Safe Transfer Bounds & SCHED_FIFO RT-Budget Guards
+// ============================================================================
+inline constexpr bool ring_span_fits(size_t cap, size_t off, size_t nbytes) noexcept {
+    return off <= cap && nbytes <= (cap - off);
+}
+
+inline constexpr bool ring_u64_span_fits(uint64_t cap, uint64_t off, uint64_t nbytes) noexcept {
+    return off <= cap && nbytes <= (cap - off);
+}
+
+inline constexpr bool ring_addr_span_valid(uint64_t base, uint64_t len) noexcept {
+    return base != 0u && len > 0u && (len - 1u) <= (std::numeric_limits<uint64_t>::max() - base);
+}
+
+struct RingTransferSpan {
+    size_t slab_bytes = 0u;
+    size_t local_off  = 0u;
+    size_t remote_off = 0u;
+    size_t data_bytes = 0u;
+    size_t flag_off   = 0u;
+};
+
+inline constexpr bool ring_transfer_span_valid(const RingTransferSpan& s) noexcept {
+    if (s.slab_bytes == 0u) return false;
+    if ((s.flag_off & (alignof(uint64_t) - 1u)) != 0u) return false;
+    if (!ring_span_fits(s.slab_bytes, s.flag_off, sizeof(uint64_t))) return false;
+    if (s.data_bytes == 0u) return true;
+    if (s.data_bytes > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) return false;
+    return ring_span_fits(s.slab_bytes, s.local_off, s.data_bytes) &&
+           ring_span_fits(s.slab_bytes, s.remote_off, s.data_bytes);
+}
+
+enum class SchedFifoGuardReason : uint8_t {
+    kAllowed          = 0u, // sched_rt_runtime_us == -1 and prio > 0
+    kDisabledByConfig = 1u, // sched_fifo_prio <= 0
+    kUnreadableProc   = 2u, // /proc/sys/kernel/sched_rt_runtime_us missing or unreadable
+    kMalformedProc    = 3u, // non-integer or trailing garbage
+    kThrottledBudget  = 4u, // sched_rt_runtime_us != -1 (e.g. default 950000)
+};
+
+inline const char* sched_fifo_guard_reason_name(SchedFifoGuardReason r) noexcept {
+    switch (r) {
+        case SchedFifoGuardReason::kAllowed:          return "allowed";
+        case SchedFifoGuardReason::kDisabledByConfig: return "disabled";
+        case SchedFifoGuardReason::kUnreadableProc:   return "proc_unreadable";
+        case SchedFifoGuardReason::kMalformedProc:    return "proc_malformed";
+        case SchedFifoGuardReason::kThrottledBudget:  return "rt_throttling_active";
+        default:                                      return "unknown";
+    }
+}
+
+struct SchedFifoDecision {
+    bool                 allow         = false;
+    SchedFifoGuardReason reason        = SchedFifoGuardReason::kDisabledByConfig;
+    long long            rt_runtime_us = 0;
+};
+
+inline SchedFifoDecision evaluate_sched_rt_runtime_str(const char* text, int sched_fifo_prio) noexcept {
+    SchedFifoDecision d{};
+    if (sched_fifo_prio <= 0) {
+        d.allow  = false;
+        d.reason = SchedFifoGuardReason::kDisabledByConfig;
+        return d;
+    }
+    if (!text) {
+        d.allow  = false;
+        d.reason = SchedFifoGuardReason::kUnreadableProc;
+        return d;
+    }
+    while (*text == ' ' || *text == '\t') ++text;
+    if (*text == '\0' || *text == '\n' || *text == '\r') {
+        d.allow  = false;
+        d.reason = SchedFifoGuardReason::kMalformedProc;
+        return d;
+    }
+    errno = 0;
+    char* end = nullptr;
+    const long long val = std::strtoll(text, &end, 10);
+    if (errno != 0 || end == text) {
+        d.allow  = false;
+        d.reason = SchedFifoGuardReason::kMalformedProc;
+        return d;
+    }
+    while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') ++end;
+    if (*end != '\0') {
+        d.allow  = false;
+        d.reason = SchedFifoGuardReason::kMalformedProc;
+        return d;
+    }
+    d.rt_runtime_us = val;
+    if (val == -1LL) {
+        d.allow  = true;
+        d.reason = SchedFifoGuardReason::kAllowed;
+    } else {
+        d.allow  = false;
+        d.reason = SchedFifoGuardReason::kThrottledBudget;
+    }
+    return d;
+}
+
+inline SchedFifoDecision check_sched_fifo_guard(
+    int sched_fifo_prio,
+    const char* proc_path = "/proc/sys/kernel/sched_rt_runtime_us"
+) noexcept {
+    if (sched_fifo_prio <= 0) {
+        return SchedFifoDecision{false, SchedFifoGuardReason::kDisabledByConfig, 0};
+    }
+    if (!proc_path || proc_path[0] == '\0') {
+        return SchedFifoDecision{false, SchedFifoGuardReason::kUnreadableProc, 0};
+    }
+    std::FILE* fp = std::fopen(proc_path, "r");
+    if (!fp) {
+        return SchedFifoDecision{false, SchedFifoGuardReason::kUnreadableProc, 0};
+    }
+    char buf[64]{};
+    const size_t nread = std::fread(buf, 1u, sizeof(buf) - 1u, fp);
+    const int f_err = std::ferror(fp);
+    std::fclose(fp);
+    if (f_err != 0 || nread == 0u) {
+        return SchedFifoDecision{false, SchedFifoGuardReason::kUnreadableProc, 0};
+    }
+    buf[nread] = '\0';
+    return evaluate_sched_rt_runtime_str(buf, sched_fifo_prio);
+}
+
 inline void ring_cpu_pause() noexcept {
 #if defined(__aarch64__)
     __asm__ __volatile__("yield" ::: "memory");

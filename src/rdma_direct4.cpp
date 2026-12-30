@@ -24,6 +24,17 @@
 
 namespace ds41::comm {
 
+// On Linux rdma-core (verified on DGX Spark libibverbs-dev 50.0), IBV_ACCESS_RELAXED_ORDERING
+// is an `enum ibv_access_flags` enumerator defined via `#define IBV_ACCESS_OPTIONAL_FIRST`
+// in <infiniband/verbs_api.h>, NOT a preprocessor macro itself. Testing both avoids
+// silently evaluating to 0 when relaxed-ordering MR registration is requested.
+#if defined(IBV_ACCESS_RELAXED_ORDERING) || defined(IBV_ACCESS_OPTIONAL_FIRST)
+[[maybe_unused]] inline constexpr int kIbvAccessRelaxedOrderingFlag =
+    static_cast<int>(IBV_ACCESS_RELAXED_ORDERING);
+#else
+[[maybe_unused]] inline constexpr int kIbvAccessRelaxedOrderingFlag = 0;
+#endif
+
 void ds41_add_f32_exact(const float* a, const float* b, float* dst, size_t n) noexcept {
     add_f32_exact_impl(a, b, dst, n);
 }
@@ -169,6 +180,9 @@ struct DualRailRoceLink::RailState {
     QpInfo       local{};
     QpInfo       remote{};
     uint32_t     rail_id = 0;
+    int          local_rank = -1;
+    int          peer_rank  = -1;
+    FirstRdmaCqFaultLatch* fault_latch = nullptr;
     bool         has_pending_r = false;
     bool         pending_r_has_imm = false;
     uint32_t     pending_r_imm = 0;
@@ -178,6 +192,59 @@ struct DualRailRoceLink::RailState {
     uint32_t     ring_drained_head = 0u;
     uint32_t     ring_drained_count = 0u;
     bool         ring_cq_err = false;
+
+    static inline uint64_t now_monotonic_ns() noexcept {
+        return static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+    }
+
+    void record_cq_poll_err(RdmaCqChannel ch, int poll_rc, uint32_t qp_num) noexcept {
+        if (!fault_latch) return;
+        FirstRdmaCqFault f{};
+        f.kind         = RdmaCqFaultKind::kPollError;
+        f.channel      = ch;
+        f.local_rank   = static_cast<int32_t>(local_rank);
+        f.peer_rank    = static_cast<int32_t>(peer_rank);
+        f.rail         = rail_id;
+        f.wc_status    = static_cast<int32_t>(poll_rc);
+        f.qp_num       = qp_num;
+        f.monotonic_ns = now_monotonic_ns();
+        if (fault_latch->latch(f)) {
+            std::fprintf(stderr,
+                "[ds41_rdma] FIRST_CQ_FAULT rank=%d peer=%d rail=%u channel=%s kind=%s poll_rc=%d qp=0x%x\n",
+                local_rank, peer_rank, rail_id, rdma_cq_channel_name(ch),
+                rdma_cq_fault_kind_name(f.kind), poll_rc, qp_num);
+        }
+    }
+
+    void record_cq_wc_err(RdmaCqChannel ch, const ibv_wc& wc, uint32_t fallback_qpn) noexcept {
+        if (!fault_latch) return;
+        FirstRdmaCqFault f{};
+        f.kind = classify_ibv_wc_status(
+            static_cast<int>(wc.status),
+            static_cast<int>(IBV_WC_RETRY_EXC_ERR),
+            static_cast<int>(IBV_WC_RNR_RETRY_EXC_ERR),
+            static_cast<int>(IBV_WC_WR_FLUSH_ERR));
+        f.channel      = ch;
+        f.local_rank   = static_cast<int32_t>(local_rank);
+        f.peer_rank    = static_cast<int32_t>(peer_rank);
+        f.rail         = rail_id;
+        f.wc_status    = static_cast<int32_t>(wc.status);
+        f.vendor_err   = static_cast<uint32_t>(wc.vendor_err);
+        f.qp_num       = (wc.qp_num != 0u) ? wc.qp_num : fallback_qpn;
+        f.wr_id        = static_cast<uint64_t>(wc.wr_id);
+        f.monotonic_ns = now_monotonic_ns();
+        if (fault_latch->latch(f)) {
+            std::fprintf(stderr,
+                "[ds41_rdma] FIRST_CQ_FAULT rank=%d peer=%d rail=%u channel=%s kind=%s "
+                "wc_status=%d(%s) vendor_err=0x%x qp=0x%x wr_id=0x%llx\n",
+                local_rank, peer_rank, rail_id, rdma_cq_channel_name(ch),
+                rdma_cq_fault_kind_name(f.kind),
+                static_cast<int>(wc.status), ibv_wc_status_str(wc.status),
+                f.vendor_err, f.qp_num, static_cast<unsigned long long>(f.wr_id));
+        }
+    }
 
     int drain_ring_cq_for_retry() noexcept {
         if (!ring_cq) return 0;
@@ -189,11 +256,13 @@ struct DualRailRoceLink::RailState {
         const int n = ibv_poll_cq(ring_cq, want, wcs);
         if (n < 0) {
             ring_cq_err = true;
+            record_cq_poll_err(RdmaCqChannel::kDirectRetry, n, ring_qp ? ring_qp->qp_num : 0u);
             return -1;
         }
         for (int i = 0; i < n; ++i) {
             if (wcs[i].status != IBV_WC_SUCCESS) {
                 ring_cq_err = true;
+                record_cq_wc_err(RdmaCqChannel::kDirectRetry, wcs[i], ring_qp ? ring_qp->qp_num : 0u);
                 return -1;
             }
             const uint32_t idx = (ring_drained_head + ring_drained_count) & (kRingDrainedCap - 1u);
@@ -209,8 +278,12 @@ struct DualRailRoceLink::RailState {
 
     bool init(const std::string& dev_name, int gid_idx, uint32_t rail,
               uint8_t* tx, size_t tx_bytes, uint8_t* rx, size_t rx_total_bytes,
-              size_t rx_slot_stride, uint32_t psn, const RoceVerbsPolicy& verbs) {
+              size_t rx_slot_stride, uint32_t psn, const RoceVerbsPolicy& verbs,
+              int l_rank, int p_rank, FirstRdmaCqFaultLatch* latch) {
         rail_id = rail;
+        local_rank = l_rank;
+        peer_rank = p_rank;
+        fault_latch = latch;
         has_pending_r = false;
         ring_drained_head = 0u;
         ring_drained_count = 0u;
@@ -470,7 +543,13 @@ struct DualRailRoceLink::RailState {
 
         // Bring up optional Rail-0 dedicated RDMA control QP (graceful fallback if unavailable)
         ctrl_ready = false;
-        if (rail_id == 0u && ctrl_qp && rem.ctrl_qpn != 0u && rem.ctrl_rx_vaddr != 0u) {
+        const uint64_t ctrl_ring_total =
+            static_cast<uint64_t>(ds41::ctrl::kRdmaCtrlRingSlots) *
+            static_cast<uint64_t>(ds41::ctrl::kRdmaCtrlSlotBytes);
+        const bool ctrl_addr_ok =
+            rem.ctrl_rx_vaddr != 0u &&
+            (ctrl_ring_total - 1u) <= (std::numeric_limits<uint64_t>::max() - rem.ctrl_rx_vaddr);
+        if (rail_id == 0u && ctrl_qp && rem.ctrl_qpn != 0u && ctrl_addr_ok) {
             bool ctrl_ok = true;
             std::memset(&attr, 0, sizeof(attr));
             attr.qp_state = IBV_QPS_INIT;
@@ -529,7 +608,11 @@ struct DualRailRoceLink::RailState {
 
     bool post_write_imm(uint8_t* base_tx, size_t offset, size_t len,
                         uint32_t wire_gen, size_t total_nbytes, bool dual_rail) {
-        if (offset + len > remote.rx_slot_stride) return false;
+        if (len > static_cast<size_t>(std::numeric_limits<uint32_t>::max()) ||
+            offset > remote.rx_slot_stride ||
+            len > remote.rx_slot_stride - offset) {
+            return false;
+        }
         const uint32_t imm_tag = encode_imm_tag(wire_gen, total_nbytes, dual_rail, rail_id);
         const uint32_t chunk_len = static_cast<uint32_t>(len);
         const uint64_t remote_slot_off = static_cast<uint64_t>(wire_gen & 1u) * remote.rx_slot_stride;
@@ -578,7 +661,10 @@ struct DualRailRoceLink::RailState {
         while (!got_s || !got_r) {
             const int want = (!got_s && !got_r) ? 2 : 1;
             int n = ibv_poll_cq(cq, want, wcs);
-            if (n < 0) return false;
+            if (n < 0) {
+                record_cq_poll_err(RdmaCqChannel::kDataExchange, n, qp ? qp->qp_num : 0u);
+                return false;
+            }
             if (n == 0) {
                 if ((++empty_polls & 4095u) == 0u) {
                     if (std::chrono::steady_clock::now() > deadline) return false;
@@ -590,7 +676,10 @@ struct DualRailRoceLink::RailState {
                                                        : std::chrono::steady_clock::time_point{};
             for (int k = 0; k < n; ++k) {
                 const ibv_wc& wc = wcs[k];
-                if (wc.status != IBV_WC_SUCCESS) return false;
+                if (wc.status != IBV_WC_SUCCESS) {
+                    record_cq_wc_err(RdmaCqChannel::kDataExchange, wc, qp ? qp->qp_num : 0u);
+                    return false;
+                }
                 if (wc.opcode == IBV_WC_RECV_RDMA_WITH_IMM) {
                     if (!post_recv()) return false;
                     const bool has_imm = (wc.wc_flags & IBV_WC_WITH_IMM) != 0;
@@ -671,7 +760,11 @@ struct DualRailRoceLink::RailState {
         uint64_t wr_id
     ) {
         if (!ring_qp || !slab_mr || slab_remote_vaddr == 0u) return false;
-        if (remote_flag_off + sizeof(uint64_t) > slab_remote_bytes) return false;
+        if ((remote_flag_off & (alignof(uint64_t) - 1u)) != 0u ||
+            remote_flag_off > slab_remote_bytes ||
+            sizeof(uint64_t) > slab_remote_bytes - remote_flag_off) {
+            return false;
+        }
         if (data_bytes > 0u) {
             if (data_bytes > static_cast<size_t>(std::numeric_limits<uint32_t>::max()) ||
                 local_data_off > slab_local_bytes || data_bytes > slab_local_bytes - local_data_off ||
@@ -680,9 +773,9 @@ struct DualRailRoceLink::RailState {
             }
         }
         RoceTdWriteWithFlagReq req{};
-        req.local_data_addr  = slab_local_vaddr + static_cast<uint64_t>(local_data_off);
+        req.local_data_addr  = (data_bytes > 0u) ? (slab_local_vaddr + static_cast<uint64_t>(local_data_off)) : 0u;
         req.local_data_lkey  = slab_mr->lkey;
-        req.remote_data_addr = slab_remote_vaddr + static_cast<uint64_t>(remote_data_off);
+        req.remote_data_addr = (data_bytes > 0u) ? (slab_remote_vaddr + static_cast<uint64_t>(remote_data_off)) : 0u;
         req.data_bytes       = data_bytes;
         req.remote_flag_addr = slab_remote_vaddr + static_cast<uint64_t>(remote_flag_off);
         req.flag_val         = flag_val;
@@ -708,11 +801,13 @@ struct DualRailRoceLink::RailState {
         const int n = ibv_poll_cq(ring_cq, want, wcs);
         if (n < 0) {
             ring_cq_err = true;
+            record_cq_poll_err(RdmaCqChannel::kDirectPoll, n, ring_qp ? ring_qp->qp_num : 0u);
             return -1;
         }
         for (int i = 0; i < n; ++i) {
             if (wcs[i].status != IBV_WC_SUCCESS) {
                 ring_cq_err = true;
+                record_cq_wc_err(RdmaCqChannel::kDirectPoll, wcs[i], ring_qp ? ring_qp->qp_num : 0u);
                 return -1;
             }
             wr_ids_out[out_n++] = wcs[i].wr_id;
@@ -757,15 +852,21 @@ struct DualRailRoceLink::RailState {
         ibv_wc wc{};
         for (;;) {
             const int n = ibv_poll_cq(ctrl_cq, 1, &wc);
-            if (n < 0) return false;
+            if (n < 0) {
+                record_cq_poll_err(RdmaCqChannel::kCtrlSend, n, ctrl_qp ? ctrl_qp->qp_num : 0u);
+                return false;
+            }
             if (n == 0) {
                 if ((++empty_polls & 4095u) == 0u) {
                     if (std::chrono::steady_clock::now() > deadline) return false;
                 }
                 continue;
             }
-            if (wc.status != IBV_WC_SUCCESS ||
-                wc.opcode != IBV_WC_RDMA_WRITE ||
+            if (wc.status != IBV_WC_SUCCESS) {
+                record_cq_wc_err(RdmaCqChannel::kCtrlSend, wc, ctrl_qp ? ctrl_qp->qp_num : 0u);
+                return false;
+            }
+            if (wc.opcode != IBV_WC_RDMA_WRITE ||
                 wc.wr_id != static_cast<uint64_t>(expected_seq)) {
                 return false;
             }
@@ -777,10 +878,16 @@ struct DualRailRoceLink::RailState {
         if (!ctrl_ready || !ctrl_cq || !data_out || !len_out) return -1;
         ibv_wc wc{};
         const int n = ibv_poll_cq(ctrl_cq, 1, &wc);
-        if (n < 0) return -1;
+        if (n < 0) {
+            record_cq_poll_err(RdmaCqChannel::kCtrlRecv, n, ctrl_qp ? ctrl_qp->qp_num : 0u);
+            return -1;
+        }
         if (n == 0) return 0;
-        if (wc.status != IBV_WC_SUCCESS ||
-            wc.opcode != IBV_WC_RECV_RDMA_WITH_IMM ||
+        if (wc.status != IBV_WC_SUCCESS) {
+            record_cq_wc_err(RdmaCqChannel::kCtrlRecv, wc, ctrl_qp ? ctrl_qp->qp_num : 0u);
+            return -1;
+        }
+        if (wc.opcode != IBV_WC_RECV_RDMA_WITH_IMM ||
             (wc.wc_flags & IBV_WC_WITH_IMM) == 0) {
             return -1;
         }
@@ -999,6 +1106,9 @@ bool DualRailRoceLink::connect(const DualRailConfig& cfg) {
     rx_slot_stride_ = (buf_bytes_ + 4095u) & ~size_t(4095u);
     const size_t rx_total_bytes = rx_slot_stride_ * 2u;
     stripe_thresh_ = cfg.stripe_threshold;
+    local_rank_ = cfg.local_rank;
+    peer_rank_ = cfg.peer_rank;
+    first_cq_fault_.reset();
     wire_gen_ = 0;
     last_wire_gen_ = 0;
     last_wire_seq_ = 0;
@@ -1031,8 +1141,8 @@ bool DualRailRoceLink::connect(const DualRailConfig& cfg) {
             std::memset(rx_buf_, 0, rx_total_bytes);
             r0_ = new RailState();
             r1_ = new RailState();
-            if (r0_->init(cfg.rail0_dev, cfg.gid_idx, 0u, tx_buf_, buf_bytes_, rx_buf_, rx_total_bytes, rx_slot_stride_, base_psn + 1, verbs) &&
-                r1_->init(cfg.rail1_dev, cfg.gid_idx, 1u, tx_buf_, buf_bytes_, rx_buf_, rx_total_bytes, rx_slot_stride_, base_psn + 2, verbs)) {
+            if (r0_->init(cfg.rail0_dev, cfg.gid_idx, 0u, tx_buf_, buf_bytes_, rx_buf_, rx_total_bytes, rx_slot_stride_, base_psn + 1, verbs, local_rank_, peer_rank_, &first_cq_fault_) &&
+                r1_->init(cfg.rail1_dev, cfg.gid_idx, 1u, tx_buf_, buf_bytes_, rx_buf_, rx_total_bytes, rx_slot_stride_, base_psn + 2, verbs, local_rank_, peer_rank_, &first_cq_fault_)) {
                 mr_ready = true;
             } else {
                 r0_->destroy(); delete r0_; r0_ = nullptr;
@@ -1062,8 +1172,8 @@ bool DualRailRoceLink::connect(const DualRailConfig& cfg) {
 
         r0_ = new RailState();
         r1_ = new RailState();
-        if (!r0_->init(cfg.rail0_dev, cfg.gid_idx, 0u, tx_buf_, buf_bytes_, rx_buf_, rx_total_bytes, rx_slot_stride_, base_psn + 1, verbs) ||
-            !r1_->init(cfg.rail1_dev, cfg.gid_idx, 1u, tx_buf_, buf_bytes_, rx_buf_, rx_total_bytes, rx_slot_stride_, base_psn + 2, verbs)) {
+        if (!r0_->init(cfg.rail0_dev, cfg.gid_idx, 0u, tx_buf_, buf_bytes_, rx_buf_, rx_total_bytes, rx_slot_stride_, base_psn + 1, verbs, local_rank_, peer_rank_, &first_cq_fault_) ||
+            !r1_->init(cfg.rail1_dev, cfg.gid_idx, 1u, tx_buf_, buf_bytes_, rx_buf_, rx_total_bytes, rx_slot_stride_, base_psn + 2, verbs, local_rank_, peer_rank_, &first_cq_fault_)) {
             disconnect();
             return false;
         }
@@ -1082,7 +1192,15 @@ bool DualRailRoceLink::connect(const DualRailConfig& cfg) {
         disconnect();
         return false;
     }
-    if (r_ex.r0.rx_slot_stride < buf_bytes_ || r_ex.r1.rx_slot_stride < buf_bytes_) {
+    auto remote_rx_span_ok = [&](const QpInfo& q) noexcept -> bool {
+        if (q.vaddr == 0u || q.rx_slot_stride < buf_bytes_ ||
+            q.rx_slot_stride > (std::numeric_limits<uint64_t>::max() / 2u)) {
+            return false;
+        }
+        const uint64_t total = q.rx_slot_stride * 2u;
+        return (total - 1u) <= (std::numeric_limits<uint64_t>::max() - q.vaddr);
+    };
+    if (!remote_rx_span_ok(r_ex.r0) || !remote_rx_span_ok(r_ex.r1)) {
         close(sock);
         disconnect();
         return false;
@@ -1132,6 +1250,9 @@ void DualRailRoceLink::disconnect() {
     in_flight_nbytes_ = 0;
     in_flight_gen_ = 0;
     in_flight_seq_ = 0;
+    local_rank_ = -1;
+    peer_rank_ = -1;
+    first_cq_fault_.reset();
     last_skew_ = HopSkewSample{};
 }
 
@@ -1251,6 +1372,8 @@ bool DualRailRoceLink::bind_remote_direct_slab(const DirectSlabMrInfo& remote_in
     direct_slab_ready_ = false;
     if (poisoned_ || !r0_ || !r1_ || !r0_->slab_mr || !r1_->slab_mr) return false;
     if (remote_info.vaddr == 0u || remote_info.slab_bytes == 0u ||
+        remote_info.slab_bytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) ||
+        (remote_info.slab_bytes - 1u) > (std::numeric_limits<uint64_t>::max() - remote_info.vaddr) ||
         remote_info.slab_bytes != static_cast<uint64_t>(r0_->slab_local_bytes) ||
         remote_info.layout_checksum != local_slab_checksum_) {
         return false;

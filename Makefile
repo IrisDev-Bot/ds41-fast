@@ -1172,7 +1172,7 @@ PREFILL_CTRL_HOST_DEPS := tests/test_prefill_ctrl_host.cpp $(BUILD)/gen/prefill_
 $(BUILD)/test_prefill_ctrl_host: $(PREFILL_CTRL_HOST_DEPS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) -I$(BUILD)/gen -pthread $< -o $@
 
-RING_FAULT_LATCH_HOST_DEPS := tests/test_ring_fault_latch_host.cpp $(BUILD)/gen/prefill_ctrl_fault.inc include/ds41_gpu_direct_ring.hpp include/ds41_config.h
+RING_FAULT_LATCH_HOST_DEPS := tests/test_ring_fault_latch_host.cpp $(BUILD)/gen/prefill_ctrl_fault.inc include/ds41_gpu_direct_ring.hpp include/ds41_rdma.hpp include/ds41_config.h
 $(BUILD)/test_ring_fault_latch_host: $(RING_FAULT_LATCH_HOST_DEPS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) -I$(BUILD)/gen -pthread $< -o $@
 test-host: $(BUILD)/test_ring_fault_latch_host

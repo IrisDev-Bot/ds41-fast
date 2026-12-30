@@ -593,6 +593,8 @@ public:
                 rcfg.alloc_fn = cuda_pinned_mapped_alloc;
                 rcfg.free_fn = cuda_pinned_free;
                 rcfg.world_size = world_size;
+                rcfg.local_rank = rank;
+                rcfg.peer_rank = peer_r;
 
                 auto link = std::make_unique<ds41::comm::DualRailRoceLink>();
                 // A server takes its clients one after the other, each for at most the timeout of one attempt.
@@ -660,6 +662,8 @@ public:
             acfg.alloc_fn = cuda_pinned_mapped_alloc;
             acfg.free_fn = cuda_pinned_free;
             acfg.world_size = world_size;
+            acfg.local_rank = rank;
+            acfg.peer_rank = peer_r;
             auto alink = std::make_unique<ds41::comm::DualRailRoceLink>();
             // Rank 0 is up, its first link works. Every attempt has a timeout of its own (180 s), so they must not add up.
             const auto retry_until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
@@ -2362,8 +2366,7 @@ public:
         const size_t wire_cap = std::min<size_t>(
             kRoceBufBytes,
             std::min(link0->direct_wire_capacity_bytes(), link1->direct_wire_capacity_bytes()));
-        const size_t max_total_bytes = total_expected_rows * kEntryBytes;
-        if (max_total_bytes > wire_cap || sizeof(uint64_t) > wire_cap) {
+        if (total_expected_rows > wire_cap / kEntryBytes || sizeof(uint64_t) > wire_cap) {
             return fail_op();
         }
         const uint32_t max_rows_u32 = static_cast<uint32_t>(total_expected_rows);
@@ -2399,8 +2402,8 @@ public:
         }
         uint64_t rx0_cnt = 0u;
         std::memcpy(&rx0_cnt, link0->direct_wire_recv_ptr(), sizeof(uint64_t));
-        if (rx0_cnt > static_cast<uint64_t>(total_expected_rows) ||
-            tx0_cnt + rx0_cnt > static_cast<uint64_t>(total_expected_rows)) {
+        const uint64_t expected_u64 = static_cast<uint64_t>(total_expected_rows);
+        if (tx0_cnt > expected_u64 || rx0_cnt > expected_u64 - tx0_cnt) {
             return fail_op();
         }
 
@@ -2437,7 +2440,7 @@ public:
         }
         uint64_t rem_pair_cnt = 0u;
         std::memcpy(&rem_pair_cnt, link1->direct_wire_recv_ptr(), sizeof(uint64_t));
-        if (pair_cnt + rem_pair_cnt != static_cast<uint64_t>(total_expected_rows)) {
+        if (pair_cnt > expected_u64 || rem_pair_cnt != expected_u64 - pair_cnt) {
             return fail_op();
         }
 
