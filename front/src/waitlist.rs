@@ -127,7 +127,7 @@ impl Shared {
         if !self.on {
             return String::new();
         }
-        let n = |v: &AtomicU64| v.load(Ordering::Relaxed);
+        let n = |v: &AtomicU64| v.load(Ordering::Acquire);
         format!(
             "# TYPE ds41_waitlist_requests gauge\nds41_waitlist_requests {}\n\
              # TYPE ds41_waitlist_bytes gauge\nds41_waitlist_bytes {}\n\
@@ -225,52 +225,72 @@ impl WaitList {
             return;
         }
         self.next_sweep = now + SWEEP;
+        let mut dropped: Vec<(SubmitJob, i32)> = Vec::new();
         for job in std::mem::take(&mut self.jobs) {
             let left = job.cancelled.load(Ordering::SeqCst); // its own thread looks at the connection
             self.bytes -= bytes(&job);
-            if let Some(job) = self.keep(job, left, now) {
+            if let Some(rc) = self.drop_reason(&job, left, now) {
+                dropped.push((job, rc));
+            } else {
                 self.bytes += bytes(&job);
                 self.jobs.push_back(job);
             }
         }
         self.publish();
+        for (job, rc) in dropped {
+            fail(job, rc);
+        }
+    }
+
+    /// Returns the failure code if `job` must be dropped (updating its outcome counter), or `None` if it may still start.
+    fn drop_reason(&self, job: &SubmitJob, left: bool, now: Instant) -> Option<i32> {
+        let closed = self.shared.closed.load(Ordering::Acquire);
+        if left {
+            self.shared.left.fetch_add(1, Ordering::Release);
+            Some(ffi::DS41_ERR_CANCELLED)
+        } else if closed {
+            Some(ffi::DS41_ERR_ADMISSION)
+        } else if job.arrived.is_some_and(|t| now.saturating_duration_since(t) >= self.limits.wait) {
+            self.shared.expired.fetch_add(1, Ordering::Release);
+            Some(ffi::DS41_ERR_ADMISSION)
+        } else {
+            None
+        }
     }
 
     /// Gives the job back if it may still start. Otherwise it is counted and answered.
     fn keep(&self, job: SubmitJob, left: bool, now: Instant) -> Option<SubmitJob> {
-        let closed = self.shared.closed.load(Ordering::Acquire);
-        if left {
-            self.shared.left.fetch_add(1, Ordering::Relaxed);
-            fail(job, ffi::DS41_ERR_CANCELLED);
-        } else if closed {
-            refuse(job);
-        } else if job.arrived.is_some_and(|t| now.saturating_duration_since(t) >= self.limits.wait) {
-            self.shared.expired.fetch_add(1, Ordering::Relaxed);
-            refuse(job);
+        if let Some(rc) = self.drop_reason(&job, left, now) {
+            fail(job, rc);
+            None
         } else {
-            return Some(job);
+            Some(job)
         }
-        None
     }
 
     /// Answers everybody with an error of the engine.
+    /// Publishes zeroed gauges BEFORE waking waiting threads so readers never observe stale counts.
     pub fn fail_all(&mut self, rc: i32) {
+        let jobs = std::mem::take(&mut self.jobs);
         self.bytes = 0;
-        self.jobs.drain(..).for_each(|job| fail(job, rc));
         self.publish();
+        for job in jobs {
+            fail(job, rc);
+        }
     }
 
     fn publish(&self) {
-        self.shared.requests.store(self.jobs.len() as u64, Ordering::Relaxed);
-        self.shared.bytes.store(self.bytes as u64, Ordering::Relaxed);
+        self.shared.requests.store(self.jobs.len() as u64, Ordering::Release);
+        self.shared.bytes.store(self.bytes as u64, Ordering::Release);
     }
 }
 
 impl Drop for WaitList {
     fn drop(&mut self) {
-        self.jobs.clear(); // the other ends of their channels see that no answer comes
+        let jobs = std::mem::take(&mut self.jobs);
         self.bytes = 0;
         self.publish();
+        drop(jobs); // the other ends of their channels see that no answer comes only after gauges are 0
     }
 }
 
@@ -421,5 +441,59 @@ mod tests {
         assert_eq!(Limits::new(&info(16), 5000, 1, 1).requests, 128);
         assert_eq!(Limits::new(&info(64), 100, 1, 1).requests, 100);
         assert_eq!((Limits::new(&info(16), 1, 1, 1).running, Limits::new(&info(128), 1, 1, 1).running), (16, 64));
+    }
+
+    #[test]
+    fn fail_all_and_sweep_publish_zero_before_waking_waiters() {
+        let now = Instant::now();
+        for _ in 0..32 {
+            let mut wl = list(8, 4096, MINUTE);
+            let shared = wl.shared();
+            let mut rxs = Vec::new();
+            for _ in 0..5 {
+                let (j, rx) = job(16, now);
+                wl.push(j);
+                rxs.push(rx);
+            }
+            assert_eq!(shared.requests.load(Ordering::Acquire), 5);
+            std::thread::scope(|s| {
+                let handles: Vec<_> = rxs
+                    .into_iter()
+                    .map(|rx| {
+                        let sh = Arc::clone(&shared);
+                        s.spawn(move || {
+                            let reply = rx.recv().unwrap();
+                            assert_eq!(reply.rc, ffi::DS41_ERR_INTERNAL);
+                            // The instant a waiter observes the failure, gauges must already be zeroed.
+                            assert_eq!(sh.requests.load(Ordering::Acquire), 0);
+                            assert_eq!(sh.bytes.load(Ordering::Acquire), 0);
+                        })
+                    })
+                    .collect();
+                wl.fail_all(ffi::DS41_ERR_INTERNAL);
+                for h in handles {
+                    h.join().unwrap();
+                }
+            });
+        }
+
+        // Same invariant on sweep() when waiters expire or close.
+        let mut wl = list(8, 4096, Duration::ZERO);
+        let shared = wl.shared();
+        let (j, rx) = job(16, now);
+        wl.push(j);
+        wl.next_sweep = now;
+        std::thread::scope(|s| {
+            let sh = Arc::clone(&shared);
+            let h = s.spawn(move || {
+                let reply = rx.recv().unwrap();
+                assert_eq!(reply.rc, ffi::DS41_ERR_ADMISSION);
+                assert_eq!(sh.requests.load(Ordering::Acquire), 0);
+                assert_eq!(sh.bytes.load(Ordering::Acquire), 0);
+                assert_eq!(sh.expired.load(Ordering::Acquire), 1);
+            });
+            wl.sweep();
+            h.join().unwrap();
+        });
     }
 }
