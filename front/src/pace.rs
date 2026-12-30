@@ -32,18 +32,29 @@ pub struct Hub {
     enabled: bool,
     gap_us: u64,
     min_rows: usize,
+    /// Precomputed cumulative drain time `sum_{n=1..=h} interval_us(n)` for O(1) `deadline_us`.
+    drain_us: [u64; MAX_HELD + 1],
     /// Admitted long prompts that have not produced a token yet.
     waiting: AtomicU32,
 }
 
 impl Hub {
     pub fn new(enabled: bool, gap_ms: u64, min_rows: usize) -> Arc<Self> {
+        let gap_us = gap_ms.clamp(60, 5_000) * 1_000;
+        let max_interval = gap_us / 10 * 9;
+        let mut drain_us = [0u64; MAX_HELD + 1];
+        let mut acc = 0u64;
+        for (n, slot) in drain_us.iter_mut().enumerate().skip(1) {
+            acc += (SPREAD_US / n as u64).clamp(MIN_INTERVAL_US, max_interval);
+            *slot = acc;
+        }
         Arc::new(Self {
             // Never hand out 0: it means "nothing released yet".
             epoch: Instant::now() - Duration::from_micros(1),
             enabled,
-            gap_us: gap_ms.clamp(60, 5_000) * 1_000,
+            gap_us,
             min_rows,
+            drain_us,
             waiting: AtomicU32::new(0),
         })
     }
@@ -229,14 +240,11 @@ impl Reserve {
             return last_commit_us + hub.gap_us;
         }
         let held = self.held.load(Ordering::Acquire).min(MAX_HELD as u32);
-        let mut t = match self.last_release_us.load(Ordering::Acquire) {
+        let t = match self.last_release_us.load(Ordering::Acquire) {
             0 => last_commit_us,
             t => t,
         };
-        for n in 1..=held {
-            t += hub.interval_us(n);
-        }
-        t + hub.gap_us
+        t + hub.drain_us[held as usize] + hub.gap_us
     }
 }
 
@@ -847,5 +855,21 @@ mod tests {
         assert_eq!(r.next(), [MAX_UNPACED_FIRST_EVENT_TOKENS as i32]);
         let gap = r.last_release_us() - before;
         assert!(gap >= 85_000, "token beyond MAX_UNPACED_FIRST_EVENT_TOKENS must be paced, gap={gap} us");
+    }
+
+    #[test]
+    fn drain_table_matches_exact_loop_for_all_held() {
+        for gap_ms in [60u64, 100, 250, 1_000, 5_000] {
+            let hub = Hub::new(true, gap_ms, 2048);
+            let mut expected = 0u64;
+            assert_eq!(hub.drain_us[0], 0);
+            for h in 1..=MAX_HELD {
+                expected += hub.interval_us(h as u32);
+                assert_eq!(
+                    hub.drain_us[h], expected,
+                    "drain_us mismatch at gap_ms={gap_ms}, held={h}"
+                );
+            }
+        }
     }
 }
