@@ -128,6 +128,7 @@ struct Params {
     float inside = 0.985f;      // a token of a value, word or piece whose beginning was right
     float least = 0.20f;        // the draft ends where its chance falls below this
     bool  gutter = false;       // DS41_EDIT_COPY_GUTTER
+    bool  json_escape = false;  // DS41_EDIT_COPY_JSON
     float p[kWhys] = {
         0.30f, 0.60f, 0.92f, 0.98f,  // copied token by agreement: < 16, < 32, < 96 bytes, more
         0.45f, 0.90f, 0.98f,         // field from the source by times the rule was right
@@ -178,22 +179,31 @@ public:
     Draft propose(int cap, const int32_t* ahead = nullptr, int n_ahead = 0) const {
         Draft d{};
         cap = std::min(cap, Draft::kMax);
-        if (cap <= 0 || !cur_.on || (begs_.size() != toks_.size() && !observing_)) return d;
-        Overlay ov;
-        View v{*this, &ov};
-        Cursor c = cur_;
-        for (int i = 0; i < n_ahead; ++i) {
-            if (ahead[i] == tk_.eos) return d;
-            for (const char b : bytes_of(ahead[i])) {
-                ov.text.push_back(static_cast<uint8_t>(b)); ov.why.push_back(kSure); ov.kind.push_back(kSure);
-                feed(c, v, v.size() - 1, false);
-                if (!c.on) return d;
+        if (cap <= 0 || (begs_.size() != toks_.size() && !observing_)) return d;
+        if (cur_.on) {
+            Overlay ov;
+            View v{*this, &ov};
+            Cursor c = cur_;
+            bool ok = true;
+            for (int i = 0; i < n_ahead; ++i) {
+                if (ahead[i] == tk_.eos) { ok = false; break; }
+                for (const char b : bytes_of(ahead[i])) {
+                    ov.text.push_back(static_cast<uint8_t>(b)); ov.why.push_back(kSure); ov.kind.push_back(kSure);
+                    feed(c, v, v.size() - 1, false);
+                    if (!c.on) { ok = false; break; }
+                }
+                if (!ok) break;
+            }
+            if (ok) {
+                const size_t given = ov.text.size();
+                generate(ov, c, static_cast<size_t>(cap) * 7u + 8u + given);
+                if (ov.text.size() > given) tokenize(ov, given, ahead, n_ahead, cap, d);
             }
         }
-        const size_t given = ov.text.size();
-        generate(ov, c, static_cast<size_t>(cap) * 7u + 8u + given);
-        if (ov.text.size() <= given) return d;
-        tokenize(ov, given, ahead, n_ahead, cap, d);
+        if (par_.json_escape && jcur_.on && jsaw_esc_) {
+            const Draft jd = propose_json(cap, ahead, n_ahead);
+            if (jd.n > d.n) return jd;
+        }
         return d;
     }
 
@@ -209,6 +219,7 @@ private:
             View v{*this, nullptr};
             for (uint32_t p = from; p < size(); ++p) feed(cur_, v, p, true);
             maybe_set_cursor();
+            if (par_.json_escape) learn_json(from, size());
         } else {
             index_words();
         }
@@ -836,7 +847,7 @@ private:
     }
     // Was the first token of the draft right? Older answers count less.
     void observe(int32_t id) {
-        if (answer_ == UINT32_MAX || !cur_.on) return;
+        if (answer_ == UINT32_MAX || (!cur_.on && !(par_.json_escape && jcur_.on && jsaw_esc_))) return;
         observing_ = true;
         const Draft d = propose(1);
         observing_ = false;
@@ -845,6 +856,207 @@ private:
         const auto i = static_cast<size_t>(d.why[0]);
         hits_[i] = hits_[i] * 0.97f + (d.token[0] == id ? 1.f : 0.f);
         seen_[i] = seen_[i] * 0.97f + 1.f;
+    }
+
+    // --- JSON-escaped answer view (DS41_EDIT_COPY_JSON) --------------------------------------------------------------
+    // Matches JSON-escaped string values in the answer (\n, \t, \r, \", \\, \/) against raw prompt bytes,
+    // reuses the prompt's 8-byte hash index (zero extra prompt RAM), and re-escapes proposed bytes for tokenize().
+    struct JsonView {
+        const EditCopy& e;
+        const std::vector<uint8_t>* ov;
+        uint32_t size() const noexcept { return e.answer_ + static_cast<uint32_t>(e.jtext_.size() + (ov ? ov->size() : 0u)); }
+        uint8_t at(uint32_t i) const noexcept {
+            if (i < e.answer_) return e.text_[i];
+            const uint32_t k = i - e.answer_;
+            return k < e.jtext_.size() ? e.jtext_[k] : (*ov)[k - e.jtext_.size()];
+        }
+        bool equal(uint32_t a, uint32_t b, uint32_t n) const noexcept {
+            for (uint32_t i = 0; i < n; ++i) if (at(a + i) != at(b + i)) return false;
+            return true;
+        }
+    };
+    static bool json_decode_byte(bool& in_esc, uint8_t b, std::vector<uint8_t>& dst, bool& saw_esc, bool& boundary) {
+        boundary = false;
+        if (b == kEsc) { in_esc = false; boundary = true; return false; }
+        if (in_esc) {
+            in_esc = false;
+            switch (b) {
+                case 'n':  dst.push_back('\n'); saw_esc = true; return true;
+                case 'r':  dst.push_back('\r'); saw_esc = true; return true;
+                case 't':  dst.push_back('\t'); saw_esc = true; return true;
+                case '"':  dst.push_back('"');  saw_esc = true; return true;
+                case '\\': dst.push_back('\\'); saw_esc = true; return true;
+                case '/':  dst.push_back('/');  saw_esc = true; return true;
+                case 'b':  dst.push_back('\b'); saw_esc = true; return true;
+                case 'f':  dst.push_back('\f'); saw_esc = true; return true;
+                default:   boundary = true; return false;
+            }
+        }
+        if (b == '\\') { in_esc = true; return false; }
+        if (b == '"') { dst.push_back('"'); boundary = true; return true; }
+        dst.push_back(b);
+        return true;
+    }
+    static Gutter json_gutter(const JsonView& v, uint32_t line, uint32_t end) noexcept {
+        uint32_t i = line, n = 0;
+        while (i < end && i - line < 8 && v.at(i) == ' ') ++i;
+        const uint32_t digits = i;
+        for (; i < end && i - digits < 9 && is_digit(v.at(i)); ++i) n = n * 10 + (v.at(i) - '0');
+        if (i == digits) return {};
+        for (const std::string_view sep : {"\t", "→", ":", "| ", " | "}) {
+            uint32_t k = 0;
+            while (k < sep.size() && i + k < end && v.at(i + k) == static_cast<uint8_t>(sep[k])) ++k;
+            if (k == sep.size()) return {n, i + k, sep};
+        }
+        return {};
+    }
+    uint32_t json_behind_number(const JsonView& v, uint32_t next, uint32_t p) const noexcept {
+        if (next == 0 || next >= answer_ || text_[next - 1] != '\n') return next;
+        const Gutter b = json_gutter(v, next, answer_);
+        if (b.sep.empty()) return next;
+        const uint32_t line = line_start(next - 1);
+        const Gutter a = starts_line(line) ? json_gutter(v, line, next) : Gutter{};
+        if (a.sep != b.sep || a.number + 1 != b.number) return next;
+        uint32_t own = p;
+        while (own > answer_ && p - own < kLine && v.at(own - 1) != '\n') --own;
+        if (json_gutter(v, own, p).sep == b.sep) return next;
+        const auto indent = [&](uint32_t i) { uint32_t n = 0; while (i + n < v.size() && v.at(i + n) == ' ') ++n; return n; };
+        const bool space = b.sep == ":" && a.text < answer_ && b.text < answer_ &&
+                           v.at(a.text) == ' ' && v.at(b.text) == ' ' && indent(own) != indent(a.text);
+        return b.text + (space ? 1u : 0u);
+    }
+    void json_leave_number(Cursor& c, const JsonView& v, uint32_t p) const noexcept {
+        if (!par_.gutter || v.at(p) != '\n') return;
+        for (uint8_t i = 0; i < c.twins; ++i) c.twin[i] = json_behind_number(v, c.twin[i], p);
+        const uint32_t h = json_behind_number(v, c.h, p);
+        if (h != c.h) c.h = c.ft = h;
+    }
+    void json_follow(Cursor& c, const JsonView& v, uint32_t p) const noexcept {
+        if (!c.on) return;
+        const uint8_t b = v.at(p);
+        if (c.twins) {
+            uint8_t n = 0;
+            for (uint8_t i = 0; i < c.twins; ++i) if (c.twin[i] < answer_ && text_[c.twin[i]] == b) c.twin[n++] = c.twin[i];
+            c.twins = n;
+            if (n > 0 && !c.open && (c.h >= answer_ || text_[c.h] != b)) {
+                c.h = c.twin[0]; --c.twins; std::copy(c.twin + 1, c.twin + n, c.twin);
+            }
+            for (uint8_t i = 0; i < c.twins; ++i) ++c.twin[i];
+        }
+        if (!c.open) {
+            if (c.h < answer_ && text_[c.h] == b) {
+                ++c.h; ++c.lit; ++c.agreed;
+                if (c.lit >= 12) { c.region = false; c.lost = 0; }
+                json_leave_number(c, v, p);
+                return;
+            }
+            c.open = true; c.wo = p; c.wt = c.h; c.lit = 0; c.kept = c.agreed; c.agreed = 0; c.twins = 0;
+            if (!c.region) { c.region = true; c.ro = p; c.rt = c.h; }
+        }
+        ++c.lost;
+        if (p - c.wo > 400) { c.on = false; return; }
+        constexpr uint32_t kRealign = 8, kReach = 400;
+        const uint32_t end = p + 1;
+        if (end >= answer_ + kRealign && end >= c.ro + kRealign) {
+            const uint32_t last = std::min(answer_, c.rt + kReach);
+            for (uint32_t e = c.rt + kRealign; e <= last; ++e) {
+                if (text_[e - 1] != b || !v.equal(e - kRealign, end - kRealign, kRealign)) continue;
+                uint32_t m = kRealign;
+                while (end - m > c.ro && e - m > c.rt && v.at(end - m - 1) == text_[e - m - 1]) ++m;
+                c.on = true; c.open = c.region = false; c.lost = 0; c.twins = 0;
+                c.h = e; c.lit = c.agreed = m;
+                json_leave_number(c, v, p);
+                return;
+            }
+        }
+    }
+    void maybe_set_json_cursor() {
+        if (!jsaw_esc_ || (jcur_.on && jcur_.lost < 24) || jtext_.size() < 8 || head_.empty()) return;
+        const uint32_t jlen = static_cast<uint32_t>(jtext_.size());
+        uint32_t best = 0, at_best[1 + Cursor::kTwins];
+        int n = 0, walked = 0;
+        for (int32_t i = head_[hash8(jtext_.data() + jlen - 8)]; i >= 0 && walked < 32; i = prev_[static_cast<size_t>(i)], ++walked) {
+            const uint32_t at = i + 1 < static_cast<int32_t>(begs_.size()) ? begs_[static_cast<size_t>(i) + 1] : size();
+            if (at > answer_ || at < 8) continue;
+            uint32_t m = 0;
+            const uint32_t cap = std::min({at, jlen, 200u});
+            while (m < cap && text_[at - 1 - m] == jtext_[jlen - 1 - m]) ++m;
+            if (m > best) { best = m; n = 0; }
+            if (m == best && n <= Cursor::kTwins) at_best[n++] = at;
+        }
+        if (n > Cursor::kTwins || best < static_cast<uint32_t>(jcur_.on ? par_.steal_match : par_.min_match) || (jcur_.on && at_best[0] == jcur_.h)) return;
+        jcur_ = Cursor{};
+        jcur_.on = true; jcur_.h = at_best[0]; jcur_.lit = jcur_.agreed = best;
+        jcur_.twins = static_cast<uint8_t>(n - 1);
+        std::copy(at_best + 1, at_best + n, jcur_.twin);
+        const JsonView jv{*this, nullptr};
+        json_leave_number(jcur_, jv, answer_ + jlen - 1);
+    }
+    void learn_json(uint32_t from, uint32_t to) {
+        const JsonView jv{*this, nullptr};
+        for (uint32_t p = from; p < to; ++p) {
+            bool boundary = false;
+            const bool pushed = json_decode_byte(jin_esc_, text_[p], jtext_, jsaw_esc_, boundary);
+            if (boundary) { jcur_.on = false; jsaw_esc_ = false; continue; }
+            if (pushed && jcur_.on) json_follow(jcur_, jv, answer_ + static_cast<uint32_t>(jtext_.size()) - 1);
+        }
+        maybe_set_json_cursor();
+    }
+    Draft propose_json(int cap, const int32_t* ahead, int n_ahead) const {
+        Draft jd{};
+        Overlay ov;
+        std::vector<uint8_t> jov;
+        JsonView jv{*this, &jov};
+        Cursor c = jcur_;
+        bool in_esc = jin_esc_, saw = jsaw_esc_;
+        for (int i = 0; i < n_ahead; ++i) {
+            if (ahead[i] == tk_.eos) return jd;
+            for (const char ch : bytes_of(ahead[i])) {
+                const uint8_t b = static_cast<uint8_t>(ch);
+                ov.text.push_back(b); ov.why.push_back(kSure); ov.kind.push_back(kSure);
+                bool boundary = false;
+                const bool pushed = json_decode_byte(in_esc, b, jov, saw, boundary);
+                if (boundary) return jd;
+                if (pushed) json_follow(c, jv, jv.size() - 1);
+                if (!c.on) return jd;
+            }
+        }
+        if (!c.on || !saw) return jd;
+        const size_t given = ov.text.size();
+        const size_t limit = static_cast<size_t>(cap) * 7u + 8u + given;
+        while (ov.text.size() < limit && c.on && !c.open && c.h < answer_) {
+            bool twin_clash = false;
+            for (uint8_t i = 0; i < c.twins; ++i) if (c.twin[i] >= answer_ || text_[c.twin[i]] != text_[c.h]) { twin_clash = true; break; }
+            if (twin_clash) break;
+            const uint8_t rb = text_[c.h];
+            uint8_t esc[2]; int esc_n = 1;
+            switch (rb) {
+                case '\n': esc[0] = '\\'; esc[1] = 'n';  esc_n = 2; break;
+                case '\r': esc[0] = '\\'; esc[1] = 'r';  esc_n = 2; break;
+                case '\t': esc[0] = '\\'; esc[1] = 't';  esc_n = 2; break;
+                case '"':  esc[0] = '\\'; esc[1] = '"';  esc_n = 2; break;
+                case '\\': esc[0] = '\\'; esc[1] = '\\'; esc_n = 2; break;
+                default:
+                    if (rb == kEsc || rb < 0x20) { esc_n = 0; break; }
+                    esc[0] = rb; break;
+            }
+            if (esc_n == 0) break;
+            const int8_t knd = literal(c);
+            if (in_esc) {
+                if (esc_n != 2) break;
+                ov.text.push_back(esc[1]); ov.why.push_back(kSure); ov.kind.push_back(knd);
+                in_esc = false;
+            } else {
+                ov.text.push_back(esc[0]); ov.why.push_back(kSure); ov.kind.push_back(knd);
+                if (esc_n == 2) { ov.text.push_back(esc[1]); ov.why.push_back(kSure); ov.kind.push_back(kInside); }
+            }
+            jov.push_back(rb);
+            json_follow(c, jv, jv.size() - 1);
+            if (!c.on) break;
+        }
+        if (ov.text.size() <= given) return jd;
+        tokenize(ov, given, ahead, n_ahead, cap, jd);
+        return jd;
     }
     void generate(Overlay& ov, Cursor& c, size_t limit) const {
         View v{*this, &ov};
@@ -1069,6 +1281,10 @@ private:
     uint32_t answer_ = UINT32_MAX;
     Cursor   cur_{};
     bool     observing_ = false;
+    std::vector<uint8_t> jtext_;
+    Cursor   jcur_{};
+    bool     jin_esc_ = false;
+    bool     jsaw_esc_ = false;
 };
 
 // What a step calls. Copies are optional: if memory runs out, `e` is gone and the request goes on without them, because an
@@ -1180,23 +1396,28 @@ inline constexpr bool lookup_runs(int most, int chats) noexcept { return most ==
 // On by default. One node has room for 11 tokens (kOneNodePrefillBankSlots).
 // DS41_EDIT_COPY_CHATS: also with 2 to this many chats at once, at most 8. Default 0: only a chat that runs alone.
 // DS41_EDIT_COPY_GUTTER: 1 = line numbers of a tool are left out at once where the answer copies the lines without them.
+// DS41_EDIT_COPY_JSON: 1 = match JSON-escaped string values in the answer against raw prompt text.
 struct Config {
     static constexpr int kMostChats = 8;
     int max_k = 0;
     int max_chats = 0;
     bool gutter = false;
+    bool json_escape = false;
     bool several(int chats) const noexcept { return max_k > 0 && chats >= 2 && chats <= max_chats; }
     static Config from_env(int /*world_size*/) noexcept {
         const int chats = std::min(chats_from_env("DS41_EDIT_COPY_CHATS"), kMostChats);
         const char* g = std::getenv("DS41_EDIT_COPY_GUTTER");
         const bool gutter = g && std::strcmp(g, "1") == 0;
         if (g && *g && !gutter && std::strcmp(g, "0") != 0) std::fprintf(stderr, "[ds41_engine] DS41_EDIT_COPY_GUTTER is neither 0 nor 1, the default stays\n");
+        const char* j = std::getenv("DS41_EDIT_COPY_JSON");
+        const bool json_escape = j && std::strcmp(j, "1") == 0;
+        if (j && *j && !json_escape && std::strcmp(j, "0") != 0) std::fprintf(stderr, "[ds41_engine] DS41_EDIT_COPY_JSON is neither 0 nor 1, the default stays\n");
         const char* v = std::getenv("DS41_EDIT_COPY");
-        if (!v || !*v) return {kv_layout::kMaxCopyK, chats, gutter};
+        if (!v || !*v) return {kv_layout::kMaxCopyK, chats, gutter, json_escape};
         char* end = nullptr;
         const long k = std::strtol(v, &end, 10);
         if (*end != '\0' || k <= 0) return {};
-        return {k == 1 ? kv_layout::kMaxCopyK : static_cast<int>(std::min<long>(k, kv_layout::kMaxCopyK)), chats, gutter};
+        return {k == 1 ? kv_layout::kMaxCopyK : static_cast<int>(std::min<long>(k, kv_layout::kMaxCopyK)), chats, gutter, json_escape};
     }
 };
 

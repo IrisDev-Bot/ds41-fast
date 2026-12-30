@@ -405,7 +405,12 @@ struct TreeCostV2Config {
     double primary_ms(int k, const double* plant_t_ms = nullptr) const noexcept {
         const int m = std::clamp(1 + k, 1, kMaxM);
         const double* tbl = plant_t_ms ? plant_t_ms : step_ms;
-        return tbl[m] + std::max(0, 1 + k - m) * (tbl[kMaxM] - tbl[kMaxM - 1]); // behind the table on a straight line
+        const int extra = std::max(0, 1 + k - m);
+        if (extra == 0) return tbl[m];
+        // step_ms[9] carries a conservative neural prior on 4 ranks (+3.63 ms over M=8);
+        // cap copy-tail extrapolation by the measured M=7..8 increment so long copies are not cut short.
+        const double tail_slope = std::max(0.25, std::min(tbl[kMaxM] - tbl[kMaxM - 1], tbl[kMaxM - 1] - tbl[kMaxM - 2]));
+        return tbl[m] + extra * tail_slope;
     }
 
     int64_t step_us(int k, int forks, int cont = 0, int64_t kv_delta_us = 0,

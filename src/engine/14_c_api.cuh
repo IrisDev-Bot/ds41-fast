@@ -3950,6 +3950,7 @@ static ds41_status_t ds41_engine_submit_internal(
         if (engine->edit_copy_cfg.max_k > 0 && engine->tokenizer.encode != nullptr) {
             ds41::edit_copy::Params copies;
             copies.gutter = engine->edit_copy_cfg.gutter;
+            copies.json_escape = engine->edit_copy_cfg.json_escape;
             r.edit_copy = std::make_unique<ds41::edit_copy::EditCopy>(ds41::edit_copy::Tokenizer{
                 &engine->tokenizer,
                 [](void* t, int32_t id) {

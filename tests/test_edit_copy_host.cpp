@@ -830,9 +830,144 @@ static void test_length() { // each row costs 1 ms, the steps with the drafter m
     CHECK(len({0.3f, 0.3f}, 0.5) == 0, "no token pays");
 }
 
+static void test_json_escape() {
+    // Raw file in prompt, JSON-escaped string in tool-call answer (\n, \t, \", \\, literal \\n, and numbered gutter).
+    const std::string raw_code =
+        "def compute(items):\n"
+        "    msg = \"hello\\n\" + items[0]\n"
+        "    if len(items) > 1:\n"
+        "        return msg + \"\\t\" + items[1]\n"
+        "    return msg\n";
+    const std::string json_val =
+        "def compute(items):\\n"
+        "    msg = \\\"hello\\\\n\\\" + items[0]\\n"
+        "    if len(items) > 1:\\n"
+        "        return msg + \\\"\\\\t\\\" + items[1]\\n"
+        "    return msg\\n";
+    const std::string answer = "{\"tool\":\"edit\",\"new_string\":\"" + json_val + "\"}";
+
+    // 1. Raw prompt -> JSON-escaped tool call: high coverage with json_escape=true, near-zero without.
+    {
+        Toy toy;
+        ds41::edit_copy::Params p_off{}, p_on{};
+        p_on.json_escape = true;
+        EditCopy e_off(tokenizer(toy), p_off), e_on(tokenizer(toy), p_on);
+        const auto pids = toy.encode("<file>\n" + raw_code + "</file>\n");
+        const auto aids = toy.encode(answer);
+        e_off.store_prompt(pids.data(), pids.size()); e_off.catch_up();
+        e_on.store_prompt(pids.data(), pids.size());  e_on.catch_up();
+        int steps_off = 0, steps_on = 0, toks = 0, wrong_on = 0;
+        const size_t body_start = answer.find("msg = ");
+        size_t at = 0;
+        for (size_t i = 0; i < aids.size();) {
+            const Draft d = e_on.propose(15), again = e_on.propose(15);
+            CHECK(same(d, again), "json propose must not mutate state");
+            size_t a = 0;
+            while (a < static_cast<size_t>(d.n) && i + a < aids.size() && d.token[a] == aids[i + a]) ++a;
+            const size_t take = std::min(a + 1, aids.size() - i);
+            if (at >= body_start && at < answer.size() - 4) { toks += static_cast<int>(take); ++steps_on; wrong_on += d.n - static_cast<int>(a); }
+            for (size_t j = 0; j < take; ++j, ++i) { at += toy.tok[static_cast<size_t>(aids[i])].size(); e_on.append(aids[i]); }
+        }
+        at = 0;
+        for (size_t i = 0; i < aids.size();) {
+            const Draft d = e_off.propose(15);
+            size_t a = 0;
+            while (a < static_cast<size_t>(d.n) && i + a < aids.size() && d.token[a] == aids[i + a]) ++a;
+            const size_t take = std::min(a + 1, aids.size() - i);
+            if (at >= body_start && at < answer.size() - 4) ++steps_off;
+            for (size_t j = 0; j < take; ++j, ++i) { at += toy.tok[static_cast<size_t>(aids[i])].size(); e_off.append(aids[i]); }
+        }
+        const double cov_on = toks ? 1.0 - double(steps_on) / toks : 0.0;
+        const double cov_off = toks ? 1.0 - double(steps_off) / toks : 0.0;
+        CHECK(cov_on > 0.80 && cov_on > cov_off + 0.15, "json escape coverage: on=%.2f off=%.2f wrong=%d toks=%d", cov_on, cov_off, wrong_on, toks);
+    }
+
+    // 1b. Quote + backslash + tab dense single-line tool edit where raw matching cannot learn one edit rule.
+    {
+        Toy toy;
+        const std::string raw = "fmt = \"a\\tb\\\"c\\\\d\"\nres = \"x\\ny\\\"z\"\n";
+        const std::string jv  = "fmt = \\\"a\\\\tb\\\\\\\"c\\\\\\\\d\\\"\\nres = \\\"x\\\\ny\\\\\\\"z\\\"\\n";
+        const std::string ans = "{\"old\":\"fmt = \\\"a\\\\tb\\\\\\\"c\\\\\\\\d\\\"\\nres = \\\"x\\\\ny\\\\\\\"z\\\"\\n\"}";
+        ds41::edit_copy::Params p_off{}, p_on{};
+        p_on.json_escape = true;
+        EditCopy e_off(tokenizer(toy), p_off), e_on(tokenizer(toy), p_on);
+        const auto pids = toy.encode(raw), aids = toy.encode(ans);
+        e_off.store_prompt(pids.data(), pids.size()); e_off.catch_up();
+        e_on.store_prompt(pids.data(), pids.size());  e_on.catch_up();
+        int s_on = 0, s_off = 0, toks = 0;
+        const size_t body = ans.find("fmt");
+        for (int which = 0; which < 2; ++which) {
+            EditCopy& e = which ? e_on : e_off;
+            size_t at = 0;
+            for (size_t i = 0; i < aids.size();) {
+                const Draft d = e.propose(15);
+                size_t a = 0;
+                while (a < static_cast<size_t>(d.n) && i + a < aids.size() && d.token[a] == aids[i + a]) ++a;
+                const size_t take = std::min(a + 1, aids.size() - i);
+                if (at >= body && at < ans.size() - 3) { if (which) { toks += static_cast<int>(take); ++s_on; } else ++s_off; }
+                for (size_t j = 0; j < take; ++j, ++i) { at += toy.tok[static_cast<size_t>(aids[i])].size(); e.append(aids[i]); }
+            }
+        }
+        const double cov_on = toks ? 1.0 - double(s_on) / toks : 0.0;
+        const double cov_off = toks ? 1.0 - double(s_off) / toks : 0.0;
+        CHECK(cov_on >= 0.55 && cov_off == 0.0, "dense escape coverage: on=%.2f off=%.2f toks=%d", cov_on, cov_off, toks);
+    }
+
+    // 2. Numbered tool output in prompt + JSON-escaped stripped lines in answer (gutter + json_escape).
+    {
+        Toy toy;
+        const std::string prompt = "<file>\n" + numbered(kCode, 10, "\t", 4, ' ', "\n");
+        std::string jans = "{\"new_string\":\"";
+        for (const auto& l : kCode) {
+            for (const char ch : l) {
+                if (ch == '\t') jans += "\\t";
+                else if (ch == '"') jans += "\\\"";
+                else if (ch == '\\') jans += "\\\\";
+                else jans += ch;
+            }
+            jans += "\\n";
+        }
+        jans += "\"}";
+        ds41::edit_copy::Params p{};
+        p.gutter = true;
+        p.json_escape = true;
+        EditCopy e(tokenizer(toy), p);
+        const auto pids = toy.encode(prompt), aids = toy.encode(jans);
+        e.store_prompt(pids.data(), pids.size()); e.catch_up();
+        int steps = 0, toks = 0;
+        size_t at = 0;
+        const size_t start = jans.find("    return longer_name");
+        for (size_t i = 0; i < aids.size();) {
+            const Draft d = e.propose(15);
+            size_t a = 0;
+            while (a < static_cast<size_t>(d.n) && i + a < aids.size() && d.token[a] == aids[i + a]) ++a;
+            const size_t take = std::min(a + 1, aids.size() - i);
+            if (at >= start && at < jans.size() - 4) { toks += static_cast<int>(take); ++steps; }
+            for (size_t j = 0; j < take; ++j, ++i) { at += toy.tok[static_cast<size_t>(aids[i])].size(); e.append(aids[i]); }
+        }
+        const double cov = toks ? 1.0 - double(steps) / toks : 0.0;
+        CHECK(cov > 0.70, "json + gutter coverage: %.2f (%d toks in %d steps)", cov, toks, steps);
+    }
+
+    // 3. Unescaped closing quote stops JSON cursor; DS41_EDIT_COPY_JSON env parsing.
+    {
+        using ds41::edit_copy::Config;
+        unsetenv("DS41_EDIT_COPY_JSON");
+        CHECK(!Config::from_env(4).json_escape, "json_escape default off");
+        setenv("DS41_EDIT_COPY_JSON", "1", 1);
+        CHECK(Config::from_env(4).json_escape, "json_escape=1");
+        setenv("DS41_EDIT_COPY_JSON", "0", 1);
+        CHECK(!Config::from_env(4).json_escape, "json_escape=0");
+        setenv("DS41_EDIT_COPY_JSON", "bogus", 1);
+        CHECK(!Config::from_env(4).json_escape, "json_escape bogus stays off");
+        unsetenv("DS41_EDIT_COPY_JSON");
+    }
+}
+
 int main() {
     test_default();
     test_length();
+    test_json_escape();
     test_offer();
     test_offer_in_the_step();
     test_chats_default();

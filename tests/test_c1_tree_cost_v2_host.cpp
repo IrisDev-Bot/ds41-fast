@@ -578,6 +578,12 @@ void test_env_and_startup_digest_sensitivity() {
         assert(!bad.apply_step_ms_spec("21.0,23.0,22.0,28.0,30.0,32.0,33.8,35.0"));
         assert(!bad.apply_step_ms_spec("21.0,23.5,26.0,28.0,30.0,32.0,33.8,35.0,34.0"));
         assert(std::fabs(bad.primary_ms(8) - 38.50) < 1e-9);
+        // Copy-tail extrapolation (k >= 9) must use the measured M=7..8 slope (1.28 ms/row),
+        // not the conservative M=8->9 neural prior jump (3.63 ms/row), while keeping k <= 8 exact.
+        assert(std::fabs(base.primary_ms(7) - 34.87) < 1e-9);
+        assert(std::fabs(base.primary_ms(8) - 38.50) < 1e-9);
+        const double tail_delta = base.primary_ms(15) - base.primary_ms(8);
+        assert(std::fabs(tail_delta - 7.0 * (34.87 - 33.59)) < 1e-9);
     }
 
     // Canonical microsecond quantization: 1.78049 -> 1780 us, 1.78051 -> 1781 us MUST differ!
