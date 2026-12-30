@@ -966,7 +966,7 @@ private:
             for (uint32_t rail = 0u; rail < 2u; ++rail) {
                 if (peer_rail_pending_[k][rail] == 0u) continue;
                 const int n = transport_->poll_direct_send_cq(peer, rail, wr_ids, 32);
-                if (n < 0) {
+                if (n < 0 || n > 32) {
                     ds41::comm::ring_host_latch_fault_release_u32(&ctrl_->fault, ds41::comm::kRingStatusTransportFailed);
                     return false;
                 }
@@ -985,7 +985,8 @@ private:
                     peer_rail_pending_[k][rail] -= 1u;
                     total_pending_sends_ -= 1u;
                     slot_pending_sends_[sidx] -= 1u;
-                    if (slot_pending_sends_[sidx] == 0u && slot_posting_complete_[sidx]) {
+                    if (slot_pending_sends_[sidx] == 0u && slot_posting_complete_[sidx] &&
+                        ds41::comm::ring_host_load_acquire_u32(&ctrl_->fault) == 0u) {
                         ds41::comm::ring_host_store_release(
                             &ctrl_->slots[sidx].send_done_seq, slot_pending_seq_[sidx]);
                     }
@@ -1187,7 +1188,8 @@ private:
 
         slot_posting_complete_[slot_idx] = true;
         if (!reap_direct_send_cqes()) return ds41::comm::kRingStatusTransportFailed;
-        if (slot_pending_sends_[slot_idx] == 0u) {
+        if (slot_pending_sends_[slot_idx] == 0u &&
+            ds41::comm::ring_host_load_acquire_u32(&ctrl_->fault) == 0u) {
             ds41::comm::ring_host_store_release(&slot.send_done_seq, seq);
         }
         slot.last_wire_rounds = 1u;
@@ -1435,7 +1437,8 @@ private:
 
         slot_posting_complete_[slot_idx] = true;
         if (!reap_direct_send_cqes()) return ds41::comm::kRingStatusTransportFailed;
-        if (slot_pending_sends_[slot_idx] == 0u) {
+        if (slot_pending_sends_[slot_idx] == 0u &&
+            ds41::comm::ring_host_load_acquire_u32(&ctrl_->fault) == 0u) {
             ds41::comm::ring_host_store_release(&slot.send_done_seq, seq);
         }
         slot.last_wire_rounds = 2u;
@@ -1501,7 +1504,9 @@ private:
                     ds41::comm::ring_host_latch_fault_release_u32(&ctrl_->fault, st);
                     ds41::comm::ring_host_to_gpu_dma_fence();
                     ds41::comm::ring_host_store_release(&slot.cpu_done_seq, expected_seq);
-                    ds41::comm::ring_host_store_release(&slot.send_done_seq, expected_seq);
+                    // Do NOT publish send_done_seq on failure: partial-post DMA (e.g. rail 0
+                    // posted before rail 1 failed) may still be reading slot.tx_buf; send-credit
+                    // waiters unblock fail-closed via ctrl_->fault != 0 (matching gpu_direct_ring.cpp).
                 } else if (!direct_peer_flag_done) {
                     ds41::comm::ring_host_to_gpu_dma_fence();
                     ds41::comm::ring_host_store_release(&slot.cpu_done_seq, expected_seq);
@@ -1587,6 +1592,7 @@ inline bool wormhole_host_begin_op(
     uint32_t timeout_ms = 5000u
 ) noexcept {
     if (!ctrl || !seq_out) return false;
+    if (ds41::comm::ring_host_load_acquire_u32(&ctrl->fault) != 0u) return false;
     const uint64_t next_seq = ctrl->gpu_seq_counter + 1ull;
     const uint32_t sidx = wormhole_slot_index(next_seq, ctrl->initial_seq);
     WormholeSlot& slot = ctrl->slots[sidx];
@@ -1603,6 +1609,7 @@ inline bool wormhole_host_begin_op(
             ds41::comm::ring_cpu_pause();
         }
     }
+    if (ds41::comm::ring_host_load_acquire_u32(&ctrl->fault) != 0u) return false;
 
     ctrl->gpu_seq_counter = next_seq;
     slot.mode      = mode;
