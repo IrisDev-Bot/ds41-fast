@@ -256,7 +256,7 @@ Copy the template once and set `DS41_HOSTS`, `DS41_PEERS` and `DS41_VERBS`. What
 | [Two, one cable](tp2.md#configure-and-start) | Cable or management-LAN addresses | Two devices, four with a second cable | |
 | [One](tp1.md#configure-and-start) | None | None | |
 
-The engine uses the first GID index for both devices of a cable. Each rank binds its RoCE handshake listeners to its own address in `DS41_PEERS`, and rank 0 also its control listeners. The number of `DS41_HOSTS` selects the number of ranks.
+For TP=2 and TP=4, each `<dev>:<gid>` entry in `DS41_VERBS` sets its own device's RoCEv2 GID index (TP=3 uses one GID index per cable). Each rank binds its RoCE handshake listeners to its own address in `DS41_PEERS`, and rank 0 also its control listeners. The number of `DS41_HOSTS` selects the number of ranks.
 
 ```bash
 example=scripts/cluster.conf.example

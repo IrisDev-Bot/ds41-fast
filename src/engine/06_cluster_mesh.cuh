@@ -245,9 +245,15 @@ public:
         }
 
         std::string rail0_dev, rail1_dev;
-        int gid_idx = 3;
+        int gid0_idx = ds41::comm::kRoceGidDefault;
+        int gid1_idx = ds41::comm::kRoceGidDefault;
+        bool gid0_explicit = false;
+        bool gid1_explicit = false;
         std::string aux_rail0_dev, aux_rail1_dev;
-        int aux_gid_idx = 3;
+        int aux_gid0_idx = ds41::comm::kRoceGidDefault;
+        int aux_gid1_idx = ds41::comm::kRoceGidDefault;
+        bool aux_gid0_explicit = false;
+        bool aux_gid1_explicit = false;
         bool want_quad_rail = false;
         ds41::comm::Ring3Cabling ring3_cabling; // world_size 3: two devices (rails) per peer
         bool tp3_switched = false;              // both peers behind one switched port
@@ -275,14 +281,24 @@ public:
                     pos = comma + 1u;
                 }
             }
+            std::string verbs_err;
             if (world_size == 2 && vtoks.size() == 4u) {
                 const std::string primary_csv = vtoks[0] + "," + vtoks[1];
                 const std::string aux_csv     = vtoks[2] + "," + vtoks[3];
-                parse_verbs_csv(primary_csv.c_str(), rail0_dev, rail1_dev, gid_idx);
-                parse_verbs_csv(aux_csv.c_str(), aux_rail0_dev, aux_rail1_dev, aux_gid_idx);
+                if (!parse_verbs_csv(primary_csv.c_str(), rail0_dev, rail1_dev, gid0_idx, gid1_idx,
+                                     &gid0_explicit, &gid1_explicit, &verbs_err) ||
+                    !parse_verbs_csv(aux_csv.c_str(), aux_rail0_dev, aux_rail1_dev, aux_gid0_idx, aux_gid1_idx,
+                                     &aux_gid0_explicit, &aux_gid1_explicit, &verbs_err)) {
+                    std::fprintf(stderr, "[ds41_engine] rank=%d invalid --verbs: %s\n", rank, verbs_err.c_str());
+                    return false;
+                }
                 want_quad_rail = !aux_rail0_dev.empty() && !aux_rail1_dev.empty();
             } else {
-                parse_verbs_csv(verbs_csv, rail0_dev, rail1_dev, gid_idx);
+                if (!parse_verbs_csv(verbs_csv, rail0_dev, rail1_dev, gid0_idx, gid1_idx,
+                                     &gid0_explicit, &gid1_explicit, &verbs_err)) {
+                    std::fprintf(stderr, "[ds41_engine] rank=%d invalid --verbs: %s\n", rank, verbs_err.c_str());
+                    return false;
+                }
             }
         }
 
@@ -577,13 +593,20 @@ public:
                     const auto& cable = ds41::comm::ring3_cable(ring3_cabling, rank, peer_r);
                     rail0_dev = cable.rail0;
                     rail1_dev = cable.rail1;
-                    gid_idx = cable.gid;
+                    gid0_idx = cable.gid;
+                    gid1_idx = cable.gid;
+                    const bool explicit_tp3 = (verbs_csv != nullptr && verbs_csv[0] != '\0');
+                    gid0_explicit = explicit_tp3;
+                    gid1_explicit = explicit_tp3;
                 }
 
                 ds41::comm::DualRailConfig rcfg{};
                 rcfg.rail0_dev = rail0_dev;
                 rcfg.rail1_dev = rail1_dev;
-                rcfg.gid_idx = gid_idx;
+                rcfg.gid_idx = gid0_idx;
+                rcfg.gid_idx_rail1 = gid1_idx;
+                rcfg.gid_explicit_rail0 = gid0_explicit;
+                rcfg.gid_explicit_rail1 = gid1_explicit;
                 rcfg.local_ip = peers[static_cast<size_t>(rank)].ip;
                 rcfg.peer_ip = peers[static_cast<size_t>(peer_r)].ip;
                 rcfg.tcp_port = port;
@@ -602,8 +625,9 @@ public:
                     std::chrono::milliseconds(ds41::comm::rdma_setup_timeout_ms()) * (world_size - 1);
                 if (!connect_link(is_srv, rank0_ctrl_fd_, retry_until, [&] { return link->connect(rcfg); })) {
                     std::fprintf(stderr,
-                        "[ds41_engine] rank=%d DualRailRoceLink pair (%d,%d) port=%d (%s:%d, devs=%s,%s gid=%d) FAILED\n",
-                        rank, a, b, port, rcfg.peer_ip.c_str(), port, rail0_dev.c_str(), rail1_dev.c_str(), gid_idx);
+                        "[ds41_engine] rank=%d DualRailRoceLink pair (%d,%d) port=%d (%s:%d, devs=%s:%d,%s:%d) FAILED\n",
+                        rank, a, b, port, rcfg.peer_ip.c_str(), port,
+                        rail0_dev.c_str(), gid0_idx, rail1_dev.c_str(), gid1_idx);
                     shutdown_and_close(false);
                     return false;
                 }
@@ -652,7 +676,10 @@ public:
             ds41::comm::DualRailConfig acfg{};
             acfg.rail0_dev = aux_rail0_dev;
             acfg.rail1_dev = aux_rail1_dev;
-            acfg.gid_idx = aux_gid_idx;
+            acfg.gid_idx = aux_gid0_idx;
+            acfg.gid_idx_rail1 = aux_gid1_idx;
+            acfg.gid_explicit_rail0 = aux_gid0_explicit;
+            acfg.gid_explicit_rail1 = aux_gid1_explicit;
             acfg.local_ip = peers[static_cast<size_t>(rank)].ip;
             acfg.peer_ip = peers[static_cast<size_t>(peer_r)].ip;
             acfg.tcp_port = aux_port;
@@ -669,9 +696,9 @@ public:
             const auto retry_until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
             if (!connect_link(is_srv, rank0_ctrl_fd_, retry_until, [&] { return alink->connect(acfg); })) {
                 std::fprintf(stderr,
-                    "[ds41_engine] rank=%d quad-rail aux DualRailRoceLink port=%d (%s:%d, devs=%s,%s gid=%d) FAILED\n",
+                    "[ds41_engine] rank=%d quad-rail aux DualRailRoceLink port=%d (%s:%d, devs=%s:%d,%s:%d) FAILED\n",
                     rank, aux_port, acfg.peer_ip.c_str(), aux_port,
-                    aux_rail0_dev.c_str(), aux_rail1_dev.c_str(), aux_gid_idx);
+                    aux_rail0_dev.c_str(), aux_gid0_idx, aux_rail1_dev.c_str(), aux_gid1_idx);
                 shutdown_and_close(false);
                 return false;
             }
@@ -880,11 +907,22 @@ public:
             }
         }
         connected_ = true;
+        int log_gid0 = gid0_idx;
+        int log_gid1 = gid1_idx;
+        for (int p = 0; p < world_size; ++p) {
+            if (p != rank && peer_links_[static_cast<size_t>(p)]) {
+                const int g0 = peer_links_[static_cast<size_t>(p)]->resolved_gid_idx(0u);
+                const int g1 = peer_links_[static_cast<size_t>(p)]->resolved_gid_idx(1u);
+                if (g0 >= 0) log_gid0 = g0;
+                if (g1 >= 0) log_gid1 = g1;
+                break;
+            }
+        }
         std::fprintf(stderr,
-            "[ds41_engine] rank=%d/%d Dual-Rail RoCE mesh (%s,%s gid=%d, mr=%zuMiB/%s, chunk=%zuKiB, qp_to=%u, tc=%u, gpu_mapped=%d/%d, "
+            "[ds41_engine] rank=%d/%d Dual-Rail RoCE mesh (%s:%d,%s:%d, mr=%zuMiB/%s, chunk=%zuKiB, qp_to=%u, tc=%u, gpu_mapped=%d/%d, "
             "ring_direct=%d(%s,zc=%d,wh=%d,vis_roce=%d,pf_rs=%d,cdfp16_rs=%d(>=%zu,chunk=%zu),p16l_dmr=%d(q=%zu),pf_ag=%d,dec_ag=%d,rsbal_min=%zu,pin=%d,max_M=%zu) rabenseifner=%d(>=%zuM) bf16_ag=%d decode_rsag=%d(>=%uB, attention >=%uB) "
             "rsbal=%d sp_prefill=%d sp_w2_overlap=%d ctrl_spin=%d(%dus) rdma_ctrl=%d skew=%d) + TCP ctrl ready (base_port=%d)\n",
-            rank, world_size, rail0_dev.c_str(), rail1_dev.c_str(), gid_idx,
+            rank, world_size, rail0_dev.c_str(), log_gid0, rail1_dev.c_str(), log_gid1,
             kRoceBufBytes / (1024u * 1024u),
             ds41::comm::GpuDirectRingAllocator::backend_name(link_mr_backend),
             roce_chunk_bytes_ / 1024u,

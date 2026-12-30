@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include "ds41_roce_gid.hpp"
 #if defined(__aarch64__) && !defined(__CUDACC__)
 #include <arm_neon.h>
 #endif
@@ -109,7 +110,10 @@ inline int rdma_setup_timeout_ms() noexcept {
 struct DualRailConfig {
     std::string rail0_dev        = "rocep1s0f0";
     std::string rail1_dev        = "roceP2p1s0f0";
-    int         gid_idx          = 3;
+    int         gid_idx          = kRoceGidDefault;      // Rail 0 GID index (0..255, or kRoceGidAuto = -1)
+    int         gid_idx_rail1    = kRoceGidInheritRail0; // Rail 1 GID index (default: inherit gid_idx)
+    bool        gid_explicit_rail0 = false;              // True if caller/user explicitly pinned rail 0 GID
+    bool        gid_explicit_rail1 = false;              // True if caller/user explicitly pinned rail 1 GID
     std::string peer_ip          = "198.51.100.12";
     int         tcp_port         = 29610;
     bool        is_server        = false;
@@ -556,6 +560,7 @@ public:
     uint32_t last_wire_gen() const noexcept { return last_wire_gen_; }
     bool     is_poisoned() const noexcept { return poisoned_.load(std::memory_order_acquire); }
     bool     first_cq_fault(FirstRdmaCqFault* out) const noexcept { return first_cq_fault_.load(out); }
+    int      resolved_gid_idx(uint32_t rail) const noexcept;
     size_t   stripe_threshold_bytes() const noexcept { return stripe_thresh_; }
     void     set_stripe_threshold_bytes(size_t bytes) noexcept { stripe_thresh_ = bytes; }
     bool     uses_dual_rail(size_t nbytes) const noexcept { return nbytes > stripe_thresh_ && nbytes >= 2; }

@@ -32,7 +32,7 @@
 #                         (default: "198.51.100.11:29610,198.51.100.12:29610,198.51.100.13:29610,198.51.100.14:29610")
 #   DS41_PEERS_RAIL1      Legacy secondary list (unused by the engine)
 #                         (default: "192.0.2.1:29611,192.0.2.2:29611,192.0.2.3:29611,192.0.2.4:29611")
-#   DS41_VERBS            Two devices sharing the first GID index (default: "rocep1s0f0:3,roceP2p1s0f0:3").
+#   DS41_VERBS            Two <dev>:<gid> RDMA devices (each uses its own RoCEv2 GID index; default: "rocep1s0f0:3,roceP2p1s0f0:3").
 #                         TP=3 on direct cables: four, two for the next rank and two for the previous one
 #   DS41_TP3_SWITCHED     TP=3 behind a RoCE switch, one port per node (0|1; default: 0)
 #   DS41_SERVE_BIN        Path to ds41-serve on each node       (default: ~/ds41-run/ds41-serve)

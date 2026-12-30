@@ -183,6 +183,8 @@ struct DualRailRoceLink::RailState {
     int          local_rank = -1;
     int          peer_rank  = -1;
     FirstRdmaCqFaultLatch* fault_latch = nullptr;
+    int          resolved_gid_idx = -1;
+    std::string  dev_name_str;
     bool         has_pending_r = false;
     bool         pending_r_has_imm = false;
     uint32_t     pending_r_imm = 0;
@@ -276,7 +278,7 @@ struct DualRailRoceLink::RailState {
         return ctx ? static_cast<RailState*>(ctx)->drain_ring_cq_for_retry() : 0;
     }
 
-    bool init(const std::string& dev_name, int gid_idx, uint32_t rail,
+    bool init(const std::string& dev_name, int requested_gid_idx, bool explicit_gid, uint32_t rail,
               uint8_t* tx, size_t tx_bytes, uint8_t* rx, size_t rx_total_bytes,
               size_t rx_slot_stride, uint32_t psn, const RoceVerbsPolicy& verbs,
               int l_rank, int p_rank, FirstRdmaCqFaultLatch* latch) {
@@ -284,6 +286,8 @@ struct DualRailRoceLink::RailState {
         local_rank = l_rank;
         peer_rank = p_rank;
         fault_latch = latch;
+        resolved_gid_idx = -1;
+        dev_name_str = dev_name;
         has_pending_r = false;
         ring_drained_head = 0u;
         ring_drained_count = 0u;
@@ -352,8 +356,51 @@ struct DualRailRoceLink::RailState {
         ring_max_inline = ring_td_.max_inline_data();
         if (!ring_qp || ring_max_inline < kRoceTdMinInlineBytes) return false;
 
-        ibv_gid gid{};
-        if (ibv_query_gid(ctx, 1, gid_idx, &gid) != 0) return false;
+        ibv_port_attr port_attr{};
+        if (ibv_query_port(ctx, 1, &port_attr) != 0 || port_attr.gid_tbl_len <= 0) {
+            std::fprintf(stderr, "[ds41_rdma] dev=%s rail=%u ibv_query_port(1) failed or empty GID table\n",
+                         dev_name.c_str(), rail);
+            return false;
+        }
+        const RoceGidSelection gid_sel = select_roce_v2_gid(
+            port_attr.gid_tbl_len,
+            requested_gid_idx,
+            explicit_gid,
+            [&](int idx, uint8_t raw_out[16]) noexcept -> bool {
+                ibv_gid g{};
+                if (ibv_query_gid(ctx, 1, idx, &g) != 0) return false;
+                std::memcpy(raw_out, g.raw, 16u);
+                return true;
+            },
+            [&](int idx) noexcept -> RoceGidType {
+                return read_sysfs_gid_type(dev_name.c_str(), 1, idx);
+            });
+        if (!roce_gid_select_succeeded(gid_sel.status)) {
+            if (gid_sel.status == RoceGidSelectStatus::kAmbiguousRoceV2) {
+                std::fprintf(stderr,
+                    "[ds41_rdma] dev=%s rail=%u GID selection failed (%s: %d RoCE v2 candidates, e.g. idx=%d,%d; "
+                    "pin an explicit <dev>:<gid> in DS41_VERBS)\n",
+                    dev_name.c_str(), rail, roce_gid_select_status_name(gid_sel.status),
+                    gid_sel.candidate_count, gid_sel.first_candidate, gid_sel.second_candidate);
+            } else {
+                std::fprintf(stderr,
+                    "[ds41_rdma] dev=%s rail=%u GID selection failed (%s, requested=%d explicit=%d type=%s tbl_len=%d)\n",
+                    dev_name.c_str(), rail, roce_gid_select_status_name(gid_sel.status),
+                    requested_gid_idx, explicit_gid ? 1 : 0, roce_gid_type_name(gid_sel.gid_type),
+                    port_attr.gid_tbl_len);
+            }
+            return false;
+        }
+        if (gid_sel.status == RoceGidSelectStatus::kOkSysfsUnavailableExplicit) {
+            std::fprintf(stderr,
+                "[ds41_rdma] dev=%s rail=%u WARNING: sysfs gid_attrs/types unavailable; accepting non-zero GID idx=%d\n",
+                dev_name.c_str(), rail, gid_sel.gid_idx);
+        } else if (gid_sel.auto_selected && gid_sel.gid_idx != requested_gid_idx) {
+            std::fprintf(stderr,
+                "[ds41_rdma] dev=%s rail=%u auto-selected RoCE v2 GID idx=%d (requested=%d, tbl_len=%d)\n",
+                dev_name.c_str(), rail, gid_sel.gid_idx, requested_gid_idx, port_attr.gid_tbl_len);
+        }
+        resolved_gid_idx = gid_sel.gid_idx;
         local.qpn = qp->qp_num;
         local.psn = psn;
         local.rkey = rx_mr->rkey;
@@ -365,7 +412,7 @@ struct DualRailRoceLink::RailState {
         local.ctrl_psn = 0u;
         local.ctrl_rkey = 0u;
         local.ctrl_rx_vaddr = 0u;
-        std::memcpy(local.gid, gid.raw, 16);
+        std::memcpy(local.gid, gid_sel.gid_raw, 16u);
 
         if (rail == 0u) {
             init_ctrl_channel(psn + 0x200u);
@@ -457,7 +504,21 @@ struct DualRailRoceLink::RailState {
         return ibv_post_recv(qp, &rwr, &bad) == 0;
     }
 
-    bool bring_up(const QpInfo& rem, int gid_idx, uint8_t traffic_class) {
+    bool bring_up(const QpInfo& rem, uint8_t traffic_class) {
+        if (resolved_gid_idx < 0 || resolved_gid_idx > kRoceGidMaxIndex) return false;
+        // Re-verify resolved local GID bytes and RoCE v2 type before QP RTR transition
+        // in case the port's GID table shifted between init() and TCP handshake completion.
+        ibv_gid verify_gid{};
+        const RoceGidType verify_type = read_sysfs_gid_type(dev_name_str.c_str(), 1, resolved_gid_idx);
+        if (ibv_query_gid(ctx, 1, resolved_gid_idx, &verify_gid) != 0 ||
+            std::memcmp(verify_gid.raw, local.gid, 16u) != 0 ||
+            verify_type == RoceGidType::kRoceV1 || verify_type == RoceGidType::kOther) {
+            std::fprintf(stderr,
+                "[ds41_rdma] dev=%s rail=%u GID idx=%d changed or became non-RoCEv2 (%s) before RTR; aborting link bring-up\n",
+                dev_name_str.c_str(), rail_id, resolved_gid_idx, roce_gid_type_name(verify_type));
+            return false;
+        }
+        const uint8_t sgid_index = static_cast<uint8_t>(resolved_gid_idx);
         remote = rem;
         ibv_qp_attr attr{};
         attr.qp_state = IBV_QPS_INIT;
@@ -477,7 +538,7 @@ struct DualRailRoceLink::RailState {
         attr.min_rnr_timer = 12;
         attr.ah_attr.is_global = 1;
         attr.ah_attr.port_num = 1;
-        attr.ah_attr.grh.sgid_index = static_cast<uint8_t>(gid_idx);
+        attr.ah_attr.grh.sgid_index = sgid_index;
         attr.ah_attr.grh.hop_limit = 1;
         attr.ah_attr.grh.traffic_class = traffic_class;
         std::memcpy(attr.ah_attr.grh.dgid.raw, rem.gid, 16);
@@ -519,7 +580,7 @@ struct DualRailRoceLink::RailState {
         attr.min_rnr_timer = 12;
         attr.ah_attr.is_global = 1;
         attr.ah_attr.port_num = 1;
-        attr.ah_attr.grh.sgid_index = static_cast<uint8_t>(gid_idx);
+        attr.ah_attr.grh.sgid_index = sgid_index;
         attr.ah_attr.grh.hop_limit = 1;
         attr.ah_attr.grh.traffic_class = traffic_class;
         std::memcpy(attr.ah_attr.grh.dgid.raw, rem.gid, 16);
@@ -573,7 +634,7 @@ struct DualRailRoceLink::RailState {
                 attr.min_rnr_timer = 12;
                 attr.ah_attr.is_global = 1;
                 attr.ah_attr.port_num = 1;
-                attr.ah_attr.grh.sgid_index = static_cast<uint8_t>(gid_idx);
+                attr.ah_attr.grh.sgid_index = sgid_index;
                 attr.ah_attr.grh.hop_limit = 1;
                 attr.ah_attr.grh.traffic_class = traffic_class;
                 std::memcpy(attr.ah_attr.grh.dgid.raw, rem.gid, 16);
@@ -940,6 +1001,7 @@ struct DualRailRoceLink::RailState {
 
         if (pd) { ibv_dealloc_pd(pd); pd = nullptr; }
         if (ctx) { ibv_close_device(ctx); ctx = nullptr; }
+        resolved_gid_idx = -1;
         has_pending_r = false;
         ring_drained_head = 0u;
         ring_drained_count = 0u;
@@ -1126,6 +1188,11 @@ bool DualRailRoceLink::connect(const DualRailConfig& cfg) {
     }
 
     const RoceVerbsPolicy verbs = roce_verbs_policy(std::getenv("DS41_ROCE_TD_VERBS"), cfg.world_size);
+    const int rail0_gid = cfg.gid_idx;
+    const bool rail0_gid_explicit = cfg.gid_explicit_rail0;
+    const int rail1_gid = (cfg.gid_idx_rail1 == kRoceGidInheritRail0) ? cfg.gid_idx : cfg.gid_idx_rail1;
+    const bool rail1_gid_explicit =
+        (cfg.gid_idx_rail1 == kRoceGidInheritRail0) ? cfg.gid_explicit_rail0 : cfg.gid_explicit_rail1;
     uint32_t base_psn = cfg.is_server ? 0x1000u : 0x2000u;
     bool mr_ready = false;
 
@@ -1141,8 +1208,8 @@ bool DualRailRoceLink::connect(const DualRailConfig& cfg) {
             std::memset(rx_buf_, 0, rx_total_bytes);
             r0_ = new RailState();
             r1_ = new RailState();
-            if (r0_->init(cfg.rail0_dev, cfg.gid_idx, 0u, tx_buf_, buf_bytes_, rx_buf_, rx_total_bytes, rx_slot_stride_, base_psn + 1, verbs, local_rank_, peer_rank_, &first_cq_fault_) &&
-                r1_->init(cfg.rail1_dev, cfg.gid_idx, 1u, tx_buf_, buf_bytes_, rx_buf_, rx_total_bytes, rx_slot_stride_, base_psn + 2, verbs, local_rank_, peer_rank_, &first_cq_fault_)) {
+            if (r0_->init(cfg.rail0_dev, rail0_gid, rail0_gid_explicit, 0u, tx_buf_, buf_bytes_, rx_buf_, rx_total_bytes, rx_slot_stride_, base_psn + 1, verbs, local_rank_, peer_rank_, &first_cq_fault_) &&
+                r1_->init(cfg.rail1_dev, rail1_gid, rail1_gid_explicit, 1u, tx_buf_, buf_bytes_, rx_buf_, rx_total_bytes, rx_slot_stride_, base_psn + 2, verbs, local_rank_, peer_rank_, &first_cq_fault_)) {
                 mr_ready = true;
             } else {
                 r0_->destroy(); delete r0_; r0_ = nullptr;
@@ -1172,8 +1239,8 @@ bool DualRailRoceLink::connect(const DualRailConfig& cfg) {
 
         r0_ = new RailState();
         r1_ = new RailState();
-        if (!r0_->init(cfg.rail0_dev, cfg.gid_idx, 0u, tx_buf_, buf_bytes_, rx_buf_, rx_total_bytes, rx_slot_stride_, base_psn + 1, verbs, local_rank_, peer_rank_, &first_cq_fault_) ||
-            !r1_->init(cfg.rail1_dev, cfg.gid_idx, 1u, tx_buf_, buf_bytes_, rx_buf_, rx_total_bytes, rx_slot_stride_, base_psn + 2, verbs, local_rank_, peer_rank_, &first_cq_fault_)) {
+        if (!r0_->init(cfg.rail0_dev, rail0_gid, rail0_gid_explicit, 0u, tx_buf_, buf_bytes_, rx_buf_, rx_total_bytes, rx_slot_stride_, base_psn + 1, verbs, local_rank_, peer_rank_, &first_cq_fault_) ||
+            !r1_->init(cfg.rail1_dev, rail1_gid, rail1_gid_explicit, 1u, tx_buf_, buf_bytes_, rx_buf_, rx_total_bytes, rx_slot_stride_, base_psn + 2, verbs, local_rank_, peer_rank_, &first_cq_fault_)) {
             disconnect();
             return false;
         }
@@ -1207,8 +1274,8 @@ bool DualRailRoceLink::connect(const DualRailConfig& cfg) {
     }
 
     const uint8_t traffic_class = resolve_traffic_class_env(/*warn_on_invalid=*/true);
-    if (!r0_->bring_up(r_ex.r0, cfg.gid_idx, traffic_class) ||
-        !r1_->bring_up(r_ex.r1, cfg.gid_idx, traffic_class)) {
+    if (!r0_->bring_up(r_ex.r0, traffic_class) ||
+        !r1_->bring_up(r_ex.r1, traffic_class)) {
         close(sock);
         disconnect();
         return false;
@@ -1221,6 +1288,11 @@ bool DualRailRoceLink::connect(const DualRailConfig& cfg) {
         return false;
     }
     return true;
+}
+
+int DualRailRoceLink::resolved_gid_idx(uint32_t rail) const noexcept {
+    const RailState* rs = (rail == 0u) ? r0_ : ((rail == 1u) ? r1_ : nullptr);
+    return rs ? rs->resolved_gid_idx : -1;
 }
 
 void DualRailRoceLink::disconnect() {

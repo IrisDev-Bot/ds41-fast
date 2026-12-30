@@ -1,7 +1,7 @@
 # Four Sparks. Copy to cluster.conf and replace the example SSH aliases and addresses.
 # Three Sparks: use cluster3.conf.example.
 # Keep hosts, IPs and rank files in the same order.
-# Switched (docs/tp4.md): DS41_PEERS = RoCE addresses, DS41_VERBS = your two devices (both use the first GID index).
+# Switched (docs/tp4.md): DS41_PEERS = RoCE addresses, DS41_VERBS = your two <dev>:<gid> devices (each sets its own RoCEv2 GID index).
 # Switchless ring (docs/switchless-ring.md): DS41_PEERS = management-LAN addresses, leave DS41_VERBS as is,
 # and add DS41_SPARKNET_MAP=/abs/path/nodes.json to DS41_ENV.
 DS41_HOSTS=(spark-01 spark-02 spark-03 spark-04)
