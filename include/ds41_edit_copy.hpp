@@ -1415,7 +1415,7 @@ inline constexpr bool lookup_runs(int most, int chats) noexcept { return most ==
 // 16..191 = explicit long-copy ceiling up to kMaxVerifyRows - 1 (191). Also enables front-of-step multi-slot copy bypass.
 struct Config {
     static constexpr int kMostChats        = 8;
-    static constexpr int kMostChatsLong    = kMaxSlots;
+    static constexpr int kMostChatsLong    = kMaxActiveRequests;
     static constexpr int kDefaultLongCopyK = 127;
     static constexpr int kMaxLongCopyK     = kMaxVerifyRows - 1;
     int  max_k       = 0;

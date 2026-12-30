@@ -1493,7 +1493,7 @@ bool Ds41Tp4Runtime::verify_dspark_block_distributed(
             }
         }
         if (slot_state_faulted(kv_slot)) {
-            const uint32_t fpos = __atomic_load_n(h_fault_sink_->slot_fault_pos + kv_slot, __ATOMIC_ACQUIRE);
+            const uint32_t fpos = __atomic_load_n(fault_slot_pos_arr() + kv_slot, __ATOMIC_ACQUIRE);
             min_bad_pos = std::min<uint64_t>(min_bad_pos, static_cast<uint64_t>(fpos));
         }
         if (min_bad_pos != UINT64_MAX) {

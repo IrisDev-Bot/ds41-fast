@@ -284,10 +284,40 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
     // collection active via replay-safe device `d_slot_ids_`, `d_positions_`, and host-mapped
     // `&h_fault_sink_->current_fault_seq` so both eager prestaged and graph-replayed decode steps
     // report exact per-slot, per-position KV faults with zero overhead on healthy rows!
-    uint32_t* const kv_fault     = h_fault_sink_ ? h_fault_sink_->slot_fault : nullptr;
-    uint32_t* const kv_fault_pos = h_fault_sink_ ? h_fault_sink_->slot_fault_pos : nullptr;
+    uint32_t* const kv_fault     = fault_slot_arr();
+    uint32_t* const kv_fault_pos = fault_slot_pos_arr();
+    const bool wide_fault        = (h_fault_sink_ext_ != nullptr);
     const uint32_t* const kv_fault_seq_ptr =
         (kv_cap_prechecked_ && h_fault_sink_) ? &h_fault_sink_->current_fault_seq : nullptr;
+    auto launch_rmsnorm_fault = [&](int grid_m, cudaStream_t st, __nv_bfloat16* x_buf,
+                                    const void* w_ptr, uint32_t w_dt, int m_rows,
+                                    const int32_t* f_rows, int f_slot,
+                                    const int32_t* pair_pos, const int32_t* f_pos,
+                                    const uint32_t* seq_ptr) {
+        if (wide_fault) {
+            rt_rmsnorm_bf16_inplace_kernel<kMaxSlots><<<grid_m, 256, 0, st>>>(
+                x_buf, w_ptr, w_dt, m_rows, kHeadDim, kRmsNormEps,
+                kv_fault, f_rows, f_slot, pair_pos, fault_seq_, kv_fault_pos, f_pos, seq_ptr);
+        } else {
+            rt_rmsnorm_bf16_inplace_kernel<kMaxActiveRequests><<<grid_m, 256, 0, st>>>(
+                x_buf, w_ptr, w_dt, m_rows, kHeadDim, kRmsNormEps,
+                kv_fault, f_rows, f_slot, pair_pos, fault_seq_, kv_fault_pos, f_pos, seq_ptr);
+        }
+    };
+    auto launch_check_even_carry = [&](int grid_m, cudaStream_t st, const float* ckv_buf,
+                                       const float* csc_buf, const int32_t* s_ids,
+                                       const int32_t* pos_ids, int m_rows, int wg_r,
+                                       int fixed_sl = -1, int fixed_p = -1) {
+        if (wide_fault) {
+            rt_csa2_check_even_carry_kernel<kMaxSlots><<<grid_m, 256, 0, st>>>(
+                ckv_buf, csc_buf, s_ids, pos_ids, m_rows, wg_r,
+                kv_fault, kv_fault_pos, kv_fault_seq_ptr, fault_seq_, fixed_sl, fixed_p);
+        } else {
+            rt_csa2_check_even_carry_kernel<kMaxActiveRequests><<<grid_m, 256, 0, st>>>(
+                ckv_buf, csc_buf, s_ids, pos_ids, m_rows, wg_r,
+                kv_fault, kv_fault_pos, kv_fault_seq_ptr, fault_seq_, fixed_sl, fixed_p);
+        }
+    };
     bool one_slot = !kv_cap_prechecked_;
     for (int m = 1; m < M && one_slot; ++m) one_slot = (h_slot_ids[m] == h_slot_ids[0]);
     const int fault_slot = one_slot ? h_slot_ids[0] : -1;
@@ -329,9 +359,9 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
                                 "kv_source r1 local comp_wkv", err_out)) {
                     return false;
                 }
-                rt_rmsnorm_bf16_inplace_kernel<<<M_sp, 256, 0, stream_>>>(
-                    lat_sp, lw.comp_norm.data, lw.comp_norm.dtype, M_sp, kHeadDim, kRmsNormEps,
-                    kv_fault, fault_rows, fault_slot, nullptr, fault_seq_, kv_fault_pos, d_positions_ + sp_ro);
+                launch_rmsnorm_fault(
+                    M_sp, stream_, lat_sp, lw.comp_norm.data, lw.comp_norm.dtype, M_sp,
+                    fault_rows, fault_slot, nullptr, d_positions_ + sp_ro, nullptr);
                 ds41::prefill_cqsp64::rt_prefill_csa2_pack_356b_local_kernel<<<
                     (M_sp + 7) / 8, 128, 0, stream_>>>(
                     lat_sp,
@@ -385,9 +415,9 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
                                 "kv_source r1 shard comp_wkv", err_out)) {
                     return false;
                 }
-                rt_rmsnorm_bf16_inplace_kernel<<<M_sp, 256, 0, stream_>>>(
-                    lat_sp, lw.comp_norm.data, lw.comp_norm.dtype, M_sp, kHeadDim, kRmsNormEps,
-                    kv_fault, fault_rows, fault_slot, nullptr, fault_seq_, kv_fault_pos, d_positions_ + sp_ro);
+                launch_rmsnorm_fault(
+                    M_sp, stream_, lat_sp, lw.comp_norm.data, lw.comp_norm.dtype, M_sp,
+                    fault_rows, fault_slot, nullptr, d_positions_ + sp_ro, nullptr);
             }
             const cudaStream_t ag_s = (comm_s != nullptr) ? comm_s : stream_;
             if (ag_s != stream_) {
@@ -415,9 +445,9 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
                             "kv_source r1 comp_wkv", err_out)) {
                 return false;
             }
-            rt_rmsnorm_bf16_inplace_kernel<<<M, 256, 0, s>>>(
-                d_comp_latent_, lw.comp_norm.data, lw.comp_norm.dtype, M, kHeadDim, kRmsNormEps,
-                kv_fault, fault_rows, fault_slot, nullptr, fault_seq_, kv_fault_pos, d_positions_, kv_fault_seq_ptr);
+            launch_rmsnorm_fault(
+                M, s, d_comp_latent_, lw.comp_norm.data, lw.comp_norm.dtype, M,
+                fault_rows, fault_slot, nullptr, d_positions_, kv_fault_seq_ptr);
         }
     } else {
         // L in {2, 8, 14}: 2:1 softmax-pooled compression with exact odd-token carry!
@@ -489,9 +519,9 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
                 ds41::prefill_cqsp64::rt_prefill_csa2_local_pool_2to1_kernel<<<
                     dim3((kHeadDim + 255) / 256, pairs_local), 256, 0, stream_>>>(
                     ckv_sp, csc_sp, lat_pairs_sp, pairs_local, wg_rows);
-                rt_rmsnorm_bf16_inplace_kernel<<<pairs_local, 256, 0, stream_>>>(
-                    lat_pairs_sp, lw.comp_norm.data, lw.comp_norm.dtype, pairs_local, kHeadDim, kRmsNormEps,
-                    kv_fault, nullptr, fault_slot, nullptr, fault_seq_, kv_fault_pos, nullptr);
+                launch_rmsnorm_fault(
+                    pairs_local, stream_, lat_pairs_sp, lw.comp_norm.data, lw.comp_norm.dtype, pairs_local,
+                    nullptr, fault_slot, nullptr, nullptr, nullptr);
                 ds41::prefill_cqsp64::rt_prefill_csa2_pack_356b_local_kernel<<<
                     (pairs_local + 7) / 8, 128, 0, stream_>>>(
                     lat_pairs_sp,
@@ -654,9 +684,9 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
                 ++tr_slot;
             }
             if (pairs_loc > 0) {
-                rt_rmsnorm_bf16_inplace_kernel<<<pairs_loc, 256, 0, stream_>>>(
-                    lat_pairs_sp, lw.comp_norm.data, lw.comp_norm.dtype, pairs_loc, kHeadDim, kRmsNormEps,
-                    kv_fault, nullptr, fault_slot, nullptr, fault_seq_, kv_fault_pos, nullptr);
+                launch_rmsnorm_fault(
+                    pairs_loc, stream_, lat_pairs_sp, lw.comp_norm.data, lw.comp_norm.dtype, pairs_loc,
+                    nullptr, fault_slot, nullptr, nullptr, nullptr);
                 ds41::prefill_cqsp64::rt_prefill_csa2_pack_356b_local_kernel<<<
                     (pairs_loc + 7) / 8, 128, 0, stream_>>>(
                     lat_pairs_sp,
@@ -733,9 +763,9 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
                 ds41::prefill_cqsp64::rt_prefill_csa2_pool_straddle2_kernel<<<
                     dim3((kHeadDim + 255) / 256, 2), 256, 0, stream_>>>(
                     pack_all, any_plan.q_bytes, any_plan.trailer_off, lat_str2, wg_rows);
-                rt_rmsnorm_bf16_inplace_kernel<<<2, 256, 0, stream_>>>(
-                    lat_str2, lw.comp_norm.data, lw.comp_norm.dtype, 2, kHeadDim, kRmsNormEps,
-                    kv_fault, nullptr, fault_slot, nullptr, fault_seq_, kv_fault_pos, nullptr);
+                launch_rmsnorm_fault(
+                    2, stream_, lat_str2, lw.comp_norm.data, lw.comp_norm.dtype, 2,
+                    nullptr, fault_slot, nullptr, nullptr, nullptr);
                 const int sp_idx[2] = {any_plan.straddle_pair0, any_plan.straddle_pair1};
                 for (int si = 0; si < 2; ++si) {
                     uint8_t* p356 = str2_356 + static_cast<size_t>(si) * ds41::prefill_cqsp64::kCompKvPairWireBytes;
@@ -758,11 +788,9 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
                     (any_plan.s_odd ? any_plan.raw_row_bytes : 0u);
                 const float* carry_raw = reinterpret_cast<const float*>(pack_all + carry_off);
                 if (kv_fault != nullptr) {
-                    rt_csa2_check_even_carry_kernel<<<1, 256, 0, stream_>>>(
-                        carry_raw, (wg_rows > 0) ? (carry_raw + kHeadDim) : nullptr,
-                        nullptr, nullptr, 1, wg_rows,
-                        kv_fault, kv_fault_pos, kv_fault_seq_ptr, fault_seq_,
-                        h_slot_ids[0], h_positions[M - 1]);
+                    launch_check_even_carry(
+                        1, stream_, carry_raw, (wg_rows > 0) ? (carry_raw + kHeadDim) : nullptr,
+                        nullptr, nullptr, 1, wg_rows, h_slot_ids[0], h_positions[M - 1]);
                 }
                 ds41::prefill_cqsp64::rt_prefill_csa2_save_trailer_carry_kernel<<<
                     (kHeadDim + 255) / 256, 256, 0, stream_>>>(
@@ -903,9 +931,8 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
             kv_pool_.d_carry_ckv(), kv_pool_.d_carry_cscore(), kv_pool_.d_carry_pos(),
             d_comp_latent_, M, src_idx, wg_rows);
         if (kv_fault != nullptr) {
-            rt_csa2_check_even_carry_kernel<<<M, 256, 0, s>>>(
-                d_comp_ckv_, d_comp_cscore_, d_slot_ids_, d_positions_,
-                M, wg_rows, kv_fault, kv_fault_pos, kv_fault_seq_ptr, fault_seq_);
+            launch_check_even_carry(
+                M, s, d_comp_ckv_, d_comp_cscore_, d_slot_ids_, d_positions_, M, wg_rows);
         }
         rt_csa2_save_even_carry_kernel<<<dim3((kHeadDim + 255) / 256, M), 256, 0, s>>>(
             d_comp_ckv_, d_comp_cscore_, d_slot_ids_, d_positions_, d_save_even,
@@ -924,10 +951,9 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
                 kv_pool_.d_spec_even_ckv(), kv_pool_.d_spec_even_cscore(), kv_pool_.d_spec_even_pos(),
                 M, src_idx, wg_rows);
         }
-        rt_rmsnorm_bf16_inplace_kernel<<<M, 256, 0, s>>>(
-            d_comp_latent_, lw.comp_norm.data, lw.comp_norm.dtype, M, kHeadDim, kRmsNormEps,
-            kv_fault, one_slot ? nullptr : d_slot_ids_, fault_slot, d_positions_, fault_seq_,
-            kv_fault_pos, d_positions_, kv_fault_seq_ptr); // row m is batch row m here
+        launch_rmsnorm_fault(
+            M, s, d_comp_latent_, lw.comp_norm.data, lw.comp_norm.dtype, M,
+            one_slot ? nullptr : d_slot_ids_, fault_slot, d_positions_, d_positions_, kv_fault_seq_ptr); // row m is batch row m here
     }
 
     // Write packed MLA and index keys, plus optional BF16 shadows.

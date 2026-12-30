@@ -967,6 +967,12 @@ $(BUILD)/test_numeric_guard_host: $(NUMERIC_GUARD_DEPS) | $(BUILD)
 
 test-host: $(BUILD)/test_numeric_guard_host
 
+MAX_SLOTS_128_DEPS := tests/test_max_slots_128_host.cpp include/ds41_config.h include/ds41_fast.h include/ds41_router_guard.cuh include/ds41_kv_layout.hpp include/ds41_multislot_sync.hpp include/ds41_engram_stall_log.hpp include/ds41_tage_ras.hpp include/ds41_conc_unify.hpp include/ds41_hfd_fastweights.hpp include/ds41_startup_agree.hpp
+$(BUILD)/test_max_slots_128_host: $(MAX_SLOTS_128_DEPS) $(BUILD)/host/src/mock_engine.o $(BUILD)/host/src/ds41_glp.o | $(BUILD)
+	$(CXX) $(CXXFLAGS) -pthread tests/test_max_slots_128_host.cpp $(BUILD)/host/src/mock_engine.o $(BUILD)/host/src/ds41_glp.o -o $@
+
+test-host: $(BUILD)/test_max_slots_128_host
+
 $(BUILD)/test_f4_ytree_host: tests/test_f4_ytree_host.cpp $(P41C_HEADERS) include/ds41_fork_wire.hpp include/ds41_c1_decode.hpp include/ds41_ctrl_fastpath.hpp include/ds41_decode_attn_swa.hpp include/ds41_c1_dinkelbach.hpp include/ds41_top16_bayes_weights.hpp include/ds41_ytree_cont.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
@@ -1620,6 +1626,7 @@ HOST_TESTS += ./$(BUILD)/test_tree_budget_120_host
 HOST_TESTS += ./$(BUILD)/test_moe_cut_host
 HOST_TESTS += ./$(BUILD)/test_gpu_pipeline_host
 HOST_TESTS += ./$(BUILD)/test_numeric_guard_host
+HOST_TESTS += ./$(BUILD)/test_max_slots_128_host
 HOST_TESTS += ./$(BUILD)/test_f4_ytree_host
 HOST_TESTS += ./$(BUILD)/test_vision_host
 HOST_TESTS += ./$(BUILD)/test_vision_tp_host
@@ -1812,6 +1819,9 @@ $(ASAN_BUILD)/test_spec_and_park: tests/test_spec_and_park.cpp include/ds41_bloc
 
 $(ASAN_BUILD)/test_numeric_guard_host: $(NUMERIC_GUARD_DEPS) | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) $< -o $@
+
+$(ASAN_BUILD)/test_max_slots_128_host: $(MAX_SLOTS_128_DEPS) $(ASAN_BUILD)/host/src/mock_engine.o $(ASAN_BUILD)/host/src/ds41_glp.o | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) -pthread tests/test_max_slots_128_host.cpp $(ASAN_BUILD)/host/src/mock_engine.o $(ASAN_BUILD)/host/src/ds41_glp.o -o $@
 
 $(ASAN_BUILD)/test_prefill_slice_host: $(PREFILL_SLICE_HOST_DEPS) | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) -I$(BUILD)/gen tests/test_prefill_slice_host.cpp -o $@
@@ -2100,6 +2110,7 @@ ASAN_BINS := \
 	$(ASAN_BUILD)/test_early_publish_host \
 	$(ASAN_BUILD)/test_first_token_host \
 	$(ASAN_BUILD)/test_numeric_guard_host \
+	$(ASAN_BUILD)/test_max_slots_128_host \
 	$(ASAN_BUILD)/test_prefill_slice_host \
 	$(ASAN_BUILD)/test_engram_queue_lookahead_host \
 	$(ASAN_BUILD)/test_prefill_srtf_host \

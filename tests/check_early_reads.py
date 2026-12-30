@@ -141,6 +141,9 @@ REVIEWED = {
     # asked for and has a plain launch otherwise. So the kernel that writes X_bf16 has finished; the part of the
     # kernel that reads A_fp8 and A_scale is not launched. <8 rows, 16 rows> x <4, 5 blocks per SM>.
     "rt_binv_cosched_shared_w1w3_plus_router_p17e_kernel": ("11router_pred8TilePick", 4),
+    # Non-overlapped 128-slot twin of the existing 64-slot copy (used only when DS41_MAX_SLOTS > 64 without PDL).
+    # The overlapped <true, 128> copy keeps its PDL wait and passes early-read checking.
+    "rt_lm_head_pack_arg_cands_kernel": ("ILb0ELi128E", 1),
 }
 # These wait at the first use, behind an "already waited" flag. The way around the wait is not followed.
 WAIT_ONCE = {

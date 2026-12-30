@@ -2676,11 +2676,12 @@ static ds41_status_t ds41_engine_submit_internal(
             if (engine->kv_vmm_enabled) latch_kv_vmm_fatal_locked(engine, "submit on faulted engine/mesh");
             return DS41_ERR_INTERNAL;
         }
-        if (engine->reqs.size() >= engine->cfg.max_slots) {
+        const uint32_t max_active = max_active_requests(engine);
+        if (engine->reqs.size() >= max_active) {
             std::fprintf(stderr,
-                "[ds41_engine] submit rejected req=%llu: active_slots=%zu >= max_slots=%u\n",
+                "[ds41_engine] submit rejected req=%llu: active_slots=%zu >= max_active=%u (max_slots=%u)\n",
                 static_cast<unsigned long long>(params->request_id),
-                engine->reqs.size(), engine->cfg.max_slots);
+                engine->reqs.size(), max_active, engine->cfg.max_slots);
             return DS41_ERR_ADMISSION;
         }
         if (engine->reqs.count(params->request_id) || engine->pending_out.count(params->request_id)) {
@@ -4203,7 +4204,7 @@ static uint64_t submit_shared_beginning(
         if (drop.empty()) {
             // With a leader, another internal request prefills such a beginning already: this one holds for it. A new one needs a
             // second slot, and other requests arrive while it runs.
-            if (lead >= 0 || line.others_share || 2u * engine->reqs.size() + 2u > engine->cfg.max_slots || !ps::worth(cut, P, reuse, min_len, short_only) ||
+            if (lead >= 0 || line.others_share || 2u * engine->reqs.size() + 2u > max_active_requests(engine) || !ps::worth(cut, P, reuse, min_len, short_only) ||
                 !ps::continuation_allowed(cut, P, engine->max_prefill_chunk, disp)) {
                 return 0u;
             }
@@ -4286,7 +4287,7 @@ static uint64_t shared_beginning_to_withdraw(ds41_engine_t* engine, const ds41_r
     if (prompt_len + static_cast<uint64_t>(std::max(0, params->max_tokens)) >
         static_cast<uint64_t>(engine->tp4_runtime.kv_pool().kv_pool_tokens())) return 0u;
     // It is the image encoder that is busy.
-    if (images && engine->reqs.size() < engine->cfg.max_slots && engine->vision_encoder.open_job() != 0u) return 0u;
+    if (images && engine->reqs.size() < max_active_requests(engine) && engine->vision_encoder.open_job() != 0u) return 0u;
     uint64_t best = 0u, best_serial = 0u;
     bool best_awaited = false;
     for (const auto& [id, q] : engine->reqs) {
@@ -5092,7 +5093,7 @@ ds41_status_t ds41_engine_abort_all(ds41_engine_t* engine) {
             engine->tp4_runtime.set_next_vision_inject(nullptr);
             if (sync_ok) {
                 // Slots are freed below without a reset, which would clear these.
-                for (int s = 0; s < ds41::kMaxSlots; ++s) engine->tp4_runtime.clear_slot_state_fault(s);
+                for (int s = 0; s < static_cast<int>(engine->cfg.max_slots); ++s) engine->tp4_runtime.clear_slot_state_fault(s);
                 engine->tp4_runtime.set_next_vision_class(false);
             }
         }
@@ -5532,7 +5533,7 @@ ds41_status_t ds41_engine_health_generate(ds41_engine_t* engine, uint32_t timeou
     try {
         std::lock_guard<std::mutex> lk(engine->mu);
         if (engine->fatal_faulted || engine->terminal_fault) return DS41_ERR_INTERNAL;
-        if (engine->reqs.size() >= engine->cfg.max_slots) return DS41_ERR_ADMISSION;
+        if (engine->reqs.size() >= max_active_requests(engine)) return DS41_ERR_ADMISSION;
 
         uint64_t probe_id = 0xFFFFFFFF00000001ULL;
         while (engine->reqs.count(probe_id) || engine->pending_out.count(probe_id)) {

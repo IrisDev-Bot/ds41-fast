@@ -2538,7 +2538,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         // progress across slots never triggers a fallback to uncalibrated default scales!
         const bool need_prop_scale_partition =
             engine->proposal_calibrate_enabled && !engine->propcal_p19c_cfg.enabled_5x4;
-        uint64_t prop_keys[ds41::kMaxSlots]{};
+        uint64_t prop_keys[ds41::kMaxActiveRequests]{};
         bool scales_heterogeneous = false;
         if (need_prop_scale_partition && active_decode > 1) {
             for (int i = 0; i < active_decode; ++i) {
@@ -2550,7 +2550,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             }
         }
         if (active_decode > bv_cap || scales_heterogeneous) {
-            uint64_t bv_window[ds41::kMaxSlots]{};
+            uint64_t bv_window[ds41::kMaxActiveRequests]{};
             const size_t chosen = ds41::conc_unify::select_exact_bv_microbatch(
                 elig_ids.data(),
                 scales_heterogeneous ? prop_keys : nullptr,
@@ -2637,12 +2637,12 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     // prompt-lookup draft costs only its verify row, so requests in the middle of a long repeat use
     // the rows that the K=0 step leaves free below DS41_DECODE_MAX_M. Greedy and Shared-Gumbel
     // requests only: each row's token is the target's own sample with or without drafts.
-    int copy_only_k[ds41::kMaxSlots]{};
+    int copy_only_k[ds41::kMaxActiveRequests]{};
     bool copy_only_step = false;
-    static_assert(ds41::runtime::kMaxDecodeBatch <= ds41::kMaxSlots);
+    static_assert(ds41::runtime::kMaxDecodeBatch <= ds41::kMaxActiveRequests);
     if (k0_crossover && engine->c64_copy_only && engine->copy_draft_enabled && (dspark_ready || use_spec_copy_only)) {
         const int ctx_cap = engine->cfg.max_model_len ? static_cast<int>(engine->cfg.max_model_len) : ds41::kMaxCtx;
-        ds41::conc_unify::CopyOnlySlot cand[ds41::kMaxSlots]{};
+        ds41::conc_unify::CopyOnlySlot cand[ds41::kMaxActiveRequests]{};
         for (int i = 0; i < active_decode; ++i) {
             const auto& r = engine->reqs.at(elig_ids[static_cast<size_t>(i)]);
             const int room = std::min({ctx_cap - 1 - r.next_pos, r.params.max_tokens - r.generated - 1,

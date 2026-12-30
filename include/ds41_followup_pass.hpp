@@ -1,5 +1,5 @@
 #pragma once
-// DS41_FOLLOWUP_SHARED: the next turns of several cached chats run in one prefill pass (up to kMaxSlots = 64 chats
+// DS41_FOLLOWUP_SHARED: the next turns of several cached chats run in one prefill pass (up to kMaxActiveRequests = 64 chats
 // and kPrefillBatchMaxRows = 2,048 rows). Without it each continuation has a pass of its own, so concurrent follow-ups
 // serialize behind each other.
 //
@@ -23,7 +23,7 @@ namespace ds41::followup_pass {
 // Rows of one pass, all chats together. Up to kPrefillBatchMaxRows (2,048); verified bit-exact by test-followup-shared-gpu.
 inline constexpr int kMaxRows = ds41::kPrefillBatchMaxRows;
 static_assert(kMaxRows <= ds41::kPrefillBatchMaxRows);
-inline constexpr int kMaxChats = ds41::kMaxSlots;
+inline constexpr int kMaxChats = ds41::kMaxActiveRequests;
 // A batch of new prompts with at most so many rows leaves the record that lets their first follow-ups continue.
 inline constexpr int kRecordRows = kMaxRows;
 

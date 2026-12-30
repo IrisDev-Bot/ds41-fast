@@ -1117,6 +1117,14 @@ void test_broken_compact_commands() {
     rejects(good, false);                                                    // this rank has the feature off
     rejects(with_i32(20u, -1));                                              // slot
     rejects(with_i32(20u, ds41::kMaxSlots));
+    { // Opt-in high slot IDs (64, 127) are valid on the wire; 128 is rejected above.
+        for (int32_t hi_slot : {ds41::kMaxActiveRequests, ds41::kMaxSlots - 1}) {
+            Mesh w(1, 4, true);
+            Got g;
+            CHECK(parse(w, with_i32(20u, hi_slot), g));
+            CHECK(!w.poisoned_ && g.st == WorkerPollStatus::CmdForward && g.slots.size() == 40u && g.slots[0] == hi_slot);
+        }
+    }
     rejects(with_i32(24u, -1));                                              // first position
     rejects(with_i32(24u, std::numeric_limits<int32_t>::max() - 38));
     rejects(with_i32(8u, 0));                                                // rows
@@ -2664,6 +2672,84 @@ int main() {
     test_run_falls_back();
     test_run_broken_commands();
     test_pair_clock();
+    { // 128-slot RDMA ctrl CMD_FORWARD split: slot IDs 0..127 valid; inline snapshot/truncate counts capped at 64.
+        auto make_fwd = [](int32_t slot, uint32_t flags) {
+            StepCmdHeader h{kCtrlMagic, CMD_FORWARD, 1u, flags, 0u};
+            const int32_t tok = 42, pos = 10;
+            std::vector<uint8_t> b(sizeof(h) + 3u * sizeof(int32_t));
+            uint8_t* p = b.data();
+            std::memcpy(p, &h, sizeof(h)); p += sizeof(h);
+            std::memcpy(p, &slot, sizeof(int32_t)); p += sizeof(int32_t);
+            std::memcpy(p, &tok, sizeof(int32_t)); p += sizeof(int32_t);
+            std::memcpy(p, &pos, sizeof(int32_t));
+            return b;
+        };
+        auto append_raw = [](std::vector<uint8_t>& b, const void* src, size_t n) {
+            const size_t off = b.size();
+            b.resize(off + n);
+            std::memcpy(b.data() + off, src, n);
+        };
+        // 1) Plain CMD_FORWARD accepts slot IDs 0, 63, 64, 127 and rejects 128.
+        for (int32_t slot : {0, 63, 64, 127}) {
+            Mesh w(1, 4, true);
+            Got g;
+            CHECK(parse(w, make_fwd(slot, 0u), g));
+            CHECK(!w.poisoned_ && g.slots.size() == 1u && g.slots[0] == slot);
+        }
+        {
+            Mesh w(1, 4, true);
+            Got g;
+            CHECK(!parse(w, make_fwd(128, 0u), g));
+            CHECK(w.poisoned_ && g.st == WorkerPollStatus::Error);
+        }
+        // 2) Inline snapshot accepts high slot IDs (64, 127) and rejects count > kMaxActiveRequests (65).
+        {
+            auto b = make_fwd(64, kFwdFlagInlineSnapshotSpec);
+            const uint32_t b_snap = 2u;
+            const int32_t s[2] = {64, 127};
+            const int32_t k[2] = {5, 3};
+            append_raw(b, &b_snap, sizeof(b_snap));
+            append_raw(b, s, sizeof(s));
+            append_raw(b, k, sizeof(k));
+            Mesh w(1, 4, true);
+            Got g;
+            CHECK(parse(w, b, g));
+            CHECK(!w.poisoned_ && g.snap_slots.size() == 2u && g.snap_slots[0] == 64 && g.snap_slots[1] == 127);
+        }
+        {
+            auto b = make_fwd(64, kFwdFlagInlineSnapshotSpec);
+            const uint32_t bad_b_snap = static_cast<uint32_t>(ds41::kMaxActiveRequests) + 1u;
+            append_raw(b, &bad_b_snap, sizeof(bad_b_snap));
+            Mesh w(1, 4, true);
+            Got g;
+            CHECK(!parse(w, b, g));
+            CHECK(w.poisoned_ && g.st == WorkerPollStatus::Error);
+        }
+        // 3) Inline truncate accepts high slot IDs (64, 127) and rejects count > kMaxActiveRequests (65).
+        {
+            auto b = make_fwd(127, kFwdFlagInlineTruncate);
+            const ds41::ctrl::InlineTruncateWireHdr th{2u, 0u};
+            const WireTruncateItem items[2] = {{64, 10, -1, -1, -1}, {127, 20, -1, -1, -1}};
+            append_raw(b, &th, sizeof(th));
+            append_raw(b, items, sizeof(items));
+            Mesh w(1, 4, true);
+            Got g;
+            CHECK(parse(w, b, g));
+            CHECK(!w.poisoned_ && g.has_trunc && g.trunc.size() == 2u &&
+                  g.trunc[0].slot_id == 64 && g.trunc[1].slot_id == 127);
+        }
+        {
+            auto b = make_fwd(127, kFwdFlagInlineTruncate);
+            const ds41::ctrl::InlineTruncateWireHdr bad_th{
+                static_cast<uint32_t>(ds41::kMaxActiveRequests) + 1u, 0u};
+            append_raw(b, &bad_th, sizeof(bad_th));
+            Mesh w(1, 4, true);
+            Got g;
+            CHECK(!parse(w, b, g));
+            CHECK(w.poisoned_ && g.st == WorkerPollStatus::Error);
+        }
+        std::printf("[PASS] 128-slot RDMA ctrl slot IDs (0..127) & 64-active batch count guards\n");
+    }
     std::printf("ALL prefill control tests PASSED\n");
     return 0;
 }

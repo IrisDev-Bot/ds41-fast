@@ -29,6 +29,7 @@
 #if defined(__CUDACC__)
 #include <cuda_runtime.h>
 #endif
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 
@@ -37,21 +38,120 @@ namespace ds41::router_guard {
 // The fault code of such a row in the ring's fault word (kRingStatusBadRow).
 inline constexpr uint32_t kBadRowFault = 8u;
 
+// Frozen 64-slot GPU fault store used verbatim whenever cfg_.max_slots <= kMaxActiveRequests (64).
+// Keeping these field sizes and offsets immutable guarantees 0-byte PTX/SASS diff and zero extra
+// memory on the default <= 64-slot path.
 struct FaultSink {
     // Number of the forward that wrote the bad latent, 0 = never. A word counts only if it is newer
     // than the last reset of the slot, so a late kernel cannot blame the slot's next user.
-    uint32_t slot_fault[kMaxSlots];
+    uint32_t slot_fault[kMaxActiveRequests];
     // Earliest token position of a bad KV latent recorded for this slot (UINT32_MAX = none).
     // Prevents an unreachable speculative KV fault on row r+1 from poisoning a completed row r.
-    uint32_t slot_fault_pos[kMaxSlots];
+    uint32_t slot_fault_pos[kMaxActiveRequests];
     // Host-mirrored last-cleared generation per slot (read by replay-safe Segment-C pack kernel).
-    uint32_t slot_cleared[kMaxSlots];
+    uint32_t slot_cleared[kMaxActiveRequests];
     // Current forward generation written by host before launch (read by captured CUDA graphs).
     uint32_t current_fault_seq;
     uint32_t head_row;   // kernel row + 1 of the last report, 0 = none
     uint32_t router_row; // same
     uint32_t ring_word;  // stands in for the ring's fault word when several nodes run without the GPU ring
 };
+
+static_assert(sizeof(FaultSink) == 784u, "FaultSink size must remain frozen at 784 bytes");
+static_assert(offsetof(FaultSink, slot_fault) == 0u, "FaultSink::slot_fault offset frozen");
+static_assert(offsetof(FaultSink, slot_fault_pos) == 256u, "FaultSink::slot_fault_pos offset frozen");
+static_assert(offsetof(FaultSink, slot_cleared) == 512u, "FaultSink::slot_cleared offset frozen");
+static_assert(offsetof(FaultSink, current_fault_seq) == 768u, "FaultSink::current_fault_seq offset frozen");
+static_assert(offsetof(FaultSink, head_row) == 772u, "FaultSink::head_row offset frozen");
+static_assert(offsetof(FaultSink, router_row) == 776u, "FaultSink::router_row offset frozen");
+static_assert(offsetof(FaultSink, ring_word) == 780u, "FaultSink::ring_word offset frozen");
+
+// Opt-in 128-slot pinned fault table allocated ONLY when cfg_.max_slots > kMaxActiveRequests (64).
+// Scalar fields (current_fault_seq, head_row, router_row, ring_word) remain in FaultSink so
+// g_fault_sink and all non-slot fault checks stay untouched.
+struct FaultSinkExt {
+    uint32_t slot_fault[kMaxSlots];
+    uint32_t slot_fault_pos[kMaxSlots];
+    uint32_t slot_cleared[kMaxSlots];
+};
+
+static_assert(sizeof(FaultSinkExt) == 1536u, "FaultSinkExt size must be 3 * 128 * 4 bytes");
+static_assert(offsetof(FaultSinkExt, slot_fault) == 0u);
+static_assert(offsetof(FaultSinkExt, slot_fault_pos) == 512u);
+static_assert(offsetof(FaultSinkExt, slot_cleared) == 1024u);
+
+// Pure-host accessors shared by Ds41Tp4Runtime and host unit tests so both exercise identical
+// low-bank (<= 64) vs extended-bank (65..128) slot-fault indexing and rollback isolation.
+inline int fault_slot_cap(const FaultSinkExt* ext) noexcept {
+    return ext != nullptr ? kMaxSlots : kMaxActiveRequests;
+}
+inline uint32_t* fault_slot_arr(FaultSink* low, FaultSinkExt* ext) noexcept {
+    return ext != nullptr ? ext->slot_fault : (low != nullptr ? low->slot_fault : nullptr);
+}
+inline const uint32_t* fault_slot_arr(const FaultSink* low, const FaultSinkExt* ext) noexcept {
+    return ext != nullptr ? ext->slot_fault : (low != nullptr ? low->slot_fault : nullptr);
+}
+inline uint32_t* fault_slot_pos_arr(FaultSink* low, FaultSinkExt* ext) noexcept {
+    return ext != nullptr ? ext->slot_fault_pos : (low != nullptr ? low->slot_fault_pos : nullptr);
+}
+inline const uint32_t* fault_slot_pos_arr(const FaultSink* low, const FaultSinkExt* ext) noexcept {
+    return ext != nullptr ? ext->slot_fault_pos : (low != nullptr ? low->slot_fault_pos : nullptr);
+}
+inline uint32_t* fault_slot_cleared_arr(FaultSink* low, FaultSinkExt* ext) noexcept {
+    return ext != nullptr ? ext->slot_cleared : (low != nullptr ? low->slot_cleared : nullptr);
+}
+inline const uint32_t* fault_slot_cleared_arr(const FaultSink* low, const FaultSinkExt* ext) noexcept {
+    return ext != nullptr ? ext->slot_cleared : (low != nullptr ? low->slot_cleared : nullptr);
+}
+inline bool slot_faulted(const FaultSink* low, const FaultSinkExt* ext,
+                         const uint32_t* cleared_seq, int slot_id) noexcept {
+    const uint32_t* const arr = fault_slot_arr(low, ext);
+    if (arr == nullptr || cleared_seq == nullptr || slot_id < 0 || slot_id >= fault_slot_cap(ext)) {
+        return false;
+    }
+    return __atomic_load_n(arr + slot_id, __ATOMIC_ACQUIRE) >
+           __atomic_load_n(cleared_seq + slot_id, __ATOMIC_ACQUIRE);
+}
+inline bool slot_faulted_at(const FaultSink* low, const FaultSinkExt* ext,
+                            const uint32_t* cleared_seq, int slot_id, int32_t pos) noexcept {
+    if (!slot_faulted(low, ext, cleared_seq, slot_id)) return false;
+    const uint32_t* const pos_arr = fault_slot_pos_arr(low, ext);
+    const uint32_t fpos = __atomic_load_n(pos_arr + slot_id, __ATOMIC_ACQUIRE);
+    return pos < 0 || fpos <= static_cast<uint32_t>(pos);
+}
+inline void clear_slot_fault(FaultSink* low, FaultSinkExt* ext,
+                             uint32_t* cleared_seq, int slot_id, uint32_t fault_seq) noexcept {
+    const int cap = fault_slot_cap(ext);
+    if (slot_id < 0 || slot_id >= cap) return;
+    if (cleared_seq != nullptr) {
+        __atomic_store_n(cleared_seq + slot_id, fault_seq, __ATOMIC_RELEASE);
+    }
+    if (uint32_t* const cl = fault_slot_cleared_arr(low, ext)) {
+        __atomic_store_n(cl + slot_id, fault_seq, __ATOMIC_RELEASE);
+    }
+    if (uint32_t* const fp = fault_slot_pos_arr(low, ext)) {
+        __atomic_store_n(fp + slot_id, UINT32_MAX, __ATOMIC_RELEASE);
+    }
+}
+inline bool clear_rolled_back_slot_fault(FaultSink* low, FaultSinkExt* ext,
+                                         uint32_t* cleared_seq, int slot_id,
+                                         int32_t new_len, uint32_t fault_seq) noexcept {
+    if (new_len < 0 || !slot_faulted(low, ext, cleared_seq, slot_id)) return false;
+    const uint32_t* const pos_arr = fault_slot_pos_arr(low, ext);
+    const uint32_t fpos = __atomic_load_n(pos_arr + slot_id, __ATOMIC_ACQUIRE);
+    if (fpos >= static_cast<uint32_t>(new_len)) {
+        clear_slot_fault(low, ext, cleared_seq, slot_id, fault_seq);
+        return true;
+    }
+    return false;
+}
+inline void record_host_slot_fault(FaultSink* low, FaultSinkExt* ext,
+                                   uint32_t& fault_seq, int slot_id) noexcept {
+    uint32_t* const arr = fault_slot_arr(low, ext);
+    if (arr == nullptr || slot_id < 0 || slot_id >= fault_slot_cap(ext)) return;
+    ++fault_seq;
+    __atomic_store_n(arr + slot_id, fault_seq, __ATOMIC_RELEASE);
+}
 
 // Several nodes without the GPU ring still exchange the experts of a long prompt, over the host. The word for a
 // refused row is then FaultSink::ring_word, and every check at the end of a pass or a slice looks at it, after

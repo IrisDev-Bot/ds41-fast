@@ -2580,7 +2580,7 @@ struct EngramRuntimeProvider {
 struct ForwardConfig {
     int decode_max_m = kMaxVerifyRows;
     bool csa2_shared_bigm = csa2_shared_bigm_enabled();
-    int  max_slots       = kMaxSlots;
+    int  max_slots       = kMaxActiveRequests;
     int  kv_pool_tokens  = 131072; // Aggregate tokens across slots, 890 B/token per rank plus slot state
     int  max_batch_tokens = 4096;  // supports prefill M = 1..4096 and decode M = 1..64
     int  max_model_len   = kMaxCtx;
@@ -3878,15 +3878,39 @@ public:
     bool agree_cold_shield(ds41::cold_shield::Rows& shield);
     // Numerical quarantine: this rank saw NaN/Inf in a KV latent it stored for the slot. Rank-local,
     // valid after a stream sync, holds until the slot is reset.
+    int fault_slot_cap() const noexcept {
+        return router_guard::fault_slot_cap(h_fault_sink_ext_);
+    }
+    uint32_t* fault_slot_arr() const noexcept {
+        return router_guard::fault_slot_arr(h_fault_sink_, h_fault_sink_ext_);
+    }
+    uint32_t* fault_slot_pos_arr() const noexcept {
+        return router_guard::fault_slot_pos_arr(h_fault_sink_, h_fault_sink_ext_);
+    }
+    uint32_t* fault_slot_cleared_arr() const noexcept {
+        return router_guard::fault_slot_cleared_arr(h_fault_sink_, h_fault_sink_ext_);
+    }
+    uint32_t* slot_cleared_seq_ptr() noexcept {
+        return h_fault_sink_ext_ ? slot_cleared_seq_ext_.data() : slot_cleared_seq_;
+    }
+    const uint32_t* slot_cleared_seq_ptr() const noexcept {
+        return h_fault_sink_ext_ ? slot_cleared_seq_ext_.data() : slot_cleared_seq_;
+    }
+    uint32_t* slot_logged_seq_ptr() noexcept {
+        return h_fault_sink_ext_ ? slot_logged_seq_ext_.data() : slot_logged_seq_;
+    }
+    uint32_t slot_cleared_seq_at(int slot_id) const noexcept {
+        if (slot_id < 0 || slot_id >= fault_slot_cap()) return 0u;
+        return __atomic_load_n(slot_cleared_seq_ptr() + slot_id, __ATOMIC_ACQUIRE);
+    }
+    void record_host_slot_fault(int slot_id) noexcept {
+        router_guard::record_host_slot_fault(h_fault_sink_, h_fault_sink_ext_, fault_seq_, slot_id);
+    }
     bool slot_state_faulted(int slot_id) const noexcept {
-        return h_fault_sink_ != nullptr && slot_id >= 0 && slot_id < kMaxSlots &&
-               __atomic_load_n(h_fault_sink_->slot_fault + slot_id, __ATOMIC_ACQUIRE) >
-                   __atomic_load_n(slot_cleared_seq_ + slot_id, __ATOMIC_ACQUIRE);
+        return router_guard::slot_faulted(h_fault_sink_, h_fault_sink_ext_, slot_cleared_seq_ptr(), slot_id);
     }
     bool slot_state_faulted_at(int slot_id, int32_t pos) const noexcept {
-        if (!slot_state_faulted(slot_id)) return false;
-        const uint32_t fpos = __atomic_load_n(h_fault_sink_->slot_fault_pos + slot_id, __ATOMIC_ACQUIRE);
-        return pos < 0 || fpos <= static_cast<uint32_t>(pos);
+        return router_guard::slot_faulted_at(h_fault_sink_, h_fault_sink_ext_, slot_cleared_seq_ptr(), slot_id, pos);
     }
     bool last_row_faulted(int row) const noexcept {
         return h_row_fault_ != nullptr && row >= 0 && row < cfg_.max_batch_tokens &&
@@ -3895,9 +3919,9 @@ public:
     // Clear a speculative KV fault only if its earliest bad position was rolled back (>= new_len);
     // sticky faults at committed positions (< new_len) are preserved.
     void clear_rolled_back_slot_fault(int slot_id, int32_t new_len) noexcept {
-        if (h_fault_sink_ == nullptr || slot_id < 0 || slot_id >= kMaxSlots || new_len < 0) return;
-        if (!slot_state_faulted(slot_id)) return;
-        const uint32_t fpos = __atomic_load_n(h_fault_sink_->slot_fault_pos + slot_id, __ATOMIC_ACQUIRE);
+        if (new_len < 0 || !slot_state_faulted(slot_id)) return;
+        const uint32_t* const pos_arr = fault_slot_pos_arr();
+        const uint32_t fpos = __atomic_load_n(pos_arr + slot_id, __ATOMIC_ACQUIRE);
         if (fpos >= static_cast<uint32_t>(new_len)) {
             clear_slot_state_fault(slot_id);
         }
@@ -5203,10 +5227,13 @@ private:
     DistributedArgmaxCandidate* d_lm_arg_gather_ = nullptr; // [4 * kDecodeGraphMaxM] ring-gathered argmax
     DistributedArgmaxCandidate* h_lm_arg_out_    = nullptr; // pinned [max_M] zero-alloc D2H argmax
     uint32_t*      h_row_fault_     = nullptr; // pinned [max_M] rt_row_fault_kernel output (block/token verify only)
-    router_guard::FaultSink* h_fault_sink_ = nullptr; // pinned; reports written by the GPU
-    uint32_t       fault_seq_ = 1u;                   // number of the current forward
-    uint32_t       slot_cleared_seq_[kMaxSlots] = {}; // forward at the slot's last reset
-    uint32_t       slot_logged_seq_[kMaxSlots] = {};
+    router_guard::FaultSink*    h_fault_sink_     = nullptr; // pinned 784 B; frozen for <= 64 slots
+    router_guard::FaultSinkExt* h_fault_sink_ext_ = nullptr; // pinned 1536 B; allocated ONLY when max_slots > 64
+    uint32_t       fault_seq_ = 1u;                          // number of the current forward
+    uint32_t       slot_cleared_seq_[kMaxActiveRequests] = {}; // forward at the slot's last reset (<= 64)
+    uint32_t       slot_logged_seq_[kMaxActiveRequests]  = {};
+    std::vector<uint32_t> slot_cleared_seq_ext_;             // empty when cfg_.max_slots <= 64
+    std::vector<uint32_t> slot_logged_seq_ext_;              // empty when cfg_.max_slots <= 64
     int32_t*       h_fwd_slot_ids_  = nullptr; // pinned [max_M] zero-sync metadata H2D
     int32_t*       h_fwd_token_ids_ = nullptr; // pinned [max_M]
     int32_t*       h_fwd_positions_ = nullptr; // pinned [max_M]

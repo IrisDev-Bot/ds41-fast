@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// The engine never runs more requests at once, however many slots it has (`ds41::kMaxSlots`).
+/// The engine never runs more requests at once, however many slots it has (`ds41::kMaxActiveRequests`).
 const MAX_RUNNING: u32 = 64;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

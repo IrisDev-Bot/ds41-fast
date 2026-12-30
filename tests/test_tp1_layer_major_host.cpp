@@ -206,7 +206,7 @@ struct LayerWeights {
     DenseTensorView hc_attn_fn{pack::DTYPE_F32}, attn_norm{pack::DTYPE_BF16}, hc_ffn_fn{pack::DTYPE_F32}, ffn_norm{pack::DTYPE_BF16};
     bool shared_replicated = true;
 };
-struct FaultSink { uint32_t current_fault_seq = 0; uint32_t slot_fault[kMaxSlots] = {}; };
+struct FaultSink { uint32_t current_fault_seq = 0; uint32_t slot_fault[kMaxActiveRequests] = {}; };
 
 // Kernels that 28c launches itself.
 inline uint32_t bits(__nv_bfloat16 v) { return v.bits; }
@@ -880,6 +880,12 @@ public:
     FaultSink       sink_;
     FaultSink*      h_fault_sink_ = &sink_;
     uint32_t        fault_seq_ = 0;
+    void record_host_slot_fault(int slot_id) noexcept {
+        if (h_fault_sink_ != nullptr && slot_id >= 0 && slot_id < kMaxActiveRequests) {
+            ++fault_seq_;
+            __atomic_store_n(h_fault_sink_->slot_fault + slot_id, fault_seq_, __ATOMIC_RELEASE);
+        }
+    }
     tp2::PrefillRoutingHistogram tp2_prefill_hist_{};
     tp2::Tp2ExpertCacheDir       tp2_cache_dir_{};
     tp2::Tp2PoolBacking          tp2_pool_backing_{};

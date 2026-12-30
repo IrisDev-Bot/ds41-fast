@@ -770,6 +770,8 @@ bool Ds41Tp4Runtime::init(
             (weights_->rank() == 0 &&
              !alloc_fwd_pinned(&h_row_logits_, size_t{MaskedDrawInput::kRows} * kVocabSize * sizeof(float), "h_row_logits")) ||
             !alloc_fwd_pinned(&h_fault_sink_, sizeof(ds41::router_guard::FaultSink), "h_fault_sink") ||
+            (cfg_.max_slots > kMaxActiveRequests &&
+             !alloc_fwd_pinned(&h_fault_sink_ext_, sizeof(ds41::router_guard::FaultSinkExt), "h_fault_sink_ext")) ||
             !alloc_fwd_pinned(&h_tetris_eids_, tap_bytes, "h_tetris_eids") ||
             !alloc_fwd_pinned(&h_dec_meta_slab_, sizeof(ds41::p17g::DecodeMetaSlab), "h_dec_meta_slab") ||
             !alloc_z(&d_dec_meta_slab_, sizeof(ds41::p17g::DecodeMetaSlab), "d_dec_meta_slab")) {
@@ -779,7 +781,16 @@ bool Ds41Tp4Runtime::init(
         std::memset(h_row_fault_, 0, static_cast<size_t>(max_M) * sizeof(uint32_t)); // a masked draw may precede the first verifier
         std::memset(h_dec_meta_slab_, 0, sizeof(ds41::p17g::DecodeMetaSlab));
         std::memset(static_cast<void*>(h_fault_sink_), 0, sizeof(*h_fault_sink_));
-        for (int i = 0; i < kMaxSlots; ++i) h_fault_sink_->slot_fault_pos[i] = UINT32_MAX;
+        for (int i = 0; i < kMaxActiveRequests; ++i) h_fault_sink_->slot_fault_pos[i] = UINT32_MAX;
+        if (h_fault_sink_ext_) {
+            std::memset(static_cast<void*>(h_fault_sink_ext_), 0, sizeof(*h_fault_sink_ext_));
+            for (int i = 0; i < kMaxSlots; ++i) h_fault_sink_ext_->slot_fault_pos[i] = UINT32_MAX;
+            slot_cleared_seq_ext_.assign(static_cast<size_t>(kMaxSlots), 0u);
+            slot_logged_seq_ext_.assign(static_cast<size_t>(kMaxSlots), 0u);
+        } else {
+            slot_cleared_seq_ext_.clear();
+            slot_logged_seq_ext_.clear();
+        }
         fault_seq_ = 1u;
         std::memset(slot_cleared_seq_, 0, sizeof(slot_cleared_seq_));
         std::memset(slot_logged_seq_, 0, sizeof(slot_logged_seq_));
@@ -4953,6 +4964,9 @@ void Ds41Tp4Runtime::destroy() {
             }
         }
         freeh(h_fault_sink_);
+        freeh(h_fault_sink_ext_);
+        slot_cleared_seq_ext_.clear();
+        slot_logged_seq_ext_.clear();
         freeh(h_tetris_eids_);
         freeh(h_dec_meta_slab_);
         tetris_last_m_ = 0;

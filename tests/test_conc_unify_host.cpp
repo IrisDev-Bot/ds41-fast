@@ -707,20 +707,20 @@ void test_copy_only_plan() {
     // DS41_C64_K0_MIN_SLOTS decides whether copy-only steps exist at all. Unset (0): never, neural and
     // copy drafts run at every concurrency. Explicit 48: from 48 streams, whatever DS41_CONC_UNIFY says.
     for (const bool unify : {true, false}) {
-        for (int slots = 1; slots <= ds41::kMaxSlots; ++slots) {
+        for (int slots = 1; slots <= ds41::kMaxActiveRequests; ++slots) {
             REQUIRE(!RowBudget::target_only(slots, resolve_c64_k0_min_slots(unify, nullptr)));
             REQUIRE(!RowBudget::target_only(slots, resolve_c64_k0_min_slots(unify, "0")));
             REQUIRE(RowBudget::target_only(slots, resolve_c64_k0_min_slots(unify, "48")) == (slots >= 48));
         }
     }
 
-    int k[ds41::kMaxSlots];
+    int k[ds41::kMaxActiveRequests];
     std::mt19937 rng(64u);
     int full = 0;
     for (int it = 0; it < 20000; ++it) {
         const int slots = 48 + static_cast<int>(rng() % 17u);
         REQUIRE(RowBudget::target_only(slots, 48));
-        CopyOnlySlot in[ds41::kMaxSlots]{};
+        CopyOnlySlot in[ds41::kMaxActiveRequests]{};
         const uint32_t density = rng() % 100u;
         int want = 0;
         for (int i = 0; i < slots; ++i) {
@@ -749,7 +749,7 @@ void test_copy_only_plan() {
     }
     REQUIRE(full > 1000);
 
-    CopyOnlySlot one[ds41::kMaxSlots]{};
+    CopyOnlySlot one[ds41::kMaxActiveRequests]{};
     one[5] = {15, 8};
     REQUIRE(plan_copy_only_drafts(one, 48, 96, k) == 0); // one token short of a match
     one[5] = {16, 8};
@@ -793,9 +793,9 @@ void test_copy_only_same_tokens() {
                 if (live.empty()) break;
                 ++steps[copy_only];
                 const int n = static_cast<int>(live.size());
-                int k[ds41::kMaxSlots]{};
+                int k[ds41::kMaxActiveRequests]{};
                 if (copy_only && ds41::GlobalScoredPrefixBudget::target_only(n, 48)) {
-                    CopyOnlySlot cand[ds41::kMaxSlots]{};
+                    CopyOnlySlot cand[ds41::kMaxActiveRequests]{};
                     for (int a = 0; a < n; ++a) {
                         const int room = std::min(8, kGen - static_cast<int>(out[size_t(live[size_t(a)])].size()) - 1);
                         const auto hit = pld[size_t(live[size_t(a)])]->propose(room);

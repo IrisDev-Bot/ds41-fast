@@ -482,7 +482,7 @@ Prompts are byte-identical, control tokens included, to the official DeepSeek-V4
 
 ## When all slots are busy
 
-The server runs up to `DS41_MAX_SLOTS` requests at once. One more gets HTTP 503 (`engine busy or admission rejected`), or 529 on `/v1/messages`, and the client has to try again. With a waiting list it waits for a free slot instead:
+The server runs up to `DS41_MAX_SLOTS` (at most 64) requests at once; slots above 64 hold parked conversations for prefix reuse. One more running request gets HTTP 503 (`engine busy or admission rejected`), or 529 on `/v1/messages`, and the client has to try again. With a waiting list it waits for a free slot instead:
 
 ```bash
 DS41_ENV=(... DS41_WAITLIST=64)   # in cluster.conf; only the first Spark uses it

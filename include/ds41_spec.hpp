@@ -3409,7 +3409,7 @@ public:
     template <typename MayGo>
     int32_t select_lru_evict_slot_if(MayGo&& may_go) const {
         if (!branches_) return select_lru_evict_slot_lineage(may_go);
-        EvictNode fixed[128]; // no heap allocation with up to 128 parked slots; an engine has at most 64
+        EvictNode fixed[128]; // no heap allocation with up to 128 parked slots (kMaxSlots)
         std::vector<EvictNode> more;
         const size_t n_parked = parked_.size();
         if (n_parked > 128u) more.resize(n_parked);

@@ -314,6 +314,13 @@ class LauncherTests(unittest.TestCase):
                          "DS41_SPEC_VERIFY_MODE=", "DS41_PROFILE_SKEW="):
             self.assertNotIn(promoted, out, promoted)
         self.assertEqual(self.invoke(script=STOP, config=EXAMPLE.read_text()).count("acquire "), 4)
+        # Opt-in DS41_MAX_SLOTS=128 via CLI and env; default remains 64.
+        out_128_cli = self.invoke("--max-slots=128")
+        self.assertEqual(out_128_cli.count("--max-slots 128 "), 4)
+        self.assertEqual(out_128_cli.count("DS41_MAX_SLOTS=128 "), 4)
+        out_128_env = self.invoke(DS41_MAX_SLOTS="128")
+        self.assertEqual(out_128_env.count("--max-slots 128 "), 4)
+        self.assertEqual(out_128_env.count("DS41_MAX_SLOTS=128 "), 4)
 
     def check_metadata_preflight(self, start, world):
         # Run the remote preflight locally. A missing manifest stops valid cases before startup.
@@ -632,7 +639,7 @@ case "$script" in
         for key in ("DS41_GLP_FILE", "DS41_GLP_ALPHA", "DS41_GLP_DUAL_MODEL", "DS41_GLP_MODEL_NAME",
                     "DS41_VISION", "DS41_VISION_PACK"):
             self.invoke(config=f"DS41_ENV=({key}=1)", reject="cannot override")
-        for flag in ("--worker", "--rank=1", "--world-size=1", "--max-slots=0",
+        for flag in ("--worker", "--rank=1", "--world-size=1", "--max-slots=0", "--max-slots=129",
                      "--lib=/tmp/a.so", "--pack=/tmp/r.ds41", "--peers=10.0.0.1:1",
                      "--verbs=roce", "--tokenizer=/tmp/tok.json"):
             self.invoke(config=f"DS41_EXTRA_ARGS=({flag})", reject="cannot override")

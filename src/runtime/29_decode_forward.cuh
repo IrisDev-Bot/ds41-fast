@@ -270,29 +270,42 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
                 d_lm_arg_local_ != nullptr && d_lm_arg_gather_ != nullptr &&
                 comm_.allgather_decode_bytes) {
                 const int blk_m = (M + 31) / 32;
+                const uint32_t* const f_slot = fault_slot_arr();
+                const uint32_t* const f_pos  = fault_slot_pos_arr();
+                const uint32_t* const f_clr  = fault_slot_cleared_arr();
+                const bool wide_fault        = (h_fault_sink_ext_ != nullptr);
                 if (lmhead_pdl) {
-                    const cudaError_t st = ds41::pdl_epilogue::launch_pdl_kernel<true>(
-                        dim3(blk_m), dim3(32), 0, stream_,
-                        rt_lm_head_pack_arg_cands_kernel<true>,
-                        d_arg_scores_, d_arg_ids_, d_lm_arg_local_, M,
-                        static_cast<const uint32_t*>(nullptr), 0u,
-                        static_cast<const uint32_t*>(h_fault_sink_ ? h_fault_sink_->slot_fault : nullptr),
-                        static_cast<const uint32_t*>(h_fault_sink_ ? h_fault_sink_->slot_fault_pos : nullptr),
-                        static_cast<const uint32_t*>(h_fault_sink_ ? h_fault_sink_->slot_cleared : nullptr),
-                        static_cast<const int32_t*>(d_slot_ids_),
-                        static_cast<const int32_t*>(d_positions_));
+                    const cudaError_t st = wide_fault
+                        ? ds41::pdl_epilogue::launch_pdl_kernel<true>(
+                              dim3(blk_m), dim3(32), 0, stream_,
+                              rt_lm_head_pack_arg_cands_kernel<true, kMaxSlots>,
+                              d_arg_scores_, d_arg_ids_, d_lm_arg_local_, M,
+                              static_cast<const uint32_t*>(nullptr), 0u,
+                              f_slot, f_pos, f_clr,
+                              static_cast<const int32_t*>(d_slot_ids_),
+                              static_cast<const int32_t*>(d_positions_))
+                        : ds41::pdl_epilogue::launch_pdl_kernel<true>(
+                              dim3(blk_m), dim3(32), 0, stream_,
+                              rt_lm_head_pack_arg_cands_kernel<true>,
+                              d_arg_scores_, d_arg_ids_, d_lm_arg_local_, M,
+                              static_cast<const uint32_t*>(nullptr), 0u,
+                              f_slot, f_pos, f_clr,
+                              static_cast<const int32_t*>(d_slot_ids_),
+                              static_cast<const int32_t*>(d_positions_));
                     if (!check_cuda(st, "rt_lm_head_pack_arg_cands_kernel (PDL)", err_out)) {
                         (void)rejoin_aux_stream("run_decode_graph_segment pack_cands error aux join");
                         return false;
                     }
                 } else {
-                    rt_lm_head_pack_arg_cands_kernel<false><<<blk_m, 32, 0, stream_>>>(
-                        d_arg_scores_, d_arg_ids_, d_lm_arg_local_, M,
-                        nullptr, 0u,
-                        h_fault_sink_ ? h_fault_sink_->slot_fault : nullptr,
-                        h_fault_sink_ ? h_fault_sink_->slot_fault_pos : nullptr,
-                        h_fault_sink_ ? h_fault_sink_->slot_cleared : nullptr,
-                        d_slot_ids_, d_positions_);
+                    if (wide_fault) {
+                        rt_lm_head_pack_arg_cands_kernel<false, kMaxSlots><<<blk_m, 32, 0, stream_>>>(
+                            d_arg_scores_, d_arg_ids_, d_lm_arg_local_, M,
+                            nullptr, 0u, f_slot, f_pos, f_clr, d_slot_ids_, d_positions_);
+                    } else {
+                        rt_lm_head_pack_arg_cands_kernel<false><<<blk_m, 32, 0, stream_>>>(
+                            d_arg_scores_, d_arg_ids_, d_lm_arg_local_, M,
+                            nullptr, 0u, f_slot, f_pos, f_clr, d_slot_ids_, d_positions_);
+                    }
                     if (!check_cuda(cudaPeekAtLastError(), "rt_lm_head_pack_arg_cands_kernel", err_out)) {
                         (void)rejoin_aux_stream("run_decode_graph_segment pack_cands error aux join");
                         return false;
@@ -311,13 +324,18 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
                 });
             } else if (did_local_argmax && d_lm_arg_local_ != nullptr && M <= kDecodeGraphMaxM) {
                 const int blk_m = (M + 31) / 32;
-                rt_lm_head_pack_arg_cands_kernel<<<blk_m, 32, 0, stream_>>>(
-                    d_arg_scores_, d_arg_ids_, d_lm_arg_local_, M,
-                    nullptr, 0u,
-                    h_fault_sink_ ? h_fault_sink_->slot_fault : nullptr,
-                    h_fault_sink_ ? h_fault_sink_->slot_fault_pos : nullptr,
-                    h_fault_sink_ ? h_fault_sink_->slot_cleared : nullptr,
-                    d_slot_ids_, d_positions_);
+                const uint32_t* const f_slot = fault_slot_arr();
+                const uint32_t* const f_pos  = fault_slot_pos_arr();
+                const uint32_t* const f_clr  = fault_slot_cleared_arr();
+                if (h_fault_sink_ext_ != nullptr) {
+                    rt_lm_head_pack_arg_cands_kernel<false, kMaxSlots><<<blk_m, 32, 0, stream_>>>(
+                        d_arg_scores_, d_arg_ids_, d_lm_arg_local_, M,
+                        nullptr, 0u, f_slot, f_pos, f_clr, d_slot_ids_, d_positions_);
+                } else {
+                    rt_lm_head_pack_arg_cands_kernel<<<blk_m, 32, 0, stream_>>>(
+                        d_arg_scores_, d_arg_ids_, d_lm_arg_local_, M,
+                        nullptr, 0u, f_slot, f_pos, f_clr, d_slot_ids_, d_positions_);
+                }
             }
         }
         stamp_decode(p36a::Head + 1);
@@ -444,10 +462,13 @@ void Ds41Tp4Runtime::log_new_faults() noexcept {
     if (h_fault_sink_ == nullptr) return;
     auto& s = *h_fault_sink_;
     const int rank = weights_ != nullptr ? weights_->rank() : -1;
-    for (int i = 0; i < kMaxSlots; ++i) {
-        const uint32_t seq = __atomic_load_n(s.slot_fault + i, __ATOMIC_ACQUIRE);
-        if (seq == slot_logged_seq_[i]) continue;
-        slot_logged_seq_[i] = seq;
+    const uint32_t* const f_arr = fault_slot_arr();
+    uint32_t* const logged_arr  = slot_logged_seq_ptr();
+    const int cap               = fault_slot_cap();
+    for (int i = 0; i < cap; ++i) {
+        const uint32_t seq = __atomic_load_n(f_arr + i, __ATOMIC_ACQUIRE);
+        if (seq == logged_arr[i]) continue;
+        logged_arr[i] = seq;
         std::fprintf(stderr, "[ds41_tp4] numerical fault rank=%d slot=%d check=kv-latent forward=%u: NaN/Inf in a stored KV latent\n",
                      rank, i, seq);
     }
@@ -479,14 +500,10 @@ void Ds41Tp4Runtime::poison_checked_buffers(bool latents_only) noexcept {
 #endif
 
 void Ds41Tp4Runtime::clear_slot_state_fault(int slot_id) noexcept {
-    if (slot_id < 0 || slot_id >= kMaxSlots) return;
+    if (slot_id < 0 || slot_id >= fault_slot_cap()) return;
     tp2_run_key_.slot_changes_owner(slot_id);
     log_new_faults();
-    __atomic_store_n(slot_cleared_seq_ + slot_id, fault_seq_, __ATOMIC_RELEASE);
-    if (h_fault_sink_ != nullptr) {
-        __atomic_store_n(h_fault_sink_->slot_cleared + slot_id, fault_seq_, __ATOMIC_RELEASE);
-        __atomic_store_n(h_fault_sink_->slot_fault_pos + slot_id, UINT32_MAX, __ATOMIC_RELEASE);
-    }
+    router_guard::clear_slot_fault(h_fault_sink_, h_fault_sink_ext_, slot_cleared_seq_ptr(), slot_id, fault_seq_);
 }
 
 bool Ds41Tp4Runtime::forward_tokens(
@@ -4267,8 +4284,8 @@ bool Ds41Tp4Runtime::forward_tokens(
             // fault in here. The other paths fold it in on the host after the sync below.
             rt_lm_head_pack_arg_cands_kernel<<<(M_head + 31) / 32, 32, 0, stream_>>>(
                 d_arg_scores_, d_arg_ids_, d_lm_arg_local_, M_head,
-                ring_prompt ? h_fault_sink_->slot_fault + slot_ids[M - 1] : nullptr,
-                ring_prompt ? slot_cleared_seq_[slot_ids[M - 1]] : 0u);
+                ring_prompt ? fault_slot_arr() + slot_ids[M - 1] : nullptr,
+                ring_prompt ? slot_cleared_seq_at(slot_ids[M - 1]) : 0u);
             if (!check_cuda(cudaPeekAtLastError(), "rt_lm_head_pack_arg_cands_kernel (eager)", err_out)) {
                 return false;
             }
@@ -4435,12 +4452,9 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
             }
         }
         const int sl = (slot_ids != nullptr && M_pair > 0) ? slot_ids[0] : -1;
-        if (h_fault_sink_ != nullptr && sl >= 0 && sl < kMaxSlots) {
-            // P1-4: Advance fault_seq_ and write exact fault_seq_ so clear_slot_state_fault(sl)
-            // cleanly clears quarantine without leaving stale fault_seq_ + 1 behind!
-            ++fault_seq_;
-            __atomic_store_n(h_fault_sink_->slot_fault + sl, fault_seq_, __ATOMIC_RELEASE);
-        }
+        // P1-4: Advance fault_seq_ and write exact fault_seq_ so clear_slot_state_fault(sl)
+        // cleanly clears quarantine without leaving stale fault_seq_ + 1 behind!
+        record_host_slot_fault(sl);
         if (sl >= 0 && sl < cfg_.max_slots) {
             (void)kv_pool_.reset_slot(sl);
         }

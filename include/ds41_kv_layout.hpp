@@ -231,7 +231,7 @@ constexpr KvPoolLayout kv_pool_layout(size_t slots, size_t tokens, size_t layers
 }
 
 // Check effective (default-resolved) config before int conversion and CUDA
-// allocation. At most 2^31 physical entries, 64 slots, 40 layers and 1M
+// allocation. At most 2^31 physical entries, 128 slots, 40 layers and 1M
 // context keep even the sum of all BF16 shadow allocations below 2^43 bytes.
 [[nodiscard]] constexpr bool kv_pool_layout_checked(
     uint64_t slots, uint64_t tokens, uint64_t layers, uint64_t max_len,

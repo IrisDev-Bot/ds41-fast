@@ -3223,7 +3223,7 @@ public:
     ) {
         if (!is_active() || rank_ != 0) return true;
         if (!slot_ids || !positions || !sps || count <= 0 ||
-            !ds41::sync_opt::validate_batch_prefix_sample_count(static_cast<uint32_t>(count), ds41::kMaxSlots)) {
+            !ds41::sync_opt::validate_batch_prefix_sample_count(static_cast<uint32_t>(count), ds41::kMaxActiveRequests)) {
             return false;
         }
         if (pending_trunc_.has_pending() && !flush_pending_truncate()) return false;
@@ -4059,7 +4059,7 @@ public:
         if (hdr.op == CMD_SAMPLE_FROM_HIDDEN_BATCH) {
             const uint32_t B = hdr.count;
             if (hdr.flags != 0u || hdr.prompt_total_len != 0u ||
-                !ds41::sync_opt::validate_batch_prefix_sample_count(B, ds41::kMaxSlots)) {
+                !ds41::sync_opt::validate_batch_prefix_sample_count(B, ds41::kMaxActiveRequests)) {
                 poisoned_ = true;
                 return WorkerPollStatus::Error;
             }
@@ -4085,7 +4085,7 @@ public:
         if (hdr.op == CMD_DRAFT_DSPARK) {
             const uint32_t B = hdr.count;
             const uint32_t K = hdr.flags & kDraftDepthMask;
-            if (B == 0 || B > static_cast<uint32_t>(ds41::kMaxSlots) ||
+            if (B == 0 || B > static_cast<uint32_t>(ds41::kMaxActiveRequests) ||
                 K == 0 || K > static_cast<uint32_t>(ds41::runtime::kMaxSpecK)) {
                 poisoned_ = true;
                 return WorkerPollStatus::Error;
@@ -4182,7 +4182,7 @@ public:
                 bool has_tf = false;
                 WireForkCmd tf_cmd{};
                 if (!ds41::ctrl::CoalescedTruncateState<WireTruncateItem, WireForkCmd>::read_inline_trailer(
-                        reader, out_trunc_items, has_tf, tf_cmd, static_cast<uint32_t>(ds41::kMaxSlots)) ||
+                        reader, out_trunc_items, has_tf, tf_cmd, static_cast<uint32_t>(ds41::kMaxActiveRequests)) ||
                     !valid_ctrl_trunc_items(out_trunc_items) ||
                     (has_tf && !valid_ctrl_fork_cmd(tf_cmd))) {
                     poisoned_ = true;
@@ -4208,7 +4208,7 @@ public:
         }
         if (hdr.op == CMD_SNAPSHOT_SPEC) {
             const uint32_t B = hdr.count;
-            if (B == 0 || B > static_cast<uint32_t>(ds41::kMaxSlots)) {
+            if (B == 0 || B > static_cast<uint32_t>(ds41::kMaxActiveRequests)) {
                 poisoned_ = true;
                 return WorkerPollStatus::Error;
             }
@@ -4225,7 +4225,7 @@ public:
         if (hdr.op == CMD_TRUNCATE_SLOT) {
             const uint32_t C = hdr.count;
             const bool has_inline_fork = (hdr.flags & 1u) != 0u;
-            if ((C == 0u && !has_inline_fork) || C > static_cast<uint32_t>(ds41::kMaxSlots)) {
+            if ((C == 0u && !has_inline_fork) || C > static_cast<uint32_t>(ds41::kMaxActiveRequests)) {
                 poisoned_ = true;
                 return WorkerPollStatus::Error;
             }
@@ -4308,7 +4308,7 @@ public:
             if ((hdr.flags & kFwdFlagInlineSnapshotSpec) != 0u) {
                 uint32_t B_snap = 0u;
                 if (!reader.read_exact(&B_snap, sizeof(uint32_t)) ||
-                    B_snap == 0u || B_snap > static_cast<uint32_t>(ds41::kMaxSlots)) {
+                    B_snap == 0u || B_snap > static_cast<uint32_t>(ds41::kMaxActiveRequests)) {
                     poisoned_ = true;
                     return WorkerPollStatus::Error;
                 }
@@ -4358,7 +4358,7 @@ public:
                 bool has_tf = false;
                 WireForkCmd tf_cmd{};
                 if (!ds41::ctrl::CoalescedTruncateState<WireTruncateItem, WireForkCmd>::read_inline_trailer(
-                        reader, out_trunc_items, has_tf, tf_cmd, static_cast<uint32_t>(ds41::kMaxSlots)) ||
+                        reader, out_trunc_items, has_tf, tf_cmd, static_cast<uint32_t>(ds41::kMaxActiveRequests)) ||
                     !valid_ctrl_trunc_items(out_trunc_items) ||
                     (has_tf && !valid_ctrl_fork_cmd(tf_cmd))) {
                     poisoned_ = true;
@@ -4421,7 +4421,7 @@ public:
         }
         if (hdr.op == CMD_BLOCK_VERIFY) {
             const uint32_t N = hdr.count;
-            if (N == 0 || N > static_cast<uint32_t>(ds41::kMaxSlots) || !out_bv_reqs) {
+            if (N == 0 || N > static_cast<uint32_t>(ds41::kMaxActiveRequests) || !out_bv_reqs) {
                 poisoned_ = true;
                 return WorkerPollStatus::Error;
             }
@@ -4458,7 +4458,7 @@ public:
         }
         if (hdr.op == CMD_EVAL_DSPARK_PROBS) {
             const uint32_t N = hdr.count;
-            if (N == 0 || N > static_cast<uint32_t>(ds41::kMaxSlots)) {
+            if (N == 0 || N > static_cast<uint32_t>(ds41::kMaxActiveRequests)) {
                 poisoned_ = true;
                 return WorkerPollStatus::Error;
             }

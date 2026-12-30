@@ -333,6 +333,7 @@ __global__ void rt_csa2_record_spec_even_kernel(
 // Validate even-token 2:1 carry inputs (ckv + cscore) at their original even position before
 // saving into carry/spec_even buffers, so a speculative rollback that drops odd position p+1
 // while retaining even position p cannot clear a fault originating in p's saved carry!
+template <int kFaultCap = kMaxActiveRequests>
 __global__ void rt_csa2_check_even_carry_kernel(
     const float* __restrict__ ckv,          // [M, kHeadDim]
     const float* __restrict__ cscore,       // [M, wgate_rows]
@@ -364,7 +365,7 @@ __global__ void rt_csa2_check_even_carry_kernel(
     }
     if (__syncthreads_or(bad ? 1 : 0) != 0 && tid == 0) {
         const int slot = (slot_ids != nullptr) ? slot_ids[m] : fixed_slot;
-        if (slot >= 0 && slot < kMaxSlots) {
+        if (slot >= 0 && slot < kFaultCap) {
             if (slot_fault_pos != nullptr) {
                 const uint32_t fpos = (pos >= 0) ? static_cast<uint32_t>(pos) : 0u;
                 atomicMin_system(slot_fault_pos + slot, fpos);

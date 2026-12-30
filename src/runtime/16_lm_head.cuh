@@ -125,7 +125,7 @@ __global__ void rt_lm_head_local_argmax_kernel(
 
 // Target 2: Pack local argmax (score, id) into 16B DistributedArgmaxCandidate
 // and reduce 4-rank Direct-MR Ring AllGather right inside Segment-C CUDA Graph (0-ULP exact!).
-template <bool USE_PDL = false>
+template <bool USE_PDL = false, int kFaultCap = kMaxActiveRequests>
 __global__ void rt_lm_head_pack_arg_cands_kernel(
     const double* __restrict__ scores,
     const int32_t* __restrict__ ids,
@@ -133,9 +133,9 @@ __global__ void rt_lm_head_pack_arg_cands_kernel(
     int M,
     const uint32_t* __restrict__ slot_fault = nullptr,         // prompt path: state-fault word of the slot
     uint32_t slot_cleared = 0u,                                // which counts if it is newer than this
-    const uint32_t* __restrict__ slot_fault_arr = nullptr,     // prestaged/graph path: [kMaxSlots] fault seqs
-    const uint32_t* __restrict__ slot_fault_pos_arr = nullptr, // prestaged/graph path: [kMaxSlots] min fault pos
-    const uint32_t* __restrict__ slot_cleared_arr = nullptr,   // prestaged/graph path: [kMaxSlots] cleared seqs
+    const uint32_t* __restrict__ slot_fault_arr = nullptr,     // prestaged/graph path: [kFaultCap] fault seqs
+    const uint32_t* __restrict__ slot_fault_pos_arr = nullptr, // prestaged/graph path: [kFaultCap] min fault pos
+    const uint32_t* __restrict__ slot_cleared_arr = nullptr,   // prestaged/graph path: [kFaultCap] cleared seqs
     const int32_t*  __restrict__ batch_slots = nullptr,        // prestaged/graph path: [M] slot IDs
     const int32_t*  __restrict__ batch_positions = nullptr     // prestaged/graph path: [M] positions
 ) {
@@ -145,7 +145,7 @@ __global__ void rt_lm_head_pack_arg_cands_kernel(
         bool bad = (slot_fault != nullptr && *slot_fault > slot_cleared);
         if (!bad && slot_fault_arr != nullptr && slot_cleared_arr != nullptr && batch_slots != nullptr) {
             const int s = batch_slots[m];
-            if (s >= 0 && s < kMaxSlots && slot_fault_arr[s] > slot_cleared_arr[s]) {
+            if (s >= 0 && s < kFaultCap && slot_fault_arr[s] > slot_cleared_arr[s]) {
                 const int32_t p = (batch_positions != nullptr) ? batch_positions[m] : -1;
                 bad = (slot_fault_pos_arr == nullptr) || (p < 0) ||
                       (slot_fault_pos_arr[s] <= static_cast<uint32_t>(p));

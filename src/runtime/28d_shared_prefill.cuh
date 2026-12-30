@@ -469,10 +469,7 @@ bool Ds41Tp4Runtime::forward_tokens_shared(const std::vector<SharedPrefillPart>&
             if (s != nullptr && cudaStreamSynchronize(s) != cudaSuccess) mark_teardown_quarantined();
         }
         for (const auto& p : in) {
-            if (h_fault_sink_ != nullptr && p.slot_ids[0] < kMaxSlots) {
-                ++fault_seq_;
-                __atomic_store_n(h_fault_sink_->slot_fault + p.slot_ids[0], fault_seq_, __ATOMIC_RELEASE);
-            }
+            record_host_slot_fault(p.slot_ids[0]);
             (void)kv_pool_.reset_slot(p.slot_ids[0]);
         }
         return false;

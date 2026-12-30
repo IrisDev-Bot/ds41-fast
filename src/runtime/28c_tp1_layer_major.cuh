@@ -493,10 +493,7 @@ bool Ds41Tp4Runtime::forward_tokens_tp1_layer_major(
         for (cudaStream_t s : {s_mhc_, s_early_, s_aux_, s_promo_, s_w2_, comm_stream_, stream_}) {
             if (s != nullptr && cudaStreamSynchronize(s) != cudaSuccess) mark_teardown_quarantined();
         }
-        if (h_fault_sink_ != nullptr && slot_ids[0] < kMaxSlots) {
-            ++fault_seq_;
-            __atomic_store_n(h_fault_sink_->slot_fault + slot_ids[0], fault_seq_, __ATOMIC_RELEASE);
-        }
+        record_host_slot_fault(slot_ids[0]);
         (void)kv_pool_.reset_slot(slot_ids[0]);
         return false;
     };

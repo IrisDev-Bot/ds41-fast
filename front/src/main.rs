@@ -491,8 +491,8 @@ fn parse_cli_with_slots(args: &[String], env_slots: Option<&str>) -> Result<CliC
         cfg.max_slots = value
             .parse::<u32>()
             .ok()
-            .filter(|n| (1..=64).contains(n))
-            .ok_or_else(|| "--max-slots / DS41_MAX_SLOTS must be an integer in 1..64".to_string())?;
+            .filter(|n| (1..=128).contains(n))
+            .ok_or_else(|| "--max-slots / DS41_MAX_SLOTS must be an integer in 1..128".to_string())?;
     }
     if cfg.rank >= cfg.world_size {
         return Err(format!(
@@ -10458,11 +10458,15 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         let args = ["ds41-serve".to_string()];
         assert_eq!(parse_cli_with_slots(&args, None).unwrap().max_slots, 64);
         assert_eq!(parse_cli_with_slots(&args, Some("8")).unwrap().max_slots, 8);
+        assert_eq!(parse_cli_with_slots(&args, Some("128")).unwrap().max_slots, 128);
         let worker = ["ds41-serve".into(), "--rank=1".into()];
         assert_eq!(parse_cli_with_slots(&worker, Some("12")).unwrap().max_slots, 12);
+        assert_eq!(parse_cli_with_slots(&worker, Some("128")).unwrap().max_slots, 128);
         let explicit = ["ds41-serve".into(), "--max-slots=1".into()];
         assert_eq!(parse_cli_with_slots(&explicit, Some("64")).unwrap().max_slots, 1);
-        for invalid in ["0", "65", "abc", "-1"] {
+        let explicit_128 = ["ds41-serve".into(), "--max-slots=128".into()];
+        assert_eq!(parse_cli_with_slots(&explicit_128, Some("64")).unwrap().max_slots, 128);
+        for invalid in ["0", "129", "abc", "-1"] {
             assert!(parse_cli_with_slots(&args, Some(invalid)).is_err());
             let explicit = ["ds41-serve".into(), format!("--max-slots={invalid}")];
             assert!(parse_cli_with_slots(&explicit, Some("16")).is_err());

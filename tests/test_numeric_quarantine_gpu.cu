@@ -525,8 +525,8 @@ int run(bool bench) {
 #ifdef QUARANTINE_BASELINE
     rt_rmsnorm_bf16_inplace_kernel<<<L, 256>>>(d_lat, d_nw, pack::DTYPE_BF16, L, D, kRmsNormEps);
 #else
-    uint32_t* word = pin<uint32_t>(kMaxSlots);
-    std::memset(word, 0, kMaxSlots * 4);
+    uint32_t* word = pin<uint32_t>(kMaxActiveRequests);
+    std::memset(word, 0, kMaxActiveRequests * 4);
     rt_rmsnorm_bf16_inplace_kernel<<<L, 256>>>(d_lat, d_nw, pack::DTYPE_BF16, L, D, kRmsNormEps, word, nullptr, 5);
 #endif
     const auto lat_clean = get(d_lat, lat.size());
@@ -647,11 +647,11 @@ int run(bool bench) {
     for (const float v : {nan, inf, -inf}) for (const int r : {0, 300, L - 1}) for (int mapped = 0; mapped < 2; ++mapped) {
         auto bad = lat; bad[size_t(r) * D + 17] = __float2bfloat16(v);
         put(d_lat, bad);
-        std::memset(word, 0, kMaxSlots * 4);
+        std::memset(word, 0, kMaxActiveRequests * 4);
         rt_rmsnorm_bf16_inplace_kernel<<<L, 256>>>(d_lat, d_nw, pack::DTYPE_BF16, L, D, kRmsNormEps,
                                                    word, mapped ? d_map : nullptr, 5);
         const auto out = get(d_lat, bad.size());
-        for (int s = 0; s < kMaxSlots; ++s) REQUIRE(word[s] == (s == (mapped ? map[r] : 5) ? 1u : 0u));
+        for (int s = 0; s < kMaxActiveRequests; ++s) REQUIRE(word[s] == (s == (mapped ? map[r] : 5) ? 1u : 0u));
         for (int m = 0; m < L; ++m) if (m != r) REQUIRE(std::memcmp(&out[size_t(m) * D], &lat_clean[size_t(m) * D], D * 2) == 0);
         ++checks;
     }
@@ -668,13 +668,71 @@ int run(bool bench) {
         if (real >= 0) bad[size_t(real) * D + 17] = __float2bfloat16(nan);
         const bool want = real >= 0 && (pos[real] & 1) != 0;
         put(d_lat, bad); put(d_pos, pos);
-        std::memset(word, 0, kMaxSlots * 4);
+        std::memset(word, 0, kMaxActiveRequests * 4);
         rt_rmsnorm_bf16_inplace_kernel<<<L, 256>>>(d_lat, d_nw, pack::DTYPE_BF16, L, D, kRmsNormEps,
                                                    word, mapped ? d_map : nullptr, 5, d_pos);
         const auto out = get(d_lat, bad.size());
-        for (int s = 0; s < kMaxSlots; ++s) REQUIRE(word[s] == (want && s == (mapped ? map[real] : 5) ? 1u : 0u));
+        for (int s = 0; s < kMaxActiveRequests; ++s) REQUIRE(word[s] == (want && s == (mapped ? map[real] : 5) ? 1u : 0u));
         for (int m = 0; m < L; ++m)
             if ((pos[m] & 1) && m != real) REQUIRE(std::memcmp(&out[size_t(m) * D], &lat_clean[size_t(m) * D], D * 2) == 0);
+        ++checks;
+    }
+    // Extended 128-slot fault sink: verify slots {0, 63, 64, 127} isolation with zero low-6-bit aliasing
+    // across rt_rmsnorm_bf16_inplace_kernel<kMaxSlots>, rt_csa2_check_even_carry_kernel<kMaxSlots>, and
+    // rt_lm_head_pack_arg_cands_kernel<false, kMaxSlots>.
+    {
+        auto* ext = pin<router_guard::FaultSinkExt>(1);
+        std::memset(static_cast<void*>(ext), 0, sizeof(*ext));
+        for (int s = 0; s < kMaxSlots; ++s) ext->slot_fault_pos[s] = UINT32_MAX;
+        constexpr int kExtRows = 4;
+        const std::vector<int32_t> ext_slots = {0, 63, 64, 127};
+        const std::vector<int32_t> ext_pos   = {10, 12, 14, 16};
+        auto* d_ext_slots = dev<int32_t>(kExtRows);
+        auto* d_ext_pos   = dev<int32_t>(kExtRows);
+        put(d_ext_slots, ext_slots);
+        put(d_ext_pos, ext_pos);
+
+        // 1) Norm fault on slot 64 (same low 6 bits as slot 0) and slot 127 (same low 6 bits as slot 63).
+        for (const int bad_row : {2, 3}) {
+            std::memset(static_cast<void*>(ext), 0, sizeof(*ext));
+            for (int s = 0; s < kMaxSlots; ++s) ext->slot_fault_pos[s] = UINT32_MAX;
+            std::vector<__nv_bfloat16> ext_lat(lat.begin(), lat.begin() + size_t(kExtRows) * D);
+            ext_lat[size_t(bad_row) * D + 11] = __float2bfloat16(nan);
+            put(d_lat, ext_lat);
+            rt_rmsnorm_bf16_inplace_kernel<kMaxSlots><<<kExtRows, 256>>>(
+                d_lat, d_nw, pack::DTYPE_BF16, kExtRows, D, kRmsNormEps,
+                ext->slot_fault, d_ext_slots, -1, nullptr, 7u, ext->slot_fault_pos, d_ext_pos);
+            CU(cudaDeviceSynchronize());
+            for (int s = 0; s < kMaxSlots; ++s) {
+                REQUIRE(ext->slot_fault[s] == (s == ext_slots[bad_row] ? 7u : 0u));
+                REQUIRE(ext->slot_fault_pos[s] == (s == ext_slots[bad_row] ? uint32_t(ext_pos[bad_row]) : UINT32_MAX));
+            }
+            // Pack candidates: only the faulted high slot gets fault_score(); low alias (0 or 63) stays clean!
+            h.bf16(kExtRows);
+            rt_lm_head_pack_arg_cands_kernel<false, kMaxSlots><<<1, 32>>>(
+                h.score, h.id, d_loc, kExtRows, nullptr, 0u,
+                ext->slot_fault, ext->slot_fault_pos, ext->slot_cleared, d_ext_slots, d_ext_pos);
+            const auto packed = get(d_loc, kExtRows);
+            for (int r = 0; r < kExtRows; ++r) {
+                REQUIRE(numeric_guard::score_faulted(packed[r].score) == (r == bad_row));
+            }
+            ++checks;
+        }
+        // 2) Even-carry check on slot 127 at even position 16.
+        std::memset(static_cast<void*>(ext), 0, sizeof(*ext));
+        for (int s = 0; s < kMaxSlots; ++s) ext->slot_fault_pos[s] = UINT32_MAX;
+        std::vector<float> ckv(size_t(kExtRows) * D, 1.0f);
+        ckv[size_t(3) * D + 5] = nan;
+        auto* d_ckv = dev<float>(ckv.size());
+        put(d_ckv, ckv);
+        rt_csa2_check_even_carry_kernel<kMaxSlots><<<kExtRows, 256>>>(
+            d_ckv, nullptr, d_ext_slots, d_ext_pos, kExtRows, 0,
+            ext->slot_fault, ext->slot_fault_pos, nullptr, 9u);
+        CU(cudaDeviceSynchronize());
+        for (int s = 0; s < kMaxSlots; ++s) {
+            REQUIRE(ext->slot_fault[s] == (s == 127 ? 9u : 0u));
+            REQUIRE(ext->slot_fault_pos[s] == (s == 127 ? 16u : UINT32_MAX));
+        }
         ++checks;
     }
     std::printf("quarantine checks passed: %d\n", checks);

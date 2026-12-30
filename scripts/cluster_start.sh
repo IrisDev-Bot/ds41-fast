@@ -15,7 +15,7 @@
 #   --glp-alpha FLOAT     Optional GLP alpha override in [0.0, 8.0] (requires --glp; 0.0 is 0-ULP no-op).
 #   --glp-dual-model      Serve both stock (deepseek-v4.1-flash-1214) and Weightless GLP models at once (requires --glp).
 #   --glp-model-name NAME Model ID for the Weightless GLP model (implies --glp-dual-model, requires --glp; default: deepseek-v4.1-flash-1214-weightless).
-#   --max-slots N         Maximum concurrent request slots 1..64 (default: 64, TP=1 and 2: 16).
+#   --max-slots N         Maximum resident slots 1..128 (default: 64, TP=1 and 2: 16; max 64 running).
 #   --port PORT           Rank-0 loopback HTTP port strictly bound to 127.0.0.1 (default: 8199).
 #   --vision              Enable native 1214 Vision on all ranks (zero-copy from rank0.ds41; default ON).
 #   --no-vision           Disable native 1214 Vision on all ranks (text-only; saves 211.3 MiB with 3 and 4 nodes).
@@ -44,7 +44,7 @@
 #   DS41_GLP_ALPHA        Optional GLP alpha override in [0.0, 8.0] (requires DS41_GLP_FILE)
 #   DS41_GLP_DUAL_MODEL   Serve both stock and Weightless GLP models simultaneously (0|1; default: 0, requires DS41_GLP_FILE)
 #   DS41_GLP_MODEL_NAME   Model ID for the GLP-steered model (implies DS41_GLP_DUAL_MODEL=1, requires DS41_GLP_FILE)
-#   DS41_MAX_SLOTS        Concurrent request slots 1..64        (default: 64, TP=1 and 2: 16)
+#   DS41_MAX_SLOTS        Concurrent+parked slots 1..128      (default: 64, TP=1 and 2: 16; max 64 running)
 #   DS41_KV_TOKENS        Aggregate KV tokens per rank, 1024..33554432 (default: 20971520, TP=3: 8388608, TP=1 and 2: 4194304)
 #   DS41_MAX_MODEL_LEN    Per-request context, 1024..1048576 and <= KV tokens (default: 1048576)
 #   DS41_PORT             Rank-0 loopback HTTP port on 127.0.0.1 (default: 8199)
@@ -392,8 +392,8 @@ validate_config() {
   for n in DS41_MAX_SLOTS DS41_KV_TOKENS DS41_MAX_MODEL_LEN DS41_MIN_FREE_MIB DS41_HEALTH_TIMEOUT DS41_STOP_TIMEOUT; do
     valid_uint "${!n}" || die "$n must be a non-negative decimal integer (got '${!n}')"
   done
-  (( DS41_MAX_SLOTS >= 1 && DS41_MAX_SLOTS <= 64 )) \
-    || die "DS41_MAX_SLOTS must be 1..64 (got $DS41_MAX_SLOTS)"
+  (( DS41_MAX_SLOTS >= 1 && DS41_MAX_SLOTS <= 128 )) \
+    || die "DS41_MAX_SLOTS must be 1..128 (got $DS41_MAX_SLOTS)"
   (( DS41_KV_TOKENS >= 1024 && DS41_KV_TOKENS <= 33554432 )) \
     || die "DS41_KV_TOKENS must be 1024..33554432"
   (( DS41_MAX_MODEL_LEN >= 1024 && DS41_MAX_MODEL_LEN <= 1048576 )) \

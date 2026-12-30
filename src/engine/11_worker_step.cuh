@@ -175,7 +175,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine, ds41::ph
     bool has_inline_trunc_fork = false;
     WireForkCmd inline_trunc_fork_cmd{};
 
-    int32_t draft_k[ds41::kMaxSlots]{};
+    int32_t draft_k[ds41::kMaxActiveRequests]{};
     int staged_vis_rem_ms = 0;
     const bool staged_vis_active = (engine->worker_staged_vis_seq != 0u);
     // Bound ONLY genuinely incomplete transfers (unconsumed staged CMD_VISION_CHUNK waiting

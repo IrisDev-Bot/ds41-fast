@@ -500,7 +500,9 @@ static ds41_status_t mock_submit(ds41_engine_t* engine, const ds41_req_params_t*
     }
     std::lock_guard<std::mutex> lk(engine->mu);
     if (engine->lost_submit != 0u && params->request_id == engine->lost_submit) return DS41_ERR_INTERNAL;
-    if (engine->reqs.size() >= engine->cfg.max_slots) return DS41_ERR_ADMISSION;
+    const uint32_t max_active = std::min<uint32_t>(
+        engine->cfg.max_slots, static_cast<uint32_t>(ds41::kMaxActiveRequests));
+    if (engine->reqs.size() >= max_active) return DS41_ERR_ADMISSION;
     if (engine->reqs.count(params->request_id)) return DS41_ERR_INVALID_ARG;
 
     const uint64_t req_salt_id = opts ? opts->cache_salt_hash : 0ULL;
@@ -606,7 +608,7 @@ static ds41_status_t mock_submit(ds41_engine_t* engine, const ds41_req_params_t*
             pe.prompt.assign(prompt_tokens, prompt_tokens + prompt_len);
             pe.images = std::move(marks);
             engine->parked.push_back(std::move(pe));
-            if (engine->parked.size() > 64u) engine->parked.pop_front();
+            if (engine->parked.size() > static_cast<size_t>(engine->cfg.max_slots)) engine->parked.pop_front();
         }
     }
     engine->reqs.emplace(params->request_id, std::move(r));

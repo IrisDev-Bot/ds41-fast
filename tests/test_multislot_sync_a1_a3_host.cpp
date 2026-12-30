@@ -173,7 +173,7 @@ struct MockA1Runtime {
     std::array<int32_t, kSwaWindow> pos{};
     std::array<int32_t, kMaxSlots> win_last_pos{};
     std::array<int32_t, kMaxSlots> win_valid_count{};
-    uint64_t inflight_mask = 0ULL;
+    std::array<uint64_t, 2> inflight_mask{};
     bool win_kv_enabled = true;
     std::vector<int> flush_order; // 1=prefill_seed, 2=batch_prefill_seed, 3=batch_win_commit
     MultislotSyncStats stats{};
@@ -197,27 +197,31 @@ struct MockA1Runtime {
             if (s[i] >= 0 && s[i] < kMaxSlots) {
                 win_last_pos[static_cast<size_t>(s[i])] = -1;
                 win_valid_count[static_cast<size_t>(s[i])] = 0;
-                inflight_mask &= ~(1ULL << s[i]);
+                inflight_mask[static_cast<size_t>(s[i] >> 6)] &= ~(1ULL << (s[i] & 63));
             }
         }
     }
 
     void mark_inflight(const int32_t* s, int cnt) {
         for (int i = 0; i < cnt; ++i) {
-            if (s[i] >= 0 && s[i] < kMaxSlots) inflight_mask |= (1ULL << s[i]);
+            if (s[i] >= 0 && s[i] < kMaxSlots) {
+                inflight_mask[static_cast<size_t>(s[i] >> 6)] |= (1ULL << (s[i] & 63));
+            }
         }
     }
 
     void invalidate_inflight() {
-        uint64_t m = inflight_mask;
-        inflight_mask = 0ULL;
         bool any = false;
-        while (m) {
-            const int s = __builtin_ctzll(m);
-            m &= (m - 1ULL);
-            win_last_pos[static_cast<size_t>(s)] = -1;
-            win_valid_count[static_cast<size_t>(s)] = 0;
-            any = true;
+        for (size_t w = 0u; w < inflight_mask.size(); ++w) {
+            uint64_t m = inflight_mask[w];
+            inflight_mask[w] = 0ULL;
+            while (m) {
+                const int s = static_cast<int>(w * 64u) + __builtin_ctzll(m);
+                m &= (m - 1ULL);
+                win_last_pos[static_cast<size_t>(s)] = -1;
+                win_valid_count[static_cast<size_t>(s)] = 0;
+                any = true;
+            }
         }
         if (any) ++stats.a1_inflight_invalidated_on_err;
     }
@@ -244,7 +248,7 @@ struct MockA1Runtime {
 
     void reset_slot(int slot_id) {
         if (slot_id >= 0 && slot_id < kMaxSlots) {
-            inflight_mask &= ~(1ULL << slot_id);
+            inflight_mask[static_cast<size_t>(slot_id >> 6)] &= ~(1ULL << (slot_id & 63));
         }
         if (pending_batch_win_commit && pending_batch_win_count > 0) {
             int remaining = 0;
@@ -392,7 +396,7 @@ struct MockA1Runtime {
             MockA1Runtime* rt = nullptr;
             bool active = true;
             void retire() {
-                if (active && rt) rt->inflight_mask = 0ULL;
+                if (active && rt) rt->inflight_mask.fill(0ULL);
                 active = false;
             }
             ~InflightGuard() {
@@ -596,16 +600,16 @@ void test_a1_lifecycle_and_conservation() {
         long_slots[kSwaWindow + 3] = 19;
         rt.win_last_pos[19] = 42;
         rt.win_valid_count[19] = 10;
-        rt.inflight_mask |= (1ULL << 19);
+        rt.inflight_mask[0] |= (1ULL << 19);
         rt.invalidate_slots(long_slots.data(), static_cast<int>(long_slots.size()));
         assert(rt.win_last_pos[19] == -1 && rt.win_valid_count[19] == 0);
-        assert((rt.inflight_mask & (1ULL << 19)) == 0ULL);
+        assert((rt.inflight_mask[0] & (1ULL << 19)) == 0ULL);
     }
 
     // 12c. Partial and full truncation of deferred rows + reset clearing inflight bit.
     {
         rt.defer_verify_commit({8, 8, 9}, {0, 1, 2}, {50, 51, 70});
-        rt.inflight_mask |= (1ULL << 8);
+        rt.inflight_mask[0] |= (1ULL << 8);
         rt.truncate_slot(8, 51); // drops pos 51, keeps pos 50 and slot 9 pos 70
         assert(rt.pending_batch_win_commit);
         assert(rt.slots[0] == 8 && rt.slots[1] == -1 && rt.slots[2] == 9);
@@ -616,11 +620,11 @@ void test_a1_lifecycle_and_conservation() {
 
         // Full truncation of the only pending slot retires deferred commit cleanly.
         rt.defer_verify_commit({10, 10}, {0, 1}, {100, 101});
-        rt.inflight_mask |= (1ULL << 10);
+        rt.inflight_mask[0] |= (1ULL << 10);
         rt.truncate_slot(10, 100); // drops both 100 and 101
         assert(!rt.pending_batch_win_commit);
         rt.reset_slot(10);
-        assert((rt.inflight_mask & (1ULL << 10)) == 0ULL);
+        assert((rt.inflight_mask[0] & (1ULL << 10)) == 0ULL);
     }
 
     // 13. Exact conservation invariant across every deferred commit request.
