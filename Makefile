@@ -1177,6 +1177,10 @@ $(BUILD)/test_ring_fault_latch_host: $(RING_FAULT_LATCH_HOST_DEPS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) -I$(BUILD)/gen -pthread $< -o $@
 test-host: $(BUILD)/test_ring_fault_latch_host
 
+$(BUILD)/test_roce_gid_host: tests/test_roce_gid_host.cpp include/ds41_roce_gid.hpp include/ds41_rdma.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) -pthread $< -o $@
+test-host: $(BUILD)/test_roce_gid_host
+
 test-host: $(BUILD)/test_prefill_ctrl_host
 
 $(BUILD)/test_scratch_arena_host: tests/test_scratch_arena_host.cpp include/ds41_scratch_arena.hpp include/ds41_moe_w2_geom.hpp include/ds41_tp_layout.hpp include/ds41_longctx_decode.hpp include/ds41_config.h include/ds41_engram_dedup.hpp | $(BUILD)
@@ -1731,6 +1735,7 @@ HOST_TESTS += ./$(BUILD)/test_wfet_gumbel_host
 HOST_TESTS += ./$(BUILD)/test_sparknet_config_host
 HOST_TESTS += ./$(BUILD)/test_ring4_hardening_host
 HOST_TESTS += ./$(BUILD)/test_ring_fault_latch_host
+HOST_TESTS += ./$(BUILD)/test_roce_gid_host
 HOST_TESTS += ./$(BUILD)/test_scratch_arena_host
 HOST_TESTS += ./$(BUILD)/test_multislot_sync_a1_a3_host
 HOST_TESTS += 'python3 -B scripts/rebalance_engram_shards.py --self-test'
@@ -1844,6 +1849,9 @@ $(ASAN_BUILD)/test_prefill_ctrl_host: $(PREFILL_CTRL_HOST_DEPS) | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) -I$(BUILD)/gen -pthread $< -o $@
 $(ASAN_BUILD)/test_ring_fault_latch_host: $(RING_FAULT_LATCH_HOST_DEPS) | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) -I$(BUILD)/gen -pthread $< -o $@
+
+$(ASAN_BUILD)/test_roce_gid_host: tests/test_roce_gid_host.cpp include/ds41_roce_gid.hpp include/ds41_rdma.hpp | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) -pthread $< -o $@
 
 $(ASAN_BUILD)/test_tp3_split_prefill_host: $(TP3_SPLIT_PREFILL_HOST_DEPS) | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) $< -o $@
@@ -2206,6 +2214,7 @@ ASAN_BINS := \
 	$(ASAN_BUILD)/test_startup_sockets_host \
 	$(ASAN_BUILD)/test_prefill_ctrl_host \
 	$(ASAN_BUILD)/test_ring_fault_latch_host \
+	$(ASAN_BUILD)/test_roce_gid_host \
 	$(ASAN_BUILD)/test_scratch_arena_host \
 	$(ASAN_BUILD)/test_tp3_split_prefill_host \
 	$(ASAN_BUILD)/test_engram_sp_dedup_host \
