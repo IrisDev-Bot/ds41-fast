@@ -209,6 +209,7 @@ bool Ds41ModelWeights::load_cert_int8_head(const std::string& path, std::string*
             return false;
         }
     } else {
+        ds41::pretouch_host_pages(h_w.data(), w_bytes);
         if (!check_cuda(cudaMemcpy(d_w, h_w.data(), w_bytes, cudaMemcpyHostToDevice), "H2D cert w_int8", err_out) ||
             !check_cuda(cudaMemcpy(d_sc, h_sc.data(), v_bytes, cudaMemcpyHostToDevice), "H2D cert scale", err_out) ||
             !check_cuda(cudaMemcpy(d_wn, h_wn.data(), v_bytes, cudaMemcpyHostToDevice), "H2D cert wnorm", err_out) ||
