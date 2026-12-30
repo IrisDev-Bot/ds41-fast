@@ -43,9 +43,6 @@ void Ds41ModelWeights::release() {
         vhooks->detach_owner(this);
     }
     side_state_ = SideState{};
-    if (cert_int8_head_.w_int8) {
-        ds41::cert_p17c::cuda::unregister_decoupled_hi4_plane(cert_int8_head_.w_int8);
-    }
     for (void* p : owned_gpu_allocs_) {
         if (p) cudaFree(p);
     }
@@ -74,7 +71,7 @@ void Ds41ModelWeights::release() {
 }
 
 bool Ds41ModelWeights::load_cert_int8_head(const std::string& path, std::string* err_out,
-                                           uint64_t min_free_ram_mib) {
+                                           uint64_t /*min_free_ram_mib*/) {
     struct CertInt8Header {
         char     magic[8];
         uint32_t version;
@@ -228,48 +225,11 @@ bool Ds41ModelWeights::load_cert_int8_head(const std::string& path, std::string*
     cert_int8_head_.vocab_offset = static_cast<int>(hdr.vocab_offset);
     cert_int8_head_.hidden_size = static_cast<int>(hdr.hidden_size);
     cert_int8_head_.split_nibble = want_split;
-    if (!want_split && env_cert_hi4_low_m() && ((hdr.hidden_size & 63u) == 0u)) {
-        const size_t hi4_bytes = static_cast<size_t>(hdr.vocab_local) * static_cast<size_t>(hdr.hidden_size >> 1);
-        const uint64_t need_mib = (hi4_bytes + v_bytes + (1ULL << 20) - 1ULL) >> 20;
-        const uint64_t avail_mib = ds41::z2b::read_mem_available_mib();
-        if (ds41::z2b::ram_budget_allows(avail_mib, need_mib, env_cert_hi4_min_free_mib(min_free_ram_mib), 256ULL)) {
-            uint8_t* d_hi4 = nullptr;
-            float* d_bd_hi4 = nullptr;
-            if (cudaMalloc(&d_hi4, hi4_bytes) == cudaSuccess &&
-                cudaMalloc(&d_bd_hi4, v_bytes) == cudaSuccess) {
-                if (head_w_.valid() && head_w_.dtype == ds41::pack::DTYPE_BF16 &&
-                    head_w_.rows == static_cast<int>(hdr.vocab_local) &&
-                    head_w_.cols == static_cast<int>(hdr.hidden_size)) {
-                    ds41::cert_p17c::cuda::p17c_cert_build_decoupled_hi4_from_bf16_kernel<<<hdr.vocab_local, 256>>>(
-                        static_cast<const __nv_bfloat16*>(head_w_.data), d_sc, d_hi4, d_bd_hi4,
-                        static_cast<int>(hdr.vocab_local), static_cast<int>(hdr.hidden_size));
-                } else {
-                    ds41::cert_p17c::cuda::p17c_cert_build_decoupled_hi4_from_int8_kernel<<<hdr.vocab_local, 256>>>(
-                        d_w, d_sc, d_bd, d_hi4, d_bd_hi4,
-                        static_cast<int>(hdr.vocab_local), static_cast<int>(hdr.hidden_size));
-                }
-                if (cudaDeviceSynchronize() == cudaSuccess) {
-                    owned_gpu_allocs_.push_back(d_hi4);
-                    owned_gpu_allocs_.push_back(d_bd_hi4);
-                    ds41::cert_p17c::cuda::register_decoupled_hi4_plane(
-                        d_w, {d_hi4, d_bd_hi4, static_cast<int>(hdr.vocab_local), static_cast<int>(hdr.hidden_size)});
-                } else {
-                    (void)cudaGetLastError();
-                    cudaFree(d_hi4);
-                    cudaFree(d_bd_hi4);
-                }
-            } else {
-                (void)cudaGetLastError();
-                if (d_hi4) cudaFree(d_hi4);
-                if (d_bd_hi4) cudaFree(d_bd_hi4);
-            }
-        }
-    }
     return true;
 }
 
 bool Ds41ModelWeights::build_cert_int8_head_from_bf16(std::string* err_out,
-                                                      uint64_t min_free_ram_mib) {
+                                                      uint64_t /*min_free_ram_mib*/) {
     if (!head_w_.valid() || head_w_.dtype != ds41::pack::DTYPE_BF16 || head_w_.cols != kHiddenSize) {
         if (err_out) *err_out = "build_cert_int8_head_from_bf16 requires bound BF16 head.weight";
         return false;
@@ -316,34 +276,6 @@ bool Ds41ModelWeights::build_cert_int8_head_from_bf16(std::string* err_out,
     cert_int8_head_.vocab_offset = head_vocab_offset_;
     cert_int8_head_.hidden_size = kHiddenSize;
     cert_int8_head_.split_nibble = want_split;
-    if (!want_split && env_cert_hi4_low_m() && ((kHiddenSize & 63) == 0)) {
-        const size_t hi4_bytes = static_cast<size_t>(V_local) * static_cast<size_t>(kHiddenSize >> 1);
-        const uint64_t need_mib = (hi4_bytes + v_bytes + (1ULL << 20) - 1ULL) >> 20;
-        const uint64_t avail_mib = ds41::z2b::read_mem_available_mib();
-        if (ds41::z2b::ram_budget_allows(avail_mib, need_mib, env_cert_hi4_min_free_mib(min_free_ram_mib), 256ULL)) {
-            uint8_t* d_hi4 = nullptr;
-            float* d_bd_hi4 = nullptr;
-            if (cudaMalloc(&d_hi4, hi4_bytes) == cudaSuccess &&
-                cudaMalloc(&d_bd_hi4, v_bytes) == cudaSuccess) {
-                ds41::cert_p17c::cuda::p17c_cert_build_decoupled_hi4_from_bf16_kernel<<<V_local, 256>>>(
-                    static_cast<const __nv_bfloat16*>(head_w_.data), d_sc, d_hi4, d_bd_hi4, V_local, kHiddenSize);
-                if (cudaDeviceSynchronize() == cudaSuccess) {
-                    owned_gpu_allocs_.push_back(d_hi4);
-                    owned_gpu_allocs_.push_back(d_bd_hi4);
-                    ds41::cert_p17c::cuda::register_decoupled_hi4_plane(
-                        d_w, {d_hi4, d_bd_hi4, V_local, kHiddenSize});
-                } else {
-                    (void)cudaGetLastError();
-                    cudaFree(d_hi4);
-                    cudaFree(d_bd_hi4);
-                }
-            } else {
-                (void)cudaGetLastError();
-                if (d_hi4) cudaFree(d_hi4);
-                if (d_bd_hi4) cudaFree(d_bd_hi4);
-            }
-        }
-    }
     return true;
 }
 

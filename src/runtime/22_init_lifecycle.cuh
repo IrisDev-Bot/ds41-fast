@@ -1324,7 +1324,7 @@ bool Ds41Tp4Runtime::init(
         const int vocab_local = weights_->lmhead_g16().vocab_local;
         const bool have_plane = lmhead_g16_enabled_ && vocab_local == weights_->head_weight().rows;
         const bool packed = env_dspark_int8_head() && ds41::p37d::env_dspark_head_packed7() && !env_dspark_int4_head() &&
-                            !(dspark_svd::env_dspark_svd_head_enabled() && weights_->has_dspark_svd_head()) && !env_cert_hi4_low_m();
+                            !(dspark_svd::env_dspark_svd_head_enabled() && weights_->has_dspark_svd_head());
         const bool shard_ok = ds41::lmhead_g16::shard_supported(vocab_local);
         std::string why = !have_plane ? "it needs DS41_LMHEAD_G16=1" : !shard_ok ? "unsupported vocab shard size"
                         : !packed ? "it needs the Packed7 draft head" : "";
@@ -2199,8 +2199,7 @@ bool Ds41Tp4Runtime::init(
                 (void)ensure_dspark_int4_head(&cert_err);
             } else if (head && ds41::p37d::env_dspark_head_packed7() &&
                        ds41::p37d::can_launch_packed7(1, head->vocab_local, head->hidden_size, head->split_nibble, false) &&
-                       !(dspark_svd::env_dspark_svd_head_enabled() && weights_->has_dspark_svd_head()) &&
-                       !(head == &owned_dspark_int8_head_ && env_cert_hi4_low_m())) {
+                       !(dspark_svd::env_dspark_svd_head_enabled() && weights_->has_dspark_svd_head())) {
                 auto& state = *static_cast<ds41::dspark_p17f::DsparkHostState*>(h_dspark_meta_slab_);
                 // The g16 draft head refines from head.weight, with the scales of this table, or from Packed7. It never
                 // scans Packed5. Exact Token and Block verification read all proposal logits, so they need Packed7.
@@ -5147,18 +5146,7 @@ void Ds41Tp4Runtime::destroy() {
     }
     {
         if (!preserve_gpu_bufs) {
-            if (owned_dspark_int8_head_.w_int8) {
-                ds41::cert_p17c::cuda::DecoupledHi4Plane dec{};
-                if (ds41::cert_p17c::cuda::lookup_decoupled_hi4_plane(
-                        owned_dspark_int8_head_.w_int8,
-                        owned_dspark_int8_head_.vocab_local,
-                        owned_dspark_int8_head_.hidden_size, dec)) {
-                    ds41::cert_p17c::cuda::unregister_decoupled_hi4_plane(owned_dspark_int8_head_.w_int8);
-                    if (dec.hi4_plane)     cudaFree(const_cast<uint8_t*>(dec.hi4_plane));
-                    if (dec.row_bound_hi4) cudaFree(const_cast<float*>(dec.row_bound_hi4));
-                }
-                cudaFree(const_cast<int8_t*>(owned_dspark_int8_head_.w_int8));
-            }
+            if (owned_dspark_int8_head_.w_int8)    cudaFree(const_cast<int8_t*>(owned_dspark_int8_head_.w_int8));
             if (owned_dspark_int8_head_.row_scale) cudaFree(const_cast<float*>(owned_dspark_int8_head_.row_scale));
             if (owned_dspark_int8_head_.row_wnorm) cudaFree(const_cast<float*>(owned_dspark_int8_head_.row_wnorm));
             if (owned_dspark_int8_head_.row_bound) cudaFree(const_cast<float*>(owned_dspark_int8_head_.row_bound));

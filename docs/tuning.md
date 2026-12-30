@@ -777,9 +777,6 @@ Leave these unset in production. All are off by default except `DS41_DSPARK_K7_P
 | `DS41_ENGRAM_STALL_LOG` | `0` | `1` = one `[ds41_engram] rank=.. stall step=..` line per rank for each of the first 50 decode steps of a response, to find out why some of them wait for the Engram rows of layer 1. `wait_ms`: how long the engine waited for the rows, part of it while layer 0 still ran. [More](#ds41_engram_stall_log) |
 | `DS41_DSPARK_K7_PROTECT_MASK` | `1` | Default-on since v0.13.0 (`0` disables), same value on all four ranks (startup agreement). DSpark was trained on blocks of five. In a block of 6 to 8 every slot attends to every noise key, which changes the context of slots 0..4. With `1`, slots 0..4 see draft keys 0..4 only, and slots 5..7 still see the whole block. [More](#ds41_dspark_k7_protect_mask) |
 | `DS41_PROFILE_PREFILL` | `0` | Prefill encoder stage times per rank, for the single-chunk ping-pong path and for the paired-32K path (`DS41_PP_PROFILE` is the same switch, the higher level wins). `1` prints one table per L0..L19 range with total, per-layer and share-of-wall times; paired ranges add A1/B1/A2/B2/pair columns. `2` adds one line per layer, `3` a timeline. [More](#ds41_profile_prefill) |
-| `DS41_GATE_SEP` | `0` | Separate router gate stream (empirically slower on GB10; kept for A/B only). |
-| `DS41_CERT_HI4_LOW_M` | `0` | Decoupled low-M 4-bit certified head plane (empirically slower than INT8 at `M >= 4`). |
-| `DS41_CED_P42D_PERSIST_M32` | `0` | Persistent M32 CED W2 mode (empirically slower on GB10 cold prefill). |
 | `DS41_ENGRAM_DRAFT_PREFETCH_L14` | unset (auto) | Auto enables L14 draft prefetch for `C1` and disables for `C > 1`; leave unset unless testing. |
 
 ### Aggregate rank timings

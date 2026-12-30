@@ -4403,7 +4403,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                                         d_expert_offs_, d_active_exp_, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_,
                                         lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
                                         nullptr, d_moe_out_band_, d_moe_ticket_, d_local_q_bd, ctr_ptr,
-                                        H, bd * dmr_bcols, dmr_bcols, true, ring_ds, desc_idx, dmr_q_rows, -1, false,
+                                        H, bd * dmr_bcols, dmr_bcols, true, ring_ds, desc_idx, dmr_q_rows, -1,
                                         ds41::ced_w2_p24b::SharedW2{d_shared_act_fp8_, d_shared_act_sc_,
                                                                    lw.shared_w2.weight, lw.shared_w2.scale, M},
                                         Ma, Ma_sp_stride, Mb_sp_stride);

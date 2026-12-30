@@ -2857,9 +2857,8 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             const int ced_max_dt = use_ced_w2_p18b
                 ? std::min(4096, std::max(1, (M * kTopK) / 33 + 64))
                 : 0;
-            const bool persist_m32 = use_ced_w2_p24b && ds41::ced_w2_p24b::env_p42d_persist_m32();
             const bool pair_m32 = use_ced_w2_p24b &&
-                (persist_m32 || ds41::p37b::enabled("DS41_CED_W2_P24B_PAIR_M32", true));
+                ds41::p37b::enabled("DS41_CED_W2_P24B_PAIR_M32", true);
             if (!use_ced_w2_p24b &&
                 !check_cuda(cudaMemsetAsync(d_moe_work_ctr_, 0, 32 * sizeof(uint32_t), stream_),
                             "sb dmr work_ctr memset", err_out)) {
@@ -2869,7 +2868,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 if (block_experts) ++last_prefill_diag_.block_p24b;
                 rt_moe_build_tiles_seq_kernel<<<1, kNumRoutedExperts, 0, stream_>>>(
                     d_expert_offs_, d_num_active_,
-                    ds41::ced_w2_p24b::task_rows(M, pair_m32, persist_m32), 4096,
+                    ds41::ced_w2_p24b::task_rows(pair_m32), 4096,
                     d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_, d_moe_work_ctr_);
             } else if (use_ced_w2_p18b) {
                 rt_moe_split_sparse_dense_w1w3_kernel<<<1, kNumRoutedExperts, 0, stream_>>>(
@@ -2913,10 +2912,10 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             const bool use_p42d_fused_sh = use_ced_w2_p24b && can_fuse_sh;
             if (sp_cyclic4 && ds41::pp_prof::env_pp_profile_level() >= 2) {
                 std::fprintf(stderr, "[ds41_pp_xray] rank=%d L=%d cyclic4 M=%d hybrid_w1w3=%d "
-                             "dmr_w2=%s bands=%d cols=%d fuse_shared=%d persist_m32=%d\n", R, layer_id, M, int(use_p16h_hybrid_a4),
+                             "dmr_w2=%s bands=%d cols=%d fuse_shared=%d\n", R, layer_id, M, int(use_p16h_hybrid_a4),
                              use_ced_w2_p24b ? "p24b" : use_ced_w2_p18b ? "p18b" :
                              use_p24a_sb ? "p24a" : use_tma_w2_sb ? "tma" : "p16b", dmr_bands, dmr_bcols,
-                             int(use_p42d_fused_sh), int(persist_m32));
+                             int(use_p42d_fused_sh));
             }
             const int sb_decoupled_mode = ds41::prefill_p24a::env_w2_decoupled_tx_mode();
             const uint32_t sb_ring_slots = comm_.w2_direct_mr_ring_slots;
@@ -3034,7 +3033,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                             lw.experts.d_w2_ptrs, lw.experts.d_s2_ptrs, lw.experts.d_s2_offs,
                             sh_ptr, d_moe_out_band_, d_moe_ticket_, d_local_q_b, ctr_ptr,
                             H, band_c0, dmr_bcols, band_sh_inline,
-                            ring_ds, desc_idx, dmr_q_rows, dmr_c4_off, persist_m32,
+                            ring_ds, desc_idx, dmr_q_rows, dmr_c4_off,
                             ds41::ced_w2_p24b::SharedW2{d_shared_act_fp8_, d_shared_act_sc_,
                                                        lw.shared_w2.weight, lw.shared_w2.scale, M});
                     };
@@ -3477,9 +3476,6 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         // A launcher without a kernel for the width launches nothing and only its return value says so.
         cudaError_t launch_err = cudaSuccess;
         auto launched = [&launch_err](cudaError_t e) { if (launch_err == cudaSuccess) launch_err = e; };
-        if (!sp_active && !force_prefill_kernels && M >= 2 && M <= 4 && env_gate_sep()) {
-            rt_gate_sep_nop_kernel<<<1, 1, 0, stream_>>>();
-        }
         if (M >= 128) {
             // rt_moe_pack_csr_scan_kernel (M>=128) does not reset d_moe_work_ctr_; zero slots [0, 1] explicitly!
             if (!check_cuda(cudaMemsetAsync(d_moe_work_ctr_, 0, 2 * sizeof(uint32_t), stream_),

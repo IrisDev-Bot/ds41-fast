@@ -12,29 +12,25 @@ using namespace ds41;
 using namespace ds41::ced_w2_p24b;
 
 void policy() {
-    for (const char* name : {"DS41_CED_P42D", "DS41_CED_P42D_FUSE_SHARED",
-                             "DS41_CED_P42D_PERSIST_M32", "DS41_CED_W2_P24B_MIN_M",
+    for (const char* name : {"DS41_CED_P42D_FUSE_SHARED",
+                             "DS41_CED_W2_P24B_MIN_M",
                              "DS41_CED_W2_P24B_MAX_M"}) unsetenv(name);
-    assert(env_p42d_fuse_shared() && !env_p42d_persist_m32());
+    assert(env_p42d_fuse_shared());
     assert(env_ced_w2_p24b_min_m() == 320 && env_ced_w2_p24b_max_m() == 2560);
     setenv("DS41_CED_P42D_FUSE_SHARED", "0", 1);
     assert(!env_p42d_fuse_shared());
     unsetenv("DS41_CED_P42D_FUSE_SHARED");
-    setenv("DS41_CED_P42D", "1", 1);
-    assert(env_p42d_fuse_shared() && env_p42d_persist_m32() && env_ced_w2_p24b_min_m() == 320);
-    setenv("DS41_CED_P42D_PERSIST_M32", "0", 1);
+    assert(env_p42d_fuse_shared() && env_ced_w2_p24b_min_m() == 320);
     setenv("DS41_CED_P42D_FUSE_SHARED", "1", 1);
-    assert(!env_p42d_persist_m32() && env_p42d_fuse_shared());
+    assert(env_p42d_fuse_shared());
     setenv("DS41_CED_W2_P24B_MIN_M", "509", 1);
     assert(env_ced_w2_p24b_min_m() == 509);
-    unsetenv("DS41_CED_P42D");
     for (const char* v : {"319", "0", "-1", "320x", "9999999999999999999999"}) {
         setenv("DS41_CED_W2_P24B_MIN_M", v, 1);
         assert(env_ced_w2_p24b_min_m() == 577);
     }
-    setenv("DS41_CED_P42D_PERSIST_M32", "1", 1);
     setenv("DS41_CED_W2_P24B_MIN_M", "320", 1);
-    assert(env_p42d_persist_m32() && env_ced_w2_p24b_min_m() == 320);
+    assert(env_ced_w2_p24b_min_m() == 320);
     auto eligible = [](int m, int width, int cap = 16384) {
         return should_use_ced_w2_direct_mr_p24b(m, kHiddenSize, 576, width, cap, true,
             env_ced_w2_p24b_min_m(), env_ced_w2_p24b_max_m());
@@ -155,19 +151,19 @@ void mode1() {
 // Check every possible expert count, including partial M16 and M32 fragments.
 void coverage() {
     for (int m = 1; m <= 4096; ++m) {
-        for (bool pair : {false, true}) for (bool persist : {false, true}) {
-            const int stride = task_rows(4096, pair, persist);
-            const int span = pair || persist ? 64 : 32;
+        for (bool pair : {false, true}) {
+            const int stride = task_rows(pair);
+            const int span = pair ? 64 : 32;
             int visited = 0, tasks = 0;
             for (int first = 0; first < m; first += stride) {
                 ++tasks;
-                const int end = task_end(first, m, span, persist);
+                const int end = task_end(first, m, span);
                 for (int off = first; off < end; off += kP24bMTile) {
                     assert(visited == off);
                     visited += std::min(kP24bMTile, m - off);
                 }
             }
-            assert(visited == m && tasks == (persist ? 1 : (m + span - 1) / span));
+            assert(visited == m && tasks == (m + span - 1) / span);
         }
     }
 }
@@ -187,7 +183,7 @@ void schedule(int m) {
         ref[t] = float(t % 13) / 16;
         for (float term : terms) ref[t] += term;
     }
-    for (bool fused : {false, true}) for (bool persist : {false, true}) {
+    for (bool fused : {false, true}) {
         std::vector<uint32_t> tickets(m);
         std::vector<float> acc(m);
         std::vector<int> slots(m);
@@ -199,8 +195,8 @@ void schedule(int m) {
         }
         for (const auto& expert : rows) {
             const int count = int(expert.size());
-            for (int first = 0; first < count; first += task_rows(m, true, persist)) {
-                for (int off = first; off < task_end(first, count, 64, persist); off += 32) {
+            for (int first = 0; first < count; first += task_rows(true)) {
+                for (int off = first; off < task_end(first, count, 64); off += 32) {
                     for (int j = off; j < std::min(count, off + 32); ++j) {
                         const int t = expert[j], s = slots[t]++;
                         assert(s < kTopK && tickets[t] == ticket_before(s, fused));
