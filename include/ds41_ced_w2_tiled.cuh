@@ -90,14 +90,8 @@ inline uint64_t startup_digest(uint64_t h, bool enabled, int min_m, int max_m,
     return h;
 }
 
-inline bool env_p42d_persist_m32() noexcept {
-    return p42d_switch("DS41_CED_P42D_PERSIST_M32", p42d_switch("DS41_CED_P42D"));
-}
-
-// A token routes to each selected expert at most once, so M covers any expert.
-// The sequential tile builder skips empty experts and preserves ascending ei.
-inline constexpr int task_rows(int m, bool pair, bool persist) noexcept {
-    return persist ? m : (pair ? 2 : 1) * kP24bMTile;
+inline constexpr int task_rows(bool pair) noexcept {
+    return (pair ? 2 : 1) * kP24bMTile;
 }
 
 #if defined(__CUDACC__)
@@ -106,8 +100,8 @@ inline constexpr int task_rows(int m, bool pair, bool persist) noexcept {
 #define DS41_P42D_HD
 #endif
 
-DS41_P42D_HD constexpr int task_end(int first, int count, int span, bool persist) noexcept {
-    return persist || first + span >= count ? count : first + span;
+DS41_P42D_HD constexpr int task_end(int first, int count, int span) noexcept {
+    return first + span >= count ? count : first + span;
 }
 
 DS41_P42D_HD constexpr uint32_t ticket_before(uint32_t slot, bool fused) noexcept {
@@ -320,7 +314,6 @@ __global__ __maxnreg__(PAIR_M32 ? 160 : 128) void rt_ced_w2_direct_mr_p24b_kerne
     uint32_t tx_desc_idx,
     int q_rows,
     int c4_trim_off,                           // >= 0 for Cyclic-4 SP, -1 for Block-SP
-    bool persist_m32 = false,                 // PAIR_M32 with one task per expert
     SharedW2 sh = {},
     int split_m_a = 0, int split_ma_sp = 0, int split_mb_sp = 0
 ) {
@@ -479,7 +472,7 @@ __global__ __maxnreg__(PAIR_M32 ? 160 : 128) void rt_ced_w2_direct_mr_p24b_kerne
         // the ticket handoff instead of fetching the same weights twice.
         uint4 first_w[BURST_ITERS], wreg[BURST_ITERS];
         issue_nl(0, first_w, w_pol);
-        const int end = task_end(first, m_cnt, (PAIR_M32 ? 2 : 1) * M_TILE, PAIR_M32 && persist_m32);
+        const int end = task_end(first, m_cnt, (PAIR_M32 ? 2 : 1) * M_TILE);
         #pragma unroll 1
         for (int m_off = first; m_off < end; m_off += M_TILE) {
             const int m_valid = min(M_TILE, m_cnt - m_off);

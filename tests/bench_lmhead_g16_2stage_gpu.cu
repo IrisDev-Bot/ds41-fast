@@ -60,9 +60,6 @@ namespace cert = ds41::cert_p17c;
 // What the production head takes from runtime fragments 02 and 04. Those pull in all of prefill
 // (ten minutes of compilation), hence the shipped flag defaults and the short definitions here.
 inline bool env_cert_p17c_enabled() { return true; }
-inline bool env_cert_hi4_low_m() { return false; }
-inline int env_cert_hi4_low_m_max_m() { return 12; }
-inline bool env_cert_hi4_low_m_i8_refine() { return false; }
 __device__ __forceinline__ int dev_float_to_ordered_int(float f) {
     const int i = __float_as_int(f);
     return i >= 0 ? i : (i ^ 0x7FFFFFFF);
