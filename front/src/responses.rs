@@ -1325,6 +1325,7 @@ fn generate(
         }
         if !out.frames.is_empty() {
             send(Some(&out.frames)).map_err(|_| GenerationError::Disconnected)?;
+            stream.mark_first_event_emitted();
             out.frames.clear();
             idle_until = keepalive.map(|d| Instant::now() + d);
         }

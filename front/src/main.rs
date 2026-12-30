@@ -4125,6 +4125,14 @@ impl StepRecv<'_> {
         }
     }
 
+    /// The handler has written its first meaningful visible SSE delta (reasoning, text, or tool start).
+    fn mark_first_event_emitted(&self) {
+        #[allow(irrefutable_let_patterns)]
+        if let StepRecv::Driver { pacer, .. } = self {
+            pacer.mark_first_event_emitted();
+        }
+    }
+
     /// Prefix-cache outcome reported at admission (None: library without the symbol).
     fn prefix(&self) -> Option<ffi::Ds41PrefixInfo> {
         match self {
@@ -6981,6 +6989,7 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
             emitted_frame = true;
         }
         if emitted_frame {
+            stream.mark_first_event_emitted();
             next_keepalive = keepalive.map(|d| Instant::now() + d);
             if let (Some(start), Some(enc), Some(submit), Some(step)) =
                 (trace_start, tokenize_start, submitted, first_step.take())
@@ -7437,6 +7446,7 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
             }
         }
         if emitted_frame {
+            stream.mark_first_event_emitted();
             next_keepalive = keepalive.map(|d| Instant::now() + d);
             if let (Some(start), Some(enc), Some(submit), Some(step)) =
                 (trace_start, tokenize_start, submitted, first_step.take())
@@ -8422,6 +8432,7 @@ fn serve_parsed_openai_completions_live<B: EngineBackend>(
                 stream.cancel();
                 return;
             }
+            stream.mark_first_event_emitted();
             next_keepalive = keepalive.map(|d| Instant::now() + d);
         }
         if stop_hit {
@@ -20321,5 +20332,71 @@ sys.stdout.buffer.write(out.tobytes())
             }
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn step_recv_unpaced_first_visible_event_then_resumes_pacing() {
+        let eng = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 4).expect("load mock lib"));
+        let driver = EngineDriver::with_coalesce_us(eng, 0);
+
+        let hub = pace::Hub::new(true, 100, 2048);
+        let mut ledger = pace::Ledger::new(Arc::clone(&hub));
+        let reserve = Arc::new(pace::Reserve::default());
+        ledger.admitted(77, Arc::clone(&reserve), 10);
+        ledger.admitted(78, Arc::new(pace::Reserve::default()), 50_000);
+        let (tx, rx) = StepSender::new(Arc::clone(&reserve), 64);
+        let pacer = pace::Pacer::new(Arc::clone(&hub), Arc::clone(&reserve));
+
+        let mut stream = StepRecv::Driver {
+            driver: &driver,
+            req_id: 77,
+            rx,
+            finished: false,
+            prefix: None,
+            pacer,
+            submitted_at: Instant::now(),
+            ttft_recorded: false,
+            outcome_recorded: false,
+        };
+        stream.set_streaming();
+
+        // Prequeue 8 invisible/tool-header tokens + 2 follow-up tokens.
+        for id in 0..10i32 {
+            ledger.committed(77, 1);
+            tx.send_last(StepBatch::from_slice(&[ffi::Ds41StepToken {
+                request_id: 77,
+                token_id: id,
+                is_finished: 0,
+                finish_reason: 0,
+                from_sam: 0,
+                reserved: 0,
+            }]));
+        }
+
+        let mut wait = GenerationWait::new(Duration::from_secs(5), &|| false);
+        let t0 = Instant::now();
+        for expected_id in 0..8i32 {
+            let b = stream.recv_next(&mut wait).expect("unpaced pre-first-event token");
+            assert_eq!(b.len(), 1);
+            assert_eq!(b[0].token_id, expected_id);
+        }
+        assert!(
+            t0.elapsed() < Duration::from_millis(10),
+            "8-token first-event header should release unpaced, took {:?}",
+            t0.elapsed()
+        );
+
+        // Once the endpoint writes its first visible SSE delta, pacing resumes cleanly.
+        stream.mark_first_event_emitted();
+        let t_post = Instant::now();
+        let b8 = stream.recv_next(&mut wait).expect("first paced token after event");
+        assert_eq!(b8.len(), 1);
+        assert_eq!(b8[0].token_id, 8);
+        assert!(
+            t_post.elapsed() >= Duration::from_millis(80),
+            "post-first-event token must be paced (~90 ms on 100 ms gap), took {:?}",
+            t_post.elapsed()
+        );
+        stream.cancel();
     }
 }
