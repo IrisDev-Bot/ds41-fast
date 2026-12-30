@@ -380,6 +380,10 @@ $(BUILD)/test_edit_copy_host: tests/test_edit_copy_host.cpp tests/edit_copy_toy.
 	$(CXX) $(CXXFLAGS) tests/test_edit_copy_host.cpp -o $@
 test-host: $(BUILD)/test_edit_copy_host
 
+$(BUILD)/test_staged_swa_long_copy_host: tests/test_staged_swa_long_copy_host.cpp tests/edit_copy_toy.hpp include/ds41_staged_swa.hpp include/ds41_edit_copy.hpp include/ds41_prompt_lookup.hpp include/ds41_c1_tree_cost_v2.hpp include/ds41_decode_graph.hpp include/ds41_kv_layout.hpp include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) tests/test_staged_swa_long_copy_host.cpp -o $@
+test-host: $(BUILD)/test_staged_swa_long_copy_host
+
 # The lines of the step that give several chats copied drafts, one file each.
 COPY_STEP_GEN := $(BUILD)/gen/copy_step
 $(COPY_STEP_GEN)/read.inc: src/engine/12_step_tp4.cuh src/engine/14_c_api.cuh tests/extract_methods.py | $(BUILD)
@@ -404,7 +408,7 @@ $(COPY_STEP_GEN)/read.inc: src/engine/12_step_tp4.cuh src/engine/14_c_api.cuh te
 		guard 'if (!ds41::numeric_guard::all_in_vocab(v_tokens.data(), total_verify_rows, ds41::kVocabSize)) {'
 	python3 -B tests/extract_methods.py --each src/engine/14_c_api.cuh $(@D) read 'eng->copy_draft_max_chats ='
 
-COPY_STEP_DEPS := tests/test_copy_step_host.cpp tests/edit_copy_toy.hpp $(COPY_STEP_GEN)/read.inc include/ds41_edit_copy.hpp include/ds41_prompt_lookup.hpp include/ds41_profiled_budget.hpp include/ds41_dspark_adapt_blk.hpp include/ds41_c1_adaptive_depth.hpp include/ds41_request_spec_state.hpp include/ds41_spec.hpp include/ds41_spec_memory.hpp include/ds41_spec_trace.hpp include/ds41_stochastic_sam.hpp include/ds41_tp2_dynamic_k.hpp include/ds41_tp2_knapsack_k.hpp include/ds41_kv_layout.hpp include/ds41_corpus_suffix.hpp include/ds41_draft_end.hpp include/ds41_tp2_cold_shield.hpp include/ds41_block_verify.hpp include/ds41_numeric_guard.hpp include/ds41_fast.h
+COPY_STEP_DEPS := tests/test_copy_step_host.cpp tests/edit_copy_toy.hpp $(COPY_STEP_GEN)/read.inc include/ds41_edit_copy.hpp include/ds41_staged_swa.hpp include/ds41_prompt_lookup.hpp include/ds41_profiled_budget.hpp include/ds41_dspark_adapt_blk.hpp include/ds41_c1_adaptive_depth.hpp include/ds41_request_spec_state.hpp include/ds41_spec.hpp include/ds41_spec_memory.hpp include/ds41_spec_trace.hpp include/ds41_stochastic_sam.hpp include/ds41_tp2_dynamic_k.hpp include/ds41_tp2_knapsack_k.hpp include/ds41_kv_layout.hpp include/ds41_corpus_suffix.hpp include/ds41_draft_end.hpp include/ds41_tp2_cold_shield.hpp include/ds41_block_verify.hpp include/ds41_numeric_guard.hpp include/ds41_fast.h
 $(BUILD)/test_copy_step_host: $(COPY_STEP_DEPS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) -I$(COPY_STEP_GEN) $< -o $@
 test-host: $(BUILD)/test_copy_step_host
@@ -1474,6 +1478,7 @@ HOST_TESTS += ./$(BUILD)/test_c1_dinkelbach_host
 HOST_TESTS += ./$(BUILD)/test_c1_tree_cost_v2_host
 HOST_TESTS += ./$(BUILD)/test_prompt_lookup_host
 HOST_TESTS += ./$(BUILD)/test_edit_copy_host
+HOST_TESTS += ./$(BUILD)/test_staged_swa_long_copy_host
 HOST_TESTS += ./$(BUILD)/test_copy_step_host
 HOST_TESTS += ./$(BUILD)/test_draft_end_host
 HOST_TESTS += ./$(BUILD)/test_spec_trace_host
@@ -1849,6 +1854,8 @@ $(ASAN_BUILD)/test_prompt_lookup_host: tests/test_prompt_lookup_host.cpp include
 	$(CXX) $(ASAN_FLAGS) tests/test_prompt_lookup_host.cpp -o $@
 $(ASAN_BUILD)/test_edit_copy_host: tests/test_edit_copy_host.cpp tests/edit_copy_toy.hpp src/engine/14_c_api.cuh include/ds41_edit_copy.hpp include/ds41_kv_layout.hpp include/ds41_fast.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_edit_copy_host.cpp -o $@
+$(ASAN_BUILD)/test_staged_swa_long_copy_host: tests/test_staged_swa_long_copy_host.cpp tests/edit_copy_toy.hpp include/ds41_staged_swa.hpp include/ds41_edit_copy.hpp include/ds41_prompt_lookup.hpp include/ds41_c1_tree_cost_v2.hpp include/ds41_decode_graph.hpp include/ds41_kv_layout.hpp include/ds41_config.h | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) tests/test_staged_swa_long_copy_host.cpp -o $@
 
 $(ASAN_BUILD)/test_copy_step_host: $(COPY_STEP_DEPS) | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) -I$(COPY_STEP_GEN) $< -o $@
@@ -2090,6 +2097,7 @@ ASAN_BINS := \
 	$(ASAN_BUILD)/test_c1_tree_cost_v2_host \
 	$(ASAN_BUILD)/test_prompt_lookup_host \
 	$(ASAN_BUILD)/test_edit_copy_host \
+	$(ASAN_BUILD)/test_staged_swa_long_copy_host \
 	$(ASAN_BUILD)/test_copy_step_host \
 	$(ASAN_BUILD)/test_dspark_adapt_blk_host \
 	$(ASAN_BUILD)/test_c1_adaptive_depth_host \

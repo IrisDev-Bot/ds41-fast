@@ -174,7 +174,6 @@
 3 29_decode_forward.cuh: M <= ds41::pb_cert::kMaxSupportedM
 1 29_decode_forward.cuh: M <= ds41::router_pred::kMaxRows
 7 29_decode_forward.cuh: M <= kDecodeGraphMaxM
-1 29_decode_forward.cuh: M <= kv_layout::kMaxCopyK
 4 29_decode_forward.cuh: M > 1024
 1 29_decode_forward.cuh: M > 128
 1 29_decode_forward.cuh: M > kDecodeGraphMaxM

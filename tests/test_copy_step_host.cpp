@@ -13,6 +13,7 @@
 #include "../include/ds41_spec.hpp"
 #include "../include/ds41_spec_memory.hpp"
 #include "../include/ds41_spec_trace.hpp"
+#include "../include/ds41_staged_swa.hpp"
 #include "../include/ds41_stochastic_sam.hpp"
 #include "../include/ds41_tp2_cold_shield.hpp"
 #include "../include/ds41_tp2_dynamic_k.hpp"

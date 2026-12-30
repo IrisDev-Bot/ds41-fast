@@ -1134,11 +1134,13 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine, ds41::ph
                 if (!inline_snap_slots.empty() && inline_snap_slots.size() == inline_snap_ks.size()) {
                     auto tsnap = active_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                     const int B_snap = static_cast<int>(inline_snap_slots.size());
-                    if (solo_prep) ++engine->kv_solo_preps;
-                    if (solo_prep || (engine->tp4_runtime.kv_batch_snapshot_enabled() && B_snap > 1)) {
-                        if (!engine->tp4_runtime.kv_pool().snapshot_slots_for_spec_batch(
+                    const bool worker_staged_swa =
+                        ds41::staged_swa::needs_staged_swa_pass(inline_snap_ks.data(), B_snap);
+                    if (worker_staged_swa) {
+                        if (!engine->tp4_runtime.kv_pool().begin_staged_spec_pass(
+                                slot_ids.data(), positions.data(), M,
                                 inline_snap_slots.data(), inline_snap_ks.data(), B_snap, engine->tp4_runtime.stream())) {
-                            std::fprintf(stderr, "[ds41_engine] worker rank=%u inline batch spec snapshot failed: tearing down mesh\n",
+                            std::fprintf(stderr, "[ds41_engine] worker rank=%u inline staged spec snapshot failed: tearing down mesh\n",
                                          engine->cfg.rank);
                             if (vis_tx_guard.armed) {
                                 engine->cluster.abort_after_vision_fault();
@@ -1156,12 +1158,11 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine, ds41::ph
                             return DS41_ERR_INTERNAL;
                         }
                     } else {
-                        for (int sb = 0; sb < B_snap; ++sb) {
-                            if (!engine->tp4_runtime.kv_pool().snapshot_slot_for_spec(
-                                    inline_snap_slots[static_cast<size_t>(sb)],
-                                    inline_snap_ks[static_cast<size_t>(sb)],
-                                    engine->tp4_runtime.stream())) {
-                                std::fprintf(stderr, "[ds41_engine] worker rank=%u inline spec snapshot failed: tearing down mesh\n",
+                        if (solo_prep) ++engine->kv_solo_preps;
+                        if (solo_prep || (engine->tp4_runtime.kv_batch_snapshot_enabled() && B_snap > 1)) {
+                            if (!engine->tp4_runtime.kv_pool().snapshot_slots_for_spec_batch(
+                                    inline_snap_slots.data(), inline_snap_ks.data(), B_snap, engine->tp4_runtime.stream())) {
+                                std::fprintf(stderr, "[ds41_engine] worker rank=%u inline batch spec snapshot failed: tearing down mesh\n",
                                              engine->cfg.rank);
                                 if (vis_tx_guard.armed) {
                                     engine->cluster.abort_after_vision_fault();
@@ -1177,6 +1178,30 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine, ds41::ph
                                 }
                                 pf_guard.release_outer_owner();
                                 return DS41_ERR_INTERNAL;
+                            }
+                        } else {
+                            for (int sb = 0; sb < B_snap; ++sb) {
+                                if (!engine->tp4_runtime.kv_pool().snapshot_slot_for_spec(
+                                        inline_snap_slots[static_cast<size_t>(sb)],
+                                        inline_snap_ks[static_cast<size_t>(sb)],
+                                        engine->tp4_runtime.stream())) {
+                                    std::fprintf(stderr, "[ds41_engine] worker rank=%u inline spec snapshot failed: tearing down mesh\n",
+                                                 engine->cfg.rank);
+                                    if (vis_tx_guard.armed) {
+                                        engine->cluster.abort_after_vision_fault();
+                                        vis_tx_guard.armed = false;
+                                    } else if (engine->cluster.is_active()) {
+                                        engine->cluster.mark_poisoned();
+                                    }
+                                    abort_cluster_fatal_locked(engine);
+                                    if (engine->cluster.is_active()) {
+                                        engine->engram_store.request_cancel_nonblocking();
+                                    } else {
+                                        engine->engram_store.finish_batch(false);
+                                    }
+                                    pf_guard.release_outer_owner();
+                                    return DS41_ERR_INTERNAL;
+                                }
                             }
                         }
                     }

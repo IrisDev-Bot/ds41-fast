@@ -1399,10 +1399,11 @@ bool Ds41Tp4Runtime::forward_tokens(
     }
     const bool is_prefill_chunk =
         (M > 1) && (last_only_head || !do_head || (prompt_total_len > 0u) ||
-                    (contiguous_single_slot && !(M <= kv_layout::kMaxCopyK + 1 && kv_pool_.spec_armed(slot_ids[0], positions[0])) &&
+                    (contiguous_single_slot && !kv_pool_.has_any_spec_snapshot() &&
                      (positions[0] == 0 || M > kMaxSpecK + 1)));
     const bool auto_seed_dspark_win =
-        has_dspark() && effective_dspark_win_kv() && (is_prefill_chunk || all_slots_unique);
+        has_dspark() && effective_dspark_win_kv() && !kv_pool_.has_any_spec_snapshot() &&
+        (is_prefill_chunk || all_slots_unique);
 
     // =========================================================================
     // Single-Graph 40-Layer TP4 Decode Fast-Path (`DS41_CUDA_GRAPH=1`)
@@ -1507,7 +1508,9 @@ bool Ds41Tp4Runtime::forward_tokens(
             gkey_base.short_ctx = decode_graph_short_ctx(max_pos_batch, M, comm_.graph_fold_short, invariant,
                                                          lctx_on, kv_pool_.d_comp_kv_fp4_pool() != nullptr, skip_idx);
             if (comm_.graph_fold_short && max_pos_batch < 32 && !gkey_base.short_ctx) ++graph_folds_;
-            gkey_base.has_spec_snapshot  = kv_pool_.has_active_fork() ? 2u : (kv_pool_.has_any_spec_snapshot() ? 1u : 0u);
+            gkey_base.has_spec_snapshot  = kv_pool_.staged_spec_active()
+                ? 3u
+                : (kv_pool_.has_active_fork() ? 2u : (kv_pool_.has_any_spec_snapshot() ? 1u : 0u));
             gkey_base.do_head            = do_head ? 1u : 0u;
             gkey_base.engram_mask        = 0u;
             gkey_base.kernel_flags       = static_cast<uint8_t>(

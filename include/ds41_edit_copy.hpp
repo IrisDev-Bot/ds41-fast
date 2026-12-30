@@ -111,11 +111,12 @@ struct Cursor {
 };
 
 struct Draft {
-    static constexpr int kMax = 32;
+    static constexpr int kMax     = 32;
+    static constexpr int kMaxLong = kMaxVerifyRows - 1; // 191
     int     n = 0;
-    int32_t token[kMax]{};
-    float   p[kMax]{};        // chance of the token, given the ones before it
-    int8_t  why[kMax]{};
+    int32_t token[kMaxLong]{};
+    float   p[kMaxLong]{};        // chance of the token, given the ones before it
+    int8_t  why[kMaxLong]{};
 };
 
 // Why a byte is in the draft. The chance of each reason starts from the table and is corrected inside the request.
@@ -178,7 +179,7 @@ public:
     // goes on with them.
     Draft propose(int cap, const int32_t* ahead = nullptr, int n_ahead = 0) const {
         Draft d{};
-        cap = std::min(cap, Draft::kMax);
+        cap = std::min(cap, Draft::kMaxLong);
         if (cap <= 0 || (begs_.size() != toks_.size() && !observing_)) return d;
         if (cur_.on) {
             Overlay ov;
@@ -1341,6 +1342,18 @@ inline constexpr size_t kChatsRightOneIn = 4;
 inline constexpr float  kRowWorth = 0.5f;      // a draft with a smaller chance seldom gets a row
 inline constexpr size_t kChatsLearnMost = 64;  // tokens of the answer per step (catch_up): all chats wait for the one that reads
 
+// Bounded catch_up + right_one_in check + propose for front-of-step multi-slot copy planning.
+// Swallows OOM cleanly by resetting `e`, matching draft() and offer().
+inline Draft front_draft(std::unique_ptr<EditCopy>& e, int cap) noexcept {
+    if (!e || cap < kMinCopyK) return {};
+    try {
+        e->catch_up(kChatsLearnMost);
+        if (!e->right_one_in(kChatsRightOneIn)) return {};
+        return e->propose(cap);
+    } catch (...) { e.reset(); }
+    return {};
+}
+
 // `survival` has the chance of each of the `drafted` tokens to be reached and right, and gets those of the chosen drafts.
 // `copy` gets the copied tokens, at least kMinCopyK. All drafts together are at most `cap`.
 inline Offer offer(std::unique_ptr<EditCopy>& e, int cap, const int32_t* drafted, std::vector<float>& survival,
@@ -1392,32 +1405,58 @@ inline int chats_from_env(const char* name) noexcept {
 // DS41_COPY_DRAFT_CHATS: does the word-for-word lookup run in front of the drafter with `chats` at once? 0: with any number.
 inline constexpr bool lookup_runs(int most, int chats) noexcept { return most == 0 || chats <= most; }
 
-// DS41_EDIT_COPY: 0 = off, 1 = on, 2 to 15 = on with at most this many tokens. Read by rank 0, which drafts for all.
-// On by default. One node has room for 11 tokens (kOneNodePrefillBankSlots).
-// DS41_EDIT_COPY_CHATS: also with 2 to this many chats at once, at most 8. Default 0: only a chat that runs alone.
+// DS41_EDIT_COPY: 0 = off, 1 = on, 2 to 15 = on with at most this many tokens (up to DS41_EDIT_COPY_LONG when enabled).
+// Read by rank 0, which drafts for all. On by default. One node has room for 11 tokens (kOneNodePrefillBankSlots).
+// DS41_EDIT_COPY_CHATS: also with 2 to this many chats at once, at most 8 (up to 64 when DS41_EDIT_COPY_LONG is enabled).
+// Default 0: only a chat that runs alone.
 // DS41_EDIT_COPY_GUTTER: 1 = line numbers of a tool are left out at once where the answer copies the lines without them.
 // DS41_EDIT_COPY_JSON: 1 = match JSON-escaped string values in the answer against raw prompt text.
+// DS41_EDIT_COPY_LONG: 0 = off (default, K <= 15 legacy in-place snapshot), 1 = lossless staged-SWA long copy up to 127,
+// 16..191 = explicit long-copy ceiling up to kMaxVerifyRows - 1 (191). Also enables front-of-step multi-slot copy bypass.
 struct Config {
-    static constexpr int kMostChats = 8;
-    int max_k = 0;
-    int max_chats = 0;
-    bool gutter = false;
+    static constexpr int kMostChats        = 8;
+    static constexpr int kMostChatsLong    = kMaxSlots;
+    static constexpr int kDefaultLongCopyK = 127;
+    static constexpr int kMaxLongCopyK     = kMaxVerifyRows - 1;
+    int  max_k       = 0;
+    int  max_chats   = 0;
+    bool gutter      = false;
     bool json_escape = false;
+    int  long_max_k  = 0; // 0 = disabled (shipped default); > 0 = staged-SWA long-copy ceiling in [16..191]
+    bool long_enabled() const noexcept { return max_k > 0 && long_max_k > 0; }
     bool several(int chats) const noexcept { return max_k > 0 && chats >= 2 && chats <= max_chats; }
+    static int long_max_k_from_env() noexcept {
+        const char* lv = std::getenv("DS41_EDIT_COPY_LONG");
+        if (!lv || !*lv) return 0;
+        char* end = nullptr;
+        const long n = std::strtol(lv, &end, 10);
+        if (end == lv || *end != '\0' || n < 0) {
+            std::fprintf(stderr, "[ds41_engine] DS41_EDIT_COPY_LONG is not a valid setting, the default stays\n");
+            return 0;
+        }
+        if (n == 0) return 0;
+        if (n == 1) return kDefaultLongCopyK;
+        if (n <= kv_layout::kMaxCopyK) return kv_layout::kMaxCopyK + 1;
+        return static_cast<int>(std::min<long>(n, kMaxLongCopyK));
+    }
     static Config from_env(int /*world_size*/) noexcept {
-        const int chats = std::min(chats_from_env("DS41_EDIT_COPY_CHATS"), kMostChats);
+        const int long_cap = long_max_k_from_env();
+        const int chats_cap = long_cap > 0 ? kMostChatsLong : kMostChats;
+        const int chats = std::min(chats_from_env("DS41_EDIT_COPY_CHATS"), chats_cap);
         const char* g = std::getenv("DS41_EDIT_COPY_GUTTER");
         const bool gutter = g && std::strcmp(g, "1") == 0;
         if (g && *g && !gutter && std::strcmp(g, "0") != 0) std::fprintf(stderr, "[ds41_engine] DS41_EDIT_COPY_GUTTER is neither 0 nor 1, the default stays\n");
         const char* j = std::getenv("DS41_EDIT_COPY_JSON");
         const bool json_escape = j && std::strcmp(j, "1") == 0;
         if (j && *j && !json_escape && std::strcmp(j, "0") != 0) std::fprintf(stderr, "[ds41_engine] DS41_EDIT_COPY_JSON is neither 0 nor 1, the default stays\n");
+        const int hard_cap = long_cap > 0 ? long_cap : kv_layout::kMaxCopyK;
         const char* v = std::getenv("DS41_EDIT_COPY");
-        if (!v || !*v) return {kv_layout::kMaxCopyK, chats, gutter, json_escape};
+        if (!v || !*v) return {hard_cap, chats, gutter, json_escape, long_cap};
         char* end = nullptr;
         const long k = std::strtol(v, &end, 10);
         if (*end != '\0' || k <= 0) return {};
-        return {k == 1 ? kv_layout::kMaxCopyK : static_cast<int>(std::min<long>(k, kv_layout::kMaxCopyK)), chats, gutter, json_escape};
+        const int eff_k = k == 1 ? hard_cap : static_cast<int>(std::min<long>(k, hard_cap));
+        return {eff_k, chats, gutter, json_escape, long_cap};
     }
 };
 

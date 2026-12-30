@@ -520,9 +520,10 @@ inline int compute_forward_auto_seeded_start_row(
     const int32_t* slot_ids,
     const int32_t* positions,
     int M,
-    bool win_kv_on
+    bool win_kv_on,
+    bool has_spec_snapshot = false
 ) {
-    if (!has_dspark || !win_kv_on || M <= 0 || !slot_ids || !positions) return M;
+    if (!has_dspark || !win_kv_on || has_spec_snapshot || M <= 0 || !slot_ids || !positions) return M;
 
     bool contiguous_single_slot = (M > 1);
     for (int m = 1; m < M; ++m) {

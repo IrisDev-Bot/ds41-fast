@@ -911,7 +911,13 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
             d_comp_ckv_, d_comp_cscore_, d_slot_ids_, d_positions_, d_save_even,
             kv_pool_.d_carry_ckv(), kv_pool_.d_carry_cscore(), kv_pool_.d_carry_pos(),
             M, src_idx, wg_rows);
-        if (kv_pool_.has_any_spec_snapshot()) {
+        if (kv_pool_.staged_spec_active()) {
+            rt_csa2_record_staged_even_kernel<<<dim3((kHeadDim + 255) / 256, M), 256, 0, s>>>(
+                d_comp_ckv_, d_comp_cscore_, d_slot_ids_, d_positions_,
+                kv_pool_.d_staged_even_ckv(), kv_pool_.d_staged_even_cscore(),
+                kv_pool_.d_staged_even_pos(), kv_pool_.d_staged_even_slot(),
+                M, src_idx, wg_rows, ds41::staged_swa::kMaxStagedRows);
+        } else if (kv_pool_.has_any_spec_snapshot()) {
             rt_csa2_record_spec_even_kernel<<<dim3((kHeadDim + 255) / 256, M), 256, 0, s>>>(
                 d_comp_ckv_, d_comp_cscore_, d_slot_ids_, d_positions_,
                 kv_pool_.d_slot_snap_base(),
@@ -939,9 +945,11 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
     // steps too, get the bytes of the third writer.
     const auto form = kv_layout::kv_write_form(weights_->world_size(), M, force_prefill_class_active_,
                                                kv_pool_.has_active_fork());
+    // Force the sequential decode byte writer on speculative passes so M >= 129 never repacks committed prefix pages.
     bool comp_contig = form.eight_rows && env_prefill_opt_enabled() &&
                        (lw.idx_wk.dtype == ds41::pack::DTYPE_BF16) &&
-                       (ratio == 1 || ratio == 2);
+                       (ratio == 1 || ratio == 2) &&
+                       !kv_pool_.has_any_spec_snapshot();
     if (comp_contig) {
         const int s0 = h_slot_ids[0], p0 = h_positions[0];
         for (int i = 1; i < M; ++i) {

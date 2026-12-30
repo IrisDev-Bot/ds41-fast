@@ -576,7 +576,12 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                             }
                         }
                     }
-                    if (win_commit_contig && M > kSwaWindow && env_prefill_opt_enabled()) {
+                    if (kv_pool_.staged_spec_active()) {
+                        ds41::prefill_cqsp64::rt_kv_win_mxfp8_dequant_to_bf16_kernel<<<(M + 7) / 8, 256, 0, stream_>>>(
+                            kv_mxfp8_all, d_kv_win_cur_, M);
+                        rt_kv_win_stage_write_kernel<<<dim3(1, M), 64, 0, stream_>>>(
+                            d_kv_win_cur_, kv_pool_.d_staged_win(), M, layer_id, ds41::staged_swa::kMaxStagedRows);
+                    } else if (win_commit_contig && M > kSwaWindow && env_prefill_opt_enabled()) {
                         ds41::prefill_cqsp64::rt_prefill_kv_win_ring_commit_mxfp8_contig_kernel<<<dim3(1, kSwaWindow), 32, 0, stream_>>>(
                             kv_mxfp8_all, d_slot_ids_, d_positions_, kv_pool_.d_win_ring(),
                             M, layer_id, kv_pool_.num_layers());
@@ -679,7 +684,10 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                         }
                     }
                 }
-                if (win_commit_contig && M > kSwaWindow && env_prefill_opt_enabled()) {
+                if (kv_pool_.staged_spec_active()) {
+                    rt_kv_win_stage_write_kernel<<<dim3(1, M), 64, 0, stream_>>>(
+                        d_kv_win_cur_, kv_pool_.d_staged_win(), M, layer_id, ds41::staged_swa::kMaxStagedRows);
+                } else if (win_commit_contig && M > kSwaWindow && env_prefill_opt_enabled()) {
                     rt_prefill_kv_win_ring_commit_contig_kernel<<<dim3(1, kSwaWindow), 64, 0, stream_>>>(
                         d_kv_win_cur_, d_slot_ids_, d_positions_, kv_pool_.d_win_ring(),
                         M, layer_id, kv_pool_.num_layers());
@@ -1187,9 +1195,14 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                         }
                     }
                 }
-                rt_kv_win_ring_commit_kernel<<<dim3((kHeadDim + 255) / 256, M), 256, 0, stream_>>>(
-                    d_kv_win_cur_, d_slot_ids_, d_positions_, kv_pool_.d_win_ring(),
-                    M, layer_id, kv_pool_.num_layers(), win_commit_contig);
+                if (kv_pool_.staged_spec_active()) {
+                    rt_kv_win_stage_write_kernel<<<dim3(1, M), 64, 0, stream_>>>(
+                        d_kv_win_cur_, kv_pool_.d_staged_win(), M, layer_id, ds41::staged_swa::kMaxStagedRows);
+                } else {
+                    rt_kv_win_ring_commit_kernel<<<dim3((kHeadDim + 255) / 256, M), 256, 0, stream_>>>(
+                        d_kv_win_cur_, d_slot_ids_, d_positions_, kv_pool_.d_win_ring(),
+                        M, layer_id, kv_pool_.num_layers(), win_commit_contig);
+                }
                 if (op_prof_) prof_end(op_prof_->attn_qkv_ms);
                 return check_cuda(cudaGetLastError(), "run_attention_sublayer_kv_only", err_out);
             }
@@ -2236,6 +2249,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
     bool ring_committed_in_attn = false;
     const bool can_fuse_ring_commit =
         env_attn_fuse_ring_commit() && (!sp_active) && (!use_enc_cqsp64) &&
+        (!kv_pool_.staged_spec_active()) &&
         (M_q == M) && (M >= 1 && M <= kSwaWindow);
     const bool allow_serial3_m16 = env_attn_serial3_m16();
     // (live task-5588 fix): Widen BINV FlashAttention from M<=384 -> M<=1024 (sliced @ 384 rows,
@@ -2637,37 +2651,46 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
     // Commit current batch sliding-window KV (all M = W_in(L) rows!) into ring buffer AFTER attention finishes!
     // Skipped when already fused into `lctx_csa2_flash_split_merge_kernel` (`hd == 0`, 0-ULP exact!).
     if (!ring_committed_in_attn) {
-        int win_commit_contig = (M > 1) ? 1 : 0;
-        if (win_commit_contig && M > kSwaWindow) {
-            const int s0 = h_slot_ids[0];
-            const int p0 = h_positions[0];
-            for (int i = 1; i < M; ++i) {
-                if (h_slot_ids[i] != s0 || h_positions[i] != p0 + i) {
-                    win_commit_contig = 0;
-                    break;
-                }
-            }
-        }
-        if (use_any_cqsp64) {
-            if (win_commit_contig && M > kSwaWindow && env_prefill_opt_enabled()) {
-                ds41::prefill_cqsp64::rt_prefill_kv_win_ring_commit_mxfp8_contig_kernel<<<dim3(1, kSwaWindow), 32, 0, stream_>>>(
-                    kv_mxfp8_all, d_slot_ids_, d_positions_, kv_pool_.d_win_ring(),
-                    M, layer_id, kv_pool_.num_layers());
-            } else {
+        if (kv_pool_.staged_spec_active()) {
+            if (use_any_cqsp64) {
                 ds41::prefill_cqsp64::rt_kv_win_mxfp8_dequant_to_bf16_kernel<<<(M + 7) / 8, 256, 0, stream_>>>(
                     kv_mxfp8_all, d_kv_win_cur_, M);
+            }
+            rt_kv_win_stage_write_kernel<<<dim3(1, M), 64, 0, stream_>>>(
+                d_kv_win_cur_, kv_pool_.d_staged_win(), M, layer_id, ds41::staged_swa::kMaxStagedRows);
+        } else {
+            int win_commit_contig = (M > 1) ? 1 : 0;
+            if (win_commit_contig && M > kSwaWindow) {
+                const int s0 = h_slot_ids[0];
+                const int p0 = h_positions[0];
+                for (int i = 1; i < M; ++i) {
+                    if (h_slot_ids[i] != s0 || h_positions[i] != p0 + i) {
+                        win_commit_contig = 0;
+                        break;
+                    }
+                }
+            }
+            if (use_any_cqsp64) {
+                if (win_commit_contig && M > kSwaWindow && env_prefill_opt_enabled()) {
+                    ds41::prefill_cqsp64::rt_prefill_kv_win_ring_commit_mxfp8_contig_kernel<<<dim3(1, kSwaWindow), 32, 0, stream_>>>(
+                        kv_mxfp8_all, d_slot_ids_, d_positions_, kv_pool_.d_win_ring(),
+                        M, layer_id, kv_pool_.num_layers());
+                } else {
+                    ds41::prefill_cqsp64::rt_kv_win_mxfp8_dequant_to_bf16_kernel<<<(M + 7) / 8, 256, 0, stream_>>>(
+                        kv_mxfp8_all, d_kv_win_cur_, M);
+                    rt_kv_win_ring_commit_kernel<<<dim3((kHeadDim + 255) / 256, M), 256, 0, stream_>>>(
+                        d_kv_win_cur_, d_slot_ids_, d_positions_, kv_pool_.d_win_ring(),
+                        M, layer_id, kv_pool_.num_layers(), win_commit_contig);
+                }
+            } else if (win_commit_contig && M > kSwaWindow && env_prefill_opt_enabled()) {
+                rt_prefill_kv_win_ring_commit_contig_kernel<<<dim3(1, kSwaWindow), 64, 0, stream_>>>(
+                    d_kv_win_cur_, d_slot_ids_, d_positions_, kv_pool_.d_win_ring(),
+                    M, layer_id, kv_pool_.num_layers());
+            } else {
                 rt_kv_win_ring_commit_kernel<<<dim3((kHeadDim + 255) / 256, M), 256, 0, stream_>>>(
                     d_kv_win_cur_, d_slot_ids_, d_positions_, kv_pool_.d_win_ring(),
                     M, layer_id, kv_pool_.num_layers(), win_commit_contig);
             }
-        } else if (win_commit_contig && M > kSwaWindow && env_prefill_opt_enabled()) {
-            rt_prefill_kv_win_ring_commit_contig_kernel<<<dim3(1, kSwaWindow), 64, 0, stream_>>>(
-                d_kv_win_cur_, d_slot_ids_, d_positions_, kv_pool_.d_win_ring(),
-                M, layer_id, kv_pool_.num_layers());
-        } else {
-            rt_kv_win_ring_commit_kernel<<<dim3((kHeadDim + 255) / 256, M), 256, 0, stream_>>>(
-                d_kv_win_cur_, d_slot_ids_, d_positions_, kv_pool_.d_win_ring(),
-                M, layer_id, kv_pool_.num_layers(), win_commit_contig);
         }
     }
 

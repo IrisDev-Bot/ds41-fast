@@ -418,6 +418,7 @@ std::vector<Row> table() {
         {"DS41_EDIT_COPY_CHATS", "0", kOptIn, [] { return n(ds41::edit_copy::Config::from_env(4).max_chats); }},
         {"DS41_EDIT_COPY_GUTTER", "0", kOptIn, [] { return b(ds41::edit_copy::Config::from_env(4).gutter); }},
         {"DS41_EDIT_COPY_JSON", "0", kOptIn, [] { return b(ds41::edit_copy::Config::from_env(4).json_escape); }},
+        {"DS41_EDIT_COPY_LONG", "0", kOptIn, [] { return n(ds41::edit_copy::Config::from_env(4).long_max_k); }},
         {"DS41_COPY_DRAFT_CHATS", "0", kOptIn, {}, "src/engine/09_engine_state.cuh", "int copy_draft_max_chats = 0;"},
         {"DS41_C1_PLD_MAX_K", "8", kValue, [] {
              using ds41::c1::C1AdaptConfig; // at two nodes only; one, three and four keep the depth of the drafter

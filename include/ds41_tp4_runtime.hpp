@@ -49,6 +49,7 @@
 #include "ds41_tp2_ws_loan.hpp"
 #include "ds41_shared_prefill.hpp"
 #include "ds41_small_switches.hpp"
+#include "ds41_staged_swa.hpp"
 #include "ds41_ced_tail_rows.hpp"
 
 #include <algorithm>
@@ -1722,6 +1723,19 @@ public:
     bool reset_slot(int slot_id, cudaStream_t stream = nullptr);
     bool snapshot_slot_for_spec(int slot_id, int max_draft_k, cudaStream_t stream);
     bool snapshot_slots_for_spec_batch(const int32_t* slot_ids, const int32_t* max_draft_ks, int count, cudaStream_t stream);
+    // Per-pass staged SWA-128 & 2:1 carry transaction for long-copy verify (K > 15, up to 191).
+    bool ensure_staged_spec_buffers();
+    bool begin_staged_spec_pass(
+        const int32_t* batch_slot_ids,
+        const int32_t* batch_positions,
+        int M,
+        const int32_t* snap_slot_ids,
+        const int32_t* snap_ks,
+        int B_snap,
+        cudaStream_t stream
+    );
+    bool staged_spec_active() const noexcept { return staged_spec_active_; }
+    size_t staged_allocated_bytes() const noexcept { return staged_allocated_bytes_; }
     uint64_t batched_snapshot_calls() const noexcept { return batched_snapshot_calls_; }
     uint64_t batched_snapshot_slots() const noexcept { return batched_snapshot_slots_; }
     uint64_t legacy_snapshot_calls() const noexcept { return legacy_snapshot_calls_; }
@@ -1896,6 +1910,11 @@ public:
     float*         d_spec_even_ckv() const noexcept { return d_spec_even_ckv_; }   // [max_slots, 3, kMaxSpecEvenSlots, 512]
     float*         d_spec_even_cscore() const noexcept { return d_spec_even_cscore_; } // [max_slots, 3, kMaxSpecEvenSlots, 512]
     int32_t*       d_spec_even_pos() const noexcept { return d_spec_even_pos_; }   // [max_slots, 3, kMaxSpecEvenSlots]
+    __nv_bfloat16* d_staged_win() const noexcept { return d_staged_win_; }         // [num_layers, kMaxStagedRows, 512]
+    float*         d_staged_even_ckv() const noexcept { return d_staged_even_ckv_; }       // [3, kMaxStagedRows, 512]
+    float*         d_staged_even_cscore() const noexcept { return d_staged_even_cscore_; } // [3, kMaxStagedRows, 512]
+    int32_t*       d_staged_even_pos() const noexcept { return d_staged_even_pos_; }       // [3, kMaxStagedRows]
+    int32_t*       d_staged_even_slot() const noexcept { return d_staged_even_slot_; }     // [3, kMaxStagedRows]
 
 private:
     int max_slots_          = 0;
@@ -1932,6 +1951,18 @@ private:
     float*         d_spec_even_ckv_    = nullptr; // [max_slots, 3, kMaxSpecEvenSlots, 512]
     float*         d_spec_even_cscore_ = nullptr; // [max_slots, 3, kMaxSpecEvenSlots, 512]
     int32_t*       d_spec_even_pos_    = nullptr; // [max_slots, 3, kMaxSpecEvenSlots]
+
+    // Lazy per-pass staged SWA-128 & 2:1 carry transaction buffers (0 B when unused; ~9.75 MiB at M=192, 40L)
+    __nv_bfloat16* d_staged_win_         = nullptr; // [num_layers, kMaxStagedRows, 512]
+    float*         d_staged_even_ckv_    = nullptr; // [3, kMaxStagedRows, 512]
+    float*         d_staged_even_cscore_ = nullptr; // [3, kMaxStagedRows, 512]
+    int32_t*       d_staged_even_pos_    = nullptr; // [3, kMaxStagedRows]
+    int32_t*       d_staged_even_slot_   = nullptr; // [3, kMaxStagedRows]
+    size_t         staged_allocated_bytes_ = 0;
+    bool           staged_spec_active_   = false;
+    int            active_staged_slots_  = 0;
+    std::vector<uint8_t> slot_staged_active_;
+    std::vector<ds41::staged_swa::StagedSlotSpan> slot_staged_span_;
 
     std::vector<int> slot_seq_len_;
     std::vector<uint64_t> slot_reset_epoch_;

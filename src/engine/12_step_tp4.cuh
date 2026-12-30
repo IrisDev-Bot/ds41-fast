@@ -2842,6 +2842,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             int32_t  sam_mix_order = 0;        // matched order for BetaSamCalibrator update
             bool     sam_mix_cross = false;    // cross-session flag for BetaSamCalibrator update
             std::vector<int32_t> copy_tokens;
+            std::vector<float>   copy_survival;    // cumulative survival for front-of-step multi-slot copy bypass
             std::vector<int32_t> sam_chain_tokens; // read-only SAM suffix chained after DSpark
             ds41::spec_mem::ProposalResult spec_mem_prop{}; // for post-verify feedback
             // Exact per-depth Stochastic SAM proposal spec (TVD = 0 at T > 0!)
@@ -2858,7 +2859,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             int32_t  copy_match_len   = 0;
 
             int32_t draft_token_at(int j, const std::vector<int32_t>& draft_toks, int max_k_n) const noexcept {
-                if (draft_source == ds41::c1::DraftSource::PLD) {
+                if (draft_source == ds41::c1::DraftSource::PLD && copy_tokens.empty()) {
                     return pld_result.tokens[j];
                 }
                 if (used_copy_draft) {
@@ -2872,7 +2873,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
 
             // Where draft_token_at takes it from.
             int32_t& draft_slot_at(int j, std::vector<int32_t>& draft_toks, int max_k_n) noexcept {
-                if (draft_source == ds41::c1::DraftSource::PLD) return pld_result.tokens[j];
+                if (draft_source == ds41::c1::DraftSource::PLD && copy_tokens.empty()) return pld_result.tokens[j];
                 if (used_copy_draft) return copy_tokens[static_cast<size_t>(j)];
                 if (j < k_neural) return draft_toks[static_cast<size_t>(neural_idx) * static_cast<size_t>(max_k_n) + j];
                 return sam_chain_tokens[static_cast<size_t>(j - k_neural)];
@@ -2895,10 +2896,13 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     sam_chain_tokens.resize(static_cast<size_t>(k_slot - k_neural));
                 }
                 if (!used_copy_draft) return;
-                if (draft_source == ds41::c1::DraftSource::PLD) {
+                if (draft_source == ds41::c1::DraftSource::PLD && copy_tokens.empty()) {
                     pld_result.count = static_cast<uint8_t>(std::min<int32_t>(pld_result.count, k_slot));
                 } else if (static_cast<int32_t>(copy_tokens.size()) > k_slot) {
                     copy_tokens.resize(static_cast<size_t>(k_slot));
+                }
+                if (static_cast<int32_t>(copy_survival.size()) > k_slot) {
+                    copy_survival.resize(static_cast<size_t>(k_slot));
                 }
                 if (k_slot == 0) {
                     draft_source     = ds41::c1::DraftSource::Neural;
@@ -3335,6 +3339,55 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         bool any_block_verify_draft = false;
         bool any_checked_verify = false; // a request whose tokens rank 0 checks after the pass
 
+        // Front-of-step multi-slot copy planning (opt-in via DS41_EDIT_COPY_LONG + DS41_EDIT_COPY_CHATS > 1):
+        // Slots with a strong EditCopy hit bypass DSpark neural drafting completely and share verify_limit fairly.
+        std::vector<ds41::staged_swa::FrontCopyDecision> front_copy_decisions;
+        if (edit_copy_chats_step && engine->edit_copy_cfg.long_enabled() &&
+            !copy_only_step && trace_root == 0 && !binv_exact_bv_step && elig_ids.size() >= 2u) {
+            std::vector<ds41::staged_swa::FrontCopyCandidate> front_cands(elig_ids.size());
+            const int max_share = std::max(0, verify_limit - static_cast<int>(elig_ids.size()));
+            for (size_t fi = 0; fi < elig_ids.size(); ++fi) {
+                auto& rf = engine->reqs.at(elig_ids[fi]);
+                auto& fc = front_cands[fi];
+                const int planned_k = (fi < dsc.predraft_plan.effective_k_cap.size())
+                    ? static_cast<int>(dsc.predraft_plan.effective_k_cap[fi])
+                    : 0;
+                fc.planned_neural_k = planned_k;
+                fc.expected_neural_acc = rf.run_score.value;
+                const bool sampler_ok = ds41::c1::is_pld_sampler_eligible(
+                    binv_exact, engine->spec_verify_policy, engine->c1_adapt_cfg.pld_stochastic,
+                    rf.params.temperature, rf.params.top_p, rf.params.top_k);
+                const bool probe_slot = (tp2_probe_idx >= 0 && static_cast<size_t>(tp2_probe_idx) == fi);
+                if (!rf.edit_copy || !sampler_ok || probe_slot || rf.checks_tokens() ||
+                    (planned_k <= 0 && tp2_gov_step)) {
+                    continue;
+                }
+                const int room_f = std::min<int>({
+                    engine->edit_copy_cfg.max_k,
+                    std::max(0, (max_model_len - 1) - rf.next_pos),
+                    std::max(0, rf.params.max_tokens - rf.generated - 1),
+                    max_share
+                });
+                fc.room = room_f;
+                if (room_f < ds41::edit_copy::kMinCopyK) continue;
+                const auto d = ds41::edit_copy::front_draft(rf.edit_copy, room_f);
+                if (d.n >= ds41::edit_copy::kMinCopyK) {
+                    fc.tokens.assign(d.token, d.token + d.n);
+                    fc.cum_survival.resize(static_cast<size_t>(d.n));
+                    float cum = 1.0f;
+                    for (int j = 0; j < d.n; ++j) {
+                        cum *= d.p[j];
+                        fc.cum_survival[static_cast<size_t>(j)] = cum;
+                    }
+                    fc.eligible = true;
+                }
+            }
+            (void)ds41::staged_swa::plan_front_multislot_copies(
+                front_cands, verify_limit, ds41::edit_copy::kMinCopyK,
+                ds41::edit_copy::kRowWorth, ds41::edit_copy::kFrontMargin,
+                engine->b18_epoch, front_copy_decisions);
+        }
+
         // Every error from here on is final, on one node too. The loop advances the draws of the requests, and then the GPU
         // and the Engram reader work for this step: a second try would draw other tokens and prepare the draft mailbox under them.
         engine->step_committed_mutation = true;
@@ -3398,15 +3451,41 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             // With experts on NVMe a chat without drafts is one whose rows would cost more than they bring.
             sds.offer_copy = edit_copy_chats_step && r.edit_copy && copy_sampler_ok && !is_tp2_probe(sds) &&
                              (k_slot > 0 || !tp2_gov_step);
+            if (idx < front_copy_decisions.size() && front_copy_decisions[idx].bypass_neural) {
+                const auto& fd = front_copy_decisions[idx];
+                const int take_k = std::min<int>(fd.chosen_k, std::max(0, draft_room));
+                if (take_k >= ds41::edit_copy::kMinCopyK) {
+                    sds.draft_source     = ds41::c1::DraftSource::EditCopy;
+                    sds.used_copy_draft  = true;
+                    sds.offer_copy       = false;
+                    sds.k_slot           = take_k;
+                    sds.k_neural         = 0;
+                    sds.neural_idx       = -1;
+                    sds.use_block_verify = false;
+                    sds.copy_tokens.assign(fd.tokens.begin(), fd.tokens.begin() + take_k);
+                    sds.copy_survival.assign(fd.cum_survival.begin(), fd.cum_survival.begin() + take_k);
+                }
+            }
             // DS41_EDIT_COPY: earlier text with the changes the answer makes to it. Longer than what the drafter gives.
             if (c1_edit_copy_step && r.edit_copy && k_slot > 0 && copy_sampler_ok && !is_tp2_probe(sds)) {
-                const auto draft = ds41::edit_copy::draft(r.edit_copy, std::min({
-                    engine->edit_copy_cfg.max_k, max_k_pos, max_k_gen, verify_limit - total_verify_rows - root_rows}));
-                const double other_ms = c1_kv_delta_ms - ds41::edit_copy::drafter_ms(static_cast<int>(engine->cfg.world_size), k_slot);
-                const int k = ds41::edit_copy::best_length(
+                const int ec_cap = std::min({
+                    engine->edit_copy_cfg.max_k, max_k_pos, max_k_gen, verify_limit - total_verify_rows - root_rows});
+                const auto draft = ds41::edit_copy::draft(r.edit_copy, ec_cap);
+                const double drafter_saved = ds41::edit_copy::drafter_ms(static_cast<int>(engine->cfg.world_size), k_slot);
+                const double other_ms = c1_kv_delta_ms - drafter_saved;
+                const bool use_long_cost = engine->edit_copy_cfg.long_enabled();
+                int k = ds41::edit_copy::best_length(
                     draft, r.c1_adapt_state.neural_rate(k_slot, step_tree_cost_v2, c1_kv_delta_ms), 1.0,
                     1.0 - ds41::edit_copy::kFrontMargin, 0.0,
-                    [&](int n) { return step_tree_cost_v2.primary_ms(n) + other_ms; });
+                    [&](int n) {
+                        return use_long_cost
+                            ? ds41::staged_swa::long_copy_step_ms(
+                                  step_tree_cost_v2, n, c1_kv_delta_ms, drafter_saved)
+                            : (step_tree_cost_v2.primary_ms(n) + other_ms);
+                    });
+                if (use_long_cost && k > ds41::kv_layout::kMaxCopyK) {
+                    k = ds41::staged_swa::snap_long_copy_k(k, ec_cap);
+                }
                 if (k > 0 && ds41::edit_copy::take(draft, k, sds.copy_tokens)) {
                     sds.draft_source    = ds41::c1::DraftSource::EditCopy;
                     sds.used_copy_draft = true;
@@ -3455,6 +3534,30 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                             sds.use_block_verify = false;
                             sds.pld_result       = pld_res;
                             sds.pld_result.count = static_cast<uint8_t>(pld_sel.chosen_k);
+                            // Opt-in long PLD extension when DS41_EDIT_COPY_LONG is active and match is strong.
+                            if (engine->edit_copy_cfg.long_enabled() && !is_tp2_probe(sds) &&
+                                r.c1_adapt_state.last_pld_full &&
+                                static_cast<int>(pld_res.match_len) >= ds41::c1::C1AdaptiveDepthState::kStrongMatchBypass) {
+                                const int long_pld_cap = std::min<int>({
+                                    engine->edit_copy_cfg.long_max_k,
+                                    max_k_pos,
+                                    max_k_gen,
+                                    std::max<int>(0, verify_limit - total_verify_rows - root_rows)
+                                });
+                                if (long_pld_cap > pld_sel.chosen_k) {
+                                    int32_t long_buf[ds41::staged_swa::kMaxCopyKLong];
+                                    int long_match = 0;
+                                    const int long_n = r.pld_index->propose_long(long_buf, long_pld_cap, long_match);
+                                    if (long_n > pld_sel.chosen_k &&
+                                        long_match >= ds41::c1::C1AdaptiveDepthState::kStrongMatchBypass) {
+                                        const int snapped_k = ds41::staged_swa::snap_long_copy_k(long_n, long_pld_cap);
+                                        if (snapped_k > pld_sel.chosen_k) {
+                                            sds.copy_tokens.assign(long_buf, long_buf + snapped_k);
+                                            sds.k_slot = snapped_k;
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -5138,16 +5241,21 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                             surv = req_ref.ew_estimator.survival_curve(sds.k_slot);
                         }
                     } else if (sds.used_copy_draft && sds.k_slot > 0) {
-                        surv.resize(static_cast<size_t>(sds.k_slot));
-                        float cum = 1.0f;
-                        for (int j = 0; j < sds.k_slot; ++j) {
-                            // Longer copies are priced by how often this request's copies hold.
-                            cum = adapt_wide_step
-                                ? std::min(cum, adapt::copy_survival(
-                                      j + 1, sds.copy_match_len, req_ref.wide_copy_policy.km_survival(j + 1),
-                                      req_ref.wide_copy_policy.history_size()))
-                                : cum * 0.99f;
-                            surv[static_cast<size_t>(j)] = cum;
+                        if (static_cast<int>(sds.copy_survival.size()) >= sds.k_slot) {
+                            surv.assign(sds.copy_survival.begin(), sds.copy_survival.begin() + sds.k_slot);
+                            longest_copy = std::max(longest_copy, static_cast<int>(sds.k_slot));
+                        } else {
+                            surv.resize(static_cast<size_t>(sds.k_slot));
+                            float cum = 1.0f;
+                            for (int j = 0; j < sds.k_slot; ++j) {
+                                // Longer copies are priced by how often this request's copies hold.
+                                cum = adapt_wide_step
+                                    ? std::min(cum, adapt::copy_survival(
+                                          j + 1, sds.copy_match_len, req_ref.wide_copy_policy.km_survival(j + 1),
+                                          req_ref.wide_copy_policy.history_size()))
+                                    : cum * 0.99f;
+                                surv[static_cast<size_t>(j)] = cum;
+                            }
                         }
                     }
                     if (adapt_step && profiled_budget_multi && sds.neural_idx >= 0) {
@@ -5545,17 +5653,33 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                             : engine->edit_copy_cfg.max_k;
                         if (budget_step) most = std::min(most, b2_k_limit); // these rows count in b2_budget too
                         const size_t off = static_cast<size_t>(sds.neural_idx) * static_cast<size_t>(max_k_neural);
-                        const auto draft = ds41::edit_copy::draft(edit_copy, std::min({
+                        const bool use_long_tail = engine->edit_copy_cfg.long_enabled();
+                        const int tail_cap = std::min({
                             most - sds.k_neural, (max_model_len - 1) - r.next_pos - sds.k_neural,
-                            r.params.max_tokens - r.generated - 1 - sds.k_neural, verify_limit - cur_batch_rows}),
+                            r.params.max_tokens - r.generated - 1 - sds.k_neural, verify_limit - cur_batch_rows});
+                        const auto draft = ds41::edit_copy::draft(edit_copy, tail_cap,
                             draft_toks.data() + off, sds.k_neural);
                         double holds = 1.0;
                         for (int j = 0; j < sds.k_neural; ++j)
                             holds *= std::clamp(static_cast<double>(draft_confs[off + static_cast<size_t>(j)]), 0.0, 1.0);
-                        const int n = ds41::edit_copy::best_length(
+                        const double base_tail_ms = use_long_tail
+                            ? ds41::staged_swa::long_copy_step_ms(
+                                  step_tree_cost_v2, sds.k_neural, c1_kv_delta_ms, 0.0)
+                            : step_tree_cost_v2.primary_ms(sds.k_neural);
+                        int n = ds41::edit_copy::best_length(
                             draft, r.c1_adapt_state.neural_rate(sds.k_neural, step_tree_cost_v2, c1_kv_delta_ms), holds, 0.0,
-                            step_tree_cost_v2.primary_ms(sds.k_neural),
-                            [&](int added) { return step_tree_cost_v2.primary_ms(sds.k_neural + added); });
+                            base_tail_ms,
+                            [&](int added) {
+                                return use_long_tail
+                                    ? ds41::staged_swa::long_copy_step_ms(
+                                          step_tree_cost_v2, sds.k_neural + added, c1_kv_delta_ms, 0.0)
+                                    : step_tree_cost_v2.primary_ms(sds.k_neural + added);
+                            });
+                        if (use_long_tail && n > 0 && sds.k_neural + n > ds41::kv_layout::kMaxCopyK) {
+                            const int snapped_total = ds41::staged_swa::snap_long_copy_k(
+                                sds.k_neural + n, sds.k_neural + tail_cap);
+                            n = std::max(0, snapped_total - sds.k_neural);
+                        }
                         // A shorter copy than the drafter's own further tokens (DS41_GREEDY_LONG_DRAFTS) does not replace them.
                         if (n > 0 && n >= long_draft.add && ds41::edit_copy::take(draft, n, sds.sam_chain_tokens)) {
                             sds.k_slot = sds.k_neural + n;
@@ -5768,7 +5892,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             bool    fork_is_wpr_promo[kMaxWireForkBranches]   = {false, false, false, false};
             int32_t fork_cont_toks[ds41::ytree_p28a::kMaxContSteps] = {-1, -1};
             bool    fork_stochastic_w1 = false;
-            const bool solo_prep = ds41::multislot_sync::solo_prep(
+            const bool step_staged_swa =
+                ds41::staged_swa::needs_staged_swa_pass(snap_ks.data(), static_cast<int>(snap_ks.size()));
+            const bool solo_prep = !step_staged_swa && ds41::multislot_sync::solo_prep(
                 engine->kv_solo_prep, static_cast<int>(engine->cfg.world_size),
                 engine->tp4_runtime.kv_batch_snapshot_enabled(), snap_slot_ids.size(), dec_slots.size() == 1u);
             WireForkCmd pending_prepare_fork_cmd{};
@@ -5777,7 +5903,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 (dec_slots[0].sam_chain_tokens.empty() ||
                  use_gumbel_top8_step ||
                  (engine->reqs.at(dec_slots[0].req_id).params.temperature <= 0.0f));
-            if (fork_top2_ready && num_free_fork_slots > 0 && dec_slots.size() == 1u &&
+            if (!step_staged_swa && fork_top2_ready && num_free_fork_slots > 0 && dec_slots.size() == 1u &&
                 !engine->reqs.at(dec_slots[0].req_id).checks_tokens() &&
                 dec_slots[0].k_neural >= (c1_dink_planned ? 1 : 2) && sam_fork_compatible &&
                 (total_verify_rows + 1 <= verify_limit)) {
@@ -6189,11 +6315,11 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             engine->step_committed_mutation = true;
             if (B_snap > 0) {
                 auto tsnap = dp ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                if (solo_prep) ++engine->kv_solo_preps;
-                if (solo_prep || (engine->tp4_runtime.kv_batch_snapshot_enabled() && B_snap > 1)) {
-                    if (!engine->tp4_runtime.kv_pool().snapshot_slots_for_spec_batch(
+                if (step_staged_swa) {
+                    if (!engine->tp4_runtime.kv_pool().begin_staged_spec_pass(
+                            v_slots.data(), v_positions.data(), total_verify_rows,
                             snap_slot_ids.data(), snap_ks.data(), B_snap, engine->tp4_runtime.stream())) {
-                        std::fprintf(stderr, "[ds41_engine] rank=0 batch spec snapshot failed: tearing down mesh\n");
+                        std::fprintf(stderr, "[ds41_engine] rank=0 staged spec snapshot failed: tearing down mesh\n");
                         if (engine->cluster.is_active()) {
                             engine->cluster.mark_poisoned();
                             abort_cluster_fatal_locked(engine);
@@ -6204,12 +6330,11 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         return DS41_ERR_INTERNAL;
                     }
                 } else {
-                    for (int b = 0; b < B_snap; ++b) {
-                        if (!engine->tp4_runtime.kv_pool().snapshot_slot_for_spec(
-                                snap_slot_ids[static_cast<size_t>(b)],
-                                snap_ks[static_cast<size_t>(b)],
-                                engine->tp4_runtime.stream())) {
-                            std::fprintf(stderr, "[ds41_engine] rank=0 spec snapshot failed: tearing down mesh\n");
+                    if (solo_prep) ++engine->kv_solo_preps;
+                    if (solo_prep || (engine->tp4_runtime.kv_batch_snapshot_enabled() && B_snap > 1)) {
+                        if (!engine->tp4_runtime.kv_pool().snapshot_slots_for_spec_batch(
+                                snap_slot_ids.data(), snap_ks.data(), B_snap, engine->tp4_runtime.stream())) {
+                            std::fprintf(stderr, "[ds41_engine] rank=0 batch spec snapshot failed: tearing down mesh\n");
                             if (engine->cluster.is_active()) {
                                 engine->cluster.mark_poisoned();
                                 abort_cluster_fatal_locked(engine);
@@ -6218,6 +6343,23 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                                 pf_guard.release_outer_owner();
                             }
                             return DS41_ERR_INTERNAL;
+                        }
+                    } else {
+                        for (int b = 0; b < B_snap; ++b) {
+                            if (!engine->tp4_runtime.kv_pool().snapshot_slot_for_spec(
+                                    snap_slot_ids[static_cast<size_t>(b)],
+                                    snap_ks[static_cast<size_t>(b)],
+                                    engine->tp4_runtime.stream())) {
+                                std::fprintf(stderr, "[ds41_engine] rank=0 spec snapshot failed: tearing down mesh\n");
+                                if (engine->cluster.is_active()) {
+                                    engine->cluster.mark_poisoned();
+                                    abort_cluster_fatal_locked(engine);
+                                } else {
+                                    engine->engram_store.finish_batch(false);
+                                    pf_guard.release_outer_owner();
+                                }
+                                return DS41_ERR_INTERNAL;
+                            }
                         }
                     }
                 }
@@ -6540,7 +6682,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
 
                 const bool used_bv = (!used_fork_exact_fp64 && sds.bv_idx >= 0 &&
                                       static_cast<size_t>(sds.bv_idx) < bv_outs.size());
-                int32_t step_emit_toks[std::max(ds41::spec_fork::kMaxEmittedTokens, ds41::kv_layout::kMaxCopyK + 1)]{};
+                int32_t step_emit_toks[std::max(ds41::spec_fork::kMaxEmittedTokens, ds41::staged_swa::kMaxCopyKLong + 1)]{};
                 int step_emit_n = 0;
                 int accepted_primary = 0;
                 bool took_sibling = false;
@@ -7180,16 +7322,19 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 } else {
                     const bool k0_needs_dspark_commit =
                         !snap_slot_ids.empty() && engine->tp4_runtime.has_dspark() && !use_spec_eagle3;
-                    if (k0_needs_dspark_commit && emitted > 0 && (!req_done || (engine->prefix_park_enabled && !r.cancelled))) {
+                    const bool k0_needs_commit = k0_needs_dspark_commit || step_staged_swa;
+                    if (k0_needs_commit && (emitted > 0 || step_staged_swa) &&
+                        (!req_done || (engine->prefix_park_enabled && !r.cancelled))) {
                         // Mandatory Invariant 1: Mixed-K verify batch skipped auto-seeding because
-                        // another slot had more than one row; commit DSpark window for BOTH active AND finishing
-                        // parked slots BEFORE finish_request_tp4_locked marks ckpt 1 resident!
+                        // another slot had more than one row; commit DSpark window (and staged SWA
+                        // rows when step_staged_swa) for BOTH active AND finishing parked slots
+                        // BEFORE finish_request_tp4_locked marks ckpt 1 resident!
                         trunc_items.push_back({
                             sds.slot_id,
                             sds.base_pos + emitted,
                             -1,
-                            sds.batch_offset,
-                            sds.base_pos,
+                            (k0_needs_dspark_commit && emitted > 0) ? sds.batch_offset : -1,
+                            (k0_needs_dspark_commit && emitted > 0) ? sds.base_pos : -1,
                         });
                     }
                     if (sds.k_slot == 0 && s_i == 0u && emitted > 0 && !quarantined && (c1_adapt_depth_step || c1_pld_step)) {
@@ -7199,7 +7344,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                             0, 0, emitted, mod_ms0, base_spec_k_cap, engine->c1_adapt_cfg);
                     }
                     if (req_done && engine->end_early_enabled && !is_fork_slot0 &&
-                        (!engine->prefix_park_enabled || r.cancelled || !k0_needs_dspark_commit)) {
+                        (!engine->prefix_park_enabled || r.cancelled || !k0_needs_commit)) {
                         // Immediate slot release on same step (no truncate/DSpark-commit dependency!)
                         step_had_finish = true;
                         if (finish_request_tp4_locked(engine, sds.req_id) != DS41_OK) return DS41_ERR_INTERNAL;
@@ -7324,7 +7469,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         trunc_dspark_rows > 0 && !engine->tp4_runtime.can_defer_dspark_window_commit(trunc_dspark_rows);
                     const bool both_commits_flush = (fork_dspark_rows > 0 && trunc_dspark_rows > 0);
                     const bool any_dspark_sync_commit = fork_sync_commit || trunc_sync_commit || both_commits_flush;
-                    const bool can_defer_trunc = !any_dspark_sync_commit &&
+                    const bool can_defer_trunc = !step_staged_swa && !any_dspark_sync_commit &&
                         ds41::ctrl::should_defer_truncate_broadcast(
                             engine->ctrl_coalesce_trunc_enabled,
                             static_cast<int>(engine->reqs.size()),
