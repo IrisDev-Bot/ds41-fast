@@ -2091,7 +2091,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         // The skip knob is stale once the side stream runs the FFN projection (not in this window).
         if (l2pf_windows::skip_ring_l2pf_for_deferred_mhc(
                 env_ring_wait_l2pf_skip_when_mhc_deferred(), mhc_behind_ar_, comm_.ar_overlap_supported,
-                ds41::mhc_behind_ar::side_stream_ffn(mhc_side_mode_) && (mhc_side_decode_scope_ || mhc_side_prefill_))) return;
+                ds41::mhc_behind_ar::side_stream_ffn(mhc_side_mode_) && mhc_side_decode_scope_)) return;
         if (!env_ring_wait_l2pf() || !comm_.set_next_l2_prefetch) return;
         const int next_lid = layer_id + 1;
         const bool w1_tail = comm_.set_next_l2_prefetch_third && mhc_side_decode_scope_ && l2pf_windows::w1_tail(M);

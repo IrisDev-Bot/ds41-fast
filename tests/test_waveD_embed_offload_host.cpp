@@ -804,7 +804,7 @@ void test_runtime_wiring() {
     CHECK(count("29_decode_forward.cuh", "stage_embed_rows(") == 1 && count("32_dspark_draft.cuh", "stage_embed_rows(") == 1);
     // 32_dspark_draft.cuh reads the table itself only for the causal refiner, which init() refuses to combine.
     CHECK(count("32_dspark_draft.cuh", "ew.data") == 4);
-    CHECK(count("22_init_lifecycle.cuh", "weights_->embed_cache() && (causal_refiner_w_.valid || d_c1_)") == 1);
+    CHECK(count("22_init_lifecycle.cuh", "weights_->embed_cache() && causal_refiner_w_.valid") == 1);
 }
 
 } // namespace

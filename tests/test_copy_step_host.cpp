@@ -496,9 +496,7 @@ struct Tails {
                 int step_emit_n = 0, accepted_primary = 0;
                 bool took_sibling = false;
                 int32_t hit_fork_idx = -1, cut_hit = 0, end_hit = 0;
-                // No draft of the GPU pipeline, no fork, no block verify.
-                struct Packet { int accepted_primary, hit, count; int32_t tokens[16]; int reason; };
-                const Packet* packet = nullptr;
+                // No fork, no block verify.
                 struct { int accepted_primary, num_emitted; bool took_sibling; int32_t emitted_tokens[16]; } fork_vr{};
                 struct Block { int accepted_drafts, fork_took_sib_idx; int32_t final_token, fork_sib_bonus_tok, fork_sib_bonus_tok2; };
                 const std::vector<Block> bv_outs;
@@ -507,6 +505,7 @@ struct Tails {
                 const int32_t fork_depths[4]{}, fork_alt_toks[4]{}, fork_lens[4]{}, fork_sib_batch_rows[4]{}, fork_cont_toks[8]{};
 #include "live.inc"
 #include "accept.inc"
+                (void)hit_fork_idx;
                 const bool grammar_inc_check = false, quarantined = false;
                 const auto check_sampled_row = [](const Chat&, uint64_t, const Drawn&) { return true; };
                 const auto advance_req_grammar_locked = [](const Chat&, uint64_t, int32_t, bool&) { return true; };

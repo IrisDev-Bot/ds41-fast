@@ -195,11 +195,7 @@ inline constexpr bool one_node_side_stream(bool enabled, bool decode_segment, Mh
 
 // The side stream is used only inside decode graph segments (captured or
 // eager). Prefill and every other caller keep the single-stream order, which
-// left TTFT +7-10 ms on short prompts (M 77-117, eager) in the first TP4 A/B.
-// DS41_MHC_SIDE_STREAM_PREFILL=1 (diagnostic only) also allows it there.
-inline bool parse_mhc_side_stream_prefill(const char* v) noexcept {
-    return v != nullptr && v[0] == '1' && v[1] == '\0';
-}
+// avoids the TTFT regression observed on short TP4 prompts.
 
 // DS41_MHC_SIDE_STREAM_PRIO=low creates the side stream at the least priority;
 // anything else (default) at the greatest. With DS41_GRAPH_NODE_PRIO=1 (opt-in),

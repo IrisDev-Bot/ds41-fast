@@ -26,7 +26,6 @@
 #endif
 
 #include "ds41_arm64_wfet.hpp"
-#include "ds41_c1_gpu_pipeline.cuh"
 #include "ds41_config.h"
 #include "ds41_ctrl_fastpath.hpp"
 #include "ds41_fast.h"
@@ -984,7 +983,7 @@ void test_decode_batches_stay_long() {
 
 // The worker knows from the command alone that a decode step belongs to the only request (DS41_TP2_ENGRAM_IN_WAIT).
 void test_lone_request_flag() {
-    for (const uint32_t others : {0u, 8u, 16u, kFwdFlagDisablePbCert, kFwdFlagGlpDisable, ds41::c1_pipe::kCommandMask}) {
+    for (const uint32_t others : {0u, 8u, 16u, kFwdFlagDisablePbCert, kFwdFlagGlpDisable, kFwdFlagReservedC1PipeMask}) {
         for (const uint32_t lone : {0u, kFwdFlagLoneRequest}) {
             Fwd f = prefill(5, true, 7u);
             f.prompt_total_len = 0u;

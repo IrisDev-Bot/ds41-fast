@@ -1103,8 +1103,6 @@ namespace ds41::longctx {
 struct PackedIndexQuery;
 } // namespace ds41::longctx
 
-namespace ds41::c1_pipe { struct Device; struct Plan; struct State; }
-
 namespace ds41::runtime {
 
 // ============================================================================
@@ -1743,7 +1741,6 @@ public:
     uint64_t batched_snapshot_slots() const noexcept { return batched_snapshot_slots_; }
     uint64_t legacy_snapshot_calls() const noexcept { return legacy_snapshot_calls_; }
     bool truncate_slot(int slot_id, int new_len, cudaStream_t stream = nullptr, bool device_committed = false);
-    bool queue_c1_rollback(const c1_pipe::Plan& plan, c1_pipe::Device* dev, cudaStream_t stream);
     bool ensure_compressed_capacity(int slot_id, int src_idx, int min_comp_len, cudaStream_t stream);
     int  slot_page_count(int slot_id, int src_idx) const noexcept;
     void rollback_compressed_capacity(int slot_id, int src_idx, int old_pages, int old_comp_len, cudaStream_t stream);
@@ -1754,7 +1751,7 @@ public:
     bool prepare_fork_slot(int src_slot, int fork_slot, int base_pos, int j_star, cudaStream_t stream);
     bool finish_fork_slot(int src_slot, int fork_slot, bool took_sibling, int base_pos, int j_star, cudaStream_t stream);
     bool prepare_fork_slots(int src_slot, int num_forks, const int* fork_slots, int base_pos, const int* j_stars, cudaStream_t stream, const int* fork_lens = nullptr, bool solo_prep = false);
-    bool finish_fork_slots(int src_slot, int winner_idx, cudaStream_t stream, int win_fork_kv_len = 1, bool device_committed = false);
+    bool finish_fork_slots(int src_slot, int winner_idx, cudaStream_t stream, int win_fork_kv_len = 1);
     bool has_active_fork() const noexcept { return num_active_forks_ > 0; }
     // Rows from `pos` on are drafts that may be taken back.
     bool spec_armed(int slot, int pos) const noexcept {
@@ -2586,7 +2583,6 @@ struct EngramRuntimeProvider {
     // Bytes that it takes after the experts have their memory. auto_headroom_mib() was measured with them.
     std::function<size_t(int max_prefill_chunk)> startup_bytes;
     std::function<void()> finish_prefetch;
-    std::function<bool(c1_pipe::State&, engram_dpf::DsparkStreamMailbox*)> start_c1_prefetch;
 
     // Arm or disarm two-phase async background prefill Engram sparse-A2A RoCE
     // AFTER all pre-layer `peer_links_` host collectives (`cluster_all_ranks_ok`, lazy CQSP-64)
@@ -3326,13 +3322,6 @@ public:
 
     void reset_dspark_window_slot(int slot_id) noexcept;
     void truncate_dspark_window_slot(int slot_id, int new_len) noexcept;
-
-    c1_pipe::State* c1_pipeline() noexcept { return h_c1_; }
-
-    // Rank zero only. A miss leaves the draft untouched for CMD_DRAFT_DSPARK.
-    bool try_reuse_c1_draft(int slot, int token, int anchor, int k, const SampleParams& sp,
-                            double coupling, int32_t* tokens, float* conf, bool& reused,
-                            std::string* err_out);
 
     // Target 1: Incremental draft-depth Engram L1 GPU->CPU mailbox
     const ds41::engram_dpf::DsparkStreamMailbox* dspark_stream_mailbox() const noexcept {
@@ -4915,7 +4904,6 @@ private:
     bool           mhc_side_decode_scope_ = false; // inside run_decode_graph_segment's layer loop
     bool           mhc_one_node_side_     = false; // DS41_TP1_MHC_SIDE=1 on one node (startup snapshot)
     l2pf_windows::Span l2pf_head_span_{}; // DS41_L2PF_W1_WQB_TAIL: LM head behind the running segment, or empty
-    bool           mhc_side_prefill_      = false; // DS41_MHC_SIDE_STREAM_PREFILL=1 (diagnostic)
     bool           forward_is_prefill_    = false; // true while forward_tokens runs a prefill batch
     unsigned       decode_m192_mask_      = 0u;    // DS41_DECODE_M192_FAST (default 94, startup snapshot)
     // One bit of it for this pass. False for every prefill chunk, whatever its size, and for sharded prefill.
@@ -5569,8 +5557,6 @@ private:
     DraftSparseSupportRow last_draft_sparse_rows_[kMaxSpecK]{};
     void unpack_top8_draft(const gumbel_top8::DsparkTop8Out* proposals, int B, int K,
                            int32_t* tokens, float* conf);
-    c1_pipe::State* h_c1_ = nullptr;
-    c1_pipe::State* d_c1_ = nullptr;
     ds41::engram_dpf::DsparkStreamMailbox* h_dspark_stream_mb_ = nullptr; // mapped host mailbox
     ds41::engram_dpf::DsparkStreamMailbox* d_dspark_stream_mb_ = nullptr; // device alias of mailbox
     uint64_t         dspark_stream_gen_     = 0ULL;

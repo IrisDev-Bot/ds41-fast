@@ -802,9 +802,6 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine, ds41::ph
             } else {
                 (void)engine->tp4_runtime.set_proposal_scales(1.0f, 1.0f, false);
             }
-            // An explicit draft is always a miss. Stop a discarded C1 reader
-            // before rearming the shared mailbox for ordinary GPU publication.
-            if (engine->tp4_runtime.c1_pipeline()) engine->engram_store.finish_draft_prefetch();
             const auto* mailbox = engine->tp4_runtime.prepare_dspark_stream_mailbox(B, spec_k_cmd);
             engine->engram_store.start_draft_prefetch(
                 slot_ids.data(), token_ids.data(), positions.data(), B, spec_k_cmd, mailbox);
@@ -1246,7 +1243,6 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine, ds41::ph
                     vis_tx_guard.armed = false; // ownership transferred to s.has_vision_roce_tx
                     return worker_advance_prefill_slice_locked(engine, /*start=*/true);
                 }
-                ds41::c1_pipe::arm(engine->tp4_runtime.c1_pipeline(), fwd_flags, engine->spec_gcouple);
                 if (is_prefill) {
                     engine->tp4_runtime.tp2_set_lone_request((fwd_flags & kFwdFlagLoneRequest) != 0u, 0u);
                     nvme_kv_sync_offload_decode_pause_locked(engine, /*in_decode_step=*/false);
@@ -1299,19 +1295,11 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine, ds41::ph
                                      : is_paired_32k    ? "forward_tokens_paired_32k" : "forward_tokens",
                                      ferr.c_str());
                     }
-                    if (auto* ps = engine->tp4_runtime.c1_pipeline(); ps && ps->prefetch_started) {
-                        engine->engram_store.request_cancel_nonblocking();
-                        pf_guard.release_outer_owner();
-                    }
                     return DS41_ERR_INTERNAL;
                 }
                 if (!engine->tp4_runtime.agree_cold_shield(fout.cold_shield)) return DS41_ERR_INTERNAL;
                 vis_tx_guard.armed = false;
-                if (auto* ps = engine->tp4_runtime.c1_pipeline(); ps && ps->prefetch_started) {
-                    pf_guard.release_outer_owner(); // The next draft already owns the caches.
-                } else {
-                    pf_guard.mark_success_preserve_lookahead();
-                }
+                pf_guard.mark_success_preserve_lookahead();
                 if (lm_group.count > 0) {
                     const int last = lm_group.first(lm_group.count - 1);
                     prime_hfd_after_prefill_forward_locked(engine, slot_ids.data() + last, positions.data() + last,

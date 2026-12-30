@@ -77,7 +77,7 @@ inline constexpr Decision decide(int world_size, const char* env, bool ids_on_gp
     if (!want) return {};
     if (!ids_on_gpu) return {true, false, nullptr};
     return {false, env_is_explicitly_set(env),
-            "DS41_C1_GPU_PIPELINE and the causal refiner embed token ids that only the GPU knows"};
+            "the causal refiner embeds token ids that only the GPU knows"};
 }
 
 // ---- Row checksum ----------------------------------------------------------------------------------------

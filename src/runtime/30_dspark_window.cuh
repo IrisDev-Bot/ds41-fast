@@ -180,7 +180,6 @@ bool Ds41Tp4Runtime::flush_and_sync_pending_dspark_window(
 
 void Ds41Tp4Runtime::reset_dspark_window_slot(int slot_id) noexcept {
     clear_inflight_dspark_win_slot(slot_id);
-    if (auto* ps = h_c1_; ps && ps->plan.slot == slot_id) ps->discard();
     if (pending_dspark_seed_ && pending_dspark_seed_count_ > 0) {
         bool any_left = false;
         for (int i = 0; i < pending_dspark_seed_count_; ++i) {
@@ -235,8 +234,6 @@ void Ds41Tp4Runtime::reset_dspark_window_slot(int slot_id) noexcept {
 }
 
 void Ds41Tp4Runtime::truncate_dspark_window_slot(int slot_id, int new_len) noexcept {
-    if (auto* ps = h_c1_; ps && ps->reusable && ps->plan.slot == slot_id)
-        ps->discard();
     if (pending_dspark_seed_ && pending_dspark_seed_count_ > 0) {
         bool any_left = false;
         for (int i = 0; i < pending_dspark_seed_count_; ++i) {
@@ -887,18 +884,6 @@ bool Ds41Tp4Runtime::commit_dspark_window_from_batch_impl(
             slot_ids, batch_rows, positions, count)) {
         if (err_out) *err_out = "Invalid or uncaptured slot_id, batch_row, or position in commit_dspark_window_from_batch";
         return false;
-    }
-
-    if (auto* ps = h_c1_; ps && ps->awaiting_commit) {
-        if (!ps->matches_commit(slot_ids, batch_rows, positions, count)) {
-            if (err_out) *err_out = "C1 verified tap rows disagree with host commit";
-            return false;
-        }
-        for (int i = 0; i < count; ++i) record_dspark_win_pos(slot_ids[i], positions[i]);
-        mark_inflight_dspark_win_slots(slot_ids, count);
-        ps->awaiting_commit = false;
-        ps->reusable = !ps->current().packet.reason;
-        return true;
     }
 
     // DS41_EARLY_WORK bit 2: every row of this verify pass is already seeded in the staging buffer
@@ -1699,8 +1684,7 @@ bool Ds41Tp4Runtime::init_draft_vocab_packed(ds41::draft_vocab::Mode mode, std::
     return true;
 }
 
-// True if the small vocabulary fits every request of the batch. A draft that is queued behind the target pass has only the
-// last token before that pass; try_reuse_c1_draft() asks again.
+// True if the small vocabulary fits every request of the batch.
 bool Ds41Tp4Runtime::draft_vocab_small(const int32_t* slot_ids, const int32_t* tokens, const int32_t* anchor_positions,
                                        const ds41::SampleParams* sample_params, int B) const noexcept {
     namespace dv = ds41::draft_vocab;

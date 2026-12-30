@@ -575,7 +575,7 @@ void test_exact_verify_needs_no_shield() {
     const size_t gate = step.rfind("if (engine->tp4_runtime.cold_shield_enabled()", arm);
     CHECK(gate != std::string::npos);
     const std::string cond = step.substr(gate, arm - gate);
-    for (const char* need : {"dec_slots.size() == 1u", "!keep_logits_eff", "pipe_cmd == 0u", "!dec_slots[0].use_block_verify",
+    for (const char* need : {"dec_slots.size() == 1u", "!keep_logits_eff", "!dec_slots[0].use_block_verify",
                              "!dec_slots[0].used_copy_draft"}) {
         CHECK(cond.find(need) != std::string::npos);
     }

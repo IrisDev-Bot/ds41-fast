@@ -162,7 +162,6 @@ bool Ds41Tp4Runtime::prepare_l20_resume(int slot_id, int donor_slot, int boundar
         if (!finish_pending_async_checkpoint(err_out)) return false;
     }
     if (!flush_and_sync_pending_dspark_window(err_out)) return false;
-    if (auto* ps = h_c1_) ps->discard();
 
     const int from = std::min(boundary, std::max(0, prompt_len - l20::kTrapRows));
     if (boundary - from > cfg_.max_batch_tokens) return refuse("frontier exceeds max_batch_tokens in prepare_l20_resume");

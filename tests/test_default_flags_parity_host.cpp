@@ -1,7 +1,5 @@
 // Verifies the header-exposed C++ production defaults (when DS41_* env vars
-// are unset) against the release recipe, plus strict override handling. The
-// recipe matches the legacy 48-flag profile except DS41_C1_GPU_PIPELINE, which
-// is now opt-in.
+// are unset) against the release recipe, plus strict override handling.
 // (Runtime-TU-only flags such as DS41_BATCH_INVARIANT_EXACT, DS41_CDFP16_RS,
 // DS41_PP_FUSE_P43B, DS41_LONGCTX_CERT_PRUNE, DS41_PB_CERT_BV,
 // DS41_PREFILL_CHUNK, and DS41_PROFILE_* are compiled in src/runtime/ and
@@ -10,7 +8,6 @@
 #include "ds41_block_verify.hpp"
 #include "ds41_c1_adaptive_depth.hpp"
 #include "ds41_c1_decode.hpp"
-#include "ds41_c1_gpu_pipeline.cuh"
 #include "ds41_c1_opt_tree.hpp"
 #include "ds41_c1_routing_tree.hpp"
 #include "ds41_c1_tree_cost_v2.hpp"
@@ -76,7 +73,6 @@ int main() {
         "DS41_P41B_DENSE",
         "DS41_DSPARK_HEAD_PACKED5",
         "DS41_INLINE_W2_SCALES",
-        "DS41_C1_GPU_PIPELINE",
         "DS41_C1_ROUTING_TREE",
         "DS41_C1_TREE_COST_V2",
         "DS41_C1_TREE_MAX_FORKS",
@@ -85,7 +81,6 @@ int main() {
         "DS41_YTREE_FORK_CONT",
         "DS41_YTREE_FORK_MAX_LEN",
         "DS41_DSPARK_INGRAPH_YCONT",
-        "DS41_C1_P43D",
         "DS41_CED_P42D",
         "DS41_CED_P42D_FUSE_SHARED",
         "DS41_CED_W2_P24B_MIN_M",
@@ -141,7 +136,6 @@ int main() {
         "DS41_PREFILL_INDEXER_Q8",
         "DS41_MHC_BEHIND_AR",
         "DS41_MHC_SIDE_STREAM",
-        "DS41_MHC_SIDE_STREAM_PREFILL",
         "DS41_GRAPH_NODE_PRIO",
         "DS41_MHC_SHARDED",
         "DS41_L2PF_WINDOWS",
@@ -210,7 +204,6 @@ int main() {
     assert(ds41::decode_fused::dense_load_mode() == ds41::decode_fused::DenseLoad::Wide);
     assert(ds41::p37d::env_dspark_head_packed5() == true);
     assert(ds41::decode_moe_lpt::inline_w2_enabled() == true);
-    assert(ds41::c1_pipe::enabled() == false);
     assert(ds41::c1::default_on(std::getenv("DS41_C1_ROUTING_TREE")) == true);
     assert(ds41::c1::TreeCostV2Config::from_env().enabled == true);
     assert(ds41::c1::TreeCostV2Config::from_env().digest_u64() != 0ULL);
@@ -224,7 +217,6 @@ int main() {
     assert(top8.bayes_top16 == true);
     assert(top8.hybrid_toprace == false);
     assert(top8.ingraph_ycont == 2);
-    assert(ds41::c1::default_on(std::getenv("DS41_C1_P43D")) == true);
     assert(ds41::ced_w2_p24b::env_p42d_fuse_shared() == true);
     assert(ds41::ced_w2_p24b::env_ced_w2_p24b_min_m() == 320);
     assert(ds41::ced_w2_p24b::env_m1_p24b() == false);
@@ -270,7 +262,6 @@ int main() {
     assert(ds41::decode_fused::parse_router_sort4("0") == false);
     assert(ds41::mhc_behind_ar::env_mhc_behind_ar() == true);
     assert(ds41::mhc_behind_ar::env_mhc_side_stream() == ds41::mhc_behind_ar::MhcSideStreamMode::kCoreAndFfn);
-    assert(ds41::mhc_behind_ar::parse_mhc_side_stream_prefill(std::getenv("DS41_MHC_SIDE_STREAM_PREFILL")) == false);
     assert(ds41::mhc_behind_ar::env_graph_node_prio() == false);
     assert(ds41::mhc_sharded::env_mhc_sharded() == true);
     // v0.7.9: L2 prefetch in all four decode wait windows (four-node A/B). v0.8.0: bit 16, post-arrival.
@@ -401,8 +392,6 @@ int main() {
     assert(ds41::p37d::env_dspark_head_packed5() == false);
     setenv("DS41_INLINE_W2_SCALES", "0", 1);
     assert(ds41::decode_moe_lpt::inline_w2_enabled() == false);
-    setenv("DS41_C1_GPU_PIPELINE", "1", 1);
-    assert(ds41::c1_pipe::enabled() == true);
     setenv("DS41_C1_TREE_MAX_FORKS", "2", 1);
     assert(ds41::gumbel_top8::env_c1_tree_max_forks(true) == 2);
     setenv("DS41_CED_P42D_FUSE_SHARED", "0", 1);

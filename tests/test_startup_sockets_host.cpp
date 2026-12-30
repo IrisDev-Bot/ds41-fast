@@ -12,7 +12,6 @@
 #define _DARWIN_C_SOURCE 1
 #endif
 
-#include "ds41_c1_gpu_pipeline.cuh"
 #include "ds41_config.h"
 #include "ds41_ctrl_fastpath.hpp"
 #include "ds41_fork_wire.hpp"
