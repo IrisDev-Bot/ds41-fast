@@ -258,6 +258,9 @@ $(BUILD)/test_prefix_gate_host: tests/test_prefix_gate_host.cpp include/ds41_pre
 $(BUILD)/test_prefix_micro_cont_host: tests/test_prefix_micro_cont_host.cpp include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_prefix_image.hpp include/ds41_glp.hpp include/ds41_startup_agree.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_prefix_micro_cont_host.cpp -o $@
 
+$(BUILD)/test_cached_triple_trap_host: tests/test_cached_triple_trap_host.cpp include/ds41_decode_graph.hpp include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_prefix_image.hpp include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) tests/test_cached_triple_trap_host.cpp -o $@
+
 $(BUILD)/test_l20_ckpt_host: tests/test_l20_ckpt_host.cpp include/ds41_l20_ckpt.hpp include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_tp_layout.hpp include/ds41_prefill_pingpong.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_l20_ckpt_host.cpp -o $@
 
@@ -1426,7 +1429,7 @@ test-host: $(BUILD)/test_decode_ar_wo_host $(BUILD)/test_prefill_17k_host $(BUIL
 test-host: $(BUILD)/test_c1_ttft_nonmoe_host $(BUILD)/test_prefill_xray_host
 test-host: $(BUILD)/test_c1_decode_host $(BUILD)/test_prefill_overlap_host
 test-host: $(BUILD)/test_dsbody_host $(BUILD)/test_packed_only_kv_host $(BUILD)/test_b2_adapter_host $(BUILD)/test_dual_mb_w2_host $(BUILD)/test_longctx_shared_idx_host
-test-host: $(BUILD)/test_prefix_resume_host $(BUILD)/test_prefix_cancel_park_host $(BUILD)/test_reuse_cost_host $(BUILD)/test_prefix_split_host $(BUILD)/test_followup_pass_host $(BUILD)/test_prefix_share_host $(BUILD)/test_prefix_branches_host $(BUILD)/test_prefix_inflight_host $(BUILD)/test_prefix_gate_host $(BUILD)/test_prefix_micro_cont_host $(BUILD)/test_l20_ckpt_host $(BUILD)/test_pre_think_ckpt_host $(BUILD)/test_prefill_thresholds_host $(BUILD)/test_prefix_image_host
+test-host: $(BUILD)/test_prefix_resume_host $(BUILD)/test_prefix_cancel_park_host $(BUILD)/test_reuse_cost_host $(BUILD)/test_prefix_split_host $(BUILD)/test_followup_pass_host $(BUILD)/test_prefix_share_host $(BUILD)/test_prefix_branches_host $(BUILD)/test_prefix_inflight_host $(BUILD)/test_prefix_gate_host $(BUILD)/test_prefix_micro_cont_host $(BUILD)/test_cached_triple_trap_host $(BUILD)/test_l20_ckpt_host $(BUILD)/test_pre_think_ckpt_host $(BUILD)/test_prefill_thresholds_host $(BUILD)/test_prefix_image_host
 TEST_JOBS ?= 1
 # Background-thread timer/scheduling tests from TP1_HOST_BINS / TP2_HOST_BINS
 # run in SERIAL_HOST_TESTS after the parallel pool to avoid 4-core starvation.
@@ -1484,6 +1487,7 @@ HOST_TESTS += ./$(BUILD)/test_prefix_branches_host
 HOST_TESTS += ./$(BUILD)/test_prefix_inflight_host
 HOST_TESTS += ./$(BUILD)/test_prefix_gate_host
 HOST_TESTS += ./$(BUILD)/test_prefix_micro_cont_host
+HOST_TESTS += ./$(BUILD)/test_cached_triple_trap_host
 HOST_TESTS += ./$(BUILD)/test_l20_ckpt_host
 HOST_TESTS += ./$(BUILD)/test_pre_think_ckpt_host
 HOST_TESTS += ./$(BUILD)/test_prefill_slice_host
@@ -1806,6 +1810,9 @@ $(ASAN_BUILD)/test_prefix_gate_host: tests/test_prefix_gate_host.cpp include/ds4
 $(ASAN_BUILD)/test_prefix_micro_cont_host: tests/test_prefix_micro_cont_host.cpp include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_prefix_image.hpp include/ds41_glp.hpp include/ds41_startup_agree.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_prefix_micro_cont_host.cpp -o $@
 
+$(ASAN_BUILD)/test_cached_triple_trap_host: tests/test_cached_triple_trap_host.cpp include/ds41_decode_graph.hpp include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_prefix_image.hpp include/ds41_config.h | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) tests/test_cached_triple_trap_host.cpp -o $@
+
 $(ASAN_BUILD)/test_l20_ckpt_host: tests/test_l20_ckpt_host.cpp include/ds41_l20_ckpt.hpp include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_tp_layout.hpp include/ds41_prefill_pingpong.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_l20_ckpt_host.cpp -o $@
 
@@ -2115,6 +2122,7 @@ ASAN_BINS := \
 	$(ASAN_BUILD)/test_prefix_inflight_host \
 	$(ASAN_BUILD)/test_prefix_gate_host \
 	$(ASAN_BUILD)/test_prefix_micro_cont_host \
+	$(ASAN_BUILD)/test_cached_triple_trap_host \
 	$(ASAN_BUILD)/test_l20_ckpt_host \
 	$(ASAN_BUILD)/test_pre_think_ckpt_host \
 	$(ASAN_BUILD)/test_prefix_image_host \

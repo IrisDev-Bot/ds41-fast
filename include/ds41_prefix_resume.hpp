@@ -732,6 +732,33 @@ inline bool continuation_chunks_in_class(int32_t rows, int32_t first, int32_t ch
     return true;
 }
 
+// True if a text continuation of `rows` rows starting with `first` keeps every chunk in the
+// unified BINV text prefill class: either `<= kBinvSmallMaxM` (1..1024, prefill kernels) or
+// `dispatch_class(m, th) == cls`.
+inline bool continuation_chunks_in_text_class(int32_t rows, int32_t first, int32_t chunk, uint32_t cls,
+                                              const DispatchThresholds& th) noexcept {
+    const int32_t c = long_lane_chunk(chunk);
+    if (first <= 0 || first > chunk || first > rows || c <= 0) return false;
+    auto ok_m = [&](int32_t m) noexcept { return m <= kBinvSmallMaxM || dispatch_class(m, th) == cls; };
+    if (!ok_m(first)) return false;
+    int32_t rest = rows - first;
+    while (rest > 0) {
+        const int32_t m = std::min(rest, c);
+        if (!ok_m(m)) return false;
+        rest -= m;
+    }
+    return true;
+}
+
+// True when a batched multi-request text prefill of `total_rows` ran in the unified BINV prefill
+// class (`<= max_record_rows`, text-only) and may record per-slot provenance identical to a solo
+// prefill chunk.
+inline constexpr bool packed_batch_records_provenance(bool binv_exact, int32_t total_rows,
+                                                      bool text_only,
+                                                      int32_t max_record_rows) noexcept {
+    return binv_exact && text_only && total_rows > 0 && total_rows <= max_record_rows;
+}
+
 // DS41_PREFIX_MICRO_CONT: continuation of 1..1024 rows from the prompt-end checkpoint.
 //
 // Let B be the first row of the cold run's last chunk and F = P - B its rows. Every recomputed row
@@ -753,13 +780,21 @@ inline bool continuation_chunks_in_class(int32_t rows, int32_t first, int32_t ch
 // Checkpoint id for continuation-only pre-<think> checkpoint at P - 1 (see ds41_pre_think_ckpt.hpp).
 inline constexpr int32_t kCkptPreThink = 2;
 
+inline constexpr bool is_prompt_end_ckpt(int32_t ckpt_id, bool ckpt1_prompt_end) noexcept {
+    return ckpt_id == 0 || (ckpt_id == 1 && ckpt1_prompt_end);
+}
+inline constexpr bool is_cont_prompt_end_ckpt(int32_t ckpt_id, bool ckpt1_prompt_end) noexcept {
+    return ckpt_id == 0 || ckpt_id == kCkptPreThink || (ckpt_id == 1 && ckpt1_prompt_end);
+}
+
 inline CkptGateResult micro_continuation_gate(int32_t ckpt_id, int32_t hit, int32_t prompt_len, int32_t chunk,
-                                              const Provenance& prov, const DispatchThresholds& th) noexcept {
+                                              const Provenance& prov, const DispatchThresholds& th,
+                                              bool ckpt1_prompt_end = false) noexcept {
     CkptGateResult r;
     const int32_t c = long_lane_chunk(chunk);
     const int32_t rows = prompt_len - hit;
     if (c <= kBinvSmallMaxM || hit <= 0 || rows <= 0 || rows > kBinvSmallMaxM) return r;
-    if (ckpt_id != 0 && ckpt_id != kCkptPreThink) { // the finish-end checkpoint holds decode-written rows
+    if (!is_cont_prompt_end_ckpt(ckpt_id, ckpt1_prompt_end)) { // an uncertified finish ckpt holds decode-written rows
         r.verdict = CkptGate::kNotPromptEnd;
         return r;
     }
@@ -783,21 +818,28 @@ inline CkptGateResult micro_continuation_gate(int32_t ckpt_id, int32_t hit, int3
 inline CkptGateResult checkpoint_gate(int32_t ckpt_id, int32_t hit, int32_t prompt_len, int32_t chunk,
                                       const Provenance& prov,
                                       const DispatchThresholds& th = DispatchThresholds{},
-                                      bool micro_cont_enabled = false) noexcept {
+                                      bool micro_cont_enabled = false,
+                                      bool ckpt1_prompt_end = false) noexcept {
     CkptGateResult r;
     if (chunk <= kBinvSmallMaxM || hit <= 0 || prompt_len <= 0 || hit > prompt_len) return r;
     if (hit == prompt_len) {
-        r.verdict = (ckpt_id == 0) ? CkptGate::kAllow : CkptGate::kNotPromptEnd;
+        r.verdict = is_prompt_end_ckpt(ckpt_id, ckpt1_prompt_end) ? CkptGate::kAllow : CkptGate::kNotPromptEnd;
         return r;
     }
     if (micro_cont_enabled && prompt_len - hit <= kBinvSmallMaxM) {
-        return micro_continuation_gate(ckpt_id, hit, prompt_len, chunk, prov, th);
+        return micro_continuation_gate(ckpt_id, hit, prompt_len, chunk, prov, th, ckpt1_prompt_end);
     }
     const uint32_t cls = dispatch_class(chunk, th);
     const int32_t cold_c = long_lane_chunk(chunk);
-    const int32_t cold_final = prompt_len - ((prompt_len - 1) / cold_c) * cold_c;
-    if (dispatch_class(cold_final, th) != cls) {
+    const int32_t cold_b = ((prompt_len - 1) / cold_c) * cold_c;
+    const int32_t cold_final = prompt_len - cold_b;
+    const bool small_cold_final_text = micro_cont_enabled && cold_final <= kBinvSmallMaxM;
+    if (dispatch_class(cold_final, th) != cls && !small_cold_final_text) {
         r.verdict = CkptGate::kColdFinalClass;
+        return r;
+    }
+    if (small_cold_final_text && !is_cont_prompt_end_ckpt(ckpt_id, ckpt1_prompt_end)) {
+        r.verdict = CkptGate::kNotPromptEnd;
         return r;
     }
     if (prov.relaxed_end < hit) {
@@ -805,7 +847,33 @@ inline CkptGateResult checkpoint_gate(int32_t ckpt_id, int32_t hit, int32_t prom
         return r;
     }
     const int32_t rows = prompt_len - hit;
-    const int32_t c = long_lane_chunk(chunk);
+    const int32_t c = cold_c;
+    if (small_cold_final_text) {
+        // Text continuation > 1024 rows whose cold final chunk is <= 1024 rows (unified BINV text
+        // prefill class): align the lead-in chunk to `cold_b` so `[cold_b, prompt_len)` runs as the
+        // exact cold final chunk, falling back to balanced text-class splits if needed.
+        const int32_t pre_b = cold_b - hit; // > 0 since rows > kBinvSmallMaxM >= cold_final
+        const int32_t rem_b = pre_b % c;
+        const int32_t align_f = (rem_b == 0) ? c : rem_b;
+        const int32_t n = (rows + c - 1) / c;
+        const int32_t rest = rows - (n - 1) * c;
+        const int32_t cands[4] = {
+            align_f,
+            rest,
+            (rows + n - 1) / n,
+            (n >= 2) ? ((c + rest + 1) / 2) : rest,
+        };
+        for (int32_t f : cands) {
+            if (continuation_chunks_in_text_class(rows, f, chunk, cls, th)) {
+                r.verdict = CkptGate::kAllow;
+                r.first_chunk = f;
+                r.force_prefill_class = (f <= kBinvSmallMaxM);
+                return r;
+            }
+        }
+        r.verdict = CkptGate::kContinuationClass;
+        return r;
+    }
     const int32_t n = (rows + c - 1) / c;
     const int32_t rest = rows - (n - 1) * c;
     const int32_t cands[3] = {rest, (rows + n - 1) / n, (n >= 2) ? ((c + rest + 1) / 2) : rest};

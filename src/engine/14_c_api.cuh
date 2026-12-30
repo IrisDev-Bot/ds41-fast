@@ -2904,7 +2904,8 @@ static ds41_status_t ds41_engine_submit_internal(
                             : ds41::prefix_resume::Provenance{};
                     const auto g = ds41::prefix_image::checkpoint_gate(
                         m.ckpt_id, m.hit_len, static_cast<int32_t>(prompt_len), engine->max_prefill_chunk,
-                        prov, gate_disp, img_marks, engine->prefix_micro_cont_enabled);
+                        prov, gate_disp, img_marks, engine->prefix_micro_cont_enabled,
+                        parked_ckpt1_is_prompt_end_locked(engine, m.slot_id, m.ckpt_id, m.hit_len));
                     if (g.allowed()) {
                         park_gate = g;
                         return true;
@@ -4032,6 +4033,15 @@ static ds41_status_t ds41_engine_submit_internal(
             }
             // A shared child holds no snapshot of its own: the donor keeps the checkpoint.
             r.prompt_ckpt_len = (!shared_parked && park_match.ckpt_id == 0) ? park_match.hit_len : 0;
+            // Consuming exact hit on a certified resident prompt-end ckpt 1: keep zero-copy park if
+            // this request also finishes on token #1, or promote to durable copied ckpt 0 before
+            // decode step 1 mutates the slot (off the TTFT critical path).
+            if (!shared_parked && park_match.exact_full_prompt && park_match.ckpt_id == 1 &&
+                prefix_ok && (engine->prefix_park_enabled || prefix_digest_enabled()) &&
+                ds41::runtime::ResidentSlotCheckpointMeta::should_copy_prompt_ckpt0(
+                    static_cast<int32_t>(prompt_len), engine->parked_mgr.min_prefix_tokens())) {
+                r.pending_prompt_ckpt = true;
+            }
             if (shared_parked) {
                 r.share_link = share_link_of_locked(engine, park_match.slot_id, park_match.hit_len);
                 r.share_link.whole = engine->parked_mgr.branches() && park_match.exact_full_prompt;
@@ -4167,8 +4177,10 @@ static uint64_t submit_shared_beginning(
             const auto& prov = engine->slot_resume_prov[s];
             for (const auto& e : engine->parked_mgr.parked(c.slot_id)->checkpoints) {
                 if (e.seq_len <= c.lcp &&
-                    ds41::prefix_resume::checkpoint_gate(e.ckpt_id, e.seq_len, P, engine->max_prefill_chunk, prov, disp,
-                                                         engine->prefix_micro_cont_enabled).allowed()) {
+                    ds41::prefix_resume::checkpoint_gate(
+                        e.ckpt_id, e.seq_len, P, engine->max_prefill_chunk, prov, disp,
+                        engine->prefix_micro_cont_enabled,
+                        parked_ckpt1_is_prompt_end_locked(engine, c.slot_id, e.ckpt_id, e.seq_len)).allowed()) {
                     reuse = std::max(reuse, e.seq_len);
                 }
             }

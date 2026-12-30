@@ -118,8 +118,19 @@ ds41_status_t finish_request_tp4_locked(ds41_engine_t* engine, uint64_t id) {
         if (cur_seq >= engine->parked_mgr.min_prefix_tokens() &&
             cur_seq > prompt_ckpt_len &&
             static_cast<int32_t>(engine->slot_history[static_cast<size_t>(slot)].size()) >= cur_seq) {
+            const int32_t prompt_sz = static_cast<int32_t>(it->second.prompt.size());
+            const bool untouched_prompt_end =
+                ds41::runtime::ResidentSlotCheckpointMeta::certify_resident_prompt_end(
+                    was_cancelled, it->second.faulted(), it->second.vision_no_park, it->second.resume_no_park,
+                    prompt_sz, cur_seq, it->second.prefill_done, it->second.generated,
+                    engine->tp4_runtime.kv_pool().resume_redirect_armed(slot),
+                    engine->tp4_runtime.slot_state_faulted(slot));
             bool ckpt_fatal = false;
             if (checkpoint_slot_lockstep_locked(engine, slot, 1, &ckpt_fatal)) {
+                auto& snap1 = engine->slot_checkpoints[static_cast<size_t>(slot)][1];
+                if (untouched_prompt_end && snap1.valid() && snap1.resident_in_place && snap1.seq_len == prompt_sz) {
+                    snap1.resident_meta.prompt_end_untouched = true;
+                }
                 ckpts.push_back({1, cur_seq});
             } else if (ckpt_fatal || engine->cluster.is_active() ||
                        engine->tp4_runtime.a7_async_ckpt_enabled() ||
@@ -1039,12 +1050,13 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             }
         }
     }
-    // A micro-continuation needs the single-slot path: forced kernels and provenance. DS41_FOLLOWUP_SHARED joins some below.
+    // A micro-continuation or forced-class lead-in chunk needs the single-slot path: forced kernels and provenance.
+    // DS41_FOLLOWUP_SHARED joins eligible micro-continuations below.
     std::vector<uint8_t> pf_solo;
     if (engine->prefix_micro_cont_enabled) {
         for (const auto& sl : pf_plan) {
             const auto& q = engine->reqs.at(sl.request_id);
-            pf_solo.push_back(q.micro_cont || q.split_key != 0ULL ? uint8_t{1} : uint8_t{0});
+            pf_solo.push_back(q.micro_cont || q.resume_force_class || q.split_key != 0ULL ? uint8_t{1} : uint8_t{0});
         }
     }
     auto pf_groups = group_prefill_slices(
@@ -2336,13 +2348,15 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 }
             }
             log_prefill_digest_locked(engine, r.slot_id, r.prefill_done, pm.chunk, static_cast<uint32_t>(r.prompt.size()));
-            if (engine->followup_shared && total_M <= ds41::followup_pass::kRecordRows) {
+            if (ds41::prefix_resume::packed_batch_records_provenance(
+                    engine->batch_invariant_exact, total_M, !r.has_vision && r.images.empty(),
+                    ds41::kPrefillBatchMaxRows)) {
                 note_chunk_provenance_locked(engine, r, pm.chunk, static_cast<int32_t>(r.prompt.size()));
             }
             note_prefix_outcome_locked(engine, r);
             r.prefill_done += pm.chunk;
             r.next_pos = r.prefill_done;
-            if (engine->followup_shared) note_state_fault(pm.request_id, r); // as for a chunk alone
+            note_state_fault(pm.request_id, r); // as for a chunk alone
             if (pm.is_cold) {
                 engine->metrics.prefix_cache_misses++;
             }

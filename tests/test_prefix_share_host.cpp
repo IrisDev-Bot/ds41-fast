@@ -387,6 +387,14 @@ namespace ds41::runtime {
 struct ResidentSlotCheckpointMeta {
     static bool env_enabled() { return true; }
     static bool should_copy_prompt_ckpt0(int32_t, int32_t) { return true; }
+    static constexpr bool certify_resident_prompt_end(
+        bool was_cancelled, bool faulted, bool vision_no_park, bool resume_no_park,
+        int32_t prompt_sz, int32_t cur_seq, int32_t prefill_done, int32_t generated,
+        bool redirect_armed, bool slot_state_faulted) noexcept {
+        return !was_cancelled && !faulted && !vision_no_park && !resume_no_park &&
+               prompt_sz > 0 && cur_seq == prompt_sz && prefill_done == prompt_sz &&
+               generated >= 0 && generated <= 1 && !redirect_armed && !slot_state_faulted;
+    }
 };
 struct TokenSampleOutput {
     int32_t token_id = -1;
@@ -443,6 +451,7 @@ struct ds41_engine_t {
     struct Checkpoint {
         int32_t seq_len = 0;
         bool resident_in_place = false;
+        struct { bool prompt_end_untouched = false; } resident_meta{};
         bool valid() const { return seq_len > 0; }
     };
     struct {

@@ -991,6 +991,17 @@ inline void note_chunk_provenance_locked(ds41_engine_t* engine, const ActiveReq&
         forced_prefill_class || (engine->prefix_micro_cont_enabled && !r.has_vision && r.images.empty()));
 }
 
+// True iff parked slot's resident finish checkpoint (`ckpt 1`) is certified as an untouched
+// prompt-end state (zero decode rows mutated the slot, e.g., `max_tokens=1` or immediate EOS).
+inline bool parked_ckpt1_is_prompt_end_locked(const ds41_engine_t* engine, int32_t slot_id,
+                                              int32_t ckpt_id, int32_t hit_len) noexcept {
+    if (!engine || ckpt_id != 1 || slot_id < 0 || hit_len <= 0) return false;
+    if (static_cast<size_t>(slot_id) >= engine->slot_checkpoints.size()) return false;
+    const auto& snap1 = engine->slot_checkpoints[static_cast<size_t>(slot_id)][1];
+    return snap1.valid() && snap1.resident_in_place && snap1.seq_len == hit_len &&
+           snap1.resident_meta.can_adopt_prompt_end(hit_len);
+}
+
 // DS41_PREFIX_DIGEST=1 (debug, default off): print hashes of the slot state at every prompt end, on
 // every rank, with prefix parking on or off. Two boots that print equal lines for a prompt entered
 // decode in the same state; otherwise the first unequal ring names the layer. The line index_spread has the largest

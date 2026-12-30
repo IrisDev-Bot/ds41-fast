@@ -1624,6 +1624,7 @@ struct ResidentSlotCheckpointMeta {
     static constexpr int32_t kNumCompSources = 4; // Matches kNumKvSources (layers {2, 8, 14, 20})
 
     bool     resident_in_place    = false;
+    bool     prompt_end_untouched = false; // Certified untouched prompt-end state (0 decode rows)
     int32_t  slot_id              = -1;
     uint64_t reset_epoch          = 0ULL;
     int32_t  committed_len        = 0;
@@ -1641,12 +1642,33 @@ struct ResidentSlotCheckpointMeta {
         return prompt_sz >= std::max<int32_t>(ds41::kPromptCkptMinTokens, min_prefix_tokens);
     }
 
+    // Fail-closed predicate certifying that a resident finish checkpoint (`ckpt 1`) captures an
+    // untouched prompt-end state (zero decode rows forwarded into the slot, e.g., `max_tokens=1`,
+    // immediate EOS, or grammar completion on the first emitted token).
+    static constexpr bool certify_resident_prompt_end(
+        bool was_cancelled,
+        bool faulted,
+        bool vision_no_park,
+        bool resume_no_park,
+        int32_t prompt_sz,
+        int32_t cur_seq,
+        int32_t prefill_done,
+        int32_t generated,
+        bool redirect_armed,
+        bool slot_state_faulted
+    ) noexcept {
+        return !was_cancelled && !faulted && !vision_no_park && !resume_no_park &&
+               prompt_sz > 0 && cur_seq == prompt_sz && prefill_done == prompt_sz &&
+               generated >= 0 && generated <= 1 && !redirect_armed && !slot_state_faulted;
+    }
+
     void invalidate() noexcept {
-        resident_in_place = false;
-        slot_id           = -1;
-        reset_epoch       = 0ULL;
-        committed_len     = 0;
-        num_layers        = 0;
+        resident_in_place    = false;
+        prompt_end_untouched = false;
+        slot_id              = -1;
+        reset_epoch          = 0ULL;
+        committed_len        = 0;
+        num_layers           = 0;
         comp_len.fill(0);
     }
 
@@ -1662,11 +1684,12 @@ struct ResidentSlotCheckpointMeta {
             invalidate();
             return false;
         }
-        resident_in_place = true;
-        slot_id           = sid;
-        reset_epoch       = epoch;
-        committed_len     = seq_len;
-        num_layers        = n_layers;
+        resident_in_place    = true;
+        prompt_end_untouched = false; // Must be explicitly certified at prompt-end finish.
+        slot_id              = sid;
+        reset_epoch          = epoch;
+        committed_len        = seq_len;
+        num_layers           = n_layers;
         comp_len.fill(0);
         if (slot_comp_lens != nullptr) {
             const int32_t n = std::min(kNumCompSources, std::max(0, num_comp));
@@ -1679,6 +1702,11 @@ struct ResidentSlotCheckpointMeta {
 
     bool valid() const noexcept {
         return resident_in_place && slot_id >= 0 && committed_len > 0 && num_layers > 0;
+    }
+
+    bool can_adopt_prompt_end(int32_t expected_seq_len) const noexcept {
+        return valid() && prompt_end_untouched && expected_seq_len > 0 &&
+               committed_len == expected_seq_len;
     }
 
     bool can_adopt_zero_copy(
