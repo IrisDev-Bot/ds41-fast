@@ -893,6 +893,11 @@ $(BUILD)/test_first_token_host: tests/test_first_token_host.cpp include/ds41_fir
 
 test-host: $(BUILD)/test_first_token_host
 
+$(BUILD)/test_cached_ttft_fastpath_host: tests/test_cached_ttft_fastpath_host.cpp include/ds41_first_token.hpp include/ds41_prompt_lookup.hpp include/ds41_edit_copy.hpp include/ds41_spec.hpp include/ds41_config.h src/engine/01_request_state.cuh src/engine/14_c_api.cuh | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+test-host: $(BUILD)/test_cached_ttft_fastpath_host
+
 PREFILL_SLICE_HOST_DEPS := \
 	tests/test_prefill_slice_host.cpp \
 	$(BUILD)/gen/next_chunk_host.inc \
@@ -1625,6 +1630,7 @@ HOST_TESTS += ./$(BUILD)/test_early_publish_host
 HOST_TESTS += ./$(BUILD)/test_down_line_host
 HOST_TESTS += ./$(BUILD)/test_small_switches_host
 HOST_TESTS += ./$(BUILD)/test_first_token_host
+HOST_TESTS += ./$(BUILD)/test_cached_ttft_fastpath_host
 HOST_TESTS += ./$(BUILD)/test_early_work_host
 HOST_TESTS += ./$(BUILD)/test_tree_budget_120_host
 HOST_TESTS += ./$(BUILD)/test_moe_cut_host
@@ -1859,6 +1865,9 @@ $(ASAN_BUILD)/test_early_publish_host: tests/test_early_publish_host.cpp include
 
 $(ASAN_BUILD)/test_first_token_host: tests/test_first_token_host.cpp include/ds41_first_token.hpp include/ds41_spec.hpp include/ds41_tp_policy.hpp | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_first_token_host.cpp -o $@
+
+$(ASAN_BUILD)/test_cached_ttft_fastpath_host: tests/test_cached_ttft_fastpath_host.cpp include/ds41_first_token.hpp include/ds41_prompt_lookup.hpp include/ds41_edit_copy.hpp include/ds41_spec.hpp include/ds41_config.h | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) tests/test_cached_ttft_fastpath_host.cpp -o $@
 
 $(ASAN_BUILD)/test_mhc_side_stream_host: tests/test_mhc_side_stream_host.cpp include/ds41_mhc_behind_ar.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_mhc_side_stream_host.cpp -o $@
@@ -2113,6 +2122,7 @@ ASAN_BINS := \
 	$(ASAN_BUILD)/test_force_prefill_fast_host \
 	$(ASAN_BUILD)/test_early_publish_host \
 	$(ASAN_BUILD)/test_first_token_host \
+	$(ASAN_BUILD)/test_cached_ttft_fastpath_host \
 	$(ASAN_BUILD)/test_numeric_guard_host \
 	$(ASAN_BUILD)/test_max_slots_128_host \
 	$(ASAN_BUILD)/test_prefill_slice_host \

@@ -2663,6 +2663,15 @@ static ds41_status_t ds41_engine_submit_internal(
                 std::memcpy(m.id.data(), images[i].source_id, m.id.size());
             }
         }
+        if (!ds41::first_token::validate_prompt_tokens(prompt_tokens, prompt_len, ds41::kVocabSize)) {
+            return DS41_ERR_INVALID_ARG;
+        }
+        // Pre-copy caller prompt tokens outside engine->mu so 128K submits do not serialize 512 KiB
+        // copies under the engine mutex (skipped if the request already exceeds kv_pool_tokens).
+        std::vector<int32_t> prompt_buf;
+        if (prompt_len > 0u && req_prompt + req_max_tok <= kv_pool_tokens) {
+            prompt_buf.assign(prompt_tokens, prompt_tokens + prompt_len);
+        }
         // DS41_PREFIX_XMODAL=0: image requests prefill cold and leave nothing behind, as before.
         const bool prefix_ok = !has_vision || engine->prefix_xmodal_enabled;
 
@@ -2692,9 +2701,6 @@ static ds41_status_t ds41_engine_submit_internal(
         }
 
         if (req_prompt + req_max_tok > kv_pool_tokens) return DS41_ERR_ADMISSION;
-        for (size_t i = 0; i < prompt_len; ++i) {
-            if (prompt_tokens[i] < 0 || prompt_tokens[i] >= ds41::kVocabSize) return DS41_ERR_INVALID_ARG;
-        }
 
         // Images that still need rows when prefill starts at `start` (DS41_PREFIX_XMODAL: an image
         // entirely inside the reused prefix is neither encoded nor sent).
@@ -3939,23 +3945,24 @@ static ds41_status_t ds41_engine_submit_internal(
             r.route_history = std::make_unique<ds41::routing::History>();
         r.slot_id = slot_id;
         if (prompt_len > 0) {
-            r.prompt.assign(prompt_tokens, prompt_tokens + prompt_len);
-            const size_t tail_len = std::min<size_t>(prompt_len, 65536u);
-            const int32_t* tail_ptr = prompt_tokens + (prompt_len - tail_len);
-            if (engine->c1_adapt_cfg.pld_enabled) {
-                r.pld_index = std::make_unique<ds41::pld::PromptLookup>();
-                r.pld_index->append_batch(tail_ptr, tail_len);
+            if (!prompt_buf.empty()) {
+                r.prompt = std::move(prompt_buf);
             } else {
-                r.copy_drafter.add_source_tokens(tail_ptr, tail_len);
+                r.prompt.assign(prompt_tokens, prompt_tokens + prompt_len);
             }
         } else if (engine->use_tp4_runtime) {
             r.prompt.push_back(ds41::kBosTokenId);
-            const int32_t bos = ds41::kBosTokenId;
+        }
+        if (!r.prompt.empty()) {
             if (engine->c1_adapt_cfg.pld_enabled) {
-                r.pld_index = std::make_unique<ds41::pld::PromptLookup>();
-                r.pld_index->append(bos);
+                r.pld_enabled = true;
+                // Defer 640 KiB allocation + 65,536-token 4-gram indexing off the TTFT critical path!
+                r.pld_prompt.armed = true;
+                if (!engine->first_token_first) r.pld_prompt.flush(r.pld_index, r.prompt);
             } else {
-                r.copy_drafter.add_source_tokens(&bos, 1);
+                r.pld_enabled = false;
+                r.copy_prompt.armed = true;
+                if (!engine->first_token_first) r.copy_prompt.flush(r.copy_drafter, r.prompt);
             }
         }
         if (engine->use_tp4_runtime && ds41::tp::tp_feature_policy(static_cast<int>(engine->cfg.world_size)).renamed_copies) {
@@ -4463,10 +4470,8 @@ ds41_status_t ds41_engine_prompt_logprobs_ex(
         static_cast<uint64_t>(prompt_len) > limit_len) {
         return DS41_ERR_INVALID_ARG;
     }
-    for (size_t i = 0u; i < prompt_len; ++i) {
-        if (prompt_tokens[i] < 0 || prompt_tokens[i] >= ds41::kVocabSize) {
-            return DS41_ERR_INVALID_ARG;
-        }
+    if (!ds41::first_token::validate_prompt_tokens(prompt_tokens, prompt_len, ds41::kVocabSize)) {
+        return DS41_ERR_INVALID_ARG;
     }
     // Outer exception boundary protects against std::mutex::lock() throwing across C ABI;
     // inner try/catch keeps engine->mu continuously held through fatal transport teardown.
@@ -4982,6 +4987,9 @@ ds41_status_t ds41_engine_cancel(ds41_engine_t* engine, uint64_t request_id) {
         auto it = engine->reqs.find(request_id);
         if (it == engine->reqs.end()) return DS41_ERR_NOT_FOUND;
         it->second.cancelled = true;
+        it->second.sam_prompt.armed = false;
+        it->second.pld_prompt.armed = false;
+        it->second.copy_prompt.armed = false;
         it->second.pld_index.reset();
         it->second.edit_copy.reset();
         // Fail-closed explicit flush of any pending coalesced truncate on cancel!

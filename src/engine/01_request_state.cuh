@@ -152,6 +152,9 @@ struct ActiveReq {
     ds41::CedKvStateMachine kv;
     std::unique_ptr<ds41::SkeletonSamIndex> sam;      // only where TpFeaturePolicy::renamed_copies says so
     ds41::first_token::PendingPromptIndex sam_prompt; // DS41_FIRST_TOKEN_FIRST: the prompt goes into `sam` at the first commit
+    bool pld_enabled = false;                         // true when DS41_C1_PLD owns this request's copy lookup
+    ds41::first_token::PendingPldPromptIndex pld_prompt;   // DS41_FIRST_TOKEN_FIRST: lazy 640 KiB alloc + 65K-token seed
+    ds41::first_token::PendingCopyPromptIndex copy_prompt; // DS41_FIRST_TOKEN_FIRST: lazy legacy copy_drafter seed
     ds41::CopyPredictionDrafter copy_drafter;
     std::unique_ptr<ds41::pld::PromptLookup> pld_index; // DS41_C1_PLD (default 1) allocation-free per-request 4-gram index
     std::unique_ptr<ds41::edit_copy::EditCopy> edit_copy; // DS41_EDIT_COPY
@@ -172,9 +175,11 @@ struct ActiveReq {
             sam->append_tokens(&tok, 1);
         }
         ds41::edit_copy::commit(edit_copy, prompt, tok);
-        if (pld_index) {
-            pld_index->append(tok);
+        if (pld_enabled) {
+            pld_prompt.flush(pld_index, prompt);
+            if (pld_index) pld_index->append(tok);
         } else {
+            copy_prompt.flush(copy_drafter, prompt);
             copy_drafter.add_source_tokens(&tok, 1);
         }
     }

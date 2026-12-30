@@ -1,5 +1,6 @@
 #pragma once
 #include "ds41_config.h"
+#include "ds41_first_token.hpp"
 #include "ds41_conc_unify.hpp"
 #include "ds41_moe_tetris.hpp"
 #include "ds41_predraft_compact.hpp"
@@ -3189,11 +3190,8 @@ public:
                 if (c.seq_len <= p_len && c.seq_len > max_possible) max_possible = c.seq_len;
             }
             if (max_possible < min_prefix_tokens_) continue;
-            int32_t lcp = 0;
-            while (lcp < max_possible &&
-                   ps.tokens[static_cast<size_t>(lcp)] == prompt[static_cast<size_t>(lcp)]) {
-                ++lcp;
-            }
+            const int32_t lcp = static_cast<int32_t>(
+                ds41::first_token::fast_token_lcp(ps.tokens.data(), prompt, static_cast<size_t>(max_possible)));
             if (lcp < min_prefix_tokens_) continue;
             for (const auto& c : ps.checkpoints) {
                 if (c.seq_len <= lcp && c.seq_len >= min_prefix_tokens_) {
@@ -3245,8 +3243,7 @@ public:
             const ParkedSlot& ps = kv.second;
             if (ps.namespace_id != namespace_id || ps.salt_id != salt_id) continue;
             const size_t n = std::min(prompt_len, ps.tokens.size());
-            size_t i = 0;
-            while (i < n && ps.tokens[i] == prompt[i]) ++i;
+            const size_t i = ds41::first_token::fast_token_lcp(ps.tokens.data(), prompt, n);
             const int32_t lcp = static_cast<int32_t>(
                 std::min<size_t>(i, static_cast<size_t>(std::numeric_limits<int32_t>::max())));
             if (lcp < min_lcp) continue;
