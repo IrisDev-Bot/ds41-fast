@@ -8,6 +8,7 @@
 
 #include "ds41_attn_shard_load.hpp"
 #include "ds41_dense_one_copy.hpp"
+#include "ds41_host_pretouch.hpp"
 
 #include <algorithm>
 #include <array>
@@ -392,6 +393,105 @@ void test_startup_pack_wait() {
     CHECK(dense_cu.find("stats.max_staging_ms") != std::string::npos);
 }
 
+void test_host_pretouch() {
+    const size_t ps = ds41::host_pretouch_page_size();
+    CHECK(ps >= 4096u && (ps & (ps - 1u)) == 0u);
+
+    // 1. Null and zero-byte edges: never dereference, return 0.
+    CHECK(ds41::pretouch_host_pages(nullptr, 0u) == 0u);
+    CHECK(ds41::pretouch_host_pages(nullptr, 4096u) == 0u);
+    const uint8_t one_byte = 0x5Au;
+    CHECK(ds41::pretouch_host_pages(&one_byte, 0u) == 0u);
+    CHECK(ds41::pretouch_host_pages(&one_byte, 1u) == 1u);
+    CHECK(one_byte == 0x5Au);
+
+    // 2. Exact page-coverage + read-only + zero-OOB proof using hardware MMU guard pages:
+    //    [PROT_NONE guard] [4 x PROT_READ data pages] [PROT_NONE guard]
+    //    Any write OR any 1-byte read outside [ptr, ptr + bytes) triggers immediate SIGSEGV.
+    constexpr size_t kDataPages = 4u;
+    const size_t map_bytes = (kDataPages + 2u) * ps;
+    void* raw_map = ::mmap(nullptr, map_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    CHECK(raw_map != MAP_FAILED);
+    if (raw_map != MAP_FAILED) {
+        auto* base = static_cast<uint8_t*>(raw_map) + ps;
+        const size_t data_bytes = kDataPages * ps;
+        std::vector<uint8_t> expected(data_bytes);
+        for (size_t i = 0u; i < data_bytes; ++i) {
+            const uint8_t v = static_cast<uint8_t>((i * 131u + 17u) & 0xFFu);
+            base[i] = v;
+            expected[i] = v;
+        }
+        CHECK(::mprotect(raw_map, ps, PROT_NONE) == 0);
+        CHECK(::mprotect(base + data_bytes, ps, PROT_NONE) == 0);
+        CHECK(::mprotect(base, data_bytes, PROT_READ) == 0);
+
+        auto expected_pages = [&](const uint8_t* ptr, size_t len, size_t page) -> size_t {
+            if (len == 0u) return 0u;
+            const uintptr_t lo = reinterpret_cast<uintptr_t>(ptr);
+            const uintptr_t hi = lo + len - 1u;
+            return static_cast<size_t>((hi / page) - (lo / page) + 1u);
+        };
+
+        // Test aligned, unaligned, exact-page, single-byte, cross-page-boundary, and full-span cases
+        // for both actual OS page size and explicit 4096-byte stride.
+        for (const size_t stride : {size_t{0u}, size_t{4096u}, ps}) {
+            const size_t eff = (stride > 0u) ? stride : ps;
+            const size_t offsets[] = {
+                0u, 1u, eff - 1u, eff, eff + 1u, data_bytes - 2u, data_bytes - 1u
+            };
+            const size_t lengths[] = {
+                0u, 1u, 2u, 17u, eff - 1u, eff, eff + 1u, 2u * eff, 2u * eff + 13u, data_bytes
+            };
+            for (const size_t off : offsets) {
+                if (off >= data_bytes) continue;
+                for (const size_t len : lengths) {
+                    if (off + len > data_bytes) continue;
+                    const size_t got = ds41::pretouch_host_pages(base + off, len, stride);
+                    const size_t want = expected_pages(base + off, len, eff);
+                    CHECK(got == want);
+                }
+            }
+            // Exact edge abutting upper PROT_NONE guard page: last 1 byte, last 2 bytes straddling page, full span.
+            CHECK(ds41::pretouch_host_pages(base + data_bytes - 1u, 1u, stride) == 1u);
+            if (data_bytes >= eff + 1u) {
+                CHECK(ds41::pretouch_host_pages(base + eff - 1u, 2u, stride) == 2u);
+            }
+            CHECK(ds41::pretouch_host_pages(base, data_bytes, stride) == data_bytes / eff);
+        }
+
+        // Verify byte-for-byte non-mutation.
+        CHECK(std::memcmp(base, expected.data(), data_bytes) == 0);
+        CHECK(::munmap(raw_map, map_bytes) == 0);
+    }
+
+    // 3. Large anonymous mmap (4 MiB, matching HostStore::absorb allocation pattern).
+    const size_t big_bytes = 4u * 1024u * 1024u;
+    void* big = ::mmap(nullptr, big_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    CHECK(big != MAP_FAILED);
+    if (big != MAP_FAILED) {
+        CHECK(ds41::pretouch_host_pages(big, big_bytes) == (big_bytes + ps - 1u) / ps);
+        CHECK(::munmap(big, big_bytes) == 0);
+    }
+
+    // 4. Source wiring pins across dense staging and pack HtoD paths.
+    auto slurp = [](const char* path) -> std::string {
+        std::ifstream f(path, std::ios::binary);
+        return f ? std::string(std::istreambuf_iterator<char>(f), {}) : std::string{};
+    };
+    const std::string z2b_bridge = slurp("include/ds41_z2b_runtime_bridge.cuh");
+    const std::string dense_cuh  = slurp("include/ds41_dense_one_copy.cuh");
+    const std::string z2b_cuda   = slurp("include/ds41_z2b_mxfp8_cuda.cuh");
+    const std::string loader     = slurp("src/pack_vmm_loader.cpp");
+    const std::string weights    = slurp("src/runtime/20_weights.cuh");
+    CHECK(z2b_bridge.find("ds41::pretouch_host_pages(h_raw, wb);") != std::string::npos);
+    CHECK(dense_cuh.find("ds41::pretouch_host_pages(m->raw, static_cast<size_t>(m->bytes()));") != std::string::npos);
+    CHECK(z2b_cuda.find("ds41::pretouch_host_pages(blob.bytes.data(), blob.bytes.size());") != std::string::npos);
+    const size_t loader_p1 = loader.find("ds41::pretouch_host_pages(bptr, to_read);");
+    CHECK(loader_p1 != std::string::npos);
+    CHECK(loader.find("ds41::pretouch_host_pages(bptr, to_read);", loader_p1 + 1u) != std::string::npos);
+    CHECK(weights.find("ds41::pretouch_host_pages(h_w.data(), w_bytes);") != std::string::npos);
+}
+
 } // namespace
 
 int main() {
@@ -401,6 +501,7 @@ int main() {
     test_store_and_pointers();
     test_order();
     test_startup_pack_wait();
+    test_host_pretouch();
     if (failures) {
         std::fprintf(stderr, "test_dense_one_copy_host: %d checks failed\n", failures);
         return 1;

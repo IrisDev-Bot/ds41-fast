@@ -18,6 +18,7 @@
 // ============================================================================
 
 #include "ds41_cuda_primitives.cuh"
+#include "ds41_host_pretouch.hpp"
 #include "ds41_z2b_mxfp8.hpp"
 #include "ds41_wormhole_roce.hpp"
 
@@ -2198,6 +2199,7 @@ inline cudaError_t upload_z2b_tensor(const Z2bBlob& blob, Z2bDeviceTensor& out, 
     out.lent   = at != nullptr;
     cudaError_t st = at ? cudaSuccess : cudaMalloc(&out.d_blob, blob.bytes.size());
     if (st != cudaSuccess) return st;
+    ds41::pretouch_host_pages(blob.bytes.data(), blob.bytes.size());
     st = cudaMemcpy(out.d_blob, blob.bytes.data(), blob.bytes.size(), cudaMemcpyHostToDevice);
     if (st != cudaSuccess) {
         free_z2b_tensor(out);

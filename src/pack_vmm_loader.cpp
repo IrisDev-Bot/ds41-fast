@@ -1,5 +1,6 @@
 #include "ds41_vmm_loader.hpp"
 #include "ds41_gb10_display_carveout.hpp"
+#include "ds41_host_pretouch.hpp"
 #include "ds41_sha256.hpp"
 #include "ds41_vision_nvme_offload.hpp"
 
@@ -618,6 +619,7 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
                     size_t to_read = std::min(windows.width, tmp_payload - off);
                     if (!windows.get(off)) return false;
                     auto* bptr = windows.buffer(off);
+                    ds41::pretouch_host_pages(bptr, to_read);
                     if (cudaMemcpy(static_cast<uint8_t*>(dev_ptr) + off, bptr, to_read, cudaMemcpyHostToDevice) != cudaSuccess) {
                         return false;
                     }
@@ -963,10 +965,14 @@ bool PackVmmLoader::load_file(const std::string& path, const PackLoadOptions& op
                     }
                     return false;
                 };
+                const bool need_cur = needed(win_lo, win_hi);
                 const bool next = windows.ahead && win_hi < tmp_payload &&
                     needed(win_hi, win_hi + std::min<uint64_t>(windows.width, tmp_payload - win_hi));
-                if (!windows.get(off, needed(win_lo, win_hi), next)) return false;
+                if (!windows.get(off, need_cur, next)) return false;
                 auto* bptr = windows.buffer(off);
+#if defined(DS41_CUDA_MALLOC_SLAB)
+                if (use_cuda_slab && need_cur) ds41::pretouch_host_pages(bptr, to_read);
+#endif
 
                 // 1) Continue spanning tensors from previous windows
                 std::vector<PartialTensor> next_partials;

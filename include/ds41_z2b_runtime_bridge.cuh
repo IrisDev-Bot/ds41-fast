@@ -49,6 +49,7 @@
 // ============================================================================
 
 #include "ds41_config.h"
+#include "ds41_host_pretouch.hpp"
 #include "ds41_tp_layout.hpp"
 #include "ds41_z2b_mxfp8.hpp"
 
@@ -627,9 +628,14 @@ struct RuntimeBridge {
             const uint8_t* h_raw  = h_w.data();
             const auto t_stg0 = std::chrono::steady_clock::now();
             if (src.h_weight) {
-                if (!is_strided) h_raw = src.h_weight + at;
-                for (uint32_t r = 0u; is_strided && r < src.N; ++r) {
-                    std::memcpy(h_w.data() + static_cast<size_t>(r) * src.K, src.h_weight + at + static_cast<size_t>(r) * src.src_cols, src.K);
+                if (!is_strided) {
+                    h_raw = src.h_weight + at;
+                    ds41::pretouch_host_pages(h_raw, wb);
+                } else {
+                    for (uint32_t r = 0u; r < src.N; ++r) {
+                        std::memcpy(h_w.data() + static_cast<size_t>(r) * src.K,
+                                    src.h_weight + at + static_cast<size_t>(r) * src.src_cols, src.K);
+                    }
                 }
                 st = cudaMemcpyAsync(d_tmp_w, h_raw, wb, cudaMemcpyHostToDevice, stream);
                 if (st == cudaSuccess) {
