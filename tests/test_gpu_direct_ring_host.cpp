@@ -4073,9 +4073,9 @@ void test_pass15q_unified_wormhole_4wave_roce() {
               "kClusterCapWormholeRoce must clear when ring_max_elems == 0");
     }
 
-    // 16b. Direct-MR 4-rank Wormhole suite (Low-M + High-M + OOO waves + cut-through + 220 interleaved + wrap)
-    constexpr size_t kTxCap  = 4u * 1024u * 1024u;
-    constexpr size_t kRxCap  = 4u * 1024u * 1024u;
+    // 16b. Direct-MR 4-rank Wormhole suite (Low-M + High-M up to 512 + OOO waves + cut-through + 220 interleaved + wrap)
+    constexpr size_t kTxCap  = 12u * 1024u * 1024u;
+    constexpr size_t kRxCap  = 6u * 1024u * 1024u;
     constexpr size_t kAuxCap = 2u * 1024u * 1024u;
     constexpr int    kH      = kRingWormholeHiddenSize;     // 5120
     constexpr int    kWCols  = kRingWormholeWaveCols;       // 1280
@@ -4290,12 +4290,12 @@ void test_pass15q_unified_wormhole_4wave_roce() {
         // deterministically exercises out-of-order wave observation even on contended CI runners.
         const int ooo_order[4][4] = {{3,1,0,2}, {2,0,3,1}, {1,3,2,0}, {3,0,2,1}};
 
-        // Sweep Low-M (1, 6, 8) & High-M (12..192) with in-order cut-through + OOO waves!
+        // Sweep Low-M (1, 6, 8) & High-M (12..512) with in-order cut-through + OOO waves!
         for (int M : {1, 6, 8}) {
             run_low_m_step(M, 159000ull + static_cast<uint64_t>(M), in_order, M == 6);
             run_low_m_step(M, 159100ull + static_cast<uint64_t>(M), ooo_order, M == 6);
         }
-        for (int M : {12, 24, 48, 64, 96, 128, 160, static_cast<int>(kRingWormholeHighMMaxM)}) {
+        for (int M : {12, 24, 48, 64, 96, 128, 160, 192, 256, 384, static_cast<int>(kRingWormholeHighMMaxM)}) {
             run_high_m_step(M, 159200ull + static_cast<uint64_t>(M), in_order, M == 24);
             run_high_m_step(M, 159300ull + static_cast<uint64_t>(M), ooo_order, false);
         }

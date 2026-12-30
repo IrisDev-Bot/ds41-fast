@@ -71,6 +71,7 @@
 #include "ds41_decode_turns.hpp"
 #include "ds41_tp1_layer_major.hpp"
 #include "ds41_mhc_sharded.hpp"
+#include "ds41_wide_csr.cuh"
 #include "ds41_multislot_sync.hpp"
 #include "ds41_nvme_kv_tier.hpp"
 #include "ds41_nvme_router_pred.hpp"
@@ -226,6 +227,7 @@ std::vector<Row> table() {
         {"DS41_ATTN_WINDOW_L2PF", "1", kOn, [] { return b(ds41::p20bd::env_attn_window_l2pf()); }},
         {"DS41_ATTN_L2PF_LATE_JOIN", "1", kOn, [] { return b(ds41::p20bd::env_attn_l2pf_late_join()); }},
         {"DS41_ROUTER_SORT4", "1", kOn, [] { return b(ds41::decode_fused::router_sort4_enabled()); }},
+        {"DS41_WIDE_CSR", "0", kOptIn, [] { return b(ds41::wide_csr::env_enabled()); }},
         {"DS41_TP3_ROUTER_ONE_WAVE", "3", kOn, [] { return n(ds41::decode_fused::router_one_wave_mask()); }},
         {"DS41_DECODE_M32_FAST", "14", kOn, [] { return n(ds41::m32_fast::mask() & ds41::m32_fast::kAll); }},
         {"DS41_ROUTER_SHARED_M32_PDL", "0", kOptIn, [] { return n(static_cast<int>(ds41::m32_fast::router_pdl_mask())); }},

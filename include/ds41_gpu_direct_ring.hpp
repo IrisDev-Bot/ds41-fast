@@ -124,7 +124,10 @@ inline constexpr uint32_t kRingWormholeNumWaves           = 4u;
 inline constexpr uint32_t kRingWormholeWaveCols           = 1280u;
 inline constexpr uint32_t kRingWormholeSubQuarterCols     = 320u;
 inline constexpr uint32_t kRingWormholeLowMMaxM           = 8u;
-inline constexpr uint32_t kRingWormholeHighMMaxM          = 192u; // == ds41::kMaxVerifyRows, slot capacity checked in ds41_wormhole_roce.hpp
+// 4-Wave Wormhole High-M capacity decoupled from ds41::kMaxVerifyRows (192):
+// fits inside existing 36 MiB TX / 6 MiB half-RX / 3 MiB AUX ring buffers up to 512 rows.
+// 2-Wave Wormhole stays strictly at its validated limits below.
+inline constexpr uint32_t kRingWormholeHighMMaxM          = 512u;
 // 2-Wave LPT-1K Cut-Through Wormhole RoCE geometry on H = 5120.
 //   - Symmetric 2560 + 2560 (subq = 640 + 640 cols): default for M = 9..32
 //   - Asymmetric 4096 + 1024 (subq = 1024 + 256 cols): optional for M = 6..8 (Wave-0 RS = 24..32 KiB dual-rail!)

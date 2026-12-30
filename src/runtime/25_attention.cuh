@@ -2916,7 +2916,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                     (M_q >= 1) &&
                     (static_cast<size_t>(M_q) * ds41::comm::kRingWormholeHiddenSize <= comm_.graph_max_allreduce_elems) &&
                     ((!wh_wob_high_m && env_wormhole_low_m()) ||
-                     (wh_wob_high_m && !require_fp32 && comm_.wormhole_high_m_rsag_enabled && M_q <= ds41::comm::kRingWormholeHighMMaxM));
+                     (wh_wob_high_m && !require_fp32 && comm_.wormhole_high_m_rsag_enabled && M_q <= ds41::kMaxVerifyRows));
                 const bool p12_wob_ok = p12_wob_shape_ok && (!wob_wide || use_wormhole_wob);
                 ds41::wormhole::WormholeEpilogueSink wh_wob_sink{};
                 if (use_wormhole_wob) {

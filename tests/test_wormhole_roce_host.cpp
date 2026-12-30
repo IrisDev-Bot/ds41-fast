@@ -259,14 +259,17 @@ struct WormholeSimCluster4 {
     std::array<std::unique_ptr<DirectMrLoopbackTransport>, 4> transports;
     std::array<WormholeRoceProxy, 4> proxies;
 
-    bool init(uint64_t initial_seq = 0ull, size_t tx_bytes = 2u * 1024u * 1024u, size_t rx_bytes = 2u * 1024u * 1024u) {
+    bool init(uint64_t initial_seq = 0ull,
+              size_t tx_bytes = 2u * 1024u * 1024u,
+              size_t rx_bytes = 2u * 1024u * 1024u,
+              size_t aux_bytes = 1u * 1024u * 1024u) {
         for (int r = 0; r < 4; ++r) {
             WormholeSlabConfig scfg{};
             scfg.rank               = r;
             scfg.world_size         = 4;
             scfg.slot_tx_bytes      = tx_bytes;
             scfg.slot_rx_bytes      = rx_bytes;
-            scfg.slot_aux_bytes     = 1u * 1024u * 1024u;
+            scfg.slot_aux_bytes     = aux_bytes;
             scfg.initial_seq        = initial_seq;
             scfg.prefer_cuda_mapped = false;
             if (!allocs[r].allocate(scfg)) return false;
@@ -529,14 +532,14 @@ void test_low_m_1hop_loopback() {
 }
 
 // ============================================================================
-// Test 3: High-M (320-col symmetric RS_F32_AG_BF16) M = 12..192
+// Test 3: High-M (320-col symmetric RS_F32_AG_BF16) M = 12..512
 // ============================================================================
 void test_high_m_rsag_loopback() {
     WormholeSimCluster4 cl;
-    // M=192 fills 3.75 MiB of a TX slot (the simulated default is 2 MiB).
-    CHECK(cl.init(0ull, 4u * 1024u * 1024u, 4u * 1024u * 1024u), "cluster init failed");
+    // M=512 fills 10 MiB TX, 2.5 MiB upper-half RX + 1.25 MiB lower-half RX, and 1.25 MiB AUX.
+    CHECK(cl.init(0ull, 12u * 1024u * 1024u, 6u * 1024u * 1024u, 2u * 1024u * 1024u), "cluster init failed");
 
-    const std::array<int, 8> ms{12, 24, 48, 64, 96, 128, 160, kWormholeHighMMaxM};
+    const std::array<int, 11> ms{12, 24, 48, 64, 96, 128, 160, 192, 256, 384, kWormholeHighMMaxM};
     for (int M : ms) {
         run_and_verify_op(cl, M, 300ull + static_cast<uint64_t>(M), /*ooo=*/false, /*sym=*/true);
         run_and_verify_op(cl, M, 400ull + static_cast<uint64_t>(M), /*ooo=*/true,  /*sym=*/true);
@@ -552,8 +555,8 @@ void test_high_m_rsag_loopback() {
         ooo_seen += cl.proxies[r].out_of_order_waves();
     }
     CHECK(ooo_seen > 0u, "expected out-of-order waves in High-M");
-    std::printf("[PASS] test_high_m_rsag_loopback (M=12..192 in-order+OOO, 0/N BF16 bit diffs, 0%% 3-to-1 incast, ooo_waves=%llu)\n",
-                static_cast<unsigned long long>(ooo_seen));
+    std::printf("[PASS] test_high_m_rsag_loopback (M=12..%d in-order+OOO, 0/N BF16 bit diffs, 0%% 3-to-1 incast, ooo_waves=%llu)\n",
+                kWormholeHighMMaxM, static_cast<unsigned long long>(ooo_seen));
 }
 
 // ============================================================================

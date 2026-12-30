@@ -1307,7 +1307,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         (M >= 1) &&
         (static_cast<size_t>(M) * ds41::comm::kRingWormholeHiddenSize <= comm_.graph_max_allreduce_elems) &&
         ((!wh_w2_high_m && env_wormhole_low_m()) ||
-         (wh_w2_high_m && comm_.wormhole_high_m_rsag_enabled && M <= ds41::comm::kRingWormholeHighMMaxM));
+         (wh_w2_high_m && comm_.wormhole_high_m_rsag_enabled && M <= ds41::kMaxVerifyRows));
     // Four-wave Wormhole retains its native W2. Only the W1W3 producer changes there.
     const auto c1_opts = ds41::c1::options();
     // P13C normally owns M=1..3. Honor explicit LPT disable, mode and split
@@ -1885,6 +1885,21 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 d_router_eids_, d_router_rw_,
                 d_active_exp_, d_expert_offs_, d_expert_rows_, d_pair_rw_, d_tok_to_pairs_, d_pair_slot_, num_active,
                 csr_tile_m, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_, d_moe_work_ctr_);
+        } else if (ds41::wide_csr::eligible(M, sp_active, vl_bias_active, d_wide_csr_tile_counts_ != nullptr)) {
+            if (!check_cuda(ds41::wide_csr::launch_wide_router_topk6_csr(
+                    d_router_raw_, lw.ffn_gate_bias.data, lw.ffn_gate_bias.dtype, M,
+                    d_router_eids_, d_router_rw_, d_wide_csr_tile_counts_,
+                    d_active_exp_, d_expert_offs_, d_expert_rows_, d_pair_rw_,
+                    d_tok_to_pairs_, d_pair_slot_, num_active,
+                    csr_tile_m, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_, d_moe_work_ctr_,
+                    stream_), "wide 2-stage router CSR", err_out)) {
+                return false;
+            }
+            if (use_w2_zipf) {
+                ds41::prefill_p15o::launch_p15o_zipf_interleave_tile_order(
+                    d_expert_offs_, num_active, use_w1w3_m96 ? 96 : a4_m_tile,
+                    d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_, stream_, 4096);
+            }
         } else {
             int32_t* eids_dst = sp_active ? (d_router_eids_ + sp_ro * kTopK) : d_router_eids_;
             float*   rw_dst   = sp_active ? (d_router_rw_ + sp_ro * kTopK) : d_router_rw_;

@@ -673,6 +673,8 @@ bool Ds41Tp4Runtime::init(
         !alloc_z(&d_num_active_, sizeof(int32_t), "d_num_active") ||
         !alloc_z(&d_moe_ticket_, ds41::moe_w2::ticket_words(inter_rank, static_cast<size_t>(max_M), static_cast<size_t>(p13c_ticket_max_m), static_cast<size_t>(H)) * sizeof(uint32_t), "d_moe_ticket") ||
         !alloc_z(&d_moe_work_ctr_, 64 * sizeof(uint32_t), "d_moe_work_ctr") ||
+        (ds41::wide_csr::env_enabled() &&
+         !alloc_z(&d_wide_csr_tile_counts_, ds41::wide_csr::kWideCsrTileCountsBytes, "d_wide_csr_tile_counts")) ||
         !alloc_z(&d_moe_lpt_state_, ds41::decode_moe_lpt::kLptStateU32Count * sizeof(uint32_t), "d_moe_lpt_state") ||
         !alloc_z(&d_moe_tile_ei_, static_cast<size_t>(4096) * sizeof(int32_t), "d_moe_tile_ei") ||
         !alloc_z(&d_moe_tile_moff_, static_cast<size_t>(4096) * sizeof(int32_t), "d_moe_tile_moff") ||
@@ -4875,7 +4877,7 @@ void Ds41Tp4Runtime::destroy() {
     freep(d_active_exp_); freep(d_expert_offs_); freep(d_expert_mid_); freep(d_expert_rows_);
     freep(d_pair_rw_); freep(d_tok_to_pairs_); freep(d_pair_slot_); freep(d_num_active_);
     freep(d_moe_act_fp8_); freep(d_moe_act_sc_); free_arena_member(d_moe_pair_out_);
-    free_arena_member(d_moe_out_band_); freep(d_moe_ticket_); freep(d_moe_work_ctr_); freep(d_moe_lpt_state_);
+    free_arena_member(d_moe_out_band_); freep(d_moe_ticket_); freep(d_moe_work_ctr_); freep(d_wide_csr_tile_counts_); freep(d_moe_lpt_state_);
     freep(d_moe_tile_ei_); freep(d_moe_tile_moff_); freep(d_moe_num_tiles_);
     freep(d_p16a_work_items_); freep(d_p16a_num_work_);
     p16a_work_cap_ = 0;

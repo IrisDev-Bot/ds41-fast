@@ -109,6 +109,7 @@ What a server does with none of these set (`0` also stands for unset, except whe
 | `DS41_ATTN_WINDOW_L2PF` | `1` | on | L2 prefetch during the attention core |
 | `DS41_ATTN_L2PF_LATE_JOIN` | `1` | on | One and two nodes: `wo_a` does not wait for that prefetch |
 | `DS41_ROUTER_SORT4` | `1` | on | Sorted router selection |
+| `DS41_WIDE_CSR` | `0` | opt-in | Two-stage deterministic router top-6 and global CSR for 193 to 512 rows (`0-ULP` bit-exact) |
 | `DS41_TP3_ROUTER_ONE_WAVE` | `3` | on | Three nodes: the router and shared-expert launch fits on the GPU at once (1–32 rows) |
 | `DS41_DECODE_M32_FAST` | `14` | on | Dense-load, PDL and MoE overlap fast paths for decode steps of 9 to 32 rows |
 | `DS41_DECODE_M64_FAST` | `14` | on | The same for 33 to 64 rows (`0-ULP` bit-exact) |
@@ -506,6 +507,7 @@ What a server does with none of these set (`0` also stands for unset, except whe
 | `DS41_RING_WAIT_L2PF_AFTER_R1` | `0` | Three nodes only, ignored elsewhere. `1`: when the MoE AllReduce takes two rounds (26 to 42 rows by default), its wait kernel starts the L2 prefetch only after the first round. Until then the CPU reads all three operands from the same DRAM. The kernel already polls the flag of the first round, so this adds no polling. [More](#ds41_ring_wait_l2pf_after_r1) |
 | `DS41_ROUTER_SHARED_LDG256` | `1` | Fused router + shared expert LDG.256 kernel (`M <= 8`). Set `0` to disable. |
 | `DS41_ROUTER_SORT4` | `1` | Router top-6 selection with integer keys and sorted groups of four (decode, and prefill batches that use the decode router). Bit-identical to the original scan, so ranks may differ. `0` = original scan. |
+| `DS41_WIDE_CSR` | `0` | Opt-in (`1`): two-stage deterministic 64-row tiled router top-6 and lock-free bitmask global CSR builder for `M = 193..512` (`!sp_active`, text-only; allocates 12&nbsp;KiB tile-count scratch only when enabled). `0-ULP` bit-identical to the reference router and CSR packer; leaves `M <= 192` unchanged. |
 | `DS41_TP3_AG_CHUNK_KB` | `4096` | Three nodes only, ignored elsewhere. Largest round of a byte all-gather on the GPU ring, in KiB. A part that is longer goes out in equal rounds, so that a round is on the wire while the next one is copied and the last one unpacked. [More](#ds41_tp3_ag_chunk_kb) |
 | `DS41_TP3_ROUTER_RANK2` | `2` | Three nodes only, ignored elsewhere. Default on (`2`, up to 32 rows; `1` limits to 16 rows; `0` disables): rank 2 alone computes the MoE router in decode passes and sends the six expert ids and weights of each row (48 bytes) to the others in one small all-gather per layer. [More](#ds41_tp3_router_rank2) |
 | `DS41_TP3_ROUTER_ONE_WAVE` | `3` | Three nodes only (expert width 768), ignored at other widths. The launch that computes the router and W1/W3 of the shared expert has 240 thread blocks there, and the GB10 runs 192 of them at once with the four-node kernels, so 48 start late. [More](#ds41_tp3_router_one_wave) |

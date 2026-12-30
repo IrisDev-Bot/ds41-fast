@@ -72,6 +72,7 @@
 #include "ds41_spec_fork_exact.hpp"
 #include "ds41_vision_roce_bcast.hpp"
 #include "ds41_wormhole_roce.cuh"
+#include "ds41_wide_csr.cuh"
 #include "ds41_z2b_runtime_bridge.cuh"
 #include "ds41_dense_one_copy.cuh"
 

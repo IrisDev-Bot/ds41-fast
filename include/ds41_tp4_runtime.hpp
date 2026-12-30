@@ -5160,6 +5160,7 @@ private:
     float*         d_moe_out_band_  = nullptr; // [max_M, 1024] L2-resident FP32 band for C4 prefill W2 (<=16.8 MB)
     uint32_t*      d_moe_ticket_    = nullptr; // [ds41::moe_w2::ticket_words()] self-resetting canonical ticket array
     uint32_t*      d_moe_work_ctr_  = nullptr; // [64] two sets of 32 persistent work counters
+    int32_t*       d_wide_csr_tile_counts_ = nullptr; // DS41_WIDE_CSR=1 only: [8, 384] = 12,288 B
     uint32_t*      d_moe_lpt_state_ = nullptr; // self-resetting persistent LPT MoE state (3.1 KiB)
     int32_t*       d_moe_tile_ei_   = nullptr; // [4096] flat (ei, m_off) work queue for parallel hot-expert A4/C4
     int32_t*       d_moe_tile_moff_ = nullptr; // [4096]

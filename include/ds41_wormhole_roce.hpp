@@ -88,7 +88,7 @@ inline constexpr int      kWormholeWobCtasPerWave  = kWormholeWaveCols / 16;    
 inline constexpr int      kWormholeWobCtasPerSubQ  = kWormholeSubQuarterCols / 16;       // 20
 
 inline constexpr int      kWormholeLowMMaxM       = 8;                                   // M <= 8 -> 1-Hop AR per wave (<= 40 KiB/wave)
-inline constexpr int      kWormholeHighMMaxM      = static_cast<int>(ds41::comm::kRingWormholeHighMMaxM); // Largest decode batch (192)
+inline constexpr int      kWormholeHighMMaxM      = static_cast<int>(ds41::comm::kRingWormholeHighMMaxM); // 4-wave High-M capacity (512, decoupled from kMaxVerifyRows)
 
 static_assert(kWormholeHiddenSize == kWormholeNumWaves * kWormholeWaveCols,
               "Hidden size must divide evenly into 4 waves");
@@ -101,18 +101,28 @@ static_assert((kWormholeSubQuarterCols % 16) == 0,
 static_assert((kWormholeSubQuarterCols % 8) == 0,
               "320-col sub-quarter must be an exact multiple of 8 for 128-bit BF16 vector loads");
 
-// High-M bytes per slot at the largest batch: all of TX, then the FP32 ReduceScatter and BF16
-// AllGather halves of each peer RX buffer, and the BF16 quarter this rank keeps in AUX.
-static_assert(kWormholeHighMMaxM == ds41::kMaxVerifyRows,
+// High-M bytes per slot at the largest 4-wave batch (512 rows):
+//   TX  = 512 * 5120 * 4 = 10,485,760 B <= 36 MiB (kRingSlotTxBytes)
+//   RS  = 512 * 1280 * 4 =  2,621,440 B <=  6 MiB (kRingSlotRxBytes / 2)
+//   AG  = 512 * 1280 * 2 =  1,310,720 B <=  6 MiB (kRingSlotRxBytes / 2)
+//   AUX = 512 * 1280 * 2 =  1,310,720 B <=  3 MiB (kRingSlotAuxBytes)
+static_assert(kWormholeHighMMaxM >= ds41::kMaxVerifyRows,
               "Wormhole must cover every verify batch");
-static_assert(static_cast<size_t>(kWormholeHighMMaxM) * kWormholeHiddenSize * sizeof(float) <= ds41::comm::kRingSlotTxBytes,
-              "High-M TX exceeds the ring slot");
-static_assert(static_cast<size_t>(kWormholeHighMMaxM) * kWormholeWaveCols * sizeof(float) <= ds41::comm::kRingSlotRxBytes / 2u,
-              "High-M ReduceScatter rows exceed their half of the peer RX buffer");
-static_assert(static_cast<size_t>(kWormholeHighMMaxM) * kWormholeWaveCols * sizeof(uint16_t) <= ds41::comm::kRingSlotRxBytes / 2u,
-              "High-M AllGather rows exceed their half of the peer RX buffer");
+static_assert(kWormholeHighMMaxM == 512,
+              "4-wave Wormhole high-M capacity must extend safely to 512 rows");
+static_assert(static_cast<size_t>(kWormholeHighMMaxM) * kWormholeHiddenSize * sizeof(float) == 10485760u &&
+              static_cast<size_t>(kWormholeHighMMaxM) * kWormholeHiddenSize * sizeof(float) <= ds41::comm::kRingSlotTxBytes,
+              "High-M TX exceeds the 36 MiB ring slot");
+static_assert(static_cast<size_t>(kWormholeHighMMaxM) * kWormholeWaveCols * sizeof(float) == 2621440u &&
+              static_cast<size_t>(kWormholeHighMMaxM) * kWormholeWaveCols * sizeof(float) <= ds41::comm::kRingSlotRxBytes / 2u,
+              "High-M ReduceScatter rows exceed their 6 MiB half of the peer RX buffer");
+static_assert(static_cast<size_t>(kWormholeHighMMaxM) * kWormholeWaveCols * sizeof(uint16_t) == 1310720u &&
+              static_cast<size_t>(kWormholeHighMMaxM) * kWormholeWaveCols * sizeof(uint16_t) <= ds41::comm::kRingSlotRxBytes / 2u,
+              "High-M AllGather rows exceed their 6 MiB half of the peer RX buffer");
 static_assert(static_cast<size_t>(kWormholeHighMMaxM) * kWormholeWaveCols * sizeof(uint16_t) <= ds41::comm::kRingSlotAuxBytes,
-              "High-M BF16 quarter exceeds the AUX buffer");
+              "High-M BF16 quarter exceeds the 3 MiB AUX buffer");
+static_assert(static_cast<size_t>(kWormholeHighMMaxM) * kWormholeSubQuarterCols * sizeof(float) == 655360u,
+              "High-M per-wave sub-quarter RS payload must be 655,360 B");
 
 // ============================================================================
 // Env Gate (`DS41_WORMHOLE_ROCE=1`) & Dual-Regime Mode Selection
@@ -503,9 +513,9 @@ inline void wormhole_add4_f32_to_bf16_rn(
 struct WormholeSlabConfig {
     int      rank                   = 0;
     int      world_size             = static_cast<int>(kWormholeWorldSize);
-    size_t   slot_tx_bytes          = 4u * 1024u * 1024u; // Covers M up to 192 FP32 (3.93 MiB)
-    size_t   slot_rx_bytes          = 4u * 1024u * 1024u; // 2 MiB R1 upper + 2 MiB R2 lower
-    size_t   slot_aux_bytes         = 1u * 1024u * 1024u; // Own BF16 sub-quarters across 4 waves
+    size_t   slot_tx_bytes          = 12u * 1024u * 1024u; // Covers M up to 512 FP32 (10.0 MiB)
+    size_t   slot_rx_bytes          = 6u * 1024u * 1024u;  // 3 MiB R1 upper (>=2.5 MiB RS) + 3 MiB R2 lower (>=1.25 MiB AG)
+    size_t   slot_aux_bytes         = 2u * 1024u * 1024u;  // Own BF16 sub-quarters across 4 waves (1.25 MiB at M=512)
     uint64_t initial_seq            = 0ull;
     bool     prefer_cuda_mapped     = true;
 };
