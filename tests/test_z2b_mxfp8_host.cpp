@@ -500,6 +500,41 @@ void test_runtime_bridge_policy() {
     CHECK(!ram_budget_allows(8192ULL,  1ULL,    8192ULL, 256ULL), "at floor rejected");
     CHECK(!ram_budget_allows(0ULL,     1ULL,    8192ULL, 256ULL), "0 avail (unreadable meminfo) fails closed");
     CHECK(!ram_budget_allows(15360ULL, ~0ULL,   8192ULL, 256ULL), "overflow need_mib fails closed");
+
+    // 4. Matrix kind / staging direction labels and slow-staging diagnostics
+    CHECK(std::strcmp(matrix_kind_name(Z2bMatrixKind::WoB),      "wo_b")      == 0, "kind name wo_b");
+    CHECK(std::strcmp(matrix_kind_name(Z2bMatrixKind::SharedW2), "shared_w2") == 0, "kind name shared_w2");
+    CHECK(std::strcmp(matrix_kind_name(Z2bMatrixKind::IdxWqB),   "idx_wq_b")  == 0, "kind name idx_wq_b");
+    CHECK(std::strcmp(matrix_kind_name(Z2bMatrixKind::WqB),      "wq_b")      == 0, "kind name wq_b");
+    CHECK(std::strcmp(matrix_kind_name(Z2bMatrixKind::WoA),      "wo_a")      == 0, "kind name wo_a");
+    CHECK(std::strcmp(matrix_kind_name(static_cast<Z2bMatrixKind>(99u)), "unknown") == 0, "kind name unknown");
+    CHECK(std::strcmp(staging_dir_name(true),  "H2D+D2H") == 0, "dir H2D+D2H");
+    CHECK(std::strcmp(staging_dir_name(false), "D2H")     == 0, "dir D2H");
+
+    Z2bBridgeStats st{};
+    CHECK(!record_staging_sample(st, 12.5),  "12.5 ms is not slow");
+    CHECK(!record_staging_sample(st, 499.9), "499.9 ms is not slow");
+    CHECK(st.slow_staging_calls == 0u, "still 0 slow staging calls");
+    CHECK(std::fabs(st.max_staging_ms - 499.9) < 1e-9, "max_staging_ms tracks 499.9");
+    CHECK( record_staging_sample(st, 500.0), "500.0 ms triggers slow staging threshold");
+    CHECK( record_staging_sample(st, 5610.2), "5610.2 ms triggers slow staging threshold");
+    CHECK(!record_staging_sample(st, -1.0),  "negative elapsed clamped cleanly");
+    CHECK(st.slow_staging_calls == 2u, "2 slow staging calls recorded");
+    CHECK(std::fabs(st.max_staging_ms - 5610.2) < 1e-9, "max_staging_ms tracks 5610.2");
+    CHECK(std::fabs(st.staging_ms - (12.5 + 499.9 + 500.0 + 5610.2)) < 1e-6, "staging_ms sum accurate");
+
+    char log_buf[256];
+    const int n = format_slow_staging_log(log_buf, sizeof(log_buf), 1, 27, Z2bMatrixKind::WqB,
+                                          true, false, 20971520u, 1234.56);
+    CHECK(n > 0 && static_cast<size_t>(n) < sizeof(log_buf), "slow staging log fits buffer");
+    CHECK(std::strcmp(log_buf,
+                      "[ds41_z2b] rank=1 slow dense staging transfer: layer=27 kind=wq_b dir=H2D+D2H strided=0 bytes=20971520 elapsed_ms=1234.6") == 0,
+          "slow staging log exact format");
+    format_slow_staging_log(log_buf, sizeof(log_buf), 0, 5, Z2bMatrixKind::WoB,
+                            false, true, 10485760u, 600.0);
+    CHECK(std::strcmp(log_buf,
+                      "[ds41_z2b] rank=0 slow dense staging transfer: layer=5 kind=wo_b dir=D2H strided=1 bytes=10485760 elapsed_ms=600.0") == 0,
+          "slow staging D2H strided format");
 }
 
 }  // namespace

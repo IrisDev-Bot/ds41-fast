@@ -75,6 +75,34 @@ enum class Z2bMatrixKind : uint32_t {
     WoA      = 4u,
 };
 
+inline constexpr double kSlowStagingThresholdMs = 500.0;
+
+inline constexpr const char* matrix_kind_name(Z2bMatrixKind kind) noexcept {
+    switch (kind) {
+        case Z2bMatrixKind::WoB:      return "wo_b";
+        case Z2bMatrixKind::SharedW2: return "shared_w2";
+        case Z2bMatrixKind::IdxWqB:   return "idx_wq_b";
+        case Z2bMatrixKind::WqB:      return "wq_b";
+        case Z2bMatrixKind::WoA:      return "wo_a";
+    }
+    return "unknown";
+}
+
+inline constexpr const char* staging_dir_name(bool from_host_weight) noexcept {
+    return from_host_weight ? "H2D+D2H" : "D2H";
+}
+
+inline int format_slow_staging_log(
+    char* buf, size_t buf_size, int rank, int layer_id, Z2bMatrixKind kind,
+    bool from_host_weight, bool is_strided, size_t bytes, double elapsed_ms
+) noexcept {
+    return std::snprintf(
+        buf, buf_size,
+        "[ds41_z2b] rank=%d slow dense staging transfer: layer=%d kind=%s dir=%s strided=%d bytes=%zu elapsed_ms=%.1f",
+        rank, layer_id, matrix_kind_name(kind), staging_dir_name(from_host_weight),
+        is_strided ? 1 : 0, bytes, elapsed_ms);
+}
+
 struct Z2bRuntimeConfig {
     bool     enabled          = true;             // DS41_Z2B_MXFP8 (default 1)
     bool     all_dense        = true;             // DS41_Z2B_ALL_DENSE (default 1; 0 => subset)
@@ -217,7 +245,21 @@ struct Z2bBridgeStats {
     uint64_t boot_mem_avail_mib    = 0ULL;
     double   encode_ms             = 0.0;
     double   verify_ms             = 0.0;
+    double   staging_ms            = 0.0;
+    double   max_staging_ms        = 0.0;
+    uint32_t slow_staging_calls    = 0u;
 };
+
+inline bool record_staging_sample(Z2bBridgeStats& stats, double elapsed_ms) noexcept {
+    if (!(elapsed_ms >= 0.0)) elapsed_ms = 0.0;
+    stats.staging_ms += elapsed_ms;
+    if (elapsed_ms > stats.max_staging_ms) stats.max_staging_ms = elapsed_ms;
+    if (elapsed_ms >= kSlowStagingThresholdMs) {
+        stats.slow_staging_calls++;
+        return true;
+    }
+    return false;
+}
 
 #if defined(__CUDACC__)
 
@@ -583,6 +625,7 @@ struct RuntimeBridge {
             cudaError_t st = cudaSuccess;
             const uint64_t at     = static_cast<uint64_t>(src.row_off) * src.src_cols + src.col_off;
             const uint8_t* h_raw  = h_w.data();
+            const auto t_stg0 = std::chrono::steady_clock::now();
             if (src.h_weight) {
                 if (!is_strided) h_raw = src.h_weight + at;
                 for (uint32_t r = 0u; is_strided && r < src.N; ++r) {
@@ -613,6 +656,14 @@ struct RuntimeBridge {
                 }
             }
             if (st == cudaSuccess) st = cudaStreamSynchronize(stream);
+            const auto t_stg1 = std::chrono::steady_clock::now();
+            const double stg_ms = std::chrono::duration<double, std::milli>(t_stg1 - t_stg0).count();
+            if (record_staging_sample(stats_, stg_ms)) {
+                char msg[256];
+                format_slow_staging_log(msg, sizeof(msg), rank, src.layer_id, src.kind,
+                                        src.h_weight != nullptr, is_strided, wb, stg_ms);
+                std::fprintf(stderr, "%s\n", msg);
+            }
             if (st != cudaSuccess) {
                 return fail_closed("D2H weight copy", src.layer_id, 0u);
             }
@@ -682,9 +733,8 @@ struct RuntimeBridge {
                 return fail_closed("GPU round-trip verify mismatch", src.layer_id, vfy_errs);
             }
             if (cfg.only_readable && !src.prefill_only && !takes(src.kind, slot.dev.view, 1)) {
-                static constexpr const char* kNames[] = {"wo_b", "shared_w2", "idx_wq_b", "wq_b", "wo_a"};
                 std::fprintf(stderr, "[ds41_z2b] rank=%d layer %d: %s stays raw, %u escape words in a row tile\n", rank,
-                             src.layer_id, kNames[static_cast<uint32_t>(src.kind)], slot.dev.hdr.max_rowtile_words);
+                             src.layer_id, matrix_kind_name(src.kind), slot.dev.hdr.max_rowtile_words);
                 free_z2b_tensor(slot.dev);
                 stats_.not_readable++;
                 continue;
@@ -755,14 +805,19 @@ struct RuntimeBridge {
             const double ratio   = (stats_.raw_bytes_total > 0u)
                                        ? (static_cast<double>(stats_.z2b_bytes_total) / static_cast<double>(stats_.raw_bytes_total))
                                        : 1.0;
+            char slow_note[64] = {};
+            if (stats_.slow_staging_calls > 0u) {
+                std::snprintf(slow_note, sizeof(slow_note), " | slow_staging=%u (max=%.1f ms)",
+                              stats_.slow_staging_calls, stats_.max_staging_ms);
+            }
             std::fprintf(stderr,
                          "[ds41_z2b] rank=0 ACTIVE (0-ULP verified, all_dense=%d selective=%d p37d_shared_w2=%d): wo_b=%u wq_b=%u wo_a=%u shared_w2=%u idx_wq_b=%u skipped=%u not_readable=%u | "
-                         "%.1f MiB -> %.1f MiB (ratio=%.4f) | enc=%.1f ms, gpu_vfy=%.1f ms (0 errs) | MemAvail=%llu MiB\n",
+                         "%.1f MiB -> %.1f MiB (ratio=%.4f) | enc=%.1f ms, gpu_vfy=%.1f ms (0 errs)%s | MemAvail=%llu MiB\n",
                          eff_all_dense ? 1 : 0, selective_active_ ? 1 : 0, p37d_shared_w2_ ? 1 : 0,
                          stats_.encoded_wo_b, stats_.encoded_wq_b, stats_.encoded_wo_a,
                          stats_.encoded_shared_w2, stats_.encoded_idx_wq_b,
                          stats_.skipped_ratio, stats_.not_readable, raw_mib, z2b_mib, ratio,
-                         stats_.encode_ms, stats_.verify_ms,
+                         stats_.encode_ms, stats_.verify_ms, slow_note,
                          static_cast<unsigned long long>(avail_mib));
         }
         return true;
