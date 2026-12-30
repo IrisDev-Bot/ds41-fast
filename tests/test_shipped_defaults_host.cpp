@@ -349,6 +349,8 @@ std::vector<Row> table() {
             // On at one and two nodes.
             const auto on = [](int w) { return ds41::dense_one::decide(w, true, std::getenv("DS41_DENSE_ONE_COPY")).on; };
             return on(3) || on(4) || on(1) != on(2) ? "other" : b(on(1)); }},
+        {"DS41_STARTUP_PACK_WAIT_SEC", "180", kValue, [] {
+            return n(ds41::dense_one::startup_pack_wait_sec_from_env()); }},
         {"DS41_PAGE_KINDS_POSTLOAD", "0", kOptIn, [] { return n(ds41::page_kinds::postload_mode(std::getenv("DS41_PAGE_KINDS_POSTLOAD"))); }},
         {"DS41_PACK_AHEAD", "0", kOptIn, {}, "src/engine/14_c_api.cuh", "load_opts.read_ahead = pack_ahead && std::strcmp(pack_ahead, \"1\") == 0;"},
         {"DS41_LINK_GUARD", "0", kOptIn, {}, "src/engine/14_c_api.cuh", "const bool want_guard = guard_env && std::strcmp(guard_env, \"1\") == 0;"},

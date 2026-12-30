@@ -798,9 +798,23 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             std::string rt_err;
             // Nodes that pack their matrices at different speeds have not lost each other (5 s otherwise).
             const bool packs = eng->tp4_weights.dense_store() != nullptr;
-            if (packs) eng->cluster.set_host_wait_ms(60000);
-            const bool rt_ok = eng->tp4_runtime.init(&eng->tp4_weights, fcfg, comm_hooks, engram_prov, &rt_err);
-            if (packs) eng->cluster.set_host_wait_ms(0);
+            bool pack_wait_changed = false;
+            const int64_t pack_wait_ms = packs
+                ? ds41::dense_one::startup_pack_wait_ms_from_env(&pack_wait_changed)
+                : 0;
+            if (packs && pack_wait_changed) {
+                std::fprintf(stderr,
+                             "[ds41_engine] rank=%u NOTICE: %s=%lld s (clamped/defaulted to %d..%d s)\n",
+                             cfg->rank, ds41::dense_one::kStartupPackWaitEnv,
+                             static_cast<long long>(pack_wait_ms / 1000LL),
+                             ds41::dense_one::kStartupPackWaitMinSec,
+                             ds41::dense_one::kStartupPackWaitMaxSec);
+            }
+            bool rt_ok = false;
+            {
+                ds41::dense_one::ScopedHostWait pack_wait_guard(eng->cluster, packs, pack_wait_ms);
+                rt_ok = eng->tp4_runtime.init(&eng->tp4_weights, fcfg, comm_hooks, engram_prov, &rt_err);
+            }
             if (!rt_ok) {
                 std::fprintf(stderr, "[ds41_engine] rank=%u Ds41Tp4Runtime::init failed: %s\n",
                              cfg->rank, rt_err.c_str());

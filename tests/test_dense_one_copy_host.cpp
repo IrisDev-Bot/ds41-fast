@@ -12,9 +12,12 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <memory>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -294,6 +297,101 @@ void test_order() {
     CHECK(same.wait_unpack && !same.unpack && !same.wait_readers && other.wait_unpack && other.unpack && !other.wait_readers);
 }
 
+struct FakeClusterWait {
+    std::vector<int64_t> history;
+    void set_host_wait_ms(int64_t ms) noexcept { history.push_back(ms); }
+};
+
+void test_startup_pack_wait() {
+    bool changed = true;
+    // Unset / empty => 180 s default, unchanged.
+    CHECK(one::startup_pack_wait_sec_from_str(nullptr, &changed) == 180 && !changed);
+    CHECK(one::startup_pack_wait_sec_from_str("", &changed) == 180 && !changed);
+    CHECK(one::startup_pack_wait_ms_from_str(nullptr) == 180000LL);
+
+    // Valid values inside [5, 600].
+    for (const int v : {5, 60, 180, 300, 600}) {
+        const std::string s = std::to_string(v);
+        CHECK(one::startup_pack_wait_sec_from_str(s.c_str(), &changed) == v && !changed);
+        CHECK(one::startup_pack_wait_ms_from_str(s.c_str()) == static_cast<int64_t>(v) * 1000LL);
+    }
+
+    // Out-of-range unsigned integers clamp to [5, 600] and report changed=true.
+    for (const char* low : {"0", "1", "4"}) {
+        CHECK(one::startup_pack_wait_sec_from_str(low, &changed) == 5 && changed);
+    }
+    for (const char* high : {"601", "9999", "99999999999999999999999999"}) {
+        CHECK(one::startup_pack_wait_sec_from_str(high, &changed) == 600 && changed);
+    }
+
+    // Malformed strings fall back to default 180 s and report changed=true.
+    for (const char* bad : {"-1", "-180", "+60", " 60", "60 ", "180s", "abc", "12.5"}) {
+        CHECK(one::startup_pack_wait_sec_from_str(bad, &changed) == 180 && changed);
+    }
+
+    // Env lookup helper.
+    ::unsetenv(one::kStartupPackWaitEnv);
+    CHECK(one::startup_pack_wait_sec_from_env(&changed) == 180 && !changed);
+    ::setenv(one::kStartupPackWaitEnv, "240", 1);
+    CHECK(one::startup_pack_wait_sec_from_env(&changed) == 240 && !changed);
+    CHECK(one::startup_pack_wait_ms_from_env(&changed) == 240000LL && !changed);
+    ::setenv(one::kStartupPackWaitEnv, "900", 1);
+    CHECK(one::startup_pack_wait_sec_from_env(&changed) == 600 && changed);
+    ::unsetenv(one::kStartupPackWaitEnv);
+
+    // RAII guard: normal scope exit restores 0.
+    {
+        FakeClusterWait c;
+        {
+            one::ScopedHostWait guard(c, true, 180000LL);
+            CHECK(guard.active());
+            CHECK(c.history.size() == 1u && c.history[0] == 180000LL);
+        }
+        CHECK(c.history.size() == 2u && c.history[0] == 180000LL && c.history[1] == 0LL);
+    }
+
+    // RAII guard: exception unwind also restores 0.
+    {
+        FakeClusterWait c;
+        bool caught = false;
+        try {
+            one::ScopedHostWait guard(c, true, 300000LL);
+            CHECK(c.history.size() == 1u && c.history[0] == 300000LL);
+            throw std::runtime_error("init failed");
+        } catch (const std::runtime_error&) {
+            caught = true;
+        }
+        CHECK(caught);
+        CHECK(c.history.size() == 2u && c.history[0] == 300000LL && c.history[1] == 0LL);
+    }
+
+    // RAII guard: inactive or non-positive wait is a no-op.
+    {
+        FakeClusterWait c;
+        {
+            one::ScopedHostWait g1(c, false, 180000LL);
+            one::ScopedHostWait g2(c, true, 0LL);
+            one::ScopedHostWait g3(c, true, -5LL);
+            CHECK(!g1.active() && !g2.active() && !g3.active());
+        }
+        CHECK(c.history.empty());
+    }
+
+    // Source wiring pins (when run from repo root).
+    auto slurp = [](const char* path) -> std::string {
+        std::ifstream f(path, std::ios::binary);
+        return f ? std::string(std::istreambuf_iterator<char>(f), {}) : std::string{};
+    };
+    const std::string capi = slurp("src/engine/14_c_api.cuh");
+    CHECK(!capi.empty());
+    CHECK(capi.find("startup_pack_wait_ms_from_env") != std::string::npos);
+    CHECK(capi.find("ScopedHostWait pack_wait_guard(eng->cluster, packs, pack_wait_ms);") != std::string::npos);
+    const std::string dense_cu = slurp("src/runtime/21b_dense_one_copy.cuh");
+    CHECK(!dense_cu.empty());
+    CHECK(dense_cu.find("stats.slow_staging_calls") != std::string::npos);
+    CHECK(dense_cu.find("stats.max_staging_ms") != std::string::npos);
+}
+
 } // namespace
 
 int main() {
@@ -302,6 +400,7 @@ int main() {
     test_three_sinks();
     test_store_and_pointers();
     test_order();
+    test_startup_pack_wait();
     if (failures) {
         std::fprintf(stderr, "test_dense_one_copy_host: %d checks failed\n", failures);
         return 1;
