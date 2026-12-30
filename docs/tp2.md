@@ -193,7 +193,7 @@ Low reasoning effort, suite `19827fe1b246`. The SparkIndex was calculated with t
 - **Speed depends on the text.** A new topic needs other experts, so answers get slower for a while. Many requests on different topics compete for the same places in RAM. The slower drive of the two sets the pace.
 - **Memory is tight.** Below 3,072&nbsp;MiB of free memory on either Spark the engine is stopped, so that the machine does not hang (`WATCHDOG_KILL` in the log). A long prompt or an image that does not fit gets HTTP 503; send it again when others are done.
 - **A drive or a cable that fails** ends the running requests, and the cluster needs a [new start](running.md#after-an-error-that-stops-the-engine).
-- **Not available:** `DS41_VISION_TP` and `--shard-vision` (four Sparks), and `DS41_C1_GPU_PIPELINE` together with `DS41_OFFLOAD_EMBED=1`. `DS41_L20_CKPT=1` can be switched on, but it has not been tested on two Sparks.
+- **Not available:** `DS41_VISION_TP` and `--shard-vision` (four Sparks). `DS41_L20_CKPT=1` can be switched on, but it has not been tested on two Sparks.
 
 More: [known limits](one-and-two-sparks-details.md#known-limits).
 

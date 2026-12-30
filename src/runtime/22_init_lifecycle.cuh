@@ -878,8 +878,7 @@ bool Ds41Tp4Runtime::init(
             !alloc_z(&d_dspark_mhc_arrive_, static_cast<size_t>(kMaxVerifyRows) * sizeof(uint32_t), "d_dspark_mhc_arrive") ||
             !alloc_z(&d_dspark_dedup_ids_, static_cast<size_t>(cfg_.max_slots + 1) * sizeof(int32_t), "d_dspark_dedup_ids") ||
             !alloc_z(&d_proposal_scales_, sizeof(ds41::spec_fork::DeviceProposalScales), "d_proposal_scales") ||
-            !alloc_z(&d_dspark_meta_slab_, c1_pipe::enabled() ? sizeof(c1_pipe::Device) :
-                     sizeof(c1_pipe::Slab), "d_dspark_meta_slab") ||
+            !alloc_z(&d_dspark_meta_slab_, sizeof(ds41::dspark_p17f::DsparkCoalescedMetaSlab), "d_dspark_meta_slab") ||
             !alloc_z(&d_dspark_sparse_local_, static_cast<size_t>(kMaxSpecK) * sizeof(ds41::gumbel_top8::RankTop12LseCand), "d_dspark_sparse_local") ||
             !alloc_z(&d_dspark_sparse_gather_, static_cast<size_t>(kWorldSize * kMaxSpecK) * sizeof(ds41::gumbel_top8::RankTop12LseCand), "d_dspark_sparse_gather")) {
             destroy();
@@ -929,15 +928,6 @@ bool Ds41Tp4Runtime::init(
             }
         }
         std::memset(h_dspark_stream_mb_, 0, sizeof(ds41::engram_dpf::DsparkStreamMailbox));
-        if (c1_pipe::enabled()) {
-            if (!check_cuda(cudaHostAlloc(reinterpret_cast<void**>(&h_c1_), sizeof(c1_pipe::State), cudaHostAllocMapped),
-                            "C1 mapped output", err_out) ||
-                !check_cuda(cudaHostGetDevicePointer(reinterpret_cast<void**>(&d_c1_), h_c1_, 0), "C1 mapped alias", err_out)) {
-                destroy();
-                return false;
-            }
-            new (h_c1_) c1_pipe::State{};
-        }
         dspark_stream_gen_ = 0ULL;
         dspark_stream_mb_armed_ = false;
         h_dspark_miss_slots_.reserve(static_cast<size_t>(cfg_.max_slots));
@@ -1280,7 +1270,6 @@ bool Ds41Tp4Runtime::init(
     mhc_side_mode_         = ds41::mhc_behind_ar::MhcSideStreamMode::kOff;
     mhc_core_fork_task_    = nullptr;
     mhc_side_decode_scope_ = false;
-    mhc_side_prefill_      = false;
     mhc_one_node_side_     = false;
     mhc_shard_attn_        = false;
     mhc_shard_req_         = MhcShardReq{};
@@ -1435,11 +1424,10 @@ bool Ds41Tp4Runtime::init(
             } else {
                 if (side_mode != mbar::MhcSideStreamMode::kOff) {
                     mhc_side_mode_ = side_mode;
-                    mhc_side_prefill_ = mbar::parse_mhc_side_stream_prefill(std::getenv("DS41_MHC_SIDE_STREAM_PREFILL"));
-                    std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_MHC_SIDE_STREAM=%d (deferred mHC on a side stream, %s; "
+                    std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_MHC_SIDE_STREAM=%d (deferred mHC on a side stream, decode only; "
                                  "%s priority, %s)\n",
                                  weights_->rank(), static_cast<int>(side_mode),
-                                 mhc_side_prefill_ ? "decode+prefill" : "decode only", low ? "low" : "high",
+                                 low ? "low" : "high",
                                  graph_node_prio_ ? "graph+eager" : "eager decode only");
                 }
                 if (eff_shard_attn) {
@@ -2246,9 +2234,9 @@ bool Ds41Tp4Runtime::init(
             destroy();
             return false;
         }
-        if (weights_->embed_cache() && (causal_refiner_w_.valid || d_c1_)) {
-            // The engine keeps embed.weight resident for these; see embed_offload::decide().
-            if (err_out) *err_out = "the causal refiner and DS41_C1_GPU_PIPELINE need DS41_OFFLOAD_EMBED=0";
+        if (weights_->embed_cache() && causal_refiner_w_.valid) {
+            // The engine keeps embed.weight resident for this; see embed_offload::decide().
+            if (err_out) *err_out = "the causal refiner needs DS41_OFFLOAD_EMBED=0";
             destroy();
             return false;
         }
@@ -5093,8 +5081,6 @@ void Ds41Tp4Runtime::destroy() {
         freeh(h_dspark_stamps_);
         d_dspark_stamps_ = nullptr;
         freeh(h_dspark_stream_mb_);
-        freeh(h_c1_);
-        d_c1_ = nullptr;
         freep(d_dspark_meta_slab_);
         freep(d_dspark_sparse_local_);
         freep(d_dspark_sparse_gather_);

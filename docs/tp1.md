@@ -147,7 +147,7 @@ Means of two starts each at 2,200&nbsp;MHz. From 8K on, both starts of v0.20.3 w
 - **Long follow-up messages start slowly.** Behind a message of more than 1,024 new tokens, or in a conversation with images, about 5,000 tokens may be computed again.
 - **Several prompts of 11K to 16K tokens at once** are slow if each continues from a cached beginning, because they run one after the other.
 - **Memory is tight.** Below 3,072&nbsp;MiB of free memory the engine is stopped, so that the machine does not hang (`WATCHDOG_KILL` in the log). A long prompt or an image that does not fit gets HTTP 503; send it again when others are done.
-- **Not available:** `DS41_VISION_TP` and `--shard-vision` (four Sparks), and `DS41_C1_GPU_PIPELINE` together with `DS41_OFFLOAD_EMBED=1`. `DS41_L20_CKPT=1` can be switched on, but it has not been tested on one Spark.
+- **Not available:** `DS41_VISION_TP` and `--shard-vision` (four Sparks). `DS41_L20_CKPT=1` can be switched on, but it has not been tested on one Spark.
 
 More: [known limits](one-and-two-sparks-details.md#known-limits).
 

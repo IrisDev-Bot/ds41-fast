@@ -719,9 +719,6 @@ bool Ds41Tp4Runtime::forward_tokens(
         }
     }
 
-    auto* pipe = h_c1_;
-    const uint32_t pipe_cmd = pipe ? pipe->command : 0u;
-    const bool reused_draft = pipe && pipe->begin_forward();
     TcDecodeGemvScopeGuard tc_gemv_guard(freeze_tc_decode_gemv(), tc_decode_gemv_, batch_invariant_exact_);
     InflightDsparkWinGuard inflight_win_guard{this, true};
 
@@ -1036,7 +1033,7 @@ bool Ds41Tp4Runtime::forward_tokens(
     const bool with_draft = d_stage_stamps_ && draft_profile_pending_;
     if (with_draft) draft_profile_pending_ = false;
     staged_seed_.clear();
-    auto sync_forward = [&](bool decode, const char* tag, bool copy_taps = true, bool queue_c1 = false,
+    auto sync_forward = [&](bool decode, const char* tag, bool copy_taps = true,
                             bool stage_seed = false, bool overlap_auto_seed = false) -> bool {
         // Back into the word it came from: the upload is ahead of it on this stream.
         if (shield.armed() && !check_cuda(cudaMemcpyAsync(
@@ -1054,33 +1051,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         if (stages && !check_cuda(cudaMemcpyAsync(
                 h_stage_stamps_, d_stage_stamps_, p38a::bytes(), cudaMemcpyDeviceToHost, stream_),
                 "D2H decode stages", err_out)) return false;
-        if (queue_c1) {
-            // The input arrays only describe the graph shape and previous anchor.
-            // Device winners supply the actual token, position and commit rows.
-            // The target launches have captured their slab addresses. DSpark
-            // and its optional continuation use the original scratch pointers.
-            dec_meta_slab_guard.restore();
-            const auto& plan = pipe->plan;
-            const int32_t anchor = plan.base - 1;
-            int32_t unused[c1_pipe::kMaxDraft];
-            float conf[c1_pipe::kMaxDraft];
-            ++pipe->sequence;
-            pipe->epoch = kv_pool_.slot_reset_epoch(plan.slot);
-            pipe->queueing = true;
-            const bool ok = draft_dspark_block(slot_ids, token_ids, &anchor, 1, plan.draft_k,
-                sample_params, pipe->gcouple, unused, err_out, conf);
-            pipe->queueing = false;
-            if (!ok || !check_cuda(c1_pipe::poll(pipe->current().verified, pipe->sequence, stream_),
-                                   "C1 verification", err_out)) return false;
-            const auto& slot = pipe->current();
-            if (!slot.fault && !slot.packet.reason && engram_.start_c1_prefetch &&
-                h_dspark_stream_mb_ && engram_dpf::engram_draft_prefetch_enabled_from_env()) {
-                // Retire the batch before rearming its mailbox or recycling caches.
-                if (engram_.finish_prefetch) engram_.finish_prefetch();
-                h_dspark_stream_mb_->arm_host(++dspark_stream_gen_, 1, plan.draft_k);
-                pipe->prefetch_started = engram_.start_c1_prefetch(*pipe, h_dspark_stream_mb_);
-            }
-        } else if (stage_seed) {
+        if (stage_seed) {
             // Every output copy is queued: wait for those only, and let the GPU seed the DSpark window
             // of all rows behind them while the host accepts.
             if (!check_cuda(cudaEventRecord(ev_fwd_out_, stream_), tag, err_out) ||
@@ -1454,7 +1425,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         // properties (`should_prestage_decode`), NEVER conditioned on rank-local graph-cache health!
         if (want_prestage_decode) {
             const bool skip_drain_precheck =
-                ((pipe_cmd && reused_draft) || auto_seed_overlapped_pending_) &&
+                auto_seed_overlapped_pending_ &&
                 static_cast<bool>(comm_.check_queued_fault);
             const auto& precheck = skip_drain_precheck ? comm_.check_queued_fault : comm_.check_fault;
             auto_seed_overlapped_pending_ = false;
@@ -1917,23 +1888,13 @@ bool Ds41Tp4Runtime::forward_tokens(
                 // When use_graph_ring_argmax==true, 4-rank argmax reduction ALREADY ran inside Segment C
                 // via Direct-MR GPU Ring -> ZERO host hypercube_allreduce_argmax round-trip!
                 // Piggyback 3 KiB MoE-TETRIS router top-6 D2H BEFORE the existing stream sync!
-                const bool queue_c1 = pipe_cmd && pipe && sample_params && out && !auto_seed_dspark_win &&
-                    (use_graph_ring_argmax || !tp_policy_.uses_rdma) &&
-                    (!comm_.check_fault || comm_.check_queued_fault) &&
-                    cfg_.start_layer == 0 && cfg_.end_layer == kNumLayers &&
-                    !want_keep_full_logits && M <= dspark_max_tap_rows_ &&
-                    positions[0] <= cfg_.max_model_len - c1_pipe::kTile - c1_pipe::kMaxDraft &&
-                    dspark_win_last_pos_[slot_ids[0]] == positions[0] - 1 &&
-                    pipe->plan.build(pipe_cmd, slot_ids, token_ids, positions, M,
-                        dspark_win_valid_count_[slot_ids[0]], sample_params[0]) &&
-                    pipe->eligible_k == pipe->plan.draft_k;
-                if (!queue_c1 && !check_cuda(cudaMemcpyAsync(h_lm_arg_out_, d_lm_arg_local_,
+                if (!check_cuda(cudaMemcpyAsync(h_lm_arg_out_, d_lm_arg_local_,
                         static_cast<size_t>(M) * sizeof(DistributedArgmaxCandidate),
                         cudaMemcpyDeviceToHost, stream_), "D2H lm_arg_out", err_out)) return false;
                 const bool stage_seed = ds41::early_work::seed_on(
                     early_mask_, M, has_dspark() && effective_dspark_win_kv() && cfg_.end_layer == kNumLayers,
-                    auto_seed_dspark_win, queue_c1, dspark_max_tap_rows_);
-                if (!sync_forward(true, "sync forward_tokens graph", true, queue_c1, stage_seed, overlap_auto_seed)) return false;
+                    auto_seed_dspark_win, /*queued_c1=*/false, dspark_max_tap_rows_);
+                if (!sync_forward(true, "sync forward_tokens graph", true, stage_seed, overlap_auto_seed)) return false;
                 if (overlap_auto_seed) {
                     auto_seed_overlapped_pending_ = true;
                 }
@@ -1947,41 +1908,12 @@ bool Ds41Tp4Runtime::forward_tokens(
                 // step, so check_fault would wait here for the seed behind the outputs. The next forward drains it.
                 // The exchange of the token lists behind a graph is recorded, too.
                 const bool seed_behind = stage_seed && (nvme_offload_active_ || lists_wanted_ != 0u) && static_cast<bool>(comm_.check_queued_fault);
-                const auto& check = (queue_c1 || overlap_auto_seed || seed_behind) ? comm_.check_queued_fault : comm_.check_fault;
+                const auto& check = (overlap_auto_seed || seed_behind) ? comm_.check_queued_fault : comm_.check_fault;
                 if (check && !check()) {
                     if (err_out) *err_out = "TP4 comm/ring fault detected after forward_tokens graph sync";
                     return false;
                 }
 
-                if (queue_c1) {
-                    if (pipe->current().fault) {
-                        if (err_out) *err_out = "C1 missing KV carry or private fork page";
-                        return false;
-                    }
-                    const auto& packet = pipe->current().packet;
-                    // Reconcile from the reserved span so truncate_slot also
-                    // releases unused continuation pages on a miss.
-                    const auto& plan = pipe->plan;
-                    if (plan.span > plan.primary) {
-                        kv_pool_.set_slot_seq_len(plan.slot, plan.base + plan.span);
-                        for (int src = 0; src < kNumKvSources; ++src)
-                            kv_pool_.set_slot_comp_len(plan.slot, src, (plan.base + plan.span) / kKvCompressRatios[src]);
-                    }
-                    if (!kv_pool_.truncate_slot(pipe->plan.slot, packet.kv_len, stream_, true)) {
-                        if (err_out) *err_out = "C1 host KV length reconciliation failed";
-                        return false;
-                    }
-                    pipe->verified = pipe->awaiting_commit = true;
-                    out->sampled.resize(M);
-                    for (int i = 0; i < M; ++i) {
-                        out->sampled[i].token_id = packet.winners[i];
-                        out->sampled[i].best_score = packet.scores[i];
-                    }
-                    inflight_win_guard.retire_synced();
-                    fwd_dma_guard.armed = false;
-                    publish_batch_row_state(M, pass_validity);
-                    return true;
-                }
                 if (weights_->world_size() > 1 && !use_graph_ring_argmax) {
                     const uint32_t seq = comm_seq_++;
                     if (!comm_.allreduce_argmax && !comm_.allreduce_argmax_vocab) {

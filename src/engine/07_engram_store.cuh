@@ -596,7 +596,8 @@ public:
         h = fnv1a_update(h, &async_prefill, sizeof(async_prefill));
         h = fnv1a_update(h, &dec_compact, sizeof(dec_compact));
         h = fnv1a_update(h, &compact_max_m, sizeof(compact_max_m));
-        if (c1_p43d_) {
+        // Keep the historical "43D" tag folded unconditionally so startup agreement digest stays unchanged.
+        {
             const uint32_t mode = 0x34334400u | (draft_pf_forks_ ? 1u : 0u) |
                                   (draft_pf_enabled_ ? 2u : 0u); // "43D"
             h = fnv1a_update(h, &mode, sizeof(mode));
@@ -1044,9 +1045,7 @@ public:
         const int32_t* anchor_positions,
         int B,
         int K,
-        const ds41::engram_dpf::DsparkStreamMailbox* mb,
-        ds41::c1_pipe::DraftStream queued = {},
-        const ds41::c1_pipe::Plan* plan = nullptr
+        const ds41::engram_dpf::DsparkStreamMailbox* mb
     ) {
         if (!any_active_ || !prefetch_enabled_ || !pf_thread_started_ || !draft_pf_enabled_ ||
             !layers_[0].active || !layers_[0].reader ||
@@ -1078,7 +1077,6 @@ public:
                         tv = static_cast<int64_t>(hist[static_cast<size_t>(p)]);
                     }
                 }
-                if (plan) tv = ds41::c1_pipe::history_token(*plan, queued.slot->packet, p, int32_t(tv));
                 if (vision_enabled_ && tv == static_cast<int64_t>(ds41::kImageTokenId)) break; // never cross image boundary
                 draft_pf_hist3_[static_cast<size_t>(b)][static_cast<size_t>(sh)] = tv;
             }
@@ -1092,7 +1090,6 @@ public:
             draft_pf_B_ = B;
             draft_pf_K_ = K;
             draft_pf_mb_ = mb;
-            draft_pf_stream_ = queued;
             pf_M_ = 0;
             pf_layer_active_[0] = true;
             pf_layer_active_[1] = run_l14_draft_pf;
@@ -1799,14 +1796,6 @@ public:
             const bool started = this->start_prefetch_paired(
                 h_slot_ids, h_token_ids, h_positions, M1, M2, ma1_tokens, ma2_tokens);
             return started && !this->outer_prefetch_owner_;
-        };
-        prov.start_c1_prefetch = [this](ds41::c1_pipe::State& pipe, ds41::engram_dpf::DsparkStreamMailbox* mb) {
-            // Snapshot history here, before host truncation or sibling promotion.
-            const auto& slot = pipe.current();
-            const auto& r = slot.packet;
-            const int32_t anchor = r.kv_len - 1;
-            return start_draft_prefetch(&pipe.plan.slot, &r.tokens[r.emitted - 1], &anchor,
-                1, pipe.plan.draft_k, mb, {&slot, pipe.sequence, mb}, &pipe.plan);
         };
         prov.startup_spare_bytes = [this](int max_prefill_chunk) { return startup_spare_bytes(max_prefill_chunk); };
         prov.startup_bytes       = [this](int max_prefill_chunk) { return startup_bytes(max_prefill_chunk); };
@@ -3565,9 +3554,8 @@ private:
         const int B;
         const int K; // depths to read ahead, already capped
         const ds41::engram_dpf::DsparkStreamMailbox* const mb;
-        const bool forks, coalesce_forks, wfet;
+        const bool forks, wfet;
         uint64_t active_ticks;     // last time a read started
-        uint64_t queued_seen = 0u; // the two words idle() can park on, as last read by published()
         uint32_t mailbox_seen = 0u;
         int known = 0; // depths published so far
         // Stall log: the last look at the mailbox, and for each depth a time at which it was not drafted yet.
@@ -3578,7 +3566,6 @@ private:
         DraftLaneRun(ExternalEngramStore& store, int batch, int depths, const ds41::engram_dpf::DsparkStreamMailbox* box)
             : st(store), B(batch), K(depths), mb(box),
               forks(batch == 1 && store.draft_pf_forks_),
-              coalesce_forks(forks && store.c1_p43d_ && store.draft_pf_stream_.slot != nullptr),
               wfet(ds41::arm64_wfet::enabled(ds41::arm64_wfet::kBitEngram)),
               active_ticks(ds41::arm64_wfet::read_cntvct()),
               poll_ns(store.stall_log_ ? store.stall_.draft_start_ns() : 0u) {}
@@ -3588,12 +3575,6 @@ private:
         }
         int published() noexcept {
             if (!mb) return 0;
-            const auto& stream = st.draft_pf_stream_;
-            // This worker is the only bridge from the queued draft to the mailbox.
-            if (stream.slot) {
-                queued_seen = __atomic_load_n(&stream.slot->drafted_steps, __ATOMIC_ACQUIRE);
-                stream.pump();
-            }
             mailbox_seen = mb->load_published_acquire();
             const int now_known = static_cast<int>(std::min<uint32_t>(mailbox_seen, static_cast<uint32_t>(K)));
             if (st.stall_log_) {
@@ -3626,7 +3607,7 @@ private:
                     }
                 }
                 if (from >= 0) {
-                    if (forks) ds41::engram_dpf::stage_c1_forks(*mb, from, to, toks, fork_toks, coalesce_forks);
+                    if (forks) ds41::engram_dpf::stage_c1_forks(*mb, from, to, toks, fork_toks, false);
                     drafted_ns = missing_ns[static_cast<size_t>(from)];
                 } else {
                     drafted_ns = st.stall_log_ ? st.stall_.draft_start_ns() : 0u;
@@ -3640,8 +3621,6 @@ private:
             // Never park with a read in flight: its completion does not touch the parked word.
             if (!wfet || !mb || st.draft_lanes_->busy() || wf::read_cntvct() - active_ticks < wf::spin_ticks()) {
                 cpu_pause_hint();
-            } else if (st.draft_pf_stream_.slot) {
-                wf::park_eq_u64_ticks(&st.draft_pf_stream_.slot->drafted_steps, queued_seen, wf::wfet_ticks());
             } else {
                 wf::park_eq_u32_ticks(&mb->published_steps, mailbox_seen, wf::wfet_ticks());
             }
@@ -3672,8 +3651,7 @@ private:
     //      (eliminating the 0.88 ms Rank-0 finish_draft_prefetch stall on discarded B18 depths / forks!).
     //   2. Caps multi-user prefetch depth via `select_draft_pf_k_cap(cur_B, cur_K)` so C8/C16 never flood
     //      the NVMe SSD with discarded tail depths.
-    //   3. Defer C1 fork candidates until after primary reads, except for
-    //      P43D coalesced L1 reads on a queued C1 draft.
+    //   3. Defer C1 fork candidates until after primary reads.
     //   4. L14 waits for the L1 root and follows its completed depths.
     //      Larger batches still yield until L1 catches up to publication.
     void run_incremental_draft_prefetch_layer(
@@ -3722,8 +3700,6 @@ private:
         std::vector<int64_t> toks4_buf;
         std::vector<int64_t> fork_toks4_buf;
         const bool c1_forks = cur_B == 1 && draft_pf_forks_;
-        const bool coalesce_forks = c1_p43d_ && c1_forks && li == 0 && draft_pf_stream_.slot;
-        if (coalesce_forks) toks4_buf.reserve(static_cast<size_t>(eff_K + 4) * 4u);
         toks4_buf.resize(static_cast<size_t>(cur_B) * 4u);
 
         // Phase 0 (t=0, BEFORE DSpark finishes 3L body!): Prefetch all B root tokens at base_pos!
@@ -3755,15 +3731,6 @@ private:
                !pf_cancel_.load(std::memory_order_acquire) &&
                !draft_pf_stop_.load(std::memory_order_acquire)) {
             const uint64_t stall_poll_ns = stall_timed ? ds41::engram_stall::now_ns() : 0u;
-            // L1 is the sole bridge to the ordinary mailbox, even while the
-            // engine thread is committing taps or waiting for the next command.
-            uint64_t queued_steps_seen = 0ull;
-            if (li == 0 && draft_pf_stream_.slot) {
-                if (wfet_on) {
-                    queued_steps_seen = __atomic_load_n(&draft_pf_stream_.slot->drafted_steps, __ATOMIC_ACQUIRE);
-                }
-                draft_pf_stream_.pump();
-            }
             const uint32_t raw_pub = mb->load_published_acquire();
             uint32_t avail = std::min<uint32_t>(raw_pub, static_cast<uint32_t>(eff_K));
             int l1_done_seen = -1;
@@ -3793,12 +3760,9 @@ private:
                             vision_enabled_);
                     }
                 }
-                // P43D: issue the two shallow sibling pairs with their L1
-                // primary reads. Do not start a fork-only NVMe batch just
-                // as the same worker is needed for verification.
                 if (c1_forks) {
                     ds41::engram_dpf::stage_c1_forks(*mb, fetched_j, up_to,
-                        toks4_buf, fork_toks4_buf, coalesce_forks);
+                        toks4_buf, fork_toks4_buf, false);
                 }
                 if (pf_cancel_.load(std::memory_order_acquire) ||
                     draft_pf_stop_.load(std::memory_order_acquire)) {
@@ -3814,10 +3778,7 @@ private:
             } else {
                 if (wfet_on &&
                     (ds41::arm64_wfet::read_cntvct() - last_active_ticks) >= wfet_spin_ticks) {
-                    if (li == 0 && draft_pf_stream_.slot) {
-                        ds41::arm64_wfet::park_eq_u64_ticks(
-                            &draft_pf_stream_.slot->drafted_steps, queued_steps_seen, wfet_ticks);
-                    } else if (li == 1 && raw_pub > avail) {
+                    if (li == 1 && raw_pub > avail) {
                         ds41::arm64_wfet::park_eq_atomic_i32_ticks(
                             &draft_pf_l1_done_phase_, l1_done_seen, wfet_ticks);
                     } else {
@@ -5146,7 +5107,6 @@ private:
     // worker needed for verify. Demand fetch still covers chosen forks.
     bool draft_pf_forks_ = ds41::engram_dpf::draft_forks_enabled(
         std::getenv("DS41_ENGRAM_DRAFT_PREFETCH_FORKS"));
-    bool c1_p43d_ = ds41::c1::default_on(std::getenv("DS41_C1_P43D"));
     bool async_roce_enabled_ = ds41::engram_dpf::engram_async_roce_enabled_from_env();
     bool decode_compact_roce_enabled_ = ds41::engram_dpf::engram_decode_compact_roce_enabled_from_env();
     bool pf_pin_enabled_ = ds41::engram_dpf::engram_pf_pin_enabled_from_env();
@@ -5294,7 +5254,6 @@ private:
     std::array<int32_t, ds41::engram_dpf::kMaxDraftBatch> draft_pf_in_toks_{};
     std::array<std::array<int64_t, 3>, ds41::engram_dpf::kMaxDraftBatch> draft_pf_hist3_{};
     const ds41::engram_dpf::DsparkStreamMailbox* draft_pf_mb_ = nullptr;
-    ds41::c1_pipe::DraftStream draft_pf_stream_{};
     std::array<PrefetchLayerState, 2> pf_layer_{};
 
     // DS41_PREFILL_SLICE: batch set aside by park_batch(). The buffers are swapped, never copied.

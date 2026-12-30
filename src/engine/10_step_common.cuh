@@ -398,15 +398,8 @@ inline bool exec_finish_fork_locked(ds41_engine_t* engine, const WireForkCmd& fc
         ? ((fc.win_fork_kv_len >= 1 && fc.win_fork_kv_len <= ds41::ytree_p28a::kMaxForkLen)
                ? fc.win_fork_kv_len : 1)
         : 0;
-    auto* pipe = engine->tp4_runtime.c1_pipeline();
-    const bool committed = pipe && pipe->awaiting_commit && pipe->plan.slot == fc.src_slot &&
-        pipe->plan.base == fc.base_pos;
-    if (committed) {
-        const auto& packet = pipe->current().packet;
-        if (packet.committed_fork() != win_idx || packet.committed_rows() != win_kv_len) return false;
-    }
     if (!engine->tp4_runtime.kv_pool().finish_fork_slots(
-            fc.src_slot, win_idx, engine->tp4_runtime.stream(), win_kv_len, committed)) {
+            fc.src_slot, win_idx, engine->tp4_runtime.stream(), win_kv_len)) {
         std::fprintf(stderr, "[ds41_engine] %s rank=%u finish_fork_slots failed\n",
                      role_tag, engine->cfg.rank);
         return false;

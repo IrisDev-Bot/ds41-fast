@@ -370,7 +370,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             // DS41_OFFLOAD_EMBED: keep embed.weight on NVMe behind a host row cache (W <= 2).
             const auto embed_plan = ds41::embed_offload::decide(
                 static_cast<int>(cfg->world_size), std::getenv("DS41_OFFLOAD_EMBED"),
-                ds41::c1_pipe::enabled() || ds41::causal_refiner::env_may_load_refiner());
+                ds41::causal_refiner::env_may_load_refiner());
             if (embed_plan.note) {
                 std::fprintf(stderr, "[ds41_engine] rank=%u %s: embed.weight %s\n", cfg->rank, embed_plan.note,
                              embed_plan.fatal ? "cannot be offloaded, set DS41_OFFLOAD_EMBED=0" : "stays resident");
@@ -1897,11 +1897,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     local_agree.binary_digest_u64, eng->tp4_runtime.dspark_k7_protect_mask_enabled());
                 local_agree.binary_digest_u64 = ds41::predraft_p27d::fold_dspark_blk_by_chats_agreement(
                     local_agree.binary_digest_u64, eng->dspark_blk_by_chats);
-                // A queued draft adds collectives to CMD_FORWARD. Reject mixed
-                // binaries or incompatible graph modes before any request runs.
-                if (eng->tp4_runtime.c1_pipeline() || eng->gumbel_top8_cfg.ingraph_ycont) {
+                if (eng->gumbel_top8_cfg.ingraph_ycont) {
                     const uint32_t mode = 0x34324200u | // "42B" + "42A" draft command semantics
-                        (eng->tp4_runtime.c1_pipeline() ? 32u : 0u) |
                         (eng->tp4_runtime.cuda_graph_enabled() ? 1u : 0u) |
                         (env_def_on("DS41_DSPARK_GRAPH") ? 2u : 0u) |
                         (env_def_on("DS41_GRAPH_RING_ARGMAX") ? 4u : 0u) |

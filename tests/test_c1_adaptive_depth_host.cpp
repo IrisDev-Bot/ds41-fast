@@ -150,7 +150,6 @@ void test_eligibility_and_concurrency_bypass() {
     ok.use_spec_dspark         = true;
     ok.use_spec_eagle3         = false;
     ok.spec_verify_policy      = SpecVerifyPolicy::Gumbel;
-    ok.c1_gpu_pipeline_enabled = false;
     assert(ds41::c1::is_c1_controller_eligible(ok));
 
     // Singleton produced by draining a concurrent batch MUST bypass!
@@ -171,9 +170,6 @@ void test_eligibility_and_concurrency_bypass() {
 
     auto no_ds = ok; no_ds.use_spec_dspark = false;
     assert(!ds41::c1::is_c1_controller_eligible(no_ds));
-
-    auto pipe = ok; pipe.c1_gpu_pipeline_enabled = true;
-    assert(!ds41::c1::is_c1_controller_eligible(pipe));
 
     auto tok_v = ok; tok_v.spec_verify_policy = SpecVerifyPolicy::Token;
     assert(!ds41::c1::is_c1_controller_eligible(tok_v));

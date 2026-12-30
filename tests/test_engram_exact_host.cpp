@@ -1,10 +1,14 @@
+#include "ds41_engram_draft_prefetch.hpp"
 #include "ds41_engram_hash_exact.hpp"
-#include "ds41_c1_gpu_pipeline.cuh"
+#include "ds41_kv_layout.hpp"
 #include "ds41_startup_agree.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iterator>
 #include <vector>
@@ -12,93 +16,41 @@
 namespace {
 using namespace ds41;
 
-// Exercise all 16 ways the L1 worker can observe a queued K=5 rollout.
-// Compare the raw cache and dequantized L1 inputs with an independent C8
-// demand window, including forks that replace the depth-one primary.
-void check_p43d(const engram::ExactHash& hash) {
+void check_stage_c1_forks() {
     using namespace engram_dpf;
-    constexpr int k = 5, batch = 8, heads = (kEngramMaxNgram - 1) * kEngramHeads;
     constexpr int64_t hist[]{109, 108, kEngramPadTokenId};
     constexpr int root = 110;
-    c1_pipe::Slot slot{};
     DsparkStreamMailbox mb{};
-    StepPrefetchCache cache;
-    engram_pw::EngramDequantLut lut;
-    auto raw = [](uint64_t gid) {
-        std::array<uint8_t, kRawRowBytes> bytes{};
-        for (int i = 0; i < kEngramHeadDim; ++i)
-            bytes[i] = uint8_t(mix_gid_key(1, gid + i) & 0x7e);
-        std::fill(bytes.begin() + kEngramHeadDim, bytes.end(), 124);
-        return bytes;
-    };
-    for (unsigned mask = 0; mask < 16; ++mask) {
-        const uint64_t seq = 1 + 2 * mask;
-        mb.arm_host(seq, 1, k);
-        c1_pipe::DraftStream stream{&slot, seq, &mb};
-        cache.begin_step();
-        std::vector<int64_t> late;
-        int first = 0;
-        for (int d = 0; d < k; ++d) {
-            auto& o = slot.proposals[d];
-            o.primary_id = 111 + d;
-            o.fork_alt_id = 211 + d;
-            o.fork2_alt_id = 311 + d;
-            if (d + 1 < k && !(mask & (1u << d))) continue;
-            __atomic_store_n(&slot.drafted_steps, (seq << 4) | uint64_t(d + 1), __ATOMIC_RELEASE);
-            stream.pump();
-            const int end = int(mb.load_published_acquire());
-            assert(end == d + 1);
-            std::vector<int64_t> group(4 * (end - first));
-            for (int j = first; j < end; ++j)
-                build_incremental_toks4(hist, root, mb.tokens, 1, 0, j, group.data() + 4*(j-first));
-            auto baseline = group;
-            std::vector<int64_t> pending;
-            stage_c1_forks(mb, first, end, baseline, late, false);
-            stage_c1_forks(mb, first, end, group, pending, true);
-            assert(group.size() == baseline.size() + 8u * (std::min(end, 2) - std::min(first, 2)));
-            assert(pending.empty() && std::equal(baseline.begin(), baseline.end(), group.begin()));
-            assert(late.size() == 8u * std::min(end, 2));
-            for (size_t i = 0; i < group.size(); i += 4) {
-                uint64_t ids[heads];
-                assert(hash.row_ids(0, group.data() + i, ids));
-                for (auto id : ids) assert(cache.insert(1, id, raw(id).data()));
-            }
-            // Stop here as if verification won the race with the next publication.
-            for (int j = first; j < end; ++j) {
-                for (int rank = 0; rank <= (j < 2 ? 2 : 0); ++rank) {
-                    int32_t c8[k * batch]{};
-                    const int lane = mask % batch;
-                    for (int a = 0; a <= j; ++a) c8[a*batch + lane] = 111 + a;
-                    c8[j*batch + lane] += 100 * rank;
-                    int64_t ref[4];
-                    build_incremental_toks4(hist, root, c8, batch, lane, j, ref);
-                    if (rank) assert(std::equal(ref, ref+4, late.begin() + 4*(2*j+rank-1)));
-                    uint64_t ids[heads];
-                    assert(hash.row_ids(0, ref, ids));
-                    for (auto id : ids) {
-                        uint8_t got[kRawRowBytes];
-                        const auto expected = raw(id);
-                        assert(cache.lookup(1, id, got) && !std::memcmp(got, expected.data(), sizeof(got)));
-                        uint16_t solo[kEngramHeadDim], batched[kEngramHeadDim];
-                        lut.dequant_row_264b_to_bf16(got, solo);
-                        engram_pw::dequant_engram_row_scalar_ref(expected.data(), batched);
-                        assert(!std::memcmp(solo, batched, sizeof(solo)));
-                    }
-                }
-            }
-            first = end;
+    mb.arm_host(1, 1, 5);
+    for (int d = 0; d < 5; ++d) {
+        mb.tokens[d]      = 111 + d;
+        mb.alt_tokens[d]  = 211 + d;
+        mb.alt2_tokens[d] = 311 + d;
+    }
+    std::vector<int64_t> primary(4 * 5), deferred;
+    for (int j = 0; j < 5; ++j)
+        build_incremental_toks4(hist, root, mb.tokens, 1, 0, j, primary.data() + 4 * j);
+    stage_c1_forks(mb, 0, 5, primary, deferred, false);
+    assert(primary.size() == 20 && deferred.size() == 16);
+    for (int j = 0; j < 2; ++j) {
+        for (int rank = 1; rank <= 2; ++rank) {
+            int32_t seq[5]{};
+            for (int a = 0; a <= j; ++a) seq[a] = 111 + a;
+            seq[j] += 100 * rank;
+            int64_t ref[4];
+            build_incremental_toks4(hist, root, seq, 1, 0, j, ref);
+            assert(std::equal(ref, ref + 4, deferred.begin() + 4 * (2 * j + rank - 1)));
         }
     }
-    std::vector<int64_t> rows{111, root, 109, 108, 112, 111, root, 109}, deferred;
+    std::vector<int64_t> rows{111, root, 109, 108, 112, 111, root, 109}, out;
     mb.alt_tokens[0] = -1;
     mb.alt2_tokens[0] = 111;
     mb.alt_tokens[1] = mb.alt2_tokens[1] = 212;
-    stage_c1_forks(mb, 0, 2, rows, deferred, true);
-    assert(deferred.empty() && rows.size() == 12 && rows[8] == 212 && rows[9] == 111);
+    stage_c1_forks(mb, 0, 2, rows, out, false);
+    assert(rows.size() == 8 && out.size() == 4 && out[0] == 212 && out[1] == 111);
     mb.alt_tokens[0] = kVocabSize;
-    stage_c1_forks(mb, 0, 1, rows, deferred, true);
-    assert(rows.size() == 12);
-    std::puts("PASS: P43D queued L1, 16 publication schedules, solo == C8 raw and BF16 (0 ULP)");
+    stage_c1_forks(mb, 0, 1, rows, out, true);
+    assert(rows.size() == 8 && out.size() == 4);
 }
 
 uint64_t check_hash(const std::string& path, const char* vectors) {
@@ -114,7 +66,7 @@ uint64_t check_hash(const std::string& path, const char* vectors) {
     assert(hash.load(missing, error) && hash.legacy() && !hash.exact());
     const uint64_t legacy_digest = hash.digest_u64();
     assert(hash.load(path, error) && hash.exact() && !hash.legacy() && error.empty());
-    check_p43d(hash);
+    check_stage_c1_forks();
     const uint64_t digest = hash.digest_u64();
     assert(digest != 0 && legacy_digest != 0 && legacy_digest != digest);
 

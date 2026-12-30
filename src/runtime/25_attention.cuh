@@ -3165,7 +3165,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
     // The skip knob is stale once the side stream runs the attention projection (not in this window).
     const bool skip_ring_l2pf_mhc = l2pf_windows::skip_ring_l2pf_for_deferred_mhc(
         env_ring_wait_l2pf_skip_when_mhc_deferred(), mhc_behind_ar_, comm_.ar_overlap_supported,
-        ds41::mhc_behind_ar::side_stream_attn(mhc_side_mode_) && (mhc_side_decode_scope_ || mhc_side_prefill_));
+        ds41::mhc_behind_ar::side_stream_attn(mhc_side_mode_) && mhc_side_decode_scope_);
     if (ring_wait_l2pf_active && !skip_ring_l2pf_mhc && !force_prefill_kernels && M_q <= 42 && W > 1 && lw.shared_w1.valid()) {
         const size_t sh1_bytes = std::min<size_t>(
             static_cast<size_t>(lw.shared_w1.rows) * lw.shared_w1.cols, 8ULL * 1024 * 1024);

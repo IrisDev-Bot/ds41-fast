@@ -113,7 +113,9 @@ constexpr uint32_t kFwdFlagInlineEngramLookahead = 1024u;
 // Lockstep flags piggybacking deferred prior-step truncate_slots (+ optional finish_fork)
 // onto the next step's CmdForward or CmdDraftDspark!
 constexpr uint32_t kFwdFlagInlineTruncate        = 2048u;
-// v0.7 Native Vision: bit 20 (bits 12..19 are ds41::c1_pipe::kCommandMask) marks a vision-bearing
+// Bits 12..19 remain reserved (previously used by the removed C1 GPU pipeline).
+constexpr uint32_t kFwdFlagReservedC1PipeMask    = 0xffu << 12;
+// v0.7 Native Vision: bit 20 marks a vision-bearing
 // CMD_FORWARD sent behind CMD_VISION_CHUNK, in order on RDMA or TCP, with matching uint32_t sequence ID.
 constexpr uint32_t kFwdFlagHasVisionChunk        = 1u << 20;
 // DS41_PREFIX_XMODAL: run this forward as a vision chunk although it carries no image row
@@ -151,20 +153,20 @@ constexpr uint32_t kFwdForcePrefillExcludes =
 static_assert(kFwdFlagForcePrefillClass == (1u << 24) &&
               (kFwdFlagForcePrefillClass & (kFwdForcePrefillExcludes | kFwdFlagDisablePbCert |
                                             kFwdFlagInlineEngramLookahead | kFwdFlagInlineTruncate |
-                                            ds41::c1_pipe::kCommandMask | 31u)) == 0u);
+                                            kFwdFlagReservedC1PipeMask | 31u)) == 0u);
 static_assert(((kFwdFlagCompactPrefill | kFwdFlagPairRun | kFwdFlagGlpDisable) &
                (kFwdFlagForcePrefillClass | kFwdForcePrefillExcludes | kFwdFlagDisablePbCert |
-                kFwdFlagInlineEngramLookahead | kFwdFlagInlineTruncate | ds41::c1_pipe::kCommandMask | 31u)) == 0u &&
+                kFwdFlagInlineEngramLookahead | kFwdFlagInlineTruncate | kFwdFlagReservedC1PipeMask | 31u)) == 0u &&
               kFwdFlagCompactPrefill != kFwdFlagPairRun &&
               kFwdFlagGlpDisable != kFwdFlagCompactPrefill &&
               kFwdFlagGlpDisable != kFwdFlagPairRun);
 static_assert((kFwdFlagColdShield & (kFwdFlagCompactPrefill | kFwdFlagPairRun | kFwdFlagGlpDisable | kFwdFlagForcePrefillClass |
                                      kFwdForcePrefillExcludes | kFwdFlagDisablePbCert | kFwdFlagInlineEngramLookahead |
-                                     kFwdFlagInlineTruncate | ds41::c1_pipe::kCommandMask | 31u)) == 0u);
+                                     kFwdFlagInlineTruncate | kFwdFlagReservedC1PipeMask | 31u)) == 0u);
 static_assert((kFwdFlagSharedPrefill & (kFwdFlagColdShield | kFwdFlagCompactPrefill | kFwdFlagPairRun | kFwdFlagGlpDisable |
                                         kFwdFlagForcePrefillClass | kFwdForcePrefillExcludes | kFwdFlagDisablePbCert |
                                         kFwdFlagInlineEngramLookahead | kFwdFlagInlineTruncate |
-                                        ds41::c1_pipe::kCommandMask | 31u)) == 0u);
+                                        kFwdFlagReservedC1PipeMask | 31u)) == 0u);
 static_assert((kFwdFlagHasVisionChunk & (kFwdFlagVisionClass | kFwdFlagPrefillSlice | kFwdFlagPaired32k)) == 0u &&
               (kFwdFlagVisionClass & (kFwdFlagPrefillSlice | kFwdFlagPaired32k)) == 0u &&
               (kFwdFlagPrefillSlice & kFwdFlagPaired32k) == 0u);
@@ -174,14 +176,14 @@ constexpr uint32_t kFwdLayerMajorAllows = 1u | 2u | 4u | kFwdFlagLayerMajor | kF
 static_assert((kFwdFlagLayerMajor & (kFwdFlagSharedPrefill | kFwdFlagColdShield | kFwdFlagCompactPrefill | kFwdFlagPairRun | kFwdFlagGlpDisable |
                                      kFwdFlagForcePrefillClass | kFwdForcePrefillExcludes | kFwdFlagDisablePbCert |
                                      kFwdFlagInlineEngramLookahead | kFwdFlagInlineTruncate |
-                                     ds41::c1_pipe::kCommandMask | 31u)) == 0u);
+                                     kFwdFlagReservedC1PipeMask | 31u)) == 0u);
 // This prompt chunk (DS41_PREFILL_EARLY_W13, DS41_PREFILL_FEW_GUESSES, DS41_PREFILL_SEED_BESIDE) or this decode step
 // (DS41_TP2_ENGRAM_IN_WAIT on two nodes) belongs to the only request, which only rank 0 knows
 // (Ds41Tp4Runtime::tp2_set_lone_request). No trailer.
 constexpr uint32_t kFwdFlagLoneRequest = 1u << 31;
 static_assert((kFwdFlagLoneRequest & (kFwdLayerMajorAllows | kFwdFlagSharedPrefill | kFwdFlagColdShield | kFwdFlagPairRun |
                                       kFwdFlagForcePrefillClass | kFwdForcePrefillExcludes | kFwdFlagDisablePbCert |
-                                      kFwdFlagInlineEngramLookahead | ds41::c1_pipe::kCommandMask | 31u)) == 0u);
+                                      kFwdFlagInlineEngramLookahead | kFwdFlagReservedC1PipeMask | 31u)) == 0u);
 constexpr uint32_t kDraftFlagSlotDepth = 0x40000000u;
 constexpr uint32_t kDraftFlagInlineTruncate      = 0x20000000u;
 // DS41_DSPARK_BLK_BY_CHATS: the step has 8 chats or more, so the drafter may run its short block (predraft_p27d::wide_step_mark).

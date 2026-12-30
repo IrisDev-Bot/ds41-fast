@@ -1063,33 +1063,6 @@ bool Ds41KvPool::snapshot_slots_for_spec_batch(
     return true;
 }
 
-bool Ds41KvPool::queue_c1_rollback(const c1_pipe::Plan& p, c1_pipe::Device* dev, cudaStream_t stream) {
-    if (staged_spec_active_ || !dev || p.slot < 0 || p.slot >= max_slots_ || !slot_snap_valid_[p.slot] || slot_snap_base_pos_[p.slot] != p.base ||
-        slot_snap_k_[p.slot] < p.primary - 1 || slot_seq_len_[p.slot] != p.base + p.primary ||
-        num_active_forks_ != p.forks) return false;
-    csa2_certs_.rewind_slot(p.slot, p.base);
-    for (int i = 0; i < num_active_forks_; ++i) {
-        if (fork_src_slot(i) != p.slot || fork_dst_slot(i) != p.fork_slot[i] ||
-            fork_j_star(i) != p.depth[i] || fork_base_pos(i) != p.base || fork_len(i) != p.fork_len[i]) return false;
-    }
-    // A continuation may cross a page boundary beyond the last primary row.
-    // The engine preflights this growth before preparing the private pages.
-    if (p.span > p.primary) {
-        int need_comp[kNumKvSources];
-        for (int src = 0; src < kNumKvSources; ++src)
-            need_comp[src] = (p.base + p.span) / kKvCompressRatios[src];
-        if (!ensure_compressed_capacity_all_sources(p.slot, need_comp, stream))
-            return false;
-    }
-    const c1_pipe::KvView<__nv_bfloat16> kv{
-        d_win_ring_, d_snap_win_ring_, num_layers_, d_carry_ckv_, d_carry_cscore_,
-        d_spec_even_ckv_, d_spec_even_cscore_, d_carry_pos_, d_spec_even_pos_,
-        d_page_tables_, max_pages_per_slot_, d_comp_kv_pool_, d_idx_k_pool_,
-        d_comp_kv_fp4_pool_, d_idx_k_packed_pool_};
-    c1_pipe::rollback<<<p.span * num_layers_ + 3 + kNumKvSources, 256, 0, stream>>>(p, dev, kv);
-    return cudaGetLastError() == cudaSuccess;
-}
-
 bool Ds41KvPool::truncate_slot(int slot_id, int new_len, cudaStream_t stream, bool device_committed) {
     if (slot_id < 0 || slot_id >= max_slots_ || new_len < 0) return false;
     if (gpu_sync_lost_ || (vmm_enabled_ && vmm_faulted_)) return false;
@@ -1596,7 +1569,7 @@ bool Ds41KvPool::prepare_fork_slot(int src_slot, int fork_slot, int base_pos, in
     return prepare_fork_slots(src_slot, 1, &fork_slot, base_pos, &j_star, stream);
 }
 
-bool Ds41KvPool::finish_fork_slots(int src_slot, int winner_idx, cudaStream_t stream, int win_fork_kv_len, bool device_committed) {
+bool Ds41KvPool::finish_fork_slots(int src_slot, int winner_idx, cudaStream_t stream, int win_fork_kv_len) {
     if (num_active_forks_ <= 0 || forks_[0].src_slot != src_slot) {
         return false;
     }
@@ -1605,9 +1578,7 @@ bool Ds41KvPool::finish_fork_slots(int src_slot, int winner_idx, cudaStream_t st
     }
     bool ok = true;
 
-    // A queued C1 winner is already copied into the primary's writable pages.
-    // Only the fork page releases below remain.
-    if (!device_committed && winner_idx >= 0 && winner_idx < num_active_forks_) {
+    if (winner_idx >= 0 && winner_idx < num_active_forks_) {
         const auto& win       = forks_[static_cast<size_t>(winner_idx)];
         const int   fork_slot = win.dst_slot;
         const int   pos_s     = win.base_pos + win.j_star + 1;

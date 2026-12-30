@@ -42,43 +42,6 @@ void Ds41Tp4Runtime::unpack_top8_draft(const gumbel_top8::DsparkTop8Out* h_top8_
     }
 }
 
-bool Ds41Tp4Runtime::try_reuse_c1_draft(int slot, int token, int anchor, int k, const SampleParams& sp,
-                                         double coupling, int32_t* tokens, float* conf, bool& reused,
-                                         std::string* err_out) {
-    reused = false;
-    auto* pipe = h_c1_;
-    if (!pipe || !pipe->reusable || slot != pipe->plan.slot || has_pending_dspark_seed() ||
-        dspark_win_last_pos_[slot] != anchor || kv_pool_.slot_seq_len(slot) != anchor + 1 ||
-        !pipe->matches_draft(slot, token, anchor, k, kv_pool_.slot_reset_epoch(slot),
-                             sp, coupling, dspark_win_valid_count_[slot])) return true;
-    // Queued before the token was known: a new draft if the small vocabulary turns out to be the wrong one.
-    if (draft_vocab_.rows > 0 && last_draft_vocab_rows_ == draft_vocab_.rows && !draft_vocab_fits(slot, token, anchor)) return true;
-
-    // This path is strictly local. No graph launch, collective, or eager fallback.
-    InflightDsparkWinGuard inflight_win_guard{this, true};
-    const auto& result = pipe->current();
-    if (!check_cuda(c1_pipe::poll(result.drafted, pipe->sequence, stream_),
-                    "C1 queued proposals", err_out)) return false;
-    if (result.published_depth(pipe->sequence) != k) {
-        if (err_out) *err_out = "C1 queued draft did not publish every depth";
-        return false;
-    }
-    if (comm_.check_queued_fault && !comm_.check_queued_fault()) {
-        if (err_out) *err_out = "TP4 comm/ring fault after queued DSpark draft";
-        return false;
-    }
-    clear_inflight_dspark_win_slot(slot);
-    inflight_win_guard.disarm();
-    unpack_top8_draft(result.proposals, 1, k, tokens, conf);
-    if (last_dspark_cont_ctx_.valid && last_dspark_cont_ctx_.graph_y.count > 0 && last_dspark_cont_ctx_.K == k) {
-        last_dspark_cont_ctx_.graph_y.root = result.proposals[0].fork_alt_id;
-        std::copy_n(result.proposals + k, last_dspark_cont_ctx_.graph_y.count, last_dspark_cont_ctx_.graph_y.rows);
-    }
-    pipe->discard();
-    pipe->reused = reused = true;
-    return draft_experts_ok(err_out);
-}
-
 int Ds41Tp4Runtime::dspark_draft_chunk(int rows) const noexcept {
     const int streams = std::max(1, logits_buf_rows_ / rows);
     return dspark_head_bf16_refine_ ? ds41::dspark_g16::streams_without_int8_copy(streams, rows) : streams;
@@ -131,8 +94,6 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     }
     auto_seed_overlapped_pending_ = false;
     if (comm_.wake_proxy) comm_.wake_proxy();
-    auto* pipe = h_c1_;
-    const bool queueing = pipe && pipe->queueing;
     TcDecodeGemvScopeGuard tc_gemv_guard(freeze_tc_decode_gemv(), tc_decode_gemv_, batch_invariant_exact_);
     InflightDsparkWinGuard inflight_win_guard{this, true};
     const auto stamp = [&](int index) {
@@ -149,7 +110,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     };
     const auto entry_action = ds41::multislot_sync::decide_dspark_draft_entry(
         pending_state, a1_prologue_commit_fix_);
-    const bool had_seed = entry_action.reject_c1_queueing;
+    const bool had_seed = pending_state.has_any();
     if (h_dspark_stamps_) {
         if (prep_detail) std::fill_n(h_dspark_stamps_ + DsparkStepProfile::kStamps, p38a::PrepCount, 0ull);
         dspark_profile_ = {};
@@ -631,7 +592,6 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     const bool p25b_hfd_allowed_batch =
         (!p25b_hfd_gate_active_) || p25b_hfd_any_allowed_;
     const bool hfd_active =
-        !c1_pipe::bypass_hfd(pipe != nullptr, B, save_draft_logits, use_gumbel_top8) &&
         (!use_causal_refiner) &&
         p25b_hfd_allowed_batch &&
         hfd_enabled() &&
@@ -760,11 +720,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         }
     };
 
-    // Queued graphs publish to their sequence-tagged slot. Only the CPU
-    // prefetch thread may write the next mailbox after verification.
-    const auto* queued_publication = queueing
-        ? &static_cast<c1_pipe::Device*>(d_dspark_meta_slab_)->publication : nullptr;
-    const bool stream_mb_publish = !queueing &&
+    const bool stream_mb_publish =
         (d_dspark_stream_mb_ != nullptr) &&
         ds41::engram_dpf::engram_draft_prefetch_enabled_from_env() &&
         (B <= ds41::engram_dpf::kMaxDraftBatch) && (B <= B_chunk) &&
@@ -1172,7 +1128,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                         d_top12_gather, gathered_packets, d_sample_seeds_, d_sample_pos_, d_sample_temps_,
                         d_sample_top_ps_, conf_ptr, gumbel_top8_cfg_, j, d_top8_out, dev_next_prev,
                         histories, j * bc, (stream_mb_publish && b0 == 0 && bc == 1) ? d_dspark_stream_mb_ : nullptr,
-                        d_b2_weights_, d_b2_ctx_, paired ? 0 : n_base, queued_publication, y_row);
+                        d_b2_weights_, d_b2_ctx_, paired ? 0 : n_base, y_row);
                     if (stream_mb_publish && b0 == 0 && bc != 1) {
                         rt_dspark_publish_step_toks_host_kernel<<<1, 32, 0, stream_>>>(
                             d_top8_out, true, j * bc, bc, j, d_dspark_stream_mb_);
@@ -1184,7 +1140,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                         tp4_ring_mode ? gathered_packets : 1,
                         d_sample_seeds_, d_sample_pos_, d_sample_temps_, d_sample_top_ps_,
                         conf_ptr, gumbel_top8_cfg_, j, d_top8_out, dev_next_prev, histories, j * bc,
-                        fuse_mb ? d_dspark_stream_mb_ : nullptr, nullptr, nullptr, 0, queued_publication, y_row);
+                        fuse_mb ? d_dspark_stream_mb_ : nullptr, nullptr, nullptr, 0, y_row);
                     if (stream_mb_publish && b0 == 0 && !fuse_mb) {
                         rt_dspark_publish_step_toks_host_kernel<<<1, 32, 0, stream_>>>(
                             d_top8_out, /*is_top8=*/true, j * bc, bc, j, d_dspark_stream_mb_);
@@ -1421,19 +1377,6 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         (B <= ds41::dspark_p17f::kMaxMetaBatch) &&
         (M_d <= ds41::dspark_p17f::kMaxMetaDraftM);
 
-    // Eligibility depends on the agreed draft mode, never a graph-cache hit.
-    // History-dependent proposal biases must be recomputed after host feedback.
-    const bool static_c1 = pipe && B == 1 && sample_params && out_conf && !exact_slot_k &&
-        use_gumbel_top8 && use_p17f_coalesced_meta && dspark_graph_allowed && use_win_kv &&
-        !need_draft_logits_buf && !hfd_active && !p25b_oco_scale_eff && !p25b_sp_eff && !use_dev_scales;
-    if (queueing && (!static_c1 || had_seed || !h_dspark_miss_slots_.empty())) {
-        if (err_out) *err_out = "C1 queued draft mode changed during verification";
-        return false;
-    }
-    // CMD_DRAFT_DSPARK always runs a real draft on all ranks. Never make
-    // collective participation depend on an individual worker's cache.
-    if (pipe && !queueing) pipe->begin_fresh_draft(static_c1 ? K : 0);
-
     auto upload_legacy_draft_meta = [&]() -> bool {
         return check_cuda(cudaMemcpyAsync(d_dspark_slot_ids_, h_dspark_slot_ids_, static_cast<size_t>(B) * sizeof(int32_t),
                                           cudaMemcpyHostToDevice, stream_), "H2D dspark slot_ids", err_out) &&
@@ -1465,12 +1408,8 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             ctx.valid                = true;
             if (y_count) {
                 ctx.graph_y.count = y_count;
-                if (!queueing) {
-                    ctx.graph_y.root = h_top8_out[0].fork_alt_id;
-                    std::copy_n(h_top8_out + K, y_count, ctx.graph_y.rows);
-                } else {
-                    ctx.graph_y.root = -1;
-                }
+                ctx.graph_y.root = h_top8_out[0].fork_alt_id;
+                std::copy_n(h_top8_out + K, y_count, ctx.graph_y.rows);
             }
             ctx.K                    = K;
             ctx.blk                  = blk;
@@ -1540,20 +1479,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                 }
             }
         } prologue_commit_guard{this, false};
-        if (queueing) {
-            C_pad = c1_pipe::kTile;
-            auto* dev = static_cast<c1_pipe::Device*>(d_dspark_meta_slab_);
-            auto* mapped = &d_c1_->ring[pipe->sequence & 1];
-            c1_pipe::verify_and_seed<<<1, 1, 0, stream_>>>(
-                pipe->plan, d_lm_arg_local_, blk, noise_tok, dspark_cfg_.k7_protect_mask, dev);
-            if (!check_cuda(cudaGetLastError(), "C1 verify and seed", err_out)) return false;
-            if (!kv_pool_.queue_c1_rollback(pipe->plan, dev, stream_)) {
-                if (err_out) *err_out = "C1 invalid KV snapshot or rollback launch";
-                return false;
-            }
-            c1_pipe::publish_verified<><<<1, 1, 0, stream_>>>(dev, mapped, pipe->sequence);
-            if (!check_cuda(cudaGetLastError(), "C1 publish accepted tokens", err_out)) return false;
-        } else if (use_p17f_coalesced_meta) {
+        if (use_p17f_coalesced_meta) {
             auto* h_slab = &head_state->slab;
             for (int bi = 0; bi < B; ++bi) {
                 h_slab->slot_ids[bi]  = h_dspark_slot_ids_[bi];
@@ -1630,7 +1556,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                 // Both pointers live for the runtime. Capture the copy as the first
                 // graph operation so replay needs no separate host submission.
                 // The draft output sync precedes the next host slab rewrite.
-                if (!queueing && !check_cuda(cudaMemcpyAsync(d_dspark_meta_slab_, h_dspark_meta_slab_,
+                if (!check_cuda(cudaMemcpyAsync(d_dspark_meta_slab_, h_dspark_meta_slab_,
                                                 sizeof(ds41::dspark_p17f::DsparkCoalescedMetaSlab),
                                                 cudaMemcpyHostToDevice, stream_), "H2D dspark meta_slab", body_err)) {
                     return false;
@@ -1676,8 +1602,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             fkey.use_gumbel_top8 = use_gumbel_top8 ? 1u : 0u;
             fkey.commit_bucket       = static_cast<uint8_t>(C_pad);
             fkey.prologue_shard_main = (C_pad > 0 && should_shard_dspark_main_proj(C_pad)) ? 1u : 0u;
-            // A device-seeded graph must never replay a captured host slab upload.
-            fkey.p17f_fast       = (queueing ? 2u : (p17f_on ? 1u : 0u)) | (y_count ? 4u : 0u);
+            fkey.p17f_fast       = (p17f_on ? 1u : 0u) | (y_count ? 4u : 0u);
             fkey.p20a_flags      = p20a_flags;
             std::memcpy(&fkey.gcouple_bits, &gcouple, sizeof(uint64_t));
             if (use_causal_refiner) {
@@ -1783,15 +1708,6 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         stamp(4);
         // ONE contiguous pinned D2H + ONE host sync for the ENTIRE DSpark draft!
         if (use_gumbel_top8) {
-            if (queueing) {
-                auto* mapped = &d_c1_->ring[pipe->sequence & 1];
-                // Workers may receive a continuation directly, without a draft RPC.
-                record_p28a_cont_ctx();
-                c1_pipe::publish_draft<><<<1, 1, 0, stream_>>>(d_top8_out, K, K + y_count, mapped, pipe->sequence);
-                if (!check_cuda(cudaGetLastError(), "C1 publish proposals", err_out)) return false;
-                inflight_win_guard.disarm();
-                return true;
-            }
             if (!check_cuda(cudaMemcpyAsync(h_top8_out, d_top8_out,
                                             (static_cast<size_t>(B) * K + y_count) * sizeof(*h_top8_out),
                                             cudaMemcpyDeviceToHost, stream_), "D2H dspark top8 full", err_out) ||

@@ -6,7 +6,7 @@
 //
 // Promoted defaults (v0.11.0) with explicit =0 rollback overrides:
 //   DS41_C1_ADAPT_DEPTH=1     (enable two-stage C=1 adaptive K=5..8 controller; default 1)
-//   DS41_C1_ADAPT_MAX_K=8     (max width in [5..8]; default 8; K=8 is linear-only & bypasses 8-row GPU pipeline)
+//   DS41_C1_ADAPT_MAX_K=8     (max width in [5..8]; default 8; K=8 is linear-only)
 //   DS41_C1_K8_UNLOCK_TP3=1   (three ranks only: K=8 without the 5% lead below, see ds41_tp3_cost_scale.hpp)
 //   DS41_C1_PLD=1             (enable allocation-free indexed PLD with neural bypass; default 1)
 //   DS41_C1_PLD_STOCHASTIC=1  (enable Shared-Gumbel T>0 PLD for top_p==1.0 && top_k==0; default 1)
@@ -160,7 +160,6 @@ struct C1EligibilityInput {
     bool                      use_spec_dspark         = false;
     bool                      use_spec_eagle3         = false;
     bverify::SpecVerifyPolicy spec_verify_policy      = bverify::SpecVerifyPolicy::Gumbel;
-    bool                      c1_gpu_pipeline_enabled = false;
 };
 
 // Exact §3.1 eligibility gate. Callers must pass live_request_count BEFORE
@@ -172,8 +171,7 @@ inline constexpr bool is_c1_controller_eligible(const C1EligibilityInput& in) no
            in.eligible_decode_count == 1 &&
            in.use_spec_dspark &&
            !in.use_spec_eagle3 &&
-           in.spec_verify_policy == bverify::SpecVerifyPolicy::Gumbel &&
-           !in.c1_gpu_pipeline_enabled;
+           in.spec_verify_policy == bverify::SpecVerifyPolicy::Gumbel;
 }
 
 // Exact §5.2 lossless Shared-Gumbel sampler gate for PLD.

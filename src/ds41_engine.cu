@@ -54,7 +54,6 @@
 #include "ds41_pdl_fused_epilogue.cuh"
 #define DS41_DSPARK_P17F_ENGINE_ONLY 1
 #include "ds41_dspark_fast_body.cuh"
-#include "ds41_c1_gpu_pipeline.cuh"
 #include "ds41_fork_wire.hpp"
 #include "ds41_hybrid_toprace.hpp"
 #include "ds41_tp3_moe_2wave.cuh"

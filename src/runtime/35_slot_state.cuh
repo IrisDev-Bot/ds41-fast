@@ -552,7 +552,6 @@ bool Ds41Tp4Runtime::restore_slot_state(
     // Flush and sync any unrelated pending/inflight DSpark window commits BEFORE recoverable
     // per-slot validation so a rank-local restore failure never invalidates another active slot.
     if (!flush_and_sync_pending_dspark_window(err_out)) return false;
-    if (auto* ps = h_c1_) ps->discard();
     const bool use_pre_think = pre_think_seq_len > 0;
     if (use_pre_think) {
         if (!pre_think_ckpt_enabled_ || !snap.pre_think_valid_for(pre_think_seq_len)) {
@@ -801,7 +800,6 @@ bool Ds41Tp4Runtime::arm_prefix_resume(
     }
     // Flush and sync any unrelated pending/inflight DSpark window commits BEFORE per-slot resume mutations.
     if (!flush_and_sync_pending_dspark_window(err_out)) return false;
-    if (auto* ps = h_c1_) ps->discard();
 
     // 1. Drop compressed pages past keep_len (comp_len = keep_len / ratio per source).
     if (!kv_pool_.truncate_slot(slot_id, keep_len, stream_, /*device_committed=*/true)) {

@@ -123,7 +123,7 @@ inline constexpr int seed_row_limit(unsigned m) noexcept {
 }
 
 // A verify pass has rows that may be rejected. Passes whose rows are all committed
-// seed the window directly (`auto_seed`), and the queued C1 pipeline seeds on its own.
+// seed the window directly (`auto_seed`).
 inline constexpr bool seed_on(unsigned m, int M, bool dspark_window, bool auto_seed, bool queued_c1,
                               int max_tap_rows) noexcept {
     return M >= 2 && M <= seed_row_limit(m) && M <= max_tap_rows &&
