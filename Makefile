@@ -981,6 +981,12 @@ $(BUILD)/test_max_slots_128_host: $(MAX_SLOTS_128_DEPS) $(BUILD)/host/src/mock_e
 
 test-host: $(BUILD)/test_max_slots_128_host
 
+COLD_CTRL_PP_DEPS := tests/test_cold_ctrl_pp_host.cpp include/ds41_config.h include/ds41_ctrl_fastpath.hpp include/ds41_prefill_ctrl.hpp include/ds41_prefill_pingpong.hpp include/ds41_sampler.hpp
+$(BUILD)/test_cold_ctrl_pp_host: $(COLD_CTRL_PP_DEPS) | $(BUILD)
+	$(CXX) $(CXXFLAGS) tests/test_cold_ctrl_pp_host.cpp -o $@
+
+test-host: $(BUILD)/test_cold_ctrl_pp_host
+
 $(BUILD)/test_f4_ytree_host: tests/test_f4_ytree_host.cpp $(P41C_HEADERS) include/ds41_fork_wire.hpp include/ds41_c1_decode.hpp include/ds41_ctrl_fastpath.hpp include/ds41_decode_attn_swa.hpp include/ds41_c1_dinkelbach.hpp include/ds41_top16_bayes_weights.hpp include/ds41_ytree_cont.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
@@ -1637,6 +1643,7 @@ HOST_TESTS += ./$(BUILD)/test_moe_cut_host
 HOST_TESTS += ./$(BUILD)/test_gpu_pipeline_host
 HOST_TESTS += ./$(BUILD)/test_numeric_guard_host
 HOST_TESTS += ./$(BUILD)/test_max_slots_128_host
+HOST_TESTS += ./$(BUILD)/test_cold_ctrl_pp_host
 HOST_TESTS += ./$(BUILD)/test_f4_ytree_host
 HOST_TESTS += ./$(BUILD)/test_vision_host
 HOST_TESTS += ./$(BUILD)/test_vision_tp_host
@@ -1832,6 +1839,9 @@ $(ASAN_BUILD)/test_numeric_guard_host: $(NUMERIC_GUARD_DEPS) | $(ASAN_BUILD)
 
 $(ASAN_BUILD)/test_max_slots_128_host: $(MAX_SLOTS_128_DEPS) $(ASAN_BUILD)/host/src/mock_engine.o $(ASAN_BUILD)/host/src/ds41_glp.o | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) -pthread tests/test_max_slots_128_host.cpp $(ASAN_BUILD)/host/src/mock_engine.o $(ASAN_BUILD)/host/src/ds41_glp.o -o $@
+
+$(ASAN_BUILD)/test_cold_ctrl_pp_host: $(COLD_CTRL_PP_DEPS) | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) tests/test_cold_ctrl_pp_host.cpp -o $@
 
 $(ASAN_BUILD)/test_prefill_slice_host: $(PREFILL_SLICE_HOST_DEPS) | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) -I$(BUILD)/gen tests/test_prefill_slice_host.cpp -o $@
@@ -2125,6 +2135,7 @@ ASAN_BINS := \
 	$(ASAN_BUILD)/test_cached_ttft_fastpath_host \
 	$(ASAN_BUILD)/test_numeric_guard_host \
 	$(ASAN_BUILD)/test_max_slots_128_host \
+	$(ASAN_BUILD)/test_cold_ctrl_pp_host \
 	$(ASAN_BUILD)/test_prefill_slice_host \
 	$(ASAN_BUILD)/test_engram_queue_lookahead_host \
 	$(ASAN_BUILD)/test_prefill_srtf_host \

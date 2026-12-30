@@ -60,7 +60,7 @@ struct CompactRowsHead {
 static_assert(sizeof(CompactRowsHead) == 8u && std::is_trivially_copyable<CompactRowsHead>::value);
 
 inline constexpr bool compact_head_ok(int32_t slot, int32_t pos0, int64_t rows) noexcept {
-    return rows >= 2 && slot >= 0 && pos0 >= 0 &&
+    return rows >= 2 && slot >= 0 && slot < ds41::kMaxSlots && pos0 >= 0 &&
            static_cast<int64_t>(pos0) + rows - 1 <= std::numeric_limits<int32_t>::max();
 }
 

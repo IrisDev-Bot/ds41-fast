@@ -2213,32 +2213,31 @@ bool Ds41Tp4Runtime::forward_tokens(
         pp_cfg.total_tokens = M;
         pp_cfg.world_size = weights_->world_size();
         pp_cfg.sp_active = true;
-        // Cluster-wide min(MemAvailable, preallocated_pp_mb) agreement across all ranks
-        // so ranks NEVER diverge on Mode 4/2/1 vs SingleBatch selection and pre-allocated scratch isn't double-charged!
+        pp_cfg.hard_ram_floor_mib = min_free_ram_mib_;
+        ds41::pingpong::apply_runtime_min_tokens(pp_cfg, std::getenv("DS41_PREFILL_PINGPONG_MIN_M"));
+        pp_end_layer = ced_active ? std::min(cfg_.end_layer, 20) : noced_pingpong_end_layer();
+        const int32_t pp_range_min_rows = pingpong_min_rows_for_range(cfg_.start_layer, pp_end_layer);
+        // Short-circuit `/proc/meminfo` + cross-rank host gather when rank-identical StartupAgreement
+        // + lockstep CMD_FORWARD inputs already guarantee SingleBatch (e.g. 2K/4K/6K cold prefill,
+        // vision chunks, GLP-blocked PP ranges, or DS41_PREFILL_PINGPONG=0).
+        // Every rank still unconditionally enters cluster_agree_prefill_transport() below.
         uint64_t agreed_min_free_mib = 0ULL;
         int32_t  agreed_pp_scratch_mb = 0;
-        cluster_min_free_and_pp_scratch(agreed_min_free_mib, agreed_pp_scratch_mb);
-        pp_cfg.worst_rank_free_mib = agreed_min_free_mib;
-        pp_cfg.hard_ram_floor_mib = min_free_ram_mib_;
-        pp_cfg.preallocated_scratch_mb = agreed_pp_scratch_mb;
-        if (const char* e_min = std::getenv("DS41_PREFILL_PINGPONG_MIN_M")) {
-            if (e_min[0] != '\0') {
-                const int v = std::max(64, std::atoi(e_min));
-                pp_cfg.min_pingpong_tokens = v;
-                pp_cfg.auto_min_pingpong_tokens = v;
-            }
-        } else if (pp_cfg.requested_mode == ds41::pingpong::PingPongMode::kAuto) {
-            pp_cfg.min_pingpong_tokens = ds41::pingpong::kMinPingPongChunkTokens;
-            pp_cfg.auto_min_pingpong_tokens = ds41::pingpong::kAutoPingPongMinTokens;
-        }
-        pp_sel = ds41::pingpong::select_pingpong_mode(pp_cfg);
-        pp_end_layer = ced_active ? std::min(cfg_.end_layer, 20) : noced_pingpong_end_layer();
-        // Every rank inside the SP prefill gate unconditionally enters cluster_agree_prefill_transport()
-        // so rank-local ping-pong env overrides, layer dtypes, or scratch failures can NEVER
-        // cause a subset of ranks to skip the agreement collective and hang.
+        bool probed_pp_mem = false;
+        pp_sel = ds41::pingpong::select_pingpong_mode_lazy_probe(
+            pp_cfg, vis_chunk_active_, cfg_.start_layer, pp_end_layer, pp_range_min_rows,
+            [&](uint64_t& out_free_mib, int32_t& out_pp_mb) {
+                probed_pp_mem = true;
+                // Cluster-wide min(MemAvailable, preallocated_pp_mb) agreement across all ranks
+                // so ranks NEVER diverge on Mode 4/2/1 vs SingleBatch selection and pre-allocated scratch isn't double-charged!
+                cluster_min_free_and_pp_scratch(agreed_min_free_mib, agreed_pp_scratch_mb);
+                out_free_mib = agreed_min_free_mib;
+                out_pp_mb = agreed_pp_scratch_mb;
+            });
         bool local_alloc_ok =
+            probed_pp_mem &&
             !vis_chunk_active_ &&
-            M >= pingpong_min_rows_for_range(cfg_.start_layer, pp_end_layer) &&
+            M >= pp_range_min_rows &&
             (pp_sel.selected_mode != ds41::pingpong::PingPongMode::kSingleBatch) &&
             pp_sel.split.valid && (pp_end_layer > cfg_.start_layer);
         for (int L = cfg_.start_layer; local_alloc_ok && L < pp_end_layer; ++L) {
@@ -5234,6 +5233,14 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
         : 0;
     uint64_t agree_tag = 0ULL;
 
+    ds41::pingpong::PingPongConfig pp_cfg_base = ds41::pingpong::PingPongConfig::from_env();
+    pp_cfg_base.world_size = weights_->world_size();
+    pp_cfg_base.sp_active = true;
+    pp_cfg_base.hard_ram_floor_mib = std::max<uint64_t>(ds41::paired_32k::kHardMinFreeRamMiB, min_free_ram_mib_);
+    ds41::pingpong::apply_runtime_min_tokens(pp_cfg_base, std::getenv("DS41_PREFILL_PINGPONG_MIN_M"));
+    reject_if(!ds41::pingpong::can_select_hybrid_16k(pp_cfg_base, M1) ||
+              !ds41::pingpong::can_select_hybrid_16k(pp_cfg_base, M2), "hybrid_16k_ineligible");
+
     uint64_t agreed_min_free_mib = 0ULL;
     int32_t  agreed_pp_scratch_mb = 0;
     cluster_min_free_and_pp_scratch(agreed_min_free_mib, agreed_pp_scratch_mb);
@@ -5244,23 +5251,10 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
                                ds41::prefill_dual_mb::Plan& reuse_out, uint64_t& fb_geom_out,
                                ds41::paired_32k::Paired32kChunkTransportPlan& plan_out) -> bool {
         plan_out = ds41::paired_32k::Paired32kChunkTransportPlan{};
-        ds41::pingpong::PingPongConfig pp_cfg = ds41::pingpong::PingPongConfig::from_env();
+        ds41::pingpong::PingPongConfig pp_cfg = pp_cfg_base;
         pp_cfg.total_tokens = m_c;
-        pp_cfg.world_size = weights_->world_size();
-        pp_cfg.sp_active = true;
         pp_cfg.worst_rank_free_mib = agreed_min_free_mib;
-        pp_cfg.hard_ram_floor_mib = std::max<uint64_t>(ds41::paired_32k::kHardMinFreeRamMiB, min_free_ram_mib_);
         pp_cfg.preallocated_scratch_mb = agreed_pp_scratch_mb;
-        if (const char* e_min = std::getenv("DS41_PREFILL_PINGPONG_MIN_M")) {
-            if (e_min[0] != '\0') {
-                const int v = std::max(64, std::atoi(e_min));
-                pp_cfg.min_pingpong_tokens = v;
-                pp_cfg.auto_min_pingpong_tokens = v;
-            }
-        } else if (pp_cfg.requested_mode == ds41::pingpong::PingPongMode::kAuto) {
-            pp_cfg.min_pingpong_tokens = ds41::pingpong::kMinPingPongChunkTokens;
-            pp_cfg.auto_min_pingpong_tokens = ds41::pingpong::kAutoPingPongMinTokens;
-        }
         sel_out = ds41::pingpong::select_pingpong_mode(pp_cfg);
         if (sel_out.selected_mode != ds41::pingpong::PingPongMode::kHybrid16kW1W3 || !sel_out.split.valid) {
             return false;

@@ -783,6 +783,91 @@ inline ModeSelectionResult select_pingpong_mode(const PingPongConfig& cfg) {
     return res;
 }
 
+// Normalizes `min_pingpong_tokens` and `auto_min_pingpong_tokens` identically to runtime boot/forward.
+inline void apply_runtime_min_tokens(PingPongConfig& cfg, const char* min_m_env) noexcept {
+    if (min_m_env && min_m_env[0] != '\0') {
+        const int32_t v = std::max<int32_t>(64, std::atoi(min_m_env));
+        cfg.min_pingpong_tokens = v;
+        cfg.auto_min_pingpong_tokens = v;
+    } else if (cfg.requested_mode == PingPongMode::kAuto) {
+        cfg.min_pingpong_tokens = kMinPingPongChunkTokens;
+        cfg.auto_min_pingpong_tokens = kAutoPingPongMinTokens;
+    }
+}
+
+// Rank-symmetric short-circuit gate before `/proc/meminfo` + `cluster_min_free_and_pp_scratch()`.
+// Every input here is guaranteed identical across all ranks via StartupAgreement + lockstep
+// CMD_FORWARD, so returning false skips the host memory probe and cross-rank gather identically
+// on every rank whenever `select_pingpong_mode()` + pre-alloc gates provably force SingleBatch
+// (e.g. M < 7168 in kAuto, vision chunks, GLP-blocked PP ranges, or DS41_PREFILL_PINGPONG=0).
+inline bool needs_cluster_mem_probe(
+    const PingPongConfig& cfg,
+    bool vis_chunk_active,
+    int32_t start_layer,
+    int32_t pp_end_layer,
+    int32_t range_min_rows
+) noexcept {
+    if (vis_chunk_active) return false;
+    if (pp_end_layer <= start_layer) return false;
+    if (!cfg.sp_active || !tp::sp_capable(cfg.world_size)) return false;
+    if (cfg.requested_mode == PingPongMode::kSingleBatch) return false;
+    if (cfg.total_tokens < range_min_rows) return false;
+    if (cfg.requested_mode == PingPongMode::kAuto &&
+        cfg.total_tokens < cfg.auto_min_pingpong_tokens) {
+        return false;
+    }
+    const MicrobatchSplit split = compute_microbatch_split(
+        cfg.total_tokens, cfg.sp_active, cfg.min_pingpong_tokens, cfg.world_size);
+    return split.valid;
+}
+
+// Rank-symmetric eligibility check for Paired-32K (`forward_tokens_paired_32k`), which strictly
+// requires `select_pingpong_mode()` to choose `PingPongMode::kHybrid16kW1W3`.
+inline bool can_select_hybrid_16k(const PingPongConfig& cfg, int32_t chunk_tokens) noexcept {
+    if (!cfg.sp_active || !tp::sp_capable(cfg.world_size)) return false;
+    if (cfg.requested_mode == PingPongMode::kHybrid16kW1W3) {
+        // Explicit Mode 4 requires a valid split at chunk_tokens.
+    } else if (cfg.requested_mode == PingPongMode::kAuto) {
+        if (!cfg.hybrid_16k_w1w3 ||
+            chunk_tokens < cfg.auto_min_pingpong_tokens ||
+            chunk_tokens < cfg.hybrid_16k_min_tokens) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    const MicrobatchSplit split = compute_microbatch_split(
+        chunk_tokens, cfg.sp_active, cfg.min_pingpong_tokens, cfg.world_size);
+    return split.valid;
+}
+
+// Selects the Ping-Pong mode while invoking `probe_mem_and_scratch(out_free_mib, out_pp_mb)`
+// ONLY when `needs_cluster_mem_probe(...)` is true.
+template <typename ProbeFn>
+inline ModeSelectionResult select_pingpong_mode_lazy_probe(
+    PingPongConfig& cfg,
+    bool vis_chunk_active,
+    int32_t start_layer,
+    int32_t pp_end_layer,
+    int32_t range_min_rows,
+    ProbeFn&& probe_mem_and_scratch
+) {
+    if (!needs_cluster_mem_probe(cfg, vis_chunk_active, start_layer, pp_end_layer, range_min_rows)) {
+        ModeSelectionResult res{};
+        res.selected_mode = PingPongMode::kSingleBatch;
+        res.split = compute_microbatch_split(
+            cfg.total_tokens, cfg.sp_active, cfg.min_pingpong_tokens, cfg.world_size);
+        res.reason = "Short-circuit: provably SingleBatch before /proc/meminfo & cluster gather";
+        return res;
+    }
+    uint64_t agreed_free_mib = 0ULL;
+    int32_t  agreed_pp_mb    = 0;
+    probe_mem_and_scratch(agreed_free_mib, agreed_pp_mb);
+    cfg.worst_rank_free_mib     = agreed_free_mib;
+    cfg.preallocated_scratch_mb = agreed_pp_mb;
+    return select_pingpong_mode(cfg);
+}
+
 // Cluster-wide min(MemAvailable) agreement helper.
 // Ensures all W ranks compute the exact identical worst_rank_free_mib before
 // selecting Ping-Pong mode (Mode 2 vs Mode 1 vs SingleBatch) or 16K/32K schedules
