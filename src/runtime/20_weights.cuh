@@ -144,16 +144,12 @@ bool Ds41ModelWeights::load_cert_int8_head(const std::string& path, std::string*
             if (hdr.payload_sha[i] != 0u) { has_sha = true; break; }
         }
         if (has_sha) {
-            std::vector<uint8_t> sha_buf;
-            sha_buf.reserve(w_bytes + 3u * v_bytes);
-            sha_buf.insert(sha_buf.end(), h_w.begin(), h_w.end());
-            const auto* p_sc = reinterpret_cast<const uint8_t*>(h_sc.data());
-            const auto* p_wn = reinterpret_cast<const uint8_t*>(h_wn.data());
-            const auto* p_bd = reinterpret_cast<const uint8_t*>(h_bd.data());
-            sha_buf.insert(sha_buf.end(), p_sc, p_sc + v_bytes);
-            sha_buf.insert(sha_buf.end(), p_wn, p_wn + v_bytes);
-            sha_buf.insert(sha_buf.end(), p_bd, p_bd + v_bytes);
-            const auto got_sha = ds41::glp::sha256_bytes(sha_buf.data(), sha_buf.size());
+            ds41::sha256::Hasher hasher;
+            hasher.update(h_w.data(), w_bytes);
+            hasher.update(h_sc.data(), v_bytes);
+            hasher.update(h_wn.data(), v_bytes);
+            hasher.update(h_bd.data(), v_bytes);
+            const auto got_sha = hasher.finish();
             if (std::memcmp(got_sha.data(), hdr.payload_sha, 32) != 0) {
                 if (err_out) *err_out = "DS41CI8H payload SHA-256 mismatch (corrupted cert-int8 head): " + path;
                 return false;

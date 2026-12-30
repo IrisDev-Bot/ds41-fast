@@ -363,8 +363,8 @@ $(BUILD)/test_prefix_cancel_park_host: tests/test_prefix_cancel_park_host.cpp in
 $(BUILD)/test_spec_fork_exact: tests/test_spec_fork_exact.cpp include/ds41_spec_fork_exact.hpp include/ds41_block_verify.hpp include/ds41_sampler.hpp include/ds41_spec.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_spec_fork_exact.cpp -o $@
 
-$(BUILD)/test_sha256_host: tests/test_sha256_host.cpp include/ds41_sha256.hpp | $(BUILD)
-	$(CXX) $(CXXFLAGS) $< -o $@
+$(BUILD)/test_sha256_host: tests/test_sha256_host.cpp $(BUILD)/host/src/ds41_glp.o include/ds41_sha256.hpp include/ds41_glp.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) tests/test_sha256_host.cpp $(BUILD)/host/src/ds41_glp.o -o $@
 test-host: $(BUILD)/test_sha256_host
 
 $(BUILD)/test_kv_nvme_l2_host: tests/test_kv_nvme_l2_host.cpp include/ds41_kv_nvme_l2.hpp include/ds41_kv_state.hpp include/ds41_config.h | $(BUILD)
@@ -1782,8 +1782,8 @@ $(ASAN_BUILD)/host/%.o: %.cpp
 	@mkdir -p $(@D)
 	$(CXX) $(ASAN_FLAGS) -pthread -c $< -o $@
 
-$(ASAN_BUILD)/test_sha256_host: tests/test_sha256_host.cpp include/ds41_sha256.hpp | $(ASAN_BUILD)
-	$(CXX) $(ASAN_FLAGS) $< -o $@
+$(ASAN_BUILD)/test_sha256_host: tests/test_sha256_host.cpp $(ASAN_BUILD)/host/src/ds41_glp.o include/ds41_sha256.hpp include/ds41_glp.hpp | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) tests/test_sha256_host.cpp $(ASAN_BUILD)/host/src/ds41_glp.o -o $@
 
 $(ASAN_BUILD)/test_kv_nvme_l2_host: tests/test_kv_nvme_l2_host.cpp include/ds41_kv_nvme_l2.hpp include/ds41_kv_state.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) -pthread tests/test_kv_nvme_l2_host.cpp -o $@
