@@ -115,10 +115,15 @@ public:
         return false;
     }
 
-    // Pages that the last run() has read.
+    // Pages and coalesced SQE runs that the last run() has read.
     uint64_t last_pages() const noexcept {
         uint64_t n = 0u;
         for (const auto& p : plans_) n += p.stats().unique_pages;
+        return n;
+    }
+    uint64_t last_runs() const noexcept {
+        uint64_t n = 0u;
+        for (const auto& p : plans_) n += p.stats().coalesced_runs;
         return n;
     }
 
@@ -132,8 +137,12 @@ private:
         if (by_page_) {
             mine.clear();
             mine.reserve(tasks.size() / rings + tasks.size() / 16u);
+            // Stripe by max_sqe_bytes (128 KiB = 32 pages) instead of single 4 KiB pages so
+            // consecutive pages stay on one ring and coalesce into full SQE runs while keeping
+            // zero duplicate page reads across rings and uniform load balance on scattered hashes.
+            const uint64_t stripe = std::max<uint64_t>(kPageBytes, reader.max_sqe_bytes());
             for (const CoalescedPageTask& t : tasks) {
-                if ((t.page_offset / kPageBytes) % rings == i) mine.push_back(t);
+                if ((t.page_offset / stripe) % rings == i) mine.push_back(t);
             }
         } else {
             mine.assign(tasks.begin() + static_cast<std::ptrdiff_t>(tasks.size() * i / rings),

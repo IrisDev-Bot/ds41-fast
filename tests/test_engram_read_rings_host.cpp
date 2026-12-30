@@ -171,6 +171,22 @@ int main() try {
             ++cases;
         }
     }
+    // Sequential/clustered pages on by-page rings must stay in 128 KiB stripes and coalesce
+    // into full max_sqe_bytes runs instead of splitting every 4 KiB page onto a different ring.
+    {
+        eg::ReadRings rr; rr.open(path, o, 4, 1); check(rr.size() == 4, "clustered size");
+        constexpr size_t kCluster = 1024; // 1024 consecutive 4 KiB pages = 4 MiB = 32 x 128 KiB stripes
+        std::vector<eg::CoalescedPageTask> t(kCluster);
+        for (size_t i = 0; i < kCluster; ++i) t[i] = {i * eg::kPageBytes, static_cast<uint32_t>(i), static_cast<uint16_t>(kRow * (i % 15)), 0};
+        std::vector<uint8_t> out(kCluster * kRow, 0x5A);
+        auto lease = primary.acquire_slab_lease(); check(bool(lease), "clustered lease");
+        check(rr.run(primary, lease, t, nullptr, out.data(), kCluster, kRow, 0u, pool), "clustered run");
+        const uint64_t expected_runs = (kCluster * eg::kPageBytes + primary.max_sqe_bytes() - 1u) / primary.max_sqe_bytes();
+        check(rr.last_pages() == kCluster, "clustered pages");
+        check(rr.last_runs() == expected_runs, "clustered coalesced runs (expected 32, not 1024)");
+        for (const auto& x : t) check(!std::memcmp(out.data() + size_t(x.raw_idx) * kRow, file.data() + x.page_offset + x.in_page, kRow), "clustered bytes");
+        ++cases;
+    }
     eg::ReadRings none; none.open("/nonexistent/shard", o, 4, 1); check(none.size() == 1 && !none.use_for(1u << 20), "missing file must mean one reader");
     ::unlink(path); std::printf("test_engram_read_rings_host PASS (%d cases)\n", cases); return 0;
 } catch (const std::exception& e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); return 1; }
