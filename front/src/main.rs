@@ -533,6 +533,9 @@ enum JsonVal {
     Num(NumText),
     Str(String),
     Arr(Vec<JsonVal>),
+    // Compact validated representation for top-level `"prompt"` integer token-ID arrays
+    // (4 B/token instead of 32 B `JsonVal` + `NumText` re-parse).
+    IntArr(Vec<i32>),
     Obj(Vec<(String, JsonVal)>),
 }
 
@@ -658,6 +661,19 @@ impl JsonVal {
             JsonVal::Arr(items) => {
                 let items: Vec<String> = items.iter().map(|v| v.write_json(space, number)).collect();
                 format!("[{}]", items.join(&format!(",{space}")))
+            }
+            JsonVal::IntArr(items) => {
+                let sep = format!(",{space}");
+                let mut out = String::with_capacity(2 + items.len() * (4 + sep.len()));
+                out.push('[');
+                for (i, n) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(&sep);
+                    }
+                    let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{n}"));
+                }
+                out.push(']');
+                out
             }
             JsonVal::Obj(entries) => {
                 let entries: Vec<String> = last_values(entries)
@@ -920,6 +936,89 @@ impl<'a> JsonParser<'a> {
             }
         }
     }
+    // Validated fast-path for top-level `"prompt": [11000, 11001, ...]`.
+    // Parses canonical RFC 8259 non-negative i32 arrays directly into `JsonVal::IntArr(Vec<i32>)`
+    // while enforcing the exact same depth and value budget (`self.left`). Any non-integer,
+    // negative, float, overflow, leading-zero, or syntax edge case restores parser state and
+    // falls back to general `parse_val(depth)` for bit-identical behavior and error messages.
+    fn parse_prompt_val(&mut self, depth: usize) -> Result<JsonVal, String> {
+        self.skip_ws();
+        if self.b.get(self.pos) != Some(&b'[') {
+            return self.parse_val(depth);
+        }
+        if depth > 64 {
+            return Err("JSON nesting depth exceeded".to_string());
+        }
+        let start_pos = self.pos;
+        let start_left = self.left;
+        self.left = self.left.saturating_sub(1);
+        if self.left == 0 {
+            return Err(limits::too_many_values());
+        }
+        self.pos += 1; // '['
+        self.skip_ws();
+        if self.b.get(self.pos) == Some(&b']') {
+            self.pos += 1;
+            return Ok(JsonVal::Arr(Vec::new()));
+        }
+        let mut ids: Vec<i32> = Vec::new();
+        loop {
+            self.skip_ws();
+            self.left = self.left.saturating_sub(1);
+            if self.left == 0 {
+                return Err(limits::too_many_values());
+            }
+            let val: i32 = match self.b.get(self.pos) {
+                Some(&b'0') => {
+                    self.pos += 1;
+                    if matches!(self.b.get(self.pos), Some(b'0'..=b'9' | b'.' | b'e' | b'E')) {
+                        self.pos = start_pos;
+                        self.left = start_left;
+                        return self.parse_val(depth);
+                    }
+                    0
+                }
+                Some(&ch @ b'1'..=b'9') => {
+                    let mut acc = (ch - b'0') as u64;
+                    self.pos += 1;
+                    while let Some(&d @ b'0'..=b'9') = self.b.get(self.pos) {
+                        acc = acc.saturating_mul(10).saturating_add((d - b'0') as u64);
+                        self.pos += 1;
+                        if acc > i32::MAX as u64 {
+                            break;
+                        }
+                    }
+                    if acc > i32::MAX as u64
+                        || matches!(self.b.get(self.pos), Some(b'0'..=b'9' | b'.' | b'e' | b'E'))
+                    {
+                        self.pos = start_pos;
+                        self.left = start_left;
+                        return self.parse_val(depth);
+                    }
+                    acc as i32
+                }
+                _ => {
+                    self.pos = start_pos;
+                    self.left = start_left;
+                    return self.parse_val(depth);
+                }
+            };
+            ids.push(val);
+            self.skip_ws();
+            match self.b.get(self.pos) {
+                Some(&b',') => self.pos += 1,
+                Some(&b']') => {
+                    self.pos += 1;
+                    return Ok(JsonVal::IntArr(ids));
+                }
+                _ => {
+                    self.pos = start_pos;
+                    self.left = start_left;
+                    return self.parse_val(depth);
+                }
+            }
+        }
+    }
     fn parse_obj(&mut self, depth: usize) -> Result<JsonVal, String> {
         self.pos += 1; // '{'
         let mut entries = Vec::new();
@@ -937,7 +1036,11 @@ impl<'a> JsonParser<'a> {
                 return Err("expected ':' in JSON object".to_string());
             }
             self.pos += 1;
-            let v = self.parse_val(depth)?;
+            let v = if depth == 1 && k == "prompt" {
+                self.parse_prompt_val(depth)?
+            } else {
+                self.parse_val(depth)?
+            };
             entries.push((k, v));
             self.skip_ws();
             match self.b.get(self.pos) {
@@ -7552,6 +7655,28 @@ fn parse_completion_prompt(
     };
     match root.get("prompt") {
         Some(JsonVal::Str(s)) => encode_str(s),
+        Some(JsonVal::IntArr(arr)) => {
+            if arr.is_empty() {
+                return Err(sampling_error("prompt", "prompt must not be empty", "invalid_parameter"));
+            }
+            let add_bos = add_special_opt.unwrap_or(false);
+            let mut ids = Vec::with_capacity(arr.len() + usize::from(add_bos));
+            if add_bos {
+                ids.push(tokenizer.bos_token_id());
+            }
+            for &v in arr {
+                if (0..VOCAB_SIZE).contains(&v) && tokenizer.contains_token_id(v) {
+                    ids.push(v);
+                } else {
+                    return Err(sampling_error(
+                        "prompt",
+                        &format!("Token IDs must be valid tokenizer IDs in [0, {VOCAB_SIZE})"),
+                        "invalid_parameter",
+                    ));
+                }
+            }
+            Ok((ids, None))
+        }
         Some(JsonVal::Arr(arr)) => {
             if arr.is_empty() {
                 return Err(sampling_error("prompt", "prompt must not be empty", "invalid_parameter"));
@@ -8929,6 +9054,13 @@ fn read_full_http_request_inner<R: Read>(
                     return Err(HttpReadError::PayloadTooLarge);
                 }
                 make_room(hend + content_len)?;
+                // Pre-reserve up to 1 MiB past headers once Content-Length is validated and
+                // admitted by `make_room`, avoiding repeated geometric reallocations on large
+                // prompts (including 128K token-ID arrays) while bounding adversarial EOF exposure.
+                let reserve_target = hend + content_len.min(1024 * 1024);
+                if reserve_target > raw.capacity() {
+                    raw.reserve_exact(reserve_target - raw.len());
+                }
                 if expect_continue && raw.len() - hend < content_len {
                     send_continue(stream).map_err(|_| HttpReadError::EofOrIo)?;
                 }
@@ -11355,6 +11487,103 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             let root = parse_json(&format!(r#"{{"prompt": [{}, {bad}]}}"#, known[0])).unwrap();
             assert!(parse_completion_prompt(&root, tok).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn prompt_int_arr_fast_path_parity_edge_cases_and_128k_bench() {
+        assert_eq!(std::mem::size_of::<JsonVal>(), 32, "IntArr must not grow JsonVal");
+        let tok = default_fallback_tokenizer();
+        let known: Vec<i32> = (0..VOCAB_SIZE).filter(|&id| tok.contains_token_id(id)).collect();
+
+        // 1. Valid integer array takes IntArr fast path and serializes bit-identically.
+        let root = parse_json(r#"{"prompt": [0, 1, 2, 42]}"#).unwrap();
+        assert!(matches!(root.get("prompt"), Some(JsonVal::IntArr(v)) if v.as_slice() == [0, 1, 2, 42]));
+        assert_eq!(root.to_json_string(), r#"{"prompt":[0,1,2,42]}"#);
+        assert_eq!(root.to_python_json(), r#"{"prompt": [0, 1, 2, 42]}"#);
+
+        // 2. Duplicate "prompt" keys: last wins (both IntArr->IntArr, IntArr->Str, Str->IntArr).
+        let dup1 = parse_json(&format!(r#"{{"prompt": [{}, {}], "prompt": [{}]}}"#, known[0], known[1], known[2])).unwrap();
+        assert_eq!(parse_completion_prompt(&dup1, tok).unwrap().0, vec![known[2]]);
+        let dup2 = parse_json(&format!(r#"{{"prompt": [{}], "prompt": "hi"}}"#, known[0])).unwrap();
+        assert!(matches!(dup2.get("prompt"), Some(JsonVal::Str(s)) if s == "hi"));
+        let dup3 = parse_json(&format!(r#"{{"prompt": "hi", "prompt": [{}]}}"#, known[3])).unwrap();
+        assert_eq!(parse_completion_prompt(&dup3, tok).unwrap().0, vec![known[3]]);
+
+        // 3. Empty array, batched strings, nested arrays, negative/float/overflow/malformed fall back cleanly.
+        let empty = parse_json(r#"{"prompt": []}"#).unwrap();
+        assert!(matches!(empty.get("prompt"), Some(JsonVal::Arr(a)) if a.is_empty()));
+        assert!(parse_completion_prompt(&empty, tok).is_err());
+
+        let str_arr = parse_json(r#"{"prompt": ["hello"]}"#).unwrap();
+        assert!(parse_completion_prompt(&str_arr, tok).is_ok());
+        let nested = parse_json(r#"{"prompt": [[1, 2]]}"#).unwrap();
+        assert!(parse_completion_prompt(&nested, tok).is_err());
+        let neg = parse_json(r#"{"prompt": [1, -1]}"#).unwrap();
+        assert!(parse_completion_prompt(&neg, tok).is_err());
+        let flt = parse_json(r#"{"prompt": [1, 2.5]}"#).unwrap();
+        assert!(parse_completion_prompt(&flt, tok).is_err());
+        let exp = parse_json(r#"{"prompt": [1, 1e2]}"#).unwrap();
+        assert!(parse_completion_prompt(&exp, tok).is_err());
+        let ovf = parse_json(r#"{"prompt": [1, 2147483648]}"#).unwrap();
+        assert!(parse_completion_prompt(&ovf, tok).is_err());
+        let nul = parse_json(r#"{"prompt": [1, null]}"#).unwrap();
+        assert!(parse_completion_prompt(&nul, tok).is_err());
+
+        // Malformed JSON inside "prompt" still returns exact parse_json errors.
+        for bad_json in [
+            r#"{"prompt": [1, 03]}"#,
+            r#"{"prompt": [1, 2,]}"#,
+            r#"{"prompt": [1, -]}"#,
+            r#"{"prompt": [1, 2"#,
+            r#"{"prompt": [1 2]}"#,
+        ] {
+            assert!(parse_json(bad_json).is_err(), "{bad_json}");
+        }
+
+        // 4. Nested "prompt" key (depth > 1) still uses general JsonVal::Arr.
+        let nested_key = parse_json(r#"{"outer": {"prompt": [1, 2]}}"#).unwrap();
+        assert!(matches!(nested_key.get("outer").and_then(|o| o.get("prompt")), Some(JsonVal::Arr(_))));
+
+        // 5. 128K token-ID array exact parity + memory & parse latency comparison vs general Arr.
+        let n = 131_072usize;
+        let ids: Vec<i32> = (0..n).map(|i| known[(i * 7919) % known.len()]).collect();
+        let mut arr_text = String::with_capacity(n * 7);
+        for (i, id) in ids.iter().enumerate() {
+            if i > 0 {
+                arr_text.push(',');
+            }
+            let _ = std::fmt::Write::write_fmt(&mut arr_text, format_args!("{id}"));
+        }
+        let fast_body = format!(r#"{{"prompt":[{arr_text}]}}"#);
+        let slow_body = format!(r#"{{"other":[{arr_text}]}}"#);
+
+        let t0 = Instant::now();
+        let fast_root = parse_json(&fast_body).unwrap();
+        let fast_parsed = parse_completion_prompt(&fast_root, tok).unwrap().0;
+        let fast_us = t0.elapsed().as_micros();
+        assert_eq!(fast_parsed, ids);
+        assert!(matches!(fast_root.get("prompt"), Some(JsonVal::IntArr(v)) if v.len() == n));
+
+        let t1 = Instant::now();
+        let slow_root = parse_json(&slow_body).unwrap();
+        let slow_arr = slow_root.get("other").unwrap().as_arr().unwrap();
+        let slow_parsed: Vec<i32> = slow_arr
+            .iter()
+            .map(|v| match v {
+                JsonVal::Num(nt) => nt.parse::<i32>().unwrap(),
+                _ => panic!("expected num"),
+            })
+            .collect();
+        let slow_us = t1.elapsed().as_micros();
+        assert_eq!(slow_parsed, ids);
+        let fast_mem_bytes = n * std::mem::size_of::<i32>();
+        let slow_mem_bytes = n * std::mem::size_of::<JsonVal>();
+        assert_eq!(slow_mem_bytes / fast_mem_bytes, 8);
+        eprintln!(
+            "128K token-ID prompt parse: IntArr={fast_us} us ({} KiB) vs general Arr={slow_us} us ({} KiB)",
+            fast_mem_bytes / 1024,
+            slow_mem_bytes / 1024
+        );
     }
 
     #[test]
