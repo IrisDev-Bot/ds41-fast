@@ -173,6 +173,8 @@ WebP may be lossy or lossless, with or without alpha. Of an animated file the mo
 
 Resizing uses a pure-Rust version of PIL's separable antialiased bicubic algorithm, equivalent to `PIL.ImageOps.pad(..., method=Image.Resampling.BICUBIC, color=(127, 127, 127))`. Output stays within 1 LSB of PIL (`91.69 dB` PSNR).
 
+**Large blocky digits.** In a small 40-image single-digit check (one node, thinking off, temperature 0), a very large blocky 5×7 pixel font at 900&nbsp;px misread some `3` and `6` digits as `5` (32/40 with the question after the image, 38/40 with it before). The same font at 108&nbsp;px scored 40/40, and Arial scored 40/40 at every tested size (108–900&nbsp;px). Putting the question before the image or sending a smaller picture helped for that blocky font.
+
 ## Prefix reuse and feature cache
 
 An agent that adds, replaces or removes a screenshot keeps the cached text before it (`DS41_PREFIX_XMODAL`, default `1`).
